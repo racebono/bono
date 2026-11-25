@@ -1830,9 +1830,10 @@ fn num(value: &Json, key: &str) -> Option<f64> {
     value.get(key).and_then(Json::as_f64)
 }
 
-/// "T5 Name", as far as the description says. Not escaped: corners are stored under it.
-fn turn_label(turn: &Json) -> String {
-    [
+/// "T5 Name", as far as the description says, else "unnamed turn 5": its place (`index`, from 0)
+/// among all the description's turns, named or not. Not escaped: corners are stored under it.
+fn turn_label(index: usize, turn: &Json) -> String {
+    let label = [
         turn.get("number").filter(|n| !n.is_null()).map(|n| {
             format!(
                 "T{}",
@@ -1847,16 +1848,16 @@ fn turn_label(turn: &Json) -> String {
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
-    .join(" ")
+    .join(" ");
+    match label.is_empty() {
+        true => format!("unnamed turn {}", index + 1),
+        false => label,
+    }
 }
 
 /// A turn for the snapshot: its label, quoted as query results have it, and how it goes.
-fn turn_text(turn: &Json) -> String {
-    let label = match turn_label(turn) {
-        label if label.is_empty() => "an unnamed turn".to_owned(),
-        label => telemetry_text(&label),
-    };
-
+fn turn_text(index: usize, turn: &Json) -> String {
+    let label = telemetry_text(&turn_label(index, turn));
     let direction = match turn.get("direction").and_then(Json::as_i64) {
         Some(0) => Some("left"),
         Some(1) => Some("right"),
@@ -1904,12 +1905,13 @@ fn track_position(
 ) -> (Option<String>, Vec<(String, f64)>) {
     let turns = json_list(track, "turn")
         .into_iter()
-        .filter(|t| num(t, "start").is_some())
+        .enumerate()
+        .filter(|(_, t)| num(t, "start").is_some())
         .collect::<Vec<_>>();
     let place = turns
         .iter()
-        .find(|t| on_part(fraction, t))
-        .map(|t| turn_text(t))
+        .find(|(_, t)| on_part(fraction, t))
+        .map(|(k, t)| turn_text(*k, t))
         .or_else(|| {
             json_list(track, "straight")
                 .into_iter()
@@ -1922,16 +1924,16 @@ fn track_position(
     let mut ahead = Vec::new();
     let next = turns
         .iter()
-        .filter(|t| !on_part(fraction, t))
-        .map(|t| {
+        .filter(|(_, t)| !on_part(fraction, t))
+        .map(|(k, t)| {
             (
                 (num(t, "start").unwrap_or(0.0) - fraction).rem_euclid(1.0),
-                t,
+                (*k, t),
             )
         })
         .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-    if let Some((gap, turn)) = next {
-        ahead.push((turn_text(turn), gap * length));
+    if let Some((gap, (k, turn))) = next {
+        ahead.push((turn_text(k, turn), gap * length));
     }
     if let Some(entry) = num(track, "pitentry") {
         let gap = (entry - fraction).rem_euclid(1.0);
@@ -3299,12 +3301,45 @@ mod tests {
         assert_eq!(ahead[0].0, r#""T3""#);
         // A turn the description doesn't name
         let (place, _) = track_position(&track, 0.75, 1000.0);
-        assert_eq!(place.as_deref(), Some("an unnamed turn"));
+        assert_eq!(place.as_deref(), Some(r#""unnamed turn 4""#));
         // Corners' stored names aren't escaped: query results quote them
         assert_eq!(
             derived::track_turns(&track, 1000.0)[0].label,
             format!("T1 {name}")
         );
+    }
+
+    #[test]
+    fn unnamed_turns_are_numbered_among_all_the_turns() {
+        let mut track = serde_json::json!({
+            "turn": [
+                {"name": "", "start": 0.1, "end": 0.2},
+                {"name": "Hotel", "start": 0.3, "end": 0.4},
+                // Not placed, so no corner: still the lap's third turn
+                {"marker": 0.5},
+                {"number": null, "start": 0.6, "end": 0.7, "direction": 1},
+                {"start": 0.9, "end": 0.95},
+            ],
+        });
+        let labels = |track: &Json| {
+            derived::track_turns(track, 1000.0)
+                .into_iter()
+                .map(|turn| turn.label)
+                .collect::<Vec<_>>()
+        };
+        let expected = ["unnamed turn 1", "Hotel", "unnamed turn 4", "unnamed turn 5"];
+        assert_eq!(labels(&track), expected);
+
+        // The snapshot calls them what the corners are stored under
+        let (place, ahead) = track_position(&track, 0.65, 1000.0);
+        assert_eq!(place.as_deref(), Some(r#""unnamed turn 4" (right)"#));
+        assert_eq!(ahead[0].0, r#""unnamed turn 5""#);
+
+        // Lining the description up with the laps doesn't renumber them, even across the line
+        shift_track(&mut track, 0.15);
+        assert_eq!(labels(&track), expected);
+        let (place, _) = track_position(&track, 0.07, 1000.0);
+        assert_eq!(place.as_deref(), Some(r#""unnamed turn 5""#));
     }
 
     #[tokio::test(flavor = "multi_thread")]
