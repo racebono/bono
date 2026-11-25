@@ -355,6 +355,8 @@ struct Turn {
     /// The low tone already sounded for it, as its speech failed, with this many questions asked
     /// since: it only ends with another for those it took (see [`Self::ends_with_tone`])
     toned: Option<usize>,
+    /// Its answer was cut off partway (see [`Engineer::cut_front`]): it ends with the low tone
+    cut: bool,
 }
 
 impl Turn {
@@ -364,7 +366,7 @@ impl Turn {
     fn ends_with_tone(&self, unanswered: bool) -> bool {
         match self.toned {
             Some(asked_since) => asked_since > 0,
-            None => unanswered,
+            None => unanswered || self.cut,
         }
     }
 
@@ -558,7 +560,7 @@ impl Playback {
     }
 
     /// Takes the next piece of speech, if it's ready, at `gain`: it's pending, to play. At the
-    /// end (`Ready(None)`), it's [`done`](Self::done), and SDL plays what's left.
+    /// end (`Ready(None)`, or an error), it's [`done`](Self::done), and SDL plays what's left.
     fn pull(&mut self, gain: f32) -> Poll<Option<anyhow::Result<()>>> {
         match self.speech.try_next() {
             Poll::Pending => Poll::Pending,
@@ -567,15 +569,14 @@ impl Playback {
                 self.sentences.pieces.push_back(speech);
                 Poll::Ready(Some(Ok(())))
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-            Poll::Ready(None) => {
+            Poll::Ready(end) => {
                 self.done = true;
                 if let Some(stream) = &self.stream
                     && let Err(e) = stream.flush()
                 {
                     log::warn!("Error flushing the answer's audio: {e}");
                 }
-                Poll::Ready(None)
+                Poll::Ready(end.map(|speech| speech.map(drop)))
             }
         }
     }
@@ -837,6 +838,26 @@ impl Engineer {
         }
     }
 
+    /// The answer at the front of the line [leaves](Self::left) it partway, as the speaker can't
+    /// play it: the rest of what its pilot turn writes isn't heard either. The tone that was to
+    /// follow it still does.
+    fn cut_front(&mut self) {
+        let Some(playback) = self.line.front() else {
+            return;
+        };
+        // No tone for a scheduled answer: the pilot didn't ask
+        let tone = playback.tone_after_drain && playback.scheduled.is_none();
+        if playback.writing
+            && let Some(turn) = &mut self.turn
+        {
+            turn.cut = true;
+        }
+        self.drop_front();
+        if tone {
+            self.line.push_front(Playback::tone());
+        }
+    }
+
     /// Every answer [leaves](Self::left) the line, and those waiting to join it.
     fn clear_line(&mut self) {
         let dropped: Vec<_> = (self.incoming.drain(..))
@@ -970,7 +991,7 @@ impl Engineer {
         };
         if let Err(e) = playback.set_held(held) {
             log::warn!("Error holding the answer: {e}");
-            self.drop_front();
+            self.cut_front();
         }
     }
 
@@ -991,7 +1012,7 @@ impl Engineer {
             if self.line[0].waiting_on_its_turn() {
                 self.line[0].close_stream();
             } else {
-                self.drop_front();
+                self.cut_front();
             }
         }
         if on_it || picked {
@@ -1249,16 +1270,17 @@ impl Engineer {
         }
     }
 
-    /// Whether interrupting the pilot turn now, clearing the line, calls for the low tone: not if
-    /// the one for its failed speech was already heard, and is all it [owes](Turn::ends_with_tone).
+    /// Whether an interruption now, clearing the line and the pilot turn running (if any), calls
+    /// for the low tone: not if the one for the turn's failed speech was already heard, and is all
+    /// it [owes](Turn::ends_with_tone).
     fn interruption_owes_tone(&self) -> bool {
-        let Some(turn) = &self.turn else {
-            return false;
-        };
-        // A tone (or "say again") still to be played is cleared with the line
-        let unheard = (self.incoming.iter().chain(&self.line))
-            .any(|playback| playback.complete && playback.scheduled.is_none() && !playback.started);
-        turn.ends_with_tone(true) || unheard
+        // A tone (or "say again") still to be played is cleared with the line, even if the turn it's
+        // for has ended
+        let unheard = (self.incoming.iter().chain(&self.line)).any(|playback| {
+            let waiting = playback.complete && !playback.started;
+            playback.scheduled.is_none() && (waiting || playback.tone_after_drain)
+        });
+        unheard || (self.turn.as_ref()).is_some_and(|turn| turn.ends_with_tone(true))
     }
 
     /// Follows the running simulator's recording, as soon as it has one and however far into a
@@ -1650,6 +1672,7 @@ impl Engineer {
             steered: None,
             told,
             toned: None,
+            cut: false,
         });
     }
 
@@ -1851,9 +1874,9 @@ impl Engineer {
             if interrupted {
                 // What it was saying goes with the turn, which the conversation forgot
                 self.clear_line();
-            }
-            if tone {
-                self.no_beep();
+                if tone {
+                    self.no_beep();
+                }
             }
         }
         // Bono Cloud's no longer picked: its lease isn't needed until it is again (the conversation
@@ -2171,19 +2194,18 @@ impl Engineer {
         // stays on its worker and a long retained answer cannot monopolize the UI.
         if !playback.done && playback.sentences.pending().is_none() {
             match playback.pull(gain) {
+                // What it said before failing plays out first, and no more of it comes
                 Poll::Ready(Some(Err(e))) => {
+                    let writing = std::mem::take(&mut playback.writing);
                     // No tone for a scheduled answer: the pilot didn't ask
-                    let tone = playback.scheduled.is_none();
-                    let writing = playback.writing;
-                    self.drop_front();
-                    self.notice(t!("engineer.error_synthesizing", error = format!("{e:#}")));
-                    if tone {
-                        self.no_beep();
+                    if playback.scheduled.is_none() {
+                        playback.tone_after_drain = true;
                         // Its pilot turn ends without another
                         if writing && let Some(turn) = &mut self.turn {
                             turn.toned = Some(0);
                         }
                     }
+                    self.notice(t!("engineer.error_synthesizing", error = format!("{e:#}")));
                     return;
                 }
                 // Nothing more yet: what it said plays out while its turn works on the rest
@@ -2202,14 +2224,18 @@ impl Engineer {
                     Ok(())
                 }),
                 (None, None) => {
-                    self.drop_front();
-                    self.notice(t!("engineer.no_speaker"));
+                    self.cut_front();
+                    // Not again for the tone that follows the answer
+                    let no_speaker = t!("engineer.no_speaker");
+                    if (self.chat.last()).is_none_or(|entry| entry.text != no_speaker) {
+                        self.notice(no_speaker);
+                    }
                     return;
                 }
             };
 
             if let Err(e) = played {
-                self.drop_front();
+                self.cut_front();
                 self.notice(t!("engineer.error_playing", error = e));
                 return;
             }
@@ -2258,7 +2284,7 @@ impl Engineer {
                 }
             }
             Drained::Stalled => {
-                self.drop_front();
+                self.cut_front();
                 self.notice(t!("engineer.speaker_stalled"));
             }
         }
@@ -3283,6 +3309,7 @@ mod tests {
                     steered: None,
                     told: Told::default(),
                     toned: None,
+                    cut: false,
                 },
             );
             assert!(engineer.line.is_empty(), "spoken: {spoken}");
@@ -3513,6 +3540,7 @@ mod tests {
             steered: None,
             told: Told::default(),
             toned: None,
+            cut: false,
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while engineer.is_thinking() {
@@ -3580,6 +3608,7 @@ mod tests {
                     steered: None,
                     told: Told::default(),
                     toned: None,
+                    cut: false,
                 },
             );
             assert_eq!(engineer.line.len(), 1, "{stop:?}");
@@ -3632,6 +3661,7 @@ mod tests {
             steered: None,
             told: Told::default(),
             toned: None,
+            cut: false,
         };
         let reply = Reply {
             text: String::new(),
@@ -3701,6 +3731,7 @@ mod tests {
                 steered: None,
                 told: Told::default(),
                 toned: None,
+                cut: false,
             };
             engineer.answer(
                 rt,
@@ -3756,6 +3787,7 @@ mod tests {
                 steered: None,
                 told: Told::default(),
                 toned: None,
+                cut: false,
             });
             if fails_first {
                 speech.send(Err(anyhow::anyhow!("no voice"))).unwrap();
@@ -3803,6 +3835,7 @@ mod tests {
             steered: None,
             told: Told::default(),
             toned: None,
+            cut: false,
         });
         speech.send(Err(anyhow::anyhow!("no voice"))).unwrap();
         engineer.admit(1.0);
@@ -4120,6 +4153,7 @@ mod tests {
             steered: None,
             told: Told::default(),
             toned: None,
+            cut: false,
         });
 
         // The game stopped
@@ -6884,27 +6918,29 @@ mod tests {
         }
     }
 
+    /// What interrupts a turn, without the pilot asking for it.
+    const INTERRUPTIONS: [fn(&mut Scripted); 3] = [
+        // The recording's gone
+        |s| {
+            let _entered = s.runtime.enter();
+            s.engineer.follow_recording(s.runtime.handle(), None);
+        },
+        // The game stopped
+        |s| {
+            let _entered = s.runtime.enter();
+            let (config, synth) = (&s.config, &mut s.synth);
+            (s.engineer).update(s.runtime.handle(), None, config, synth, None);
+        },
+        // The account signed out
+        |s| {
+            s.engineer.session.as_mut().unwrap().user = Some("pilot".into());
+            s.frame();
+        },
+    ];
+
     #[test]
     fn an_interrupted_turn_whose_speech_failed_sounds_no_second_tone() {
-        let interruptions: [fn(&mut Scripted); 3] = [
-            // The recording's gone
-            |s| {
-                let _entered = s.runtime.enter();
-                s.engineer.follow_recording(s.runtime.handle(), None);
-            },
-            // The game stopped
-            |s| {
-                let _entered = s.runtime.enter();
-                let (config, synth) = (&s.config, &mut s.synth);
-                (s.engineer).update(s.runtime.handle(), None, config, synth, None);
-            },
-            // The account signed out
-            |s| {
-                s.engineer.session.as_mut().unwrap().user = Some("pilot".into());
-                s.frame();
-            },
-        ];
-        for (i, interrupt) in interruptions.into_iter().enumerate() {
+        for (i, interrupt) in INTERRUPTIONS.into_iter().enumerate() {
             let mut scripted = speech_failed();
             scripted.engineer.line.clear();
             interrupt(&mut scripted);
@@ -6933,6 +6969,261 @@ mod tests {
             scripted.ask("How are the fronts?");
             interrupt(&mut scripted);
             assert_eq!(waiting(&scripted), 1, "not failed, interruption {i}");
+        }
+    }
+
+    #[test]
+    fn an_ended_turns_tone_outlives_an_interruption() {
+        // The turn signed the account out as it failed: both are seen in one frame, whether its
+        // answer is still being said or not
+        for spoken in [false, true] {
+            let mut scripted = Scripted::new();
+            scripted.engineer.spotter_held = true;
+            scripted.ask("How are the fronts?");
+            scripted.until("asked", |s| s.questions().len() == 1);
+            let (_send, answer) = being_written();
+            if spoken {
+                scripted.engineer.line.push_back(answer);
+            }
+            scripted.acts.send(Act::Fail).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !(scripted.engineer.turn.as_ref()).is_some_and(|t| t.task.is_finished()) {
+                assert!(Instant::now() < deadline, "never finished");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let session = scripted.engineer.session.as_mut().unwrap();
+            session.user = Some("pilot".into());
+            scripted.frame();
+            assert!(scripted.engineer.session.is_none(), "spoken: {spoken}");
+            assert_eq!(waiting(&scripted), 1, "spoken: {spoken}");
+            assert!(scripted.engineer.line[0].complete, "spoken: {spoken}");
+        }
+
+        // The turn ended a while ago
+        for (i, interrupt) in INTERRUPTIONS.into_iter().enumerate() {
+            let ended = |end: Act| {
+                let mut scripted = Scripted::new();
+                scripted.engineer.spotter_held = true;
+                scripted.ask("How are the fronts?");
+                scripted.until("asked", |s| s.questions().len() == 1);
+                scripted.finish(end);
+                scripted
+            };
+
+            // Its tone still to be played
+            let mut scripted = ended(Act::Fail);
+            interrupt(&mut scripted);
+            assert_eq!(waiting(&scripted), 1, "interruption {i}");
+
+            // Playing, or played
+            let mut scripted = ended(Act::Fail);
+            scripted.frame();
+            scripted.engineer.line[0].started = true;
+            interrupt(&mut scripted);
+            // The game stopping lets an ended turn's line play out
+            let left = usize::from(i == 1);
+            assert_eq!(waiting(&scripted), left, "playing, interruption {i}");
+
+            // It called for none
+            let mut scripted = ended(Act::Reply);
+            interrupt(&mut scripted);
+            assert_eq!(waiting(&scripted), 0, "answered, interruption {i}");
+        }
+
+        // A scheduled answer's: the pilot didn't ask
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.queue_scheduled(SpeechOutput::ready(piece()), scheduled_answer("And"), true);
+        assert!(!engineer.interruption_owes_tone());
+    }
+
+    /// A scripted engineer whose first question's answer, being said as its turn still runs, finds
+    /// no speaker. Whatever is to be played from then on stays in line.
+    fn answer_cut() -> Scripted {
+        let mut scripted = Scripted::new();
+        scripted.ask("How are the fronts?");
+        scripted.until("asked", |s| s.questions().len() == 1);
+        let (_send, mut answer) = being_written();
+        answer.sentences.pieces.push_back(piece());
+        scripted.engineer.line.push_back(answer);
+        scripted.frame();
+        assert_eq!(waiting(&scripted), 0);
+        assert_eq!(no_speaker(&scripted.engineer), 1);
+        scripted.engineer.spotter_held = true;
+        scripted
+    }
+
+    #[test]
+    fn a_turn_whose_answer_was_cut_off_ends_with_one_tone() {
+        for (end, taken) in [
+            (Act::Reply, false),
+            (Act::Reply, true),
+            (Act::End(StopReason::EndTurn, ""), true),
+            (Act::End(StopReason::MaxTokens, "All"), true),
+            (Act::Refuse, false),
+            (Act::Fail, true),
+        ] {
+            let mut scripted = answer_cut();
+            if taken {
+                scripted.ask("And the rears?");
+                take_steer(&mut scripted);
+            }
+            scripted.finish(end);
+            assert_eq!(waiting(&scripted), 1, "taken: {taken}");
+        }
+
+        // A question it missed has its own turn's
+        let mut scripted = answer_cut();
+        scripted.ask("And the rears?");
+        scripted.acts.send(Act::Reply).unwrap();
+        scripted.until("asked again", |s| s.questions().len() == 2);
+        assert_eq!(waiting(&scripted), 1);
+        scripted.engineer.line.clear();
+        scripted.finish(Act::Reply);
+        assert_eq!(waiting(&scripted), 0);
+
+        // Interrupted, it's the one tone
+        for (i, interrupt) in INTERRUPTIONS.into_iter().enumerate() {
+            let mut scripted = answer_cut();
+            interrupt(&mut scripted);
+            assert_eq!(waiting(&scripted), 1, "interruption {i}");
+        }
+
+        // One cut off once its turn is over sounds only the tone that was to follow it
+        for tone in [false, true] {
+            let mut scripted = Scripted::new();
+            let mut answer = Playback::new(SpeechOutput::ready(piece()), false);
+            answer.tone_after_drain = tone;
+            scripted.engineer.queue(answer);
+            scripted.frame();
+            assert_eq!(waiting(&scripted), usize::from(tone));
+            // Which tells the pilot of the speaker no second time
+            scripted.frame();
+            assert_eq!(waiting(&scripted), 0);
+            assert_eq!(no_speaker(&scripted.engineer), 1);
+        }
+    }
+
+    /// A scripted engineer whose first question's answer failed to be synthesized partway, with
+    /// what it said before still playing (held, so whatever is to be played stays there).
+    fn speech_failed_partway() -> Scripted {
+        let mut scripted = Scripted::new();
+        scripted.ask("How are the fronts?");
+        scripted.until("asked", |s| s.questions().len() == 1);
+        let (speech, mut answer) = being_written();
+        answer.started = true;
+        scripted.engineer.line.push_back(answer);
+        speech.send(Err(anyhow::anyhow!("no voice"))).unwrap();
+        scripted.frame();
+        let error = t!("engineer.error_synthesizing", error = "no voice");
+        assert_eq!(scripted.notices(&error), 1);
+        assert_eq!(waiting(&scripted), 1);
+        assert!(!scripted.engineer.line[0].complete);
+        scripted.engineer.spotter_held = true;
+        scripted
+    }
+
+    #[test]
+    fn speech_that_fails_partway_plays_out_before_its_one_tone() {
+        for end in [
+            Act::Reply,
+            Act::End(StopReason::EndTurn, ""),
+            Act::End(StopReason::MaxTokens, "All"),
+            Act::Refuse,
+            Act::Fail,
+        ] {
+            let mut scripted = speech_failed_partway();
+            scripted.finish(end);
+            assert_eq!(waiting(&scripted), 1);
+            // Played out
+            scripted.engineer.spotter_held = false;
+            scripted.frame();
+            assert_eq!(waiting(&scripted), 1);
+            assert!(scripted.engineer.line[0].complete);
+        }
+
+        // The tone sounded as the turn still ran: only a question asked since gets its own
+        for asked in [false, true] {
+            let mut scripted = speech_failed_partway();
+            scripted.engineer.spotter_held = false;
+            scripted.frame();
+            assert!(scripted.engineer.line[0].complete);
+            scripted.engineer.line.clear();
+            scripted.engineer.spotter_held = true;
+            if asked {
+                scripted.ask("And the rears?");
+                take_steer(&mut scripted);
+            }
+            scripted.finish(Act::Reply);
+            assert_eq!(waiting(&scripted), usize::from(asked));
+        }
+
+        // Interrupted before it plays out
+        for (i, interrupt) in INTERRUPTIONS.into_iter().enumerate() {
+            let mut scripted = speech_failed_partway();
+            interrupt(&mut scripted);
+            assert_eq!(waiting(&scripted), 1, "interruption {i}");
+            assert!((scripted.engineer.line.iter()).all(|playback| playback.complete));
+        }
+    }
+
+    #[test]
+    #[ignore = "run alone with SDL_AUDIO_DRIVER=dummy"]
+    fn a_sentence_playing_outlasts_failed_speech_but_not_its_speaker() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let config = runtime
+            .block_on(Config::new(dir.path().join("config.json")))
+            .unwrap();
+        let sdl = sdl3::init().unwrap();
+        let audio = sdl.audio().unwrap();
+        let device = audio.open_playback_device(&piece().spec()).unwrap();
+        for removed in [false, true] {
+            let mut engineer = Engineer::new(reqwest::Client::new(), None);
+            let (_chat, text) = mpsc::unbounded_channel();
+            engineer.turn = Some(Turn {
+                task: Task::spawn(std::future::pending()),
+                lang: arrstr!("en"),
+                text,
+                entry: None,
+                steer: Steer::default(),
+                steered: None,
+                told: Told::default(),
+                toned: None,
+                cut: false,
+            });
+            let (speech, mut answer) = being_written();
+            answer.sentences.pieces.push_back(Speech {
+                samples: vec![0.0; 4410],
+                sample_rate: 22050,
+            });
+            engineer.line.push_back(answer);
+            engineer.play(&config, Some(&device));
+            let stream = engineer.line[0].stream.as_ref().unwrap();
+            let on = stream.device_id().unwrap().id().0;
+            stream.pause().unwrap();
+            if removed {
+                engineer.speaker_removed(on, false);
+                assert!(engineer.line.is_empty());
+                assert!(engineer.turn.as_ref().unwrap().cut);
+                continue;
+            }
+            speech.send(Err(anyhow::anyhow!("no voice"))).unwrap();
+            engineer.play(&config, Some(&device));
+            engineer.play(&config, Some(&device));
+            assert_eq!(engineer.line.len(), 1);
+            assert!(!engineer.line[0].complete);
+            let stream = engineer.line[0].stream.as_ref().unwrap();
+            assert_ne!(stream.queued_bytes().unwrap(), 0);
+            stream.resume().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !engineer.line[0].complete {
+                assert!(Instant::now() < deadline, "it never played out");
+                engineer.play(&config, Some(&device));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(engineer.line.len(), 1);
+            assert_eq!(engineer.turn.as_ref().unwrap().toned, Some(0));
         }
     }
 

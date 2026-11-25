@@ -442,6 +442,13 @@ impl SynthesizerInner {
                     // Cloned so the load doesn't hold the read lock `set_model` waits on
                     let next = model.borrow_and_update().clone();
                     let Some((requested, Model { path, gpu })) = next else {
+                        // Nothing is left to say the rest of them
+                        for job in waiting {
+                            job.fail(no_model());
+                        }
+                        if let Some(stream) = stream {
+                            let _ = stream.output.send(Err(no_model()));
+                        }
                         return;
                     };
                     let state = match Voice::load(&path, threads, gpu) {
@@ -449,8 +456,10 @@ impl SynthesizerInner {
                             // Its speech so far was in the old voice. The same voice moving to or
                             // from the GPU carries on with it, and so does the old voice when the
                             // new one doesn't load
-                            if loaded.as_ref() != Some(&path) {
-                                stream = None;
+                            if loaded.as_ref() != Some(&path)
+                                && let Some(stream) = stream.take()
+                            {
+                                let _ = stream.output.send(Err(voice_changed()));
                             }
                             voice = Some(next_voice);
                             loaded = Some(path);
@@ -526,6 +535,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn no_model() -> anyhow::Error {
     anyhow::Error::msg("No text to speech model loaded yet")
+}
+
+fn voice_changed() -> anyhow::Error {
+    anyhow::Error::msg("The text to speech model changed")
 }
 
 /// A [`Synthesizer::stream`] being spoken.
@@ -1515,6 +1528,43 @@ mod tests {
             ready += 1;
         }
         assert!(ready < 32, "the one-shot waited for the entire stream");
+    }
+
+    /// Needs a Piper voice: `BONO_VOICE` is the path to its `.onnx`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn a_stream_the_voice_leaves_ends_with_an_error() {
+        let model = std::env::var("BONO_VOICE").expect("BONO_VOICE isn't set");
+        let model = Utf8PathBuf::from(model);
+        // The same voice by another path: another one, as far as the worker knows
+        let dir = model.parent().unwrap();
+        let other = dir.join("..").join(dir.file_name().unwrap());
+        let other = other.join(model.file_name().unwrap());
+        let rt = Handle::current();
+        let lang = crate::arrstr!("en");
+        let effects = Effects {
+            radio: 0.65,
+            beep_volume: 1.0,
+            speed: 1.0,
+        };
+        for (next_model, error) in [(Some(other), voice_changed()), (None, no_model())] {
+            let inner = SynthesizerInner::new(rt.clone());
+            inner.set_model(Some(model.clone()), false);
+            let mut synth = Synthesizer {
+                inner: BTreeMap::from([(lang, inner)]),
+            };
+            // Its text is still coming in
+            let (input, mut output) = synth.stream(&rt, lang, effects);
+            input.push("Copy. You're");
+            assert!(next(&mut output).await.unwrap().is_ok());
+            synth.inner[&lang].set_model(next_model, false);
+            let Some(Err(e)) = next(&mut output).await else {
+                panic!("the rest of it is never said");
+            };
+            assert_eq!(e.to_string(), error.to_string());
+            assert!(next(&mut output).await.is_none());
+            drop(input);
+        }
     }
 
     /// Needs a Piper voice (`BONO_VOICE` is the path to its `.onnx`) and a DirectX 12 GPU.
