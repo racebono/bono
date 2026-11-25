@@ -14,7 +14,11 @@ use crate::{
 };
 use anyhow::Context as _;
 use serde::Deserialize;
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 /// How long a change waits for the game to show it: iRacing applies a broadcast on its own time
 const SETTLE: Duration = Duration::from_millis(1500);
@@ -30,6 +34,20 @@ pub struct PitTool {
     /// changes each writing back the menu they read would undo each other (two presses of a
     /// toggling key, too)
     one_at_a_time: Arc<tokio::sync::Mutex<()>>,
+    /// Locked only to note a change or read them, never across a wait
+    changes: Arc<Mutex<Changes>>,
+}
+
+/// What the tool changed in the game that the conversation's history may not say: a change
+/// stands even if its turn's history is lost (the turn failed, was refused or was dropped).
+#[derive(Default)]
+struct Changes {
+    /// Goes up with every `begin`, so a change a dropped turn left under way isn't taken for one
+    /// of the turn it's made during
+    turn: u64,
+    /// Each with the turn whose history has it, if that's kept: the one that asked for it, or
+    /// was last told it
+    made: Vec<(u64, String)>,
 }
 
 /// What the model asks the tool.
@@ -50,7 +68,41 @@ impl PitTool {
             service,
             settle: SETTLE,
             one_at_a_time: Arc::default(),
+            changes: Arc::default(),
         }
+    }
+
+    /// A turn now holds the conversation, which may have `started_over` just before: returns the
+    /// changes made by turns whose history it lost, for the turn's message to tell.
+    pub fn begin(&self, started_over: bool) -> Vec<String> {
+        let mut changes = self.changes();
+        changes.turn += 1;
+        if started_over {
+            changes.made.clear();
+        }
+        let turn = changes.turn;
+        (changes.made.iter_mut())
+            .map(|(told, change)| {
+                *told = turn;
+                change.clone()
+            })
+            .collect()
+    }
+
+    /// The conversation kept the turn: what it changed, or was told, needn't be told again.
+    pub fn keep(&self) {
+        let mut changes = self.changes();
+        let turn = changes.turn;
+        changes.made.retain(|(of, _)| *of != turn);
+    }
+
+    /// Notes a `change` made in the game, asked for by `turn`.
+    fn made(&self, turn: u64, change: impl Into<String>) {
+        self.changes().made.push((turn, change.into()));
+    }
+
+    fn changes(&self) -> MutexGuard<'_, Changes> {
+        (self.changes.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn description() -> String {
@@ -141,6 +193,8 @@ impl PitTool {
             let menu = self.read().await?;
             return Ok(format!("{}\n{}", options_text(&menu), current_text(&menu)));
         }
+        // Read before any wait: another turn may have begun by the time it's done
+        let turn = self.changes().turn;
         // One at a time, in the order asked: a call still waiting goes away with its turn, and
         // one under way runs to the end even if its turn is dropped (its write or key press goes
         // on regardless, so the next call must wait for it)
@@ -149,9 +203,9 @@ impl PitTool {
         tokio::spawn(async move {
             let _one = one;
             match input {
-                PitInput::Change(change) => tool.change(change).await,
-                PitInput::RequestStop => tool.stop(true).await,
-                PitInput::CancelStop => tool.stop(false).await,
+                PitInput::Change(change) => tool.change(turn, change).await,
+                PitInput::RequestStop => tool.stop(turn, true).await,
+                PitInput::CancelStop => tool.stop(turn, false).await,
                 PitInput::Read => unreachable!("answered above"),
             }
         })
@@ -159,9 +213,16 @@ impl PitTool {
         .context("the pit change stopped")?
     }
 
-    async fn change(&self, change: PitChange) -> anyhow::Result<String> {
+    async fn change(&self, turn: u64, change: PitChange) -> anyhow::Result<String> {
         let before = self.read().await?;
         let resolved = check(&before, &change)?;
+        // What isn't already as asked
+        let asked = unmet(&before, &resolved);
+        let made = || {
+            if !asked.is_empty() {
+                self.made(turn, format!("changed {}", asked.join(", ")));
+            }
+        };
         let service = self.service.clone();
         let (menu, write) = (before.clone(), resolved.clone());
         let written = tokio::task::spawn_blocking(move || service.write(&menu, &write))
@@ -173,6 +234,9 @@ impl PitTool {
             match self.read().await {
                 Ok(after) if unmet(&after, &resolved).is_empty() => {}
                 Ok(after) => {
+                    if moved(&before, &after) {
+                        made();
+                    }
                     anyhow::bail!("{e:#}\nThe pit menu now shows: {}", current_text(&after));
                 }
                 Err(_) => {
@@ -202,10 +266,14 @@ impl PitTool {
             tokio::time::sleep(SETTLE_POLL).await;
         }
         let Some((after, missing)) = last else {
+            made();
             return Ok("The change was sent, but the pit menu couldn't be read back to confirm \
                        it: say it's not confirmed."
                 .into());
         };
+        if moved(&before, &after) {
+            made();
+        }
 
         let mut text = current_text(&after);
         let iracing = before.iracing_tyres;
@@ -232,11 +300,7 @@ impl PitTool {
             let _ = write!(text, "\nNot taken: {}", missing.join(", "));
             // The menu didn't move at all: iRacing drops broadcasts from a program running with
             // less privilege than it (a value it limited or refused moves nothing either)
-            let unchanged = PitMenu {
-                position: before.position,
-                ..after.clone()
-            } == before;
-            if iracing && unchanged {
+            if iracing && !moved(&before, &after) {
                 text.push_str(
                     "\nNothing in the change took. If nothing Bono sets ever takes, iRacing may \
                      be running as administrator and Bono not.",
@@ -246,11 +310,16 @@ impl PitTool {
         Ok(text)
     }
 
-    async fn stop(&self, request: bool) -> anyhow::Result<String> {
+    async fn stop(&self, turn: u64, request: bool) -> anyhow::Result<String> {
         let service = self.service.clone();
         let outcome = tokio::task::spawn_blocking(move || service.request_stop(request))
             .await
             .context("the pit request stopped")??;
+        match outcome {
+            StopOutcome::Requested => self.made(turn, "requested a pit stop"),
+            StopOutcome::Cancelled => self.made(turn, "cancelled the pit stop request"),
+            StopOutcome::AlreadyRequested | StopOutcome::NotRequested => {}
+        }
         Ok(match outcome {
             StopOutcome::Requested => "Pit stop requested.",
             StopOutcome::Cancelled => "Pit stop request cancelled.",
@@ -271,6 +340,15 @@ impl ToolHandler for PitTool {
         let tool = self.clone();
         async move { tool.run(input).await }
     }
+}
+
+/// Whether the menu changed from `before` to `after`, wherever the car is.
+fn moved(before: &PitMenu, after: &PitMenu) -> bool {
+    let after = PitMenu {
+        position: before.position,
+        ..after.clone()
+    };
+    after != *before
 }
 
 fn range(number: &Number, unit: &str) -> String {
@@ -437,7 +515,6 @@ pub fn current_text(menu: &PitMenu) -> String {
 mod tests {
     use super::*;
     use crate::sim::pit::{Resolved, tests::menu};
-    use std::sync::Mutex;
 
     /// A game whose menu takes a change when `applies`, and whose car is at `position`
     struct FakeService {
@@ -826,6 +903,133 @@ PIT OPTIONS".into();
         tyres.unwrap();
         energy.unwrap();
         assert_eq!(service.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_changes_made_are_told() {
+        let energy = serde_json::json!({"action": "change", "energy_leave_pct": 50});
+        let already = serde_json::json!({"action": "change", "energy_leave_pct": 100});
+        let wrong = serde_json::json!({"action": "change", "fuel_add_l": 20});
+        let read = serde_json::json!({"action": "read"});
+        for (applies, blind_after_write, write_fails, call, told) in [
+            (true, false, false, &energy, true),
+            // Sent, but not read back
+            (true, true, false, &energy, true),
+            // Made, though its write failed
+            (true, false, true, &energy, true),
+            (false, false, false, &energy, false),
+            (false, false, true, &energy, false),
+            (true, false, false, &already, false),
+            (true, false, false, &wrong, false),
+            (true, false, false, &read, false),
+        ] {
+            let tool = PitTool::new(Arc::new(FakeService {
+                menu: Mutex::new(menu()),
+                applies,
+                writes: Mutex::new(0),
+                blind_after_write,
+                // The car moving on isn't a change
+                moves_to: Some(Position::Stopped),
+                write_fails,
+            }));
+            tool.begin(false);
+            let _ = tool.run(input(call.clone())).await;
+            let expected: &[&str] = if told { &["changed energy"] } else { &[] };
+            let case = format!("{call}, {applies}, {blind_after_write}, {write_fails}");
+            assert_eq!(tool.begin(false), expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_that_set_part_is_told() {
+        /// A game that takes the energy of a change, and fails on the rest of it
+        struct Partly(Mutex<PitMenu>);
+        impl PitService for Partly {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn write(&self, _: &PitMenu, change: &Resolved) -> anyhow::Result<()> {
+                let mut menu = self.0.lock().unwrap();
+                menu.energy_leave_pct.as_mut().unwrap().value = change.energy_leave_pct.unwrap();
+                anyhow::bail!("the game stopped answering")
+            }
+        }
+        let tool = PitTool::new(Arc::new(Partly(Mutex::new(menu()))));
+        tool.begin(false);
+        let call = input(serde_json::json!({
+            "action": "change", "energy_leave_pct": 50, "tyres": {"fl": {"compound": "Wet"}}
+        }));
+        tool.run(call).await.unwrap_err();
+        assert_eq!(tool.begin(false), ["changed energy, FL tyre"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_is_told_until_a_turn_is_kept() {
+        let tool = PitTool::new(FakeService::new(menu(), true));
+        let change = |pct| input(serde_json::json!({"action": "change", "energy_leave_pct": pct}));
+        assert!(tool.begin(false).is_empty());
+        tool.run(change(50)).await.unwrap();
+        // Its turn was lost, and then the one told it
+        assert_eq!(tool.begin(false), ["changed energy"]);
+        tool.run(change(60)).await.unwrap();
+        assert_eq!(tool.begin(false), ["changed energy", "changed energy"]);
+        tool.keep();
+        assert!(tool.begin(false).is_empty());
+
+        // A conversation started over isn't told
+        tool.run(change(70)).await.unwrap();
+        assert!(tool.begin(true).is_empty());
+        assert!(tool.begin(false).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_call_is_told_after_the_turn_it_ends_in() {
+        let tool = PitTool::new(Arc::new(SlowService {
+            menu: Mutex::new(menu()),
+            running: Default::default(),
+            most: Default::default(),
+            writes: Default::default(),
+        }));
+        tool.begin(false);
+        let dropped = ToolHandler::handle(&tool, input(serde_json::json!({"action": "change", "energy_leave_pct": 50})));
+        let _ = tokio::time::timeout(Duration::from_millis(10), dropped).await;
+        // Still under way as the next turn begins, which makes a change of its own
+        assert!(tool.begin(false).is_empty());
+        tool.run(input(serde_json::json!({"action": "change", "tyres": {"fl": {"compound": "Wet"}}})))
+            .await
+            .unwrap();
+        // Kept, that one has its own change, but not the dropped one
+        tool.keep();
+        assert_eq!(tool.begin(false), ["changed energy"]);
+    }
+
+    #[tokio::test]
+    async fn stop_requests_made_are_told() {
+        /// A game where every stop call ends this way
+        struct Stops(StopOutcome);
+        impl PitService for Stops {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                Ok(menu())
+            }
+            fn write(&self, _: &PitMenu, _: &Resolved) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn request_stop(&self, _: bool) -> anyhow::Result<StopOutcome> {
+                Ok(self.0)
+            }
+        }
+        let cases: [(_, &[&str]); 4] = [
+            (StopOutcome::Requested, &["requested a pit stop"]),
+            (StopOutcome::Cancelled, &["cancelled the pit stop request"]),
+            (StopOutcome::AlreadyRequested, &[]),
+            (StopOutcome::NotRequested, &[]),
+        ];
+        for (outcome, expected) in cases {
+            let tool = PitTool::new(Arc::new(Stops(outcome)));
+            tool.begin(false);
+            tool.run(PitInput::RequestStop).await.unwrap();
+            assert_eq!(tool.begin(false), expected);
+        }
     }
 
     #[test]
