@@ -373,7 +373,7 @@ WHERE m.vehicle_id = :P AND (SELECT session_type FROM race_state) = 'race'
 -- the last 20 seconds around an incident, five readings a second (pass `limit`: 200)
 SELECT CAST(session_time * 5 AS INT) / 5.0 AS t, MIN(lap_distance) AS m, AVG(speed) AS speed, AVG(throttle) AS throttle,
        AVG(brake) AS brake, AVG(steering) AS steering, AVG(yaw_rate) AS yaw, AVG(velocity_lateral) AS slide
-FROM telemetry WHERE vehicle_id = :P AND id > (SELECT MAX(session_first_id - 1, latest_telemetry_id - 20000) FROM race_state)
+FROM telemetry WHERE vehicle_id = :P AND id > (SELECT MAX(session_first_id - 1, latest_telemetry_id - 200000) FROM race_state)
   AND session_time > (SELECT session_time_s - 20 FROM race_state) GROUP BY CAST(session_time * 5 AS INT) ORDER BY t;
 ```
 
