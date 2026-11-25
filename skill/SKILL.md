@@ -308,7 +308,8 @@ with `lap_stats`.
 **`corner_passes`**, one row per car, lap and turn, written as soon as the car leaves the corner, so
 this lap's completed corners are there. Every lap is split at the same places, so passes compare
 across laps and cars, and `total_s` adds up to the lap time. `vehicle_id`, `lap`, `turn_index`,
-`stint_id`, `stint_boundary` (as in `lap_stats`, by when the pass was driven), `turn_name`,
+`stint_id`, `stint_boundary` (as in `lap_stats`, by when the pass was driven), `turn_name`
+(`unnamed turn N`: the N-th of all the turns, named or not),
 `direction`, `scale`; `first_id`, `last_id` (its telemetry rows), `entered_at_s`,
 `exited_at_s`; `boundary_m`, `start_m`, `apex_m`, `end_m`, `next_boundary_m`; `entry_s` (boundary to
 apex: braking and turn-in), `apex_to_end_s`, `straight_s` (the corner's end to the next boundary;

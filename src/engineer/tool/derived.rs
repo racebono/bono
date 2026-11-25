@@ -5954,7 +5954,8 @@ fn applied_shift(shared: &Shared, track: &Json) -> Option<f64> {
 pub(super) fn track_turns(track: &Json, length: f64) -> Vec<Turn> {
     json_list(track, "turn")
         .into_iter()
-        .filter_map(|t| {
+        .enumerate()
+        .filter_map(|(k, t)| {
             let (start, end) = (
                 num(t, "start")?.rem_euclid(1.0),
                 num(t, "end")?.rem_euclid(1.0),
@@ -5963,7 +5964,7 @@ pub(super) fn track_turns(track: &Json, length: f64) -> Vec<Turn> {
                 .unwrap_or_else(|| start + (end - start).rem_euclid(1.0) / 2.0)
                 .rem_euclid(1.0);
             Some(Turn {
-                label: turn_label(t),
+                label: turn_label(k, t),
                 direction: match t.get("direction").and_then(Json::as_i64) {
                     Some(0) => Some("left"),
                     Some(1) => Some("right"),
