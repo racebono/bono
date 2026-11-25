@@ -4177,7 +4177,13 @@ impl Stream {
         };
         let places = places(laps, stints);
         let stint = current.map(|_| Stint::new(laps, &places, stints, stints.len() - 1));
-        let frac = lap_fraction(stint.as_ref().and_then(|stint| stint.avg_time), telemetry);
+        let frac = lap_fraction(
+            stint.as_ref().and_then(|stint| stint.avg_time),
+            telemetry,
+            now,
+            sc.session.as_ref().and_then(|s| s.f("track_length")),
+            self.cars.get(&vehicle).and_then(|car| car.current.as_ref()),
+        );
         write_wheels(ctx, vehicle, telemetry, laps, frac)?;
         let in_the_pits =
             telemetry.b("in_pit_lane") || laps.last().is_some_and(|lap| lap.pit || lap.refuelled);
@@ -5001,12 +5007,34 @@ impl<'a> Stint<'a> {
     }
 }
 
-/// How far into its lap the car is, by its stint's average lap.
-fn lap_fraction(avg_time: Option<f64>, telemetry: &Row) -> f64 {
-    let elapsed = telemetry
-        .f("session_time")
-        .zip(telemetry.f("lap_start_time"))
-        .map(|(t, s)| t - s);
+/// How far into its lap the car is at `now`, as a share of the lap (`length` metres long): by its
+/// distance, or else by its stint's average lap. `build` is the lap as the stream follows it.
+fn lap_fraction(
+    avg_time: Option<f64>,
+    telemetry: &Row,
+    now: Option<f64>,
+    length: Option<f64>,
+    build: Option<&LapBuild>,
+) -> f64 {
+    let at = telemetry.f("session_time");
+    let lap = telemetry.i("lap");
+    // Lap 1's distance can be the run to the line from the grid, with the lap still to come
+    let share = length
+        .filter(|length| *length > 0.0 && length.is_finite() && lap.is_some_and(|lap| lap > 1))
+        .and_then(|length| along_lap(telemetry, now, length));
+    if let Some(share) = share {
+        // The distance can go round before the lap count: till then, it's at this lap's end
+        let round_early = build
+            .filter(|build| Some(build.lap) == lap && build.mid_lap)
+            .and_then(|build| build.last_wrap)
+            .zip(at)
+            .is_some_and(|(wrap, at)| (0.0..=LINE_APPROACH_SECONDS).contains(&(at - wrap)));
+        return match round_early {
+            true => 1.0,
+            false => share.clamp(0.0, 1.0),
+        };
+    }
+    let elapsed = at.zip(telemetry.f("lap_start_time")).map(|(t, s)| t - s);
     match (avg_time, elapsed) {
         (Some(avg), Some(elapsed)) if avg != 0.0 => (elapsed / avg).clamp(0.0, 0.99),
         _ => 0.0,
@@ -6094,6 +6122,67 @@ mod tests {
             "WITH x AS (SELECT 1)"
         );
         assert_eq!(without_leading_comments("-- only"), "");
+    }
+
+    #[test]
+    fn the_lap_fraction_is_by_distance() {
+        let conn = Connection::open_in_memory().unwrap();
+        let fraction = |telemetry: &str, length: Option<f64>| {
+            let telemetry = columns(&conn, &format!("500.0 AS session_time, {telemetry}"));
+            lap_fraction(Some(100.0), &telemetry, Some(500.0), length, None)
+        };
+        let length = Some(1000.0);
+        for (distance, start, length, expected) in [
+            // Stopped for a minute in a box just past the line, and behind a safety car
+            ("10.0", 438.0, length, 0.01),
+            ("650.0", 370.0, length, 0.65),
+            // The old lap's at the lap's start, and further than the lap's length
+            ("995.0", 499.9, length, 0.0),
+            ("1003.0", 400.0, length, 1.0),
+            // Without a distance or a length, by its time
+            ("NULL", 438.0, length, 0.62),
+            ("10.0", 438.0, None, 0.62),
+            ("10.0", 438.0, Some(0.0), 0.62),
+        ] {
+            let telemetry =
+                format!("5 AS lap, {distance} AS lap_distance, {start:?} AS lap_start_time");
+            let fraction = fraction(&telemetry, length);
+            assert!(
+                (fraction - expected).abs() < 1e-9,
+                "{telemetry} of {length:?}: {fraction}"
+            );
+        }
+        // On the run to the line from the grid, lap 1 is all still to do
+        assert_eq!(fraction("1 AS lap, 980.0 AS lap_distance", length), 0.0);
+        // A rival's row from a little before the player's is moved along to it
+        let older = "499.5 AS session_time, 5 AS lap, 600.0 AS lap_distance, 50.0 AS speed";
+        let older = lap_fraction(None, &columns(&conn, older), Some(500.0), length, None);
+        assert!((older - 0.625).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_distance_round_before_the_lap_count_is_still_the_laps_end() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Round a 2000 m lap at 60 m/s, past the line for a moment with the count still on it
+        let mut build = LapBuild::new(&partial(0.0)[0], 5, None);
+        for mut sample in partial(2100.0) {
+            sample.lap_distance = sample.lap_distance.map(|d| d % 2000.0);
+            build.add(&sample, Some(2000.0));
+        }
+        let fraction = |lap: i64, distance: f64| {
+            let row = format!(
+                "{:?} AS session_time, {lap} AS lap, {:?} AS lap_distance, 0.0 AS lap_start_time",
+                distance / 60.0,
+                distance % 2000.0
+            );
+            let row = columns(&conn, &row);
+            lap_fraction(Some(33.0), &row, None, Some(2000.0), Some(&build))
+        };
+        assert!((fraction(5, 1990.0) - 0.995).abs() < 1e-9);
+        assert_eq!(fraction(5, 2010.0), 1.0);
+        // Counted, or not going to be
+        assert!((fraction(6, 2010.0) - 0.005).abs() < 1e-9);
+        assert!((fraction(5, 2200.0) - 0.1).abs() < 1e-9);
     }
 
     #[test]
