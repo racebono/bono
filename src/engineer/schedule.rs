@@ -273,9 +273,9 @@ struct Slot {
     id: ConditionId,
     query: String,
     /// The last result, the starting state a change is measured against: none yet after it was
-    /// registered, or once a snapshot is of another epoch than it
+    /// registered, or once a snapshot is of another epoch than it (an `until` keeps it)
     last: Option<bool>,
-    /// The epoch `last` is from
+    /// The epoch `last` is from, or, for an `until`, the one it was last carried on to
     epoch: Option<i64>,
     /// Failed checks in a row
     failures: u32,
@@ -711,6 +711,11 @@ impl Schedule {
                 kept.push(request);
                 continue;
             }
+            // An `until` that turns true across an epoch change still ends it, so its last result
+            // carries on to the new epoch
+            if let Some(slot) = &mut request.until_slot {
+                slot.epoch = progress.epoch;
+            }
             for slot in request.slots_mut() {
                 slot.observe(progress);
             }
@@ -1055,7 +1060,7 @@ impl Schedule {
     }
 
     /// At `epoch`, the current one: the conditions as checked when it was asked for are where
-    /// their changes are measured from, if that was in the same epoch
+    /// their changes are measured from, if that was in the same epoch (in any, for its `until`)
     fn request(
         &mut self,
         id: RequestId,
@@ -1066,7 +1071,11 @@ impl Schedule {
         let made_epoch = new.made.epoch;
         let checked = match new.made.epoch == epoch {
             true => new.checked,
-            false => Checked::default(),
+            false => Checked {
+                until: new.checked.until,
+                until_seq: new.checked.until_seq,
+                ..Default::default()
+            },
         };
         let stale_after = new.stale_after.unwrap_or(DEFAULT_STALE);
         let until = match &new.repeat {
@@ -1619,6 +1628,155 @@ mod tests {
         progress.epoch = Some(3);
         run.tick(progress);
         assert_eq!(run.due(), [id]);
+    }
+
+    /// A lap's request until a condition, checked as `checked` when asked for in epoch 1
+    fn until_condition(checked: Option<bool>) -> NewRequest {
+        let repeat = Repeat::Every {
+            until: Some(condition("SELECT 1")),
+        };
+        let mut new = request(Trigger::Laps { count: 1 }, repeat, &laps(0));
+        new.checked.until = checked;
+        new
+    }
+
+    #[test]
+    fn an_until_turning_true_across_an_epoch_change_ends_it() {
+        // Not checked, or failing, on the new epoch's first snapshot
+        for first in [None, Some(ConditionState::Failed)] {
+            let mut run = Run::new();
+            run.add(until_condition(None));
+            let [cond] = run.condition_ids()[..] else {
+                panic!("one condition")
+            };
+            run.tick(with(laps(0), cond, ConditionState::False));
+            let mut start = new_epoch(laps(0), 2, &["session"]);
+            if let Some(state) = first {
+                start = with(start, cond, state);
+            }
+            run.tick(start);
+            assert_eq!(run.schedule.len(), 1);
+            run.tick(with(new_epoch(laps(0), 2, &[]), cond, ConditionState::True));
+            assert_eq!(run.schedule.len(), 0);
+        }
+        // True on it: a firing on the same step still counts
+        let mut run = Run::new();
+        let id = run.add(until_condition(None));
+        let [cond] = run.condition_ids()[..] else {
+            panic!("one condition")
+        };
+        run.tick(with(laps(0), cond, ConditionState::False));
+        run.tick(with(
+            new_epoch(laps(1), 2, &["session"]),
+            cond,
+            ConditionState::True,
+        ));
+        assert_eq!(run.answer(), [id]);
+        assert_eq!(run.schedule.len(), 0);
+    }
+
+    #[test]
+    fn an_until_true_before_and_after_an_epoch_change_doesnt_end_it() {
+        let mut run = Run::new();
+        run.add(until_condition(Some(true)));
+        let [cond] = run.condition_ids()[..] else {
+            panic!("one condition")
+        };
+        let next = |state| with(new_epoch(laps(0), 2, &[]), cond, state);
+        run.tick(with(
+            new_epoch(laps(0), 2, &["session"]),
+            cond,
+            ConditionState::True,
+        ));
+        run.tick(next(ConditionState::False));
+        assert_eq!(run.schedule.len(), 1);
+        run.tick(next(ConditionState::True));
+        assert_eq!(run.schedule.len(), 0);
+    }
+
+    #[test]
+    fn an_until_checked_in_one_epoch_and_true_in_the_next_ends_it() {
+        let start = || new_epoch(laps(0), 2, &["session"]);
+        // Asked for and applied in one epoch, the first snapshot since in the next
+        let mut run = Run::new();
+        run.add(until_condition(Some(false)));
+        let [cond] = run.condition_ids()[..] else {
+            panic!("one condition")
+        };
+        run.tick(with(start(), cond, ConditionState::True));
+        assert_eq!(run.schedule.len(), 0);
+
+        // The epoch changes while the turn asking for it runs
+        let mut run = Run::new();
+        run.tick(laps(0));
+        run.tick(start());
+        let id = run.schedule.next_id();
+        let add = Change::Add(id, until_condition(Some(false)));
+        run.schedule.apply(vec![add], &start());
+        let [cond] = run.condition_ids()[..] else {
+            panic!("one condition")
+        };
+        run.tick(with(new_epoch(laps(0), 2, &[]), cond, ConditionState::True));
+        assert_eq!(run.schedule.len(), 0);
+    }
+
+    #[test]
+    fn a_replace_keeps_its_untils_state_across_an_epoch_change() {
+        use ConditionState::{False, True};
+        // The replace's own check, the old one's result before it and any since, and whether
+        // being true in the next epoch is a rise
+        for (checked, before, since, ends) in [
+            // The check couldn't tell: from where the old one was
+            (None, False, None, true),
+            (None, True, None, false),
+            // The check is newer than the old one's last result
+            (Some(false), True, None, true),
+            (Some(true), False, None, false),
+            // The old one's last result is newer than the check
+            (Some(true), True, Some(False), true),
+        ] {
+            let mut run = Run::new();
+            let id = run.add(until_condition(None));
+            let [cond] = run.condition_ids()[..] else {
+                panic!("one condition")
+            };
+            run.tick(with(laps(0), cond, before));
+            let mut replacing = until_condition(checked);
+            replacing.checked.until_seq = run.last.seq;
+            if let Some(state) = since {
+                run.tick(with(laps(0), cond, state));
+            }
+            // The epoch changes while its turn runs, the condition not checked in it yet
+            run.tick(new_epoch(laps(0), 2, &["session"]));
+            let now = run.last.clone();
+            run.schedule
+                .apply(vec![Change::Replace(id, replacing)], &now);
+            let [cond] = run.condition_ids()[..] else {
+                panic!("one condition")
+            };
+            run.tick(with(new_epoch(laps(0), 2, &[]), cond, True));
+            let case = format!("{checked:?} {before:?} {since:?}");
+            assert_eq!(run.schedule.len(), usize::from(!ends), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_weekend_change_drops_a_request_and_its_untils_state() {
+        let mut run = Run::new();
+        let id = run.add(until_condition(Some(false)));
+        let [cond] = run.condition_ids()[..] else {
+            panic!("one condition")
+        };
+        run.tick(with(laps(0), cond, ConditionState::False));
+        let mut weekend = new_epoch(laps(0), 2, &["cleared"]);
+        weekend.weekend = Some(WEEKEND + 1);
+        assert!(run.tick(with(weekend, cond, ConditionState::True)).cleared);
+        assert!(run.condition_ids().is_empty());
+        // A replace asked for in the weekend before doesn't bring it back
+        let now = run.last.clone();
+        let replace = Change::Replace(id, until_condition(Some(false)));
+        assert_eq!(run.schedule.apply(vec![replace], &now).missing, [id]);
+        assert_eq!(run.schedule.len(), 0);
     }
 
     #[test]
