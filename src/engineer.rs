@@ -41,7 +41,9 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use pit::PitTool;
-use tool::{ConditionId, Engineer as EngineerTool, Progress, SKILL, instructions};
+use tool::{
+    ConditionId, Engineer as EngineerTool, Progress, SKILL, instructions, row, session_end,
+};
 
 mod acknowledgement;
 mod pit;
@@ -2671,7 +2673,6 @@ async fn game_session(
     let conn = pool.get().await?;
     Ok(conn
         .run(move |conn| {
-            use rusqlite::OptionalExtension;
             // The session and its weekend in one snapshot: a clear between them would pair the
             // old weekend's session with the new one
             let _snapshot = conn.unchecked_transaction()?;
@@ -2689,24 +2690,21 @@ async fn game_session(
             // The active epoch's: a session just started has none until its first scoring, and
             // the epoch before's isn't the one being driven
             let epoch = bono_sim::sql::active_epoch(conn)?;
-            let session = conn
-                .query_row(
-                    "SELECT track, session_type, session_number, session_end_time FROM session \
-                     WHERE id >= ?1 ORDER BY id DESC LIMIT 1",
-                    [epoch.session_from],
-                    |row| {
-                        let session_type = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-                        let key = format!(
-                            "{}|{}|{}",
-                            row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                            session_type,
-                            row.get::<_, Option<i64>>(2)?.unwrap_or_default()
-                        );
-                        let scheduled = row.get::<_, Option<f64>>(3)?;
-                        Ok(GameSession::new(key, sim, &session_type, scheduled))
-                    },
-                )
-                .optional()?;
+            let session = row(
+                conn,
+                "SELECT track, session_type, session_number, phase, session_time, time_remaining, \
+                 session_end_time FROM session WHERE id >= ?1 ORDER BY id DESC LIMIT 1",
+                [epoch.session_from],
+            )?
+            .map(|s| {
+                let session_type = s.text("session_type").unwrap_or_default();
+                let key = format!(
+                    "{}|{session_type}|{}",
+                    s.text("track").unwrap_or_default(),
+                    s.i("session_number").unwrap_or_default()
+                );
+                GameSession::new(key, sim, session_type, session_end(&s))
+            });
             Ok::<_, rusqlite::Error>((weekend, session))
         })
         .await?)
@@ -6920,15 +6918,25 @@ mod tests {
             }
 
             // The race of the same weekend: another game session, the same conversation
-            let mut race = session("race", 1);
-            race.session_end_time = Some(5400.0).into();
-            recorder.push_scoring(race, Vec::new());
             let race = "Circuit de la Sarthe|race|1";
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while recorded.lock().unwrap().games.last().unwrap().key != race {
-                assert!(std::time::Instant::now() < deadline, "race not recorded");
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                state.follow_game_session(auto_session).await;
+            // On the grid the end time is the phase's: the type's default stands
+            for (phase, end, minutes) in [("before_start", 93.0, 120), ("green", 5400.0, 90)] {
+                let mut scoring = session("race", 1);
+                scoring.session_time = Some(0.0).into();
+                scoring.phase = Some(phase.to_owned()).into();
+                scoring.time_remaining = Some(6000.0).into();
+                scoring.session_end_time = Some(end).into();
+                recorder.push_scoring(scoring, Vec::new());
+                let told = |recorded: &Recorded| {
+                    let game = recorded.games.last().unwrap();
+                    (game.key.clone(), game.expected_minutes)
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while told(&recorded.lock().unwrap()) != (race.to_owned(), minutes) {
+                    assert!(std::time::Instant::now() < deadline, "{phase} not recorded");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    state.follow_game_session(auto_session).await;
+                }
             }
             assert_eq!(state.weekend, weekend);
             {

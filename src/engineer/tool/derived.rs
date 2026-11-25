@@ -5059,7 +5059,7 @@ fn race_need(
         // The flag falls when the leader crosses the line after the clock runs out, or a lap later
         // in a race with an extra lap; you then finish your lap
         let extra_lap = s.b("extra_lap");
-        let clock_end = s.f("session_end_time").unwrap_or(now + time_left);
+        let clock_end = session_end(s).unwrap_or(now + time_left);
         let lap_start = |car: Option<i64>| {
             let start = frame.get(&car?)?.f("lap_start_time")?;
             start.is_finite().then_some(start)
@@ -5388,7 +5388,7 @@ fn write_forecast(conn: &Connection, sc: &Scoring, now: Option<f64>) -> rusqlite
     let Some(kind) = s.text("session_type") else {
         return Ok(());
     };
-    let end = s.f("session_end_time").filter(|end| *end > 0.0);
+    let end = session_end(s).filter(|end| *end > 0.0);
     let mut kinds = vec![kind];
     if kind != "race" {
         kinds.push("race");
@@ -6133,6 +6133,47 @@ mod tests {
         // Before the clock's end, that lap's end is the flag: one more for us after this one
         let (need, _) = race_need(&sc, &at(960.0), 1, Some(1007.0), 0.92, Some(100.0));
         assert!((need.unwrap() - 1.08).abs() < 1e-9, "{need:?}");
+    }
+
+    #[test]
+    fn before_the_green_the_race_is_all_to_come() {
+        let conn = Connection::open_in_memory().unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO forecast (generation, session_time, session_type, session_fraction) \
+             VALUES (1, 0.0, 'race', 0.5)",
+        )
+        .unwrap();
+        let me = columns(&conn, "1 AS vehicle_id, 1 AS position");
+        // Laps of 100 s needed, and the minutes to the forecast halfway through, at 100 s
+        let at = |phase: &str, end: &str| {
+            let session = format!(
+                "'race' AS session_type, '{phase}' AS phase, 60.0 AS session_time, \
+                 6000.0 AS time_remaining, {end} AS session_end_time, 1 AS extra_lap"
+            );
+            let sc = Scoring {
+                session: Some(columns(&conn, &session)),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                cars: BTreeMap::from([(1, me.clone())]),
+                player: Some(me.clone()),
+            };
+            let frame = BTreeMap::from([(1, columns(&conn, "95.0 AS lap_start_time"))]);
+            let (need, _) = race_need(&sc, &frame, 1, Some(100.0), 0.0, Some(100.0));
+            conn.execute_batch("DELETE FROM forecast_now").unwrap();
+            write_forecast(&conn, &sc, Some(100.0)).unwrap();
+            let point = row(&conn, "SELECT * FROM forecast_now", [])
+                .unwrap()
+                .unwrap();
+            (need, point.f("minutes_from_now"))
+        };
+        // LMU's end time is the formation lap's, before this lap's start. The extra lap follows
+        // the clock's 60
+        assert_eq!(at("formation_lap", "93.0"), (Some(61.0), None));
+        assert_eq!(at("formation_lap", "NULL"), (Some(61.0), None));
+        // The race's once it's under way
+        assert_eq!(at("green", "6100.0"), (Some(61.0), Some(2950.0 / 60.0)));
     }
 
     #[test]

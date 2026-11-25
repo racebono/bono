@@ -426,7 +426,7 @@ pub use progress::*;
 
 /// A row by column name, like Python's `sqlite3.Row`: a missing column reads as NULL.
 #[derive(Clone)]
-struct Row {
+pub(super) struct Row {
     columns: Arc<HashMap<String, usize>>,
     values: Vec<Value>,
 }
@@ -444,7 +444,7 @@ impl Row {
         }
     }
 
-    fn i(&self, name: &str) -> Option<i64> {
+    pub(super) fn i(&self, name: &str) -> Option<i64> {
         match self.value(name)? {
             Value::Integer(n) => Some(*n),
             Value::Real(x) => Some(*x as i64),
@@ -460,7 +460,7 @@ impl Row {
     }
 
     /// A string that isn't empty.
-    fn text(&self, name: &str) -> Option<&str> {
+    pub(super) fn text(&self, name: &str) -> Option<&str> {
         self.s(name).filter(|text| !text.is_empty())
     }
 
@@ -510,7 +510,11 @@ fn rows(conn: &Connection, sql: &str, params: impl Params) -> rusqlite::Result<V
     .collect()
 }
 
-fn row(conn: &Connection, sql: &str, params: impl Params) -> rusqlite::Result<Option<Row>> {
+pub(super) fn row(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+) -> rusqlite::Result<Option<Row>> {
     Ok(rows(conn, sql, params)?.into_iter().next())
 }
 
@@ -888,6 +892,26 @@ const SKY: [&str; 7] = [
     "overcast with light rain",
 ];
 
+/// Whether a session, as its row says, has yet to go green.
+fn before_green(s: &Row) -> bool {
+    matches!(
+        s.text("phase"),
+        Some("before_start" | "reconnaissance" | "grid_walk" | "formation_lap" | "countdown")
+    )
+}
+
+/// When a session ends, in session time, if its row says. Until the green, LMU's end time is the
+/// end of the current phase (the countdown, the formation lap): one that isn't as far off as the
+/// time left says isn't the session's.
+pub(super) fn session_end(s: &Row) -> Option<f64> {
+    let end = s.f("session_end_time")?;
+    if !before_green(s) {
+        return Some(end);
+    }
+    let left = end - s.f("session_time")?;
+    ((left - s.f("time_remaining")?).abs() < 1.0).then_some(end)
+}
+
 impl Scoring {
     const SCAN: i64 = 4000;
     const MAX_ROWS: i64 = 60000;
@@ -1031,14 +1055,18 @@ impl Scoring {
         }
     }
 
-    /// Seconds left in the session, from the session end time (live) or the last snapshot.
+    /// Seconds left in the session, from the session end time (live) or the last snapshot. Before
+    /// the green, the snapshot's clock hasn't started (LMU): it holds.
     fn time_left(&self, now: Option<f64>) -> Option<f64> {
         let s = self.session.as_ref()?;
         let now = now?;
-        if let Some(end) = s.f("session_end_time") {
+        if let Some(end) = session_end(s) {
             return Some((end - now).max(0.0));
         }
         let (remaining, t) = (s.f("time_remaining")?, s.f("session_time")?);
+        if before_green(s) {
+            return Some(remaining.max(0.0));
+        }
         Some((remaining - (now - t)).max(0.0))
     }
 
@@ -1073,7 +1101,7 @@ impl Scoring {
             let finished = leader.is_some_and(|r| r.text("finish_status") == Some("finished"));
             let begun = leader
                 .and_then(|r| r.f("lap_start_time"))
-                .zip(s.f("session_end_time"))
+                .zip(session_end(s))
                 .is_some_and(|(start, end)| start >= end);
             let extra_lap = match (s.b("extra_lap") && !finished, begun) {
                 (true, true) => " (the leader is on the extra lap)",
@@ -1206,7 +1234,7 @@ impl Scoring {
         };
 
         let rows = Self::forecast(conn, kind)?;
-        let end = s.f("session_end_time").filter(|end| *end > 0.0);
+        let end = session_end(s).filter(|end| *end > 0.0);
         let mut parts = Vec::new();
         if !rows.is_empty() {
             let progress = end.zip(now).map(|(end, now)| now / end);
@@ -3014,6 +3042,69 @@ mod tests {
     }
 
     #[test]
+    fn the_time_left_before_the_green_is_the_sessions() {
+        let conn = Connection::open_in_memory().unwrap();
+        // The session's end, and the time left 10 s after its row at 40 s
+        let clock = |phase: &str, end: &str, remaining: &str| {
+            let session = row(
+                &conn,
+                &format!(
+                    "SELECT 'race' AS session_type, {phase} AS phase, 40.0 AS session_time, \
+                     {end} AS session_end_time, {remaining} AS time_remaining"
+                ),
+                [],
+            )
+            .unwrap()
+            .unwrap();
+            let end = session_end(&session);
+            let scoring = Scoring {
+                session: Some(session),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                cars: BTreeMap::new(),
+                player: None,
+            };
+            (end, scoring.time_left(Some(50.0)))
+        };
+        for phase in [
+            "'before_start'",
+            "'reconnaissance'",
+            "'grid_walk'",
+            "'formation_lap'",
+            "'countdown'",
+        ] {
+            // LMU: the phase's end, and a clock that hasn't started
+            assert_eq!(clock(phase, "93.0", "6000.0"), (None, Some(6000.0)));
+            assert_eq!(clock(phase, "NULL", "6000.0"), (None, Some(6000.0)));
+            assert_eq!(clock(phase, "93.0", "NULL"), (None, None));
+            // An end worked out from the time left (RaceRoom, iRacing) is the session's
+            assert_eq!(
+                clock(phase, "1840.0", "1800.0"),
+                (Some(1840.0), Some(1790.0))
+            );
+            assert_eq!(
+                clock(phase, "1840.0", "1799.95"),
+                (Some(1840.0), Some(1790.0))
+            );
+        }
+        for phase in [
+            "'green'",
+            "'full_course_yellow'",
+            "'stopped'",
+            "'over'",
+            "'paused'",
+            "NULL",
+        ] {
+            assert_eq!(
+                clock(phase, "6159.0", "6000.0"),
+                (Some(6159.0), Some(6109.0))
+            );
+            assert_eq!(clock(phase, "30.0", "-10.0"), (Some(30.0), Some(0.0)));
+            assert_eq!(clock(phase, "NULL", "6000.0"), (None, Some(5990.0)));
+        }
+    }
+
+    #[test]
     fn forecast_line_omits_passed_checkpoints() {
         use bono_sim::{sql::ForecastWriter, sys::bono_forecast_point};
 
@@ -3072,6 +3163,22 @@ mod tests {
         let unclocked = scoring.forecast_line(&conn, None).unwrap().unwrap();
         assert!(unclocked.contains("at the start: 0% rain, light clouds, 21 C"), "{unclocked}");
         assert!(unclocked.contains("at the end: 70% rain, overcast with drizzle, 20 C"), "{unclocked}");
+
+        // Nor before the green, when LMU's end time is the formation lap's.
+        let on_the_grid = Scoring {
+            session: row(
+                &conn,
+                "SELECT 'race' AS session_type, 'formation_lap' AS phase, 10.0 AS session_time, \
+                 6000.0 AS time_remaining, 93.0 AS session_end_time",
+                [],
+            )
+            .unwrap(),
+            ..scoring
+        };
+        assert_eq!(
+            on_the_grid.forecast_line(&conn, Some(40.0)).unwrap(),
+            Some(unclocked)
+        );
     }
 
     #[test]

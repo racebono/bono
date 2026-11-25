@@ -239,9 +239,9 @@ another race length, compare it with `laps_left`. Average use over `baseline_lap
 this lap.
 
 **`forecast_now`**, one row per forecast point: `session_type`, `is_current_session`,
-`session_fraction`, `minutes_from_now` (negative: passed; NULL for a session still to come),
-`part_of_session`, `sky`, `sky_text`, `rain_chance_pct`, `air_c`, `humidity_pct`, `wind_speed_kmh`,
-`wind_direction`.
+`session_fraction`, `minutes_from_now` (negative: passed; NULL for a session still to come
+or yet to go green), `part_of_session`, `sky`, `sky_text`, `rain_chance_pct`, `air_c`,
+`humidity_pct`, `wind_speed_kmh`, `wind_direction`.
 
 **`setup_now`**, one row per setting of the player's garage setup, as the game shows it: `name`,
 `value` (the game's display text, units and all); `step`, `min_step`, `max_step` (the top step) and
