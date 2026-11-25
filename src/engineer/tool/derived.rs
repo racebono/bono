@@ -5115,10 +5115,14 @@ fn race_need(
         let mut t_flag = now + time_left;
         match sc.order().first().copied() {
             Some(leader) if leader.i("vehicle_id") != Some(vehicle) => {
+                // With this car's own laps that far off its best (rain), the leader's last isn't a
+                // slow one
+                let best = me.and_then(|me| me.f("best_lap_time"));
                 let leader_lap = leader
                     .f("last_lap_time")
                     .filter(lap_ok)
-                    .or_else(|| leader.f("estimated_lap_time").filter(lap_ok))
+                    .filter(|_| best.is_some_and(|best| best > 0.0 && avg > best * SLOW_LAST_LAP))
+                    .or_else(|| lap_pace(leader))
                     .unwrap_or(avg);
                 let extra = match extra_lap && leader.text("finish_status") != Some("finished") {
                     true => leader_lap,
@@ -6359,6 +6363,49 @@ mod tests {
             assert!(
                 (need - expected).abs() < 1e-9,
                 "{session}, {start} to {now}: {need}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slow_last_lap_isnt_the_leaders_pace() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Laps needed half into one at 1765, with the clock ending at 1800 and the leader on a lap
+        // since 1705
+        let need = |leader: &str, best: f64, avg: f64| {
+            let me = columns(
+                &conn,
+                &format!("1 AS vehicle_id, 2 AS position, {best:?} AS best_lap_time"),
+            );
+            let leader = columns(&conn, &format!("2 AS vehicle_id, 1 AS position, {leader}"));
+            let session = "'race' AS session_type, 1800.0 AS session_end_time";
+            let sc = Scoring {
+                session: Some(columns(&conn, session)),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                cars: BTreeMap::from([(1, me.clone()), (2, leader)]),
+                player: Some(me),
+            };
+            let frame = BTreeMap::from([(2, columns(&conn, "1705.0 AS lap_start_time"))]);
+            let (need, _) = race_need(&sc, &frame, 1, Some(1765.0), 0.5, Some(avg));
+            need.unwrap()
+        };
+        let stopped = "160.0 AS last_lap_time, 100.0 AS best_lap_time";
+        let rain = "125.0 AS last_lap_time, 100.0 AS best_lap_time";
+        for (leader, best, avg, expected) in [
+            // The flag's due at 1805 all the same
+            (stopped, 100.0, 101.0, 0.5),
+            // Everyone's that slow: due at 1830, not at 1805
+            (rain, 100.0, 125.0, 1.5),
+            // Without a best lap of the leader's, the last is all there is: due at 1865
+            ("160.0 AS last_lap_time", 100.0, 101.0, 1.5),
+            // Nor any lap: at this car's pace
+            ("NULL AS last_lap_time", 100.0, 101.0, 0.5),
+        ] {
+            let need = need(leader, best, avg);
+            assert!(
+                (need - expected).abs() < 1e-9,
+                "{leader}, {best}, {avg}: {need}"
             );
         }
     }
