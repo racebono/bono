@@ -5000,8 +5000,12 @@ mod evals {
                             Streamed::Text(text) => {
                                 serde_json::json!({"kind": "text", "ms": ms, "text": text})
                             }
-                            Streamed::Tools(names) => {
+                            Streamed::Tools(calls) => {
+                                let names = calls.iter().map(|&(name, _)| name).collect::<Vec<_>>();
                                 serde_json::json!({"kind": "tools", "ms": ms, "names": names})
+                            }
+                            Streamed::Unanswered => {
+                                serde_json::json!({"kind": "unanswered", "ms": ms})
                             }
                         });
                     }).await;

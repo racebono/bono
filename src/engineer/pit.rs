@@ -45,6 +45,11 @@ pub enum PitInput {
 impl PitTool {
     pub const NAME: &'static str = "pit";
 
+    /// Whether a call with `input` only looks at the menu, changing nothing.
+    pub fn reads(input: &serde_json::Value) -> bool {
+        matches!(PitInput::deserialize(input), Ok(PitInput::Read))
+    }
+
     pub fn new(service: Arc<dyn PitService>) -> Self {
         Self {
             service,
