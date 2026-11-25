@@ -239,16 +239,23 @@ impl Conversation {
                 break;
             }
 
-            // The spoken text so far is all said before the tools run
-            let names = calls.iter().map(|call| call.name.as_str()).collect::<Vec<_>>();
-            sink.before_tools(&names);
-            let tools = &self.tools;
-            let mut results = join_all(calls.iter().map(|call| {
+            let inputs = (calls.iter())
                 // The arguments are JSON text, empty for none
-                let input = match call.arguments.trim() {
+                .map(|call| match call.arguments.trim() {
                     "" => Ok(serde_json::json!({})),
                     json => serde_json::from_str::<serde_json::Value>(json),
-                };
+                })
+                .collect::<Vec<_>>();
+            let called = (calls.iter().zip(&inputs))
+                .map(|(call, input)| {
+                    let input = input.as_ref().unwrap_or(&serde_json::Value::Null);
+                    (call.name.as_str(), input)
+                })
+                .collect::<Vec<_>>();
+            // The spoken text so far is all said before the tools run
+            sink.before_tools(&called);
+            let tools = &self.tools;
+            let mut results = join_all(calls.iter().zip(inputs).map(|(call, input)| {
                 let handled = input.map(|input| tools.handle(&call.name, &input));
                 let id = call.id.clone();
 
@@ -274,6 +281,7 @@ impl Conversation {
             if let (Some(last), false) = (results.last_mut(), questions.is_empty()) {
                 let content = last["content"].as_str().unwrap_or_default();
                 last["content"] = format!("{content}\n\n{}", steer_text(&questions)).into();
+                sink.unanswered();
             }
             self.body.messages.extend(results);
         }
@@ -1134,7 +1142,7 @@ mod tests {
             around_tools(&events),
             (
                 "Let me check.\n\n".into(),
-                vec!["lookup".to_owned()],
+                vec!["lookup {}".to_owned()],
                 "The gap is 1.2s.".into()
             )
         );
@@ -1256,7 +1264,14 @@ mod tests {
         let steer = Steer::default();
         let mut conversation = steered_conversation(&url, &steer, "And the rears?");
 
-        send_streaming(&mut conversation, "Tyres?").await.unwrap();
+        let (reply, events) = send_streaming_events(&mut conversation, "Tyres?").await;
+        reply.unwrap();
+        // It's told it took the question, once the tools ran
+        let called = vec!["steer {}".to_owned(), "lookup {}".to_owned()];
+        assert_eq!(
+            events,
+            [Err(called), Err(vec![]), Ok("Fronts fine, rears too.".to_owned())]
+        );
         let requests = requests.lock().unwrap();
         let messages = requests[1].1["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 5);

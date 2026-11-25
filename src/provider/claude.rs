@@ -566,6 +566,8 @@ impl Conversation {
                         calls.len(),
                         limits.max_bytes
                     );
+                    // The answer is written anew, without what came before the calls
+                    sink.unanswered();
                     self.body.messages.pop();
                     if let Some(blocks) = (self.body.messages.last_mut())
                         .and_then(|message| message.content.as_array_mut())
@@ -594,10 +596,10 @@ impl Conversation {
 
             // Only once the turn is known to be whole: a `tool_use` cut off at `max_tokens` can
             // still parse, with part of its input missing
-            let names = (calls.iter())
-                .map(|call| call["name"].as_str().unwrap_or_default())
+            let called = (calls.iter())
+                .map(|call| (call["name"].as_str().unwrap_or_default(), &call["input"]))
                 .collect::<Vec<_>>();
-            sink.before_tools(&names);
+            sink.before_tools(&called);
             let tools = &self.tools;
             let result_limit = self.history_limits.map(|limits| limits.max_bytes / 8);
             let tools_started = Instant::now();
@@ -643,6 +645,9 @@ impl Conversation {
                 .map(Steer::take)
                 .filter(|questions| !questions.is_empty())
                 .map(|questions| steer_text(&questions));
+            if steer.is_some() {
+                sink.unanswered();
+            }
             // Together, too: the request that carries them back (steer included) must still fit
             let note = self.result_note.clone();
             // No request is left after the one these results go back in: this round is the last
@@ -3178,9 +3183,11 @@ mod tests {
             message(
                 "tool_use",
                 Value::Array(
-                    (0..8)
-                        .map(|i| json!({"type": "tool_use", "id": format!("call{i}"),
-                            "name": "lookup", "input": {"what": "q".repeat(500)}}))
+                    std::iter::once(json!({"type": "text", "text": "Copy, checking."}))
+                        .chain((0..8).map(|i| {
+                            json!({"type": "tool_use", "id": format!("call{i}"),
+                                "name": "lookup", "input": {"what": "q".repeat(500)}})
+                        }))
                         .collect(),
                 ),
             ),
@@ -3202,7 +3209,13 @@ mod tests {
         let mut conversation = builder.build(reqwest::Client::new()).unwrap();
         let note = "[Reply in Spanish.]";
         conversation.set_tool_result_note(Some(note.into()));
-        assert_eq!(send(&mut conversation, "Gap?").await.unwrap().text, "Answer");
+        let (reply, events) = send_streaming_events(&mut conversation, "Gap?").await;
+        assert_eq!(reply.unwrap().text, "Copy, checking.\n\nAnswer");
+        // What came before the calls doesn't answer, and no tools are told to be next
+        assert_eq!(
+            around_tools(&events),
+            ("Copy, checking.\n\n".into(), vec![], "Answer".into())
+        );
         // Not even their results' frames would fit: the calls don't run, and the request goes
         // again, told there's no room, with no tools
         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -3501,7 +3514,7 @@ mod tests {
             around_tools(&events),
             (
                 "Checking the gap.\n\n".into(),
-                vec!["lookup".to_owned()],
+                vec!["lookup {}".to_owned()],
                 "You are 2.1s ahead.".into()
             )
         );
@@ -4030,7 +4043,14 @@ mod tests {
         let note = "[Reply in English, the pilot's language.]";
         conversation.set_tool_result_note(Some(note.into()));
 
-        send(&mut conversation, "Tyre temps?").await.unwrap();
+        let (reply, events) = send_streaming_events(&mut conversation, "Tyre temps?").await;
+        reply.unwrap();
+        // It's told it took the question, once the tools ran
+        let called = vec!["steer {}".to_owned()];
+        assert_eq!(
+            events,
+            [Err(called), Err(vec![]), Ok("Fronts fine, rears too.".to_owned())]
+        );
         let expected = json!([
             {"type": "tool_result", "tool_use_id": "t1", "content": "Fronts 80°C.", "is_error": false},
             {"type": "text", "text": steer_text(&["And the rears?".into()])},

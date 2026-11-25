@@ -1584,13 +1584,17 @@ impl Engineer {
                             timeline.first_text();
                             acknowledgement.text(text)
                         }
-                        // Not a query: a `schedule` or `pit` call is confirmed once made, and
-                        // needs no acknowledgement first (see the skill)
-                        Streamed::Tools(names) => {
-                            let queried = (names.iter())
-                                .any(|&name| name != ScheduleTool::NAME && name != PitTool::NAME);
+                        // Not a query: a `schedule` call or a `pit` change is confirmed once
+                        // made, and needs no acknowledgement first (see the skill)
+                        Streamed::Tools(calls) => {
+                            let queried = calls.iter().any(|&(name, input)| match name {
+                                ScheduleTool::NAME => false,
+                                PitTool::NAME => PitTool::reads(input),
+                                _ => true,
+                            });
                             acknowledgement.tools(queried)
                         }
+                        Streamed::Unanswered => acknowledgement.tools(true),
                     }
                 };
                 say(text);
@@ -4126,6 +4130,10 @@ mod tests {
         Write(&'static str),
         /// It's about to run these tools, and carries on
         Tools(&'static [&'static str]),
+        /// It's about to run the `pit` tool with this action, and carries on
+        Pit(&'static str),
+        /// It's asked again without the calls it made, and carries on
+        Unanswered,
         /// It replies without looking at them
         Reply,
         /// It replies with this text
@@ -4175,6 +4183,9 @@ mod tests {
                         }
                         Some(Act::TakeSteer) => {
                             let taken = self.steer.as_ref().map(Steer::take).unwrap_or_default();
+                            if !taken.is_empty() {
+                                on_event(Streamed::Unanswered);
+                            }
                             self.asked.lock().unwrap().steered.push(taken);
                         }
                         Some(Act::Schedule(input)) => {
@@ -4183,7 +4194,17 @@ mod tests {
                             self.asked.lock().unwrap().calls.push(result);
                         }
                         Some(Act::Write(text)) => on_event(Streamed::Text(text)),
-                        Some(Act::Tools(names)) => on_event(Streamed::Tools(names)),
+                        Some(Act::Tools(names)) => {
+                            let input = serde_json::json!({});
+                            let calls =
+                                names.iter().map(|&name| (name, &input)).collect::<Vec<_>>();
+                            on_event(Streamed::Tools(&calls));
+                        }
+                        Some(Act::Pit(action)) => {
+                            let input = serde_json::json!({"action": action});
+                            on_event(Streamed::Tools(&[(PitTool::NAME, &input)]));
+                        }
+                        Some(Act::Unanswered) => on_event(Streamed::Unanswered),
                         Some(Act::Reply) => break (StopReason::EndTurn, "Copy.".into()),
                         Some(Act::Say(text)) => break (StopReason::EndTurn, text),
                         Some(Act::End(stop, text)) => break (stop, text.into()),
@@ -6413,22 +6434,29 @@ mod tests {
     #[test]
     fn keeps_an_answer_written_before_a_schedule_or_pit_call() {
         // What came before tools that only act answered; before any query, it acknowledged
-        let groups: [(&'static [&'static str], &str); 4] = [
-            (&[ScheduleTool::NAME], "Copiado, lo miro.\nDelanteros bien.\nHecho."),
-            (&[PitTool::NAME], "Copiado, lo miro.\nDelanteros bien.\nHecho."),
-            (&[PitTool::NAME, ScheduleTool::NAME], "Copiado, lo miro.\nDelanteros bien.\nHecho."),
-            (&[ScheduleTool::NAME, EngineerTool::NAME], "Copiado, lo miro.\nHecho."),
+        const ANSWERED: &str = "Copiado, lo miro.\nDelanteros bien.\nHecho.";
+        const ACKNOWLEDGED: &str = "Copiado, lo miro.\nHecho.";
+        let groups = [
+            (Act::Tools(&[ScheduleTool::NAME]), ANSWERED),
+            (Act::Pit("change"), ANSWERED),
+            (Act::Pit("request_stop"), ANSWERED),
+            (Act::Tools(&[PitTool::NAME, ScheduleTool::NAME]), ANSWERED),
+            (Act::Tools(&[ScheduleTool::NAME, EngineerTool::NAME]), ACKNOWLEDGED),
+            // Only looks at the menu
+            (Act::Pit("read"), ACKNOWLEDGED),
+            // Its calls didn't run, and it's asked again
+            (Act::Unanswered, ACKNOWLEDGED),
         ];
-        for (tools, heard) in groups {
+        for (i, (tools, heard)) in groups.into_iter().enumerate() {
             let mut scripted = acknowledging_immediately();
             scripted.hear_ago("¿Delanteros? Y avísame al final de la vuelta.", Duration::ZERO);
             until_acknowledged(&mut scripted);
-            let acts = [Act::Write("Delanteros bien.\n"), Act::Tools(tools), Act::Write("Hecho.")];
+            let acts = [Act::Write("Delanteros bien.\n"), tools, Act::Write("Hecho.")];
             for act in acts {
                 scripted.acts.send(act).unwrap();
             }
             scripted.finish(Act::End(StopReason::EndTurn, "Delanteros bien.\n\nHecho."));
-            assert_eq!(scripted.answer().unwrap().text, heard, "{tools:?}");
+            assert_eq!(scripted.answer().unwrap().text, heard, "group {i}");
         }
     }
 
@@ -6467,7 +6495,17 @@ mod tests {
             (vec![ACTS], false),
             (vec![QUERY, Act::Write("Todos bien.\n"), ACTS], false),
             (vec![QUERY, Act::Write("Delanteros bien.\n"), QUERY], true),
+            (vec![Act::Pit("change")], false),
+            // It only looked at the menu
+            (vec![Act::Pit("read")], true),
+            (vec![Act::Pit("read"), Act::Write("Todos bien.")], false),
+            // Its calls didn't run, and it was asked again
+            (vec![Act::Unanswered], true),
+            (vec![Act::Unanswered, Act::Write("Todos bien.")], false),
             // A question joined it
+            (vec![ACTS, Act::TakeSteer], true),
+            (vec![ACTS, Act::TakeSteer, ACTS], true),
+            (vec![ACTS, Act::TakeSteer, Act::Write("Todos bien.")], false),
             (vec![QUERY, Act::TakeSteer], true),
             (vec![QUERY, Act::TakeSteer, Act::Write("Todos bien.")], false),
         ];

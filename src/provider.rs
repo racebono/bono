@@ -60,9 +60,13 @@ pub async fn models(
 pub enum Streamed<'a> {
     /// More of the reply's text
     Text(&'a str),
-    /// The model's client tools are about to run, those with these names: everything it wrote
-    /// before them was handed out
-    Tools(&'a [&'a str]),
+    /// The model's client tools are about to run, called by these names with these inputs (null
+    /// when not valid JSON): everything it wrote before them was handed out
+    Tools(&'a [(&'a str, &'a serde_json::Value)]),
+    /// What the model wrote so far doesn't answer: it's about to read more of the pilot's
+    /// questions (see [`Model::set_steer`]), or to be asked again without the calls it just made,
+    /// which don't run
+    Unanswered,
 }
 
 /// A conversation with a language model.
