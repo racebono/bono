@@ -354,11 +354,21 @@ FROM corner_passes WHERE vehicle_id = :P AND turn_index = :TURN_INDEX
   AND brake_m_before_apex IS NOT NULL AND min_speed_kmh IS NOT NULL AND exit_speed_kmh IS NOT NULL
 ORDER BY lap_invalid, total_s LIMIT 1;
 -- a rival's pace against ours: the same recent laps of both, and who drove each
-SELECT d.name, s.vehicle_id, s.lap, s.time_s, s.gap_ahead_end_s FROM lap_stats s JOIN cars_now c USING (vehicle_id)
+SELECT d.name, s.vehicle_id, s.lap, s.time_s FROM lap_stats s JOIN cars_now c USING (vehicle_id)
 LEFT JOIN stints t USING (stint_id) LEFT JOIN drivers_now d ON d.driver_id = t.driver_id
 WHERE s.green = 1 AND s.invalid = 0
   AND (c.is_player = 1 OR s.vehicle_id IN (SELECT vehicle_id FROM drivers_now WHERE name LIKE '%Name%'))
 ORDER BY s.lap DESC LIMIT 10;
+-- "am I catching them?": the race gap to one car (:RIVAL, its vehicle_id) at the end of each recent lap, positive when
+-- it's ahead of the player. Not gap_ahead_end_s or gap_behind_end_s: those are to whichever car was next to the row's car
+-- in the standings, so to different cars from lap to lap. A change over a lap not green for both (a stop, a yellow)
+-- isn't pace. No rows: a lap or more apart, no lap by both lately, or not a race
+SELECT m.lap, m.start_s + m.time_s - r.start_s - r.time_s AS gap_to_player_s, m.green, m.pit,
+       r.green AS rival_green, r.pit AS rival_pit
+FROM lap_stats m JOIN lap_stats r ON r.lap = m.lap AND r.vehicle_id = :RIVAL
+WHERE m.vehicle_id = :P AND (SELECT session_type FROM race_state) = 'race'
+  AND m.lap > (SELECT MAX(lap) FROM lap_stats WHERE vehicle_id = :P) - 6
+  AND ABS(m.start_s + m.time_s - r.start_s - r.time_s) < m.time_s ORDER BY m.lap DESC;
 -- the last 20 seconds around an incident, five readings a second (pass `limit`: 200)
 SELECT CAST(session_time * 5 AS INT) / 5.0 AS t, MIN(lap_distance) AS m, AVG(speed) AS speed, AVG(throttle) AS throttle,
        AVG(brake) AS brake, AVG(steering) AS steering, AVG(yaw_rate) AS yaw, AVG(velocity_lateral) AS slide
