@@ -115,13 +115,15 @@ impl Recorder {
         let session = lock(&self.shared.session).clone();
         // The same session carries on: only the writer failed. What's known of it stays (the
         // player, where the timeline is, a replay playing), and so does what was waiting to be
-        // done (a clear, the epochs started)
+        // done (a clear, the epochs started), and the app's clear requests seen: one made since
+        // is still to be seen
         let queue = {
             let old = lock(&self.shared.queue);
             Queue {
                 epoch: old.epoch,
                 boundaries: old.boundaries.clone(),
                 clear: old.clear,
+                clear_requests: old.clear_requests,
                 ..Queue::default()
             }
         };
@@ -172,6 +174,7 @@ impl Recorder {
                 Queue {
                     epoch,
                     boundaries: vec![(epoch, EpochReason::Start)],
+                    clear_requests: settings.clear.unwrap_or(0),
                     ..Queue::default()
                 }
             }
@@ -196,9 +199,10 @@ impl Recorder {
                     database: dir.join(DATABASE),
                     left_over,
                     settings_path: dir.join(SETTINGS),
-                    clear_requests: settings.clear,
                     settings_modified: None,
-                    next_settings_check: Instant::now() + SETTINGS_CHECK,
+                    // Before anything is written: a clear the app asked for while the writer was
+                    // down comes first
+                    next_settings_check: Instant::now(),
                     forecast,
                 };
                 move || {
@@ -564,6 +568,8 @@ struct Queue {
     setup: Option<(i64, Setup, Pushed, usize)>,
     /// `clear` was called: the writer deletes what was recorded
     clear: bool,
+    /// The app's last clear request seen in settings.json
+    clear_requests: i64,
 }
 
 impl Queue {
@@ -695,8 +701,8 @@ impl Tracking {
 /// What the app asks of the recorder, in settings.json.
 struct Settings {
     opponent_frequency: u32,
-    /// The app adds one to this to have the recorded data cleared
-    clear: i64,
+    /// The app adds one to this to have the recorded data cleared. `None` if the file can't be read
+    clear: Option<i64>,
 }
 
 impl Settings {
@@ -710,7 +716,7 @@ impl Settings {
         Self {
             opponent_frequency: field("opponent_frequency")
                 .map_or(DEFAULT_OPPONENT_FREQUENCY, |n| n.clamp(1, 1000) as u32),
-            clear: field("clear").unwrap_or(0),
+            clear: json.as_ref().map(|_| field("clear").unwrap_or(0)),
         }
     }
 }
@@ -721,8 +727,6 @@ struct Writer {
     /// The database is an earlier run's that couldn't be deleted: it's emptied first
     left_over: bool,
     settings_path: PathBuf,
-    /// The app's last clear request seen in settings.json
-    clear_requests: i64,
     settings_modified: Option<SystemTime>,
     next_settings_check: Instant,
     forecast: Option<ForecastSource>,
@@ -944,13 +948,19 @@ impl Writer {
         if self.settings_modified == Some(modified) {
             return false;
         }
-        self.settings_modified = Some(modified);
 
         let settings = Settings::read(&self.settings_path);
         shared
             .opponent_frequency
             .store(settings.opponent_frequency, Ordering::Relaxed);
-        return std::mem::replace(&mut self.clear_requests, settings.clear) != settings.clear;
+        // Unreadable, it says nothing about clears: read again at the next look
+        let Some(clear) = settings.clear else {
+            return false;
+        };
+        self.settings_modified = Some(modified);
+        let seen = std::mem::replace(&mut lock(&shared.queue).clear_requests, clear);
+        // A file written anew, without a count, asks for nothing
+        return clear != seen && clear != 0;
     }
 }
 
@@ -1969,6 +1979,110 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(recorder);
+    }
+
+    /// As if the writer had failed.
+    fn fail(recorder: &mut Recorder) {
+        recorder.shared.stop.store(true, Ordering::Relaxed);
+        recorder.shared.wake.notify_one();
+        recorder.thread.take().unwrap().join().unwrap();
+        recorder.shared.failed.store(true, Ordering::Relaxed);
+    }
+
+    fn wait_for_standings(dir: &Path, n: i64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rows_in(dir, "standings") != n {
+            assert!(Instant::now() < deadline, "never had {n} standings");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The app asking to clear the data while the writer is down, as the pilot might with the disk
+    /// full, is seen by the restarted writer. Once, also if it fails to do it at first.
+    #[test]
+    fn a_clear_the_app_asks_for_while_the_writer_is_down_happens_after_its_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SETTINGS), r#"{"clear": 1}"#).unwrap();
+        let mut recorder = Recorder::new(dir.path(), None).unwrap();
+        recorder.push_scoring(bono_session_info::default(), vec![standing(1, true, 0.0)]);
+        wait_for_standings(dir.path(), 1);
+        let before = recorder.epoch();
+        fail(&mut recorder);
+        fs::write(dir.path().join(SETTINGS), r#"{"clear": 2}"#).unwrap();
+
+        // Another connection holds the write lock past the writer's wait: its clear fails
+        let blocker = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        recorder.restart(None).unwrap();
+        recorder.push_scoring(bono_session_info::default(), vec![standing(2, true, 0.0)]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !recorder.failed() {
+            assert!(Instant::now() < deadline, "the clear didn't fail");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
+
+        recorder.restart(None).unwrap();
+        wait_for_standings(dir.path(), 0);
+        let after = recorder.epoch();
+        assert!(after > before);
+        // Settings looked at again, with the same request in them
+        fs::write(
+            dir.path().join(SETTINGS),
+            r#"{"clear": 2, "opponent_frequency": 7}"#,
+        )
+        .unwrap();
+        while recorder.shared.opponent_frequency.load(Ordering::Relaxed) != 7 {
+            assert!(Instant::now() < deadline, "settings never looked at");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        recorder.push_scoring(bono_session_info::default(), vec![standing(3, true, 0.0)]);
+        drop(recorder);
+
+        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        assert_eq!(reasons(&conn), ["cleared"]);
+        assert_eq!(sql::active_epoch(&conn).unwrap().id, Some(after));
+        assert_eq!(rows_in(dir.path(), "standings"), 1);
+    }
+
+    /// A restart with settings.json unreadable, missing or without a count isn't a clear request,
+    /// nor is finding the same count again after.
+    #[test]
+    fn a_restart_without_settings_does_not_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join(SETTINGS);
+        fs::write(&settings, r#"{"clear": 3}"#).unwrap();
+        let mut recorder = Recorder::new(dir.path(), None).unwrap();
+        let push = |recorder: &Recorder, vehicle: i64| {
+            recorder.push_scoring(
+                bono_session_info::default(),
+                vec![standing(vehicle, true, 0.0)],
+            );
+            wait_for_standings(dir.path(), vehicle);
+        };
+        push(&recorder, 1);
+
+        // Each restarted writer looks at the settings before it writes
+        for (vehicle, contents) in [
+            (2, Some("{")),
+            (3, Some(r#"{"clear": 3}"#)),
+            (4, None),
+            (5, Some(r#"{"clear": 3}"#)),
+            (6, Some("{}")),
+        ] {
+            fail(&mut recorder);
+            match contents {
+                Some(contents) => fs::write(&settings, contents).unwrap(),
+                None => fs::remove_file(&settings).unwrap(),
+            }
+            recorder.restart(None).unwrap();
+            push(&recorder, vehicle);
+        }
+
+        // The app counts from the start again
+        fs::write(&settings, r#"{"clear": 1}"#).unwrap();
+        wait_for_standings(dir.path(), 0);
     }
 
     #[test]
