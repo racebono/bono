@@ -1793,12 +1793,23 @@ fn fit_shift(apexes: &[f64], corners: &[f64], length: f64) -> Option<(f64, usize
     (shift.abs() >= SHIFT_MIN).then_some((shift, lined_up.len()))
 }
 
+/// A sector end this near the line is at it (a fraction of the lap): descriptions can be rounded
+/// to three decimals.
+const AT_LINE: f64 = 0.001;
+
 /// Moves every position in the description (fractions of the lap) by `fraction`, round the line.
+/// A sector that ends at the line is left there: wherever the description measures from, the
+/// simulator's lap ends at its own line.
 fn shift_track(track: &mut Json, fraction: f64) {
     let shift = |value: &mut Json| {
         if let Some(x) = value.as_f64() {
             *value = (x + fraction).rem_euclid(1.0).into();
         }
+    };
+    let at_line = |value: &Json| {
+        value
+            .as_f64()
+            .is_some_and(|x| (x - x.round()).abs() < AT_LINE)
     };
 
     for key in ["pitentry", "pitexit"] {
@@ -1810,7 +1821,9 @@ fn shift_track(track: &mut Json, fraction: f64) {
         if let Some(Json::Array(parts)) = track.get_mut(list) {
             for part in parts {
                 for key in ["start", "marker", "end"] {
-                    if let Some(value) = part.get_mut(key) {
+                    if let Some(value) = part.get_mut(key)
+                        && !(list == "sector" && at_line(value))
+                    {
                         shift(value);
                     }
                 }
@@ -4622,6 +4635,33 @@ mod tests {
         assert_eq!(track["turn"][0]["name"], "Last");
         close(&track["straight"][0]["end"], 0.33);
         close(&track["sector"][0]["marker"], 0.53);
+    }
+
+    #[test]
+    fn a_sector_that_ends_at_the_line_isnt_shifted() {
+        for fraction in [0.03, -0.03] {
+            let mut track = serde_json::json!({
+                "straight": [{"start": 0.9, "end": 1.0}],
+                "sector": [
+                    {"marker": 0.3}, {"marker": 0.989}, {"marker": 1}, {"marker": 1.0},
+                    {"marker": 0.9996}, {"marker": 1.0004}, {"marker": 0.0}, {"marker": 0.0004},
+                ],
+            });
+            shift_track(&mut track, fraction);
+            let ends = track["sector"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["marker"].as_f64().unwrap())
+                .collect::<Vec<_>>();
+            let shifted = |x: f64| (x + fraction).rem_euclid(1.0);
+            assert_eq!(
+                ends,
+                [shifted(0.3), shifted(0.989), 1.0, 1.0, 0.9996, 1.0004, 0.0, 0.0004]
+            );
+            // The rest of the track goes on past the line
+            assert_eq!(track["straight"][0]["end"].as_f64(), Some(shifted(1.0)));
+        }
     }
 
     #[test]
