@@ -8401,6 +8401,42 @@ mod tests {
         assert_eq!(laps, [7, 6, 3]);
     }
 
+    #[test]
+    fn the_incident_query_holds_its_20_seconds_with_the_biggest_field() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        // The player's rows of 30 s of 62 cars, every update of each recorded, 100 a second: the
+        // ids between them are the other cars'
+        conn.execute_batch(
+            "WITH RECURSIVE update_number(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM update_number WHERE n < 3000)
+             INSERT INTO telemetry (id, vehicle_id, session_time) SELECT n * 62, 1, n / 100.0 FROM update_number;
+             INSERT INTO race_state (session_first_id, latest_telemetry_id, session_time_s) VALUES (1, 186000, 30.0);",
+        )
+        .unwrap();
+        let sql = SKILL
+            .split_once("```sql")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+            .split(';')
+            .find(|sql| sql.contains("latest_telemetry_id"))
+            .unwrap()
+            .replace(":P", "1");
+        let times = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |r| r.get::<_, f64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(times.first(), Some(&10.0));
+        assert_eq!(times.last(), Some(&30.0));
+        assert_eq!(times.len(), 101);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lap_end_gap_of_zero_is_to_no_car() {
         let (dir, original) = race();
