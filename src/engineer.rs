@@ -673,7 +673,7 @@ struct SessionState {
     /// [`EngineerTool::question_with_snapshot`]): None until it's shown them
     setup_outline: Option<u64>,
     /// The names the turn being answered offers, kept as shown once the turn is (see
-    /// [`SessionState::keep_outline`])
+    /// [`SessionState::keep`])
     outline_offered: Option<u64>,
     /// The conversation's [`Model::forgotten`] as last seen
     forgotten: u64,
@@ -1610,7 +1610,7 @@ impl Engineer {
                 if reply.is_ok() {
                     timeline.answered();
                 }
-                state.keep_outline(&reply);
+                state.keep(&reply);
                 let changes = state.schedule_tool.take();
                 reply.map(|reply| (reply, changes))
             };
@@ -1701,7 +1701,7 @@ impl Engineer {
             // Not the pilot's turn: a question asked meanwhile drops it rather than steering it
             state.conversation.set_steer(None);
             let reply = state.conversation.send(message).await;
-            state.keep_outline(&reply);
+            state.keep(&reply);
             let changes = state.schedule_tool.take();
             reply.map(|reply| (reply, changes))
         });
@@ -2436,6 +2436,16 @@ fn dropped_note(id: RequestId) -> String {
     )
 }
 
+/// What the model is told when the pit `changes` it made stand, but the conversation lost the
+/// replies it made them for (they failed, were refused or were dropped).
+fn lost_pit_note(changes: &[String]) -> String {
+    format!(
+        "[A reply of yours was lost before it finished, but what you did with the `pit` tool for \
+         it stands: {}. PIT MENU NOW has what's set.]",
+        changes.join("; ")
+    )
+}
+
 /// How much of an unheard answer the note about it quotes, in characters.
 const UNHEARD_QUOTE: usize = 80;
 
@@ -2555,7 +2565,7 @@ impl SessionState {
         // Only those about this conversation as it is now: one that's started over, here or
         // since a note was made, never had what it's about
         let starts = self.starts.load(atomic::Ordering::Relaxed);
-        let notes: String = (briefing.notes.iter())
+        let mut notes: String = (briefing.notes.iter())
             .filter(|note| {
                 !started_over
                     && note.conversation.as_ref().is_some_and(|conversation| {
@@ -2565,6 +2575,12 @@ impl SessionState {
             })
             .map(|note| format!("\n\n{}", note.text))
             .collect();
+        if let Some(pit_tool) = &self.pit_tool {
+            let lost = pit_tool.begin(started_over);
+            if !lost.is_empty() {
+                notes.push_str(&format!("\n\n{}", lost_pit_note(&lost)));
+            }
+        }
         // The setup's names, unless this conversation still has them
         self.notice_forgotten();
         let mut shown = self.setup_outline;
@@ -2592,14 +2608,18 @@ impl SessionState {
         }
     }
 
-    /// The names the turn offered are in the conversation once it keeps the turn: one that failed
-    /// or was refused shows them again next time (a stopped one never gets here).
-    fn keep_outline(&mut self, reply: &anyhow::Result<Reply>) {
+    /// The names the turn offered are in the conversation once it keeps the turn, and so are the
+    /// pit changes it made or was told: after one that failed or was refused, they're shown and
+    /// told next time (a stopped one never gets here).
+    fn keep(&mut self, reply: &anyhow::Result<Reply>) {
         if reply
             .as_ref()
             .is_ok_and(|reply| reply.stop != StopReason::Refusal)
         {
             self.setup_outline = self.outline_offered;
+            if let Some(pit_tool) = &self.pit_tool {
+                pit_tool.keep();
+            }
         }
     }
 
@@ -5075,6 +5095,95 @@ mod tests {
             "{question}"
         );
         scripted.finish(Act::Reply);
+    }
+
+    /// A game that only takes pit stop requests.
+    struct StopRequests;
+
+    impl PitService for StopRequests {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            anyhow::bail!("no menu")
+        }
+
+        fn write(&self, _: &PitMenu, _: &crate::sim::pit::Resolved) -> anyhow::Result<()> {
+            anyhow::bail!("no menu")
+        }
+
+        fn request_stop(&self, _: bool) -> anyhow::Result<crate::sim::pit::StopOutcome> {
+            Ok(crate::sim::pit::StopOutcome::Requested)
+        }
+    }
+
+    impl Scripted {
+        /// Gives the conversation a `pit` tool, returned for the test to call as the running
+        /// turn would.
+        fn with_pit_tool(&mut self) -> PitTool {
+            let pit_tool = PitTool::new(Arc::new(StopRequests));
+            let state = self.engineer.session.as_ref().unwrap().state.clone();
+            state.blocking_lock().pit_tool = Some(pit_tool.clone());
+            pit_tool
+        }
+
+        fn request_stop(&self, pit_tool: &PitTool) {
+            use crate::provider::ToolHandler as _;
+            let call = pit_tool.handle(pit::PitInput::RequestStop);
+            self.runtime.block_on(call).unwrap();
+        }
+
+        /// Asks `question`, and returns the message the model gets.
+        fn message(&mut self, question: &str) -> String {
+            let turns = self.questions().len();
+            self.ask(question);
+            self.until("asked", |s| s.questions().len() > turns);
+            self.questions()[turns].clone()
+        }
+    }
+
+    #[test]
+    fn a_lost_turns_pit_change_is_told_next() {
+        let note = lost_pit_note(&["requested a pit stop".to_owned()]);
+        for lost in [Act::Fail, Act::Refuse] {
+            let mut scripted = Scripted::recorded();
+            let pit_tool = scripted.with_pit_tool();
+            // Only the snapshots asked for from here on
+            scripted.tick();
+            assert!(!scripted.message("Box this lap.").contains(&note));
+            scripted.request_stop(&pit_tool);
+            scripted.finish(lost);
+            // Told again if the turn it was told in is lost too, and then known
+            assert!(scripted.message("Did you?").contains(&note));
+            scripted.finish(Act::Fail);
+            assert!(scripted.message("Did you?").contains(&note));
+            scripted.finish(Act::Reply);
+            assert!(!scripted.message("Box this lap.").contains(&note));
+            // A kept turn's own is known, cut off or not
+            scripted.request_stop(&pit_tool);
+            scripted.finish(Act::End(StopReason::MaxTokens, "Box"));
+            assert!(!scripted.message("Box this lap.").contains(&note));
+            // A conversation started over for a new weekend never made it
+            scripted.request_stop(&pit_tool);
+            scripted.finish(Act::Fail);
+            scripted.new_weekend();
+            assert!(!scripted.message("Anything else?").contains(&note));
+        }
+    }
+
+    #[test]
+    fn a_dropped_scheduled_turns_pit_change_is_told_next() {
+        let note = lost_pit_note(&["requested a pit stop".to_owned()]);
+        let mut scripted = Scripted::recorded();
+        let pit_tool = scripted.with_pit_tool();
+        scripted.scheduled_running();
+        scripted.request_stop(&pit_tool);
+        assert!(scripted.message("How are the tyres?").contains(&note));
+        // The scheduled turn runs again: known by then
+        let turns = scripted.questions().len();
+        scripted.finish(Act::Reply);
+        assert!(!scripted.scheduled_asked(turns).contains(&note));
+        // It fails with a change of its own
+        scripted.request_stop(&pit_tool);
+        scripted.finish_scheduled(Act::Fail);
+        assert!(scripted.message("How are the tyres?").contains(&note));
     }
 
     #[test]
