@@ -598,7 +598,9 @@ impl ProviderTopbar {
         option.efforts.clone()
     }
 
-    /// Asks for the provider's models again if it's another provider, or another address.
+    /// Asks for the provider's models again if it's another provider, or another address. With
+    /// Bono Cloud's, whether it may be used is asked again too if it couldn't be: access may have
+    /// been granted since, which its models would say but the old answer wouldn't.
     fn refetch(&mut self, model: &ModelConfig) {
         let host = location(model, self.account.as_ref());
         let stale = self
@@ -606,6 +608,13 @@ impl ProviderTopbar {
             .as_ref()
             .is_none_or(|models| models.provider != *model.provider() || models.host != host);
         if stale {
+            // One still being asked is as recent as the models
+            let no_access = self.cloud.as_ref().is_some_and(|cloud| {
+                matches!(cloud.authorized, MaybeDone::Done(Ok(false) | Err(_)))
+            });
+            if *model.provider() == ModelProvider::BonoCloud && no_access {
+                self.cloud = None;
+            }
             self.fetch(model.clone());
         }
     }
@@ -734,7 +743,11 @@ impl ProviderTopbar {
             if let Some(cloud) = &mut self.cloud {
                 cloud.authorized = MaybeDone::Done(Ok(false));
             }
-            self.models = None;
+            // Not asked again either, which would check access again (see [`Self::refetch`])
+            if let Some(models) = &mut self.models {
+                let unavailable = t!("provider.bono_cloud_unavailable");
+                models.list = MaybeDone::Done(Err(anyhow::anyhow!(unavailable)));
+            }
             self.allowance = None;
             return;
         }
@@ -954,7 +967,125 @@ fn tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::tests::signed_in;
+    use reqwest::Url;
     use serde_json::json;
+
+    /// Never runs what's asked on it: nothing is sent, and it stays a [`MaybeDone::Task`].
+    fn idle_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    /// A signed-in pilot's tab, whose access and models were asked already.
+    fn asked(authorized: anyhow::Result<bool>, models: ModelProvider) -> ProviderTopbar {
+        let account = signed_in(Url::parse("http://127.0.0.1:1").unwrap(), "access-1");
+        let mut topbar = ProviderTopbar::new(&reqwest::Client::new(), Some(&account));
+        topbar.cloud = Some(CloudAccess {
+            user: user(&account),
+            authorized: MaybeDone::Done(authorized),
+        });
+        let model = picked(models);
+        topbar.models = Some(Models {
+            provider: models,
+            host: location(&model, Some(&account)),
+            list: MaybeDone::Done(Ok(Vec::new())),
+        });
+        topbar
+    }
+
+    fn user(account: &Account) -> String {
+        let Status::SignedIn(user) = account.status() else {
+            unreachable!()
+        };
+        user.id
+    }
+
+    fn picked(provider: ModelProvider) -> ModelConfig {
+        let mut model = ModelConfig::default();
+        model.set_provider(provider);
+        model
+    }
+
+    fn being_asked(topbar: &ProviderTopbar) -> bool {
+        let cloud = topbar.cloud.as_ref().unwrap();
+        matches!(cloud.authorized, MaybeDone::Task(_))
+    }
+
+    #[test]
+    fn no_access_is_checked_again_with_bono_clouds_models() {
+        let rt = idle_runtime();
+        let _guard = rt.enter();
+        let cloud = picked(ModelProvider::BonoCloud);
+
+        for answer in [Ok(false), Err(anyhow::anyhow!("unreachable"))] {
+            let mut topbar = asked(answer, ModelProvider::Claude);
+            // Not while another provider is used
+            topbar.refetch(&picked(ModelProvider::Claude));
+            assert!(topbar.cloud.is_some());
+            topbar.refetch(&cloud);
+            assert!(topbar.cloud.is_none());
+
+            // Once, not every frame
+            topbar.cloud_access(rt.handle());
+            topbar.cloud.as_mut().unwrap().authorized = MaybeDone::Done(Ok(false));
+            topbar.refetch(&cloud);
+            assert!(topbar.cloud.is_some());
+        }
+
+        // Access known when the guide is first opened
+        let mut topbar = asked(Ok(false), ModelProvider::BonoCloud);
+        topbar.models = None;
+        topbar.refetch(&cloud);
+        assert!(topbar.cloud.is_none());
+        // One being asked isn't asked over
+        topbar.cloud_access(rt.handle());
+        topbar.models = None;
+        topbar.refetch(&cloud);
+        assert!(being_asked(&topbar));
+
+        // Access had is kept: nothing to check again, so the tab doesn't flicker
+        let mut topbar = asked(Ok(true), ModelProvider::Claude);
+        topbar.refetch(&cloud);
+        assert_eq!(topbar.cloud_access(rt.handle()), Some(true));
+    }
+
+    #[test]
+    fn access_that_ended_stays_ended_until_checked_again() {
+        let rt = idle_runtime();
+        let _guard = rt.enter();
+        let cloud = picked(ModelProvider::BonoCloud);
+        let mut topbar = asked(Ok(true), ModelProvider::BonoCloud);
+        topbar.allowance = Some(Allowance {
+            user: user(topbar.account.as_ref().unwrap()),
+            turns: provider::bono_cloud::turns(),
+            asked: Instant::now(),
+            entitlement: MaybeDone::Done(Ok(
+                serde_json::from_value(json!({"status": "none"})).unwrap()
+            )),
+            last: None,
+        });
+
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            topbar.show_allowance(rt.handle(), ui);
+        });
+        // Nothing is painted
+        output.textures_delta.clear();
+        // Frame after frame
+        for _ in 0..2 {
+            topbar.refetch(&cloud);
+            assert_eq!(topbar.cloud_access(rt.handle()), Some(false));
+            let models = topbar.models.as_ref().unwrap();
+            assert!(matches!(models.list, MaybeDone::Done(Err(_))));
+        }
+
+        // Picking Bono Cloud again does check
+        topbar.refetch(&picked(ModelProvider::Claude));
+        assert_eq!(topbar.cloud_access(rt.handle()), Some(false));
+        topbar.refetch(&cloud);
+        assert!(topbar.cloud.is_none());
+    }
 
     /// The line shown for what the website answers.
     fn text(answer: serde_json::Value) -> Option<(String, bool)> {
