@@ -1033,6 +1033,8 @@ pub(super) const SAMPLE_COLUMNS: &str = "id, vehicle_id, is_player, session_time
 
 pub(super) fn sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
     let on = |value: Option<f64>| value.is_some_and(|value| value != 0.0);
+    // A gap of exactly 0 is to no car (the leader's ahead, say), as the spotter takes it
+    let gap = |value: Option<f64>| value.filter(|value| *value != 0.0);
     Ok(Sample {
         id: row.get(0)?,
         vehicle: row.get::<_, Option<i64>>(1)?.unwrap_or(-1),
@@ -1049,8 +1051,8 @@ pub(super) fn sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
         gear: row.get(12)?,
         fuel: row.get(13)?,
         energy: row.get(14)?,
-        gap_ahead: row.get(15)?,
-        gap_behind: row.get(16)?,
+        gap_ahead: gap(row.get(15)?),
+        gap_behind: gap(row.get(16)?),
     })
 }
 
@@ -8272,6 +8274,113 @@ mod tests {
         assert_eq!((lost, observed, reference), (-0.5, 1, 0));
     }
 
+    #[test]
+    fn the_catching_query_follows_one_car_at_the_end_of_each_lap() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let lap = |vehicle: i64, lap: i64, start: f64, time: Option<f64>, pit: bool| {
+            conn.execute(
+                "INSERT OR REPLACE INTO lap_stats (vehicle_id, lap, start_s, time_s, green, pit) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                params![vehicle, lap, start, time, time.is_some() && !pit, pit],
+            )
+            .unwrap();
+        };
+        // The player on lap 8 of 100 s laps. Car 2 does 99 s laps from 4 s behind, until a stop on
+        // lap 7, after which car 3 is the next ahead. Car 4 is a lap down, and car 5 left the race
+        // on lap 2
+        for n in 1..=8 {
+            let start = n as f64 * 100.0;
+            lap(1, n, start, (n < 8).then_some(100.0), false);
+            lap(2, n, start + 5.0 - n as f64, (n < 7).then_some(99.0), false);
+            lap(3, n, start - 1.5, (n < 8).then_some(100.0), false);
+            if n < 8 {
+                lap(4, n, start + 120.0, (n < 7).then_some(100.0), false);
+            }
+            if n < 3 {
+                lap(5, n, start + 1.0, (n < 2).then_some(100.0), false);
+            }
+        }
+        lap(2, 7, 698.0, Some(130.0), true);
+        lap(2, 8, 828.0, None, true);
+        let sql = SKILL
+            .split_once("```sql")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+            .split(';')
+            .find(|sql| sql.contains(":RIVAL"))
+            .unwrap()
+            .replace(":P", "1");
+        let gaps = |rival: i64| {
+            conn.prepare(&sql.replace(":RIVAL", &rival.to_string()))
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        // Outside a race the lap numbers of two cars say nothing
+        conn.execute(
+            "INSERT INTO race_state (session_type) VALUES ('practice')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(gaps(3), []);
+        conn.execute("UPDATE race_state SET session_type = 'race'", [])
+            .unwrap();
+        assert_eq!(
+            gaps(2),
+            [
+                (7, -28.0, 0, 1),
+                (6, 2.0, 0, 0),
+                (5, 1.0, 0, 0),
+                (4, 0.0, 0, 0),
+                (3, -1.0, 0, 0)
+            ]
+        );
+        assert_eq!(gaps(3).len(), 5);
+        assert!(gaps(3).iter().all(|(_, gap, ..)| *gap == 1.5));
+        assert_eq!(gaps(4), []);
+        assert_eq!(gaps(5), []);
+        // A lap missing for either car is left out, as is one whose time isn't known
+        conn.execute("DELETE FROM lap_stats WHERE vehicle_id = 3 AND lap = 5", [])
+            .unwrap();
+        lap(1, 4, 400.0, None, false);
+        let laps = gaps(3).iter().map(|(lap, ..)| *lap).collect::<Vec<_>>();
+        assert_eq!(laps, [7, 6, 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lap_end_gap_of_zero_is_to_no_car() {
+        let (dir, original) = race();
+        drop(original);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(
+            "UPDATE telemetry SET gap_to_place_ahead = 0.0, gap_to_place_behind = 1.5 \
+             WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let gaps = query(
+            &engineer,
+            "SELECT gap_ahead_end_s IS NULL, gap_behind_end_s FROM lap_stats \
+             WHERE vehicle_id = 1 AND lap = 1",
+        )
+        .await;
+        assert_eq!(gaps, [["1", "1.5"]]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn invalidated_laps_still_supply_corners_without_a_track_description() {
         let (dir, original) = race();
@@ -11068,10 +11177,11 @@ mod tests {
             .map(str::trim)
             .filter(|query| !query.is_empty())
             .collect::<Vec<_>>();
-        assert_eq!(queries.len(), 5);
+        assert_eq!(queries.len(), 6);
         for sql in queries {
             let sql = sql
                 .replace(":P", "1")
+                .replace(":RIVAL", "2")
                 .replace(":TURN_INDEX", "0")
                 .replace(":OBSERVED_LAP", "3")
                 .replace(":FROM_LAP", "0")
