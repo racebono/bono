@@ -19,7 +19,7 @@ use rusqlite::{
 use serde::Deserialize;
 use std::{
     cell::OnceCell,
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, HashMap},
     fmt::Write,
     hash::{DefaultHasher, Hash, Hasher},
@@ -982,9 +982,12 @@ impl Scoring {
         })
     }
 
+    /// The cars by position. One that left the session keeps its last row, and with it a place
+    /// another car has taken since: that car's row is newer, so it comes first. (A row's age alone
+    /// doesn't say a car left: one that's still there is only written when it changes.)
     fn order(&self) -> Vec<&Row> {
         let mut order = self.cars.values().collect::<Vec<_>>();
-        order.sort_by_key(|r| r.i("position").unwrap_or(999));
+        order.sort_by_key(|r| (r.i("position").unwrap_or(999), Reverse(r.i("id"))));
         order
     }
 
@@ -1423,9 +1426,9 @@ fn positions(
     Ok((ids, place, exact))
 }
 
-/// The car in a place, if any.
-fn at_place(place: &HashMap<i64, usize>, p: usize) -> Option<i64> {
-    place.iter().find(|(_, q)| **q == p).map(|(v, _)| *v)
+/// The car in a place, if any: the first in running order (see `Scoring::order`).
+fn at_place(ids: &[i64], place: &HashMap<i64, usize>, p: usize) -> Option<i64> {
+    ids.iter().copied().find(|v| place.get(v) == Some(&p))
 }
 
 fn place_text(sc: &Scoring, vehicle: i64, place: &HashMap<i64, usize>, exact: bool) -> String {
@@ -2515,8 +2518,8 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
     let sc = ctx.scoring()?;
     let (ids, place, exact) = positions(ctx, &frame)?;
     let pos = place.get(&ctx.vehicle).copied();
-    let ahead = pos.and_then(|p| at_place(&place, p.checked_sub(1)?));
-    let behind = pos.and_then(|p| at_place(&place, p + 1));
+    let ahead = pos.and_then(|p| at_place(&ids, &place, p.checked_sub(1)?));
+    let behind = pos.and_then(|p| at_place(&ids, &place, p + 1));
     let age = staleness(&ctx.shared.path);
     // A side with no gap to a place (outside races, before a place, first or last): the car that
     // way on track, if the sim gives the gap
@@ -4082,6 +4085,39 @@ mod tests {
         )
         .await;
         assert!(out.contains("-7 | -7"), "{out}");
+    }
+
+    /// A leader who leaves the session keeps their last row, but not the lead: that's whoever took
+    /// the place since, and they're the car ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leader_who_left_is_no_longer_the_leader() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        // Car 2's first row made another car's, with the lower number and more laps done
+        conn.execute_batch(
+            "UPDATE session SET max_laps = 10;
+             UPDATE standings SET position = 2 WHERE vehicle_id = 1;
+             UPDATE standings SET position = 1 WHERE vehicle_id = 2;
+             UPDATE standings SET vehicle_id = 0, driver = 'Gone', laps_completed = 5
+                 WHERE id = (SELECT min(id) FROM standings WHERE vehicle_id = 2);",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(out.contains("10 laps, leader has done 3"), "{out}");
+        assert!(
+            out.contains("(driver=\"Lena Fischer\" (class=\"Hypercar\", car 2)) behind"),
+            "{out}"
+        );
+        let out = run(
+            &engineer,
+            serde_json::json!({"command": "sql", "query":
+                "SELECT leader_laps_completed, place_ahead_vehicle_id FROM race_state JOIN cars_now ON is_player"}),
+        )
+        .await;
+        assert!(out.contains("3 | 2"), "{out}");
     }
 
     /// A player the standings give no place, while others have theirs, has none either: not one

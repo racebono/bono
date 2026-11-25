@@ -4457,7 +4457,7 @@ impl Stream {
         vehicle: i64,
         telemetry: Option<&Row>,
         now: Option<f64>,
-        (_, place, exact): (&[i64], &HashMap<i64, usize>, bool),
+        (ids, place, exact): (&[i64], &HashMap<i64, usize>, bool),
         current_stint: Option<i64>,
     ) -> rusqlite::Result<()> {
         let empty = Row {
@@ -4467,7 +4467,7 @@ impl Stream {
         let t = telemetry.unwrap_or(&empty);
         let st = sc.cars.get(&vehicle).unwrap_or(&empty);
         let position = place.get(&vehicle).copied();
-        let neighbour = |p: Option<usize>| integer(p.and_then(|p| at_place(place, p)));
+        let neighbour = |p: Option<usize>| integer(p.and_then(|p| at_place(ids, place, p)));
         let relative = telemetry
             .filter(|_| vehicle != ctx.vehicle)
             .and_then(|r| rel(&ctx.player, r));
