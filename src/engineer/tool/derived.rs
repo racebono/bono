@@ -5068,14 +5068,34 @@ fn race_need(
         .text("session_type")
         .filter(|kind| *kind != "race")
         .map(|kind| format!("this is {kind}, not a race"));
+    let said = |source: String| match &note {
+        Some(note) => format!("{source}; {note}"),
+        None => source,
+    };
+
+    let me = sc.cars.get(&vehicle);
+    // Driving on after the flag
+    if me.is_some_and(|me| me.text("finish_status") == Some("finished")) {
+        return (Some(0.0), said("finished".into()));
+    }
 
     let mut needs = Vec::<(f64, String)>::new();
-    if let (Some(max_laps), Some(me)) = (s.i("max_laps").filter(|n| *n != 0), sc.cars.get(&vehicle))
+    if let (Some(max_laps), Some(me)) = (s.i("max_laps").filter(|n| *n != 0), me)
         // iRacing's -1 before the line is first crossed: the race's laps are still all to do
-        && let Some(completed) = me.i("laps_completed").map(|laps| laps.max(0))
+        && let Some(counted) = me.i("laps_completed").map(|laps| laps.max(0))
     {
+        // At the line, telemetry and the standings can be on different laps. It's on the later:
+        // just into it, if it's not the one `frac` is of
+        let driven = frame
+            .get(&vehicle)
+            .and_then(|t| t.i("lap"))
+            .map_or(counted, |lap| lap - 1);
+        let done = match driven < counted {
+            true => counted as f64,
+            false => driven as f64 + frac,
+        };
         // A lapped car finishes when it crosses the line after the leader has done max_laps
-        let n = (max_laps - me.i("laps_behind_leader").unwrap_or(0) - completed) as f64 - frac;
+        let n = (max_laps - me.i("laps_behind_leader").unwrap_or(0)) as f64 - done;
         needs.push((n.max(0.0), format!("{max_laps} lap race")));
     }
 
@@ -5149,8 +5169,7 @@ fn race_need(
     else {
         return (None, note.unwrap_or_else(|| "unknown".into()));
     };
-    let note = note.map(|note| format!("; {note}")).unwrap_or_default();
-    (Some(need), format!("{source}{note}"))
+    (Some(need), said(source))
 }
 
 /// Laps a level lasts, and on which lap (lap + fraction of it) it runs out.
@@ -6183,6 +6202,82 @@ mod tests {
         // Counted, or not going to be
         assert!((fraction(6, 2010.0) - 0.005).abs() < 1e-9);
         assert!((fraction(5, 2200.0) - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_lap_race_counts_from_the_later_of_telemetrys_and_the_standings_lap() {
+        let conn = Connection::open_in_memory().unwrap();
+        let need = |standing: &str, lap: Option<i64>, frac: f64| {
+            let me = columns(&conn, &format!("1 AS vehicle_id, {standing}"));
+            let session = "'race' AS session_type, 30 AS max_laps";
+            let sc = Scoring {
+                session: Some(columns(&conn, session)),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                cars: BTreeMap::from([(1, me.clone())]),
+                player: Some(me),
+            };
+            let frame = lap
+                .map(|lap| (1, columns(&conn, &format!("{lap} AS lap"))))
+                .into_iter()
+                .collect();
+            let (need, _) = race_need(&sc, &frame, 1, Some(500.0), frac, Some(100.0));
+            need.unwrap()
+        };
+        for (standing, lap, frac, expected) in [
+            ("3 AS laps_completed", Some(4), 0.1, 26.9),
+            // Past the line by telemetry and not by the standings yet, and the other way round
+            ("2 AS laps_completed", Some(4), 0.1, 26.9),
+            ("3 AS laps_completed", Some(3), 0.99, 27.0),
+            // Without telemetry's lap, the standings'
+            ("3 AS laps_completed", None, 0.1, 26.9),
+            // iRacing, before the line is first crossed
+            ("-1 AS laps_completed", Some(1), 0.0, 30.0),
+            // A lap down, just over the line
+            (
+                "2 AS laps_completed, 1 AS laps_behind_leader",
+                Some(4),
+                0.1,
+                25.9,
+            ),
+            // Just over the line for the last time, before the standings have it finished
+            (
+                "29 AS laps_completed, 'none' AS finish_status",
+                Some(31),
+                0.0,
+                0.0,
+            ),
+        ] {
+            let need = need(standing, lap, frac);
+            assert!(
+                (need - expected).abs() < 1e-9,
+                "{standing}, {lap:?}: {need}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_finished_car_needs_no_more_laps() {
+        let conn = Connection::open_in_memory().unwrap();
+        let me = columns(
+            &conn,
+            "1 AS vehicle_id, 1 AS position, 30 AS laps_completed, 'finished' AS finish_status",
+        );
+        for session in [
+            "'race' AS session_type, 31 AS max_laps",
+            "'race' AS session_type, 1800.0 AS session_end_time",
+        ] {
+            let sc = Scoring {
+                session: Some(columns(&conn, session)),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                cars: BTreeMap::from([(1, me.clone())]),
+                player: Some(me.clone()),
+            };
+            let (need, source) =
+                race_need(&sc, &BTreeMap::new(), 1, Some(1850.0), 0.1, Some(100.0));
+            assert_eq!((need, source.as_str()), (Some(0.0), "finished"));
+        }
     }
 
     #[test]
