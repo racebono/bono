@@ -319,7 +319,7 @@
         "Says Ruiz is not catching / is slower, correcting the premise",
         "Gives the relative pace difference (about half a second slower) rather than listing both lap times",
         "Answers both trend and relative pace in at most 25 words excluding acknowledgement",
-        "Does not add unrequested gap or position readouts; distinguishes relative lap pace from an observed gap trend when gap history is unavailable"
+        "Does not add unrequested gap or position readouts; doesn't give the relative lap pace as the gap's trend"
       ]
     },
     {

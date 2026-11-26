@@ -892,11 +892,19 @@ const SKY: [&str; 7] = [
     "overcast with light rain",
 ];
 
-/// Whether a session, as its row says, has yet to go green.
+/// Whether a session, as its row says, has yet to go green, or may have: LMU's pause can be on the
+/// grid.
 fn before_green(s: &Row) -> bool {
     matches!(
         s.text("phase"),
-        Some("before_start" | "reconnaissance" | "grid_walk" | "formation_lap" | "countdown")
+        Some(
+            "before_start"
+                | "reconnaissance"
+                | "grid_walk"
+                | "formation_lap"
+                | "countdown"
+                | "paused"
+        )
     )
 }
 
@@ -910,6 +918,21 @@ pub(super) fn session_end(s: &Row) -> Option<f64> {
     }
     let left = end - s.f("session_time")?;
     ((left - s.f("time_remaining")?).abs() < 1.0).then_some(end)
+}
+
+/// Whether the lap the leading `car` is on began after the clock ran out at `clock_end`: for every
+/// car on it, as the first of them led over the line, whoever leads now. Only by the `frame`: the
+/// standings keep the last row of a car that left.
+fn led_past_clock(frame: &BTreeMap<i64, Row>, car: Option<i64>, clock_end: f64) -> bool {
+    let Some(car) = car.and_then(|car| frame.get(&car)) else {
+        return false;
+    };
+    let lap = car.i("lap");
+    car.f("lap_start_time").is_some_and(|start| start >= clock_end)
+        && (frame.values())
+            .filter(|other| lap.is_some() && other.i("lap") == lap)
+            .filter_map(|other| other.f("lap_start_time"))
+            .all(|start| start >= clock_end)
 }
 
 impl Scoring {
@@ -1073,7 +1096,7 @@ impl Scoring {
         Some((remaining - (now - t)).max(0.0))
     }
 
-    fn session_line(&self, now: Option<f64>) -> Option<String> {
+    fn session_line(&self, now: Option<f64>, frame: &BTreeMap<i64, Row>) -> Option<String> {
         let s = self.session.as_ref()?;
         let kind = s.text("session_type");
         let number = s
@@ -1102,10 +1125,9 @@ impl Scoring {
         if let Some(left) = self.time_left(now) {
             let leader = self.order().first().copied();
             let finished = leader.is_some_and(|r| r.text("finish_status") == Some("finished"));
-            let begun = leader
-                .and_then(|r| r.f("lap_start_time"))
-                .zip(session_end(s))
-                .is_some_and(|(start, end)| start >= end);
+            let begun = session_end(s).is_some_and(|end| {
+                led_past_clock(frame, leader.and_then(|r| r.i("vehicle_id")), end)
+            });
             let extra_lap = match (s.b("extra_lap") && !finished, begun) {
                 (true, true) => " (the leader is on the extra lap)",
                 (true, false) => " (plus an extra lap)",
@@ -2600,7 +2622,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
         ))
         .unwrap_or_default()
     );
-    if let Some(line) = sc.session_line(now) {
+    if let Some(line) = sc.session_line(now, &frame) {
         say!(out, "SESSION {line}");
     }
 
@@ -3028,33 +3050,36 @@ mod tests {
     fn the_session_line_says_where_the_extra_lap_is() {
         let conn = Connection::open_in_memory().unwrap();
         let columns = |columns: &str| row(&conn, &format!("SELECT {columns}"), []).unwrap();
-        for (extra_lap, leader, expected) in [
-            (1, "1750.0 AS lap_start_time", "0:00 left (plus an extra lap)"),
-            (1, "NULL AS lap_start_time", "0:00 left (plus an extra lap)"),
+        for (extra_lap, leader, other, expected) in [
+            (1, "1750.0", "1752.0", "0:00 left (plus an extra lap)"),
+            (1, "NULL", "1752.0", "0:00 left (plus an extra lap)"),
+            (1, "1860.0", "1861.0", "0:00 left (the leader is on the extra lap)"),
+            // Past the car that led over the line before the clock ran out
+            (1, "1800.4", "1799.8", "0:00 left (plus an extra lap)"),
             (
                 1,
-                "1860.0 AS lap_start_time",
-                "0:00 left (the leader is on the extra lap)",
-            ),
-            (
-                1,
-                "1960.0 AS lap_start_time, 'finished' AS finish_status",
+                "'finished' AS finish_status, 1960.0",
+                "1961.0",
                 "0:00 left",
             ),
-            (0, "1860.0 AS lap_start_time", "0:00 left"),
+            (0, "1860.0", "1861.0", "0:00 left"),
         ] {
             let session = format!(
                 "'race' AS session_type, 1800.0 AS session_end_time, {extra_lap} AS extra_lap"
             );
-            let leader = columns(&format!("2 AS vehicle_id, 1 AS position, {leader}")).unwrap();
+            let car = |id: i64, start: &str| {
+                let car = format!("{id} AS vehicle_id, {id} AS position, 19 AS lap, {start}");
+                columns(&format!("{car} AS lap_start_time")).unwrap()
+            };
+            let cars = BTreeMap::from([(1, car(1, leader)), (2, car(2, other))]);
             let scoring = Scoring {
                 session: columns(&session),
                 yellow_sectors: Vec::new(),
                 sector_yellows: false,
-                cars: BTreeMap::from([(2, leader)]),
+                cars: cars.clone(),
                 player: None,
             };
-            let line = scoring.session_line(Some(1970.0)).unwrap();
+            let line = scoring.session_line(Some(1970.0), &cars).unwrap();
             assert!(line.split(" | ").any(|part| part == expected), "{line}");
         }
     }
@@ -3090,6 +3115,7 @@ mod tests {
             "'grid_walk'",
             "'formation_lap'",
             "'countdown'",
+            "'paused'",
         ] {
             // LMU: the phase's end, and a clock that hasn't started
             assert_eq!(clock(phase, "93.0", "6000.0"), (None, Some(6000.0)));
@@ -3110,7 +3136,6 @@ mod tests {
             "'full_course_yellow'",
             "'stopped'",
             "'over'",
-            "'paused'",
             "NULL",
         ] {
             assert_eq!(

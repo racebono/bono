@@ -5114,46 +5114,36 @@ fn race_need(
             let start = frame.get(&car?)?.f("lap_start_time")?;
             start.is_finite().then_some(start)
         };
-        // The cars' laps and when they started them, by telemetry and by the standings
-        let starts = frame
-            .iter()
-            .map(|(id, t)| (*id, t.i("lap"), t.f("lap_start_time")))
-            .chain(sc.cars.iter().map(|(id, st)| {
-                let lap = st.i("laps_completed").map(|laps| laps.max(0) + 1);
-                (*id, lap, st.f("lap_start_time"))
-            }))
-            .filter_map(|(id, lap, start)| Some((id, lap?, start.filter(|s| s.is_finite())?)))
-            .collect::<Vec<_>>();
-        // Whether the lap a car leads on, since `start`, began with the clock run out: for the
-        // first of the cars on it, which led over the line whoever leads now
-        let after_the_clock = |car: Option<i64>, start: f64| {
-            let of_car = starts.iter().filter(|(id, ..)| Some(*id) == car);
-            let lap = of_car.map(|(_, lap, _)| *lap).max();
-            start >= clock_end
-                && starts
-                    .iter()
-                    .filter(|(_, on, _)| lap.is_some_and(|lap| *on >= lap))
-                    .all(|(.., start)| *start >= clock_end)
+        // Over the line by the lap's time on an ordinary lap, as cars don't go round at an even speed;
+        // by the distance left on one that isn't (a stop, a safety car)
+        let next_line = match lap_start(Some(vehicle)) {
+            Some(start) if ((now - start) / avg - frac).abs() < 0.1 => (start + avg).max(now),
+            _ => now + (1.0 - frac) * avg,
         };
         let mut t_flag = now + time_left;
         match sc.order().first().copied() {
             Some(leader) if leader.i("vehicle_id") != Some(vehicle) => {
-                // With this car's own laps that far off its best (rain), the leader's last isn't a
-                // slow one
-                let best = me.and_then(|me| me.f("best_lap_time"));
+                // Their last lap, unless it's much slower than their best, as far off it as this
+                // car's own laps are off its best (rain): then that
+                let best_of = |car: &Row| car.f("best_lap_time").filter(lap_ok);
+                let off = me.and_then(best_of).map_or(1.0, |best| (avg / best).max(1.0));
+                let best = best_of(leader).map(|best| best * off);
                 let leader_lap = leader
                     .f("last_lap_time")
                     .filter(lap_ok)
-                    .filter(|_| best.is_some_and(|best| best > 0.0 && avg > best * SLOW_LAST_LAP))
-                    .or_else(|| lap_pace(leader))
+                    .filter(|last| best.is_none_or(|best| *last <= best * SLOW_LAST_LAP))
+                    .or(best)
+                    .or_else(|| leader.f("estimated_lap_time").filter(lap_ok))
                     .unwrap_or(avg);
-                let extra = match extra_lap && leader.text("finish_status") != Some("finished") {
+                let finished = leader.text("finish_status") == Some("finished");
+                let extra = match extra_lap && !finished {
                     true => leader_lap,
                     false => 0.0,
                 };
                 t_flag += extra;
-                if let Some(start) = lap_start(leader.i("vehicle_id")) {
-                    t_flag = match after_the_clock(leader.i("vehicle_id"), start) {
+                let id = leader.i("vehicle_id");
+                if let Some(start) = lap_start(id) {
+                    t_flag = match finished || led_past_clock(frame, id, clock_end) {
                         // Led onto this lap with the clock run out: that was the flag, or this is
                         // the extra lap
                         true => start + extra,
@@ -5167,19 +5157,15 @@ fn race_need(
                 }
             }
             _ => {
-                let first = now + (1.0 - frac) * avg;
-                t_flag = first + steps_to(first, avg, now + time_left) * avg;
+                t_flag = next_line + steps_to(next_line, avg, now + time_left) * avg;
                 // Unless this is the extra lap already
-                if extra_lap
-                    && lap_start(Some(vehicle))
-                        .is_none_or(|start| !after_the_clock(Some(vehicle), start))
-                {
+                if extra_lap && !led_past_clock(frame, Some(vehicle), clock_end) {
                     t_flag += avg;
                 }
             }
         }
 
-        let n = 1.0 - frac + steps_to(now + (1.0 - frac) * avg, avg, t_flag - 0.5);
+        let n = 1.0 - frac + steps_to(next_line, avg, t_flag - 0.5);
         needs.push((
             n,
             format!(
@@ -6374,7 +6360,7 @@ mod tests {
                 cars: BTreeMap::from([(1, me.clone())]),
                 player: Some(me.clone()),
             };
-            let frame = BTreeMap::from([(1, columns(&conn, "95.0 AS lap_start_time"))]);
+            let frame = BTreeMap::from([(1, columns(&conn, "100.0 AS lap_start_time"))]);
             let (need, _) = race_need(&sc, &frame, 1, Some(100.0), 0.0, Some(100.0));
             conn.execute_batch("DELETE FROM forecast_now").unwrap();
             write_forecast(&conn, &sc, Some(100.0)).unwrap();
@@ -6438,9 +6424,9 @@ mod tests {
     #[test]
     fn a_slow_last_lap_isnt_the_leaders_pace() {
         let conn = Connection::open_in_memory().unwrap();
-        // Laps needed half into one at 1765, with the clock ending at 1800 and the leader on a lap
-        // since 1705
-        let need = |leader: &str, best: f64, avg: f64| {
+        // Laps needed `frac` into one at 1765, with the clock ending at 1800 and the leader on a lap
+        // since `start`
+        let need = |leader: &str, best: f64, avg: f64, start: f64, frac: f64| {
             let me = columns(
                 &conn,
                 &format!("1 AS vehicle_id, 2 AS position, {best:?} AS best_lap_time"),
@@ -6454,27 +6440,75 @@ mod tests {
                 cars: BTreeMap::from([(1, me.clone()), (2, leader)]),
                 player: Some(me),
             };
-            let frame = BTreeMap::from([(2, columns(&conn, "1705.0 AS lap_start_time"))]);
-            let (need, _) = race_need(&sc, &frame, 1, Some(1765.0), 0.5, Some(avg));
+            let frame = BTreeMap::from([(
+                2,
+                columns(&conn, &format!("{start:?} AS lap_start_time")),
+            )]);
+            let (need, _) = race_need(&sc, &frame, 1, Some(1765.0), frac, Some(avg));
             need.unwrap()
         };
         let stopped = "160.0 AS last_lap_time, 100.0 AS best_lap_time";
         let rain = "125.0 AS last_lap_time, 100.0 AS best_lap_time";
-        for (leader, best, avg, expected) in [
+        for (leader, best, avg, start, frac, expected) in [
             // The flag's due at 1805 all the same
-            (stopped, 100.0, 101.0, 0.5),
+            (stopped, 100.0, 100.0, 1705.0, 0.5, 0.5),
+            // Nor with a spin among this car's laps: due at 1818
+            (stopped, 100.0, 113.0, 1705.0, 0.5, 0.5),
             // Everyone's that slow: due at 1830, not at 1805
-            (rain, 100.0, 125.0, 1.5),
+            (rain, 100.0, 125.0, 1705.0, 0.5, 1.5),
+            // A stop in the rain: due at 1830, not at 1890
+            (
+                "185.0 AS last_lap_time, 100.0 AS best_lap_time",
+                100.0,
+                125.0,
+                1705.0,
+                0.4,
+                0.6,
+            ),
+            // The first laps of rain: due at 1800, not at 1890
+            (rain, 100.0, 110.0, 1690.0, 0.52, 0.48),
             // Without a best lap of the leader's, the last is all there is: due at 1865
-            ("160.0 AS last_lap_time", 100.0, 101.0, 1.5),
+            ("160.0 AS last_lap_time", 100.0, 101.0, 1705.0, 0.5, 1.5),
             // Nor any lap: at this car's pace
-            ("NULL AS last_lap_time", 100.0, 101.0, 0.5),
+            ("NULL AS last_lap_time", 100.0, 101.0, 1705.0, 0.5, 0.5),
         ] {
-            let need = need(leader, best, avg);
+            let need = need(leader, best, avg, start, frac);
             assert!(
                 (need - expected).abs() < 1e-9,
-                "{leader}, {best}, {avg}: {need}"
+                "{leader}, {best}, {avg}, {start}, {frac}: {need}"
             );
+        }
+    }
+
+    #[test]
+    fn the_next_crossing_is_by_the_laps_time_unless_its_not_an_ordinary_lap() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Leading, on a lap since 1000, with laps of 100 s before the clock ends
+        let need = |clock_end: f64, now: f64, frac: f64| {
+            let me = columns(&conn, "1 AS vehicle_id, 1 AS position");
+            let session =
+                format!("'race' AS session_type, {clock_end:?} AS session_end_time, 0 AS extra_lap");
+            let sc = Scoring {
+                session: Some(columns(&conn, &session)),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                cars: BTreeMap::from([(1, me.clone())]),
+                player: Some(me),
+            };
+            let frame = BTreeMap::from([(1, columns(&conn, "5 AS lap, 1000.0 AS lap_start_time"))]);
+            let (need, _) = race_need(&sc, &frame, 1, Some(now), frac, Some(100.0));
+            need.unwrap()
+        };
+        for (clock_end, now, frac, expected) in [
+            // Over the line 1 s before the clock runs out, or after, with 2% less or more of the
+            // distance done than of the time
+            (1101.0, 1070.0, 0.68, 1.32),
+            (1099.0, 1030.0, 0.32, 0.68),
+            // Behind a safety car, 35 s from the line
+            (1150.0, 1130.0, 0.65, 0.35),
+        ] {
+            let need = need(clock_end, now, frac);
+            assert!((need - expected).abs() < 1e-9, "{clock_end}, {now}: {need}");
         }
     }
 
@@ -6595,12 +6629,9 @@ mod tests {
         for (cars, expected) in [
             ([leading, led].as_slice(), [1.5, 0.5]),
             (&[lapped, leader, led], [2.5, 1.5]),
-            // The car that led is gone from telemetry, or its row there is from before the line
-            (&[lapped, leader, (3, 2, (18, 1799.8), None)], [2.5, 1.5]),
-            (
-                &[lapped, leader, (3, 2, (18, 1799.8), Some((18, 1700.0)))],
-                [2.5, 1.5],
-            ),
+            // A car that left before the leader led over the line keeps its last standings
+            (&[lapped, leader, (3, 2, (18, 1785.0), None)], [1.5, 0.5]),
+            (&[leading, (3, 2, (18, 1785.0), None)], [0.5, 0.5]),
             // The standings don't have the two over the line yet
             (
                 &[

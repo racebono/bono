@@ -2197,6 +2197,8 @@ impl Engineer {
                 // What it said before failing plays out first, and no more of it comes
                 Poll::Ready(Some(Err(e))) => {
                     let writing = std::mem::take(&mut playback.writing);
+                    // Not played in full
+                    playback.timeline = None;
                     // No tone for a scheduled answer: the pilot didn't ask
                     if playback.scheduled.is_none() {
                         playback.tone_after_drain = true;

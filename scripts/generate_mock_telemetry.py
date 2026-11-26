@@ -115,17 +115,23 @@ def generate(output):
         sector_durations[vehicle] = sectors
     # Ten completed laps, then ten seconds of the next one; one shared latest frame.
     now = sum(lap_durations[1][:10]) + 10.0
-    traces = [row for row in traces if row['session_time'] < now]
+    # Ruiz ends lap 10 where the standings gap below has her, so she started that much earlier
+    early = sum(lap_durations[3][:10]) - sum(lap_durations[1][:10]) - 0.6
+    for row in traces:
+        if row['vehicle_id'] == 3:
+            row['session_time'] -= early
+            row['lap_start_time'] -= early
+    traces = [row for row in traces if 0 <= row['session_time'] < now]
     for vehicle in [2, 3, 4, 1]:
         latest = max((r for r in traces if r['vehicle_id'] == vehicle), key=lambda r: r['session_time']).copy()
         latest.update(session_time=now, lap=10 if vehicle == 4 else 11,
             lap_distance=800.0 if vehicle == 2 else 760.0 if vehicle == 3 else 797.0 if vehicle == 4 else 800.0,
             position_x=-3.0 if vehicle == 4 else 0.0,
             position_z=-803.0 if vehicle == 2 else -760.0 if vehicle == 3 else -797.0 if vehicle == 4 else -800.0,
-            heading=0.0, speed=70.0, lap_start_time=now - 10.0)
+            heading=0.0, speed=70.0, lap_start_time=now - (9.4 if vehicle == 3 else 10.0))
         if vehicle == 1:
             # The standings gaps now, 3 m to Fischer ahead and 40 m to Ruiz behind at 70 m/s; only
-            # this frame has them, so there's still no gap history
+            # this frame has them, so the gap history is the cars' lap starts
             latest.update(gap_to_place_ahead=0.04, gap_to_place_behind=0.6)
         traces.append(latest)
     traces.sort(key=lambda r: (r['session_time'], 1 if r['vehicle_id'] == 1 else 0, r['vehicle_id']))
