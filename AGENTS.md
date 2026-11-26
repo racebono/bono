@@ -33,23 +33,34 @@ details, or source code that is not part of the documented interface. If the
 required behavior is not documented, handle it explicitly in our own code or
 choose a documented alternative.
 
+## Run only the relevant tests
+
+Run only the tests that exercise the code you are trying to validate. Pass a
+module or test name as a filter (for example `just test synthesizer`), and
+start with the narrowest filter that covers the change. This applies to every
+test command in this file.
+
+Do not run the full test suite by default, as a final check, or to be safe: CI
+already runs it on pull requests to `master`. Run it locally only when the user asks
+or when a change reaches so widely that no set of filters covers it, and say
+why when you do. Changes that touch no code, such as documentation, need no
+test run. Report which tests you ran.
+
 ## Test features
 
-Run tests with the `cuda` and `vulkan` features disabled unless the changes
-involve those features or their backend behavior. Both are enabled by default,
-so use `just test` for ordinary application tests: it builds the phonemizer and
-runs `cargo test -p bono --no-default-features`, passing any extra arguments on
-(for example `just test synthesizer -- --nocapture`). Prefer it over other
-commands, so every worktree builds the same dependencies and the build slots
-(below) stay warm.
+Run tests with the `vulkan` feature disabled unless the changes involve that
+feature or its backend behavior. It's enabled by default, so use `just test` for
+ordinary application tests: it builds the phonemizer and runs
+`cargo test -p bono --no-default-features`, passing any extra arguments on (for
+example `just test synthesizer -- --nocapture`). Prefer it over other commands,
+so every worktree builds the same dependencies and the build slots (below) stay
+warm.
 If other features are needed, enable them explicitly with `--features` while
-keeping CUDA and Vulkan disabled.
+keeping Vulkan disabled.
 
-When changes involve CUDA or Vulkan, also run relevant tests with the affected
-feature explicitly enabled, for example
-`just slot cargo test -p bono --no-default-features --features vulkan` (or
-`cuda`, or `cuda,vulkan` when both are involved). Report any missing SDK or
-hardware that prevents the relevant validation.
+When changes involve Vulkan, also run relevant tests with it explicitly enabled,
+for example `just slot cargo test -p bono --no-default-features --features vulkan`.
+Report any missing SDK or hardware that prevents the relevant validation.
 
 ## Windows build and test paths
 
