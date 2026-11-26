@@ -1625,10 +1625,8 @@ mod tests {
 
     /// A lap's request until a condition, checked as `checked` when asked for in epoch 1
     fn until_condition(checked: Option<bool>) -> NewRequest {
-        let repeat = Repeat::Every {
-            until: Some(condition("SELECT 1")),
-        };
-        let mut new = request(Trigger::Laps { count: 1 }, repeat, &laps(0));
+        let mut new = request(Trigger::Laps { count: 1 }, Repeat::Every, &laps(0));
+        new.until = Some(condition("SELECT 1"));
         new.checked.until = checked;
         new
     }
