@@ -2875,11 +2875,19 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
     if let Some(line) = sc.forecast_line(ctx.conn, now)? {
         say!(out, "FORECAST {line}");
     }
-    // As the data thread last published it, as `STRATEGY` is below
-    let sessions = lock(&ctx.shared.progress)
+    // As the data thread last published them, as `STRATEGY` is below
+    let (conditions, sessions) = lock(&ctx.shared.progress)
         .as_ref()
         .filter(|progress| progress.epoch == ctx.epoch.id)
-        .and_then(|progress| progress.sessions.clone());
+        .map_or((None, None), |progress| {
+            (
+                progress.changing_conditions.clone(),
+                progress.sessions.clone(),
+            )
+        });
+    if let Some(line) = conditions {
+        say!(out, "CONDITIONS {line}");
+    }
     if let Some(line) = sessions {
         say!(out, "SESSIONS {line}");
     }
@@ -3887,6 +3895,26 @@ mod tests {
             quick.contains("\nSESSIONS race 1 next: 72 min (time); no green laps yet\n"),
             "{quick}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_shows_the_conditions_only_while_they_change() {
+        let (_dir, engineer) = changing_race();
+        engineer.publish_progress().await.unwrap();
+        let quick = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        // Rain from 100 s, the track 50% wet from 150 s, and Fischer on wets from lap 2: laps 2
+        // and 3 started in the last 5 min
+        assert!(
+            quick.contains(
+                "\nCONDITIONS wetness 50%, from 0% 5 min ago, rising | class laps last 5 min: \
+                 Medium 100.0 s (1 car), Wet 100.0 s (1 car), us Medium 100.0 s"
+            ),
+            "{quick}"
+        );
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let quick = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(!quick.contains("CONDITIONS"), "{quick}");
     }
 
     fn names(names: &[&str]) -> Vec<String> {
