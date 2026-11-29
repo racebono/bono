@@ -742,7 +742,7 @@ fn scoring(
     );
     match shared.session_length_format {
         // Minutes into the session
-        R3E_SESSION_LENGTH_TIME_BASED => {
+        R3E_SESSION_LENGTH_TIME_BASED | R3E_SESSION_LENGTH_TIME_AND_LAP_BASED => {
             let at = |minutes: i64| {
                 elapsed.map(|elapsed| scoring_time(time - elapsed + minutes as f64 * 60.0))
             };
@@ -1800,6 +1800,35 @@ mod tests {
             let (session, _) = update.scoring.unwrap();
             assert_eq!(session.max_laps.get(), max_laps, "{format}");
             assert_eq!(session.extra_lap.get(), Some(extra_lap), "{format}");
+        }
+    }
+
+    #[test]
+    fn the_pit_window_is_in_minutes_unless_the_session_is_lap_based() {
+        let (times, laps) = ((Some(1200.0), Some(2400.0)), (Some(20), Some(40)));
+        for (format, expected_times, expected_laps) in [
+            (R3E_SESSION_LENGTH_TIME_BASED, times, (None, None)),
+            (R3E_SESSION_LENGTH_TIME_AND_LAP_BASED, times, (None, None)),
+            (R3E_SESSION_LENGTH_LAP_BASED, (None, None), laps),
+        ] {
+            let mut shared = shared(500.0, 0.0);
+            shared.session_length_format = format;
+            shared.pit_window_start = 20;
+            shared.pit_window_end = 40;
+            let update = Converter::default()
+                .convert(&shared, Instant::now())
+                .unwrap();
+            let (session, _) = update.scoring.unwrap();
+            let times = (
+                session.pit_window_start_time.get(),
+                session.pit_window_end_time.get(),
+            );
+            let laps = (
+                session.pit_window_start_lap.get(),
+                session.pit_window_end_lap.get(),
+            );
+            assert_eq!(times, expected_times, "{format}");
+            assert_eq!(laps, expected_laps, "{format}");
         }
     }
 

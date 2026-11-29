@@ -4,7 +4,8 @@ Controlled manual/model scenarios, not executed results. They cover adding reque
 `schedule` tool, managing pending ones by talking, and the engineer's own scheduled turns,
 silent and spoken. They are evals 31 to 47 and 62 in `evals.json`, run against the synthetic race
 fixture (practice for the race-start reminder). The fixture records the player's standings gaps
-in its latest frame only, so there's a gap to the car one place behind but no gap history.
+in its latest frame only, so there's a gap to the car one place behind, and its history is the
+lap starts'.
 
 They need a harness that registers the `schedule` tool, records its calls in the transcript,
 and understands two fields beside the usual ones:

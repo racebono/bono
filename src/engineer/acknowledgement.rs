@@ -16,7 +16,7 @@ pub struct Acknowledgement {
     held: String,
     /// Everything said since the app acknowledged, the acknowledgement included
     heard: Option<String>,
-    /// The model looked something up, and wrote nothing since
+    /// The model looked something up (or has to answer more, or again), and wrote nothing since
     unanswered: bool,
 }
 
@@ -64,7 +64,10 @@ impl Acknowledgement {
 
     /// The model's client tools are about to run: `queried`, if any of them looks something up.
     /// What it wrote before a query is its acknowledgement; what it wrote before tools that only
-    /// act (a `schedule` or `pit` call, confirmed once made) answered.
+    /// act (a `schedule` call or a `pit` change, confirmed once made) answered.
+    ///
+    /// Also for what it wrote not answering otherwise (see
+    /// [`Streamed::Unanswered`](crate::provider::Streamed::Unanswered)), as if `queried`.
     pub fn tools(&mut self, queried: bool) -> Option<String> {
         self.unanswered |= queried;
         match self.state {
@@ -114,8 +117,8 @@ impl Acknowledgement {
         self.heard.as_deref()
     }
 
-    /// Whether the model's last query has no answer: it wrote nothing after it, so what it wrote
-    /// before only acknowledged.
+    /// Whether the model's last query, or what it was asked since, has no answer: it wrote nothing
+    /// after it, so what it wrote before only acknowledged.
     pub fn unanswered(&self) -> bool {
         self.unanswered
     }

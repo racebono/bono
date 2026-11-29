@@ -19,7 +19,7 @@ use rusqlite::{
 use serde::Deserialize;
 use std::{
     cell::OnceCell,
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, HashMap},
     fmt::Write,
     hash::{DefaultHasher, Hash, Hasher},
@@ -566,7 +566,7 @@ pub use progress::*;
 
 /// A row by column name, like Python's `sqlite3.Row`: a missing column reads as NULL.
 #[derive(Clone)]
-struct Row {
+pub(super) struct Row {
     columns: Arc<HashMap<String, usize>>,
     values: Vec<Value>,
 }
@@ -584,7 +584,7 @@ impl Row {
         }
     }
 
-    fn i(&self, name: &str) -> Option<i64> {
+    pub(super) fn i(&self, name: &str) -> Option<i64> {
         match self.value(name)? {
             Value::Integer(n) => Some(*n),
             Value::Real(x) => Some(*x as i64),
@@ -600,7 +600,7 @@ impl Row {
     }
 
     /// A string that isn't empty.
-    fn text(&self, name: &str) -> Option<&str> {
+    pub(super) fn text(&self, name: &str) -> Option<&str> {
         self.s(name).filter(|text| !text.is_empty())
     }
 
@@ -650,7 +650,11 @@ fn rows(conn: &Connection, sql: &str, params: impl Params) -> rusqlite::Result<V
     .collect()
 }
 
-fn row(conn: &Connection, sql: &str, params: impl Params) -> rusqlite::Result<Option<Row>> {
+pub(super) fn row(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+) -> rusqlite::Result<Option<Row>> {
     Ok(rows(conn, sql, params)?.into_iter().next())
 }
 
@@ -1073,6 +1077,49 @@ const SKY: [&str; 7] = [
     "overcast with light rain",
 ];
 
+/// Whether a session, as its row says, has yet to go green, or may have: LMU's pause can be on the
+/// grid.
+fn before_green(s: &Row) -> bool {
+    matches!(
+        s.text("phase"),
+        Some(
+            "before_start"
+                | "reconnaissance"
+                | "grid_walk"
+                | "formation_lap"
+                | "countdown"
+                | "paused"
+        )
+    )
+}
+
+/// When a session ends, in session time, if its row says. Until the green, LMU's end time is the
+/// end of the current phase (the countdown, the formation lap): one that isn't as far off as the
+/// time left says isn't the session's.
+pub(super) fn session_end(s: &Row) -> Option<f64> {
+    let end = s.f("session_end_time")?;
+    if !before_green(s) {
+        return Some(end);
+    }
+    let left = end - s.f("session_time")?;
+    ((left - s.f("time_remaining")?).abs() < 1.0).then_some(end)
+}
+
+/// Whether the lap the leading `car` is on began after the clock ran out at `clock_end`: for every
+/// car on it, as the first of them led over the line, whoever leads now. Only by the `frame`: the
+/// standings keep the last row of a car that left.
+fn led_past_clock(frame: &BTreeMap<i64, Row>, car: Option<i64>, clock_end: f64) -> bool {
+    let Some(car) = car.and_then(|car| frame.get(&car)) else {
+        return false;
+    };
+    let lap = car.i("lap");
+    car.f("lap_start_time").is_some_and(|start| start >= clock_end)
+        && (frame.values())
+            .filter(|other| lap.is_some() && other.i("lap") == lap)
+            .filter_map(|other| other.f("lap_start_time"))
+            .all(|start| start >= clock_end)
+}
+
 impl Scoring {
     const SCAN: i64 = 4000;
     const MAX_ROWS: i64 = 60000;
@@ -1208,9 +1255,12 @@ impl Scoring {
         })
     }
 
+    /// The cars by position. One that left the session keeps its last row, and with it a place
+    /// another car has taken since: that car's row is newer, so it comes first. (A row's age alone
+    /// doesn't say a car left: one that's still there is only written when it changes.)
     fn order(&self) -> Vec<&Row> {
         let mut order = self.cars.values().collect::<Vec<_>>();
-        order.sort_by_key(|r| r.i("position").unwrap_or(999));
+        order.sort_by_key(|r| (r.i("position").unwrap_or(999), Reverse(r.i("id"))));
         order
     }
 
@@ -1257,18 +1307,22 @@ impl Scoring {
         }
     }
 
-    /// Seconds left in the session, from the session end time (live) or the last snapshot.
+    /// Seconds left in the session, from the session end time (live) or the last snapshot. Before
+    /// the green, the snapshot's clock hasn't started (LMU): it holds.
     fn time_left(&self, now: Option<f64>) -> Option<f64> {
         let s = self.session.as_ref()?;
         let now = now?;
-        if let Some(end) = s.f("session_end_time") {
+        if let Some(end) = session_end(s) {
             return Some((end - now).max(0.0));
         }
         let (remaining, t) = (s.f("time_remaining")?, s.f("session_time")?);
+        if before_green(s) {
+            return Some(remaining.max(0.0));
+        }
         Some((remaining - (now - t)).max(0.0))
     }
 
-    fn session_line(&self, now: Option<f64>) -> Option<String> {
+    fn session_line(&self, now: Option<f64>, frame: &BTreeMap<i64, Row>) -> Option<String> {
         let s = self.session.as_ref()?;
         let kind = s.text("session_type");
         let number = s
@@ -1297,10 +1351,9 @@ impl Scoring {
         if let Some(left) = self.time_left(now) {
             let leader = self.order().first().copied();
             let finished = leader.is_some_and(|r| r.text("finish_status") == Some("finished"));
-            let begun = leader
-                .and_then(|r| r.f("lap_start_time"))
-                .zip(s.f("session_end_time"))
-                .is_some_and(|(start, end)| start >= end);
+            let begun = session_end(s).is_some_and(|end| {
+                led_past_clock(frame, leader.and_then(|r| r.i("vehicle_id")), end)
+            });
             let extra_lap = match (s.b("extra_lap") && !finished, begun) {
                 (true, true) => " (the leader is on the extra lap)",
                 (true, false) => " (plus an extra lap)",
@@ -1432,7 +1485,7 @@ impl Scoring {
         };
 
         let rows = Self::forecast(conn, kind)?;
-        let end = s.f("session_end_time").filter(|end| *end > 0.0);
+        let end = session_end(s).filter(|end| *end > 0.0);
         let mut parts = Vec::new();
         if !rows.is_empty() {
             let progress = end.zip(now).map(|(end, now)| now / end);
@@ -1649,9 +1702,9 @@ fn positions(
     Ok((ids, place, exact))
 }
 
-/// The car in a place, if any.
-fn at_place(place: &HashMap<i64, usize>, p: usize) -> Option<i64> {
-    place.iter().find(|(_, q)| **q == p).map(|(v, _)| *v)
+/// The car in a place, if any: the first in running order (see `Scoring::order`).
+fn at_place(ids: &[i64], place: &HashMap<i64, usize>, p: usize) -> Option<i64> {
+    ids.iter().copied().find(|v| place.get(v) == Some(&p))
 }
 
 fn place_text(sc: &Scoring, vehicle: i64, place: &HashMap<i64, usize>, exact: bool) -> String {
@@ -1989,12 +2042,23 @@ fn fit_shift(apexes: &[f64], corners: &[f64], length: f64) -> Option<(f64, usize
     (shift.abs() >= SHIFT_MIN).then_some((shift, lined_up.len()))
 }
 
+/// A sector end this near the line is at it (a fraction of the lap): descriptions can be rounded
+/// to three decimals.
+const AT_LINE: f64 = 0.001;
+
 /// Moves every position in the description (fractions of the lap) by `fraction`, round the line.
+/// A sector that ends at the line is left there: wherever the description measures from, the
+/// simulator's lap ends at its own line.
 fn shift_track(track: &mut Json, fraction: f64) {
     let shift = |value: &mut Json| {
         if let Some(x) = value.as_f64() {
             *value = (x + fraction).rem_euclid(1.0).into();
         }
+    };
+    let at_line = |value: &Json| {
+        value
+            .as_f64()
+            .is_some_and(|x| (x - x.round()).abs() < AT_LINE)
     };
 
     for key in ["pitentry", "pitexit"] {
@@ -2006,7 +2070,9 @@ fn shift_track(track: &mut Json, fraction: f64) {
         if let Some(Json::Array(parts)) = track.get_mut(list) {
             for part in parts {
                 for key in ["start", "marker", "end"] {
-                    if let Some(value) = part.get_mut(key) {
+                    if let Some(value) = part.get_mut(key)
+                        && !(list == "sector" && at_line(value))
+                    {
                         shift(value);
                     }
                 }
@@ -2026,9 +2092,10 @@ fn num(value: &Json, key: &str) -> Option<f64> {
     value.get(key).and_then(Json::as_f64)
 }
 
-/// "T5 Name", as far as the description says. Not escaped: corners are stored under it.
-fn turn_label(turn: &Json) -> String {
-    [
+/// "T5 Name", as far as the description says, else "unnamed turn 5": its place (`index`, from 0)
+/// among all the description's turns, named or not. Not escaped: corners are stored under it.
+fn turn_label(index: usize, turn: &Json) -> String {
+    let label = [
         turn.get("number").filter(|n| !n.is_null()).map(|n| {
             format!(
                 "T{}",
@@ -2043,16 +2110,16 @@ fn turn_label(turn: &Json) -> String {
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
-    .join(" ")
+    .join(" ");
+    match label.is_empty() {
+        true => format!("unnamed turn {}", index + 1),
+        false => label,
+    }
 }
 
 /// A turn for the snapshot: its label, quoted as query results have it, and how it goes.
-fn turn_text(turn: &Json) -> String {
-    let label = match turn_label(turn) {
-        label if label.is_empty() => "an unnamed turn".to_owned(),
-        label => telemetry_text(&label),
-    };
-
+fn turn_text(index: usize, turn: &Json) -> String {
+    let label = telemetry_text(&turn_label(index, turn));
     let direction = match turn.get("direction").and_then(Json::as_i64) {
         Some(0) => Some("left"),
         Some(1) => Some("right"),
@@ -2100,12 +2167,13 @@ fn track_position(
 ) -> (Option<String>, Vec<(String, f64)>) {
     let turns = json_list(track, "turn")
         .into_iter()
-        .filter(|t| num(t, "start").is_some())
+        .enumerate()
+        .filter(|(_, t)| num(t, "start").is_some())
         .collect::<Vec<_>>();
     let place = turns
         .iter()
-        .find(|t| on_part(fraction, t))
-        .map(|t| turn_text(t))
+        .find(|(_, t)| on_part(fraction, t))
+        .map(|(k, t)| turn_text(*k, t))
         .or_else(|| {
             json_list(track, "straight")
                 .into_iter()
@@ -2118,16 +2186,16 @@ fn track_position(
     let mut ahead = Vec::new();
     let next = turns
         .iter()
-        .filter(|t| !on_part(fraction, t))
-        .map(|t| {
+        .filter(|(_, t)| !on_part(fraction, t))
+        .map(|(k, t)| {
             (
                 (num(t, "start").unwrap_or(0.0) - fraction).rem_euclid(1.0),
-                t,
+                (*k, t),
             )
         })
         .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-    if let Some((gap, turn)) = next {
-        ahead.push((turn_text(turn), gap * length));
+    if let Some((gap, (k, turn))) = next {
+        ahead.push((turn_text(k, turn), gap * length));
     }
     if let Some(entry) = num(track, "pitentry") {
         let gap = (entry - fraction).rem_euclid(1.0);
@@ -2739,8 +2807,8 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
     let sc = ctx.scoring()?;
     let (ids, place, exact) = positions(ctx, &frame)?;
     let pos = place.get(&ctx.vehicle).copied();
-    let ahead = pos.and_then(|p| at_place(&place, p.checked_sub(1)?));
-    let behind = pos.and_then(|p| at_place(&place, p + 1));
+    let ahead = pos.and_then(|p| at_place(&ids, &place, p.checked_sub(1)?));
+    let behind = pos.and_then(|p| at_place(&ids, &place, p + 1));
     let age = staleness(&ctx.shared.path);
     // A side with no gap to a place (outside races, before a place, first or last): the car that
     // way on track, if the sim gives the gap
@@ -2778,7 +2846,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
         ))
         .unwrap_or_default()
     );
-    if let Some(line) = sc.session_line(now) {
+    if let Some(line) = sc.session_line(now, &frame) {
         say!(out, "SESSION {line}");
     }
 
@@ -3399,36 +3467,104 @@ mod tests {
     fn the_session_line_says_where_the_extra_lap_is() {
         let conn = Connection::open_in_memory().unwrap();
         let columns = |columns: &str| row(&conn, &format!("SELECT {columns}"), []).unwrap();
-        for (extra_lap, leader, expected) in [
-            (1, "1750.0 AS lap_start_time", "0:00 left (plus an extra lap)"),
-            (1, "NULL AS lap_start_time", "0:00 left (plus an extra lap)"),
+        for (extra_lap, leader, other, expected) in [
+            (1, "1750.0", "1752.0", "0:00 left (plus an extra lap)"),
+            (1, "NULL", "1752.0", "0:00 left (plus an extra lap)"),
+            (1, "1860.0", "1861.0", "0:00 left (the leader is on the extra lap)"),
+            // Past the car that led over the line before the clock ran out
+            (1, "1800.4", "1799.8", "0:00 left (plus an extra lap)"),
             (
                 1,
-                "1860.0 AS lap_start_time",
-                "0:00 left (the leader is on the extra lap)",
-            ),
-            (
-                1,
-                "1960.0 AS lap_start_time, 'finished' AS finish_status",
+                "'finished' AS finish_status, 1960.0",
+                "1961.0",
                 "0:00 left",
             ),
-            (0, "1860.0 AS lap_start_time", "0:00 left"),
+            (0, "1860.0", "1861.0", "0:00 left"),
         ] {
             let session = format!(
                 "'race' AS session_type, 1800.0 AS session_end_time, {extra_lap} AS extra_lap"
             );
-            let leader = columns(&format!("2 AS vehicle_id, 1 AS position, {leader}")).unwrap();
+            let car = |id: i64, start: &str| {
+                let car = format!("{id} AS vehicle_id, {id} AS position, 19 AS lap, {start}");
+                columns(&format!("{car} AS lap_start_time")).unwrap()
+            };
+            let cars = BTreeMap::from([(1, car(1, leader)), (2, car(2, other))]);
             let scoring = Scoring {
                 session: columns(&session),
                 yellow_sectors: Vec::new(),
                 sector_yellows: false,
-                cars: BTreeMap::from([(2, leader)]),
+                cars: cars.clone(),
                 player: None,
                 event: Vec::new(),
                 rules: Vec::new(),
             };
-            let line = scoring.session_line(Some(1970.0)).unwrap();
+            let line = scoring.session_line(Some(1970.0), &cars).unwrap();
             assert!(line.split(" | ").any(|part| part == expected), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_time_left_before_the_green_is_the_sessions() {
+        let conn = Connection::open_in_memory().unwrap();
+        // The session's end, and the time left 10 s after its row at 40 s
+        let clock = |phase: &str, end: &str, remaining: &str| {
+            let session = row(
+                &conn,
+                &format!(
+                    "SELECT 'race' AS session_type, {phase} AS phase, 40.0 AS session_time, \
+                     {end} AS session_end_time, {remaining} AS time_remaining"
+                ),
+                [],
+            )
+            .unwrap()
+            .unwrap();
+            let end = session_end(&session);
+            let scoring = Scoring {
+                session: Some(session),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                event: Vec::new(),
+                rules: Vec::new(),
+                cars: BTreeMap::new(),
+                player: None,
+            };
+            (end, scoring.time_left(Some(50.0)))
+        };
+        for phase in [
+            "'before_start'",
+            "'reconnaissance'",
+            "'grid_walk'",
+            "'formation_lap'",
+            "'countdown'",
+            "'paused'",
+        ] {
+            // LMU: the phase's end, and a clock that hasn't started
+            assert_eq!(clock(phase, "93.0", "6000.0"), (None, Some(6000.0)));
+            assert_eq!(clock(phase, "NULL", "6000.0"), (None, Some(6000.0)));
+            assert_eq!(clock(phase, "93.0", "NULL"), (None, None));
+            // An end worked out from the time left (RaceRoom, iRacing) is the session's
+            assert_eq!(
+                clock(phase, "1840.0", "1800.0"),
+                (Some(1840.0), Some(1790.0))
+            );
+            assert_eq!(
+                clock(phase, "1840.0", "1799.95"),
+                (Some(1840.0), Some(1790.0))
+            );
+        }
+        for phase in [
+            "'green'",
+            "'full_course_yellow'",
+            "'stopped'",
+            "'over'",
+            "NULL",
+        ] {
+            assert_eq!(
+                clock(phase, "6159.0", "6000.0"),
+                (Some(6159.0), Some(6109.0))
+            );
+            assert_eq!(clock(phase, "30.0", "-10.0"), (Some(30.0), Some(0.0)));
+            assert_eq!(clock(phase, "NULL", "6000.0"), (None, Some(5990.0)));
         }
     }
 
@@ -3493,6 +3629,22 @@ mod tests {
         let unclocked = scoring.forecast_line(&conn, None).unwrap().unwrap();
         assert!(unclocked.contains("at the start: 0% rain, light clouds, 21 C"), "{unclocked}");
         assert!(unclocked.contains("at the end: 70% rain, overcast with drizzle, 20 C"), "{unclocked}");
+
+        // Nor before the green, when LMU's end time is the formation lap's.
+        let on_the_grid = Scoring {
+            session: row(
+                &conn,
+                "SELECT 'race' AS session_type, 'formation_lap' AS phase, 10.0 AS session_time, \
+                 6000.0 AS time_remaining, 93.0 AS session_end_time",
+                [],
+            )
+            .unwrap(),
+            ..scoring
+        };
+        assert_eq!(
+            on_the_grid.forecast_line(&conn, Some(40.0)).unwrap(),
+            Some(unclocked)
+        );
     }
 
     #[test]
@@ -3613,12 +3765,45 @@ mod tests {
         assert_eq!(ahead[0].0, r#""T3""#);
         // A turn the description doesn't name
         let (place, _) = track_position(&track, 0.75, 1000.0);
-        assert_eq!(place.as_deref(), Some("an unnamed turn"));
+        assert_eq!(place.as_deref(), Some(r#""unnamed turn 4""#));
         // Corners' stored names aren't escaped: query results quote them
         assert_eq!(
             derived::track_turns(&track, 1000.0)[0].label,
             format!("T1 {name}")
         );
+    }
+
+    #[test]
+    fn unnamed_turns_are_numbered_among_all_the_turns() {
+        let mut track = serde_json::json!({
+            "turn": [
+                {"name": "", "start": 0.1, "end": 0.2},
+                {"name": "Hotel", "start": 0.3, "end": 0.4},
+                // Not placed, so no corner: still the lap's third turn
+                {"marker": 0.5},
+                {"number": null, "start": 0.6, "end": 0.7, "direction": 1},
+                {"start": 0.9, "end": 0.95},
+            ],
+        });
+        let labels = |track: &Json| {
+            derived::track_turns(track, 1000.0)
+                .into_iter()
+                .map(|turn| turn.label)
+                .collect::<Vec<_>>()
+        };
+        let expected = ["unnamed turn 1", "Hotel", "unnamed turn 4", "unnamed turn 5"];
+        assert_eq!(labels(&track), expected);
+
+        // The snapshot calls them what the corners are stored under
+        let (place, ahead) = track_position(&track, 0.65, 1000.0);
+        assert_eq!(place.as_deref(), Some(r#""unnamed turn 4" (right)"#));
+        assert_eq!(ahead[0].0, r#""unnamed turn 5""#);
+
+        // Lining the description up with the laps doesn't renumber them, even across the line
+        shift_track(&mut track, 0.15);
+        assert_eq!(labels(&track), expected);
+        let (place, _) = track_position(&track, 0.07, 1000.0);
+        assert_eq!(place.as_deref(), Some(r#""unnamed turn 5""#));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4531,6 +4716,39 @@ mod tests {
         assert!(out.contains("-7 | -7"), "{out}");
     }
 
+    /// A leader who leaves the session keeps their last row, but not the lead: that's whoever took
+    /// the place since, and they're the car ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leader_who_left_is_no_longer_the_leader() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        // Car 2's first row made another car's, with the lower number and more laps done
+        conn.execute_batch(
+            "UPDATE session SET max_laps = 10;
+             UPDATE standings SET position = 2 WHERE vehicle_id = 1;
+             UPDATE standings SET position = 1 WHERE vehicle_id = 2;
+             UPDATE standings SET vehicle_id = 0, driver = 'Gone', laps_completed = 5
+                 WHERE id = (SELECT min(id) FROM standings WHERE vehicle_id = 2);",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(out.contains("10 laps, leader has done 3"), "{out}");
+        assert!(
+            out.contains("(driver=\"Lena Fischer\" (class=\"Hypercar\", car 2)) behind"),
+            "{out}"
+        );
+        let out = run(
+            &engineer,
+            serde_json::json!({"command": "sql", "query":
+                "SELECT leader_laps_completed, place_ahead_vehicle_id FROM race_state JOIN cars_now ON is_player"}),
+        )
+        .await;
+        assert!(out.contains("3 | 2"), "{out}");
+    }
+
     /// A player the standings give no place, while others have theirs, has none either: not one
     /// after every placed car.
     #[tokio::test(flavor = "multi_thread")]
@@ -5135,6 +5353,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sector_that_ends_at_the_line_isnt_shifted() {
+        for fraction in [0.03, -0.03] {
+            let mut track = serde_json::json!({
+                "straight": [{"start": 0.9, "end": 1.0}],
+                "sector": [
+                    {"marker": 0.3}, {"marker": 0.989}, {"marker": 1}, {"marker": 1.0},
+                    {"marker": 0.9996}, {"marker": 1.0004}, {"marker": 0.0}, {"marker": 0.0004},
+                ],
+            });
+            shift_track(&mut track, fraction);
+            let ends = track["sector"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["marker"].as_f64().unwrap())
+                .collect::<Vec<_>>();
+            let shifted = |x: f64| (x + fraction).rem_euclid(1.0);
+            assert_eq!(
+                ends,
+                [shifted(0.3), shifted(0.989), 1.0, 1.0, 0.9996, 1.0004, 0.0, 0.0004]
+            );
+            // The rest of the track goes on past the line
+            assert_eq!(track["straight"][0]["end"].as_f64(), Some(shifted(1.0)));
+        }
+    }
+
+    #[test]
     fn formats_like_python() {
         assert_eq!(fmt_lap(Some(107.9)), "1:47.900");
         assert_eq!(fmt_lap(Some(59.5)), "59.500");
@@ -5628,8 +5873,12 @@ mod evals {
                             Streamed::Text(text) => {
                                 serde_json::json!({"kind": "text", "ms": ms, "text": text})
                             }
-                            Streamed::Tools(names) => {
+                            Streamed::Tools(calls) => {
+                                let names = calls.iter().map(|&(name, _)| name).collect::<Vec<_>>();
                                 serde_json::json!({"kind": "tools", "ms": ms, "names": names})
+                            }
+                            Streamed::Unanswered => {
+                                serde_json::json!({"kind": "unanswered", "ms": ms})
                             }
                         });
                     }).await;

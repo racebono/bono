@@ -90,5 +90,5 @@ and `EVAL_RUN` values. The current model comparison uses Haiku 5.5 high and Sonn
 `scripts/generate_mock_telemetry.py` at the repository root creates controlled race and
 practice fixtures for these cases. They are synthetic and cannot establish real-recording
 parity. The fixtures provide the named T2/T3 losses, a hot/worn front left, slower Ruiz,
-an energy deficit, the current standings gap to Ruiz behind (without gap history), and
-separate practice/race weather outlooks used by the assertions.
+an energy deficit, the current standings gap to Ruiz behind (its history is the lap starts',
+and she's dropping back), and separate practice/race weather outlooks used by the assertions.

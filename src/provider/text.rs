@@ -69,15 +69,26 @@ impl<'a> TextSink<'a> {
         self.started = false;
     }
 
-    /// Flush spoken text before waiting for client tools, even when the model omitted
-    /// trailing whitespace. Do not wait until the next response to emit its separator. Then tells
-    /// the tools are next, those with `names`.
-    pub fn before_tools(&mut self, names: &[&str]) {
+    /// Flushes the text, then tells the tools are next, as called in `calls` (see
+    /// [`Streamed::Tools`]).
+    pub fn before_tools(&mut self, calls: &[(&str, &serde_json::Value)]) {
+        self.flush();
+        (self.on_event)(Streamed::Tools(calls));
+    }
+
+    /// Flushes the text, then tells it doesn't answer (see [`Streamed::Unanswered`]).
+    pub fn unanswered(&mut self) {
+        self.flush();
+        (self.on_event)(Streamed::Unanswered);
+    }
+
+    /// Flush spoken text before waiting for what comes next, even when the model omitted
+    /// trailing whitespace. Do not wait until the next response to emit its separator.
+    fn flush(&mut self) {
         self.end_block();
         if !self.text.is_empty() && !self.text.ends_with("\n\n") {
             self.emit("\n\n");
         }
-        (self.on_event)(Streamed::Tools(names));
     }
 
     fn emit(&mut self, text: &str) {
@@ -89,7 +100,7 @@ impl<'a> TextSink<'a> {
 }
 
 /// Runs `conversation`'s turn for `text`, keeping what it hands out: a piece of text, or the
-/// names of the tools it told were next.
+/// names and inputs of the tools it told were next (none of them: it told nothing answered).
 #[cfg(test)]
 pub(super) async fn send_streaming_events(
     conversation: &mut dyn super::Model,
@@ -101,7 +112,10 @@ pub(super) async fn send_streaming_events(
         conversation.send_streaming(text.into(), &mut |event| {
             events.push(match event {
                 Streamed::Text(piece) => Ok(piece.to_owned()),
-                Streamed::Tools(names) => Err(names.iter().map(|&name| name.to_owned()).collect()),
+                Streamed::Tools(calls) => {
+                    Err(calls.iter().map(|(name, input)| format!("{name} {input}")).collect())
+                }
+                Streamed::Unanswered => Err(Vec::new()),
             })
         }),
     )
@@ -111,7 +125,7 @@ pub(super) async fn send_streaming_events(
 }
 
 /// The text handed out before and after the one time `events` (see [`send_streaming_events`])
-/// told tools were next, and which.
+/// told tools were next (or nothing answered), and which.
 #[cfg(test)]
 pub(super) fn around_tools(
     events: &[Result<String, Vec<String>>],
@@ -122,8 +136,8 @@ pub(super) fn around_tools(
     let text = |events: &[Result<String, Vec<String>>]| {
         events.iter().flatten().cloned().collect::<String>()
     };
-    let names = events[at].clone().unwrap_err();
-    (text(&events[..at]), names, text(&events[at + 1..]))
+    let calls = events[at].clone().unwrap_err();
+    (text(&events[..at]), calls, text(&events[at + 1..]))
 }
 
 #[cfg(test)]
@@ -141,7 +155,7 @@ mod tests {
         let mut sink = TextSink::new(&mut callback);
         sink.push("Copy, checking.");
         sink.end_block();
-        sink.before_tools(&["lookup"]);
+        sink.before_tools(&[("lookup", &serde_json::Value::Null)]);
         assert_eq!(sink.text, "Copy, checking.\n\n");
         sink.start_response();
         sink.push("The hairpin on entry.");
@@ -157,13 +171,19 @@ mod tests {
         let mut callback = |event: Streamed<'_>| {
             events.push(match event {
                 Streamed::Text(text) => format!("text:{text}"),
-                Streamed::Tools(names) => format!("tools:{}", names.join(",")),
+                Streamed::Tools(calls) => {
+                    let names = calls.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+                    format!("tools:{}", names.join(","))
+                }
+                Streamed::Unanswered => "unanswered".to_owned(),
             })
         };
         let mut sink = TextSink::new(&mut callback);
         sink.push("Copy, checking.");
         sink.end_block();
-        sink.before_tools(&["lookup", "schedule"]);
+        let input = serde_json::Value::Null;
+        sink.before_tools(&[("lookup", &input), ("schedule", &input)]);
+        sink.unanswered();
         sink.start_response();
         sink.push("The hairpin on entry.");
         drop(sink);
@@ -173,6 +193,7 @@ mod tests {
                 "text:Copy, checking.",
                 "text:\n\n",
                 "tools:lookup,schedule",
+                "unanswered",
                 "text:The hairpin on entry."
             ]
         );
@@ -187,7 +208,7 @@ mod tests {
             }
         };
         let mut sink = TextSink::new(&mut callback);
-        sink.before_tools(&["lookup"]);
+        sink.before_tools(&[("lookup", &serde_json::Value::Null)]);
         sink.start_response();
         sink.push("Radio check, loud and clear.");
         assert_eq!(sink.text, "Radio check, loud and clear.");

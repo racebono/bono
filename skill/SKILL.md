@@ -70,7 +70,7 @@ For the next car in the player's class, take the same `vehicle_class` one `class
 
 **`stints`** (1 row/car/stint, past and current): a pit stop (at the line between in/out laps; leaving garage isn't one) or driver swap starts a stint (swap during a stop = one stint). Current stint is `cars_now.current_stint_id`; join ids within a query (ids can change). `stint_id`, `vehicle_id`, `stint_number`, `driver_id`, `start_reason` (`first seen`, `pit stop`, `driver change`, `pit stop and driver change`), `start_from_s`, `start_to_s`, `start_standing_id`, `start_lap`, `end_lap`, `laps_complete`, `baseline_laps`, `baseline_source` (`this stint`, `this driver`, `any driver` — with a `driver_id`, note when pace/use is partly another driver's — or `earlier session`: the player's newest earlier session with green laps, named in `baseline_session`, e.g. `practice 1`), `baseline_session`, `avg_lap_s`, `pace_trend_s_per_lap`, `fuel_per_lap_l`, `energy_per_lap_pct`; projection as of `calculated_at_s` (compare with `race_state.session_time_s`; ended stints hold historical figures): `lap_fraction`, `fuel_l`, `fuel_laps_left`, `fuel_runs_out_lap`, `tank_capacity_l`, `energy_left_pct`, `energy_laps_left`, `energy_runs_out_lap`, `game_fuel_per_lap_l`, `game_energy_per_lap_pct`, `limited_by` (fuel or energy), `laps_left`, `last_full_lap`, `laps_needed` (including post-flag lap), `laps_needed_source`, `margin_laps`, `save_pct_needed`, `stops_needed`, `fuel_to_finish_l`, `fuel_deficit_l`, `energy_to_finish_pct`, `energy_deficit_pct`. Current stint's `margin_laps` is the no-stop finish verdict (`save_pct_needed` set when short); `stops_needed` gives the full-tank stops needed at this pace, `*_to_finish_*` total required from now to the flag, and `*_deficit_*` the total to add across remaining stop(s) (all NULL outside races) (a leave-with target equals remaining laps from the pit lap times per-lap use). A race length the pilot gives overrides the recorded one: compare against `laps_left`. Averages use `baseline_laps` green laps, not this lap.
 
-**`forecast_now`** (1 row/point): `session_type`, `is_current_session`, `session_fraction`, `minutes_from_now` (negative: passed; NULL: upcoming session), `part_of_session`, `sky`, `sky_text`, `rain_chance_pct`, `air_c`, `humidity_pct`, `wind_speed_kmh`, `wind_direction`.
+**`forecast_now`** (1 row/point): `session_type`, `is_current_session`, `session_fraction`, `minutes_from_now` (negative: passed; NULL: upcoming session or not yet green), `part_of_session`, `sky`, `sky_text`, `rain_chance_pct`, `air_c`, `humidity_pct`, `wind_speed_kmh`, `wind_direction`.
 
 **`sessions_now`** (1 row/session of the event, in order; empty if the sim gives none): `session_type`, `session_number`, `name`, `status` (`done`, `current`, `upcoming`; no `current` row when the current session isn't listed (a sim may list only races); all `unknown`, with no plans, when it isn't but others of its type are, or its type isn't known), `length_min`, `length_laps` (NULL: none or unknown), `finish` (`time`, `laps`, `time_then_laps` = the time then those laps, `first_of_time_and_laps`, `unknown`), `time_left_min` (current only), `skipped`, `start_time_of_day`, `track_rubber`, `compound_change_required`; for each race still to start, a plan from its start on a full tank: `expected_laps`, `pace_s`, `fuel_per_lap_l`, `energy_per_lap_pct`, `fuel_to_finish_l`, `energy_to_finish_pct`, `tank_capacity_l`, `stops_needed`, `plan_source` (laps used, e.g. `qualifying 1, 4 green laps`, `this session, 5 green laps`; or why there's no plan: `race length unknown`, `no green laps yet`).
 
@@ -94,7 +94,7 @@ Updated live, including the lap in progress.
 
 **`lap_sector_stats`** (complete laps with official sector time; join `lap_stats` on `vehicle_id, lap`): `vehicle_id`, `lap`, `sector` (from 1), `time_s`.
 
-**`corner_passes`** (written on corner exit so current lap's completed turns exist; `total_s` sums to lap time): `vehicle_id`, `lap`, `turn_index`, `stint_id`, `stint_boundary`, `turn_name`, `direction`, `scale`, `first_id`, `last_id`, `entered_at_s`, `exited_at_s`, `boundary_m`, `start_m`, `apex_m`, `end_m`, `next_boundary_m`, `entry_s` (boundary to apex), `apex_to_end_s`, `straight_s` (NULL until next boundary), `total_s` (likewise), `brake_m_before_apex`, `min_speed_kmh`, `min_speed_at_m`, `exit_speed_kmh`, `throttle_on_m_after_apex` (may fill later), `gear_at_min`, `braking_source`, `sample_count`, `low_precision` (rivals or sparse samples: say "about"), `lap_invalid` (whole-lap flag, not proof this corner caused it), `in_pit`, `contact`. Passes only use their own lap's rows (braking before the line isn't seen). Turns come from track data or (`race_state.corner_source`) a representative completed lap's braking zones (including an invalidated one if no clean lap exists).
+**`corner_passes`** (written on corner exit so current lap's completed turns exist; `total_s` sums to lap time): `vehicle_id`, `lap`, `turn_index`, `stint_id`, `stint_boundary`, `turn_name` (`unnamed turn N`: the N-th of all turns, named or not), `direction`, `scale`, `first_id`, `last_id`, `entered_at_s`, `exited_at_s`, `boundary_m`, `start_m`, `apex_m`, `end_m`, `next_boundary_m`, `entry_s` (boundary to apex), `apex_to_end_s`, `straight_s` (NULL until next boundary), `total_s` (likewise), `brake_m_before_apex`, `min_speed_kmh`, `min_speed_at_m`, `exit_speed_kmh`, `throttle_on_m_after_apex` (may fill later), `gear_at_min`, `braking_source`, `sample_count`, `low_precision` (rivals or sparse samples: say "about"), `lap_invalid` (whole-lap flag, not proof this corner caused it), `in_pit`, `contact`. Passes only use their own lap's rows (braking before the line isn't seen). Turns come from track data or (`race_state.corner_source`) a representative completed lap's braking zones (including an invalidated one if no clean lap exists).
 
 **`corner_pass_wheels`** (player only; temperature rises by phase, drops excluded): `vehicle_id`, `lap`, `turn_index`, `wheel`, `surface_rise_c`, `surface_rise_braking_c`, `surface_rise_off_throttle_c`, `surface_rise_full_throttle_c`, `surface_end_c`, `brake_rise_c`, `brake_rise_braking_c`, `brake_rise_off_throttle_c`, `brake_rise_full_throttle_c`, `brake_end_c`.
 
@@ -123,15 +123,25 @@ FROM corner_passes WHERE vehicle_id = :P AND turn_index = :TURN_INDEX
   AND brake_m_before_apex IS NOT NULL AND min_speed_kmh IS NOT NULL AND exit_speed_kmh IS NOT NULL
 ORDER BY lap_invalid, total_s LIMIT 1;
 -- a rival's pace against ours: the same recent laps of both, and who drove each
-SELECT d.name, s.vehicle_id, s.lap, s.time_s, s.gap_ahead_end_s FROM lap_stats s JOIN cars_now c USING (vehicle_id)
+SELECT d.name, s.vehicle_id, s.lap, s.time_s FROM lap_stats s JOIN cars_now c USING (vehicle_id)
 LEFT JOIN stints t USING (stint_id) LEFT JOIN drivers_now d ON d.driver_id = t.driver_id
 WHERE s.green = 1 AND s.invalid = 0
   AND (c.is_player = 1 OR s.vehicle_id IN (SELECT vehicle_id FROM drivers_now WHERE name LIKE '%Name%'))
 ORDER BY s.lap DESC LIMIT 10;
+-- "am I catching them?": the race gap to one car (:RIVAL, its vehicle_id) at the end of each recent lap, positive when
+-- it's ahead of the player. Not gap_ahead_end_s or gap_behind_end_s: those are to whichever car was next to the row's car
+-- in the standings, so to different cars from lap to lap. A change over a lap not green for both (a stop, a yellow)
+-- isn't pace. No rows: a lap or more apart, no lap by both lately, or not a race
+SELECT m.lap, m.start_s + m.time_s - r.start_s - r.time_s AS gap_to_player_s, m.green, m.pit,
+       r.green AS rival_green, r.pit AS rival_pit
+FROM lap_stats m JOIN lap_stats r ON r.lap = m.lap AND r.vehicle_id = :RIVAL
+WHERE m.vehicle_id = :P AND (SELECT session_type FROM race_state) = 'race'
+  AND m.lap > (SELECT MAX(lap) FROM lap_stats WHERE vehicle_id = :P) - 6
+  AND ABS(m.start_s + m.time_s - r.start_s - r.time_s) < m.time_s ORDER BY m.lap DESC;
 -- the last 20 seconds around an incident, five readings a second (pass `limit`: 200), steering -1 left to 1 right
 SELECT CAST(session_time * 5 AS INT) / 5.0 AS t, MIN(lap_distance) AS m, AVG(speed) * 3.6 AS speed_kmh, AVG(throttle) AS throttle,
        AVG(brake) AS brake, AVG(steering) AS steering, AVG(yaw_rate) AS yaw, AVG(velocity_lateral) AS slide
-FROM telemetry WHERE vehicle_id = :P AND id > (SELECT MAX(session_first_id - 1, latest_telemetry_id - 20000) FROM race_state)
+FROM telemetry WHERE vehicle_id = :P AND id > (SELECT MAX(session_first_id - 1, latest_telemetry_id - 200000) FROM race_state)
   AND session_time > (SELECT session_time_s - 20 FROM race_state) GROUP BY CAST(session_time * 5 AS INT) ORDER BY t;
 ```
 

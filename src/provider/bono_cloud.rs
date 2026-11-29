@@ -761,7 +761,7 @@ mod tests {
     use super::*;
     use crate::{
         account::tests::{expire_access_token, signed_in, tokens},
-        provider::{StopReason, ToolHandler, steer_text},
+        provider::{StopReason, ToolHandler, steer_text, text::send_streaming_events},
     };
     use reqwest::Url;
     use serde_json::{Value, json};
@@ -1416,7 +1416,11 @@ mod tests {
         let mut conversation = conversation(&account, tools);
         conversation.set_steer(Some(steer));
 
-        assert_eq!(conversation.send("Pit?".into()).await.unwrap().text, "Box.");
+        let (reply, events) = send_streaming_events(&mut conversation, "Pit?").await;
+        assert_eq!(reply.unwrap().text, "Box.");
+        // It's told it took the question, once the tool ran
+        let called = vec!["gap {}".to_owned()];
+        assert_eq!(events, [Err(called), Err(vec![]), Ok("Box.".to_owned())]);
         let requests = requests.lock().unwrap();
         let content = &requests[1].1["messages"][2]["content"];
         assert_eq!(content[1]["text"], steer_text(&["And the rears?".into()]));
