@@ -3520,6 +3520,33 @@ mod tests {
         assert!(!line.ends_with("played never"), "{line}");
     }
 
+    #[test]
+    fn an_answer_whose_speech_failed_is_not_marked_played() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let config = runtime
+            .block_on(Config::new(dir.path().join("config.json")))
+            .unwrap();
+
+        // It spoke, played out what it had, then the voice failed on the next sentence
+        let timeline = Arc::new(Timeline::new(None, Instant::now()));
+        timeline.first_audio();
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        let (send, speech) = SpeechOutput::channel();
+        send.send(Err(anyhow::anyhow!("no voice"))).unwrap();
+        drop(send);
+        let mut playback = Playback::new(speech, false);
+        playback.timeline = Some(timeline.clone());
+        engineer.line.push_back(playback);
+        for _ in 0..10 {
+            engineer.play(&config, None);
+        }
+        assert!(!engineer.is_speaking());
+        let line = timeline.to_string();
+        assert!(line.ends_with("played never"), "{line}");
+    }
+
     /// A piece of speech, standing in for a synthesized sentence.
     fn piece() -> Speech {
         Speech {
