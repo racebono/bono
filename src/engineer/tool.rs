@@ -1440,8 +1440,10 @@ impl Scoring {
     /// Passed checkpoints are omitted because live conditions come from `WEATHER`, and an earlier
     /// forecast point labelled as current can contradict it. Every point is said as time from now,
     /// the way the pilot hears it, never as a mark of the session: "in 41 min", "in 2 h 56 min
-    /// (end of the session)". Without the session's clock (or for a race still to come), as a part
-    /// of it: "late in the race".
+    /// (end of the session)", after its part of the session. They are rough: the line says the
+    /// points are a quarter of the session apart and rain can start or stop between them, and
+    /// when live rain disagrees with them. Without the session's clock (or for a race still to
+    /// come), as a part of it: "late in the race".
     fn forecast_line(
         &self,
         conn: &Connection,
@@ -1491,37 +1493,56 @@ impl Scoring {
             let progress = end.zip(now).map(|(end, now)| now / end);
             match (progress, end, now) {
                 (Some(progress), Some(end), Some(now)) => {
-                    for r in rows.iter().filter(|r| fraction(r) > progress) {
+                    let (passed, upcoming): (Vec<&Row>, Vec<&Row>) =
+                        rows.iter().partition(|r| fraction(r) <= progress);
+                    for r in &upcoming {
                         parts.push(format!(
-                            "in {}{}: {}",
+                            "{}, in {}{}: {}",
+                            part_of(fraction(r)),
                             from_now(fraction(r) * end - now),
                             end_of(fraction(r)),
                             point(r)
                         ));
                     }
+                    // LMU doesn't document how it moves between its points, so the line says
+                    // only what they are, and where live rain already contradicts them.
+                    if let Some(next) = upcoming.first() {
+                        parts.push(
+                            "points are a quarter of the session apart; \
+                             rain can start or stop between them"
+                                .into(),
+                        );
+                        let last = passed.last().map_or(0.0, |r| chance(r));
+                        match s.f("rain") {
+                            Some(rain) if rain > 0.0 && chance(next) == 0.0 => {
+                                parts.push("raining now although the next point says 0%".into());
+                            }
+                            Some(rain) if rain == 0.0 && last >= 0.5 && chance(next) >= 0.5 => {
+                                parts.push(format!(
+                                    "dry now although the points around now say {:.0}% and {:.0}%",
+                                    last * 100.0,
+                                    chance(next) * 100.0
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                _ => parts.extend(
-                    rows.iter()
-                        .map(|r| format!("{}: {}", part_of(fraction(r)), point(r))),
-                ),
-            }
-
-            if let Some(wet) = wettest(&rows)
-                && chance(&wet) > 0.0
-                && progress.is_none_or(|progress| fraction(&wet) > progress)
-            {
-                let when = match end.zip(now) {
-                    Some((end, now)) => format!(
-                        "in {}{}",
-                        from_now(fraction(&wet) * end - now),
-                        end_of(fraction(&wet))
-                    ),
-                    None => format!("{} in the session", part_of(fraction(&wet))),
-                };
-                parts.push(format!(
-                    "rain most likely {when} ({:.0}%)",
-                    chance(&wet) * 100.0
-                ));
+                _ => {
+                    parts.extend(
+                        rows.iter()
+                            .map(|r| format!("{}: {}", part_of(fraction(r)), point(r))),
+                    );
+                    if let Some(wet) = wettest(&rows)
+                        && chance(&wet) > 0.0
+                    {
+                        parts.push(format!(
+                            "rain most likely {} in the session ({:.0}%)",
+                            part_of(fraction(&wet)),
+                            chance(&wet) * 100.0
+                        ));
+                    }
+                }
             }
         }
 
@@ -3469,6 +3490,24 @@ mod tests {
                 "{sky}: {line}"
             );
         }
+
+        // A dry forecast is as rough: rain can still come between its points
+        let clocked = Scoring {
+            session: row(
+                &conn,
+                "SELECT 'race' AS session_type, 6000.0 AS session_end_time",
+                [],
+            )
+            .unwrap(),
+            ..scoring
+        };
+        let line = clocked.forecast_line(&conn, Some(100.0)).unwrap().unwrap();
+        assert!(
+            line.ends_with(
+                " | points are a quarter of the session apart; rain can start or stop between them"
+            ),
+            "{line}"
+        );
     }
 
     #[test]
@@ -3624,11 +3663,47 @@ mod tests {
         assert!(!line.contains("light clouds"), "{line}");
         assert_eq!(
             line,
-            "race (58 min left): in 8 min: 0% rain, mostly cloudy, 21 C | \
-             in 33 min: 80% rain, overcast with light rain, 20 C | \
-             in 58 min (end of the session): 70% rain, overcast with drizzle, 20 C | \
-             rain most likely in 33 min (80%)"
+            "race (58 min left): halfway, in 8 min: 0% rain, mostly cloudy, 21 C | \
+             late, in 33 min: 80% rain, overcast with light rain, 20 C | \
+             at the end, in 58 min (end of the session): 70% rain, overcast with drizzle, 20 C | \
+             points are a quarter of the session apart; rain can start or stop between them"
         );
+        assert!(!line.contains("most likely"), "{line}");
+
+        // Live rain against the points: raining before a 0% point, dry between two high ones
+        let with_rain = |rain: f64| Scoring {
+            session: row(
+                &conn,
+                "SELECT 'race' AS session_type, 6000.0 AS session_end_time, ? AS rain",
+                [rain],
+            )
+            .unwrap(),
+            yellow_sectors: Vec::new(),
+            sector_yellows: false,
+            cars: BTreeMap::new(),
+            player: None,
+            event: Vec::new(),
+            rules: Vec::new(),
+        };
+        let (raining, dry) = (with_rain(0.05), with_rain(0.0));
+        let line = raining.forecast_line(&conn, Some(2520.0)).unwrap().unwrap();
+        assert!(
+            line.ends_with(" | raining now although the next point says 0%"),
+            "{line}"
+        );
+        let line = dry.forecast_line(&conn, Some(5000.0)).unwrap().unwrap();
+        assert!(
+            line.ends_with(" | dry now although the points around now say 80% and 70%"),
+            "{line}"
+        );
+        // Neither disagrees elsewhere
+        for (scoring, now) in [(&raining, 5000.0), (&dry, 2520.0)] {
+            let line = scoring.forecast_line(&conn, Some(now)).unwrap().unwrap();
+            assert!(
+                line.ends_with("rain can start or stop between them"),
+                "{line}"
+            );
+        }
 
         // Once the session clock reaches the end, no future checkpoints remain.
         assert_eq!(scoring.forecast_line(&conn, Some(6000.0)).unwrap(), None);
