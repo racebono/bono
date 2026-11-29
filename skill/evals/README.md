@@ -19,6 +19,10 @@ their stated evidence; do not run them against the existing dry database unchang
 `language.md` covers answering in the pilot's language across tool calls, earlier answers in English, ambiguous short questions and misheard words. Run it
 with `EVAL_LANG`. These are controlled manual/model scenarios, not executed results.
 
+`earlier-answers.md` covers values that change between questions (fuel, temperatures, laps left),
+answered without calling the earlier figure wrong, and genuine misreads still corrected. These are
+controlled manual/model scenarios, not executed results.
+
 `invalidated-corners.md` covers informational use of invalidated passes, clean-first improvement
 references, explicitly disclosed fallback, and missing or non-comparable evidence. These are
 controlled manual/model scenarios, not executed results.
@@ -44,6 +48,13 @@ manual/model scenarios, not executed results.
 addition, a follow-up, two questions in one hand-back and a different language. It checks for one
 reply, no second acknowledgement and no answer to a corrected question. These are controlled
 manual/model scenarios, not executed results.
+
+`race-planning.md` covers questions about a race still to come: its length asked in qualifying,
+fuel for it asked in practice, a strategy question on the grid before the start, and a race whose
+length isn't known. It checks that the figures say which session's laps they come from and that an
+unknown length is asked for, never guessed. These are controlled manual/model scenarios, not
+executed results. Eval 61 in `evals.json` asks for the race's fuel in the practice fixture, which
+records no schedule of the event.
 
 These cases test the race engineer's answers, not the automatic spotter. Direct side/clear
 calls, immediate alerts and imminent-rain announcements are excluded. Rival pace, longer

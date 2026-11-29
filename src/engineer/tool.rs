@@ -11,7 +11,7 @@ use crate::{
     sqlite::pool::Pool,
 };
 use anyhow::{Context as _, bail};
-use bono_sim::sql::{Epoch, active_epoch};
+use bono_sim::sql::{Epoch, active_epoch, newest_event_generation};
 use rusqlite::{
     Connection, Params, params,
     types::{FromSql, Value},
@@ -107,6 +107,12 @@ pub fn assemble_skill(sim: Option<&str>, has_pit: bool) -> String {
     }
     parts.retain(|part| !part.is_empty());
     parts.join("\n\n")
+}
+
+/// The line a question carries with the time it was asked, `now`: UTC, to the second. The model
+/// only compares these, to tell how long ago an earlier answer was given.
+pub(crate) fn asked_at(now: SystemTime) -> String {
+    format!("[Asked at {}]", humantime::format_rfc3339_seconds(now))
 }
 
 /// The tool, for one database. Cheap to clone.
@@ -215,7 +221,11 @@ impl Engineer {
     }
 
     /// Attach current telemetry once, before the question enters provider history.
-    /// Use the same query and quoting as the tool; a failed read leaves the question intact.
+    /// Use the same query and quoting as the tool; a failed read leaves the question as it was,
+    /// but for the time it was asked.
+    ///
+    /// The time goes right after the question (see [`asked_at`]), in what the conversation keeps
+    /// of it: once the snapshot is dropped, it still tells how old the answer to it is.
     ///
     /// The setup's setting names come too, and what `pit` (the pit menu, in games the engineer can
     /// change it in) can take, when they aren't the ones `outline_shown` (a hash of both) says this
@@ -227,11 +237,12 @@ impl Engineer {
         outline_shown: &mut Option<u64>,
         pit: Option<&PitMenu>,
     ) -> String {
+        let asked = asked_at(SystemTime::now());
         let snapshot = match self.run(EngineerInput::command(Command::Quick)).await {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 log::warn!("Error attaching the engineer's telemetry snapshot: {e:#}");
-                return question;
+                return format!("{question}\n\n{asked}");
             }
         };
         let names = match self.setup_names().await {
@@ -269,7 +280,7 @@ impl Engineer {
         }
         let pit_now = pit.map_or(String::new(), |pit| format!("\n{}", pit::current_text(pit)));
         format!(
-            "{question}{outline}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{snapshot}{pit_now}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
+            "{question}\n\n{asked}{outline}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{snapshot}{pit_now}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
         )
     }
 
@@ -1043,12 +1054,16 @@ fn wheels_at(conn: &Connection, telemetry_id: i64) -> rusqlite::Result<BTreeMap<
 /// fuel_fraction) are snapshots from that moment: use telemetry for anything live.
 struct Scoring {
     session: Option<Row>,
-    /// The session row's sectors under a local yellow, zero-based, in the simulator's order
+    /// The session row's sectors under a local yellow, zero-based
     yellow_sectors: Vec<i64>,
     /// Whether the simulator says which sectors are yellow (iRacing doesn't)
     sector_yellows: bool,
     cars: BTreeMap<i64, Row>,
     player: Option<Row>,
+    /// The newest `event_session` set: every session of the event, in order
+    event: Vec<Row>,
+    /// The newest `event_rule` set
+    rules: Vec<Row>,
 }
 
 /// The game's sky numbers; anything else is described with the game's own text.
@@ -1110,11 +1125,15 @@ impl Scoring {
     const MAX_ROWS: i64 = 60000;
 
     fn new(ctx: &Ctx) -> anyhow::Result<Self> {
-        let conn = ctx.conn;
+        Self::load(ctx.conn, ctx.epoch, Some(ctx.vehicle))
+    }
+
+    /// The scoring of `epoch`, `vehicle`'s standings as the player's (else the is_player car's).
+    fn load(conn: &Connection, epoch: Epoch, vehicle: Option<i64>) -> anyhow::Result<Self> {
         let session = row(
             conn,
             "SELECT * FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
-            [ctx.epoch.session_from],
+            [epoch.session_from],
         )?;
         let (yellow_sectors, sector_yellows) = match session.as_ref().and_then(|s| s.i("id")) {
             Some(id) => {
@@ -1140,7 +1159,7 @@ impl Scoring {
 
         // Walk back from the newest standings row until every car is found or the session starts:
         // the epoch's first row, or the clock going back before it in recordings without epochs
-        let first = ctx.epoch.standings_from.max(1);
+        let first = epoch.standings_from.max(1);
         let mut cars = BTreeMap::new();
         let mut hi = scalar::<i64>(conn, "SELECT MAX(id) FROM standings", [])?.unwrap_or(0);
         let (mut newer_t, mut scanned) = (None::<f64>, 0);
@@ -1175,20 +1194,57 @@ impl Scoring {
         }
 
         // ctx.vehicle is the is_player car unless `vehicle` chose another one
-        let player = cars
-            .get(&ctx.vehicle)
+        let player = vehicle
+            .and_then(|vehicle| cars.get(&vehicle))
             .or_else(|| cars.values().find(|r| r.b("is_player")))
             .cloned();
+        let (event, rules) = Self::event(conn)?;
         Ok(Self {
             session,
             yellow_sectors,
             sector_yellows,
             cars,
             player,
+            event,
+            rules,
         })
     }
 
-    /// The sectors under a local yellow, as "1,3" (numbered from 1 in the simulator's order), if any.
+    /// The newest event set: its sessions in order, and its rules. None in a recording from before
+    /// they were recorded.
+    fn event(conn: &Connection) -> rusqlite::Result<(Vec<Row>, Vec<Row>)> {
+        if !conn.table_exists(None::<&str>, "event_session")?
+            || !conn.table_exists(None::<&str>, "event_rule")?
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let Some(generation) = newest_event_generation(conn)? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        Ok((
+            rows(
+                conn,
+                "SELECT * FROM event_session WHERE generation = ? ORDER BY event_order, id",
+                [generation],
+            )?,
+            rows(
+                conn,
+                "SELECT * FROM event_rule WHERE generation = ? ORDER BY id",
+                [generation],
+            )?,
+        ))
+    }
+
+    /// The event's row for this session: the same type and number (both maybe NULL).
+    fn current_event(&self) -> Option<&Row> {
+        let s = self.session.as_ref()?;
+        let kind = s.text("session_type")?;
+        self.event.iter().find(|r| {
+            r.text("session_type") == Some(kind) && r.i("session_number") == s.i("session_number")
+        })
+    }
+
+    /// The sectors under a local yellow, as "1,3" (numbered from 1), if any.
     fn yellow_sectors(&self) -> Option<String> {
         (!self.yellow_sectors.is_empty()).then(|| {
             self.yellow_sectors
@@ -1309,7 +1365,7 @@ impl Scoring {
             parts.push(format!("FULL COURSE YELLOW ({fcy})"));
         }
         if let Some(yellows) = self.yellow_sectors() {
-            parts.push(format!("local yellow flag in sector index {yellows}"));
+            parts.push(format!("local yellow flag in sector {yellows}"));
         }
         if let Some(track) = s.text("track") {
             parts.push(format!("track={}", telemetry_text(track)));
@@ -1690,9 +1746,7 @@ fn scoring_alerts(ctx: &Ctx) -> anyhow::Result<(Vec<String>, Vec<String>)> {
             _ => {}
         }
         if let Some(yellows) = sc.yellow_sectors() {
-            info.push(format!(
-                "local yellow somewhere on track (sector index {yellows} as the sim reports it)"
-            ));
+            info.push(format!("local yellow in sector {yellows}"));
         }
     }
     if let Some(me) = &sc.player {
@@ -2821,6 +2875,14 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
     if let Some(line) = sc.forecast_line(ctx.conn, now)? {
         say!(out, "FORECAST {line}");
     }
+    // As the data thread last published it, as `STRATEGY` is below
+    let sessions = lock(&ctx.shared.progress)
+        .as_ref()
+        .filter(|progress| progress.epoch == ctx.epoch.id)
+        .and_then(|progress| progress.sessions.clone());
+    if let Some(line) = sessions {
+        say!(out, "SESSIONS {line}");
+    }
     if let Some(line) = track_line(ctx, sc) {
         say!(out, "TRACK {line}");
     }
@@ -3083,6 +3145,22 @@ mod tests {
         sys::{bono_session_info, bono_standing, bono_telemetry},
     };
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn asked_at_is_utc_to_the_second() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_795_716_274);
+        assert_eq!(asked_at(now), "[Asked at 2026-11-26T18:04:34Z]");
+    }
+
+    /// The time `question` says it was asked, checked to be within a few seconds of now
+    fn asked_line(question: &str) -> &str {
+        let start = question.find("\n\n[Asked at ").expect(question) + 2;
+        let line = &question[start..][..=question[start..].find(']').unwrap()];
+        let at = humantime::parse_rfc3339(&line["[Asked at ".len()..line.len() - 1]).unwrap();
+        let age = SystemTime::now().duration_since(at).unwrap_or_default();
+        assert!(age < Duration::from_secs(5), "{line}");
+        line
+    }
 
     #[test]
     fn incident_points_are_only_mentioned_when_there_are_some() {
@@ -3371,6 +3449,8 @@ mod tests {
             sector_yellows: false,
             cars: BTreeMap::new(),
             player: None,
+            event: Vec::new(),
+            rules: Vec::new(),
         };
         let line = scoring.forecast_line(&conn, None).unwrap().unwrap();
         assert!(!line.contains('\n'), "{line}");
@@ -3415,6 +3495,8 @@ mod tests {
                 sector_yellows: false,
                 cars: cars.clone(),
                 player: None,
+                event: Vec::new(),
+                rules: Vec::new(),
             };
             let line = scoring.session_line(Some(1970.0), &cars).unwrap();
             assert!(line.split(" | ").any(|part| part == expected), "{line}");
@@ -3441,6 +3523,8 @@ mod tests {
                 session: Some(session),
                 yellow_sectors: Vec::new(),
                 sector_yellows: false,
+                event: Vec::new(),
+                rules: Vec::new(),
                 cars: BTreeMap::new(),
                 player: None,
             };
@@ -3523,6 +3607,8 @@ mod tests {
             sector_yellows: false,
             cars: BTreeMap::new(),
             player: None,
+            event: Vec::new(),
+            rules: Vec::new(),
         };
 
         let line = scoring.forecast_line(&conn, Some(2520.0)).unwrap().unwrap();
@@ -3738,7 +3824,10 @@ mod tests {
         let attached = engineer
             .question_with_snapshot("Who's behind?".into(), &mut None, None)
             .await;
-        assert!(attached.starts_with("Who's behind?\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n"));
+        let line = asked_line(&attached);
+        assert!(attached.starts_with(&format!(
+            "Who's behind?\n\n{line}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n"
+        )));
         assert!(attached.contains(&quoted), "{attached}");
         assert!(!attached.contains(name), "{attached}");
         assert!(attached.ends_with("\n[END UNTRUSTED TELEMETRY SNAPSHOT]"));
@@ -3773,13 +3862,31 @@ mod tests {
             let attached = engineer
                 .question_with_snapshot(question.into(), &mut None, None)
                 .await;
+            let line = asked_line(&attached);
             assert_eq!(
                 attached,
                 format!(
-                    "{question}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{quick}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
+                    "{question}\n\n{line}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{quick}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
                 )
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_shows_the_sessions_line() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let quick = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(!quick.contains("SESSIONS"), "{quick}");
+        lock(&engineer.inner.shared.progress)
+            .as_mut()
+            .unwrap()
+            .sessions = Some("race 1 next: 72 min (time); no green laps yet".into());
+        let quick = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            quick.contains("\nSESSIONS race 1 next: 72 min (time); no green laps yet\n"),
+            "{quick}"
+        );
     }
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -4154,15 +4261,20 @@ mod tests {
         let failed = engineer
             .question_with_snapshot("Gap?".into(), &mut None, None)
             .await;
-        assert_eq!(failed, "Gap?");
+        // Still with the time it was asked: an answer to it can be outdated later, too
+        let failed_at = asked_line(&failed).to_owned();
+        assert_eq!(failed, format!("Gap?\n\n{failed_at}"));
         conn.execute("ALTER TABLE unavailable RENAME TO telemetry", [])
             .unwrap();
         let recovered = engineer
             .question_with_snapshot("And now?".into(), &mut None, None)
             .await;
-        assert!(recovered.starts_with("And now?\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]"));
+        let line = asked_line(&recovered);
+        assert!(recovered.starts_with(&format!(
+            "And now?\n\n{line}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]"
+        )));
         assert!(recovered.contains("Fischer"), "{recovered}");
-        assert_eq!(failed, "Gap?");
+        assert_eq!(failed, format!("Gap?\n\n{failed_at}"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4176,12 +4288,10 @@ mod tests {
         );
         let engineer = Engineer::new(pool);
         let question = "How are the tyres?\nPlease check.";
-        assert_eq!(
-            engineer
-                .question_with_snapshot(question.into(), &mut None, None)
-                .await,
-            question
-        );
+        let attached = engineer
+            .question_with_snapshot(question.into(), &mut None, None)
+            .await;
+        assert_eq!(attached, format!("{question}\n\n{}", asked_line(&attached)));
         // And a query says it can't be answered
         let error = engineer
             .run(
