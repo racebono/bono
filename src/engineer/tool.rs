@@ -5539,16 +5539,23 @@ mod tests {
 /// - `EVAL_OUT`: where each eval's reply goes, as `eval-<id>/<EVAL_CONFIG>/<EVAL_RUN>/`
 /// - `EVAL_CONFIG` (default `with_skill`), `EVAL_RUN` (default `run-1`), `EVAL_MODEL`,
 ///   `EVAL_EFFORT`, `EVAL_SIM` (default `lmu`; `iracing`, `rrre`, or `all`), `EVAL_IDS` (e.g. `1,5,9`)
+/// - `EVAL_CASES`: a case file in `evals.json`'s format, run instead of the embedded evals
 ///
 /// The `schedule` tool is registered too. An eval's `pending` requests are added before its
 /// question, which then carries the pending list as the app's do; one with `scheduled` requests
 /// is sent as the scheduled-turn message the app sends for them instead of its `prompt` (see
 /// `skill/evals/scheduled.md`). Each eval's staged schedule changes go to `changes.json`.
+///
+/// An eval's `earlier` questions are asked first, in order, on the same conversation, each briefed
+/// with a fresh snapshot as its `prompt` is. `transcript.md` has every turn; the reply, events,
+/// changes and timing are the last turn's. Its `language` (e.g. `"es"`) is the one the pilot
+/// spoke, told after the question as the app does; a scheduled turn's default is `"en"`.
 #[cfg(test)]
 mod evals {
     use super::*;
     use crate::{
         arrstr,
+        config::ArrayStr,
         engineer::{
             briefed,
             schedule::{
@@ -5558,7 +5565,7 @@ mod evals {
             scheduled_message,
         },
         language,
-        provider::{Model, Streamed, claude::ConversationBuilder},
+        provider::{Model, StopReason, Streamed, claude::ConversationBuilder},
         sqlite::Database,
     };
     use std::{num::NonZeroUsize, sync::Mutex as StdMutex, time::Instant};
@@ -5571,7 +5578,8 @@ mod evals {
         heading: &'static str,
         calls: Arc<StdMutex<Vec<String>>>,
         events: Arc<StdMutex<Vec<serde_json::Value>>>,
-        start: Instant,
+        /// When the turn started, which the events are timed from
+        start: Arc<StdMutex<Instant>>,
     }
 
     impl<H: ToolHandler> ToolHandler for Recording<H> {
@@ -5587,7 +5595,7 @@ mod evals {
             let heading = self.heading;
             let calls = self.calls.clone();
             let events = self.events.clone();
-            let start = self.start;
+            let start = *self.start.lock().unwrap();
             async move {
                 events.lock().unwrap().push(serde_json::json!({
                     "kind": "tool_start", "ms": start.elapsed().as_millis() as u64,
@@ -5703,7 +5711,8 @@ mod evals {
     /// The message an eval's turn sends, from its `head` with the snapshot attached, and the
     /// note told after its tool results, as the app has them: a scheduled turn ends with the
     /// pending requests and which language to reply in, a typed question with the pending
-    /// requests. An eval with neither `pending` nor `scheduled` is sent as it always was.
+    /// requests, and a question in a known `language` with both. An eval with none of
+    /// `pending`, `scheduled` and `language` is sent as it always was.
     fn brief(
         eval: &serde_json::Value,
         setup: &Setup,
@@ -5711,12 +5720,16 @@ mod evals {
         head: String,
     ) -> (String, Option<Arc<str>>) {
         let pending = setup.schedule.pending_text(progress);
-        if setup.batch.is_some() {
-            // The pilot's reply language when nobody has spoken: the app's default
-            let note: Arc<str> = language::reply_note(arrstr!("en")).into();
-            (briefed(head, &pending, Some(&note)), Some(note))
-        } else if eval.get("pending").is_some() {
-            (briefed(head, &pending, None), None)
+        let lang = eval.get("language").map(|code| {
+            (code.as_str())
+                .and_then(ArrayStr::from_str)
+                .unwrap_or_else(|| panic!("eval {}: {code} isn't a code like \"es\"", eval["id"]))
+        });
+        // When nobody has spoken, a scheduled turn replies in the app's default
+        let lang = lang.or(setup.batch.as_ref().map(|_| arrstr!("en")));
+        let note: Option<Arc<str>> = lang.map(|lang| language::reply_note(lang).into());
+        if note.is_some() || eval.get("pending").is_some() {
+            (briefed(head, &pending, note.as_deref()), note)
         } else {
             (head, None)
         }
@@ -5763,6 +5776,31 @@ mod evals {
         let evals: serde_json::Value =
             serde_json::from_str(include_str!("../../skill/evals/evals.json")).unwrap();
         evals["evals"].as_array().unwrap().clone()
+    }
+
+    /// The evals in the case file at `path`, in `evals.json`'s format, or the embedded ones.
+    fn evals_from(path: Option<&Path>) -> Vec<serde_json::Value> {
+        let Some(path) = path else {
+            return all_evals();
+        };
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let evals: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        (evals["evals"].as_array())
+            .unwrap_or_else(|| panic!("{} has no `evals` list", path.display()))
+            .clone()
+    }
+
+    /// The questions the pilot asked before an eval's `prompt`, in order, on the same conversation
+    fn earlier(eval: &serde_json::Value) -> Vec<String> {
+        (eval["earlier"].as_array().into_iter().flatten())
+            .map(|question| {
+                (question.as_str())
+                    .unwrap_or_else(|| panic!("eval {}: an earlier question isn't text", eval["id"]))
+                    .to_owned()
+            })
+            .collect()
     }
 
     /// The `pending` and `scheduled` fields of the evals make the schedule and the messages the
@@ -5830,6 +5868,33 @@ mod evals {
         ] {
             assert!(message.contains(&part), "{part:?} in {message}");
         }
+    }
+
+    /// A case file outside the skill (`EVAL_CASES`) takes the embedded evals' place, and its
+    /// evals can ask earlier questions first and reply in another language.
+    #[test]
+    fn evals_can_come_from_a_file_with_earlier_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("case.json");
+        std::fs::write(
+            &path,
+            r#"{"evals": [{"id": 900, "prompt": "Q3", "earlier": ["Q1", "Q2"],
+                "language": "es", "assertions": []}]}"#,
+        )
+        .unwrap();
+        let evals = evals_from(Some(&path));
+        assert_eq!(evals.len(), 1);
+        assert_eq!(earlier(&evals[0]), ["Q1", "Q2"]);
+        let progress = Progress::default();
+        let setup = setup(&evals[0], &progress);
+        let (question, note) = brief(&evals[0], &setup, &progress, "Q3".into());
+        let reply_note = language::reply_note(arrstr!("es"));
+        assert_eq!(note.as_deref(), Some(reply_note.as_str()));
+        // As the app briefs a question in a known language: the pending requests, then the note
+        let pending = setup.schedule.pending_text(&progress);
+        assert_eq!(question, format!("Q3\n\n{pending}\n\n{reply_note}"));
+        // Without a file, the embedded cases
+        assert_eq!(evals_from(None).len(), all_evals().len());
     }
 
     /// How long each command takes on a recording (`EVAL_DB`), e.g. a live one.
@@ -5917,8 +5982,9 @@ mod evals {
                 .map(|id| id.trim().parse::<u64>().unwrap())
                 .collect::<Vec<_>>()
         });
+        let cases = var("EVAL_CASES").map(PathBuf::from);
 
-        let evals = all_evals()
+        let evals = evals_from(cases.as_deref())
             .into_iter()
             .filter(|eval| {
                 ids.as_ref()
@@ -5960,14 +6026,18 @@ mod evals {
                     .join(&run);
                 let progress = &progress;
                 async move {
-                    let setup = setup(eval, progress);
-                    let head = tool.question_with_snapshot(head(eval, &setup), &mut None, None).await;
-                    let (question, note) = brief(eval, &setup, progress, head);
+                    let mut setup = setup(eval, progress);
+                    let mut questions = earlier(eval);
+                    assert!(
+                        questions.is_empty() || setup.batch.is_none(),
+                        "eval {}: `earlier` questions go before a pilot's `prompt`, not a scheduled turn",
+                        eval["id"]
+                    );
+                    questions.push(head(eval, &setup));
                     let schedule_tool = ScheduleTool::new(tool.clone());
-                    schedule_tool.begin(setup.schedule.pending_ids(), setup.schedule.next_id());
                     let calls = Arc::new(StdMutex::new(Vec::new()));
                     let events = Arc::new(StdMutex::new(Vec::new()));
-                    let start = Instant::now();
+                    let start = Arc::new(StdMutex::new(Instant::now()));
                     let mut builder = ConversationBuilder::new();
                     builder
                         .model(model)
@@ -5978,11 +6048,11 @@ mod evals {
                             Some(Engineer::description()),
                             Engineer::input_schema(),
                             Recording {
-                                tool,
+                                tool: tool.clone(),
                                 heading: "Tool call",
                                 calls: calls.clone(),
                                 events: events.clone(),
-                                start,
+                                start: start.clone(),
                             },
                         )
                         .tool(
@@ -5994,32 +6064,81 @@ mod evals {
                                 heading: "Schedule call",
                                 calls: calls.clone(),
                                 events: events.clone(),
-                                start,
+                                start: start.clone(),
                             },
                         );
                     let mut conversation = builder.build(reqwest::Client::new()).unwrap();
-                    conversation.set_tool_result_note(note);
 
-                    let reply = conversation.send_streaming(question.clone(), &mut |event| {
-                        let ms = start.elapsed().as_millis() as u64;
-                        events.lock().unwrap().push(match event {
-                            Streamed::Text(text) => {
-                                serde_json::json!({"kind": "text", "ms": ms, "text": text})
-                            }
-                            Streamed::Tools(calls) => {
-                                let names = calls.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-                                serde_json::json!({"kind": "tools", "ms": ms, "names": names})
-                            }
-                            Streamed::Unanswered => {
-                                serde_json::json!({"kind": "unanswered", "ms": ms})
-                            }
-                        });
-                    }).await;
-                    let elapsed = start.elapsed();
-                    // What the app would apply once the turn finishes
-                    let changes = (schedule_tool.take().iter())
-                        .map(change_json)
-                        .collect::<Vec<_>>();
+                    // Each question is a turn of the same conversation, briefed with a fresh
+                    // snapshot as the app does: the earlier ones first, then the eval's own, whose
+                    // reply, calls, events, changes and timing are the eval's
+                    let mut transcript = String::new();
+                    // The setup outline the conversation has, kept with a turn that showed it
+                    let mut shown = None;
+                    let mut last = None;
+                    for (turn, question) in questions.into_iter().enumerate() {
+                        let mut offered = shown;
+                        let question =
+                            tool.question_with_snapshot(question, &mut offered, None).await;
+                        let (question, note) = brief(eval, &setup, progress, question);
+                        schedule_tool.begin(setup.schedule.pending_ids(), setup.schedule.next_id());
+                        conversation.set_tool_result_note(note);
+                        calls.lock().unwrap().clear();
+                        events.lock().unwrap().clear();
+                        let turn_start = Instant::now();
+                        *start.lock().unwrap() = turn_start;
+                        let reply = conversation.send_streaming(question.clone(), &mut |event| {
+                            let ms = turn_start.elapsed().as_millis() as u64;
+                            events.lock().unwrap().push(match event {
+                                Streamed::Text(text) => {
+                                    serde_json::json!({"kind": "text", "ms": ms, "text": text})
+                                }
+                                Streamed::Tools(calls) => {
+                                    let names = calls.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+                                    serde_json::json!({"kind": "tools", "ms": ms, "names": names})
+                                }
+                                Streamed::Unanswered => {
+                                    serde_json::json!({"kind": "unanswered", "ms": ms})
+                                }
+                            });
+                        }).await;
+                        let elapsed = turn_start.elapsed();
+                        if (reply.as_ref()).is_ok_and(|reply| reply.stop != StopReason::Refusal) {
+                            shown = offered;
+                        }
+                        // What the app applies once the turn finishes, for the next turn's brief
+                        let staged = schedule_tool.take();
+                        let changes = staged.iter().map(change_json).collect::<Vec<_>>();
+                        setup.schedule.apply(staged, progress);
+
+                        let (text, usage) = match &reply {
+                            Ok(reply) => (
+                                reply.text.clone(),
+                                format!("{:?} {:?}", reply.stop, reply.usage),
+                            ),
+                            Err(e) => (format!("ERROR: {e:#}"), String::new()),
+                        };
+                        let calls = calls.lock().unwrap().join("\n");
+                        let asker = match setup.batch {
+                            Some(_) => "Scheduled turn",
+                            None => "Pilot",
+                        };
+                        let changes_text = match changes.is_empty() {
+                            true => String::new(),
+                            false => format!(
+                                "\n## Schedule changes\n\n```json\n{}\n```\n",
+                                serde_json::to_string_pretty(&changes).unwrap()
+                            ),
+                        };
+                        if turn > 0 {
+                            transcript.push('\n');
+                        }
+                        transcript.push_str(&format!(
+                            "## {asker}\n\n{question}\n\n{calls}\n## Engineer\n\n{text}\n\n{usage}\n{changes_text}"
+                        ));
+                        last = Some((reply, text, elapsed, changes));
+                    }
+                    let (reply, text, elapsed, changes) = last.unwrap();
 
                     let outputs = dir.join("outputs");
                     std::fs::create_dir_all(&outputs).unwrap();
@@ -6027,34 +6146,10 @@ mod evals {
                     std::fs::write(dir.join("changes.json"), format!("{changes_json}\n")).unwrap();
                     std::fs::write(dir.join("events.json"),
                         serde_json::to_string_pretty(&*events.lock().unwrap()).unwrap()).unwrap();
-                    let (text, usage) = match &reply {
-                        Ok(reply) => (
-                            reply.text.clone(),
-                            format!("{:?} {:?}", reply.stop, reply.usage),
-                        ),
-                        Err(e) => (format!("ERROR: {e:#}"), String::new()),
-                    };
                     std::fs::write(outputs.join("reply.md"), format!("{text}\n")).unwrap();
-                    let tool_calls = calls.lock().unwrap().len();
-                    let calls = calls.lock().unwrap().join("\n");
-                    let asker = match setup.batch {
-                        Some(_) => "Scheduled turn",
-                        None => "Pilot",
-                    };
-                    let changes = match changes.is_empty() {
-                        true => String::new(),
-                        false => {
-                            format!("\n## Schedule changes\n\n```json\n{changes_json}\n```\n")
-                        }
-                    };
-                    std::fs::write(
-                        dir.join("transcript.md"),
-                        format!(
-                            "## {asker}\n\n{question}\n\n{calls}\n## Engineer\n\n{text}\n\n{usage}\n{changes}"
-                        ),
-                    )
-                    .unwrap();
+                    std::fs::write(dir.join("transcript.md"), transcript).unwrap();
 
+                    let tool_calls = calls.lock().unwrap().len();
                     let tokens = reply.as_ref().map_or(0, |reply| {
                         reply.usage.total_input_tokens() + reply.usage.output_tokens
                     });
