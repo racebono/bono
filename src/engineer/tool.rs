@@ -1439,8 +1439,8 @@ impl Scoring {
     /// The upcoming forecast points for this session, plus the race's if this isn't it (LMU only).
     /// Passed checkpoints are omitted because live conditions come from `WEATHER`, and an earlier
     /// forecast point labelled as current can contradict it. Every point is said as time from now,
-    /// the way the pilot hears it, never as a mark of the session: "in 41 min", "in 2 h 56 min
-    /// (end of the session)", after its part of the session. They are rough: the line says the
+    /// the way the pilot hears it, never as a mark of the session: "in 41 min", "at the end,
+    /// in 2 h 56 min", after its part of the session. They are rough: the line says the
     /// points are a quarter of the session apart and rain can start or stop between them, and
     /// when live rain disagrees with them. Without the session's clock (or for a race still to
     /// come), as a part of it: "late in the race".
@@ -1470,14 +1470,6 @@ impl Scoring {
             )
         }
 
-        fn end_of(f: f64) -> &'static str {
-            if f >= 1.0 {
-                " (end of the session)"
-            } else {
-                ""
-            }
-        }
-
         let fraction = |r: &Row| r.f("session_fraction").unwrap_or(0.0);
         let chance = |r: &Row| r.f("rain_chance").unwrap_or(0.0);
         let wettest = |rows: &[Row]| -> Option<Row> {
@@ -1497,10 +1489,9 @@ impl Scoring {
                         rows.iter().partition(|r| fraction(r) <= progress);
                     for r in &upcoming {
                         parts.push(format!(
-                            "{}, in {}{}: {}",
+                            "{}, in {}: {}",
                             part_of(fraction(r)),
                             from_now(fraction(r) * end - now),
-                            end_of(fraction(r)),
                             point(r)
                         ));
                     }
@@ -3665,7 +3656,7 @@ mod tests {
             line,
             "race (58 min left): halfway, in 8 min: 0% rain, mostly cloudy, 21 C | \
              late, in 33 min: 80% rain, overcast with light rain, 20 C | \
-             at the end, in 58 min (end of the session): 70% rain, overcast with drizzle, 20 C | \
+             at the end, in 58 min: 70% rain, overcast with drizzle, 20 C | \
              points are a quarter of the session apart; rain can start or stop between them"
         );
         assert!(!line.contains("most likely"), "{line}");
