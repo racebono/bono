@@ -5983,8 +5983,6 @@ fn projection(
     // Laps to go with every car's laps from now scaled by `scale`
     let need_at = |scale: f64| race_need(sc, frame, vehicle, now, frac, avg_time, started, scale).0;
     let (need, source) = race_need(sc, frame, vehicle, now, frac, avg_time, started, 1.0);
-    // Laps to go that come out the same without a pace (a lap count) don't depend on it
-    let paced = || need != race_need(sc, frame, vehicle, now, frac, None, started, 1.0).0;
     // Exactly enough isn't short by a rounding error
     let margin_of = |need: Option<f64>| {
         limit
@@ -6036,7 +6034,7 @@ fn projection(
     let stops_needed = stops_for(margin.filter(|_| race_need.is_some()), full_stint_laps);
     // The pace that would change the player's stops, at today's use a lap. A known stop count
     // means a race
-    let (slower, faster) = match stops_needed.filter(|_| player && paced()) {
+    let (slower, faster) = match stops_needed.filter(|_| player) {
         Some(stops) => break_even(
             |scale| stops_for(margin_of(need_at(scale)), full_stint_laps),
             stops,
@@ -13490,10 +13488,12 @@ mod tests {
             );
             assert_eq!(lookup(&row, "faster_pct_for_more_stops"), faster, "{row:?}");
         }
-        // With a lap count too. 36 laps: 35 to go, fewer than the clock's, and no pace changes
-        // them. 40 laps: 39 to go, so the clock's 36 count, and 13% slower is still one stop
-        // fewer; at most 39 laps never take a third
-        for (max_laps, need, slower) in [(36, 35.0, Value::Null), (40, 36.0, Value::Real(13.0))] {
+        // With a lap count too. 36 laps: 35 to go, fewer than the clock's, but 13% slower the
+        // clock ends it first at 32 and one stop fewer. 40 laps: 39 to go, so the clock's 36
+        // count, and 13% slower is still one stop fewer; at most 39 laps never take a third
+        for (max_laps, need, slower) in
+            [(36, 35.0, Value::Real(13.0)), (40, 36.0, Value::Real(13.0))]
+        {
             let both = Scoring {
                 session: Some(columns(
                     &conn,
