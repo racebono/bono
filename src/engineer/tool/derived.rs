@@ -193,7 +193,8 @@ CREATE TABLE stints (
     limited_by TEXT, laps_left REAL, last_full_lap INTEGER, laps_needed REAL,
     laps_needed_source TEXT, margin_laps REAL, save_pct_needed REAL,
     stops_needed INTEGER, fuel_to_finish_l REAL, fuel_deficit_l REAL,
-    energy_to_finish_pct REAL, energy_deficit_pct REAL
+    energy_to_finish_pct REAL, energy_deficit_pct REAL, slower_pct_for_fewer_stops REAL,
+    faster_pct_for_more_stops REAL
 );
 CREATE TABLE forecast_now (
     session_type TEXT, is_current_session INTEGER, session_fraction REAL, minutes_from_now REAL,
@@ -4727,7 +4728,10 @@ impl Stream {
         let projection = stint.filter(|_| !laps.is_empty()).map(|stint| {
             // By the car's own laps: another car can have driven while the player hasn't
             let started = started(sc.cars.get(&vehicle), laps);
-            let columns = projection(sc, frame, vehicle, telemetry, &stint, frac, now, started);
+            let player = vehicle == ctx.vehicle;
+            let columns = projection(
+                sc, frame, vehicle, telemetry, &stint, frac, now, started, player,
+            );
             (columns, !in_the_pits)
         });
 
@@ -5924,8 +5928,26 @@ fn stops_for(margin: Option<f64>, full_stint_laps: Option<f64>) -> Option<i64> {
     })
 }
 
+/// The smallest whole percent, up to 50, by which laps from now must be slower for one stop
+/// fewer than `stops_now`, and faster for one more. `stops_at(scale)` is the stop count with the
+/// lap time scaled by `scale`.
+fn break_even(stops_at: impl Fn(f64) -> Option<i64>, stops_now: i64) -> (Option<f64>, Option<f64>) {
+    let (mut slower, mut faster) = (None, None);
+    for p in 1..=50 {
+        let p = p as f64;
+        if slower.is_none() && stops_at(1.0 + p / 100.0).is_some_and(|s| s < stops_now) {
+            slower = Some(p);
+        }
+        if faster.is_none() && stops_at(1.0 - p / 100.0).is_some_and(|s| s > stops_now) {
+            faster = Some(p);
+        }
+    }
+    (slower, faster)
+}
+
 /// What the car's current stint is on course for, as of `now`: kept with the stint once it's over.
-/// `started`: as `race_need` takes it.
+/// `started`: as `race_need` takes it. `player`: whether it's the player's car, the only one
+/// given the pace that would change its stops.
 #[allow(clippy::too_many_arguments)]
 fn projection(
     sc: &Scoring,
@@ -5936,6 +5958,7 @@ fn projection(
     frac: f64,
     now: Option<f64>,
     started: bool,
+    player: bool,
 ) -> Columns {
     let lap_now = p.i("lap");
     let fuel = p.f("fuel");
@@ -5952,12 +5975,20 @@ fn projection(
         (None, None) => None,
     };
     let limited_by = limit.map(|(which, _)| which);
-    let (need, source) = race_need(sc, frame, vehicle, now, frac, stint.avg_time, started);
+    // Laps to go with the lap time scaled by `scale`
+    let need_at = |scale: f64| {
+        let avg_time = stint.avg_time.map(|t| t * scale);
+        race_need(sc, frame, vehicle, now, frac, avg_time, started)
+    };
+    let (need, source) = need_at(1.0);
     // Exactly enough isn't short by a rounding error
-    let margin = limit
-        .zip(need)
-        .map(|((_, left), need)| left - need)
-        .map(|margin| if margin.abs() < 1e-6 { 0.0 } else { margin });
+    let margin_of = |need: Option<f64>| {
+        limit
+            .zip(need)
+            .map(|((_, left), need)| left - need)
+            .map(|margin| if margin.abs() < 1e-6 { 0.0 } else { margin })
+    };
+    let margin = margin_of(need);
     let save = margin
         .zip(need)
         .filter(|(margin, _)| *margin < 0.0)
@@ -5999,6 +6030,15 @@ fn projection(
         (_, None, None) => None,
     };
     let stops_needed = stops_for(margin.filter(|_| race_need.is_some()), full_stint_laps);
+    // The pace that would change the player's stops, at today's use a lap. A known stop count
+    // means a race; in one on laps, pace doesn't change the laps to go
+    let (slower, faster) = match stops_needed.filter(|_| player) {
+        Some(stops) => break_even(
+            |scale| stops_for(margin_of(need_at(scale).0), full_stint_laps),
+            stops,
+        ),
+        None => (None, None),
+    };
     vec![
         ("calculated_at_s", real(now)),
         (
@@ -6037,6 +6077,8 @@ fn projection(
         ("fuel_deficit_l", real(fuel_deficit)),
         ("energy_to_finish_pct", real(energy_to_finish)),
         ("energy_deficit_pct", real(energy_deficit)),
+        ("slower_pct_for_fewer_stops", real(slower)),
+        ("faster_pct_for_more_stops", real(faster)),
     ]
 }
 
@@ -13001,7 +13043,7 @@ mod tests {
         // opening lap: out 0.1 into lap 4
         for (lap, out, last) in [("3", 6.1, 5), ("NULL", 4.1, 3)] {
             let p = columns(&conn, &format!("{lap} AS lap, 5.2 AS fuel"));
-            let row = projection(&sc, &BTreeMap::new(), 1, &p, &stint, 0.5, Some(500.0), true);
+            let row = projection(&sc, &BTreeMap::new(), 1, &p, &stint, 0.5, Some(500.0), true, true);
             let value = |name: &str| {
                 row.iter()
                     .find(|(column, _)| *column == name)
@@ -13240,6 +13282,7 @@ mod tests {
             0.0,
             Some(200.0),
             true,
+            true,
         );
         assert_eq!(lookup(&fuel_min_ve, "limited_by"), Value::Text("fuel".into()));
         assert_real_close(&fuel_min_ve, "margin_laps", -25.0);
@@ -13248,6 +13291,10 @@ mod tests {
         assert_real_close(&fuel_min_ve, "fuel_deficit_l", 50.0);
         assert_real_close(&fuel_min_ve, "energy_to_finish_pct", 175.0);
         assert_real_close(&fuel_min_ve, "energy_deficit_pct", 100.0);
+        // A race on laps: pace doesn't change the laps to go, so no pace changes the stops
+        for col in ["slower_pct_for_fewer_stops", "faster_pct_for_more_stops"] {
+            assert_eq!(lookup(&fuel_min_ve, col), Value::Null, "{col}");
+        }
 
         // (d2) Symmetric cross-resource min: limited_by = "energy" (energy_laps = 10, fuel_laps = 15),
         // energy_full = 25 > fuel_full = 20, margin_laps = -25.0 -> stops_needed = ceil(25/20) = 2
@@ -13275,6 +13322,7 @@ mod tests {
             0.0,
             Some(200.0),
             true,
+            true,
         );
         assert_eq!(
             lookup(&ve_min_fuel, "limited_by"),
@@ -13301,6 +13349,7 @@ mod tests {
                 0.0,
                 Some(200.0),
                 true,
+                true,
             );
             assert_eq!(lookup(&fuel_no_cap, "limited_by"), Value::Text("fuel".into()));
             assert_real_close(&fuel_no_cap, "margin_laps", -25.0);
@@ -13309,6 +13358,14 @@ mod tests {
                 Value::Null,
                 "cap_sql={cap_sql}: must not fall back to VE"
             );
+            // With the stops unknown, so is the pace that changes them
+            for col in ["slower_pct_for_fewer_stops", "faster_pct_for_more_stops"] {
+                assert_eq!(
+                    lookup(&fuel_no_cap, col),
+                    Value::Null,
+                    "cap_sql={cap_sql}: {col}"
+                );
+            }
         }
 
         // (d4) Exact ceil boundaries (margin = 0 -> 0, -20/20 -> 1, -20.01/20 -> 2) & NULL session
@@ -13333,6 +13390,7 @@ mod tests {
                 0.0,
                 Some(200.0),
                 true,
+                true,
             );
             assert_eq!(
                 lookup(&bound, "stops_needed"),
@@ -13340,6 +13398,47 @@ mod tests {
                 "ve={ve}"
             );
         }
+        // (d5) A race on time, led by the player: 36 laps to go at 100 s, 2 on the fuel, 30 on a
+        // tank, so 2 stops. As in `break_even_finds_the_pace_that_changes_the_stop_count`, 13%
+        // slower needs one fewer, 42% faster one more. Only for the player's car
+        let timed = Scoring {
+            session: Some(columns(
+                &conn,
+                "'race' AS session_type, 3800.0 AS session_end_time",
+            )),
+            yellow_sectors: Vec::new(),
+            sector_yellows: false,
+            cars: sc.cars.clone(),
+            player: sc.player.clone(),
+            event: Vec::new(),
+            rules: Vec::new(),
+        };
+        let p_timed = columns(&conn, "1 AS lap, 4.0 AS fuel, 60.0 AS fuel_capacity");
+        for (player, slower, faster) in [
+            (true, Value::Real(13.0), Value::Real(42.0)),
+            (false, Value::Null, Value::Null),
+        ] {
+            let row = projection(
+                &timed,
+                &BTreeMap::new(),
+                1,
+                &p_timed,
+                &stint,
+                0.0,
+                Some(200.0),
+                true,
+                player,
+            );
+            assert_real_close(&row, "laps_needed", 36.0);
+            assert_eq!(lookup(&row, "stops_needed"), Value::Integer(2), "{row:?}");
+            assert_eq!(
+                lookup(&row, "slower_pct_for_fewer_stops"),
+                slower,
+                "{row:?}"
+            );
+            assert_eq!(lookup(&row, "faster_pct_for_more_stops"), faster, "{row:?}");
+        }
+
         let no_session = Scoring {
             session: None,
             yellow_sectors: Vec::new(),
@@ -13357,6 +13456,7 @@ mod tests {
             &stint,
             0.0,
             Some(200.0),
+            true,
             true,
         );
         for col in [
@@ -13395,6 +13495,7 @@ mod tests {
             0.0,
             Some(200.0),
             true,
+            true,
         );
         assert_eq!(lookup(&non_frac, "limited_by"), Value::Text("energy".into()));
         assert_eq!(lookup(&non_frac, "energy_left_pct"), Value::Null);
@@ -13416,6 +13517,7 @@ mod tests {
             &non_frac_stint,
             0.0,
             Some(200.0),
+            true,
             true,
         );
         assert_eq!(lookup(&non_frac_enough, "stops_needed"), Value::Integer(0));
@@ -15009,6 +15111,33 @@ mod tests {
     fn stops_for_matches_the_projection() {
         assert_eq!(stops_for(Some(-7.97), Some(31.03)), Some(1));
         assert_eq!(stops_for(Some(0.5), Some(31.0)), Some(0));
+    }
+
+    #[test]
+    fn break_even_finds_the_pace_that_changes_the_stop_count() {
+        // 36 laps to go at 93.5 s; 30 laps on a tank; 2 stops now. Laps scale with 1 / pace
+        let stops = |scale: f64| {
+            let laps = (36.0 / scale).ceil();
+            stops_for(Some(2.0 - laps), Some(30.0))
+        };
+        let (slower, faster) = break_even(stops, stops(1.0).unwrap());
+        assert_eq!(stops(1.0), Some(2));
+        // 1 stop needs at most 32 laps: 36 / 1.13 = 31.9 → 32 (36 / 1.12 = 32.1 → 33 isn't enough)
+        assert_eq!(slower, Some(13.0));
+        // 3 stops need 63 or more: 36 / 0.58 = 62.1 → 63 (36 / 0.59 = 61.0 → 62 isn't enough)
+        assert_eq!(faster, Some(42.0));
+    }
+
+    #[test]
+    fn break_even_has_no_fewer_stops_below_zero() {
+        let (slower, faster) = break_even(|s| Some(if s < 0.895 { 1 } else { 0 }), 0);
+        assert_eq!(slower, None);
+        assert_eq!(faster, Some(11.0));
+    }
+
+    #[test]
+    fn break_even_is_null_when_pace_doesnt_change_the_laps() {
+        assert_eq!(break_even(|_| Some(2), 2), (None, None));
     }
 
     #[tokio::test(flavor = "multi_thread")]
