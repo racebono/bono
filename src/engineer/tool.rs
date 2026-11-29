@@ -4328,6 +4328,36 @@ mod tests {
     /// A recorded race: the player (vehicle 1, "Ana Lopes") and Fischer (vehicle 2) right behind
     /// on the right, over three laps of a 1000 m track, Fischer a little quicker.
     pub(super) fn race() -> (tempfile::TempDir, Engineer) {
+        race_with(|_| Some((0.0, 0.0)), |_, _| "Medium")
+    }
+
+    /// `race()` as it starts to rain: 10% from 100 s, the track 50% wet from 150 s, and Fischer
+    /// on wets from lap 2.
+    pub(super) fn changing_race() -> (tempfile::TempDir, Engineer) {
+        race_with(
+            |t| {
+                let rain = if t >= 100.0 { 0.1 } else { 0.0 };
+                let wetness = if t >= 150.0 { 0.5 } else { 0.0 };
+                Some((rain, wetness))
+            },
+            |vehicle, lap| match vehicle == 2 && lap >= 2 {
+                true => "Wet",
+                false => "Medium",
+            },
+        )
+    }
+
+    /// `race()` from a simulator that reports no rain or wetness.
+    pub(super) fn race_without_weather() -> (tempfile::TempDir, Engineer) {
+        race_with(|_| None, |_, _| "Medium")
+    }
+
+    /// `race()` with the session's (rain, wetness) at a time (None: not reported), and each car's
+    /// compound on a lap.
+    fn race_with(
+        weather: fn(f64) -> Option<(f64, f64)>,
+        compound: fn(i64, i64) -> &'static str,
+    ) -> (tempfile::TempDir, Engineer) {
         let dir = tempfile::tempdir().unwrap();
         // Every opponent update recorded, so they're in the player's latest frame
         std::fs::write(
@@ -4350,6 +4380,9 @@ mod tests {
                 s.last_lap_time = last.into();
                 s.best_lap_time = last.into();
                 s.lap_distance = Some(0.0).into();
+                let tyre = compound(vehicle, laps + 1);
+                s.front_tire_compound_name = Some(tyre.to_owned()).into();
+                s.rear_tire_compound_name = Some(tyre.to_owned()).into();
                 // Sectors of 30 s, 35 s and the rest
                 if let Some(last) = last {
                     for (sector, time) in s.sectors.iter_mut().zip([30.0, 35.0, last - 65.0]) {
@@ -4370,7 +4403,10 @@ mod tests {
             s.session_end_time = Some(1800.0).into();
             s.vehicle_count = Some(2).into();
             s.ambient_temperature = Some(21.0).into();
-            s.rain = Some(0.0).into();
+            if let Some((rain, wetness)) = weather(t) {
+                s.rain = Some(rain).into();
+                s.track_wetness_average = Some(wetness).into();
+            }
             s
         };
         recorder.push_scoring(
@@ -4444,7 +4480,9 @@ mod tests {
                     recorder.push_telemetry(&telemetry);
                 }
             }
-            if step % 200 == 0 && step > 0 {
+            // At each lap's end, and as the weather changes
+            let changed = step > 0 && weather(t) != weather(t - 0.5);
+            if step % 200 == 0 && step > 0 || changed {
                 let laps = step / 200;
                 recorder.push_scoring(
                     session(t),
