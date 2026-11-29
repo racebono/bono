@@ -2964,11 +2964,12 @@ impl Writer<'_> {
             let (start, end) = lap.start.zip(lap.end)?;
             percent(time_weighted(changes, start, end))
         };
-        // What it was driven on as it ended: tyres fitted as it ends are the next lap's
+        // What it was driven on as it ended: tyres fitted as it ends are the next lap's.
+        // Without an end time, the latest known; nothing known before the end is NULL.
         let tyres = self.compounds.get(&vehicle).and_then(|series| {
-            lap.end
-                .and_then(|end| series.iter().rev().find(|(t, ..)| *t < end))
-                .or(series.first())
+            lap.end.map_or(series.last(), |end| {
+                series.iter().rev().find(|(t, ..)| *t < end)
+            })
         });
         insert(
             self.conn,
