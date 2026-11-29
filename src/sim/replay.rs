@@ -141,6 +141,8 @@ pub struct Replay {
     path: PathBuf,
     /// Dropped to stop the thread
     stop: Option<mpsc::Sender<()>>,
+    /// Stops the copy in progress, for a thread told to stop mid-copy
+    interrupt: rusqlite::InterruptHandle,
     thread: Option<JoinHandle<()>>,
     _dir: TempDir,
 }
@@ -148,11 +150,24 @@ pub struct Replay {
 impl Replay {
     /// Starts replaying what `options` ask. Blocks: it copies the recording and reads it.
     pub fn start(options: &Options) -> anyhow::Result<Self> {
-        let dir = tempfile::Builder::new().prefix("bono-replay").tempdir()?;
+        Self::start_in(options, &std::env::temp_dir().join("bono-replay"))
+    }
+
+    /// Starts replaying into a new folder in `parent`, first removing what earlier replays left
+    /// there: closing, the app's connections may still have the file open (on Windows, it then
+    /// can't be deleted). A replay still running elsewhere keeps its files, as they're open.
+    fn start_in(options: &Options, parent: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(parent)?;
+        for entry in std::fs::read_dir(parent)?.flatten() {
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                log::debug!("Not removing {}: {e}", entry.path().display());
+            }
+        }
+        let dir = tempfile::Builder::new().tempdir_in(parent)?;
         let conn = timeline::open(&options.file, dir.path())?;
         let timeline = Timeline::load(&conn)?;
         let start = timeline.start(&conn, options.session, options.lap)?;
-        let copier = Copier::new(&conn)?;
+        let copier = Copier::new(&conn, &timeline)?;
         log::info!(
             "Replaying {} from session {}, {}",
             options.file.display(),
@@ -164,12 +179,14 @@ impl Replay {
 
         let ready = Arc::new(AtomicBool::new(false));
         let (stop, stopped) = mpsc::channel();
+        let interrupt = conn.get_interrupt_handle();
         let thread = std::thread::Builder::new().name("replay".into()).spawn({
             let ready = ready.clone();
-            move || {
-                if let Err(e) = play(&conn, &timeline, copier, start, &ready, &stopped) {
-                    log::error!("The replay stopped: {e}");
-                }
+            move || match play(&conn, &timeline, copier, start, &ready, &stopped) {
+                // Closing while it copies interrupts it
+                Err(_) if stopped.try_recv() == Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(e) => log::error!("The replay stopped: {e}"),
+                Ok(()) => {}
             }
         })?;
         Ok(Self {
@@ -177,6 +194,7 @@ impl Replay {
             ready,
             path: dir.path().join(DATABASE),
             stop: Some(stop),
+            interrupt,
             thread: Some(thread),
             _dir: dir,
         })
@@ -217,9 +235,11 @@ fn play(
 }
 
 impl Drop for Replay {
-    /// Stops the thread and waits for it: blocks for as long as its copy in progress takes.
+    /// Stops the thread and waits for it, interrupting the copy in progress (the first can take
+    /// many seconds).
     fn drop(&mut self) {
         self.stop = None;
+        self.interrupt.interrupt();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -376,6 +396,54 @@ mod tests {
         drop(pool);
         tokio::task::spawn_blocking(move || drop(replay))
             .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn starting_removes_what_earlier_replays_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("replays");
+        let left = parent.join("bono-replay-earlier");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join(DATABASE), b"left behind").unwrap();
+
+        let replay = Replay::start_in(&options(fixture::recording(dir.path())), &parent).unwrap();
+        assert!(!left.exists());
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        tokio::task::spawn_blocking(move || drop(replay))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_during_the_first_copy_stops_it() {
+        // A last session with millions of rows before lap 2: its first copy takes seconds
+        let dir = tempfile::tempdir().unwrap();
+        let saved = fixture::recording(dir.path());
+        Connection::open(&saved)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO epoch (id, reason, telemetry_from, session_from, standings_from) \
+                 VALUES (4, 'session', (SELECT max(id) + 1 FROM telemetry), \
+                 (SELECT max(id) + 1 FROM session), (SELECT max(id) + 1 FROM standings));
+                 INSERT INTO telemetry (epoch, vehicle_id, is_player, session_time, lap) \
+                 VALUES (4, 1, 1, 0.0, 1);
+                 WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000000) \
+                 INSERT INTO telemetry (epoch, vehicle_id, is_player, session_time, lap) \
+                 SELECT 4, 2, 0, x * 0.00001, 1 FROM n;
+                 INSERT INTO telemetry (epoch, vehicle_id, is_player, session_time, lap) \
+                 VALUES (4, 1, 1, 100.0, 2);",
+            )
+            .unwrap();
+        let replay = Replay::start(&Options {
+            lap: Some(2),
+            ..options(saved)
+        })
+        .unwrap();
+        let dropped = tokio::task::spawn_blocking(move || drop(replay));
+        tokio::time::timeout(Duration::from_secs(1), dropped)
+            .await
+            .expect("closing waited for the first copy")
             .unwrap();
     }
 
