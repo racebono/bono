@@ -13,6 +13,7 @@ use std::{
     ffi::OsString,
     ops::Range,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// The saved recording's copy, in the replay's folder.
@@ -244,6 +245,30 @@ impl Timeline {
         })
     }
 
+    /// Where playback is `by` after `at`: past an epoch's last row, the next epoch starts at its
+    /// first, straight away. `None` past the recording's end.
+    pub fn advance(&self, at: Position, by: Duration) -> Option<Position> {
+        let time = at.time + by.as_secs_f64();
+        if time <= self.epochs[at.epoch].last_time {
+            return Some(Position { time, ..at });
+        }
+        let epoch = at.epoch + 1;
+        let next = self.epochs.get(epoch)?;
+        Some(Position {
+            epoch,
+            time: next.first_time,
+        })
+    }
+
+    /// The recording's last moment.
+    pub fn end(&self) -> Position {
+        let epoch = self.epochs.len() - 1;
+        Position {
+            epoch,
+            time: self.epochs[epoch].last_time,
+        }
+    }
+
     /// The sessions, one per line, for `--list`.
     pub fn describe(&self) -> String {
         self.sessions
@@ -335,6 +360,27 @@ mod tests {
         let (conn, timeline) = replay(dir.path());
         let error = timeline.start(&conn, Some(5), None).unwrap_err();
         assert!(error.to_string().contains("2 sessions"), "{error}");
+    }
+
+    #[test]
+    fn advance_moves_through_epochs_and_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_conn, timeline) = replay(dir.path());
+        let by = Duration::from_secs(20);
+        assert_eq!(
+            timeline.advance(Position { epoch: 0, time: 280.0 }, by),
+            Some(Position { epoch: 1, time: 0.0 })
+        );
+        assert_eq!(
+            timeline.advance(Position { epoch: 1, time: 180.0 }, by),
+            Some(Position { epoch: 2, time: 210.0 })
+        );
+        assert_eq!(
+            timeline.advance(Position { epoch: 1, time: 100.0 }, by),
+            Some(Position { epoch: 1, time: 120.0 })
+        );
+        assert_eq!(timeline.end(), Position { epoch: 2, time: 390.0 });
+        assert_eq!(timeline.advance(timeline.end(), Duration::from_secs(1)), None);
     }
 
     #[test]
