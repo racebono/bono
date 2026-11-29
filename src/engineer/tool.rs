@@ -3906,8 +3906,9 @@ mod tests {
         // and 3 started in the last 5 min
         assert!(
             quick.contains(
-                "\nCONDITIONS wetness 50%, from 0% 5 min ago, rising | class laps last 5 min: \
-                 Medium 100.0 s (1 car), Wet 100.0 s (1 car), us Medium 100.0 s"
+                "\nCONDITIONS wetness 50%, from 0% 5 min ago, rising | class now: Medium 1, Wet 1 \
+                 | clean laps last 5 min: Medium 100.0 s (1 car, 2 laps, 38% wet), \
+                 Wet 100.0 s (1 car, 2 laps, 38% wet), us Medium 100.0 s (2 laps, 38% wet)"
             ),
             "{quick}"
         );

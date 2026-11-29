@@ -6183,9 +6183,10 @@ const SIMILAR_WETNESS_PCT: f64 = 10.0;
 
 /// The evidence for dry or wet tyres, as `quick` shows it while conditions change (live rain, the
 /// wetness moving, or the player's class on more than one compound with the track wet lately):
-/// the wetness trend, the class's recent clean laps by compound with ours, our laps of earlier
-/// sessions on another compound at similar wetness, and the pace that would change our stop
-/// count. Only the session's rows from `session_from` on count. `None` while nothing changes.
+/// the wetness trend, the class's cars on each compound now, its recent clean laps by compound
+/// with ours and their wetness, our earlier laps on another compound at similar wetness, and the
+/// pace that would change our stop count. Only the session's rows from `session_from` on count.
+/// `None` while nothing changes.
 fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Option<String>> {
     let (Some(now), Some(player)) = (
         scalar::<f64>(conn, "SELECT session_time_s FROM race_state", [])?,
@@ -6232,20 +6233,30 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         .iter()
         .any(|(_, wet, rain)| wet.is_some_and(|w| w > 0.0) || rain.is_some_and(|r| r > 0.0));
     let class = copy(&player, "vehicle_class");
-    // Cars with no compound name don't count
-    let compounds = scalar::<i64>(
+    // The class's cars on each compound now, most first; cars with no compound name left out
+    let class_now = rows(
         conn,
-        "SELECT COUNT(DISTINCT front_compound) FROM cars_now \
-         WHERE vehicle_class IS ? AND front_compound <> ''",
+        "SELECT NULLIF(front_compound, '') AS compound, COUNT(*) AS cars FROM cars_now \
+         WHERE vehicle_class IS ? AND NULLIF(front_compound, '') IS NOT NULL \
+         GROUP BY 1 ORDER BY 2 DESC, 1",
         [&class],
-    )?
-    .unwrap_or(0);
+    )?;
     if !(raining
         || change.is_some_and(|change| change.abs() >= WETNESS_CHANGE_PCT)
-        || compounds > 1 && wet_lately)
+        || class_now.len() > 1 && wet_lately)
     {
         return Ok(None);
     }
+    let count = |n: Option<i64>, thing: &str| {
+        let n = n.unwrap_or(0);
+        format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
+    };
+    // The laps' own wetness: a group's laps can be of drier or wetter minutes than another's
+    let wet = |r: &Row| {
+        r.f("wetness")
+            .map(|wetness| format!(", {wetness:.0}% wet"))
+            .unwrap_or_default()
+    };
 
     let mut parts = Vec::new();
     if let Some(wetness) = wetness_now {
@@ -6263,69 +6274,77 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         });
     }
 
-    // Clean laps of the window, by the compound they were driven on
+    if !class_now.is_empty() {
+        let cars = class_now
+            .iter()
+            .map(|r| {
+                let compound = r.text("compound").unwrap_or_default();
+                format!("{compound} {}", r.i("cars").unwrap_or(0))
+            })
+            .collect::<Vec<_>>();
+        parts.push(format!("class now: {}", cars.join(", ")));
+    }
+
+    // The class's clean laps of the window, by the compound they were driven on
     let since = now - PACE_WINDOW_S;
     let groups = rows(
         conn,
-        "SELECT l.front_compound AS compound, AVG(l.time_s) AS time_s, \
-         COUNT(DISTINCT l.vehicle_id) AS cars \
+        "SELECT NULLIF(l.front_compound, '') AS compound, AVG(l.time_s) AS time_s, \
+         COUNT(DISTINCT l.vehicle_id) AS cars, COUNT(*) AS laps, \
+         AVG(l.wetness_avg_pct) AS wetness \
          FROM lap_stats l JOIN cars_now c USING (vehicle_id) \
          WHERE c.vehicle_class IS ?1 AND l.green = 1 AND l.complete = 1 AND l.time_s > 0 \
-         AND l.start_s >= ?2 AND l.front_compound IS NOT NULL \
-         GROUP BY l.front_compound ORDER BY 2, 1",
+         AND l.start_s >= ?2 AND NULLIF(l.front_compound, '') IS NOT NULL \
+         GROUP BY 1 ORDER BY 2, 1",
         params![class, since],
     )?;
-    let cars = |r: &Row| {
-        let cars = r.i("cars").unwrap_or(0);
-        format!("{cars} car{}", if cars == 1 { "" } else { "s" })
-    };
-    let mut pace = match &groups[..] {
-        [] => None,
-        [one] => Some(format!(
-            "all on {}, {:.1} s ({})",
-            one.text("compound").unwrap_or_default(),
-            one.f("time_s").unwrap_or_default(),
-            cars(one)
-        )),
-        all => Some(
-            all.iter()
-                .map(|r| {
-                    format!(
-                        "{} {:.1} s ({})",
-                        r.text("compound").unwrap_or_default(),
-                        r.f("time_s").unwrap_or_default(),
-                        cars(r)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-    };
+    let mut pace = groups
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {:.1} s ({}, {}{})",
+                r.text("compound").unwrap_or_default(),
+                r.f("time_s").unwrap_or_default(),
+                count(r.i("cars"), "car"),
+                count(r.i("laps"), "lap"),
+                wet(r)
+            )
+        })
+        .collect::<Vec<_>>();
     // Ours on what we're on now
     let compound = player.text("front_compound");
-    let ours = scalar::<f64>(
+    if let Some(ours) = row(
         conn,
-        "SELECT AVG(time_s) FROM lap_stats WHERE vehicle_id = ?1 AND front_compound = ?2 \
+        "SELECT AVG(time_s) AS time_s, COUNT(*) AS laps, AVG(wetness_avg_pct) AS wetness \
+         FROM lap_stats WHERE vehicle_id = ?1 AND front_compound = ?2 \
          AND green = 1 AND complete = 1 AND time_s > 0 AND start_s >= ?3",
         params![player.i("vehicle_id"), compound, since],
-    )?;
-    if let (Some(pace), Some(compound), Some(ours)) = (&mut pace, compound, ours) {
-        pace.push_str(&format!(", us {compound} {ours:.1} s"));
+    )? && let (Some(compound), Some(time)) = (compound, ours.f("time_s"))
+    {
+        pace.push(format!(
+            "us {compound} {time:.1} s ({}{})",
+            count(ours.i("laps"), "lap"),
+            wet(&ours)
+        ));
     }
-    if let Some(pace) = pace {
+    if !groups.is_empty() {
         parts.push(format!(
-            "class laps last {:.0} min: {pace}",
-            PACE_WINDOW_S / 60.0
+            "clean laps last {:.0} min: {}",
+            PACE_WINDOW_S / 60.0,
+            pace.join(", ")
         ));
     }
 
+    // Before a restart in this session too, so not "earlier sessions"
     if let Some(wetness) = wetness_now {
         let earlier = rows(
             conn,
-            "SELECT compound, AVG(time_s) AS time_s, COUNT(*) AS laps FROM earlier_laps \
-             WHERE car = ?1 AND compound IS NOT NULL AND compound IS NOT ?2 AND green = 1 \
-             AND complete = 1 AND time_s > 0 AND ABS(wetness_avg_pct - ?3) <= ?4 \
-             GROUP BY compound ORDER BY 2, 1",
+            "SELECT NULLIF(compound, '') AS compound, AVG(time_s) AS time_s, \
+             COUNT(*) AS laps, AVG(wetness_avg_pct) AS wetness FROM earlier_laps \
+             WHERE car = ?1 AND NULLIF(compound, '') IS NOT NULL AND compound IS NOT ?2 \
+             AND green = 1 AND complete = 1 AND time_s > 0 \
+             AND ABS(wetness_avg_pct - ?3) <= ?4 \
+             GROUP BY 1 HAVING COUNT(*) >= 2 ORDER BY 2, 1",
             params![
                 player.text("vehicle"),
                 compound,
@@ -6334,27 +6353,28 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
             ],
         )?;
         if !earlier.is_empty() {
-            parts.push(
-                earlier
-                    .iter()
-                    .map(|r| {
-                        format!(
-                            "earlier sessions, us on {} at similar wetness: {:.1} s ({} laps)",
-                            r.text("compound").unwrap_or_default(),
-                            r.f("time_s").unwrap_or_default(),
-                            r.i("laps").unwrap_or(0)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            );
+            let laps = earlier
+                .iter()
+                .map(|r| {
+                    format!(
+                        "us on {} {:.1} s ({}{})",
+                        r.text("compound").unwrap_or_default(),
+                        r.f("time_s").unwrap_or_default(),
+                        count(r.i("laps"), "lap"),
+                        wet(r)
+                    )
+                })
+                .collect::<Vec<_>>();
+            parts.push(format!("earlier laps: {}", laps.join(", ")));
         }
     }
 
-    // The pace changes both ways scale every car's laps, as `break_even` takes them
+    // The pace changes both ways scale every car's laps, as `break_even` takes them, from the
+    // stint's average, which can be of drier laps or an earlier session's
     if let Some(stint) = row(
         conn,
-        "SELECT s.stops_needed, s.slower_pct_for_fewer_stops, s.faster_pct_for_more_stops \
+        "SELECT s.stops_needed, s.avg_lap_s, s.slower_pct_for_fewer_stops, \
+         s.faster_pct_for_more_stops \
          FROM stints s JOIN cars_now c ON c.current_stint_id = s.stint_id WHERE c.is_player = 1",
         [],
     )? && let Some(stops) = stint.i("stops_needed")
@@ -6369,14 +6389,22 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
                     true => "the whole field's laps from now average ",
                     false => "",
                 };
-                let plural = if stops == 1 { "" } else { "s" };
                 clauses.push(format!(
-                    "{stops} stop{plural} if {laps}{pct:.0}% {way} or more"
+                    "{} if {laps}{pct:.0}% {way} or more",
+                    count(Some(stops), "stop")
                 ));
             }
         }
         if !clauses.is_empty() {
-            parts.push(clauses.join("; "));
+            let at = match stint.f("avg_lap_s") {
+                Some(avg) => format!(" at our {avg:.1} s laps"),
+                None => " now".into(),
+            };
+            parts.push(format!(
+                "{}{at}: {}",
+                count(Some(stops), "stop"),
+                clauses.join(", ")
+            ));
         }
     }
     Ok((!parts.is_empty()).then(|| parts.join(" | ")))
@@ -15378,6 +15406,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_laps_weigh_the_wetness_and_take_the_tyres_before_the_line() {
+        // As practice 1: the track 50% wet from 150 s, halfway through lap 2, and the player's
+        // wets given first by the standings row that ends lap 2
+        let (dir, engineer) = changing_race();
+        edit_recording(
+            &dir,
+            "UPDATE session SET session_type = 'practice', session_number = 1;
+             UPDATE standings SET vehicle = 'Oreca 07',
+                 front_tire_compound_name = CASE WHEN session_time >= 200 THEN 'Wet'
+                     ELSE 'Medium' END
+                 WHERE vehicle_id = 1;",
+        );
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        next_epoch(
+            &dir,
+            i64::MAX,
+            bono_sim::sql::EpochReason::Session,
+            "qualifying",
+        );
+        // Lap 2's rows are 0% at 100 s and 50% at 150 s and 200 s: 25% for as long as each held
+        // (a plain average of them is 33%). Lap 2 was driven on mediums, lap 3 on wets
+        assert_eq!(
+            query(
+                &engineer,
+                "SELECT lap, wetness_avg_pct, compound FROM earlier_laps ORDER BY rowid",
+            )
+            .await,
+            [
+                ["1", "0", "\"Medium\""],
+                ["2", "25", "\"Medium\""],
+                ["3", "50", "\"Wet\""]
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_restart_marks_the_laps_of_this_session() {
         let (dir, engineer) = race();
         edit_recording(&dir, "UPDATE session SET session_number = 1;");
@@ -16105,7 +16169,10 @@ mod tests {
                 (150.0, Some(0.4), Some(0.05)),
             ],
         );
-        assert_eq!(conditions(&conn).as_deref(), Some("wetness 40%"));
+        assert_eq!(
+            conditions(&conn).as_deref(),
+            Some("wetness 40% | class now: Medium 1")
+        );
     }
 
     #[test]
@@ -16134,10 +16201,11 @@ mod tests {
         )
         .unwrap();
         let line = conditions(&conn).unwrap();
+        assert!(line.contains(" | class now: Medium 4, Wet 3 | "), "{line}");
         assert!(
             line.contains(
-                " | class laps last 5 min: Wet 107.2 s (3 cars), Medium 112.0 s (4 cars), \
-                 us Medium 111.5 s"
+                " | clean laps last 5 min: Wet 107.2 s (3 cars, 3 laps), \
+                 Medium 112.0 s (4 cars, 4 laps), us Medium 111.5 s (1 lap)"
             ),
             "{line}"
         );
@@ -16145,22 +16213,65 @@ mod tests {
     }
 
     #[test]
-    fn conditions_line_leaves_out_unnamed_compounds() {
+    fn conditions_line_gives_each_groups_wetness() {
+        // The track getting wetter: the mediums' laps early in the window and nearly dry, the
+        // wets' late and wet. The mediums look quicker than they'd be now
         let conn = conditions_db(1000.0, &RAINING);
-        class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(800.0, 111.5)]);
-        class_laps(&conn, 3, "Hypercar", None, &[(800.0, 110.0)]);
+        class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(710.0, 104.0)]);
+        class_laps(
+            &conn,
+            3,
+            "Hypercar",
+            Some("Medium"),
+            &[(710.0, 105.0), (810.0, 106.0)],
+        );
+        class_laps(&conn, 4, "Hypercar", Some("Wet"), &[(950.0, 108.0)]);
+        class_laps(&conn, 5, "Hypercar", Some("Wet"), &[(950.0, 108.4)]);
+        for (start, wetness) in [(710.0, 2.0), (810.0, 8.0), (950.0, 45.0)] {
+            conn.execute(
+                "UPDATE lap_stats SET wetness_avg_pct = ? WHERE start_s = ?",
+                params![wetness, start],
+            )
+            .unwrap();
+        }
         let line = conditions(&conn).unwrap();
+        // Medium: 104, 105 and 106 s at 2%, 2% and 8%
         assert!(
             line.contains(
-                "class laps last 5 min: all on Medium, 111.5 s (1 car), us Medium 111.5 s"
+                " | clean laps last 5 min: Medium 105.0 s (2 cars, 3 laps, 4% wet), \
+                 Wet 108.2 s (2 cars, 2 laps, 45% wet), us Medium 104.0 s (1 lap, 2% wet)"
             ),
             "{line}"
         );
-        assert!(!line.contains("NULL"), "{line}");
+    }
+
+    #[test]
+    fn conditions_line_leaves_out_unnamed_compounds() {
+        let conn = conditions_db(1000.0, &RAINING);
+        class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(800.0, 111.5)]);
+        // No name, or an empty one, on track and in our earlier laps
+        class_laps(&conn, 3, "Hypercar", None, &[(800.0, 110.0)]);
+        class_laps(&conn, 4, "Hypercar", Some(""), &[(800.0, 109.0)]);
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO earlier_laps (car, time_s, complete, green, pit, wetness_avg_pct, \
+                 compound) VALUES ('Oreca 07', 108.0, 1, 1, 0, 40.0, '')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            conditions(&conn).as_deref(),
+            Some(
+                "wetness 40%, from 40% 5 min ago, steady | class now: Medium 1 | \
+                 clean laps last 5 min: Medium 111.5 s (1 car, 1 lap), us Medium 111.5 s (1 lap)"
+            )
+        );
         // The track wet lately, steady and the rain stopped: a car with no compound name isn't a
         // second compound
         let conn = conditions_db(1000.0, &[(0.0, Some(0.2), Some(0.0))]);
         class_laps(&conn, 3, "Hypercar", None, &[]);
+        class_laps(&conn, 4, "Hypercar", Some(""), &[]);
         assert_eq!(conditions(&conn), None);
         // One that has a name is
         conn.execute(
@@ -16170,7 +16281,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             conditions(&conn).as_deref(),
-            Some("wetness 20%, from 20% 5 min ago, steady")
+            Some("wetness 20%, from 20% 5 min ago, steady | class now: Medium 1, Wet 1")
         );
     }
 
@@ -16187,7 +16298,7 @@ mod tests {
         class_laps(&conn, 3, "Hypercar", Some("Medium"), &[(800.0, 112.0)]);
         let line = conditions(&conn).unwrap();
         assert!(
-            line.contains("class laps last 5 min: all on Medium, 112.0 s (1 car)"),
+            line.ends_with(" | clean laps last 5 min: Medium 112.0 s (1 car, 1 lap)"),
             "{line}"
         );
         assert!(!line.contains(" us "), "{line}");
@@ -16209,8 +16320,23 @@ mod tests {
         }
         let line = conditions(&conn).unwrap();
         assert!(
+            line.ends_with(
+                " | class now: Medium 7 | clean laps last 5 min: Medium 112.0 s (7 cars, 7 laps), \
+                 us Medium 111.5 s (1 lap)"
+            ),
+            "{line}"
+        );
+        // One just in on wets, without a clean lap on them yet
+        conn.execute(
+            "UPDATE cars_now SET front_compound = 'Wet' WHERE vehicle_id = 8",
+            [],
+        )
+        .unwrap();
+        let line = conditions(&conn).unwrap();
+        assert!(
             line.contains(
-                "class laps last 5 min: all on Medium, 112.0 s (7 cars), us Medium 111.5 s"
+                " | class now: Medium 6, Wet 1 | clean laps last 5 min: Medium 112.0 s (7 cars, \
+                 7 laps), "
             ),
             "{line}"
         );
@@ -16235,32 +16361,35 @@ mod tests {
         earlier("Oreca 07", "Wet", 35.0, 140.0, false);
         earlier("Ferrari 499P", "Wet", 40.0, 100.0, true);
         earlier("Oreca 07", "Medium", 40.0, 115.0, true);
+        // Nor a compound with a single lap
+        earlier("Oreca 07", "Inter", 40.0, 104.0, true);
         let line = conditions(&conn).unwrap();
         assert!(
-            line.ends_with(" | earlier sessions, us on Wet at similar wetness: 108.0 s (6 laps)"),
+            line.ends_with(" | earlier laps: us on Wet 108.0 s (6 laps, 35% wet)"),
             "{line}"
         );
         // At 70%, not similar
         conn.execute("UPDATE earlier_laps SET wetness_avg_pct = 70.0", [])
             .unwrap();
         let line = conditions(&conn).unwrap();
-        assert!(!line.contains("earlier sessions"), "{line}");
+        assert!(!line.contains("earlier laps"), "{line}");
     }
 
     #[test]
     fn conditions_line_gives_the_break_even() {
         let conn = conditions_db(1000.0, &RAINING);
         conn.execute(
-            "INSERT INTO stints (stint_id, vehicle_id, stint_number, stops_needed, \
-             slower_pct_for_fewer_stops, faster_pct_for_more_stops) VALUES (1, 1, 1, 2, 6.0, 12.0)",
+            "INSERT INTO stints (stint_id, vehicle_id, stint_number, stops_needed, avg_lap_s, \
+             slower_pct_for_fewer_stops, faster_pct_for_more_stops) \
+             VALUES (1, 1, 1, 2, 93.5, 6.0, 12.0)",
             [],
         )
         .unwrap();
         let line = conditions(&conn).unwrap();
         assert!(
             line.ends_with(
-                " | 1 stop if the whole field's laps from now average 6% slower or more; \
-                 3 stops if 12% faster or more"
+                " | 2 stops at our 93.5 s laps: 1 stop if the whole field's laps from now average \
+                 6% slower or more, 3 stops if 12% faster or more"
             ),
             "{line}"
         );
@@ -16270,15 +16399,21 @@ mod tests {
         let line = conditions(&conn).unwrap();
         assert!(
             line.ends_with(
-                " | 3 stops if the whole field's laps from now average 12% faster or more"
+                " | 2 stops at our 93.5 s laps: 3 stops if the whole field's laps from now \
+                 average 12% faster or more"
             ),
             "{line}"
         );
+        // Without our average
+        conn.execute("UPDATE stints SET avg_lap_s = NULL", [])
+            .unwrap();
+        let line = conditions(&conn).unwrap();
+        assert!(line.contains(" | 2 stops now: 3 stops if "), "{line}");
         conn.execute("UPDATE stints SET faster_pct_for_more_stops = NULL", [])
             .unwrap();
         assert_eq!(
             conditions(&conn).as_deref(),
-            Some("wetness 40%, from 40% 5 min ago, steady")
+            Some("wetness 40%, from 40% 5 min ago, steady | class now: Medium 1")
         );
     }
 
