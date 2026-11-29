@@ -23,7 +23,8 @@ pub fn recording(dir: &Path) -> PathBuf {
         session(&conn, 1, t as f64, "practice");
         standing(&conn, 1, Some(t as f64));
     }
-    forecast(&conn, 1, 0.0);
+    // Read on the clock of the last scoring update, which needn't have written a session row
+    forecast(&conn, 1, 200.0);
     event(&conn, 1, 0.0);
 
     // The race, laps 1 and 2
@@ -41,7 +42,8 @@ pub fn recording(dir: &Path) -> PathBuf {
     for t in [Some(0.0), Some(50.0), Some(100.0), None, Some(150.0)] {
         standing(&conn, 2, t);
     }
-    forecast(&conn, 2, 155.0);
+    // The clock went back: read in the race
+    forecast(&conn, 2, 120.0);
 
     // Back from watching a replay: the race goes on, laps 3 and 4
     sql::begin_epoch(&conn, 3, EpochReason::Replay).unwrap();
@@ -52,6 +54,8 @@ pub fn recording(dir: &Path) -> PathBuf {
         session(&conn, 3, t as f64, "race");
         standing(&conn, 3, Some(t as f64));
     }
+    // After the last session row, past the race's first epoch
+    forecast(&conn, 3, 380.0);
     path
 }
 
