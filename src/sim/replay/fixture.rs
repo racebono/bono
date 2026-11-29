@@ -79,7 +79,7 @@ fn player(conn: &Connection, epoch: i64, t: f64, lap: Option<i64>) -> i64 {
 }
 
 /// A telemetry row, returning its id.
-pub fn telemetry(
+fn telemetry(
     conn: &Connection,
     epoch: i64,
     vehicle: i64,
