@@ -28,6 +28,7 @@ mod memory;
 pub mod pit;
 #[cfg(any(windows, test))]
 mod probe;
+pub mod replay;
 #[cfg(windows)]
 mod rrre;
 
