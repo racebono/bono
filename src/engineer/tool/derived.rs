@@ -6083,6 +6083,33 @@ fn projection(
 
 /// What the player's current stint is on course for, as `quick` shows it: use per lap and how long
 /// it lasts, the tank, and in a race what reaching the flag takes. `None` before any use is known.
+/// "N stops needed", with the pace it assumes and how far the field's pace must move from it for
+/// one stop fewer or more (`stints`' break-even), so the count never reads as fixed
+fn stops_text(s: &Row, stops: i64) -> String {
+    let count = |n: i64| format!("{n} stop{}", if n == 1 { "" } else { "s" });
+    let mut text = format!("{} needed", count(stops));
+    let mut clauses = Vec::new();
+    for (column, stops, way) in [
+        ("slower_pct_for_fewer_stops", stops - 1, "slower"),
+        ("faster_pct_for_more_stops", stops + 1, "faster"),
+    ] {
+        if let Some(pct) = s.f(column) {
+            let laps = match clauses.is_empty() {
+                true => "the field's laps from now average ",
+                false => "",
+            };
+            clauses.push(format!("{} if {laps}{pct:.0}% {way} or more", count(stops)));
+        }
+    }
+    if !clauses.is_empty() {
+        if let Some(avg) = s.f("avg_lap_s") {
+            text.push_str(&format!(" at our {avg:.1} s laps"));
+        }
+        text.push_str(&format!(" ({})", clauses.join(", ")));
+    }
+    text
+}
+
 fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64, String)>> {
     let Some(s) = row(
         conn,
@@ -6154,8 +6181,7 @@ fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64,
                 finish.push_str(&format!(", {energy:.1}% VE to add in total"));
             }
             if let Some(stops) = s.i("stops_needed") {
-                let plural = if stops == 1 { "" } else { "s" };
-                finish.push_str(&format!(", {stops} stop{plural} needed"));
+                finish.push_str(&format!(", {}", stops_text(&s, stops)));
             }
             // More than this isn't driven
             if let Some(save) = s.f("save_pct_needed").filter(|save| *save < 10.0) {
@@ -6184,8 +6210,9 @@ const SIMILAR_WETNESS_PCT: f64 = 10.0;
 /// The evidence for dry or wet tyres, as `quick` shows it while conditions change (live rain, the
 /// wetness moving, or the player's class on more than one compound with the track wet lately):
 /// the wetness trend, the class's cars on each compound now, its recent clean laps by compound
-/// with ours and their wetness, our earlier laps on another compound at similar wetness, and the
-/// pace that would change our stop count. Only the session's rows from `session_from` on count.
+/// with ours and their wetness, and our earlier laps on another compound at similar wetness
+/// (`STRATEGY` gives the pace that would change our stop count). Only the session's rows from
+/// `session_from` on count.
 /// `None` while nothing changes.
 fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Option<String>> {
     let (Some(now), Some(player)) = (
@@ -6369,44 +6396,6 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         }
     }
 
-    // The pace changes both ways scale every car's laps, as `break_even` takes them, from the
-    // stint's average, which can be of drier laps or an earlier session's
-    if let Some(stint) = row(
-        conn,
-        "SELECT s.stops_needed, s.avg_lap_s, s.slower_pct_for_fewer_stops, \
-         s.faster_pct_for_more_stops \
-         FROM stints s JOIN cars_now c ON c.current_stint_id = s.stint_id WHERE c.is_player = 1",
-        [],
-    )? && let Some(stops) = stint.i("stops_needed")
-    {
-        let mut clauses = Vec::<String>::new();
-        for (column, stops, way) in [
-            ("slower_pct_for_fewer_stops", stops - 1, "slower"),
-            ("faster_pct_for_more_stops", stops + 1, "faster"),
-        ] {
-            if let Some(pct) = stint.f(column) {
-                let laps = match clauses.is_empty() {
-                    true => "the whole field's laps from now average ",
-                    false => "",
-                };
-                clauses.push(format!(
-                    "{} if {laps}{pct:.0}% {way} or more",
-                    count(Some(stops), "stop")
-                ));
-            }
-        }
-        if !clauses.is_empty() {
-            let at = match stint.f("avg_lap_s") {
-                Some(avg) => format!(" at our {avg:.1} s laps"),
-                None => " now".into(),
-            };
-            parts.push(format!(
-                "{}{at}: {}",
-                count(Some(stops), "stop"),
-                clauses.join(", ")
-            ));
-        }
-    }
     Ok((!parts.is_empty()).then(|| parts.join(" | ")))
 }
 
@@ -16376,45 +16365,36 @@ mod tests {
     }
 
     #[test]
-    fn conditions_line_gives_the_break_even() {
-        let conn = conditions_db(1000.0, &RAINING);
-        conn.execute(
-            "INSERT INTO stints (stint_id, vehicle_id, stint_number, stops_needed, avg_lap_s, \
-             slower_pct_for_fewer_stops, faster_pct_for_more_stops) \
-             VALUES (1, 1, 1, 2, 93.5, 6.0, 12.0)",
-            [],
-        )
-        .unwrap();
-        let line = conditions(&conn).unwrap();
-        assert!(
-            line.ends_with(
-                " | 2 stops at our 93.5 s laps: 1 stop if the whole field's laps from now average \
-                 6% slower or more, 3 stops if 12% faster or more"
-            ),
-            "{line}"
+    fn stops_text_gives_the_pace_the_count_hinges_on() {
+        let conn = Connection::open_in_memory().unwrap();
+        let stint = |slower: Option<f64>, faster: Option<f64>, avg: Option<f64>| {
+            row(
+                &conn,
+                "SELECT ? AS slower_pct_for_fewer_stops, ? AS faster_pct_for_more_stops, \
+                 ? AS avg_lap_s",
+                rusqlite::params![slower, faster, avg],
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(
+            stops_text(&stint(Some(6.0), Some(12.0), Some(93.5)), 2),
+            "2 stops needed at our 93.5 s laps (1 stop if the field's laps from now average 6% \
+             slower or more, 3 stops if 12% faster or more)"
         );
-        // Only one way
-        conn.execute("UPDATE stints SET slower_pct_for_fewer_stops = NULL", [])
-            .unwrap();
-        let line = conditions(&conn).unwrap();
-        assert!(
-            line.ends_with(
-                " | 2 stops at our 93.5 s laps: 3 stops if the whole field's laps from now \
-                 average 12% faster or more"
-            ),
-            "{line}"
+        // Only one way, and none fewer than no stop
+        assert_eq!(
+            stops_text(&stint(Some(9.0), None, Some(93.5)), 1),
+            "1 stop needed at our 93.5 s laps (0 stops if the field's laps from now average 9% \
+             slower or more)"
         );
         // Without our average
-        conn.execute("UPDATE stints SET avg_lap_s = NULL", [])
-            .unwrap();
-        let line = conditions(&conn).unwrap();
-        assert!(line.contains(" | 2 stops now: 3 stops if "), "{line}");
-        conn.execute("UPDATE stints SET faster_pct_for_more_stops = NULL", [])
-            .unwrap();
         assert_eq!(
-            conditions(&conn).as_deref(),
-            Some("wetness 40%, from 40% 5 min ago, steady | class now: Medium 1")
+            stops_text(&stint(None, Some(12.0), None), 2),
+            "2 stops needed (3 stops if the field's laps from now average 12% faster or more)"
         );
+        // No change within reach: the count alone
+        assert_eq!(stops_text(&stint(None, None, Some(93.5)), 2), "2 stops needed");
     }
 
     #[test]
