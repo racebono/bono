@@ -1504,13 +1504,14 @@ impl Scoring {
                                 .into(),
                         );
                         let last = passed.last().map_or(0.0, |r| chance(r));
-                        match s.f("rain") {
-                            Some(rain) if rain > 0.0 && chance(next) == 0.0 => {
+                        // Raining as WEATHER rounds it, so the two lines agree
+                        match s.f("rain").map(|rain| rain >= 0.005) {
+                            Some(true) if chance(next) == 0.0 => {
                                 parts.push("raining now although the next point says 0%".into());
                             }
-                            Some(rain) if rain == 0.0 && last >= 0.5 && chance(next) >= 0.5 => {
+                            Some(false) if last >= 0.5 && chance(next) >= 0.5 => {
                                 parts.push(format!(
-                                    "dry now although the points around now say {:.0}% and {:.0}%",
+                                    "no rain now although the points around now say {:.0}% and {:.0}%",
                                     last * 100.0,
                                     chance(next) * 100.0
                                 ));
@@ -3684,7 +3685,7 @@ mod tests {
         );
         let line = dry.forecast_line(&conn, Some(5000.0)).unwrap().unwrap();
         assert!(
-            line.ends_with(" | dry now although the points around now say 80% and 70%"),
+            line.ends_with(" | no rain now although the points around now say 80% and 70%"),
             "{line}"
         );
         // Neither disagrees elsewhere
@@ -6076,6 +6077,8 @@ mod evals {
                     // The setup outline the conversation has, kept with a turn that showed it
                     let mut shown = None;
                     let mut last = None;
+                    // An earlier turn that failed leaves the eval's own without its context
+                    let mut every_turn_ok = true;
                     for (turn, question) in questions.into_iter().enumerate() {
                         let mut offered = shown;
                         let question =
@@ -6103,6 +6106,7 @@ mod evals {
                             });
                         }).await;
                         let elapsed = turn_start.elapsed();
+                        every_turn_ok &= reply.is_ok();
                         if (reply.as_ref()).is_ok_and(|reply| reply.stop != StopReason::Refusal) {
                             shown = offered;
                         }
@@ -6161,7 +6165,7 @@ mod evals {
                             "cache_read_tokens": reply.as_ref().map_or(0, |r| r.usage.cache_read_tokens),
                             "input_tokens": reply.as_ref().map_or(0, |r| r.usage.total_input_tokens()),
                             "output_tokens": reply.as_ref().map_or(0, |r| r.usage.output_tokens),
-                            "success": reply.is_ok(),
+                            "success": every_turn_ok,
                             "total_tokens": tokens,
                             "duration_ms": elapsed.as_millis() as u64,
                             "total_duration_seconds": elapsed.as_secs_f64(),

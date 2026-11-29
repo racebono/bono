@@ -54,7 +54,7 @@ def conditions(weather, lap):
     if weather == 'rain':
         return (0.15, round(min(0.40, 0.08 * (lap - 5)), 2)) if lap >= 6 else (0.0, 0.0)
     if weather == 'drying':
-        return 0.0, round(max(0.0, 0.40 - 0.08 * max(0, lap - 5)), 2)
+        return 0.0, round(max(0.08, 0.40 - 0.08 * max(0, lap - 5)), 2)
     return 0.0, 0.0
 
 
@@ -298,7 +298,7 @@ def check(conn, weather, traces, lap_durations):
     # The weather as the player starts each lap, then now
     rows = conn.execute('SELECT rain, track_wetness_average FROM session ORDER BY id').fetchall()
     rain, wetness = {'rain': ([0.0] * 5 + [0.15] * 6, [0.0] * 5 + [0.08, 0.16, 0.24, 0.32, 0.40, 0.40]),
-                     'drying': ([0.0] * 11, [0.40] * 5 + [0.32, 0.24, 0.16, 0.08, 0.0, 0.0])}[weather]
+                     'drying': ([0.0] * 11, [0.40] * 5 + [0.32, 0.24, 0.16, 0.08, 0.08, 0.08])}[weather]
     assert rows == list(zip(rain, wetness)) + [rows[-2]], rows
 
     # The cars that stop: in the pit lane on laps 7 and 8 only, on the other tyres from lap 8
