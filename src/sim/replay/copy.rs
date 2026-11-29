@@ -16,7 +16,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 const TIMED: [(&str, &[(&str, &str)]); 3] = [
     (
         "telemetry",
-        &[("telemetry_wheel", "telemetry_id"), ("car_state", "telemetry_id")],
+        &[
+            ("telemetry_wheel", "telemetry_id"),
+            ("car_state", "telemetry_id"),
+        ],
     ),
     ("session", &[("session_sector", "session_id")]),
     ("standings", &[("standing_sector", "standing_id")]),
@@ -48,21 +51,34 @@ impl Copier {
             .prepare("SELECT id, session_time FROM src.session ORDER BY id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(i64, Option<f64>)>>>()?;
-        let generations = |sql: &str| {
-            conn.prepare(sql)?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<(i64, Option<f64>)>>>()
+        // Each generation of the tables' rows, with when it was read. Tables the recording doesn't
+        // have (older ones may not) have none
+        let generations = |tables: &[&str]| {
+            let mut rows = Vec::new();
+            for table in tables {
+                let exists = conn
+                    .prepare_cached(
+                        "SELECT 1 FROM src.sqlite_master WHERE type = 'table' AND name = ?1",
+                    )?
+                    .exists([table])?;
+                if exists {
+                    rows.push(format!(
+                        "SELECT generation, session_time AS t FROM src.{table}"
+                    ));
+                }
+            }
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            conn.prepare(&format!(
+                "SELECT generation, min(t) FROM ({}) GROUP BY generation ORDER BY generation",
+                rows.join(" UNION ALL ")
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, Option<f64>)>>>()
         };
-        let forecasts = generations(
-            "SELECT generation, min(session_time) FROM src.forecast GROUP BY generation \
-             ORDER BY generation",
-        )?;
-        let events = generations(
-            "SELECT generation, min(t) FROM (\
-                 SELECT generation, session_time AS t FROM src.event_session \
-                 UNION ALL SELECT generation, session_time FROM src.event_rule\
-             ) GROUP BY generation ORDER BY generation",
-        )?;
+        let forecasts = generations(&["forecast"])?;
+        let events = generations(&["event_session", "event_rule"])?;
         Ok(Self {
             cursors: [0; 3],
             epoch: i64::MIN,
@@ -85,7 +101,12 @@ impl Copier {
         let tx = conn.unchecked_transaction()?;
 
         if epoch > self.epoch {
-            copy(conn, "epoch", "id > ?1 AND id <= ?2", params![self.epoch, epoch])?;
+            copy(
+                conn,
+                "epoch",
+                "id > ?1 AND id <= ?2",
+                params![self.epoch, epoch],
+            )?;
             self.epoch = epoch;
         }
         if !self.started {
@@ -113,13 +134,23 @@ impl Copier {
             let range = params![from, to_id];
             copy(conn, table, "id > ?1 AND id <= ?2", range)?;
             for (child, parent) in *children {
-                copy(conn, child, &format!("{parent} > ?1 AND {parent} <= ?2"), range)?;
+                copy(
+                    conn,
+                    child,
+                    &format!("{parent} > ?1 AND {parent} <= ?2"),
+                    range,
+                )?;
             }
             match *table {
-                "telemetry" => copy_setups(conn, "telemetry_id > ?1 AND telemetry_id <= ?2", range)?,
+                "telemetry" => {
+                    copy_setups(conn, "telemetry_id > ?1 AND telemetry_id <= ?2", range)?
+                }
                 "session" => {
                     let gone = |list: &[(i64, i64)], copied: usize| {
-                        list[copied..].iter().take_while(|(_, s)| *s <= to_id).count()
+                        list[copied..]
+                            .iter()
+                            .take_while(|(_, s)| *s <= to_id)
+                            .count()
                     };
                     let n = gone(&self.forecasts, self.forecasts_copied);
                     for (generation, _) in &self.forecasts[self.forecasts_copied..][..n] {
@@ -128,7 +159,12 @@ impl Copier {
                     self.forecasts_copied += n;
                     let n = gone(&self.events, self.events_copied);
                     for (generation, _) in &self.events[self.events_copied..][..n] {
-                        copy(conn, "event_session", "generation = ?1", params![generation])?;
+                        copy(
+                            conn,
+                            "event_session",
+                            "generation = ?1",
+                            params![generation],
+                        )?;
                         copy(conn, "event_rule", "generation = ?1", params![generation])?;
                     }
                     self.events_copied += n;
@@ -143,7 +179,10 @@ impl Copier {
 
 /// The session row each generation was read after, in order: the next with the same time on the
 /// clock, or else the next later one, or else the last.
-fn match_sessions(sessions: &[(i64, Option<f64>)], generations: &[(i64, Option<f64>)]) -> Vec<(i64, i64)> {
+fn match_sessions(
+    sessions: &[(i64, Option<f64>)],
+    generations: &[(i64, Option<f64>)],
+) -> Vec<(i64, i64)> {
     let mut at = 0;
     generations
         .iter()
@@ -212,7 +251,17 @@ mod tests {
     use std::path::Path;
 
     fn replay(dir: &Path) -> (Connection, Timeline) {
-        let conn = open(&recording(dir), dir).unwrap();
+        edited(dir, "")
+    }
+
+    /// The fixture, changed by `edit` before it's opened (the replay only reads it).
+    fn edited(dir: &Path, edit: &str) -> (Connection, Timeline) {
+        let saved = recording(dir);
+        Connection::open(&saved)
+            .unwrap()
+            .execute_batch(edit)
+            .unwrap();
+        let conn = open(&saved, dir).unwrap();
         let timeline = Timeline::load(&conn).unwrap();
         (conn, timeline)
     }
@@ -233,7 +282,10 @@ mod tests {
         copier.copy_until(&conn, &timeline, at(2, 210.0)).unwrap();
 
         assert_eq!(
-            count(&conn, "SELECT count(*) FROM main.telemetry WHERE epoch <= 2"),
+            count(
+                &conn,
+                "SELECT count(*) FROM main.telemetry WHERE epoch <= 2"
+            ),
             count(&conn, "SELECT count(*) FROM src.telemetry WHERE epoch <= 2"),
         );
         assert_eq!(
@@ -248,14 +300,19 @@ mod tests {
             2
         );
         let epochs: String = conn
-            .query_row("SELECT group_concat(id) FROM (SELECT id FROM main.epoch ORDER BY id)", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT group_concat(id) FROM (SELECT id FROM main.epoch ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(epochs, "1,2,3");
 
         // The wheels and car states of exactly the player rows copied
-        let players = count(&conn, "SELECT count(*) FROM main.telemetry WHERE is_player = 1");
+        let players = count(
+            &conn,
+            "SELECT count(*) FROM main.telemetry WHERE is_player = 1",
+        );
         for child in ["telemetry_wheel", "car_state"] {
             assert_eq!(
                 count(&conn, &format!("SELECT count(*) FROM main.{child}")),
@@ -303,16 +360,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (conn, timeline) = replay(dir.path());
         let mut copier = Copier::new(&conn).unwrap();
-        let generations =
-            |conn: &Connection| count(conn, "SELECT coalesce(max(generation), 0) FROM main.forecast");
+        let generations = |conn: &Connection| {
+            count(
+                conn,
+                "SELECT coalesce(max(generation), 0) FROM main.forecast",
+            )
+        };
 
         copier.copy_until(&conn, &timeline, at(0, 0.0)).unwrap();
         assert_eq!(
-            count(&conn, "SELECT count(*) FROM main.event_session WHERE generation = 1"),
+            count(
+                &conn,
+                "SELECT count(*) FROM main.event_session WHERE generation = 1"
+            ),
             1
         );
         assert_eq!(
-            count(&conn, "SELECT count(*) FROM main.event_rule WHERE generation = 1"),
+            count(
+                &conn,
+                "SELECT count(*) FROM main.event_rule WHERE generation = 1"
+            ),
             1
         );
         copier.copy_until(&conn, &timeline, at(1, 100.0)).unwrap();
@@ -338,13 +405,11 @@ mod tests {
     #[test]
     fn out_of_order_rows_are_not_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let (conn, timeline) = replay(dir.path());
-        conn.execute(
-            "INSERT INTO src.telemetry (epoch, vehicle_id, is_player, session_time) \
+        let (conn, timeline) = edited(
+            dir.path(),
+            "INSERT INTO telemetry (epoch, vehicle_id, is_player, session_time) \
              VALUES (3, 2, 0, 299.5)",
-            [],
-        )
-        .unwrap();
+        );
         let mut copier = Copier::new(&conn).unwrap();
         copier.copy_until(&conn, &timeline, at(2, 300.0)).unwrap();
         copier.copy_until(&conn, &timeline, at(2, 390.0)).unwrap();
@@ -355,12 +420,45 @@ mod tests {
     }
 
     #[test]
+    fn missing_event_tables_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, timeline) = edited(dir.path(), "DROP TABLE event_rule;");
+        let mut copier = Copier::new(&conn).unwrap();
+        copier.copy_until(&conn, &timeline, at(0, 0.0)).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM main.event_session"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM main.event_rule"), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, timeline) = edited(dir.path(), "DROP TABLE forecast;");
+        let mut copier = Copier::new(&conn).unwrap();
+        copier.copy_until(&conn, &timeline, at(2, 390.0)).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM main.forecast"), 0);
+    }
+
+    #[test]
+    fn the_saved_recording_is_never_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = recording(dir.path());
+        let before = std::fs::read(&saved).unwrap();
+        let conn = open(&saved, dir.path()).unwrap();
+        let timeline = Timeline::load(&conn).unwrap();
+        let mut copier = Copier::new(&conn).unwrap();
+        copier.copy_until(&conn, &timeline, at(2, 390.0)).unwrap();
+        assert!(conn.execute("DELETE FROM src.telemetry", []).is_err());
+        drop(conn);
+        assert!(std::fs::read(&saved).unwrap() == before);
+    }
+
+    #[test]
     fn null_times_count_as_due() {
         let dir = tempfile::tempdir().unwrap();
         let (conn, timeline) = replay(dir.path());
         let mut copier = Copier::new(&conn).unwrap();
         let untimed = |conn: &Connection| {
-            count(conn, "SELECT count(*) FROM main.standings WHERE session_time IS NULL")
+            count(
+                conn,
+                "SELECT count(*) FROM main.standings WHERE session_time IS NULL",
+            )
         };
         copier.copy_until(&conn, &timeline, at(1, 99.0)).unwrap();
         assert_eq!(untimed(&conn), 0);
@@ -371,13 +469,12 @@ mod tests {
     #[test]
     fn columns_missing_or_extra_are_tolerated() {
         let dir = tempfile::tempdir().unwrap();
-        let (conn, timeline) = replay(dir.path());
-        conn.execute_batch(
-            "ALTER TABLE src.telemetry DROP COLUMN delta_best;
-             ALTER TABLE src.telemetry ADD COLUMN from_the_future REAL;
-             CREATE TABLE src.future_table (x);",
-        )
-        .unwrap();
+        let (conn, timeline) = edited(
+            dir.path(),
+            "ALTER TABLE telemetry DROP COLUMN delta_best;
+             ALTER TABLE telemetry ADD COLUMN from_the_future REAL;
+             CREATE TABLE future_table (x);",
+        );
         let mut copier = Copier::new(&conn).unwrap();
         copier.copy_until(&conn, &timeline, at(2, 390.0)).unwrap();
         assert_eq!(
@@ -385,7 +482,10 @@ mod tests {
             count(&conn, "SELECT count(*) FROM src.telemetry"),
         );
         assert_eq!(
-            count(&conn, "SELECT count(*) FROM main.telemetry WHERE delta_best IS NOT NULL"),
+            count(
+                &conn,
+                "SELECT count(*) FROM main.telemetry WHERE delta_best IS NOT NULL"
+            ),
             0
         );
     }

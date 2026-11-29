@@ -1,7 +1,7 @@
 //! A saved recording's sessions, and where in it playback is.
 //!
-//! A replay works on a copy of the saved file, attached as `src` to the database it grows (see
-//! `copy`), so the pilot's file is never touched. A recording is split into epochs (see
+//! A replay reads the saved file, attached read-only as `src` to the database it grows (see
+//! `copy`), so the pilot's file is never changed. A recording is split into epochs (see
 //! `bono_sim::sql`); the pilot picks sessions, each a run of epochs: a new session, a clear or the
 //! start of recording begins one, while the epochs a replay or a clock jump begin carry on the
 //! session before.
@@ -9,37 +9,24 @@
 use anyhow::{Context, bail};
 use bono_sim::{recorder::DATABASE, sql};
 use rusqlite::{Connection, OptionalExtension};
-use std::{
-    ffi::OsString,
-    ops::Range,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{ops::Range, path::Path, time::Duration};
 
-/// The saved recording's copy, in the replay's folder.
-const SOURCE: &str = "source.db";
-
-/// Copies `source` (with its WAL, if it has one) into `dir`, and opens a new recording there with
-/// the copy attached as `src`. Blocks: it copies the file.
+/// Opens a new recording in `dir`, with `source` attached read-only as `src`. Blocks: it opens
+/// files.
 pub fn open(source: &Path, dir: &Path) -> anyhow::Result<Connection> {
-    let copy = dir.join(SOURCE);
-    std::fs::copy(source, &copy).with_context(|| format!("Can't read {}", source.display()))?;
-    let wal = |path: &Path| {
-        let mut wal = OsString::from(path.as_os_str());
-        wal.push("-wal");
-        PathBuf::from(wal)
-    };
-    if wal(source).is_file() {
-        std::fs::copy(wal(source), wal(&copy))?;
+    // Copying a recording of a long race (gigabytes) would take minutes: it's read where it is
+    let source = std::path::absolute(source)?;
+    if !source.is_file() {
+        bail!("There's no recording at {}", source.display());
     }
 
     let conn = Connection::open(dir.join(DATABASE))?;
-    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    // A throwaway file: what's copied before playback starts (up to gigabytes) is written once,
+    // without a journal, and nothing waits for the disk. Playback switches it to WAL (`go_live`)
+    conn.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")?;
     sql::create_tables(&conn)?;
-    let copy = copy
-        .to_str()
-        .context("The replay's folder isn't a valid path")?;
-    conn.execute("ATTACH ?1 AS src", [copy])?;
+    conn.execute("ATTACH ?1 AS src", [read_only_uri(&source)?])
+        .with_context(|| format!("Can't read {}", source.display()))?;
 
     let epochs = conn
         .prepare("SELECT 1 FROM src.sqlite_master WHERE type = 'table' AND name = 'epoch'")?
@@ -51,6 +38,37 @@ pub fn open(source: &Path, dir: &Path) -> anyhow::Result<Connection> {
         );
     }
     Ok(conn)
+}
+
+/// Puts the replay's recording in WAL mode, so the app's connections can read it while it grows.
+pub fn go_live(conn: &Connection) -> rusqlite::Result<()> {
+    conn.query_row("PRAGMA main.journal_mode = WAL", [], |_| Ok(()))
+}
+
+/// The absolute `path` as an SQLite URI that opens it read-only (see
+/// https://www.sqlite.org/uri.html): SQLite never writes to it, though it may make the `-shm` file
+/// a WAL database needs beside it.
+fn read_only_uri(path: &Path) -> anyhow::Result<String> {
+    let path = path
+        .to_str()
+        .context("The recording's path isn't valid Unicode")?
+        .replace('\\', "/");
+    // e.g. file:///D:/races/telemetry.db on Windows, file:///home/races/telemetry.db elsewhere
+    let mut uri = String::from(if path.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                uri.push(byte as char)
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push_str("?mode=ro");
+    Ok(uri)
 }
 
 /// An epoch of the recording, with the times its rows span (both 0 if it has none).
@@ -126,42 +144,49 @@ impl Timeline {
             (rows[i].from[table], end)
         };
 
+        // The first or last value of `column` in an id range (rows are recorded in time order, and
+        // laps only go up): read from one end, it never scans a long race's gigabytes
+        let end_value = |table: &str, column: &str, filter: &str, (from, to), last: bool| {
+            conn.prepare_cached(&format!(
+                "SELECT {column} FROM src.{table} WHERE id >= ?1 AND id < ?2 AND {column} IS NOT \
+                 NULL{filter} ORDER BY id {} LIMIT 1",
+                if last { "DESC" } else { "ASC" }
+            ))?
+            .query_row([from, to], |r| r.get::<_, f64>(0))
+            .optional()
+        };
+
         let mut epochs = Vec::with_capacity(rows.len());
         // Whether the player drove in each epoch, and the highest lap they were on
         let mut player = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
             let (mut first, mut last) = (None::<f64>, None::<f64>);
             for (table, name) in TIMED.iter().enumerate() {
-                let (min, max): (Option<f64>, Option<f64>) = conn.query_row(
-                    &format!(
-                        "SELECT min(session_time), max(session_time) FROM src.{name} \
-                         WHERE id >= ?1 AND id < ?2"
-                    ),
-                    <[i64; 2]>::from(range(i, table)),
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                first = [first, min].into_iter().flatten().reduce(f64::min);
-                last = [last, max].into_iter().flatten().reduce(f64::max);
+                let start = end_value(name, "session_time", "", range(i, table), false)?;
+                let end = end_value(name, "session_time", "", range(i, table), true)?;
+                first = [first, start].into_iter().flatten().reduce(f64::min);
+                last = [last, end].into_iter().flatten().reduce(f64::max);
             }
             epochs.push(EpochSpan {
                 id: row.id,
                 first_time: first.unwrap_or(0.0),
                 last_time: last.unwrap_or(0.0),
             });
-            player.push(conn.query_row(
-                "SELECT count(*) > 0, max(lap) FROM src.telemetry \
-                 WHERE id >= ?1 AND id < ?2 AND is_player = 1",
-                <[i64; 2]>::from(range(i, 0)),
-                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<i64>>(1)?)),
-            )?);
+            let drove = conn
+                .prepare_cached(
+                    "SELECT 1 FROM src.telemetry WHERE id >= ?1 AND id < ?2 AND is_player = 1",
+                )?
+                .exists(<[i64; 2]>::from(range(i, 0)))?;
+            let lap = end_value("telemetry", "lap", " AND is_player = 1", range(i, 0), true)?;
+            player.push((drove, lap.map(|lap| lap as i64)));
         }
 
         let mut sessions = Vec::new();
         let mut begin = 0;
         for end in 1..=rows.len() {
-            let carries_on = rows.get(end).is_some_and(|row| {
-                !matches!(row.reason.as_str(), "start" | "session" | "cleared")
-            });
+            let carries_on = rows
+                .get(end)
+                .is_some_and(|row| !matches!(row.reason.as_str(), "start" | "session" | "cleared"));
             if carries_on {
                 continue;
             }
@@ -221,7 +246,8 @@ impl Timeline {
         let found: Option<(i64, Option<f64>)> = conn
             .query_row(
                 "SELECT epoch, session_time FROM src.telemetry \
-                 WHERE is_player = 1 AND lap = ?1 AND epoch BETWEEN ?2 AND ?3 \
+                 WHERE id >= (SELECT telemetry_from FROM src.epoch WHERE id = ?2) \
+                 AND is_player = 1 AND lap = ?1 AND epoch BETWEEN ?2 AND ?3 \
                  ORDER BY id LIMIT 1",
                 rusqlite::params![lap, ids.0, ids.1],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -327,7 +353,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (conn, timeline) = replay(dir.path());
         let start = timeline.start(&conn, None, None).unwrap();
-        assert_eq!(start, Position { epoch: 1, time: 0.0 });
+        assert_eq!(
+            start,
+            Position {
+                epoch: 1,
+                time: 0.0
+            }
+        );
     }
 
     #[test]
@@ -335,7 +367,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (conn, timeline) = replay(dir.path());
         let start = timeline.start(&conn, None, Some(3)).unwrap();
-        assert_eq!(start, Position { epoch: 2, time: 210.0 });
+        assert_eq!(
+            start,
+            Position {
+                epoch: 2,
+                time: 210.0
+            }
+        );
     }
 
     #[test]
@@ -343,7 +381,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (conn, timeline) = replay(dir.path());
         let start = timeline.start(&conn, Some(1), Some(3)).unwrap();
-        assert_eq!(start, Position { epoch: 0, time: 200.0 });
+        assert_eq!(
+            start,
+            Position {
+                epoch: 0,
+                time: 200.0
+            }
+        );
     }
 
     #[test]
@@ -368,19 +412,55 @@ mod tests {
         let (_conn, timeline) = replay(dir.path());
         let by = Duration::from_secs(20);
         assert_eq!(
-            timeline.advance(Position { epoch: 0, time: 280.0 }, by),
-            Some(Position { epoch: 1, time: 0.0 })
+            timeline.advance(
+                Position {
+                    epoch: 0,
+                    time: 280.0
+                },
+                by
+            ),
+            Some(Position {
+                epoch: 1,
+                time: 0.0
+            })
         );
         assert_eq!(
-            timeline.advance(Position { epoch: 1, time: 180.0 }, by),
-            Some(Position { epoch: 2, time: 210.0 })
+            timeline.advance(
+                Position {
+                    epoch: 1,
+                    time: 180.0
+                },
+                by
+            ),
+            Some(Position {
+                epoch: 2,
+                time: 210.0
+            })
         );
         assert_eq!(
-            timeline.advance(Position { epoch: 1, time: 100.0 }, by),
-            Some(Position { epoch: 1, time: 120.0 })
+            timeline.advance(
+                Position {
+                    epoch: 1,
+                    time: 100.0
+                },
+                by
+            ),
+            Some(Position {
+                epoch: 1,
+                time: 120.0
+            })
         );
-        assert_eq!(timeline.end(), Position { epoch: 2, time: 390.0 });
-        assert_eq!(timeline.advance(timeline.end(), Duration::from_secs(1)), None);
+        assert_eq!(
+            timeline.end(),
+            Position {
+                epoch: 2,
+                time: 390.0
+            }
+        );
+        assert_eq!(
+            timeline.advance(timeline.end(), Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]

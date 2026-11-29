@@ -18,8 +18,9 @@ use bono_sim::recorder::DATABASE;
 use copy::Copier;
 use rusqlite::Connection;
 use std::{
+    ffi::OsString,
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -50,6 +51,87 @@ pub struct Options {
     pub list: bool,
 }
 
+impl Options {
+    /// Reads the command line's arguments (after the program's name): `None` without `--replay`,
+    /// whatever else there is.
+    pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Self>, String> {
+        let args = args.into_iter().collect::<Vec<_>>();
+        if !args.iter().any(|arg| arg == "--replay") {
+            return Ok(None);
+        }
+
+        let mut options = Self {
+            file: PathBuf::new(),
+            session: None,
+            lap: None,
+            sim: "lmu",
+            list: false,
+        };
+        let mut file = None;
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let name = arg.to_string_lossy().into_owned();
+            if name == "--list" {
+                options.list = true;
+                continue;
+            }
+            let value = args.next().ok_or_else(|| match name.as_str() {
+                "--replay" => "--replay needs the recording's file".to_owned(),
+                _ => format!("{name} needs a value"),
+            });
+            // A number from 1
+            let count = |value: OsString| {
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        format!(
+                            "{name} takes a number from 1, not {}",
+                            value.to_string_lossy()
+                        )
+                    })
+            };
+            match name.as_str() {
+                "--replay" => file = Some(PathBuf::from(value?)),
+                "--session" => options.session = Some(count(value?)? as usize),
+                "--lap" => options.lap = Some(count(value?)?.into()),
+                "--sim" => {
+                    let value = value?;
+                    options.sim = match value.to_str() {
+                        Some("lmu") => "lmu",
+                        Some("rrre") => "rrre",
+                        Some("iracing") => "iracing",
+                        _ => {
+                            return Err(format!(
+                                "--sim is lmu, rrre or iracing, not {}",
+                                value.to_string_lossy()
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "A replay doesn't take {name}: it takes --replay <file>, --session <n>, \
+                         --lap <n>, --sim <lmu, rrre or iracing> and --list"
+                    ));
+                }
+            }
+        }
+        options.file = file.ok_or("--replay needs the recording's file")?;
+        Ok(Some(options))
+    }
+}
+
+/// The sessions of the recording in `file`, one per line. Blocks: it copies the file and reads it.
+pub fn list(file: &Path) -> anyhow::Result<String> {
+    let dir = tempfile::Builder::new().prefix("bono-replay").tempdir()?;
+    let conn = timeline::open(file, dir.path())?;
+    let text = Timeline::load(&conn)?.describe();
+    drop(conn);
+    Ok(text)
+}
+
 /// A recording being replayed. Its fields drop in order: the pool's connections close before the
 /// folder they read goes.
 pub struct Replay {
@@ -75,7 +157,9 @@ impl Replay {
             "Replaying {} from session {}, {}",
             options.file.display(),
             options.session.map_or("last".to_owned(), |n| n.to_string()),
-            options.lap.map_or("its start".to_owned(), |lap| format!("lap {lap}"))
+            options
+                .lap
+                .map_or("its start".to_owned(), |lap| format!("lap {lap}"))
         );
 
         let ready = Arc::new(AtomicBool::new(false));
@@ -111,7 +195,11 @@ fn play(
 ) -> rusqlite::Result<()> {
     let began = Instant::now();
     copier.copy_until(conn, timeline, start)?;
-    log::info!("Replay: copied what came before the start in {:.1?}", began.elapsed());
+    timeline::go_live(conn)?;
+    log::info!(
+        "Replay: copied what came before the start in {:.1?}",
+        began.elapsed()
+    );
     ready.store(true, Ordering::Release);
 
     let (mut at, mut last) = (start, Instant::now());
@@ -185,6 +273,83 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the replay never got ready");
+    }
+
+    fn parse(args: &[&str]) -> Result<Option<Options>, String> {
+        Options::parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn parse_without_replay_starts_normally() {
+        assert_eq!(parse(&["--lap", "3"]), Ok(None));
+        assert_eq!(parse(&[]), Ok(None));
+    }
+
+    #[test]
+    fn parse_reads_every_option() {
+        let options = parse(&[
+            "--replay",
+            "a b.db",
+            "--session",
+            "2",
+            "--lap",
+            "12",
+            "--sim",
+            "rrre",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            options,
+            Options {
+                file: "a b.db".into(),
+                session: Some(2),
+                lap: Some(12),
+                sim: "rrre",
+                list: false,
+            }
+        );
+        assert!(
+            parse(&["--replay", "x.db", "--list"])
+                .unwrap()
+                .unwrap()
+                .list
+        );
+    }
+
+    #[test]
+    fn parse_defaults_to_lmu() {
+        let options = parse(&["--replay", "x.db"]).unwrap().unwrap();
+        assert_eq!(
+            (options.sim, options.session, options.lap),
+            ("lmu", None, None)
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_input() {
+        for (args, says) in [
+            (&["--replay"][..], "--replay"),
+            (&["--replay", "x.db", "--lap", "zero"], "--lap"),
+            (&["--replay", "x.db", "--lap", "0"], "--lap"),
+            (&["--replay", "x.db", "--lap"], "--lap"),
+            (&["--replay", "x.db", "--session", "0"], "--session"),
+            (
+                &["--replay", "x.db", "--sim", "acc"],
+                "lmu, rrre or iracing",
+            ),
+            (&["--replay", "x.db", "--speed", "2"], "--speed"),
+        ] {
+            let error = parse(args).expect_err(&format!("{args:?}"));
+            assert!(error.contains(says), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn list_describes_the_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = list(&fixture::recording(dir.path())).unwrap();
+        assert!(text.contains("2. race at Spa, 4 laps"), "{text}");
     }
 
     #[tokio::test]
