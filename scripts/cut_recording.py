@@ -128,35 +128,39 @@ def cut(conn, t):
         (telemetry_from, t),
     )
     # Every setup_set records MAX(telemetry.id), so once the latest epoch has surviving telemetry,
-    # all post-cut latest-epoch setups had telemetry_id >= telemetry_from and are already gone.
+    # post-cut latest-epoch setups had telemetry_id >= telemetry_from and are already gone.
     has_latest_telemetry = (
         conn.execute("SELECT 1 FROM telemetry WHERE id >= ? LIMIT 1", (telemetry_from,)).fetchone()
         is not None
     )
-    if not has_latest_telemetry:
-        if epochs == 1:
-            conn.execute("DELETE FROM setup_set WHERE session_time > ?", (t,))
-        else:
-            prev_t = last
-            drop_setups = []
-            for row_id, row_tel_id, row_t, row_kind, row_num in conn.execute(
-                "SELECT id, telemetry_id, session_time, session_type, session_number "
-                "FROM setup_set ORDER BY id DESC"
-            ).fetchall():
-                if (
-                    row_tel_id is not None
-                    or row_t is None
-                    or row_t <= t
-                    or row_t > prev_t + 1.0
-                    or row_kind != kind
-                    or row_num != number
-                ):
-                    break
-                drop_setups.append(row_id)
-                prev_t = row_t
-            if drop_setups:
-                placeholders = ",".join("?" for _ in drop_setups)
-                conn.execute(f"DELETE FROM setup_set WHERE id IN ({placeholders})", drop_setups)
+    if epochs == 1:
+        conn.execute("DELETE FROM setup_set WHERE session_time > ?", (t,))
+    elif not has_latest_telemetry:
+        # Before the latest epoch writes telemetry, write_setup stamps MAX(telemetry.id) from
+        # earlier epochs (or NULL if none wrote telemetry).
+        prev_tel_id = conn.execute(
+            "SELECT MAX(id) FROM telemetry WHERE id < ?", (telemetry_from,)
+        ).fetchone()[0]
+        prev_t = last
+        drop_setups = []
+        for row_id, row_tel_id, row_t, row_kind, row_num in conn.execute(
+            "SELECT id, telemetry_id, session_time, session_type, session_number "
+            "FROM setup_set ORDER BY id DESC"
+        ).fetchall():
+            if (
+                row_tel_id != prev_tel_id
+                or row_t is None
+                or row_t <= t
+                or row_t > prev_t + 1.0
+                or row_kind != kind
+                or row_num != number
+            ):
+                break
+            drop_setups.append(row_id)
+            prev_t = row_t
+        if drop_setups:
+            placeholders = ",".join("?" for _ in drop_setups)
+            conn.execute(f"DELETE FROM setup_set WHERE id IN ({placeholders})", drop_setups)
     conn.execute("DELETE FROM setup WHERE setup_set_id NOT IN (SELECT id FROM setup_set)")
     # Forecast and event rows carry the session time they were read at, not an epoch: drop newest
     # generations written after the cut in the latest epoch
