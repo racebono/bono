@@ -92,3 +92,20 @@ practice fixtures for these cases. They are synthetic and cannot establish real-
 parity. The fixtures provide the named T2/T3 losses, a hot/worn front left, slower Ruiz,
 an energy deficit, the current standings gap to Ruiz behind (its history is the lap starts',
 and she's dropping back), and separate practice/race weather outlooks used by the assertions.
+
+`--weather rain` and `--weather drying` (the default is `dry`) write a race only, no practice
+copy, where the track changes between dry and wet: the wetness moves lap by lap, some class cars
+stop on lap 7 for the other tyres and lap faster after, the pilot's fuel stop is due within about
+two laps, and the clock leaves enough laps for the stop count to hinge on the pace. Their forecasts
+disagree with the live weather. The script asserts these as it writes them, and `fixture.json`
+records the fixture's stop count and pace sensitivity. Cases with a `fixture` field need that
+fixture; cases without one use the dry race. Run each fixture's cases separately:
+
+```sh
+python scripts/generate_mock_telemetry.py <dir>/rain/race --weather rain
+python scripts/generate_mock_telemetry.py <dir>/drying/race --weather drying
+EVAL_DB=<dir>/rain/race/telemetry.db EVAL_OUT=<out> EVAL_IDS=63,64 just test skill_evals -- --ignored --nocapture
+EVAL_DB=<dir>/drying/race/telemetry.db EVAL_OUT=<out> EVAL_IDS=65,66 just test skill_evals -- --ignored --nocapture
+```
+
+`<dir>` must be new: the script never overwrites a database.

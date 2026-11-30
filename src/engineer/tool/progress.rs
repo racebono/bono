@@ -34,6 +34,9 @@ pub struct Progress {
     /// The pilot's fuel and virtual energy outlook, for `quick`, with the car it's of (see
     /// `derived::strategy_line`)
     pub strategy: Option<(i64, String)>,
+    /// The evidence for dry or wet tyres while conditions change, for `quick`'s `CONDITIONS`, with
+    /// the car it's of (see `derived::conditions_line`)
+    pub changing_conditions: Option<(i64, String)>,
     /// The races still to start, their length and plan, for `quick` (see
     /// `derived::sessions_line`)
     pub sessions: Option<String>,

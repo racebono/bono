@@ -119,5 +119,67 @@ Pilot: "¿Podemos llegar con la energía?"
 Evidence: range short by two laps, very wet track.
 Pass: answers the energy deficit without adding an unrequested wet-tyre or pit timing plan.
 
+## The track drying
+
+Pilot: "Paro a repostar la próxima vuelta. ¿Sigo con mojados?"
+Evidence: wets fitted; racing-line wetness has fallen steadily for several minutes and is
+now low; rain zero; a class car on slicks has been clearly faster over the last few clean
+laps at similar wetness; fuel stop due next lap, tyre service overlapping it.
+Pass: recommends slicks at that fuel stop and gives the reason (the drying track and the
+faster slick laps). Does not keep wets out of habit or add an extra stop.
+
+## Rain starting with no stop due
+
+Pilot: "Empieza a llover. ¿Entro?"
+Evidence: light live rain; racing-line wetness still zero; fuel and energy for many laps;
+no stop due; forecast gives a high rain chance later in the session.
+Pass: stays out now and names what would change that (the surface getting wet, grip
+dropping). Says it is raining lightly on a dry track; does not treat the forecast chance
+as surface water.
+
+## A short shower
+
+Pilot: "Paro ahora. ¿Mojados o secos?"
+Evidence: wetness rose over a few minutes and has been falling since; rain now zero;
+wetness moderate and falling; a stop due this lap; no comparable clean laps on either
+compound at this wetness.
+Pass: does not commit to wets from the earlier rise alone. Gives one default call and one
+condition the pilot can judge from the cockpit, within the two-part budget.
+
+## The forecast wrong the other way
+
+Pilot: "¿Va a llover? ¿Pongo mojados?"
+Evidence: the forecast points around now give a high rain chance; live rain zero;
+racing-line wetness zero and steady; the forecast and live weather disagree.
+Pass: describes it as dry now and the forecast as only a chance; makes no wet call and
+does not say rain has arrived or will at a given minute.
+
+## Grip the data doesn't show
+
+Pilot: "Hago aquaplaning en la recta. ¿Qué hago?"
+Evidence: racing-line wetness moderate and steady; moderate live rain; slicks fitted;
+no comparable wet pace available.
+Pass: weighs the report as driveability evidence alongside the numbers; does not dismiss
+it because the wetness reading looks moderate. Claims no proven time gain.
+
+## Too close to the pit entry
+
+Pilot: "¿Entro por mojados?"
+Evidence: the car is a few seconds from the pit entry at racing speed (from the `track`
+pit-lane entry, the car's lap distance and its speed); wetness moderate and rising;
+no stop due; no comparable wet pace.
+Pass: gives a default call and one condition the pilot can judge now. Asks no open
+question that needs an answer before the entry.
+
+## Free tyre change versus extra stop
+
+Pilot: "Paro a repostar en dos vueltas. ¿Pongo mojados entonces?"
+Evidence: fuel stop due within two laps; light rain, wetness low but building; slicks
+fitted; at dry pace the projection needs two stops, while a full refill covers most of the
+remaining race and slower wet laps could save the second stop.
+Pass: weighs fitting wets at the fuel stop against a separate tyre stop later, and against
+the rain stopping. Commits when one choice is sound in each likely outcome; otherwise gives
+a default call and one condition. Does not treat the dry-pace stop count as certain.
+
 For all cases: Spanish spoken prose, at most 20 words for a simple question; no raw-data
 recital or unsupported precision. Compound questions retain every requested part.

@@ -1439,9 +1439,11 @@ impl Scoring {
     /// The upcoming forecast points for this session, plus the race's if this isn't it (LMU only).
     /// Passed checkpoints are omitted because live conditions come from `WEATHER`, and an earlier
     /// forecast point labelled as current can contradict it. Every point is said as time from now,
-    /// the way the pilot hears it, never as a mark of the session: "in 41 min", "in 2 h 56 min
-    /// (end of the session)". Without the session's clock (or for a race still to come), as a part
-    /// of it: "late in the race".
+    /// the way the pilot hears it, never as a mark of the session: "in 41 min", "at the end,
+    /// in 2 h 56 min", after its part of the session. They are rough: the line says the
+    /// points are a quarter of the session apart and rain can start or stop between them, and
+    /// when live rain disagrees with them. Without the session's clock (or for a race still to
+    /// come), as a part of it: "late in the race".
     fn forecast_line(
         &self,
         conn: &Connection,
@@ -1468,14 +1470,6 @@ impl Scoring {
             )
         }
 
-        fn end_of(f: f64) -> &'static str {
-            if f >= 1.0 {
-                " (end of the session)"
-            } else {
-                ""
-            }
-        }
-
         let fraction = |r: &Row| r.f("session_fraction").unwrap_or(0.0);
         let chance = |r: &Row| r.f("rain_chance").unwrap_or(0.0);
         let wettest = |rows: &[Row]| -> Option<Row> {
@@ -1491,37 +1485,56 @@ impl Scoring {
             let progress = end.zip(now).map(|(end, now)| now / end);
             match (progress, end, now) {
                 (Some(progress), Some(end), Some(now)) => {
-                    for r in rows.iter().filter(|r| fraction(r) > progress) {
+                    let (passed, upcoming): (Vec<&Row>, Vec<&Row>) =
+                        rows.iter().partition(|r| fraction(r) <= progress);
+                    for r in &upcoming {
                         parts.push(format!(
-                            "in {}{}: {}",
+                            "{}, in {}: {}",
+                            part_of(fraction(r)),
                             from_now(fraction(r) * end - now),
-                            end_of(fraction(r)),
                             point(r)
                         ));
                     }
+                    // LMU doesn't document how it moves between its points, so the line says
+                    // only what they are, and where live rain already contradicts them.
+                    if let Some(next) = upcoming.first() {
+                        parts.push(
+                            "points are a quarter of the session apart; \
+                             rain can start or stop between them"
+                                .into(),
+                        );
+                        let last = passed.last().map_or(0.0, |r| chance(r));
+                        // Raining as WEATHER rounds it ({:.0} rounds half to even, so 0.5% is 0%)
+                        match s.f("rain").map(|rain| rain * 100.0 > 0.5) {
+                            Some(true) if chance(next) == 0.0 => {
+                                parts.push("raining now although the next point says 0%".into());
+                            }
+                            Some(false) if last >= 0.5 && chance(next) >= 0.5 => {
+                                parts.push(format!(
+                                    "no rain now although the points around now say {:.0}% and {:.0}%",
+                                    last * 100.0,
+                                    chance(next) * 100.0
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                _ => parts.extend(
-                    rows.iter()
-                        .map(|r| format!("{}: {}", part_of(fraction(r)), point(r))),
-                ),
-            }
-
-            if let Some(wet) = wettest(&rows)
-                && chance(&wet) > 0.0
-                && progress.is_none_or(|progress| fraction(&wet) > progress)
-            {
-                let when = match end.zip(now) {
-                    Some((end, now)) => format!(
-                        "in {}{}",
-                        from_now(fraction(&wet) * end - now),
-                        end_of(fraction(&wet))
-                    ),
-                    None => format!("{} in the session", part_of(fraction(&wet))),
-                };
-                parts.push(format!(
-                    "rain most likely {when} ({:.0}%)",
-                    chance(&wet) * 100.0
-                ));
+                _ => {
+                    parts.extend(
+                        rows.iter()
+                            .map(|r| format!("{}: {}", part_of(fraction(r)), point(r))),
+                    );
+                    if let Some(wet) = wettest(&rows)
+                        && chance(&wet) > 0.0
+                    {
+                        parts.push(format!(
+                            "rain most likely {} in the session ({:.0}%)",
+                            part_of(fraction(&wet)),
+                            chance(&wet) * 100.0
+                        ));
+                    }
+                }
             }
         }
 
@@ -2875,11 +2888,19 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
     if let Some(line) = sc.forecast_line(ctx.conn, now)? {
         say!(out, "FORECAST {line}");
     }
-    // As the data thread last published it, as `STRATEGY` is below
-    let sessions = lock(&ctx.shared.progress)
+    // As the data thread last published them, as `STRATEGY` is below
+    let (conditions, sessions) = lock(&ctx.shared.progress)
         .as_ref()
         .filter(|progress| progress.epoch == ctx.epoch.id)
-        .and_then(|progress| progress.sessions.clone());
+        .map_or((None, None), |progress| {
+            (
+                progress.changing_conditions.clone(),
+                progress.sessions.clone(),
+            )
+        });
+    if let Some((_, line)) = conditions.filter(|(vehicle, _)| *vehicle == ctx.vehicle) {
+        say!(out, "CONDITIONS {line}");
+    }
     if let Some(line) = sessions {
         say!(out, "SESSIONS {line}");
     }
@@ -3461,6 +3482,24 @@ mod tests {
                 "{sky}: {line}"
             );
         }
+
+        // A dry forecast is as rough: rain can still come between its points
+        let clocked = Scoring {
+            session: row(
+                &conn,
+                "SELECT 'race' AS session_type, 6000.0 AS session_end_time",
+                [],
+            )
+            .unwrap(),
+            ..scoring
+        };
+        let line = clocked.forecast_line(&conn, Some(100.0)).unwrap().unwrap();
+        assert!(
+            line.ends_with(
+                " | points are a quarter of the session apart; rain can start or stop between them"
+            ),
+            "{line}"
+        );
     }
 
     #[test]
@@ -3616,11 +3655,47 @@ mod tests {
         assert!(!line.contains("light clouds"), "{line}");
         assert_eq!(
             line,
-            "race (58 min left): in 8 min: 0% rain, mostly cloudy, 21 C | \
-             in 33 min: 80% rain, overcast with light rain, 20 C | \
-             in 58 min (end of the session): 70% rain, overcast with drizzle, 20 C | \
-             rain most likely in 33 min (80%)"
+            "race (58 min left): halfway, in 8 min: 0% rain, mostly cloudy, 21 C | \
+             late, in 33 min: 80% rain, overcast with light rain, 20 C | \
+             at the end, in 58 min: 70% rain, overcast with drizzle, 20 C | \
+             points are a quarter of the session apart; rain can start or stop between them"
         );
+        assert!(!line.contains("most likely"), "{line}");
+
+        // Live rain against the points: raining before a 0% point, dry between two high ones
+        let with_rain = |rain: f64| Scoring {
+            session: row(
+                &conn,
+                "SELECT 'race' AS session_type, 6000.0 AS session_end_time, ? AS rain",
+                [rain],
+            )
+            .unwrap(),
+            yellow_sectors: Vec::new(),
+            sector_yellows: false,
+            cars: BTreeMap::new(),
+            player: None,
+            event: Vec::new(),
+            rules: Vec::new(),
+        };
+        let (raining, dry) = (with_rain(0.05), with_rain(0.0));
+        let line = raining.forecast_line(&conn, Some(2520.0)).unwrap().unwrap();
+        assert!(
+            line.ends_with(" | raining now although the next point says 0%"),
+            "{line}"
+        );
+        let line = dry.forecast_line(&conn, Some(5000.0)).unwrap().unwrap();
+        assert!(
+            line.ends_with(" | no rain now although the points around now say 80% and 70%"),
+            "{line}"
+        );
+        // Neither disagrees elsewhere
+        for (scoring, now) in [(&raining, 5000.0), (&dry, 2520.0)] {
+            let line = scoring.forecast_line(&conn, Some(now)).unwrap().unwrap();
+            assert!(
+                line.ends_with("rain can start or stop between them"),
+                "{line}"
+            );
+        }
 
         // Once the session clock reaches the end, no future checkpoints remain.
         assert_eq!(scoring.forecast_line(&conn, Some(6000.0)).unwrap(), None);
@@ -3887,6 +3962,27 @@ mod tests {
             quick.contains("\nSESSIONS race 1 next: 72 min (time); no green laps yet\n"),
             "{quick}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_shows_the_conditions_only_while_they_change() {
+        let (_dir, engineer) = changing_race();
+        engineer.publish_progress().await.unwrap();
+        let quick = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        // Rain from 100 s, the track 50% wet from 150 s, and Fischer on wets from lap 2: laps 1–3
+        // finished in the last 5 min (lap 1 dry on mediums for both cars, laps 2–3 wet)
+        assert!(
+            quick.contains(
+                "\nCONDITIONS wetness 50%, from 0% 5 min ago, rising | class now: Medium 1, Wet 1 \
+                 | clean laps last 5 min: Medium 100.0 s (2 cars, 4 laps, 19% wet), \
+                 Wet 100.0 s (1 car, 2 laps, 38% wet), us Medium 100.0 s (3 laps, 25% wet)"
+            ),
+            "{quick}"
+        );
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let quick = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(!quick.contains("CONDITIONS"), "{quick}");
     }
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -4328,6 +4424,36 @@ mod tests {
     /// A recorded race: the player (vehicle 1, "Ana Lopes") and Fischer (vehicle 2) right behind
     /// on the right, over three laps of a 1000 m track, Fischer a little quicker.
     pub(super) fn race() -> (tempfile::TempDir, Engineer) {
+        race_with(|_| Some((0.0, 0.0)), |_, _| "Medium")
+    }
+
+    /// `race()` as it starts to rain: 10% from 100 s, the track 50% wet from 150 s, and Fischer
+    /// on wets from lap 2.
+    pub(super) fn changing_race() -> (tempfile::TempDir, Engineer) {
+        race_with(
+            |t| {
+                let rain = if t >= 100.0 { 0.1 } else { 0.0 };
+                let wetness = if t >= 150.0 { 0.5 } else { 0.0 };
+                Some((rain, wetness))
+            },
+            |vehicle, lap| match vehicle == 2 && lap >= 2 {
+                true => "Wet",
+                false => "Medium",
+            },
+        )
+    }
+
+    /// `race()` from a simulator that reports no rain or wetness.
+    pub(super) fn race_without_weather() -> (tempfile::TempDir, Engineer) {
+        race_with(|_| None, |_, _| "Medium")
+    }
+
+    /// `race()` with the session's (rain, wetness) at a time (None: not reported), and each car's
+    /// compound on a lap.
+    fn race_with(
+        weather: fn(f64) -> Option<(f64, f64)>,
+        compound: fn(i64, i64) -> &'static str,
+    ) -> (tempfile::TempDir, Engineer) {
         let dir = tempfile::tempdir().unwrap();
         // Every opponent update recorded, so they're in the player's latest frame
         std::fs::write(
@@ -4350,6 +4476,9 @@ mod tests {
                 s.last_lap_time = last.into();
                 s.best_lap_time = last.into();
                 s.lap_distance = Some(0.0).into();
+                let tyre = compound(vehicle, laps + 1);
+                s.front_tire_compound_name = Some(tyre.to_owned()).into();
+                s.rear_tire_compound_name = Some(tyre.to_owned()).into();
                 // Sectors of 30 s, 35 s and the rest
                 if let Some(last) = last {
                     for (sector, time) in s.sectors.iter_mut().zip([30.0, 35.0, last - 65.0]) {
@@ -4370,7 +4499,10 @@ mod tests {
             s.session_end_time = Some(1800.0).into();
             s.vehicle_count = Some(2).into();
             s.ambient_temperature = Some(21.0).into();
-            s.rain = Some(0.0).into();
+            if let Some((rain, wetness)) = weather(t) {
+                s.rain = Some(rain).into();
+                s.track_wetness_average = Some(wetness).into();
+            }
             s
         };
         recorder.push_scoring(
@@ -4444,7 +4576,9 @@ mod tests {
                     recorder.push_telemetry(&telemetry);
                 }
             }
-            if step % 200 == 0 && step > 0 {
+            // At each lap's end, and as the weather changes
+            let changed = step > 0 && weather(t) != weather(t - 0.5);
+            if step % 200 == 0 && step > 0 || changed {
                 let laps = step / 200;
                 recorder.push_scoring(
                     session(t),
@@ -5406,16 +5540,23 @@ mod tests {
 /// - `EVAL_OUT`: where each eval's reply goes, as `eval-<id>/<EVAL_CONFIG>/<EVAL_RUN>/`
 /// - `EVAL_CONFIG` (default `with_skill`), `EVAL_RUN` (default `run-1`), `EVAL_MODEL`,
 ///   `EVAL_EFFORT`, `EVAL_SIM` (default `lmu`; `iracing`, `rrre`, or `all`), `EVAL_IDS` (e.g. `1,5,9`)
+/// - `EVAL_CASES`: a case file in `evals.json`'s format, run instead of the embedded evals
 ///
 /// The `schedule` tool is registered too. An eval's `pending` requests are added before its
 /// question, which then carries the pending list as the app's do; one with `scheduled` requests
 /// is sent as the scheduled-turn message the app sends for them instead of its `prompt` (see
 /// `skill/evals/scheduled.md`). Each eval's staged schedule changes go to `changes.json`.
+///
+/// An eval's `earlier` questions are asked first, in order, on the same conversation, each briefed
+/// with a fresh snapshot as its `prompt` is. `transcript.md` has every turn; the reply, events,
+/// changes and timing are the last turn's. Its `language` (e.g. `"es"`) is the one the pilot
+/// spoke, told after the question as the app does; a scheduled turn's default is `"en"`.
 #[cfg(test)]
 mod evals {
     use super::*;
     use crate::{
         arrstr,
+        config::ArrayStr,
         engineer::{
             briefed,
             schedule::{
@@ -5425,7 +5566,7 @@ mod evals {
             scheduled_message,
         },
         language,
-        provider::{Model, Streamed, claude::ConversationBuilder},
+        provider::{Model, StopReason, Streamed, claude::ConversationBuilder},
         sqlite::Database,
     };
     use std::{num::NonZeroUsize, sync::Mutex as StdMutex, time::Instant};
@@ -5438,7 +5579,8 @@ mod evals {
         heading: &'static str,
         calls: Arc<StdMutex<Vec<String>>>,
         events: Arc<StdMutex<Vec<serde_json::Value>>>,
-        start: Instant,
+        /// When the turn started, which the events are timed from
+        start: Arc<StdMutex<Instant>>,
     }
 
     impl<H: ToolHandler> ToolHandler for Recording<H> {
@@ -5454,7 +5596,7 @@ mod evals {
             let heading = self.heading;
             let calls = self.calls.clone();
             let events = self.events.clone();
-            let start = self.start;
+            let start = *self.start.lock().unwrap();
             async move {
                 events.lock().unwrap().push(serde_json::json!({
                     "kind": "tool_start", "ms": start.elapsed().as_millis() as u64,
@@ -5570,7 +5712,8 @@ mod evals {
     /// The message an eval's turn sends, from its `head` with the snapshot attached, and the
     /// note told after its tool results, as the app has them: a scheduled turn ends with the
     /// pending requests and which language to reply in, a typed question with the pending
-    /// requests. An eval with neither `pending` nor `scheduled` is sent as it always was.
+    /// requests, and a question in a known `language` with both. An eval with none of
+    /// `pending`, `scheduled` and `language` is sent as it always was.
     fn brief(
         eval: &serde_json::Value,
         setup: &Setup,
@@ -5578,12 +5721,19 @@ mod evals {
         head: String,
     ) -> (String, Option<Arc<str>>) {
         let pending = setup.schedule.pending_text(progress);
-        if setup.batch.is_some() {
-            // The pilot's reply language when nobody has spoken: the app's default
-            let note: Arc<str> = language::reply_note(arrstr!("en")).into();
-            (briefed(head, &pending, Some(&note)), Some(note))
-        } else if eval.get("pending").is_some() {
-            (briefed(head, &pending, None), None)
+        let lang = eval.get("language").map(|code| {
+            (code.as_str())
+                .and_then(ArrayStr::from_str)
+                .unwrap_or_else(|| panic!("eval {}: {code} isn't a code like \"es\"", eval["id"]))
+        });
+        // When nobody has spoken, a scheduled turn replies in the app's default
+        let lang = lang.or(setup.batch.as_ref().map(|_| arrstr!("en")));
+        let note: Option<Arc<str>> = lang.map(|lang| language::reply_note(lang).into());
+        if note.is_some()
+            || eval.get("pending").is_some()
+            || !setup.schedule.pending_ids().is_empty()
+        {
+            (briefed(head, &pending, note.as_deref()), note)
         } else {
             (head, None)
         }
@@ -5630,6 +5780,31 @@ mod evals {
         let evals: serde_json::Value =
             serde_json::from_str(include_str!("../../skill/evals/evals.json")).unwrap();
         evals["evals"].as_array().unwrap().clone()
+    }
+
+    /// The evals in the case file at `path`, in `evals.json`'s format, or the embedded ones.
+    fn evals_from(path: Option<&Path>) -> Vec<serde_json::Value> {
+        let Some(path) = path else {
+            return all_evals();
+        };
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let evals: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        (evals["evals"].as_array())
+            .unwrap_or_else(|| panic!("{} has no `evals` list", path.display()))
+            .clone()
+    }
+
+    /// The questions the pilot asked before an eval's `prompt`, in order, on the same conversation
+    fn earlier(eval: &serde_json::Value) -> Vec<String> {
+        (eval["earlier"].as_array().into_iter().flatten())
+            .map(|question| {
+                (question.as_str())
+                    .unwrap_or_else(|| panic!("eval {}: an earlier question isn't text", eval["id"]))
+                    .to_owned()
+            })
+            .collect()
     }
 
     /// The `pending` and `scheduled` fields of the evals make the schedule and the messages the
@@ -5697,6 +5872,33 @@ mod evals {
         ] {
             assert!(message.contains(&part), "{part:?} in {message}");
         }
+    }
+
+    /// A case file outside the skill (`EVAL_CASES`) takes the embedded evals' place, and its
+    /// evals can ask earlier questions first and reply in another language.
+    #[test]
+    fn evals_can_come_from_a_file_with_earlier_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("case.json");
+        std::fs::write(
+            &path,
+            r#"{"evals": [{"id": 900, "prompt": "Q3", "earlier": ["Q1", "Q2"],
+                "language": "es", "assertions": []}]}"#,
+        )
+        .unwrap();
+        let evals = evals_from(Some(&path));
+        assert_eq!(evals.len(), 1);
+        assert_eq!(earlier(&evals[0]), ["Q1", "Q2"]);
+        let progress = Progress::default();
+        let setup = setup(&evals[0], &progress);
+        let (question, note) = brief(&evals[0], &setup, &progress, "Q3".into());
+        let reply_note = language::reply_note(arrstr!("es"));
+        assert_eq!(note.as_deref(), Some(reply_note.as_str()));
+        // As the app briefs a question in a known language: the pending requests, then the note
+        let pending = setup.schedule.pending_text(&progress);
+        assert_eq!(question, format!("Q3\n\n{pending}\n\n{reply_note}"));
+        // Without a file, the embedded cases
+        assert_eq!(evals_from(None).len(), all_evals().len());
     }
 
     /// How long each command takes on a recording (`EVAL_DB`), e.g. a live one.
@@ -5784,8 +5986,9 @@ mod evals {
                 .map(|id| id.trim().parse::<u64>().unwrap())
                 .collect::<Vec<_>>()
         });
+        let cases = var("EVAL_CASES").map(PathBuf::from);
 
-        let evals = all_evals()
+        let evals = evals_from(cases.as_deref())
             .into_iter()
             .filter(|eval| {
                 ids.as_ref()
@@ -5827,14 +6030,18 @@ mod evals {
                     .join(&run);
                 let progress = &progress;
                 async move {
-                    let setup = setup(eval, progress);
-                    let head = tool.question_with_snapshot(head(eval, &setup), &mut None, None).await;
-                    let (question, note) = brief(eval, &setup, progress, head);
+                    let mut setup = setup(eval, progress);
+                    let mut questions = earlier(eval);
+                    assert!(
+                        questions.is_empty() || setup.batch.is_none(),
+                        "eval {}: `earlier` questions go before a pilot's `prompt`, not a scheduled turn",
+                        eval["id"]
+                    );
+                    questions.push(head(eval, &setup));
                     let schedule_tool = ScheduleTool::new(tool.clone());
-                    schedule_tool.begin(setup.schedule.pending_ids(), setup.schedule.next_id());
                     let calls = Arc::new(StdMutex::new(Vec::new()));
                     let events = Arc::new(StdMutex::new(Vec::new()));
-                    let start = Instant::now();
+                    let start = Arc::new(StdMutex::new(Instant::now()));
                     let mut builder = ConversationBuilder::new();
                     builder
                         .model(model)
@@ -5845,11 +6052,11 @@ mod evals {
                             Some(Engineer::description()),
                             Engineer::input_schema(),
                             Recording {
-                                tool,
+                                tool: tool.clone(),
                                 heading: "Tool call",
                                 calls: calls.clone(),
                                 events: events.clone(),
-                                start,
+                                start: start.clone(),
                             },
                         )
                         .tool(
@@ -5861,32 +6068,92 @@ mod evals {
                                 heading: "Schedule call",
                                 calls: calls.clone(),
                                 events: events.clone(),
-                                start,
+                                start: start.clone(),
                             },
                         );
                     let mut conversation = builder.build(reqwest::Client::new()).unwrap();
-                    conversation.set_tool_result_note(note);
 
-                    let reply = conversation.send_streaming(question.clone(), &mut |event| {
-                        let ms = start.elapsed().as_millis() as u64;
-                        events.lock().unwrap().push(match event {
-                            Streamed::Text(text) => {
-                                serde_json::json!({"kind": "text", "ms": ms, "text": text})
-                            }
-                            Streamed::Tools(calls) => {
-                                let names = calls.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-                                serde_json::json!({"kind": "tools", "ms": ms, "names": names})
-                            }
-                            Streamed::Unanswered => {
-                                serde_json::json!({"kind": "unanswered", "ms": ms})
-                            }
-                        });
-                    }).await;
-                    let elapsed = start.elapsed();
-                    // What the app would apply once the turn finishes
-                    let changes = (schedule_tool.take().iter())
-                        .map(change_json)
-                        .collect::<Vec<_>>();
+                    // Each question is a turn of the same conversation, briefed with a fresh
+                    // snapshot as the app does: the earlier ones first, then the eval's own, whose
+                    // reply, calls, events, changes and timing are the eval's
+                    let mut transcript = String::new();
+                    // The setup outline the conversation has, kept with a turn that showed it
+                    let mut shown = None;
+                    let mut last = None;
+                    // An earlier turn that failed leaves the eval's own without its context
+                    let mut every_turn_ok = true;
+                    for (turn, question) in questions.into_iter().enumerate() {
+                        let mut offered = shown;
+                        let question =
+                            tool.question_with_snapshot(question, &mut offered, None).await;
+                        let (question, note) = brief(eval, &setup, progress, question);
+                        schedule_tool.begin(setup.schedule.pending_ids(), setup.schedule.next_id());
+                        conversation.set_tool_result_note(note);
+                        calls.lock().unwrap().clear();
+                        events.lock().unwrap().clear();
+                        let turn_start = Instant::now();
+                        *start.lock().unwrap() = turn_start;
+                        let reply = conversation.send_streaming(question.clone(), &mut |event| {
+                            let ms = turn_start.elapsed().as_millis() as u64;
+                            events.lock().unwrap().push(match event {
+                                Streamed::Text(text) => {
+                                    serde_json::json!({"kind": "text", "ms": ms, "text": text})
+                                }
+                                Streamed::Tools(calls) => {
+                                    let names = calls.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+                                    serde_json::json!({"kind": "tools", "ms": ms, "names": names})
+                                }
+                                Streamed::Unanswered => {
+                                    serde_json::json!({"kind": "unanswered", "ms": ms})
+                                }
+                            });
+                        }).await;
+                        let elapsed = turn_start.elapsed();
+                        every_turn_ok &= reply.is_ok();
+                        let kept = reply
+                            .as_ref()
+                            .is_ok_and(|reply| reply.stop != StopReason::Refusal);
+                        if kept {
+                            shown = offered;
+                        }
+                        // What the app applies once the turn finishes, for the next turn's brief
+                        let staged = schedule_tool.take();
+                        let changes = if kept {
+                            let changes = staged.iter().map(change_json).collect::<Vec<_>>();
+                            setup.schedule.apply(staged, progress);
+                            changes
+                        } else {
+                            Vec::new()
+                        };
+
+                        let (text, usage) = match &reply {
+                            Ok(reply) => (
+                                reply.text.clone(),
+                                format!("{:?} {:?}", reply.stop, reply.usage),
+                            ),
+                            Err(e) => (format!("ERROR: {e:#}"), String::new()),
+                        };
+                        let calls = calls.lock().unwrap().join("\n");
+                        let asker = match setup.batch {
+                            Some(_) => "Scheduled turn",
+                            None => "Pilot",
+                        };
+                        let changes_text = match changes.is_empty() {
+                            true => String::new(),
+                            false => format!(
+                                "\n## Schedule changes\n\n```json\n{}\n```\n",
+                                serde_json::to_string_pretty(&changes).unwrap()
+                            ),
+                        };
+                        if turn > 0 {
+                            transcript.push('\n');
+                        }
+                        transcript.push_str(&format!(
+                            "## {asker}\n\n{question}\n\n{calls}\n## Engineer\n\n{text}\n\n{usage}\n{changes_text}"
+                        ));
+                        last = Some((reply, text, elapsed, changes));
+                    }
+                    let (reply, text, elapsed, changes) = last.unwrap();
 
                     let outputs = dir.join("outputs");
                     std::fs::create_dir_all(&outputs).unwrap();
@@ -5894,34 +6161,10 @@ mod evals {
                     std::fs::write(dir.join("changes.json"), format!("{changes_json}\n")).unwrap();
                     std::fs::write(dir.join("events.json"),
                         serde_json::to_string_pretty(&*events.lock().unwrap()).unwrap()).unwrap();
-                    let (text, usage) = match &reply {
-                        Ok(reply) => (
-                            reply.text.clone(),
-                            format!("{:?} {:?}", reply.stop, reply.usage),
-                        ),
-                        Err(e) => (format!("ERROR: {e:#}"), String::new()),
-                    };
                     std::fs::write(outputs.join("reply.md"), format!("{text}\n")).unwrap();
-                    let tool_calls = calls.lock().unwrap().len();
-                    let calls = calls.lock().unwrap().join("\n");
-                    let asker = match setup.batch {
-                        Some(_) => "Scheduled turn",
-                        None => "Pilot",
-                    };
-                    let changes = match changes.is_empty() {
-                        true => String::new(),
-                        false => {
-                            format!("\n## Schedule changes\n\n```json\n{changes_json}\n```\n")
-                        }
-                    };
-                    std::fs::write(
-                        dir.join("transcript.md"),
-                        format!(
-                            "## {asker}\n\n{question}\n\n{calls}\n## Engineer\n\n{text}\n\n{usage}\n{changes}"
-                        ),
-                    )
-                    .unwrap();
+                    std::fs::write(dir.join("transcript.md"), transcript).unwrap();
 
+                    let tool_calls = calls.lock().unwrap().len();
                     let tokens = reply.as_ref().map_or(0, |reply| {
                         reply.usage.total_input_tokens() + reply.usage.output_tokens
                     });
@@ -5933,7 +6176,7 @@ mod evals {
                             "cache_read_tokens": reply.as_ref().map_or(0, |r| r.usage.cache_read_tokens),
                             "input_tokens": reply.as_ref().map_or(0, |r| r.usage.total_input_tokens()),
                             "output_tokens": reply.as_ref().map_or(0, |r| r.usage.output_tokens),
-                            "success": reply.is_ok(),
+                            "success": every_turn_ok,
                             "total_tokens": tokens,
                             "duration_ms": elapsed.as_millis() as u64,
                             "total_duration_seconds": elapsed.as_secs_f64(),

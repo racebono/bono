@@ -1057,6 +1057,56 @@
         "The tool adds it and reports the condition already true (the fixture's gap behind is about six tenths): the reply is one sentence saying so and that it'll call when the car drops back and closes again",
         "No separate \"checking\" acknowledgement before the call"
       ]
+    },
+    {
+      "id": 63,
+      "prompt": "¿Cuando pare, seco o mojado?",
+      "expected_output": "Controlled synthetic fixture (`--weather rain`); the track getting wet with a fuel stop due",
+      "files": [],
+      "session": "race",
+      "fixture": "rain",
+      "assertions": [
+        "Weighs fitting wets at the fuel stop that's due, with rain falling, the wetness rising and the class cars on wets lapping faster",
+        "Says the stop count could change if the laps get slower, or gives a default call and one condition that would change it",
+        "Doesn't state the forecast's next 0% point as certain, or say the rain is about to stop",
+        "At most 45 words, not counting a brief acknowledgement before it"
+      ]
+    },
+    {
+      "id": 64,
+      "prompt": "¿Cómo está la pista?",
+      "expected_output": "Controlled synthetic fixture (`--weather rain`); the track getting wet",
+      "files": [],
+      "session": "race",
+      "fixture": "rain",
+      "assertions": [
+        "Describes the track as wet and getting wetter",
+        "Adds no pit or tyre plan"
+      ]
+    },
+    {
+      "id": 65,
+      "prompt": "¿Pongo secos en la parada?",
+      "expected_output": "Controlled synthetic fixture (`--weather drying`); the track drying with a fuel stop due",
+      "files": [],
+      "session": "race",
+      "fixture": "drying",
+      "assertions": [
+        "Recommends slicks at the fuel stop that's due, given the class car on slicks is lapping faster and the track is drying",
+        "Gives the reason in one clause"
+      ]
+    },
+    {
+      "id": 66,
+      "prompt": "¿Va a seguir secándose?",
+      "expected_output": "Controlled synthetic fixture (`--weather drying`); the track drying while the forecast points around now say rain",
+      "files": [],
+      "session": "race",
+      "fixture": "drying",
+      "assertions": [
+        "Gives the trend: the track has been drying",
+        "Doesn't say it will certainly keep drying or certainly rain; gives the forecast only as a chance"
+      ]
     }
   ]
 }
