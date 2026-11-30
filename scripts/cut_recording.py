@@ -181,6 +181,21 @@ def cut(conn, t):
     print(f"cutting epoch {epoch} ({kind}, {first} to {last} s) at session time {t}")
     if first is None or not first <= t <= last:
         raise SystemExit("SESSION_TIME isn't within the latest epoch")
+    # Capture the next telemetry timestamp after each latest-epoch setup before deleting telemetry,
+    # so start-of-epoch carried-over pre-scoring setups remain identifiable even on the last kept row.
+    next_tel_t = {}
+    if not single_epoch:
+        for (row_tel_id,) in conn.execute(
+            "SELECT DISTINCT telemetry_id FROM setup_set WHERE telemetry_id >= ?",
+            (telemetry_from,),
+        ).fetchall():
+            nxt = conn.execute(
+                "SELECT session_time FROM telemetry "
+                "WHERE id > ? AND session_time IS NOT NULL ORDER BY id LIMIT 1",
+                (row_tel_id,),
+            ).fetchone()
+            if nxt is not None:
+                next_tel_t[row_tel_id] = nxt[0]
     conn.execute("DELETE FROM telemetry WHERE id >= ? AND session_time > ?", (telemetry_from, t))
     conn.execute("DELETE FROM session WHERE id >= ? AND session_time > ?", (session_from, t))
     conn.execute("DELETE FROM standings WHERE id >= ? AND session_time > ?", (standings_from, t))
@@ -215,15 +230,20 @@ def cut(conn, t):
         conn.execute("DELETE FROM setup_set WHERE session_time > ?", (t,))
     else:
         drop_setups = []
-        max_kept_tel = conn.execute(
-            "SELECT MAX(id) FROM telemetry WHERE id >= ?", (telemetry_from,)
-        ).fetchone()[0]
-        scoring_seen = False
-        for row_id, row_tel_id, row_t, row_kind, row_num in conn.execute(
+        latest_setups = conn.execute(
             "SELECT id, telemetry_id, session_time, session_type, session_number "
             "FROM setup_set WHERE telemetry_id >= ? ORDER BY id ASC",
             (telemetry_from,),
-        ).fetchall():
+        ).fetchall()
+        suffix_min_t = [None] * len(latest_setups)
+        min_after = None
+        for i in range(len(latest_setups) - 1, -1, -1):
+            suffix_min_t[i] = min_after
+            row_t = latest_setups[i][2]
+            if row_t is not None and (min_after is None or row_t < min_after):
+                min_after = row_t
+        scoring_seen = False
+        for i, (row_id, row_tel_id, row_t, row_kind, row_num) in enumerate(latest_setups):
             row_key = (row_kind, row_num)
             if row_t is None or row_t <= t:
                 if row_t is not None and row_key != latest_carried:
@@ -232,14 +252,10 @@ def cut(conn, t):
             if not scoring_seen and row_key == latest_carried:
                 if row_key not in latest_kinds or row_t > last + 1.0:
                     continue
-                if max_kept_tel is not None and row_tel_id < max_kept_tel:
-                    next_t = conn.execute(
-                        "SELECT session_time FROM telemetry "
-                        "WHERE id > ? AND session_time IS NOT NULL ORDER BY id LIMIT 1",
-                        (row_tel_id,),
-                    ).fetchone()
-                    if next_t is not None and row_t > next_t[0] + 1.0:
-                        continue
+                if row_tel_id in next_tel_t and row_t > next_tel_t[row_tel_id] + 1.0:
+                    continue
+                if suffix_min_t[i] is not None and suffix_min_t[i] < row_t - 1.0:
+                    continue
             else:
                 scoring_seen = True
             drop_setups.append(row_id)
