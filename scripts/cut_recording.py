@@ -105,11 +105,18 @@ def cut(conn, t):
             lasts.append(hi)
     first = min(firsts) if firsts else None
     last = max(lasts) if lasts else None
-    latest = conn.execute(
-        "SELECT session_type, session_number FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
+    latest_kinds = set(
+        conn.execute(
+            "SELECT DISTINCT session_type, session_number FROM session WHERE id >= ?",
+            (session_from,),
+        ).fetchall()
+    )
+    kind_row = conn.execute(
+        "SELECT session_type FROM session WHERE id >= ? AND session_type IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1",
         (session_from,),
     ).fetchone()
-    kind, number = latest if latest is not None else (None, None)
+    kind = kind_row[0] if kind_row is not None else None
     first_tel_t = conn.execute(
         "SELECT MIN(session_time) FROM telemetry WHERE id >= ?", (telemetry_from,)
     ).fetchone()[0]
@@ -118,27 +125,35 @@ def cut(conn, t):
         (telemetry_from,),
     ).fetchone()
     prev_tel_id, prev_tel_t = prev_tel if prev_tel is not None else (None, None)
-    # Check whether any earlier epoch that shares prev_tel_id can carry (kind, number):
+    # Check whether any earlier epoch that shares prev_tel_id can carry one of latest_kinds:
     # - telemetry-less earlier epochs (e_tel_from == telemetry_from) have no telemetry time bound
-    # - prev_tel's own epoch can only stamp prev_tel_id at/after prev_tel_t
-    ambiguous_pre_tel = latest is None
-    same_prev_tel_kind = False
+    # - prev_tel's own epoch can stamp its own session kinds or the carried-over kind before it,
+    #   at/after prev_tel_t
+    ambiguous_pre_tel = not latest_kinds
+    prev_tel_kinds = set()
     if not ambiguous_pre_tel and epochs > 1:
         prev_tel_epoch = None
         for i, (_, e_tel_from, e_s_from, _) in enumerate(all_epochs[:-1]):
             next_s_from = all_epochs[i + 1][2]
             if e_tel_from == telemetry_from:
-                if (kind, number) in epoch_session_kinds(conn, e_s_from, next_s_from):
+                if epoch_session_kinds(conn, e_s_from, next_s_from) & latest_kinds:
                     ambiguous_pre_tel = True
                     break
             elif prev_tel_id is not None and e_tel_from <= prev_tel_id:
                 prev_tel_epoch = (e_s_from, next_s_from)
         if not ambiguous_pre_tel and prev_tel_id is not None:
             if prev_tel_epoch is None:
-                same_prev_tel_kind = True
+                prev_tel_kinds = set(latest_kinds)
             else:
-                same_prev_tel_kind = (kind, number) in epoch_session_kinds(conn, *prev_tel_epoch)
-            if same_prev_tel_kind and prev_tel_t is None:
+                e_s_from, next_s_from = prev_tel_epoch
+                prev_tel_kinds = epoch_session_kinds(conn, e_s_from, next_s_from)
+                carried = conn.execute(
+                    "SELECT session_type, session_number FROM session WHERE id < ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (e_s_from,),
+                ).fetchone()
+                prev_tel_kinds.add(carried if carried is not None else (None, None))
+            if (prev_tel_kinds & latest_kinds) and prev_tel_t is None:
                 ambiguous_pre_tel = True
     print(f"cutting epoch {epoch} ({kind}, {first} to {last} s) at session time {t}")
     if first is None or not first <= t <= last:
@@ -179,26 +194,31 @@ def cut(conn, t):
         conn.execute("DELETE FROM setup_set WHERE session_time > ?", (t,))
     elif not ambiguous_pre_tel:
         # Before the latest epoch writes telemetry, write_setup stamps prev_tel_id (MAX prior
-        # telemetry.id, or NULL). Bound by first_tel_t if the latest epoch wrote telemetry, and
-        # never touch rows at/after prev_tel_t when prev_tel's epoch had the same session kind.
+        # telemetry.id, or NULL). Walk chronologically: once a row cannot belong to prev_tel's
+        # epoch (different kind or clock reset below prev_tel_t), it and later rows with
+        # prev_tel_id have left prev_tel's epoch.
         upper = first_tel_t + 1.0 if first_tel_t is not None else None
-        prev_t = None
+        left_prev_tel_epoch = prev_tel_id is None
         drop_setups = []
         for row_id, row_t, row_kind, row_num in conn.execute(
             "SELECT id, session_time, session_type, session_number "
-            "FROM setup_set WHERE telemetry_id IS ? ORDER BY id DESC",
+            "FROM setup_set WHERE telemetry_id IS ? ORDER BY id ASC",
             (prev_tel_id,),
         ).fetchall():
-            if row_t is None or row_t <= t or row_kind != kind or row_num != number:
-                break
-            if upper is not None and row_t > upper:
-                break
-            if prev_t is not None and row_t > prev_t + 1.0:
-                break
-            if same_prev_tel_kind and prev_tel_t is not None and row_t >= prev_tel_t - 1.0:
-                break
-            drop_setups.append(row_id)
-            prev_t = row_t
+            row_key = (row_kind, row_num)
+            if not left_prev_tel_epoch and (
+                row_key not in prev_tel_kinds
+                or (prev_tel_t is not None and row_t is not None and row_t < prev_tel_t - 1.0)
+            ):
+                left_prev_tel_epoch = True
+            if (
+                left_prev_tel_epoch
+                and row_key in latest_kinds
+                and row_t is not None
+                and row_t > t
+                and (upper is None or row_t <= upper)
+            ):
+                drop_setups.append(row_id)
         if drop_setups:
             placeholders = ",".join("?" for _ in drop_setups)
             conn.execute(f"DELETE FROM setup_set WHERE id IN ({placeholders})", drop_setups)
