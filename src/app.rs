@@ -3,7 +3,7 @@ use crate::{
     button::{Button, ButtonWatcher, Joysticks},
     config::{Config, RawConfig},
     engineer::Engineer,
-    sim::{ActiveSimulator, SimulatorSettings},
+    sim::{ActiveSimulator, SimulatorSettings, replay},
     spotter::Spotter,
     synthesizer::Synthesizer,
     track::TrackSync,
@@ -42,7 +42,8 @@ pub struct App {
 }
 
 impl App {
-    pub async fn new(rt: &Handle) -> anyhow::Result<Self> {
+    /// With `replay`, plays a saved recording instead of following the games.
+    pub async fn new(rt: &Handle, replay: Option<replay::Options>) -> anyhow::Result<Self> {
         let base_path = cfg_select! {
             debug_assertions => Utf8Path::new(env!("CARGO_MANIFEST_DIR")),
             _ => <&'static Utf8Path>::try_from(sdl3::filesystem::get_base_path()?)?
@@ -73,7 +74,11 @@ impl App {
         let event = sdl.event()?;
         let fonts = load_fonts()?;
         // Initial Steam registry discovery and starting the watcher threads can wait on the OS too.
-        let simulators = rt.spawn_blocking(ActiveSimulator::default);
+        // So does copying a recording to replay
+        let simulators = rt.spawn_blocking(move || match replay {
+            Some(options) => ActiveSimulator::replay(&options),
+            None => Ok(ActiveSimulator::default()),
+        });
 
         // Everything waited on happens before the window exists: SDL's init callback must return
         // before the first frame, so a window opened earlier would show unresponsive meanwhile.
@@ -105,7 +110,7 @@ impl App {
             account,
         );
         let config = config?;
-        let simulators = simulators.await?;
+        let simulators = simulators.await??;
         let (width, height) = {
             let config = config.get();
             (*config.width(), *config.height())

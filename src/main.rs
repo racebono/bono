@@ -131,7 +131,26 @@ impl AppImpl {
             eprintln!("failed to set up logger: {e}");
         }
         log::info!("bono {}", env!("BONO_VERSION"));
-        match init(MainThreadToken::get()?) {
+        let replay = match sim::replay::Options::parse(std::env::args_os().skip(1)) {
+            Ok(replay) => replay,
+            Err(e) => {
+                error_blocking("Replay", e);
+                return None;
+            }
+        };
+        if let Some(options) = replay.as_ref().filter(|options| options.list) {
+            // Reads the recording here, on the main thread: no window exists yet, and Bono exits
+            // once the list is dismissed, so nothing waits on it
+            match sim::replay::list(&options.file) {
+                Ok(text) => {
+                    let _ =
+                        show_simple_message_box(MessageBoxFlag::INFORMATION, "Replay", &text, None);
+                }
+                Err(e) => error_blocking("Replay", format!("{e:#}")),
+            }
+            return None;
+        }
+        match init(MainThreadToken::get()?, replay) {
             Ok(app) => Some(Box::new(app)),
             Err(e) => {
                 error_blocking(t!("error.initializing"), e);
@@ -247,13 +266,13 @@ fn setup_logger() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn init(token: MainThreadToken) -> anyhow::Result<AppImpl> {
+fn init(token: MainThreadToken, replay: Option<sim::replay::Options>) -> anyhow::Result<AppImpl> {
     let rt = Runtime::new()?;
     let handle = rt.handle().clone();
     let _guard = rt.enter();
     // SDL work stays on the main thread; each iteration only polls ready startup work.
     // File and credential operations yield to workers instead of blocking event delivery.
-    let loading = task::LocalTask::spawn_local(async move { App::new(&handle).await });
+    let loading = task::LocalTask::spawn_local(async move { App::new(&handle, replay).await });
     let app = MainThreadData::new(token, RefCell::new(Lifecycle::Loading(loading)));
     drop(_guard);
     Ok(AppImpl {

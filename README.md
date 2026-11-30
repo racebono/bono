@@ -231,6 +231,18 @@ cargo test -p bono-sim -p bono-i18n -p bono-phonemizer
 
 Some integration tests are ignored by default because they require live provider credentials, a recorded telemetry database, a voice model, or iRacing's saved telemetry (`BONO_IRACING_TELEMETRY`, a folder of `.ibt` files, for `sim::iracing::tests`). See the tests in `src/provider/`, `src/engineer.rs`, and `src/synthesizer.rs` before enabling them. Building or testing the entire workspace on Windows also builds the LMU plugin and requires its game SDK.
 
+### Replaying a recording
+
+To try changes without driving, start Bono on a saved `telemetry.db` (one recorded from 2026-11-13 on). It plays at real speed, as if the game were recording it, and the engineer and spotter follow it as they would a live session:
+
+```sh
+cargo run -- --replay race.db --list         # shows the recording's sessions, then exits
+cargo run -- --replay race.db --lap 12       # the last session, from the start of lap 12
+cargo run -- --replay race.db --session 2    # another session, from its start
+```
+
+`--sim lmu`, `rrre` or `iracing` says which game it came from (LMU by default), for its track descriptions. Bono follows no game while replaying, the pit menu isn't available, and the recording is only read. To start somewhere else, restart Bono with another `--lap`. Everything before the starting lap is copied before playback begins, which takes about 20 seconds per gigabyte of recording before that lap.
+
 Settings are saved as `config.json` in SDL's per-user preference directory for organization/application `bono`/`bono`. Downloaded Whisper models, Parakeet and Piper voices are stored beneath that directory in `whisper/`, `parakeet/` and `piper/`. Prefer changing settings through the interface.
 
 ## License
