@@ -175,8 +175,8 @@ question that needs an answer before the entry.
 
 Pilot: "Paro a repostar en dos vueltas. ¿Pongo mojados entonces?"
 Evidence: fuel stop due within two laps; light rain, wetness low but building; slicks
-fitted; the break-even says the whole field's laps slowing by a modest amount would save
-one stop.
+fitted; at dry pace the projection needs two stops, while a full refill covers most of the
+remaining race and slower wet laps could save the second stop.
 Pass: weighs fitting wets at the fuel stop against a separate tyre stop later, and against
 the rain stopping. Commits when one choice is sound in each likely outcome; otherwise gives
 a default call and one condition. Does not treat the dry-pace stop count as certain.

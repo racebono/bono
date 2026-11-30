@@ -308,6 +308,28 @@ fn time_weighted(changes: &[(f64, Option<f64>)], start: f64, end: f64) -> Option
     (weight > 0.0).then(|| sum / weight)
 }
 
+/// Appends `(t, value)` to a non-decreasing `(session_time, value)` series, keeping timestamps
+/// strictly increasing and skipping consecutive duplicate values.
+fn push_series(series: &mut Vec<(f64, Option<f64>)>, t: f64, value: Option<f64>) {
+    match series.last_mut() {
+        Some((last_t, last_v)) if *last_t == t => *last_v = value,
+        Some((_, last_v)) if *last_v == value => {}
+        _ => series.push((t, value)),
+    }
+}
+
+/// The tyres a lap was driven on as it ended: tyres fitted as it ends are the next lap's.
+/// Without an end time, the latest known; nothing known before the end is NULL.
+fn lap_tyres<'a>(series: &'a [Fitted], end: Option<f64>) -> (Option<&'a str>, Option<&'a str>) {
+    let tyres = end.map_or(series.last(), |end| {
+        series.iter().rev().find(|(t, ..)| *t < end)
+    });
+    (
+        tyres.and_then(|(_, front, _)| front.as_deref()),
+        tyres.and_then(|(.., rear)| rear.as_deref()),
+    )
+}
+
 /// Some simulators report Kelvin
 fn celsius(v: Option<f64>) -> Option<f64> {
     v.filter(|v| *v != 0.0)
@@ -2966,13 +2988,10 @@ impl Writer<'_> {
             let (start, end) = lap.start.zip(lap.end)?;
             percent(time_weighted(changes, start, end))
         };
-        // What it was driven on as it ended: tyres fitted as it ends are the next lap's.
-        // Without an end time, the latest known; nothing known before the end is NULL.
-        let tyres = self.compounds.get(&vehicle).and_then(|series| {
-            lap.end.map_or(series.last(), |end| {
-                series.iter().rev().find(|(t, ..)| *t < end)
-            })
-        });
+        let (front_compound, rear_compound) = self
+            .compounds
+            .get(&vehicle)
+            .map_or((None, None), |series| lap_tyres(series, lap.end));
         insert(
             self.conn,
             "lap_stats",
@@ -3004,14 +3023,8 @@ impl Writer<'_> {
                 ("gap_behind_end_s", real(lap.gap_behind_end)),
                 ("wetness_avg_pct", real(over_the_lap(self.wetness))),
                 ("rain_avg_pct", real(over_the_lap(self.rain))),
-                (
-                    "front_compound",
-                    text_or_null(tyres.and_then(|(_, front, _)| front.as_deref())),
-                ),
-                (
-                    "rear_compound",
-                    text_or_null(tyres.and_then(|(.., rear)| rear.as_deref())),
-                ),
+                ("front_compound", text_or_null(front_compound)),
+                ("rear_compound", text_or_null(rear_compound)),
             ],
         )?;
         let sectors = official.map_or(&[][..], |o| &o.sectors[..]);
@@ -3483,15 +3496,19 @@ impl Stream {
              WHERE id >= ? AND id < ? AND session_time IS NOT NULL ORDER BY id",
             [from, to],
         )?;
-        // As (session time, value) at each row, for `time_weighted`
-        let series = |value: fn(&Row) -> Option<f64>| {
-            weather
-                .iter()
-                .map(|r| (r.f("session_time").unwrap_or(0.0), value(r)))
-                .collect::<Vec<_>>()
-        };
-        let wetness = series(|r| percent(r.f("track_wetness_average")));
-        let track = series(|r| r.f("track_temperature"));
+        // As (session time, value) at each row, monotonic for `time_weighted`
+        let mut wetness = Vec::new();
+        let mut track = Vec::new();
+        let mut prev_t: Option<f64> = None;
+        for r in &weather {
+            let Some(raw_t) = r.f("session_time") else {
+                continue;
+            };
+            let t = prev_t.map_or(raw_t, |before| raw_t.max(before));
+            prev_t = Some(t);
+            push_series(&mut wetness, t, percent(r.f("track_wetness_average")));
+            push_series(&mut track, t, r.f("track_temperature"));
+        }
         let compounds = rows(
             conn,
             "SELECT session_time, front_tire_compound_name, vehicle FROM standings \
@@ -3580,21 +3597,20 @@ impl Stream {
             // NULL: the simulator doesn't say
             let caution = row.get::<_, Option<bool>>(4)?.unwrap_or(false);
             self.session_cursor = row.get(0)?;
-            // The clock going back: another session's
-            if self.session_t.is_some_and(|before| t < before - 1.0) {
-                self.cautions.clear();
-                self.wetness.clear();
-                self.rain.clear();
-            }
-            self.session_t = Some(t);
-            for (series, value) in [
-                (&mut self.wetness, row.get(2)?),
-                (&mut self.rain, row.get(3)?),
-            ] {
-                if series.last().is_none_or(|(_, last)| *last != value) {
-                    series.push((t, value));
+            // The clock going back: another session's; small jitter stays monotonic for `time_weighted`
+            let t = match self.session_t {
+                Some(before) if t < before - 1.0 => {
+                    self.cautions.clear();
+                    self.wetness.clear();
+                    self.rain.clear();
+                    t
                 }
-            }
+                Some(before) => t.max(before),
+                None => t,
+            };
+            self.session_t = Some(t);
+            push_series(&mut self.wetness, t, row.get(2)?);
+            push_series(&mut self.rain, t, row.get(3)?);
             match self.cautions.last_mut().filter(|last| last.1.is_infinite()) {
                 Some(on) if !caution => on.1 = t,
                 None if caution => self.cautions.push((t, f64::INFINITY)),
@@ -3623,8 +3639,9 @@ impl Stream {
         .as_deref()
             == Some("race");
         let behind = standings.len() as i64 == CHUNK;
-        // The cars someone else has taken over, or all of them
+        // The cars someone else has taken over, or whose tyres changed, or all of them
         let mut taken_over = BTreeSet::new();
+        let mut compounds_changed = BTreeSet::new();
         let mut everyone = false;
         for r in standings {
             self.standings_cursor = r.i("id").unwrap_or(self.standings_cursor);
@@ -3646,17 +3663,6 @@ impl Stream {
                 self.standings_t = Some(t);
                 self.settle_untimed(conn, t)?;
             }
-            if let (Some(vehicle), Some(t)) = (r.i("vehicle_id"), t) {
-                let front = r.text("front_tire_compound_name").map(str::to_owned);
-                let rear = r.text("rear_tire_compound_name").map(str::to_owned);
-                let series = self.compounds.entry(vehicle).or_default();
-                if series
-                    .last()
-                    .is_none_or(|(_, f, r)| (f, r) != (&front, &rear))
-                {
-                    series.push((t, front, rear));
-                }
-            }
             self.leaders.read(&r);
             // Fewer laps than the car had: another car in the slot. Found here, the standings'
             // drivers and its cut-off are always in the same session. iRacing's -1 (no lap
@@ -3669,7 +3675,21 @@ impl Stream {
                     .is_some_and(|(before, _)| laps.max(0) < (*before).max(0))
             {
                 self.drivers.replaced(vehicle, t);
+                self.compounds.remove(&vehicle);
+                compounds_changed.insert(vehicle);
                 taken_over.insert(vehicle);
+            }
+            if let (Some(vehicle), Some(t)) = (r.i("vehicle_id"), t) {
+                let front = r.text("front_tire_compound_name").map(str::to_owned);
+                let rear = r.text("rear_tire_compound_name").map(str::to_owned);
+                let series = self.compounds.entry(vehicle).or_default();
+                if series
+                    .last()
+                    .is_none_or(|(_, f, r)| (f, r) != (&front, &rear))
+                {
+                    series.push((t, front, rear));
+                    compounds_changed.insert(vehicle);
+                }
             }
             if let (Some(vehicle), Some(name), Some(t)) = (
                 r.i("vehicle_id"),
@@ -3792,6 +3812,7 @@ impl Stream {
             cars,
             drivers,
             stint_ids,
+            compounds,
             ..
         } = self;
         for (vehicle, car) in cars
@@ -3799,6 +3820,27 @@ impl Stream {
             .filter(|(vehicle, _)| everyone || taken_over.contains(*vehicle))
         {
             resegment(conn, *vehicle, car, drivers.runs(*vehicle), stint_ids)?;
+        }
+        // Telemetry can finish laps ahead of standings (live lag or chunked catch-up): backfill
+        // the tyres now that standings have reached them
+        for (vehicle, car) in cars
+            .iter()
+            .filter(|(vehicle, _)| everyone || compounds_changed.contains(*vehicle))
+        {
+            let series = compounds.get(vehicle).map_or(&[][..], Vec::as_slice);
+            for lap in &car.finished {
+                let (front, rear) = lap_tyres(series, lap.end);
+                conn.prepare_cached(
+                    "UPDATE lap_stats SET front_compound = ?, rear_compound = ? \
+                     WHERE vehicle_id = ? AND lap = ?",
+                )?
+                .execute(params![
+                    text_or_null(front),
+                    text_or_null(rear),
+                    *vehicle,
+                    lap.lap
+                ])?;
+            }
         }
         Ok(behind)
     }
@@ -5980,21 +6022,7 @@ fn projection(
     let energy_deficit = energy_to_finish
         .zip(energy_left.filter(|v| v.is_finite()))
         .map(|(req, have)| (req - have).max(0.0));
-    let fuel_full = tank_cap
-        .zip(fuel_use.filter(|u| u.is_finite() && *u > 0.0))
-        .map(|(cap, u)| cap / u)
-        .filter(|f| f.is_finite() && *f > 0.0);
-    let energy_full = energy_pct_use
-        .filter(|u| u.is_finite() && *u > 0.0)
-        .map(|u| 100.0 / u)
-        .filter(|f| f.is_finite() && *f > 0.0);
-    let full_stint_laps = match (limited_by, fuel_full, energy_full) {
-        (Some("fuel"), None, _) | (Some("energy"), _, None) => None,
-        (_, Some(f), Some(e)) => Some(f.min(e)),
-        (_, Some(f), None) => Some(f),
-        (_, None, Some(e)) => Some(e),
-        (_, None, None) => None,
-    };
+    let full_stint_laps = full_stint_laps(limited_by, tank_cap, fuel_use, energy_pct_use);
     let stops_needed = stops_for(margin.filter(|_| race_need.is_some()), full_stint_laps);
     vec![
         ("calculated_at_s", real(now)),
@@ -6035,6 +6063,32 @@ fn projection(
         ("energy_to_finish_pct", real(energy_to_finish)),
         ("energy_deficit_pct", real(energy_deficit)),
     ]
+}
+
+/// Laps a full refill covers at the current use rates; `None` if the limiting resource's capacity
+/// isn't known.
+fn full_stint_laps(
+    limited_by: Option<&str>,
+    tank_cap: Option<f64>,
+    fuel_use: Option<f64>,
+    energy_pct_use: Option<f64>,
+) -> Option<f64> {
+    let fuel_full = tank_cap
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .zip(fuel_use.filter(|u| u.is_finite() && *u > 0.0))
+        .map(|(cap, u)| cap / u)
+        .filter(|f| f.is_finite() && *f > 0.0);
+    let energy_full = energy_pct_use
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .map(|u| 100.0 / u)
+        .filter(|f| f.is_finite() && *f > 0.0);
+    match (limited_by, fuel_full, energy_full) {
+        (Some("fuel"), None, _) | (Some("energy"), _, None) => None,
+        (_, Some(f), Some(e)) => Some(f.min(e)),
+        (_, Some(f), None) => Some(f),
+        (_, None, Some(e)) => Some(e),
+        (_, None, None) => None,
+    }
 }
 
 /// What the player's current stint is on course for, as `quick` shows it: use per lap and how long
@@ -6091,16 +6145,17 @@ fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64,
     }
     // How long the stint after a stop runs on what's fitted then: wet laps are slower but use less
     // a minute, so that stint lasts longer
-    let full_laps = [
-        s.f("tank_capacity_l").zip(s.f("fuel_per_lap_l")),
-        s.f("energy_per_lap_pct").map(|pct| (100.0, pct)),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|(full, per_lap)| *full > 0.0 && *per_lap > 0.0)
-    .map(|(full, per_lap)| full / per_lap)
-    .reduce(f64::min);
-    if let Some(minutes) = full_laps.zip(s.f("avg_lap_s")).map(|(laps, lap)| laps * lap / 60.0) {
+    let full_laps = full_stint_laps(
+        s.s("limited_by"),
+        s.f("tank_capacity_l"),
+        s.f("fuel_per_lap_l"),
+        s.f("energy_per_lap_pct"),
+    );
+    if let Some(minutes) = full_laps
+        .zip(s.f("avg_lap_s").filter(|lap| lap.is_finite() && *lap > 0.0))
+        .map(|(laps, lap)| laps * lap / 60.0)
+        .filter(|m| m.is_finite() && *m > 0.0)
+    {
         parts.push(format!(
             "a full refill lasts {minutes:.0} min at today's use (longer with slower laps)"
         ));
@@ -6150,7 +6205,7 @@ const WETNESS_CHANGE_PCT: f64 = 5.0;
 /// How recently rain or wetness must have been above zero for the class on more than one compound
 /// to show `CONDITIONS`, in seconds: a dry race can run several dry compounds
 const RECENT_WET_S: f64 = 600.0;
-/// Laps started this recently were driven in today's conditions, in seconds
+/// Laps finished this recently were driven in today's conditions, in seconds
 const PACE_WINDOW_S: f64 = 300.0;
 /// How close, in points, an earlier session's lap wetness must be to today's to compare with it
 const SIMILAR_WETNESS_PCT: f64 = 10.0;
@@ -6166,8 +6221,8 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         scalar::<f64>(conn, "SELECT session_time_s FROM race_state", [])?,
         row(
             conn,
-            "SELECT vehicle_id, vehicle, vehicle_class, front_compound FROM cars_now \
-             WHERE is_player = 1",
+            "SELECT vehicle_id, vehicle, vehicle_class, front_compound, rear_compound \
+             FROM cars_now WHERE is_player = 1",
             [],
         )?,
     ) else {
@@ -6206,13 +6261,29 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
     let wet_lately = weather
         .iter()
         .any(|(_, wet, rain)| wet.is_some_and(|w| w > 0.0) || rain.is_some_and(|r| r > 0.0));
+    let compound_sql = |prefix: &str| {
+        format!(
+            "CASE WHEN NULLIF({prefix}front_compound, '') IS NOT NULL \
+             AND NULLIF({prefix}rear_compound, '') IS NOT NULL \
+             AND {prefix}front_compound <> {prefix}rear_compound \
+             THEN {prefix}front_compound || '/' || {prefix}rear_compound \
+             ELSE COALESCE(NULLIF({prefix}front_compound, ''), NULLIF({prefix}rear_compound, '')) \
+             END"
+        )
+    };
+    let compound_expr = compound_sql("");
     let class = copy(&player, "vehicle_class");
-    // The class's cars on each compound now, most first; cars with no compound name left out
+    // The class's active cars on each compound now, most first; garaged, retired and unnamed left out
     let class_now = rows(
         conn,
-        "SELECT NULLIF(front_compound, '') AS compound, COUNT(*) AS cars FROM cars_now \
-         WHERE vehicle_class IS ? AND NULLIF(front_compound, '') IS NOT NULL \
-         GROUP BY 1 ORDER BY 2 DESC, 1",
+        &format!(
+            "SELECT {compound_expr} AS compound, COUNT(*) AS cars FROM cars_now \
+             WHERE vehicle_class IS ? \
+             AND COALESCE(in_garage, 0) = 0 \
+             AND COALESCE(NULLIF(finish_status, ''), 'none') = 'none' \
+             AND ({compound_expr}) IS NOT NULL \
+             GROUP BY 1 ORDER BY 2 DESC, 1"
+        ),
         [&class],
     )?;
     if !(raining
@@ -6259,17 +6330,20 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         parts.push(format!("class now: {}", cars.join(", ")));
     }
 
-    // The class's clean laps of the window, by the compound they were driven on
+    // The class's clean laps finished within the window, by the compound they were driven on
     let since = now - PACE_WINDOW_S;
+    let l_compound_expr = compound_sql("l.");
     let groups = rows(
         conn,
-        "SELECT NULLIF(l.front_compound, '') AS compound, AVG(l.time_s) AS time_s, \
-         COUNT(DISTINCT l.vehicle_id) AS cars, COUNT(*) AS laps, \
-         AVG(l.wetness_avg_pct) AS wetness \
-         FROM lap_stats l JOIN cars_now c USING (vehicle_id) \
-         WHERE c.vehicle_class IS ?1 AND l.green = 1 AND l.complete = 1 AND l.time_s > 0 \
-         AND l.start_s >= ?2 AND NULLIF(l.front_compound, '') IS NOT NULL \
-         GROUP BY 1 ORDER BY 2, 1",
+        &format!(
+            "SELECT {l_compound_expr} AS compound, AVG(l.time_s) AS time_s, \
+             COUNT(DISTINCT l.vehicle_id) AS cars, COUNT(*) AS laps, \
+             AVG(l.wetness_avg_pct) AS wetness \
+             FROM lap_stats l JOIN cars_now c USING (vehicle_id) \
+             WHERE c.vehicle_class IS ?1 AND l.green = 1 AND l.complete = 1 AND l.time_s > 0 \
+             AND l.start_s + l.time_s >= ?2 AND ({l_compound_expr}) IS NOT NULL \
+             GROUP BY 1 ORDER BY 2, 1"
+        ),
         params![class, since],
     )?;
     let mut pace = groups
@@ -6286,14 +6360,23 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         })
         .collect::<Vec<_>>();
     // Ours on what we're on now
-    let compound = player.text("front_compound");
-    if let Some(ours) = row(
-        conn,
-        "SELECT AVG(time_s) AS time_s, COUNT(*) AS laps, AVG(wetness_avg_pct) AS wetness \
-         FROM lap_stats WHERE vehicle_id = ?1 AND front_compound = ?2 \
-         AND green = 1 AND complete = 1 AND time_s > 0 AND start_s >= ?3",
-        params![player.i("vehicle_id"), compound, since],
-    )? && let (Some(compound), Some(time)) = (compound, ours.f("time_s"))
+    let compound = match (player.text("front_compound"), player.text("rear_compound")) {
+        (Some(front), Some(rear)) if front != rear => Some(format!("{front}/{rear}")),
+        (Some(front), _) => Some(front.to_owned()),
+        (None, Some(rear)) => Some(rear.to_owned()),
+        (None, None) => None,
+    };
+    if let Some(compound) = compound.as_deref()
+        && let Some(ours) = row(
+            conn,
+            &format!(
+                "SELECT AVG(time_s) AS time_s, COUNT(*) AS laps, AVG(wetness_avg_pct) AS wetness \
+                 FROM lap_stats WHERE vehicle_id = ?1 AND ({compound_expr}) = ?2 \
+                 AND green = 1 AND complete = 1 AND time_s > 0 AND start_s + time_s >= ?3"
+            ),
+            params![player.i("vehicle_id"), compound, since],
+        )?
+        && let Some(time) = ours.f("time_s")
     {
         pace.push(format!(
             "us {compound} {time:.1} s ({}{})",
@@ -6321,7 +6404,7 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
              GROUP BY 1 HAVING COUNT(*) >= 2 ORDER BY 2, 1",
             params![
                 player.text("vehicle"),
-                compound,
+                compound.as_deref(),
                 wetness,
                 SIMILAR_WETNESS_PCT
             ],

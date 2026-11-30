@@ -98,7 +98,7 @@ copy, where the track changes between dry and wet: the wetness moves lap by lap,
 stop on lap 7 for the other tyres and lap faster after, the pilot's fuel stop is due within about
 two laps, and the clock leaves enough laps for the stop count to hinge on the pace. Their forecasts
 disagree with the live weather. The script asserts these as it writes them, and `fixture.json`
-gives the stops and break-even it expects `stints` to show. Cases with a `fixture` field need that
+records the fixture's stop count and pace sensitivity. Cases with a `fixture` field need that
 fixture; cases without one use the dry race. Run each fixture's cases separately:
 
 ```sh

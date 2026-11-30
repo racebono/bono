@@ -1504,8 +1504,8 @@ impl Scoring {
                                 .into(),
                         );
                         let last = passed.last().map_or(0.0, |r| chance(r));
-                        // Raining as WEATHER rounds it, so the two lines agree
-                        match s.f("rain").map(|rain| rain >= 0.005) {
+                        // Raining as WEATHER rounds it ({:.0} rounds half to even, so 0.5% is 0%)
+                        match s.f("rain").map(|rain| rain * 100.0 > 0.5) {
                             Some(true) if chance(next) == 0.0 => {
                                 parts.push("raining now although the next point says 0%".into());
                             }
@@ -3969,13 +3969,13 @@ mod tests {
         let (_dir, engineer) = changing_race();
         engineer.publish_progress().await.unwrap();
         let quick = run(&engineer, serde_json::json!({"command": "quick"})).await;
-        // Rain from 100 s, the track 50% wet from 150 s, and Fischer on wets from lap 2: laps 2
-        // and 3 started in the last 5 min
+        // Rain from 100 s, the track 50% wet from 150 s, and Fischer on wets from lap 2: laps 1–3
+        // finished in the last 5 min (lap 1 dry on mediums for both cars, laps 2–3 wet)
         assert!(
             quick.contains(
                 "\nCONDITIONS wetness 50%, from 0% 5 min ago, rising | class now: Medium 1, Wet 1 \
-                 | clean laps last 5 min: Medium 100.0 s (1 car, 2 laps, 38% wet), \
-                 Wet 100.0 s (1 car, 2 laps, 38% wet), us Medium 100.0 s (2 laps, 38% wet)"
+                 | clean laps last 5 min: Medium 100.0 s (2 cars, 4 laps, 19% wet), \
+                 Wet 100.0 s (1 car, 2 laps, 38% wet), us Medium 100.0 s (3 laps, 25% wet)"
             ),
             "{quick}"
         );
@@ -5729,7 +5729,10 @@ mod evals {
         // When nobody has spoken, a scheduled turn replies in the app's default
         let lang = lang.or(setup.batch.as_ref().map(|_| arrstr!("en")));
         let note: Option<Arc<str>> = lang.map(|lang| language::reply_note(lang).into());
-        if note.is_some() || eval.get("pending").is_some() {
+        if note.is_some()
+            || eval.get("pending").is_some()
+            || !setup.schedule.pending_ids().is_empty()
+        {
             (briefed(head, &pending, note.as_deref()), note)
         } else {
             (head, None)
@@ -6107,13 +6110,21 @@ mod evals {
                         }).await;
                         let elapsed = turn_start.elapsed();
                         every_turn_ok &= reply.is_ok();
-                        if (reply.as_ref()).is_ok_and(|reply| reply.stop != StopReason::Refusal) {
+                        let kept = reply
+                            .as_ref()
+                            .is_ok_and(|reply| reply.stop != StopReason::Refusal);
+                        if kept {
                             shown = offered;
                         }
                         // What the app applies once the turn finishes, for the next turn's brief
                         let staged = schedule_tool.take();
-                        let changes = staged.iter().map(change_json).collect::<Vec<_>>();
-                        setup.schedule.apply(staged, progress);
+                        let changes = if kept {
+                            let changes = staged.iter().map(change_json).collect::<Vec<_>>();
+                            setup.schedule.apply(staged, progress);
+                            changes
+                        } else {
+                            Vec::new()
+                        };
 
                         let (text, usage) = match &reply {
                             Ok(reply) => (

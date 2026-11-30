@@ -13,7 +13,7 @@ SESSION_TIME must fall within the latest epoch's session rows; the script prints
 session type and time range.
 
 In DEST only it deletes every row of the latest epoch with session_time > SESSION_TIME, with their per-wheel, per-sector, car-state
-and setup rows. Forecast generations newer than the newest written by SESSION_TIME are deleted too.
+and setup rows. Forecast and event generations written after SESSION_TIME in the latest epoch are deleted too.
 """
 
 import os
@@ -27,14 +27,49 @@ def stamp(path):
     return s.st_size, s.st_mtime_ns
 
 
+def trim_generations(conn, tables, t, last):
+    present = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    tables = [table for table in tables if table in present]
+    if not tables:
+        return
+    union = " UNION ALL ".join(
+        f"SELECT generation, session_time FROM {table}" for table in tables
+    )
+    gens = conn.execute(
+        f"SELECT generation, MAX(session_time) FROM ({union}) "
+        "WHERE generation IS NOT NULL GROUP BY generation ORDER BY generation DESC"
+    ).fetchall()
+    prev_t = last
+    drop = []
+    for gen, gen_t in gens:
+        if gen_t is None or gen_t <= t or gen_t > prev_t + 1.0:
+            break
+        drop.append(gen)
+        prev_t = gen_t
+    if drop:
+        placeholders = ",".join("?" for _ in drop)
+        for table in tables:
+            conn.execute(f"DELETE FROM {table} WHERE generation IN ({placeholders})", drop)
+
+
 def cut(conn, t):
-    epoch, telemetry_from, session_from, standings_from = conn.execute(
+    row = conn.execute(
         "SELECT id, telemetry_from, session_from, standings_from FROM epoch ORDER BY id DESC LIMIT 1"
     ).fetchone()
-    kind, first, last = conn.execute(
-        "SELECT MAX(session_type), MIN(session_time), MAX(session_time) FROM session WHERE id >= ?",
+    if row is None:
+        raise SystemExit("recording has no epochs")
+    epoch, telemetry_from, session_from, standings_from = row
+    first, last = conn.execute(
+        "SELECT MIN(session_time), MAX(session_time) FROM session WHERE id >= ?",
         (session_from,),
     ).fetchone()
+    latest = conn.execute(
+        "SELECT session_type, session_number FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
+        (session_from,),
+    ).fetchone()
+    kind, number = latest if latest is not None else (None, None)
     print(f"cutting epoch {epoch} ({kind}, {first} to {last} s) at session time {t}")
     if first is None or not first <= t <= last:
         raise SystemExit("SESSION_TIME isn't within the latest epoch")
@@ -42,34 +77,61 @@ def cut(conn, t):
     conn.execute("DELETE FROM session WHERE id >= ? AND session_time > ?", (session_from, t))
     conn.execute("DELETE FROM standings WHERE id >= ? AND session_time > ?", (standings_from, t))
     conn.execute(
-        "DELETE FROM telemetry_wheel WHERE telemetry_id > (SELECT COALESCE(MAX(id), 0) FROM telemetry)"
+        "DELETE FROM telemetry_wheel WHERE telemetry_id >= ? "
+        "AND telemetry_id NOT IN (SELECT id FROM telemetry WHERE id >= ?)",
+        (telemetry_from, telemetry_from),
     )
     conn.execute(
-        "DELETE FROM car_state WHERE telemetry_id > (SELECT COALESCE(MAX(id), 0) FROM telemetry) "
+        "DELETE FROM car_state WHERE (telemetry_id >= ? AND session_time > ?) "
+        "OR (telemetry_id >= ? AND telemetry_id NOT IN (SELECT id FROM telemetry WHERE id >= ?))",
+        (telemetry_from, t, telemetry_from, telemetry_from),
+    )
+    conn.execute(
+        "DELETE FROM session_sector WHERE session_id >= ? "
+        "AND session_id NOT IN (SELECT id FROM session WHERE id >= ?)",
+        (session_from, session_from),
+    )
+    conn.execute(
+        "DELETE FROM standing_sector WHERE standing_id >= ? "
+        "AND standing_id NOT IN (SELECT id FROM standings WHERE id >= ?)",
+        (standings_from, standings_from),
+    )
+    conn.execute(
+        "DELETE FROM setup_set "
+        "WHERE (telemetry_id IS NOT NULL AND telemetry_id NOT IN (SELECT id FROM telemetry)) "
+        "OR (player_telemetry_id IS NOT NULL AND player_telemetry_id NOT IN (SELECT id FROM telemetry)) "
         "OR (telemetry_id >= ? AND session_time > ?)",
         (telemetry_from, t),
     )
-    conn.execute(
-        "DELETE FROM session_sector WHERE session_id > (SELECT COALESCE(MAX(id), 0) FROM session)"
-    )
-    conn.execute(
-        "DELETE FROM standing_sector WHERE standing_id > (SELECT COALESCE(MAX(id), 0) FROM standings)"
-    )
-    conn.execute(
-        "DELETE FROM setup_set WHERE telemetry_id > (SELECT COALESCE(MAX(id), 0) FROM telemetry)"
-    )
+    prev_t = last
+    drop_setups = []
+    for row_id, row_t, row_kind, row_num in conn.execute(
+        "SELECT id, session_time, session_type, session_number FROM setup_set ORDER BY id DESC"
+    ).fetchall():
+        if (
+            row_t is None
+            or row_t <= t
+            or row_t > prev_t + 1.0
+            or row_kind != kind
+            or row_num != number
+        ):
+            break
+        drop_setups.append(row_id)
+        prev_t = row_t
+    if drop_setups:
+        placeholders = ",".join("?" for _ in drop_setups)
+        conn.execute(f"DELETE FROM setup_set WHERE id IN ({placeholders})", drop_setups)
     conn.execute("DELETE FROM setup WHERE setup_set_id NOT IN (SELECT id FROM setup_set)")
-    # Forecast rows carry the session time they were read at, not an epoch: keep every
-    # generation up to the newest read by the cut
-    kept = conn.execute(
-        "SELECT MAX(generation) FROM forecast WHERE session_time <= ?", (t,)
-    ).fetchone()[0]
-    if kept is not None:
-        conn.execute("DELETE FROM forecast WHERE generation > ?", (kept,))
+    # Forecast and event rows carry the session time they were read at, not an epoch: drop newest
+    # generations written after the cut in the latest epoch
+    trim_generations(conn, ("forecast",), t, last)
+    trim_generations(conn, ("event_session", "event_rule"), t, last)
     later = conn.execute(
         "SELECT COUNT(*) FROM telemetry WHERE id >= ? AND session_time > ?", (telemetry_from, t)
     ).fetchone()[0]
     assert later == 0
+    fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+    assert not fk_errors, fk_errors
 
 
 def main():
@@ -101,13 +163,13 @@ def main():
                 print(f"{table}: {conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]} rows kept")
         finally:
             conn.close()
+        if stamp(source) != before:
+            raise SystemExit("SOURCE changed")
     except BaseException:
         if os.path.exists(dest):
             os.remove(dest)
         raise
 
-    if stamp(source) != before:
-        sys.exit("SOURCE changed")
     print("source unchanged")
 
 

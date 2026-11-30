@@ -293,8 +293,8 @@ def generate(output, weather='dry'):
 
 
 def check(conn, weather, traces, lap_durations):
-    """Asserts what a wet race is for, from what was written: its tests. Returns the strategy the
-    player's numbers give, as `stints` should: the stops and the slower laps for one fewer."""
+    """Asserts what a wet race is for, from what was written: its tests. Returns the strategy
+    summary the player's numbers give (stops needed at current pace and pace sensitivity)."""
     # The weather as the player starts each lap, then now
     rows = conn.execute('SELECT rain, track_wetness_average FROM session ORDER BY id').fetchall()
     rain, wetness = {'rain': ([0.0] * 5 + [0.15] * 6, [0.0] * 5 + [0.08, 0.16, 0.24, 0.32, 0.40, 0.40]),
