@@ -94,6 +94,19 @@ def cut(conn, t):
         (session_from,),
     ).fetchone()
     kind, number = latest if latest is not None else (None, None)
+    first_tel_t = conn.execute(
+        "SELECT MIN(session_time) FROM telemetry WHERE id >= ?", (telemetry_from,)
+    ).fetchone()[0]
+    prev_tel = conn.execute(
+        "SELECT id, session_time FROM telemetry WHERE id < ? ORDER BY id DESC LIMIT 1",
+        (telemetry_from,),
+    ).fetchone()
+    prev_tel_id, prev_tel_t = prev_tel if prev_tel is not None else (None, None)
+    prev_session = conn.execute(
+        "SELECT session_type, session_number FROM session WHERE id < ? ORDER BY id DESC LIMIT 1",
+        (session_from,),
+    ).fetchone()
+    same_session_kind = prev_session == (kind, number)
     print(f"cutting epoch {epoch} ({kind}, {first} to {last} s) at session time {t}")
     if first is None or not first <= t <= last:
         raise SystemExit("SESSION_TIME isn't within the latest epoch")
@@ -127,34 +140,29 @@ def cut(conn, t):
         "OR (telemetry_id >= ? AND session_time > ?)",
         (telemetry_from, t),
     )
-    # Every setup_set records MAX(telemetry.id), so once the latest epoch has surviving telemetry,
-    # post-cut latest-epoch setups had telemetry_id >= telemetry_from and are already gone.
-    has_latest_telemetry = (
-        conn.execute("SELECT 1 FROM telemetry WHERE id >= ? LIMIT 1", (telemetry_from,)).fetchone()
-        is not None
-    )
+    # Every setup_set records MAX(telemetry.id), so latest-epoch setups written after telemetry
+    # started have telemetry_id >= telemetry_from and are already gone; handle pre-telemetry ones.
     if epochs == 1:
         conn.execute("DELETE FROM setup_set WHERE session_time > ?", (t,))
-    elif not has_latest_telemetry:
-        # Before the latest epoch writes telemetry, write_setup stamps MAX(telemetry.id) from
-        # earlier epochs (or NULL if none wrote telemetry).
-        prev_tel_id = conn.execute(
-            "SELECT MAX(id) FROM telemetry WHERE id < ?", (telemetry_from,)
-        ).fetchone()[0]
-        prev_t = last
+    elif not (same_session_kind and prev_tel_t is None):
+        # Before the latest epoch writes telemetry, write_setup stamps prev_tel_id (MAX prior
+        # telemetry.id, or NULL). Bound by first_tel_t if the latest epoch wrote telemetry, and
+        # never touch rows at/after prev_tel_t when the previous epoch had the same session kind.
+        upper = first_tel_t + 1.0 if first_tel_t is not None else None
+        prev_t = None
         drop_setups = []
-        for row_id, row_tel_id, row_t, row_kind, row_num in conn.execute(
-            "SELECT id, telemetry_id, session_time, session_type, session_number "
-            "FROM setup_set ORDER BY id DESC"
+        for row_id, row_t, row_kind, row_num in conn.execute(
+            "SELECT id, session_time, session_type, session_number "
+            "FROM setup_set WHERE telemetry_id IS ? ORDER BY id DESC",
+            (prev_tel_id,),
         ).fetchall():
-            if (
-                row_tel_id != prev_tel_id
-                or row_t is None
-                or row_t <= t
-                or row_t > prev_t + 1.0
-                or row_kind != kind
-                or row_num != number
-            ):
+            if row_t is None or row_t <= t or row_kind != kind or row_num != number:
+                break
+            if upper is not None and row_t > upper:
+                break
+            if prev_t is not None and row_t > prev_t + 1.0:
+                break
+            if same_session_kind and prev_tel_t is not None and row_t >= prev_tel_t - 1.0:
                 break
             drop_setups.append(row_id)
             prev_t = row_t
