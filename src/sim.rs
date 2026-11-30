@@ -28,6 +28,7 @@ mod memory;
 pub mod pit;
 #[cfg(any(windows, test))]
 mod probe;
+pub mod replay;
 #[cfg(windows)]
 mod rrre;
 
@@ -85,6 +86,26 @@ impl<T> Sim<T> {
             running,
             track_data: Arc::new(Mutex::new(TrackData::new(T::TRACK_DATA_ID))),
             _watcher: watcher,
+            retrying: None,
+            was_running: (false, false),
+            simulator,
+        }
+    }
+}
+
+impl<T> Sim<T> {
+    /// A simulator that's always running, with no game behind it (a replay), called `name` and
+    /// known to the app as `id` (e.g. `lmu`, for its track descriptions).
+    pub fn always_running(simulator: T, name: &'static str, id: &'static str) -> Self {
+        let (send, running) = watch::channel(true);
+        Self {
+            name,
+            id,
+            game: Game::none(),
+            running,
+            process: watch::channel(Program::default()).1,
+            track_data: Arc::new(Mutex::new(TrackData::new(id))),
+            _watcher: Err(send),
             retrying: None,
             was_running: (false, false),
             simulator,
@@ -274,13 +295,18 @@ impl Game {
         (self.0.install_dir?)()
     }
 
-    #[cfg(test)]
-    pub(crate) fn fake() -> Self {
+    /// No game: never running, nowhere installed.
+    pub fn none() -> Self {
         Self(Arc::new(GameInner {
             app_id: None,
             process: watch::channel(Program::default()).1,
             install_dir: None,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake() -> Self {
+        Self::none()
     }
 
     /// A game installed where `BONO_TEST_GAME_DIR` says, for tests against a running game.
@@ -465,6 +491,13 @@ impl ActiveSimulator {
         tokio::task::spawn_blocking(move || drop((simulators, processes)))
     }
 
+    /// Follows only a replay of what `options` ask, not the games. Blocks: see `Replay::start`.
+    pub fn replay(options: &replay::Options) -> anyhow::Result<Self> {
+        let replay = replay::Replay::start(options)?;
+        let sim = Sim::always_running(replay, "Replay", options.sim);
+        Ok(Self::new(vec![Box::new(sim)], None))
+    }
+
     fn new(simulators: Vec<Box<Sim<dyn Simulator>>>, processes: Option<ProcessWatcher>) -> Self {
         let mut this = Self {
             simulators,
@@ -644,19 +677,7 @@ pub(crate) fn recording(pool: Pool) -> Box<Sim> {
         fn clear(&mut self) {}
     }
 
-    let (send, running) = watch::channel(true);
-    Box::new(Sim {
-        name: "Test",
-        id: "test",
-        game: Game::fake(),
-        running,
-        process: watch::channel(Program::default()).1,
-        track_data: Arc::new(Mutex::new(TrackData::new("test".into()))),
-        _watcher: Err(send),
-        retrying: None,
-        was_running: (false, false),
-        simulator: Recording(pool),
-    })
+    Box::new(Sim::always_running(Recording(pool), "Test", "test"))
 }
 
 #[cfg(test)]
@@ -664,6 +685,25 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[test]
+    fn always_running_sim_is_current() {
+        struct Idle;
+
+        impl Simulator for Idle {
+            fn database(&mut self, _: bool) -> Option<&Pool> {
+                None
+            }
+            fn apply(&mut self, _: &SimulatorSettings) {}
+            fn clear(&mut self) {}
+        }
+
+        let sim = Sim::always_running(Idle, "Replay", "lmu");
+        let active = ActiveSimulator::new(vec![Box::new(sim)], None);
+        let current = active.current().expect("no simulator is current");
+        assert_eq!(current.name(), "Replay");
+        assert_eq!(current.id(), "lmu");
+    }
 
     #[test]
     fn retries_missing_watcher_and_adopts_its_running_state() {
