@@ -127,10 +127,11 @@ def cut(conn, t):
     prev_tel_id, prev_tel_t = prev_tel if prev_tel is not None else (None, None)
     # Check whether any earlier epoch that shares prev_tel_id can carry one of latest_kinds:
     # - telemetry-less earlier epochs (e_tel_from == telemetry_from) have no telemetry time bound
-    # - prev_tel's own epoch can stamp its own session kinds or the carried-over kind before it,
-    #   at/after prev_tel_t
+    # - prev_tel's own epoch can stamp its own kinds at/after prev_tel_t, or the carried-over kind
+    #   immediately before it with an earlier clock (so carried in latest_kinds is ambiguous)
     ambiguous_pre_tel = not latest_kinds
-    prev_tel_kinds = set()
+    prev_tel_own_kinds = set()
+    carried = None
     if not ambiguous_pre_tel and epochs > 1:
         prev_tel_epoch = None
         for i, (_, e_tel_from, e_s_from, _) in enumerate(all_epochs[:-1]):
@@ -143,18 +144,20 @@ def cut(conn, t):
                 prev_tel_epoch = (e_s_from, next_s_from)
         if not ambiguous_pre_tel and prev_tel_id is not None:
             if prev_tel_epoch is None:
-                prev_tel_kinds = set(latest_kinds)
+                ambiguous_pre_tel = True
             else:
                 e_s_from, next_s_from = prev_tel_epoch
-                prev_tel_kinds = epoch_session_kinds(conn, e_s_from, next_s_from)
-                carried = conn.execute(
+                prev_tel_own_kinds = epoch_session_kinds(conn, e_s_from, next_s_from)
+                row = conn.execute(
                     "SELECT session_type, session_number FROM session WHERE id < ? "
                     "ORDER BY id DESC LIMIT 1",
                     (e_s_from,),
                 ).fetchone()
-                prev_tel_kinds.add(carried if carried is not None else (None, None))
-            if (prev_tel_kinds & latest_kinds) and prev_tel_t is None:
-                ambiguous_pre_tel = True
+                carried = row if row is not None else (None, None)
+                if carried in latest_kinds or (
+                    (prev_tel_own_kinds & latest_kinds) and prev_tel_t is None
+                ):
+                    ambiguous_pre_tel = True
     print(f"cutting epoch {epoch} ({kind}, {first} to {last} s) at session time {t}")
     if first is None or not first <= t <= last:
         raise SystemExit("SESSION_TIME isn't within the latest epoch")
@@ -206,8 +209,8 @@ def cut(conn, t):
             (prev_tel_id,),
         ).fetchall():
             row_key = (row_kind, row_num)
-            if not left_prev_tel_epoch and (
-                row_key not in prev_tel_kinds
+            if not left_prev_tel_epoch and row_key != carried and (
+                row_key not in prev_tel_own_kinds
                 or (prev_tel_t is not None and row_t is not None and row_t < prev_tel_t - 1.0)
             ):
                 left_prev_tel_epoch = True
