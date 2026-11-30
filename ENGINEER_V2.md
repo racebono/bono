@@ -201,11 +201,19 @@ Each one is owned by one thread and read by the others.
 
 ## Threads
 
-- Weather model: *(link added on launch)*
-- Race estimators: *(link added on launch)*
+The parent brainstorm: [Race engineer alternative designs](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/44c6d7d5-15b7-48ec-abb8-14cdbd548ae1).
+
+- Weather model:
+  [Engineer v2: weather model](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:9fbc682cac40e1d062532896f5f4202563919431b87eaaa07f170e05388b8f0f)
+- Race estimators:
+  [Engineer v2: race estimators](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:7befe4b751b2a2bb1225aaa2c5b5d38cf04902acf4c38d3d35dbb6dd8f4d90bc)
 - Strategy search:
   [Race Strategy Optimization via MCTS](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/725c1760-6e9b-43e0-b29b-17b0fbeb9582)
-- Analyst and brief: *(link added on launch)*
-- Answer path: *(link added on launch)*
-- Proactive calls and speech scheduler: *(link added on launch)*
-- Evaluation: *(link added on launch)*
+- Analyst and brief:
+  [Engineer v2: analyst and brief](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:6c17c86607530742ccccf5c5a3654b89aa5494c8463b50632cf738e2af90ac85)
+- Answer path:
+  [Engineer v2: answer path](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:0e12421259d89ff5474e4a46575b0b2998ce794e8b35b3b1a7a30ab6dc144ff2)
+- Proactive calls and speech scheduler:
+  [Engineer v2: proactive calls and speech scheduler](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:bcf2138fb79291643f30c985fdfff800efcd9ecc5027305b205ca87930840e31)
+- Evaluation:
+  [Engineer v2: evaluation](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:9d4d7f952cf7d341df03a7872ea12b0c4696859943f1c1e6828263bb7216c261)
