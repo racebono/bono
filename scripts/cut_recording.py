@@ -9,8 +9,8 @@ the script fails if its size or modified time changed. It refuses a SOURCE with 
 SOURCE's directory (where it could pass for one of SOURCE's own files). On any failure DEST is
 removed, so a full, uncut copy is never left behind.
 
-SESSION_TIME must fall within the latest epoch's session rows; the script prints that epoch's
-session type and time range.
+SESSION_TIME must fall within the latest epoch's recorded time range; the script prints that
+epoch's session type and time range.
 
 In DEST only it deletes every row of the latest epoch with session_time > SESSION_TIME, with their per-wheel, per-sector, car-state
 and setup rows. Forecast and event generations written after SESSION_TIME in the latest epoch are deleted too.
@@ -27,7 +27,7 @@ def stamp(path):
     return s.st_size, s.st_mtime_ns
 
 
-def trim_generations(conn, tables, t, last):
+def trim_generations(conn, tables, t, last, epochs):
     present = {
         row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
@@ -41,13 +41,24 @@ def trim_generations(conn, tables, t, last):
         f"SELECT generation, MAX(session_time) FROM ({union}) "
         "WHERE generation IS NOT NULL GROUP BY generation ORDER BY generation DESC"
     ).fetchall()
-    prev_t = last
-    drop = []
-    for gen, gen_t in gens:
-        if gen_t is None or gen_t <= t or gen_t > prev_t + 1.0:
-            break
-        drop.append(gen)
-        prev_t = gen_t
+    if epochs == 1:
+        drop = [gen for gen, gen_t in gens if gen_t is not None and gen_t > t]
+    else:
+        prev_t = last
+        drop = []
+        for gen, gen_t in gens:
+            if gen_t is None or gen_t <= t or gen_t > prev_t + 1.0:
+                break
+            drop.append(gen)
+            prev_t = gen_t
+        if drop and len(drop) == len(gens):
+            # Forecast and event tables carry no epoch column; never wipe the earliest generation
+            # in a multi-epoch recording when it may belong to an earlier epoch.
+            kept = drop.pop()
+            print(
+                f"note: kept earliest {'/'.join(tables)} generation {kept} "
+                "(multi-epoch recording; generation has no epoch column)"
+            )
     if drop:
         placeholders = ",".join("?" for _ in drop)
         for table in tables:
@@ -55,16 +66,29 @@ def trim_generations(conn, tables, t, last):
 
 
 def cut(conn, t):
+    epochs = conn.execute("SELECT COUNT(*) FROM epoch").fetchone()[0]
     row = conn.execute(
         "SELECT id, telemetry_from, session_from, standings_from FROM epoch ORDER BY id DESC LIMIT 1"
     ).fetchone()
     if row is None:
         raise SystemExit("recording has no epochs")
     epoch, telemetry_from, session_from, standings_from = row
-    first, last = conn.execute(
-        "SELECT MIN(session_time), MAX(session_time) FROM session WHERE id >= ?",
-        (session_from,),
-    ).fetchone()
+    firsts, lasts = [], []
+    for table, from_id in (
+        ("session", session_from),
+        ("telemetry", telemetry_from),
+        ("standings", standings_from),
+    ):
+        lo, hi = conn.execute(
+            f"SELECT MIN(session_time), MAX(session_time) FROM {table} WHERE id >= ?",
+            (from_id,),
+        ).fetchone()
+        if lo is not None:
+            firsts.append(lo)
+        if hi is not None:
+            lasts.append(hi)
+    first = min(firsts) if firsts else None
+    last = max(lasts) if lasts else None
     latest = conn.execute(
         "SELECT session_type, session_number FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
         (session_from,),
@@ -103,29 +127,41 @@ def cut(conn, t):
         "OR (telemetry_id >= ? AND session_time > ?)",
         (telemetry_from, t),
     )
-    prev_t = last
-    drop_setups = []
-    for row_id, row_t, row_kind, row_num in conn.execute(
-        "SELECT id, session_time, session_type, session_number FROM setup_set ORDER BY id DESC"
-    ).fetchall():
-        if (
-            row_t is None
-            or row_t <= t
-            or row_t > prev_t + 1.0
-            or row_kind != kind
-            or row_num != number
-        ):
-            break
-        drop_setups.append(row_id)
-        prev_t = row_t
-    if drop_setups:
-        placeholders = ",".join("?" for _ in drop_setups)
-        conn.execute(f"DELETE FROM setup_set WHERE id IN ({placeholders})", drop_setups)
+    # Every setup_set records MAX(telemetry.id), so once the latest epoch has surviving telemetry,
+    # all post-cut latest-epoch setups had telemetry_id >= telemetry_from and are already gone.
+    has_latest_telemetry = (
+        conn.execute("SELECT 1 FROM telemetry WHERE id >= ? LIMIT 1", (telemetry_from,)).fetchone()
+        is not None
+    )
+    if not has_latest_telemetry:
+        if epochs == 1:
+            conn.execute("DELETE FROM setup_set WHERE session_time > ?", (t,))
+        else:
+            prev_t = last
+            drop_setups = []
+            for row_id, row_tel_id, row_t, row_kind, row_num in conn.execute(
+                "SELECT id, telemetry_id, session_time, session_type, session_number "
+                "FROM setup_set ORDER BY id DESC"
+            ).fetchall():
+                if (
+                    row_tel_id is not None
+                    or row_t is None
+                    or row_t <= t
+                    or row_t > prev_t + 1.0
+                    or row_kind != kind
+                    or row_num != number
+                ):
+                    break
+                drop_setups.append(row_id)
+                prev_t = row_t
+            if drop_setups:
+                placeholders = ",".join("?" for _ in drop_setups)
+                conn.execute(f"DELETE FROM setup_set WHERE id IN ({placeholders})", drop_setups)
     conn.execute("DELETE FROM setup WHERE setup_set_id NOT IN (SELECT id FROM setup_set)")
     # Forecast and event rows carry the session time they were read at, not an epoch: drop newest
     # generations written after the cut in the latest epoch
-    trim_generations(conn, ("forecast",), t, last)
-    trim_generations(conn, ("event_session", "event_rule"), t, last)
+    trim_generations(conn, ("forecast",), t, last, epochs)
+    trim_generations(conn, ("event_session", "event_rule"), t, last, epochs)
     later = conn.execute(
         "SELECT COUNT(*) FROM telemetry WHERE id >= ? AND session_time > ?", (telemetry_from, t)
     ).fetchone()[0]

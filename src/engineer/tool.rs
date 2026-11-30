@@ -2898,7 +2898,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
                 progress.sessions.clone(),
             )
         });
-    if let Some(line) = conditions {
+    if let Some((_, line)) = conditions.filter(|(vehicle, _)| *vehicle == ctx.vehicle) {
         say!(out, "CONDITIONS {line}");
     }
     if let Some(line) = sessions {

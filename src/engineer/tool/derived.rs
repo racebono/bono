@@ -309,12 +309,33 @@ fn time_weighted(changes: &[(f64, Option<f64>)], start: f64, end: f64) -> Option
 }
 
 /// Appends `(t, value)` to a non-decreasing `(session_time, value)` series, keeping timestamps
-/// strictly increasing and skipping consecutive duplicate values.
-fn push_series(series: &mut Vec<(f64, Option<f64>)>, t: f64, value: Option<f64>) {
+/// strictly increasing and skipping consecutive duplicate values. Returns whether the series changed.
+fn push_series(series: &mut Vec<(f64, Option<f64>)>, t: f64, value: Option<f64>) -> bool {
     match series.last_mut() {
-        Some((last_t, last_v)) if *last_t == t => *last_v = value,
-        Some((_, last_v)) if *last_v == value => {}
-        _ => series.push((t, value)),
+        Some((last_t, last_v)) if *last_t == t => {
+            if *last_v == value {
+                false
+            } else {
+                *last_v = value;
+                true
+            }
+        }
+        Some((_, last_v)) if *last_v == value => false,
+        _ => {
+            series.push((t, value));
+            true
+        }
+    }
+}
+
+/// Combines front and rear compound names: a single name when they match (or only one is known),
+/// `front/rear` when mixed.
+fn compound_label(front: Option<&str>, rear: Option<&str>) -> Option<String> {
+    match (front, rear) {
+        (Some(front), Some(rear)) if front != rear => Some(format!("{front}/{rear}")),
+        (Some(front), _) => Some(front.to_owned()),
+        (None, Some(rear)) => Some(rear.to_owned()),
+        (None, None) => None,
     }
 }
 
@@ -3270,16 +3291,26 @@ impl Stream {
             ))?
             .query_map(params![self.cursor, CHUNK], sample)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.read_cautions(conn)?;
+        let session_from = self.session_cursor;
+        let weather_rewrote = match self.read_cautions(conn) {
+            Ok(rewrote) => rewrote,
+            Err(e) => {
+                drop(tx);
+                if self.session_cursor != session_from {
+                    self.rewind(conn)?;
+                }
+                return Err(e.into());
+            }
+        };
         let standings_from = self.standings_cursor;
         let standings_behind = match self.read_standings(conn) {
             Ok(behind) => behind,
             Err(e) => {
                 drop(tx);
-                match self.standings_cursor == standings_from {
+                match !weather_rewrote && self.standings_cursor == standings_from {
                     // Nothing read, but stints worked out with rows put right that are now gone
                     true => self.forget_stints(),
-                    // Official times put on laps written for good are gone too: write them again
+                    // Official times, tyres or weather put on laps written for good are gone too: write them again
                     false => self.rewind(conn)?,
                 }
                 return Err(e.into());
@@ -3511,8 +3542,9 @@ impl Stream {
         }
         let compounds = rows(
             conn,
-            "SELECT session_time, front_tire_compound_name, vehicle FROM standings \
-             WHERE id >= ? AND id < ? AND vehicle_id = ? AND session_time IS NOT NULL ORDER BY id",
+            "SELECT session_time, front_tire_compound_name, rear_tire_compound_name, vehicle \
+             FROM standings WHERE id >= ? AND id < ? AND vehicle_id = ? AND session_time IS NOT NULL \
+             ORDER BY id",
             [self.epoch.standings_from, standings_to, player],
         )?;
         // The car the player drove: the newest name the standings gave it
@@ -3526,7 +3558,10 @@ impl Stream {
             .map(|r| {
                 (
                     r.f("session_time").unwrap_or(0.0),
-                    r.text("front_tire_compound_name").map(str::to_owned),
+                    compound_label(
+                        r.text("front_tire_compound_name"),
+                        r.text("rear_tire_compound_name"),
+                    ),
                 )
             })
             .collect::<Vec<_>>();
@@ -3584,14 +3619,15 @@ impl Stream {
 
     /// Reads the session's new rows for when the full course yellows were, and the weather. All of
     /// them at once (a row only comes as something changes): the telemetry's laps can be told with
-    /// them.
-    fn read_cautions(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+    /// them. Returns whether any already-written `lap_stats` rows had their weather backfilled.
+    fn read_cautions(&mut self, conn: &Connection) -> rusqlite::Result<bool> {
         let mut stmt = conn.prepare_cached(
             "SELECT id, session_time, track_wetness_average, rain, \
              full_course_yellow <> 'none' OR phase = 'full_course_yellow' \
              FROM session WHERE id > ? AND session_time IS NOT NULL ORDER BY id",
         )?;
         let mut rows = stmt.query([self.session_cursor])?;
+        let mut changed_from: Option<f64> = None;
         while let Some(row) = rows.next()? {
             let t = row.get::<_, f64>(1)?;
             // NULL: the simulator doesn't say
@@ -3603,21 +3639,50 @@ impl Stream {
                     self.cautions.clear();
                     self.wetness.clear();
                     self.rain.clear();
+                    changed_from = Some(f64::NEG_INFINITY);
                     t
                 }
                 Some(before) => t.max(before),
                 None => t,
             };
             self.session_t = Some(t);
-            push_series(&mut self.wetness, t, row.get(2)?);
-            push_series(&mut self.rain, t, row.get(3)?);
+            let wetness_changed = push_series(&mut self.wetness, t, row.get(2)?);
+            let rain_changed = push_series(&mut self.rain, t, row.get(3)?);
+            if wetness_changed || rain_changed {
+                changed_from = Some(changed_from.map_or(t, |from| from.min(t)));
+            }
             match self.cautions.last_mut().filter(|last| last.1.is_infinite()) {
                 Some(on) if !caution => on.1 = t,
                 None if caution => self.cautions.push((t, f64::INFINITY)),
                 _ => {}
             }
         }
-        Ok(())
+        drop(rows);
+        drop(stmt);
+        let mut rewrote = false;
+        // Scoring can commit session rows after telemetry finishes a lap (live lag or an epochless
+        // session reset): backfill finished laps whose span can be affected
+        if let Some(from) = changed_from {
+            for (vehicle, car) in &self.cars {
+                for lap in &car.finished {
+                    let Some((start, end)) = lap.start.zip(lap.end) else {
+                        continue;
+                    };
+                    if end <= from {
+                        continue;
+                    }
+                    let wetness = percent(time_weighted(&self.wetness, start, end));
+                    let rain = percent(time_weighted(&self.rain, start, end));
+                    conn.prepare_cached(
+                        "UPDATE lap_stats SET wetness_avg_pct = ?, rain_avg_pct = ? \
+                         WHERE vehicle_id = ? AND lap = ?",
+                    )?
+                    .execute(params![real(wetness), real(rain), *vehicle, lap.lap])?;
+                    rewrote = true;
+                }
+            }
+        }
+        Ok(rewrote)
     }
 
     /// Reads the standings' new rows for official lap times and who's driving. Whether there are
@@ -6216,7 +6281,10 @@ const SIMILAR_WETNESS_PCT: f64 = 10.0;
 /// with ours and their wetness, and our earlier laps on another compound at similar wetness. Only
 /// the session's rows from `session_from` on count.
 /// `None` while nothing changes.
-fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Option<String>> {
+fn conditions_line(
+    conn: &Connection,
+    session_from: i64,
+) -> rusqlite::Result<Option<(i64, String)>> {
     let (Some(now), Some(player)) = (
         scalar::<f64>(conn, "SELECT session_time_s FROM race_state", [])?,
         row(
@@ -6226,6 +6294,9 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
             [],
         )?,
     ) else {
+        return Ok(None);
+    };
+    let Some(vehicle) = player.i("vehicle_id") else {
         return Ok(None);
     };
     // Newest first, back to the row in force `RECENT_WET_S` ago: (time, wetness %, rain %). A row
@@ -6360,12 +6431,10 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         })
         .collect::<Vec<_>>();
     // Ours on what we're on now
-    let compound = match (player.text("front_compound"), player.text("rear_compound")) {
-        (Some(front), Some(rear)) if front != rear => Some(format!("{front}/{rear}")),
-        (Some(front), _) => Some(front.to_owned()),
-        (None, Some(rear)) => Some(rear.to_owned()),
-        (None, None) => None,
-    };
+    let compound = compound_label(
+        player.text("front_compound"),
+        player.text("rear_compound"),
+    );
     if let Some(compound) = compound.as_deref()
         && let Some(ours) = row(
             conn,
@@ -6374,7 +6443,7 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
                  FROM lap_stats WHERE vehicle_id = ?1 AND ({compound_expr}) = ?2 \
                  AND green = 1 AND complete = 1 AND time_s > 0 AND start_s + time_s >= ?3"
             ),
-            params![player.i("vehicle_id"), compound, since],
+            params![vehicle, compound, since],
         )?
         && let Some(time) = ours.f("time_s")
     {
@@ -6426,7 +6495,7 @@ fn conditions_line(conn: &Connection, session_from: i64) -> rusqlite::Result<Opt
         }
     }
 
-    Ok((!parts.is_empty()).then(|| parts.join(" | ")))
+    Ok((!parts.is_empty()).then(|| (vehicle, parts.join(" | "))))
 }
 
 /// The car's sector times as of its newest standing.
@@ -15228,6 +15297,8 @@ mod tests {
             "UPDATE session SET session_type = 'practice', session_number = 1;
              UPDATE standings SET vehicle = 'Oreca 07',
                  front_tire_compound_name = CASE WHEN session_time >= 200 THEN 'Wet'
+                     ELSE 'Medium' END,
+                 rear_tire_compound_name = CASE WHEN session_time >= 200 THEN 'Wet'
                      ELSE 'Medium' END
                  WHERE vehicle_id = 1;",
         );
@@ -15913,7 +15984,7 @@ mod tests {
     const RAINING: [(f64, Option<f64>, Option<f64>); 1] = [(0.0, Some(0.4), Some(0.05))];
 
     fn conditions(conn: &Connection) -> Option<String> {
-        conditions_line(conn, 1).unwrap()
+        conditions_line(conn, 1).unwrap().map(|(_, line)| line)
     }
 
     #[test]
