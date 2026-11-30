@@ -65,14 +65,30 @@ def trim_generations(conn, tables, t, last, epochs):
             conn.execute(f"DELETE FROM {table} WHERE generation IN ({placeholders})", drop)
 
 
+def epoch_session_kinds(conn, s_from, s_to):
+    kinds = set(
+        conn.execute(
+            "SELECT DISTINCT session_type, session_number FROM session WHERE id >= ? AND id < ?",
+            (s_from, s_to),
+        ).fetchall()
+    )
+    if not kinds:
+        row = conn.execute(
+            "SELECT session_type, session_number FROM session WHERE id < ? ORDER BY id DESC LIMIT 1",
+            (s_to,),
+        ).fetchone()
+        kinds.add(row if row is not None else (None, None))
+    return kinds
+
+
 def cut(conn, t):
-    epochs = conn.execute("SELECT COUNT(*) FROM epoch").fetchone()[0]
-    row = conn.execute(
-        "SELECT id, telemetry_from, session_from, standings_from FROM epoch ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    if row is None:
+    all_epochs = conn.execute(
+        "SELECT id, telemetry_from, session_from, standings_from FROM epoch ORDER BY id"
+    ).fetchall()
+    if not all_epochs:
         raise SystemExit("recording has no epochs")
-    epoch, telemetry_from, session_from, standings_from = row
+    epochs = len(all_epochs)
+    epoch, telemetry_from, session_from, standings_from = all_epochs[-1]
     firsts, lasts = [], []
     for table, from_id in (
         ("session", session_from),
@@ -102,11 +118,28 @@ def cut(conn, t):
         (telemetry_from,),
     ).fetchone()
     prev_tel_id, prev_tel_t = prev_tel if prev_tel is not None else (None, None)
-    prev_session = conn.execute(
-        "SELECT session_type, session_number FROM session WHERE id < ? ORDER BY id DESC LIMIT 1",
-        (session_from,),
-    ).fetchone()
-    same_session_kind = prev_session == (kind, number)
+    # Check whether any earlier epoch that shares prev_tel_id can carry (kind, number):
+    # - telemetry-less earlier epochs (e_tel_from == telemetry_from) have no telemetry time bound
+    # - prev_tel's own epoch can only stamp prev_tel_id at/after prev_tel_t
+    ambiguous_pre_tel = latest is None
+    same_prev_tel_kind = False
+    if not ambiguous_pre_tel and epochs > 1:
+        prev_tel_epoch = None
+        for i, (_, e_tel_from, e_s_from, _) in enumerate(all_epochs[:-1]):
+            next_s_from = all_epochs[i + 1][2]
+            if e_tel_from == telemetry_from:
+                if (kind, number) in epoch_session_kinds(conn, e_s_from, next_s_from):
+                    ambiguous_pre_tel = True
+                    break
+            elif prev_tel_id is not None and e_tel_from <= prev_tel_id:
+                prev_tel_epoch = (e_s_from, next_s_from)
+        if not ambiguous_pre_tel and prev_tel_id is not None:
+            if prev_tel_epoch is None:
+                same_prev_tel_kind = True
+            else:
+                same_prev_tel_kind = (kind, number) in epoch_session_kinds(conn, *prev_tel_epoch)
+            if same_prev_tel_kind and prev_tel_t is None:
+                ambiguous_pre_tel = True
     print(f"cutting epoch {epoch} ({kind}, {first} to {last} s) at session time {t}")
     if first is None or not first <= t <= last:
         raise SystemExit("SESSION_TIME isn't within the latest epoch")
@@ -144,10 +177,10 @@ def cut(conn, t):
     # started have telemetry_id >= telemetry_from and are already gone; handle pre-telemetry ones.
     if epochs == 1:
         conn.execute("DELETE FROM setup_set WHERE session_time > ?", (t,))
-    elif not (same_session_kind and prev_tel_t is None):
+    elif not ambiguous_pre_tel:
         # Before the latest epoch writes telemetry, write_setup stamps prev_tel_id (MAX prior
         # telemetry.id, or NULL). Bound by first_tel_t if the latest epoch wrote telemetry, and
-        # never touch rows at/after prev_tel_t when the previous epoch had the same session kind.
+        # never touch rows at/after prev_tel_t when prev_tel's epoch had the same session kind.
         upper = first_tel_t + 1.0 if first_tel_t is not None else None
         prev_t = None
         drop_setups = []
@@ -162,7 +195,7 @@ def cut(conn, t):
                 break
             if prev_t is not None and row_t > prev_t + 1.0:
                 break
-            if same_session_kind and prev_tel_t is not None and row_t >= prev_tel_t - 1.0:
+            if same_prev_tel_kind and prev_tel_t is not None and row_t >= prev_tel_t - 1.0:
                 break
             drop_setups.append(row_id)
             prev_t = row_t
