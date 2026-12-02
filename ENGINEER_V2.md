@@ -60,6 +60,9 @@ results and judge.
 
 - **The telemetry is local.** It lives in the recorder's SQLite on the pilot's PC. Server-side
   parts get uploaded digests, or call back to the desktop as today's tool calls do.
+- **The recording only lasts a weekend.** The game deletes `telemetry.db` when it closes, as the
+  race estimators thread reports. Any history older than the current weekend needs another source
+  (see **Race history**).
 - **Bono Cloud's request settings live in bono-web**, not in this repo:
   - the request code: `src/lib/cloud-protocol.ts` and `src/lib/cloud-api.ts`;
   - the effort: `CLOUD_REASONING_EFFORT` in `wrangler.jsonc`;
@@ -169,6 +172,27 @@ analyst, then the answer path and proactive calls. Evaluation runs throughout.
 - **The analyst writes the call and the scheduler picks the moment.** If the moment passes or the
   plan changes again first, the call is dropped.
 
+## Race history (planned, still open)
+
+The user plans an option to save race results to Bono Cloud accounts. It may not be offered to
+every account; that is still to be decided.
+
+**What it's for in v2.** Where an account has Bono Cloud and saved history exists, the race
+estimators can take our earlier pace, wear and fuel use from it, by car, track, compound and
+wetness. They need it when the current weekend has few laps on a compound.
+
+**The other candidate source** is LMU's own DuckDB files in `UserData\Telemetry`, which cover the
+player's car only.
+
+**Who decides what:**
+- **The race estimators thread** settles which source it reads, and how it falls back when there is
+  no history.
+- **This page** owns the cloud store itself, for now:
+  - what gets saved, and at what detail (per lap, per stint or per session);
+  - which accounts get it, and whether the pilot opts in;
+  - the server-side schema in bono-web;
+  - when uploads happen, and whether they share a path with the analyst's race digest.
+
 ## Connections still to settle
 
 Each one is owned by one thread and read by the others.
@@ -182,6 +206,7 @@ Each one is owned by one thread and read by the others.
 | The race digest sent to the server, and the brief's format | Analyst and brief | Answer path, proactive calls |
 | The analysis catalogue, Jev's options and the fallback's tools | Answer path | Evaluation |
 | A call candidate: text, priority, deadline, expiry | Proactive calls | Analyst |
+| The race history store in Bono Cloud: what's saved, for which accounts, its schema, when it uploads | This page (see **Race history**) | Race estimators |
 
 ## Earlier findings to carry over
 
