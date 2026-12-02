@@ -174,24 +174,33 @@ analyst, then the answer path and proactive calls. Evaluation runs throughout.
 
 ## Race history (planned, still open)
 
-The user plans an option to save race results to Bono Cloud accounts. It may not be offered to
-every account; that is still to be decided.
+**Decided:**
+- **What's saved.** Bono Cloud accounts will be able to save Bono's whole telemetry recordings
+  (`telemetry.db`), not race results.
+- **How they're stored.** Recordings are compressed with sqmicro (`D:\Projects\sqmicro`,
+  `github.com/racebono/sqmicro`). It is a SQLite VFS that keeps the file compressed with Zstandard,
+  at about a third of plain SQLite's size.
+- **Which accounts.** It may not be offered to every account; that is still to be decided.
 
-**What it's for in v2.** Where an account has Bono Cloud and saved history exists, the race
-estimators can take our earlier pace, wear and fuel use from it, by car, track, compound and
-wetness. They need it when the current weekend has few laps on a compound.
+**What it's for in v2.** Where an account has saved recordings, the engineer's history comes from
+them. Each recording holds every car in the session, not just ours. The race estimators can then
+take earlier pace, wear and fuel use by car, track, compound and wetness, for us and for rivals and
+the class. They need it when the current weekend has few laps on a compound.
 
-**The other candidate source** is LMU's own DuckDB files in `UserData\Telemetry`, which cover the
+**The other candidate source** is LMU's own DuckDB files in `UserData\Telemetry`. They cover the
 player's car only.
 
 **Who decides what:**
 - **The race estimators thread** settles which source it reads, and how it falls back when there is
   no history.
 - **This page** owns the cloud store itself, for now:
-  - what gets saved, and at what detail (per lap, per stint or per session);
   - which accounts get it, and whether the pilot opts in;
-  - the server-side schema in bono-web;
-  - when uploads happen, and whether they share a path with the analyst's race digest.
+  - when a recording uploads. The game deletes `telemetry.db` when it closes, so the upload, or a
+    copy kept for it, has to come first.
+  - how the engineer finds and reads history across many recordings, and the server-side schema
+    in bono-web that serves it;
+  - how a saved recording records its sqmicro format version. sqmicro is at 0.1, and its file
+    format may still change.
 
 ## Connections still to settle
 
@@ -206,7 +215,7 @@ Each one is owned by one thread and read by the others.
 | The race digest sent to the server, and the brief's format | Analyst and brief | Answer path, proactive calls |
 | The analysis catalogue, Jev's options and the fallback's tools | Answer path | Evaluation |
 | A call candidate: text, priority, deadline, expiry | Proactive calls | Analyst |
-| The race history store in Bono Cloud: what's saved, for which accounts, its schema, when it uploads | This page (see **Race history**) | Race estimators |
+| Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Race estimators |
 
 ## Earlier findings to carry over
 
