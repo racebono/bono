@@ -33,10 +33,19 @@ const SLOW_GAP_S: f64 = 300.0;
 /// Air and humidity for forecast points that lack them: every recorded forecast had 55%
 const DEFAULT_AIR_C: f64 = 20.0;
 const DEFAULT_HUMIDITY: f64 = 0.55;
-/// The longest rain without `raining` that's filled from the answers around it. A session's first
-/// rows never have it (the plugin asks only once scoring arrives), so a session that loads in rain
-/// starts with a short gap.
+/// The longest rain without `raining` between two answers that's filled from them. Before the first
+/// answer and after the last there's no limit: the fits hold the nearest one, and a session's first
+/// rows never have it (the plugin asks only once scoring arrives, up to minutes after a load).
 const MAX_RAINING_GAP_S: f64 = 60.0;
+/// A race's phases before its green flag. A race whose rows start at or after the green flag was
+/// joined late: its clock start and length can't be told, so it isn't learned from.
+const BEFORE_GREEN: [&str; 5] = [
+    "before_start",
+    "reconnaissance",
+    "grid_walk",
+    "formation_lap",
+    "countdown",
+];
 
 /// One session's weather, as the model learns from it. Times are session times (s).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -59,7 +68,8 @@ pub struct SessionLog {
     /// each change
     pub levels: Vec<(f64, u8)>,
     /// The web API's continuous rain, downsampled. Rain without it is left to interpolation, up to
-    /// [`MAX_RAINING_GAP_S`] at a stretch; `None` past that, or when it never answered in rain.
+    /// [`MAX_RAINING_GAP_S`] at a stretch between answers; `None` past that, or when it never
+    /// answered in rain.
     pub raining: Option<Vec<(f64, f64)>>,
     /// LMU's wetness step (index into [`STEPS`]) at the first row, then at each change
     pub steps: Vec<(f64, u8)>,
@@ -201,11 +211,14 @@ pub fn extract(
     };
     let mut session_type = None;
     let mut green: Option<(f64, Option<f64>)> = None;
+    // A row from before the green flag was seen
+    let mut before_green = false;
     // The session time the clock runs out at: Bono may have attached after the start
     let mut clock_end: Option<f64> = None;
     let mut loaded = false;
     let mut raining = Vec::new();
-    // Rain without `raining`: since when (s), the longest stretch, and whether it ever answered
+    // Rain without `raining` since an answer: since when (s); the longest such stretch; and
+    // whether it ever answered
     let (mut gap_from, mut longest_gap, mut answered) = (None::<f64>, 0.0f64, false);
     while let Some(row) = rows.next()? {
         let t: f64 = row.get(0)?;
@@ -226,8 +239,13 @@ pub fn extract(
         if let Some(end) = remaining.filter(|&r| r > 0.0).map(|r| t + r) {
             clock_end = Some(clock_end.map_or(end, |e| e.max(end)));
         }
-        if green.is_none() && row.get::<_, Option<String>>(4)?.as_deref() == Some("green") {
-            green = Some((t, remaining));
+        let phase: Option<String> = row.get(4)?;
+        if green.is_none() {
+            match phase.as_deref() {
+                Some("green") => green = Some((t, remaining)),
+                Some(phase) if BEFORE_GREEN.contains(&phase) => before_green = true,
+                _ => {}
+            }
         }
         if let Some(build) = row.get::<_, Option<i64>>(12)? {
             log.game_build = Some(build);
@@ -252,9 +270,11 @@ pub fn extract(
                     longest_gap = longest_gap.max(t - from);
                 }
             }
-            None => {
+            // Counted only between answers; one still open at the end isn't
+            None if !raining.is_empty() => {
                 gap_from.get_or_insert(t);
             }
+            None => {}
         }
         if let Some(wetness) = row.get::<_, Option<f64>>(8)? {
             keep_change(&mut log.steps, t, step_of(wetness));
@@ -285,8 +305,8 @@ pub fn extract(
         return Ok(None);
     }
     log.session_type = session_type.unwrap_or_default();
-    if let Some(from) = gap_from {
-        longest_gap = longest_gap.max(log.end_s - from);
+    if log.session_type == "race" && !before_green {
+        return Ok(None);
     }
     let rained = log.levels.iter().any(|&(_, level)| level > 0);
     if longest_gap <= MAX_RAINING_GAP_S && (answered || !rained) {
@@ -334,13 +354,13 @@ fn read_forecast(
     .collect()
 }
 
-/// Rule `name` for `session_type` (`None`: the event-wide rule) in the newest event set up to
-/// generation `upto` (none: no rules)
+/// Rule `name` for `session_type` (`None`: the event-wide rule) in event set `generation` (none:
+/// no rules). A set can have sessions and no rules: then it has none, whatever older sets said.
 fn read_rule(
     conn: &Connection,
     name: &str,
     session_type: Option<&str>,
-    upto: Option<i64>,
+    generation: Option<i64>,
 ) -> rusqlite::Result<Option<String>> {
     let exists = conn
         .prepare_cached("SELECT 1 FROM pragma_table_list WHERE name = 'event_rule'")?
@@ -350,9 +370,9 @@ fn read_rule(
     }
     conn.prepare_cached(
         "SELECT value FROM event_rule WHERE name = ?1 AND session_type IS ?2 \
-         AND generation = (SELECT max(generation) FROM event_rule WHERE generation <= ?3) LIMIT 1",
+         AND generation = ?3 LIMIT 1",
     )?
-    .query_row(rusqlite::params![name, session_type, upto], |row| {
+    .query_row(rusqlite::params![name, session_type, generation], |row| {
         row.get(0)
     })
     .optional()
@@ -626,6 +646,56 @@ pub(crate) mod tests {
         row(&conn, 300.0, 18, 0.05, None, 0.0);
         row(&conn, 400.0, 18, 0.05, Some(0.03), 0.0);
         assert_eq!(extract_now(&conn).raining, None);
+    }
+
+    #[test]
+    fn long_silences_before_the_first_answer_and_after_the_last_are_kept() {
+        // A track load in rain: two minutes before the first answer, and none in the last two
+        let conn = recording();
+        row(&conn, 0.0, 18, 0.15, None, 0.0);
+        row(&conn, 60.0, 18, 0.15, None, 0.0);
+        row(&conn, 120.0, 18, 0.15, Some(0.12), 0.0);
+        row(&conn, 140.0, 18, 0.15, Some(0.14), 0.0);
+        row(&conn, 200.0, 18, 0.15, None, 0.0);
+        row(&conn, 320.0, 18, 0.15, None, 0.0);
+        assert_eq!(
+            extract_now(&conn).raining,
+            Some(vec![(120.0, 0.12), (140.0, 0.14)])
+        );
+    }
+
+    #[test]
+    fn a_race_joined_after_the_start_is_not_learned_from() {
+        // The first row is already green: when the race started and how long it is aren't known
+        let conn = recording();
+        for (t, phase, remaining) in [(400.0, "green", 500.0), (500.0, "green", 400.0)] {
+            conn.execute(
+                "INSERT INTO session (epoch, session_time, session_type, time_remaining, phase, \
+                 vehicle_count, rain, track_wetness_average) \
+                 VALUES (1, ?1, 'race', ?2, ?3, 18, 0.0, 0.0)",
+                params![t, remaining, phase],
+            )
+            .unwrap();
+        }
+        let upto = generations(&conn).unwrap();
+        assert_eq!(
+            extract(&conn, &active_epoch(&conn).unwrap(), upto).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_event_set_without_rules_has_none() {
+        // The newest set lists the sessions only: the older set's rules aren't its
+        let conn = recording();
+        row(&conn, 0.0, 18, 0.0, Some(0.0), 0.0);
+        conn.execute(
+            "INSERT INTO event_session (generation, session_type) VALUES (2, 'practice')",
+            [],
+        )
+        .unwrap();
+        let log = extract_now(&conn);
+        assert_eq!((log.wet_start, log.time_scale), (None, None));
     }
 
     #[test]

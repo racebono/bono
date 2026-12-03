@@ -43,6 +43,9 @@ const MAX_LOG_MULT: f64 = 4.0;
 const Z90: f64 = 1.2816;
 /// How far a step change is predicted past the session's end (s), its inputs held
 const HORIZON_S: f64 = 3600.0;
+/// The spread is measured on at most this many water sessions, the most recent: each needs a
+/// held-out fit on the others, so the cost grows with the square of their number
+const MAX_SPREAD_SESSIONS: usize = 30;
 /// A refit is kept if its error on the reference sessions rises by no more than this factor
 const GATE: f64 = 1.10;
 /// Wet sessions from a newer build that make it the reference
@@ -854,7 +857,8 @@ fn step_predictions(w: &WaterParams, s: &WaterSession) -> Vec<StepPrediction> {
         .filter(|&i| s.observed[i] != s.observed[i - 1])
         .collect();
     let mut starts = Vec::new();
-    if !s.wet_start.is_some_and(|wet| wet > 0.0) && !s.raining_at_load {
+    // From the start only when it's known dry: W = 0 at step 0
+    if !s.wet_start.is_some_and(|wet| wet > 0.0) && !s.raining_at_load && s.first_step == 0 {
         starts.push((0, 0.0, 0));
     }
     for &i in &changes {
@@ -881,10 +885,21 @@ fn step_predictions(w: &WaterParams, s: &WaterSession) -> Vec<StepPrediction> {
         .collect()
 }
 
-/// The predicted time (s from the session's start) of `p`'s next change: the step's first move,
-/// with the session's inputs (held past its end, up to [`HORIZON_S`]), inflow × `fi` and drying ×
-/// `fd`
+/// The predicted time (s from the session's start) of `p`'s next change: when W first crosses the
+/// threshold the step left by, up for a rise or down for a fall, with the session's inputs (held
+/// past its end, up to [`HORIZON_S`]), inflow × `fi` and drying × `fd`. Only that direction counts:
+/// W pinned at a rising threshold can fall under the falling one right under it within a grid
+/// step, a move that isn't the change predicted, and the rate that matches a step time must bring
+/// it sooner the bigger it is.
 fn next_change(w: &WaterParams, s: &WaterSession, p: &StepPrediction, (fi, fd): (f64, f64)) -> f64 {
+    let step = usize::from(p.step);
+    let crossed = |water: f64| {
+        if p.wetting {
+            step < 5 && water >= w.up[step]
+        } else {
+            step > 0 && water < w.down[step - 1]
+        }
+    };
     let filled = WaterParams {
         c: w.c * fi,
         ..w.clone()
@@ -896,7 +911,7 @@ fn next_change(w: &WaterParams, s: &WaterSession, p: &StepPrediction, (fi, fd): 
         let i = (p.from + k).min(last);
         let drying = drying_rate(w, s.track_c[i], s.dew_c[i]) * fd;
         water = water_after(&filled, water, s.raining[i], drying, DT);
-        if step_after(w, p.step, water) != p.step {
+        if crossed(water) {
             return (p.from + k + 1) as f64 * DT;
         }
     }
@@ -938,10 +953,24 @@ struct HeldOutStep {
     log_mult: f64,
 }
 
-/// Every session's step times, each under the water numbers fitted from `start` without that
-/// session
+/// The water sessions the spread is measured on: the [`MAX_SPREAD_SESSIONS`] most recent
+fn spread_sessions(logs: &[&SessionLog]) -> Vec<WaterSession> {
+    let mut sessions: Vec<WaterSession> =
+        logs.iter().filter_map(|log| water_session(log)).collect();
+    let older = sessions.len().saturating_sub(MAX_SPREAD_SESSIONS);
+    sessions.drain(..older);
+    sessions
+}
+
+/// Every [spread session](spread_sessions)'s step times, each under the water numbers fitted from
+/// `start` on the others.
+///
+/// `start` is the numbers before this refit, which were fitted with the held-out session too, and
+/// the held-out fit gets an eighth of the budget, so it's not entirely held out. Checked on the
+/// shipped history: with the full budget the widths moved by under 3%. From a start 30% off in c,
+/// b and D, with the full budget, inflow moved by 5% and drying by 25%.
 fn held_out_steps(start: &WaterParams, logs: &[&SessionLog]) -> Vec<HeldOutStep> {
-    let sessions: Vec<WaterSession> = logs.iter().filter_map(|log| water_session(log)).collect();
+    let sessions = spread_sessions(logs);
     let mut steps = Vec::new();
     for (i, s) in sessions.iter().enumerate() {
         let w = held_out_water(start, &sessions, i);
@@ -1642,6 +1671,22 @@ mod tests {
         assert_eq!(reference_sessions(&history).len(), history.len());
     }
 
+    /// `p`'s next change as `r24_loo.py` predicts it for its error: the step's first move either
+    /// way, with the session's inputs held past its end up to [`HORIZON_S`]
+    fn next_change_either_way(w: &WaterParams, s: &WaterSession, p: &StepPrediction) -> f64 {
+        let last = s.observed.len() - 1;
+        let mut water = p.water;
+        for k in 0..last - p.from + 1 + (HORIZON_S / DT) as usize {
+            let i = (p.from + k).min(last);
+            let drying = drying_rate(w, s.track_c[i], s.dew_c[i]);
+            water = water_after(w, water, s.raining[i], drying, DT);
+            if step_after(w, p.step, water) != p.step {
+                return (p.from + k + 1) as f64 * DT;
+            }
+        }
+        last as f64 * DT + HORIZON_S
+    }
+
     /// The joint 10% and 90% of `p`'s next change over the scenarios' inflow and drying
     /// multipliers at `spread`, from a grid at −2..2 sd weighted as the lognormal
     fn joint_band(
@@ -1793,6 +1838,62 @@ mod tests {
     }
 
     #[test]
+    fn a_rise_is_matched_by_rises_only() {
+        // The falling threshold under step 4 sits on the rising one, so W pinned at the rise to 4
+        // falls back under it within one grid step at a small inflow: that's not the rise to 5
+        let w = water();
+        assert_eq!(w.down[3], w.up[3]);
+        let log = synthetic(&w, 35.0, 20.0, &[(0.0, 0.0), (10.0, 0.5)], None, 3600.0);
+        let s = water_session(&log).unwrap();
+        let predictions = step_predictions(&w, &s);
+        let to_5 = predictions
+            .iter()
+            .find(|p| p.step == 4 && p.wetting)
+            .unwrap();
+        let x = matching_log_multiplier(&w, &s, to_5);
+        assert!(x.abs() < 0.1, "{x}");
+        // Even at the smallest inflow, the step doesn't count as changing until W rises
+        assert!(next_change(&w, &s, to_5, ((-MAX_LOG_MULT).exp(), 1.0)) > to_5.actual_s);
+    }
+
+    #[test]
+    fn a_session_found_wet_is_not_predicted_from_its_start() {
+        // No wet start setting, no rain at load, but at step 3 when first read: its start isn't
+        // W = 0 at step 0
+        let mut log = dry_log(0.0);
+        log.steps = vec![(0.0, 3), (900.0, 2)];
+        let s = water_session(&log).unwrap();
+        let predictions = step_predictions(&water(), &s);
+        assert!(
+            predictions.iter().all(|p| p.from > 0),
+            "{}",
+            predictions.len()
+        );
+    }
+
+    #[test]
+    fn the_spread_is_measured_on_the_most_recent_sessions() {
+        let logs: Vec<SessionLog> = (0..MAX_SPREAD_SESSIONS + 5)
+            .map(|i| {
+                let mut log = dry_log(0.0);
+                log.end_s = 1000.0 + 10.0 * i as f64;
+                log.steps = vec![(0.0, 0), (100.0, 1)];
+                log
+            })
+            .collect();
+        let logs: Vec<&SessionLog> = logs.iter().collect();
+        let sessions = spread_sessions(&logs);
+        assert_eq!(sessions.len(), MAX_SPREAD_SESSIONS);
+        // The first five are left out: each session's grid runs to its own end
+        let points = |log: &SessionLog| water_session(log).unwrap().observed.len();
+        assert_eq!(sessions[0].observed.len(), points(logs[5]));
+        assert_eq!(
+            sessions.last().unwrap().observed.len(),
+            points(logs.last().unwrap())
+        );
+    }
+
+    #[test]
     #[ignore = "refits on the shipped history: run by hand in release, then commit what it writes"]
     fn writes_shipped_fitted() {
         let dir = tempfile::tempdir().unwrap();
@@ -1855,16 +1956,36 @@ mod tests {
 
         // Leave one session out, each fit started from the numbers before the refit: next-step
         // error, and the joint band over both multipliers
-        let sessions: Vec<WaterSession> =
-            logs.iter().filter_map(|log| water_session(log)).collect();
+        let sessions = spread_sessions(&logs);
+        let water_logs: Vec<&SessionLog> =
+            logs.iter().copied().filter(|l| teaches_water(l)).collect();
+        let water_logs = &water_logs[water_logs.len() - sessions.len()..];
         let mut rows = Vec::new();
         for (i, s) in sessions.iter().enumerate() {
             let w = held_out_water(&start.water, &sessions, i);
             let predictions = step_predictions(&w, s);
             let mut errors = 0.0;
             for p in &predictions {
-                let base = next_change(&w, s, p, (1.0, 1.0));
+                // The error as the plan's target was set: a move either way ends the prediction
+                let base = next_change_either_way(&w, s, p);
                 errors += (base - p.actual_s).abs();
+                // The step times that need a big multiplier, to see what they have in common
+                let x = matching_log_multiplier(&w, s, p);
+                if !(x.abs() <= 0.8) {
+                    let log = water_logs[i];
+                    println!(
+                        "  needs e^{x:.2} on {}: session {i} ({} {:?}, wet start {:?}, rain at load {}), from {} s at step {} (W {:.2}), came at {} s, predicted {base} s",
+                        if p.wetting { "inflow" } else { "drying" },
+                        log.session_type,
+                        log.track,
+                        log.wet_start,
+                        log.raining_at_load(),
+                        p.from as f64 * DT,
+                        p.step,
+                        p.water,
+                        p.actual_s,
+                    );
+                }
                 rows.push((
                     base,
                     p.actual_s,
