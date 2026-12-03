@@ -163,6 +163,13 @@ fn parse(info: &str, settings: &str, session_time: f64) -> Option<Event> {
         let value = number(key)?;
         [1.0, 2.0].contains(&value).then(|| format!("×{value}"))
     };
+    // How wet the track starts: -1 is the game's default, other values are kept as the game stores
+    // them (its scale isn't documented). Other negative values' meaning isn't known
+    let wet_start = |key: &str| match number(key)? {
+        -1.0 => Some("default".to_owned()),
+        value if value >= 0.0 => Some(value.to_string()),
+        _ => None,
+    };
     let rules = [
         ("fuel_use_multiplier", None, multiplier("Fuel_Usage")),
         ("tire_wear_multiplier", None, multiplier("Tire_Wear")),
@@ -206,6 +213,18 @@ fn parse(info: &str, settings: &str, session_time: f64) -> Option<Event> {
             text("realroad_timescale_qualify"),
         ),
         ("rubber_rate", Some("race"), text("realroad_timescale_race")),
+        (
+            "wet_start",
+            Some("practice"),
+            wet_start("pract1_realroad_wet"),
+        ),
+        (
+            "wet_start",
+            Some("qualifying"),
+            wet_start("qual1_realroad_wet"),
+        ),
+        ("wet_start", Some("race"), wet_start("race_realroad_wet")),
+        ("timescaled_weather", None, text("timescaled_weather")),
     ];
     let rules = rules
         .into_iter()
@@ -231,11 +250,11 @@ mod tests {
     const OFFLINE: &str = include_str!("fixtures/sessions_offline.json");
     const ONLINE: &str = include_str!("fixtures/sessions_online.json");
 
-    fn rule<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
-        let rule = event
-            .rules
-            .iter()
-            .find(|rule| rule.name.as_deref() == Some(name))?;
+    /// The value of the rule `name` for `session_type` (`None`: the event's).
+    fn rule<'a>(event: &'a Event, name: &str, session_type: Option<&str>) -> Option<&'a str> {
+        let rule = event.rules.iter().find(|rule| {
+            rule.name.as_deref() == Some(name) && rule.session_type.as_deref() == session_type
+        })?;
         rule.value.as_deref()
     }
 
@@ -269,11 +288,11 @@ mod tests {
         assert_eq!(race.finish.as_deref(), Some("time"));
         assert_eq!(race.start_time_of_day.get(), None);
 
-        assert_eq!(rule(&event, "fuel_use_multiplier"), Some("×2"));
-        assert_eq!(rule(&event, "tire_wear_multiplier"), Some("×2"));
-        assert_eq!(rule(&event, "tires_in_garage"), Some("12 tyres"));
-        assert_eq!(rule(&event, "damage_multiplier"), Some("100%"));
-        assert_eq!(rule(&event, "safety_car_threshold"), Some("100"));
+        assert_eq!(rule(&event, "fuel_use_multiplier", None), Some("×2"));
+        assert_eq!(rule(&event, "tire_wear_multiplier", None), Some("×2"));
+        assert_eq!(rule(&event, "tires_in_garage", None), Some("12 tyres"));
+        assert_eq!(rule(&event, "damage_multiplier", None), Some("100%"));
+        assert_eq!(rule(&event, "safety_car_threshold", None), Some("100"));
         let rubber = event
             .rules
             .iter()
@@ -293,7 +312,7 @@ mod tests {
             .collect();
         assert_eq!(lengths, [Some(1200.0), Some(600.0), Some(1200.0)]);
         assert_eq!(event.sessions[2].start_time_of_day.get(), Some(43200.0));
-        assert_eq!(rule(&event, "fuel_use_multiplier"), Some("×1"));
+        assert_eq!(rule(&event, "fuel_use_multiplier", None), Some("×1"));
     }
 
     /// The offline settings, with these settings' `currentValue`s changed.
@@ -341,9 +360,31 @@ mod tests {
             ]);
 
             let event = parse(INFO_OFFLINE, &settings, 0.0).unwrap();
-            assert_eq!(rule(&event, "fuel_use_multiplier"), None);
-            assert_eq!(rule(&event, "tire_wear_multiplier"), None);
+            assert_eq!(rule(&event, "fuel_use_multiplier", None), None);
+            assert_eq!(rule(&event, "tire_wear_multiplier", None), None);
         }
+    }
+
+    #[test]
+    fn reads_wet_start_and_timescaled_weather() {
+        let settings = offline_with(&[
+            ("SESSSET_pract1_realroad_wet", 93.into()),
+            ("SESSSET_race_realroad_wet", (-1).into()),
+        ]);
+        let event = parse(INFO_OFFLINE, &settings, 0.0).unwrap();
+        assert_eq!(rule(&event, "wet_start", Some("practice")), Some("93"));
+        // The fixture's qualifying setting is the default too
+        assert_eq!(
+            rule(&event, "wet_start", Some("qualifying")),
+            Some("default")
+        );
+        assert_eq!(rule(&event, "wet_start", Some("race")), Some("default"));
+        assert_eq!(rule(&event, "timescaled_weather", None), Some("On"));
+
+        // A value whose meaning isn't known isn't recorded
+        let settings = offline_with(&[("SESSSET_pract1_realroad_wet", (-2).into())]);
+        let event = parse(INFO_OFFLINE, &settings, 0.0).unwrap();
+        assert_eq!(rule(&event, "wet_start", Some("practice")), None);
     }
 
     #[test]
