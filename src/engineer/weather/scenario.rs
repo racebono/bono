@@ -49,7 +49,7 @@ pub fn start_scenario(m: &Fitted, rng: &mut impl rand::Rng) -> Scenario {
 }
 
 /// A standard normal draw (Box–Muller)
-fn normal(rng: &mut impl rand::Rng) -> f64 {
+pub(super) fn normal(rng: &mut impl rand::Rng) -> f64 {
     // `random` draws from [0, 1), so `1 − u` is never 0
     let u = 1.0 - rng.random::<f64>();
     let v = rng.random::<f64>();

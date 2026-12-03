@@ -35,6 +35,14 @@ const MAX_LOG_SD: f64 = 1.5;
 const MIN_LOG_SD: f64 = 0.1;
 /// A spread is measured only on at least this many held-out sessions; else the current one stays
 const MIN_SPREAD_SESSIONS: usize = 3;
+/// ...and a water width only on at least this many held-out step times
+const MIN_SPREAD_STEPS: usize = 10;
+/// The largest held-out step multiplier looked for, in log: e^4 is about 55 times the rate
+const MAX_LOG_MULT: f64 = 4.0;
+/// The standard normal's 90% quantile: a lognormal's 10–90% band is its median × e^(±1.2816 sd)
+const Z90: f64 = 1.2816;
+/// How far a step change is predicted past the session's end (s), its inputs held
+const HORIZON_S: f64 = 3600.0;
 /// A refit is kept if its error on the reference sessions rises by no more than this factor
 const GATE: f64 = 1.10;
 /// Wet sessions from a newer build that make it the reference
@@ -229,10 +237,10 @@ fn simulate(w: &WaterParams, s: &WaterSession, fi: f64, fd: f64, mut each: impl 
 }
 
 /// The summed absolute step error and the number of grid points
-fn step_errors(w: &WaterParams, sessions: &[WaterSession], fi: f64, fd: f64) -> (f64, usize) {
+fn step_errors(w: &WaterParams, sessions: &[WaterSession]) -> (f64, usize) {
     let (mut sum, mut points) = (0.0, 0);
     for s in sessions {
-        simulate(w, s, fi, fd, |i, step| {
+        simulate(w, s, 1.0, 1.0, |i, step| {
             sum += f64::from(step.abs_diff(s.observed[i]));
         });
         points += s.observed.len();
@@ -241,7 +249,7 @@ fn step_errors(w: &WaterParams, sessions: &[WaterSession], fi: f64, fd: f64) -> 
 }
 
 fn mean_step_error(w: &WaterParams, sessions: &[WaterSession]) -> f64 {
-    match step_errors(w, sessions, 1.0, 1.0) {
+    match step_errors(w, sessions) {
         (_, 0) => 0.0,
         (sum, points) => sum / points as f64,
     }
@@ -779,15 +787,34 @@ fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
 // ---------------------------------------------------------------------------------------------
 // Spread, refit and the gate
 
-/// The log-sd behind a set of held-out log multipliers: their root mean square around 0 (a
-/// multiplier of 1), less `noise`, the variance they'd have from chance alone, within the bounds.
-/// With too few, `current`'s, within the bounds.
+/// The rain width behind its held-out log multipliers, one per session: their root mean square
+/// around 0 (a multiplier of 1), less `noise`, the variance they'd have from chance alone, within
+/// the bounds. With too few, `current`'s, within the bounds.
 fn log_sd(logs: &[f64], noise: f64, current: f64) -> f64 {
     let sd = if logs.len() < MIN_SPREAD_SESSIONS {
         current
     } else {
         let variance = logs.iter().map(|x| x * x).sum::<f64>() / logs.len() as f64;
         (variance - noise).max(0.0).sqrt()
+    };
+    if sd.is_finite() {
+        sd.clamp(MIN_LOG_SD, MAX_LOG_SD)
+    } else {
+        current.clamp(MIN_LOG_SD, MAX_LOG_SD)
+    }
+}
+
+/// The water width whose 10–90% band holds 80% of the held-out step times: the 80% quantile of
+/// their |log multiplier| over [`Z90`], within the bounds. With fewer than [`MIN_SPREAD_STEPS`]
+/// of them, or from fewer than [`MIN_SPREAD_SESSIONS`] sessions, `current`'s, within the bounds.
+fn band_width(abs_logs: &[f64], sessions: usize, current: f64) -> f64 {
+    let mut sorted: Vec<f64> = abs_logs.iter().copied().filter(|x| x.is_finite()).collect();
+    let sd = if sessions < MIN_SPREAD_SESSIONS || sorted.len() < MIN_SPREAD_STEPS {
+        current
+    } else {
+        sorted.sort_by(f64::total_cmp);
+        let rank = (0.8 * sorted.len() as f64).ceil() as usize;
+        sorted[rank.saturating_sub(1)] / Z90
     };
     if sd.is_finite() {
         sd.clamp(MIN_LOG_SD, MAX_LOG_SD)
@@ -808,43 +835,147 @@ fn held_out_water(start: &WaterParams, sessions: &[WaterSession], held: usize) -
     fit_water_sessions(start, &others, HELD_OUT_EVALS)
 }
 
-/// Leave-one-session-out: per held-out session, the multiplier that best explains its step / rain
-/// times under the fit without it; the spread is the sd of their logs. Inflow is measured on
-/// sessions that got wetter, drying on those that dried, rain on those whose rain moved. The
-/// held-out water fits start from `start`, the numbers before this refit: started from `m`'s,
-/// fitted with the held-out session, they'd explain it too well and narrow the spread.
-pub fn fit_spread(m: &Fitted, start: &WaterParams, logs: &[&SessionLog]) -> Spread {
-    let water_logs: Vec<&SessionLog> = logs
-        .iter()
-        .copied()
-        .filter(|log| teaches_water(log))
+/// A point a session's next step change is predicted from, as `r24_loo.py`: its start when its
+/// water is known, or a reported change, with W pinned at the threshold crossed
+struct StepPrediction {
+    /// Grid index
+    from: usize,
+    water: f64,
+    step: u8,
+    /// When the next change came (s from the session's start), and whether it was a rise
+    actual_s: f64,
+    wetting: bool,
+}
+
+/// The session's step predictions under `w`: one per change it reported, from the change (or
+/// the start) before it
+fn step_predictions(w: &WaterParams, s: &WaterSession) -> Vec<StepPrediction> {
+    let changes: Vec<usize> = (1..s.observed.len())
+        .filter(|&i| s.observed[i] != s.observed[i - 1])
         .collect();
-    let sessions: Vec<WaterSession> = water_logs
-        .iter()
-        .filter_map(|log| water_session(log))
-        .collect();
-    let (mut inflow, mut drying) = (Vec::new(), Vec::new());
-    for (i, held) in water_logs.iter().enumerate() {
-        let wetter = held.steps.windows(2).any(|pair| pair[1].1 > pair[0].1);
-        let drier = held.steps.windows(2).any(|pair| pair[1].1 < pair[0].1);
-        if !wetter && !drier {
-            continue;
-        }
-        let w = held_out_water(start, &sessions, i);
-        let sessions = [sessions[i].clone()];
-        // A light pull toward 1, so a multiplier the session can't tell stays there
-        let cost = |x: &[f64]| {
-            let (sum, points) = step_errors(&w, &sessions, x[0].exp(), x[1].exp());
-            sum / points.max(1) as f64 + 1e-6 * (x[0] * x[0] + x[1] * x[1])
+    let mut starts = Vec::new();
+    if !s.wet_start.is_some_and(|wet| wet > 0.0) && !s.raining_at_load {
+        starts.push((0, 0.0, 0));
+    }
+    for &i in &changes {
+        let (new, old) = (s.observed[i], s.observed[i - 1]);
+        let water = if new > old {
+            w.up[usize::from(new) - 1]
+        } else {
+            w.down[usize::from(new)]
         };
-        let x = nelder_mead(cost, &[0.0, 0.0], &[0.5, 0.5], MAX_EVALS / 4);
-        if wetter && x[0].is_finite() {
-            inflow.push(x[0]);
-        }
-        if drier && x[1].is_finite() {
-            drying.push(x[1]);
+        starts.push((i, water, new));
+    }
+    starts
+        .into_iter()
+        .filter_map(|(from, water, step)| {
+            let next = *changes.iter().find(|&&j| j > from)?;
+            Some(StepPrediction {
+                from,
+                water,
+                step,
+                actual_s: next as f64 * DT,
+                wetting: s.observed[next] > s.observed[next - 1],
+            })
+        })
+        .collect()
+}
+
+/// The predicted time (s from the session's start) of `p`'s next change: the step's first move,
+/// with the session's inputs (held past its end, up to [`HORIZON_S`]), inflow × `fi` and drying ×
+/// `fd`
+fn next_change(w: &WaterParams, s: &WaterSession, p: &StepPrediction, (fi, fd): (f64, f64)) -> f64 {
+    let filled = WaterParams {
+        c: w.c * fi,
+        ..w.clone()
+    };
+    let last = s.observed.len() - 1;
+    let mut water = p.water;
+    let steps = last - p.from + 1 + (HORIZON_S / DT) as usize;
+    for k in 0..steps {
+        let i = (p.from + k).min(last);
+        let drying = drying_rate(w, s.track_c[i], s.dew_c[i]) * fd;
+        water = water_after(&filled, water, s.raining[i], drying, DT);
+        if step_after(w, p.step, water) != p.step {
+            return (p.from + k + 1) as f64 * DT;
         }
     }
+    last as f64 * DT + HORIZON_S
+}
+
+/// The log multiplier on inflow (for a rise) or drying (for a fall) that brings `p`'s predicted
+/// next change to when it came, found by bisection: a bigger rate brings the change sooner. Past
+/// ±[`MAX_LOG_MULT`], +∞ when even the largest is too slow, −∞ when even the smallest is too
+/// fast.
+fn matching_log_multiplier(w: &WaterParams, s: &WaterSession, p: &StepPrediction) -> f64 {
+    let time = |x: f64| {
+        let m = x.exp();
+        next_change(w, s, p, if p.wetting { (m, 1.0) } else { (1.0, m) })
+    };
+    let (mut low, mut high) = (-MAX_LOG_MULT, MAX_LOG_MULT);
+    if time(high) > p.actual_s {
+        return f64::INFINITY;
+    }
+    if time(low) < p.actual_s {
+        return f64::NEG_INFINITY;
+    }
+    for _ in 0..40 {
+        let mid = (low + high) / 2.0;
+        if time(mid) > p.actual_s {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    (low + high) / 2.0
+}
+
+/// A held-out step time: its session (index among those the water fit learns from), whether it
+/// was a rise, and the [log multiplier](matching_log_multiplier) that matches it
+struct HeldOutStep {
+    session: usize,
+    wetting: bool,
+    log_mult: f64,
+}
+
+/// Every session's step times, each under the water numbers fitted from `start` without that
+/// session
+fn held_out_steps(start: &WaterParams, logs: &[&SessionLog]) -> Vec<HeldOutStep> {
+    let sessions: Vec<WaterSession> = logs.iter().filter_map(|log| water_session(log)).collect();
+    let mut steps = Vec::new();
+    for (i, s) in sessions.iter().enumerate() {
+        let w = held_out_water(start, &sessions, i);
+        for p in step_predictions(&w, s) {
+            steps.push(HeldOutStep {
+                session: i,
+                wetting: p.wetting,
+                log_mult: matching_log_multiplier(&w, s, &p),
+            });
+        }
+    }
+    steps
+}
+
+/// The [band width](band_width) of the held-out rises (inflow) or falls (drying); step times no
+/// multiplier in range reaches are left out
+fn water_width(steps: &[HeldOutStep], wetting: bool, current: f64) -> f64 {
+    let kind: Vec<&HeldOutStep> = steps.iter().filter(|h| h.wetting == wetting).collect();
+    let mut sessions: Vec<usize> = kind.iter().map(|h| h.session).collect();
+    sessions.dedup();
+    let abs_logs: Vec<f64> = kind.iter().map(|h| h.log_mult.abs()).collect();
+    band_width(&abs_logs, sessions.len(), current)
+}
+
+/// The scenario spread, measured held out (the spec's "Model uncertainty"). Water: each session's
+/// step times are predicted under the numbers fitted without it, and each one's multiplier on
+/// inflow (a rise) or drying (a fall) is the one that makes it come when it did; the width is the
+/// one whose 10–90% band holds 80% of them. A best multiplier per session would average away the
+/// step-to-step timing noise and come out too narrow. The held-out water fits start from `start`,
+/// the numbers before this refit: started from `m`'s, fitted with the held-out session, they'd
+/// explain it too well. Rain: per session whose rain moved, the multiplier on all its rates that
+/// best explains its moves under the rates fitted without it.
+pub fn fit_spread(m: &Fitted, start: &WaterParams, logs: &[&SessionLog]) -> Spread {
+    let steps = held_out_steps(start, logs);
 
     let per_log: Vec<RainStats> = logs
         .iter()
@@ -876,8 +1007,8 @@ pub fn fit_spread(m: &Fitted, start: &WaterParams, logs: &[&SessionLog]) -> Spre
     let chance_variance = chance_variance / rain.len().max(1) as f64;
 
     Spread {
-        inflow_sd: log_sd(&inflow, 0.0, m.spread.inflow_sd),
-        drying_sd: log_sd(&drying, 0.0, m.spread.drying_sd),
+        inflow_sd: water_width(&steps, true, m.spread.inflow_sd),
+        drying_sd: water_width(&steps, false, m.spread.drying_sd),
         rain_sd: log_sd(&rain, chance_variance, m.spread.rain_sd),
     }
 }
@@ -1511,102 +1642,158 @@ mod tests {
         assert_eq!(reference_sessions(&history).len(), history.len());
     }
 
-    /// The time the step first moves from `step` at grid index `from`, starting from `water`,
-    /// with the session's inputs (held past its end, up to an hour), inflow × `fi`, drying × `fd`
-    fn next_change(
+    /// The joint 10% and 90% of `p`'s next change over the scenarios' inflow and drying
+    /// multipliers at `spread`, from a grid at −2..2 sd weighted as the lognormal
+    fn joint_band(
         w: &WaterParams,
         s: &WaterSession,
-        from: usize,
-        (water, step): (f64, u8),
-        (fi, fd): (f64, f64),
-    ) -> f64 {
-        const HORIZON_S: f64 = 3600.0;
-        let filled = WaterParams {
-            c: w.c * fi,
-            ..w.clone()
-        };
-        let last = s.observed.len() - 1;
-        let mut water = water;
-        let steps = last - from + 1 + (HORIZON_S / DT) as usize;
-        for k in 0..steps {
-            let i = (from + k).min(last);
-            let drying = drying_rate(w, s.track_c[i], s.dew_c[i]) * fd;
-            water = water_after(&filled, water, s.raining[i], drying, DT);
-            if step_after(w, step, water) != step {
-                return (from + k + 1) as f64 * DT;
-            }
-        }
-        (last as f64 * DT) + HORIZON_S
-    }
-
-    /// A held-out session's next-step predictions under `w`, as `r24_loo.py`: from its start
-    /// when its water is known, and from each reported change with W pinned at the threshold
-    /// crossed, the predicted time of the next change. Each as (predicted at multipliers 1, 10%
-    /// and 90% over `spread`'s multipliers, actual), times from the session's start.
-    fn next_step_predictions(
-        w: &WaterParams,
+        p: &StepPrediction,
         spread: &Spread,
-        log: &SessionLog,
-    ) -> Vec<(f64, f64, f64, f64)> {
-        let Some(s) = water_session(log) else {
-            return Vec::new();
-        };
-        let changes: Vec<usize> = (1..s.observed.len())
-            .filter(|&i| s.observed[i] != s.observed[i - 1])
-            .collect();
-        let mut starts = Vec::new();
-        if !log.wet_start.is_some_and(|wet| wet > 0.0) && !log.raining_at_load() {
-            starts.push((0, 0.0, 0));
-        }
-        for &i in &changes {
-            let (new, old) = (s.observed[i], s.observed[i - 1]);
-            let water = if new > old {
-                w.up[usize::from(new) - 1]
-            } else {
-                w.down[usize::from(new)]
-            };
-            starts.push((i, water, new));
-        }
-        // The band over a grid of multipliers at −2..2 sd, weighted as the lognormal
+    ) -> (f64, f64) {
         let grid: Vec<(f64, f64)> = (-8..=8)
             .map(|k| {
-                (
-                    f64::from(k) / 4.0,
-                    (-(f64::from(k) / 4.0).powi(2) / 2.0).exp(),
-                )
+                let z = f64::from(k) / 4.0;
+                (z, (-z * z / 2.0).exp())
             })
             .collect();
-        let mut rows = Vec::new();
-        for (from, water, step) in starts {
-            let Some(&next) = changes.iter().find(|&&j| j > from) else {
+        let mut band = Vec::new();
+        for &(zi, wi) in &grid {
+            for &(zd, wd) in &grid {
+                let mult = ((zi * spread.inflow_sd).exp(), (zd * spread.drying_sd).exp());
+                band.push((next_change(w, s, p, mult), wi * wd));
+            }
+        }
+        band.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total: f64 = band.iter().map(|b| b.1).sum();
+        let quantile = |q: f64| {
+            let mut sum = 0.0;
+            band.iter()
+                .find(|b| {
+                    sum += b.1;
+                    sum >= q * total
+                })
+                .map_or(f64::INFINITY, |b| b.0)
+        };
+        (quantile(0.1), quantile(0.9))
+    }
+
+    /// The share of held-out rain changes inside the scenarios' 10–90% band of the wait for the
+    /// next change, and the share before its 10%, with one multiplier on all the rates drawn at
+    /// width `sd`; the rates fitted without the session, at `r`'s lead and skies. And how many.
+    fn rain_coverage(r: &RainParams, logs: &[&SessionLog], sd: f64) -> (f64, f64, usize) {
+        let per_log: Vec<RainStats> = logs
+            .iter()
+            .map(|log| {
+                let mut stats = RainStats::default();
+                rain_stats(r, log, &mut stats);
+                stats
+            })
+            .collect();
+        let mut rng = StdRng::seed_from_u64(12);
+        let (mut inside, mut early, mut n) = (0, 0, 0);
+        for (i, log) in logs.iter().enumerate() {
+            let Some((start, first, moves)) = rain_path(log) else {
                 continue;
             };
-            let base = next_change(w, &s, from, (water, step), (1.0, 1.0));
-            let mut band = Vec::new();
-            for &(zi, wi) in &grid {
-                for &(zd, wd) in &grid {
-                    let mult = ((zi * spread.inflow_sd).exp(), (zd * spread.drying_sd).exp());
-                    band.push((next_change(w, &s, from, (water, step), mult), wi * wd));
+            if log.forecast.is_empty() || moves.is_empty() {
+                continue;
+            }
+            let mut others = RainStats::default();
+            for (_, stats) in per_log.iter().enumerate().filter(|&(j, _)| j != i) {
+                others.merge(stats);
+            }
+            let rates = fit_rates(r, &others).0;
+            let f = log.forecast();
+            // The level after each change, moves at one time taken together
+            let mut events = vec![(start, first)];
+            for &(t, _, to) in &moves {
+                match events.last_mut() {
+                    Some(last) if last.0 == t => last.1 = to,
+                    _ => events.push((t, to)),
                 }
             }
-            band.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let total: f64 = band.iter().map(|b| b.1).sum();
-            let quantile = |q: f64| {
-                let mut sum = 0.0;
-                band.iter()
-                    .find(|b| {
-                        sum += b.1;
-                        sum >= q * total
+            for pair in events.windows(2) {
+                let ((t, level), (next, _)) = (pair[0], pair[1]);
+                let clock = t - log.clock_start_s;
+                let mut waits: Vec<f64> = (0..400)
+                    .map(|_| {
+                        let mult =
+                            (crate::engineer::weather::scenario::normal(&mut rng) * sd).exp();
+                        next_move(
+                            &rates,
+                            &f,
+                            level,
+                            clock,
+                            clock + 4.0 * 3600.0,
+                            mult,
+                            &mut rng,
+                        )
+                        .map_or(f64::INFINITY, |(at, _)| at - clock)
                     })
-                    .map_or(f64::INFINITY, |b| b.0)
-            };
-            rows.push((base, quantile(0.1), quantile(0.9), next as f64 * DT));
+                    .collect();
+                waits.sort_by(f64::total_cmp);
+                let actual = next - t;
+                inside += usize::from(waits[40] <= actual && actual <= waits[360]);
+                early += usize::from(actual < waits[40]);
+                n += 1;
+            }
         }
-        rows
+        let share = |count: usize| count as f64 / n.max(1) as f64;
+        (share(inside), share(early), n)
     }
 
     #[test]
-    #[ignore = "refits on the shipped history for minutes: run by hand, then commit what it writes"]
+    fn band_width_recovers_a_lognormal_spread() {
+        // Held-out step times whose multipliers are lognormal at 0.6
+        let mut rng = StdRng::seed_from_u64(13);
+        let logs: Vec<f64> = (0..300)
+            .map(|_| (crate::engineer::weather::scenario::normal(&mut rng) * 0.6).abs())
+            .collect();
+        let width = band_width(&logs, 10, 0.5);
+        assert!((width / 0.6 - 1.0).abs() < 0.15, "{width}");
+        // Too few step times or sessions, or none in range: the current width
+        assert_eq!(band_width(&logs[..9], 10, 0.5), 0.5);
+        assert_eq!(band_width(&logs, 2, 0.5), 0.5);
+        assert_eq!(band_width(&[f64::INFINITY; 20], 10, 0.5), 0.5);
+        assert_eq!(band_width(&logs, 10, 9.0).min(width), width);
+    }
+
+    #[test]
+    fn matching_multiplier_brings_the_step_when_it_came() {
+        // A session that rained twice as hard as the numbers say: its first rise needs an inflow
+        // multiplier of 2
+        let w = water();
+        let wetter = WaterParams {
+            c: w.c * 2.0,
+            ..w.clone()
+        };
+        let log = synthetic(
+            &wetter,
+            35.0,
+            20.0,
+            &[(0.0, 0.0), (10.0, 0.15), (1500.0, 0.0)],
+            None,
+            3600.0,
+        );
+        let s = water_session(&log).unwrap();
+        let predictions = step_predictions(&w, &s);
+        let first = &predictions[0];
+        assert!(first.wetting && first.from == 0);
+        let x = matching_log_multiplier(&w, &s, first);
+        assert!((x - 2f64.ln()).abs() < 0.05, "{x}");
+        // A change no multiplier in range reaches
+        let never = StepPrediction {
+            from: first.from,
+            water: first.water,
+            step: first.step,
+            actual_s: 1.0,
+            wetting: true,
+        };
+        assert_eq!(matching_log_multiplier(&w, &s, &never), f64::INFINITY);
+    }
+
+    #[test]
+    #[ignore = "refits on the shipped history: run by hand in release, then commit what it writes"]
     fn writes_shipped_fitted() {
         let dir = tempfile::tempdir().unwrap();
         let history = crate::engineer::weather::history::load_history(dir.path());
@@ -1619,73 +1806,106 @@ mod tests {
         // The rain rates' move, and what it does to rain starting under a 0% forecast
         for (name, r) in [("before", &start.rain), ("after", &m.rain)] {
             println!(
-                "{name}: on {:?} off {:?} up {:?} back {:?} down {:?} lead ({}, {}) skies {:?}; \
-                 under 0%, rain starts at {:.2e}/s (a mean wait of {:.0} h)",
-                r.on,
-                r.off,
-                r.up,
-                r.back,
-                r.down,
-                r.lead_fraction,
-                r.lead_cap_s,
-                r.sky_level,
+                "{name}: on {:?} off {:?} up {:?} back {:?} down {:?} lead ({}, {}) skies {:?}",
+                r.on, r.off, r.up, r.back, r.down, r.lead_fraction, r.lead_cap_s, r.sky_level,
+            );
+            println!(
+                "  under 0%, rain starts at {:.2e}/s (a mean wait of {:.1} h)",
                 r.on.rate(0.0),
                 1.0 / r.on.rate(0.0) / 3600.0
             );
         }
 
-        // Leave one session out, each fit started from the numbers before the refit: next-step
-        // error and the band's coverage
-        let water_logs: Vec<&SessionLog> = history.iter().filter(|l| teaches_water(l)).collect();
-        let sessions: Vec<WaterSession> = water_logs
-            .iter()
-            .filter_map(|log| water_session(log))
-            .collect();
-        // Rows at the refit's spread, then at the one before it
-        let (mut rows, mut rows_before) = (Vec::new(), Vec::new());
-        for (i, held) in water_logs.iter().enumerate() {
-            let w = held_out_water(&start.water, &sessions, i);
-            let held_rows = next_step_predictions(&w, &m.spread, held);
-            let mae = held_rows.iter().map(|r| (r.0 - r.3).abs()).sum::<f64>()
-                / held_rows.len().max(1) as f64;
-            println!(
-                "held out session {i:2}: {} predictions, MAE {mae:4.0} s, D {:.2}",
-                held_rows.len(),
-                w.dew_d
-            );
-            rows.extend(held_rows);
-            rows_before.extend(next_step_predictions(&w, &start.spread, held));
-        }
-        let n = rows.len() as f64;
-        let mae = rows.iter().map(|r| (r.0 - r.3).abs()).sum::<f64>() / n;
-        for (name, rows, spread) in [
-            ("refit's", &rows, &m.spread),
-            ("previous", &rows_before, &start.spread),
-        ] {
-            let inside = rows.iter().filter(|r| r.1 <= r.3 && r.3 <= r.2).count() as f64 / n;
-            let early = rows.iter().filter(|r| r.3 < r.1).count() as f64 / n;
-            println!(
-                "leave-one-out at the {name} spread ({:.2}, {:.2}): {} predictions, next-step MAE \
-                 {mae:.0} s, inside 10-90% {inside:.2}, under 10% {early:.2}",
-                spread.inflow_sd,
-                spread.drying_sd,
-                rows.len(),
-            );
-        }
-
-        // What the refit's time goes on: the water fit grows with the sessions' length, the
-        // spread's held-out fits with its square
+        // What the refit's time goes on
         let logs: Vec<&SessionLog> = history.iter().collect();
         let timed = std::time::Instant::now();
         fit_water(&start.water, &logs);
         let water_s = timed.elapsed().as_secs_f64();
         let timed = std::time::Instant::now();
-        fit_spread(&m, &start.water, &logs);
+        let steps = held_out_steps(&start.water, &logs);
         println!(
-            "water fit {water_s:.1} s, spread {:.1} s, over {} wet sessions",
-            timed.elapsed().as_secs_f64(),
-            sessions.len()
+            "water fit {water_s:.1} s, held-out step times {:.1} s",
+            timed.elapsed().as_secs_f64()
         );
+
+        // Each kind's held-out step times against its own band at the refit's width and the
+        // previous one: inside the 10–90% band, before its 10%, and none in range
+        for (name, wetting, widths) in [
+            ("inflow", true, [m.spread.inflow_sd, start.spread.inflow_sd]),
+            (
+                "drying",
+                false,
+                [m.spread.drying_sd, start.spread.drying_sd],
+            ),
+        ] {
+            let kind: Vec<&HeldOutStep> = steps.iter().filter(|h| h.wetting == wetting).collect();
+            let n = kind.len() as f64;
+            let skipped = kind.iter().filter(|h| !h.log_mult.is_finite()).count();
+            for sd in widths {
+                let inside = kind.iter().filter(|h| h.log_mult.abs() <= Z90 * sd).count();
+                let early = kind.iter().filter(|h| h.log_mult > Z90 * sd).count();
+                println!(
+                    "{name} at {sd:.2}: {} step times ({skipped} beyond e^±4), inside 10-90% {:.2}, before 10% {:.2}",
+                    kind.len(),
+                    inside as f64 / n,
+                    early as f64 / n
+                );
+            }
+        }
+
+        // Leave one session out, each fit started from the numbers before the refit: next-step
+        // error, and the joint band over both multipliers
+        let sessions: Vec<WaterSession> =
+            logs.iter().filter_map(|log| water_session(log)).collect();
+        let mut rows = Vec::new();
+        for (i, s) in sessions.iter().enumerate() {
+            let w = held_out_water(&start.water, &sessions, i);
+            let predictions = step_predictions(&w, s);
+            let mut errors = 0.0;
+            for p in &predictions {
+                let base = next_change(&w, s, p, (1.0, 1.0));
+                errors += (base - p.actual_s).abs();
+                rows.push((
+                    base,
+                    p.actual_s,
+                    joint_band(&w, s, p, &m.spread),
+                    joint_band(&w, s, p, &start.spread),
+                ));
+            }
+            println!(
+                "held out session {i:2}: {} predictions, MAE {:4.0} s, D {:.2}",
+                predictions.len(),
+                errors / predictions.len().max(1) as f64,
+                w.dew_d
+            );
+        }
+        let n = rows.len() as f64;
+        let mae = rows.iter().map(|r| (r.0 - r.1).abs()).sum::<f64>() / n;
+        println!(
+            "leave-one-out: {} predictions, next-step MAE {mae:.0} s",
+            rows.len()
+        );
+        for (name, pick) in [("refit's", 0usize), ("previous", 1usize)] {
+            let band = |r: &(f64, f64, (f64, f64), (f64, f64))| if pick == 0 { r.2 } else { r.3 };
+            let inside = rows
+                .iter()
+                .filter(|r| band(r).0 <= r.1 && r.1 <= band(r).1)
+                .count() as f64
+                / n;
+            let early = rows.iter().filter(|r| r.1 < band(r).0).count() as f64 / n;
+            println!(
+                "  joint band at the {name} spread: inside 10-90% {inside:.2}, before 10% {early:.2}"
+            );
+        }
+
+        // Rain changes, held out, at the refit's width and the spec's
+        for sd in [m.spread.rain_sd, 0.75] {
+            let (inside, early, n) = rain_coverage(&m.rain, &logs, sd);
+            println!(
+                "rain at {sd:.2}: {n} changes, inside 10-90% {inside:.2}, before 10% {early:.2}"
+            );
+        }
+
         assert!(mae <= 130.0, "next-step MAE {mae:.0} s");
         assert!((0.5..=3.0).contains(&m.water.dew_d), "D {}", m.water.dew_d);
 
