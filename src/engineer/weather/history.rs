@@ -91,6 +91,22 @@ impl SessionLog {
         }
     }
 
+    /// Whether it's a log of the same session: the same track, kind and game build, starting at the
+    /// same session time and time of day. Bono restarted mid-session logs it twice, the second time
+    /// longer.
+    pub fn same_session(&self, other: &SessionLog) -> bool {
+        let identity = |log: &SessionLog| {
+            (
+                log.track.clone(),
+                log.session_type.clone(),
+                log.game_build,
+                log.levels.first().map(|&(t, _)| t),
+                log.time_of_day.first().map(|&(_, time_of_day)| time_of_day),
+            )
+        };
+        identity(self) == identity(other)
+    }
+
     /// The session started in rain, recorded from its load
     pub fn raining_at_load(&self) -> bool {
         self.levels
@@ -424,9 +440,17 @@ pub fn worth_keeping(log: &SessionLog) -> bool {
         || log.steps.iter().any(|&(_, step)| step > 0)
 }
 
-/// Appends `log` to the history in `dir` as one JSON line, then flushes. A broken last line, left
+/// Appends `log` to the history in `dir` as one JSON line, then flushes, unless the history has
+/// the same session already, as long or longer. Whether it was appended. A broken last line, left
 /// by a crash mid-append, is ended first so it doesn't swallow this one.
-pub fn append(dir: &Path, log: &SessionLog) -> io::Result<()> {
+pub fn append(dir: &Path, log: &SessionLog) -> io::Result<bool> {
+    let kept = read_logs(&fs::read(dir.join(HISTORY_FILE)).unwrap_or_default());
+    if kept
+        .iter()
+        .any(|other| other.same_session(log) && other.end_s >= log.end_s)
+    {
+        return Ok(false);
+    }
     fs::create_dir_all(dir)?;
     let mut file = OpenOptions::new()
         .read(true)
@@ -444,18 +468,36 @@ pub fn append(dir: &Path, log: &SessionLog) -> io::Result<()> {
         }
     }
     file.write_all(line.as_bytes())?;
-    file.flush()
+    file.flush()?;
+    Ok(true)
 }
 
-/// The shipped calibration sessions, then the local history in `dir`. Lines that don't parse are
-/// skipped, as bytes: a line torn mid-character isn't UTF-8, and mustn't cost the others. A
-/// missing or unreadable file adds nothing.
+/// The shipped calibration sessions, then the local history in `dir`, keeping only the longest log
+/// of each session in it. A missing or unreadable file adds nothing.
 pub fn load_history(dir: &Path) -> Vec<SessionLog> {
-    let local = fs::read(dir.join(HISTORY_FILE)).unwrap_or_default();
-    SHIPPED_HISTORY
-        .as_bytes()
+    let local = read_logs(&fs::read(dir.join(HISTORY_FILE)).unwrap_or_default());
+    let longest = |i: usize, log: &SessionLog| {
+        !local.iter().enumerate().any(|(j, other)| {
+            other.same_session(log)
+                && (other.end_s > log.end_s || (other.end_s == log.end_s && j < i))
+        })
+    };
+    let local = local
+        .iter()
+        .enumerate()
+        .filter(|&(i, log)| longest(i, log))
+        .map(|(_, log)| log.clone())
+        .collect::<Vec<_>>();
+    let mut history = read_logs(SHIPPED_HISTORY.as_bytes());
+    history.extend(local);
+    history
+}
+
+/// The logs in a history file's bytes. Lines that don't parse are skipped, as bytes: a line torn
+/// mid-character isn't UTF-8, and mustn't cost the others.
+fn read_logs(bytes: &[u8]) -> Vec<SessionLog> {
+    bytes
         .split(|&b| b == b'\n')
-        .chain(local.split(|&b| b == b'\n'))
         .filter_map(|line| match serde_json::from_slice(line) {
             Ok(log) => Some(log),
             Err(e) => {
@@ -536,7 +578,8 @@ pub(crate) mod tests {
             steps: vec![(0.0, 0)],
             track_c: vec![(0.0, 35.0)],
             air_c: vec![(0.0, 20.0)],
-            time_of_day: vec![(0.0, 53100.0)],
+            // A session of its own for each chance
+            time_of_day: vec![(0.0, 53100.0 + chance * 1000.0)],
             cars: vec![(0.0, 18)],
             calibration: false,
         }
@@ -877,6 +920,26 @@ pub(crate) mod tests {
         assert_eq!(history.len(), shipped + 2);
         assert_eq!(history[shipped], dry_log(0.5));
         assert_eq!(history[shipped + 1], dry_log(0.3));
+    }
+
+    #[test]
+    fn a_session_is_kept_once_at_its_longest() {
+        let dir = tempfile::tempdir().unwrap();
+        let shipped = load_history(dir.path()).len();
+        let mut partial = dry_log(0.5);
+        partial.end_s = 900.0;
+        // Bono restarted mid-session: the partial log first, then the whole one
+        assert!(append(dir.path(), &partial).unwrap());
+        assert!(append(dir.path(), &dry_log(0.5)).unwrap());
+        // Neither again
+        assert!(!append(dir.path(), &dry_log(0.5)).unwrap());
+        assert!(!append(dir.path(), &partial).unwrap());
+        let history = load_history(dir.path());
+        assert_eq!(history.len(), shipped + 1);
+        assert_eq!(history[shipped], dry_log(0.5));
+        // Another session is its own
+        assert!(append(dir.path(), &dry_log(0.7)).unwrap());
+        assert_eq!(load_history(dir.path()).len(), shipped + 2);
     }
 
     #[test]

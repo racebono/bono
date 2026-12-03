@@ -1377,9 +1377,9 @@ impl Engineer {
             return tool.clone();
         }
         self.drop_tool(rt);
-        // The weather model is LMU's: another simulator's rain and wetness teach it nothing
-        let tool = match (sim, &self.learning) {
-            ("lmu", Some(learning)) => EngineerTool::with_learning(pool.clone(), learning.clone()),
+        // The weather model is LMU's: another simulator's rain and wetness say nothing to it
+        let tool = match sim {
+            "lmu" => EngineerTool::with_weather(pool.clone(), self.learning.clone()),
             _ => EngineerTool::new(pool.clone()),
         };
         self.tool.insert(tool.with_sim(sim)).clone()

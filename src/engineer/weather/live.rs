@@ -6,6 +6,7 @@
 use super::{
     Fitted, Forecast,
     fit::FLICKER_S,
+    history::SessionLog,
     history::{Generations, SessionClock, generations, read_forecast, step_of, wet_start},
     rain::{level_of, stretch},
     scenario::{Outlook, WeatherState, is_night, outlook, predicted_track_c},
@@ -45,9 +46,10 @@ pub struct SessionRow {
     pub time_of_day: Option<f64>,
 }
 
-/// The weather as published for the strategy search and proactive calls. Every time in it but `at`
-/// is on the forecast's clock, as the scenarios run on it: session time minus the session time the
-/// forecast's fractions count from (the green flag in races, else 0).
+/// The weather as published for the strategy search and proactive calls. `state` and the outlook
+/// are on the forecast's clock, as the scenarios run on it: session time minus the session time the
+/// forecast's fractions count from (the green flag in races, else 0). `at` and the surprise's `at`
+/// are session times.
 #[derive(Clone, Debug)]
 pub struct WeatherNow {
     /// On the track now, where every scenario starts
@@ -106,6 +108,9 @@ pub struct LiveWeather {
     over: bool,
     /// Its log was handed to the learning job
     learned: bool,
+    /// Its log as read at the player's last lap start: what's learned from when the recording's
+    /// rows are gone by the time the session's left (a new event loaded clears them)
+    log: Option<SessionLog>,
 }
 
 impl LiveWeather {
@@ -134,6 +139,7 @@ impl LiveWeather {
             outlook: None,
             over: false,
             learned: false,
+            log: None,
         }
     }
 
@@ -159,6 +165,16 @@ impl LiveWeather {
     /// Marks the session's log as handed to the learning job: whether it wasn't yet
     pub fn learn_once(&mut self) -> bool {
         !std::mem::replace(&mut self.learned, true)
+    }
+
+    /// Keeps the session's log as read so far, for [`take_log`](Self::take_log)
+    pub fn keep_log(&mut self, log: SessionLog) {
+        self.log = Some(log);
+    }
+
+    /// The session's log as last kept
+    pub fn take_log(&mut self) -> Option<SessionLog> {
+        self.log.take()
     }
 
     /// Reads one of the session's rows, in order. `conn` has the recording's forecast and rules.
@@ -213,6 +229,8 @@ impl LiveWeather {
         if went_back {
             self.pending = None;
             self.draw = None;
+            self.surprise = None;
+            self.outlook = None;
             self.level = level;
             return;
         }
@@ -299,31 +317,31 @@ impl LiveWeather {
 
     /// The scores of a change to level or step `reached` at session time `t`, the rain then at
     /// `level`: against the forecast, and against the scenarios drawn at the lap start before it
-    /// (none: 0)
+    /// (none: not judged)
     fn score(&self, change: Change, reached: u8, level: u8, t: f64) -> Surprise {
-        let t = t - self.clock_start_s;
-        let forecast = forecast_score(&self.model, &self.forecast, change, level, t);
+        let on_clock = t - self.clock_start_s;
+        let forecast = forecast_score(&self.model, &self.forecast, change, level, on_clock);
         let plan = self
             .draw
             .as_ref()
-            .map_or(0.0, |(_, draw)| plan_score(draw, change, reached, t));
+            .and_then(|(_, draw)| plan_score(draw, change, reached, on_clock));
         Surprise {
             forecast,
             plan,
-            label: label(change, &self.forecast, t, forecast, plan),
+            label: label(change, &self.forecast, on_clock, forecast, plan),
             at: t,
             change,
         }
     }
 
     /// The player is on lap `lap`, the last finished in `last_lap_s`. At each new one, draws the
-    /// scenarios the changes until the next are judged against, and the outlook.
-    pub fn lap_started(&mut self, lap: i64, last_lap_s: Option<f64>) {
+    /// scenarios the changes until the next are judged against, and the outlook. Whether it drew.
+    pub fn lap_started(&mut self, lap: i64, last_lap_s: Option<f64>) -> bool {
         if self.draw.as_ref().is_some_and(|(drawn, _)| *drawn == lap) {
-            return;
+            return false;
         }
         let Some(state) = self.state() else {
-            return;
+            return false;
         };
         let horizon = last_lap_s
             .filter(|t| t.is_finite() && *t > 0.0)
@@ -334,6 +352,7 @@ impl LiveWeather {
         let draw = draw_lap(&self.model, &self.forecast, &state, horizon, SCENARIOS, rng);
         self.draw = Some((lap, draw));
         self.outlook = Some(outlook(&self.model, &self.forecast, &state, SCENARIOS, rng));
+        true
     }
 
     /// The weather on the track now, on the forecast's clock
@@ -474,6 +493,14 @@ mod tests {
             ..raining(0.30, Some(0.30))
         };
         rows(&mut weather, every_5_s(0.0, 600.0), wet.clone());
+        weather.lap_started(1, Some(100.0));
+        let wetter = SessionRow {
+            wetness: Some(0.4),
+            ..wet.clone()
+        };
+        rows(&mut weather, [602.0], wetter);
+        let published = weather.now().unwrap();
+        assert!(published.surprise.is_some() && published.outlook.is_some());
         // Heavier rain, still waiting out the flicker window when the clock goes back
         let heavier = SessionRow {
             rain: Some(0.50),
@@ -489,7 +516,9 @@ mod tests {
             (100.0, 0, 0)
         );
         assert_eq!(now.state.water, 0.0);
-        // Nothing waiting from before is scored on the new timeline
+        // Nothing scored or drawn before is of the new timeline
+        assert!(now.surprise.is_none() && now.outlook.is_none());
+        // Nor is anything waiting from before scored on it
         rows(&mut weather, every_5_s(105.0, 200.0), row(0.0));
         assert!(weather.now().unwrap().surprise.is_none());
     }
@@ -511,8 +540,9 @@ mod tests {
         weather.time_passed(310.0);
         let surprise = weather.now().unwrap().surprise.unwrap();
         assert_eq!((surprise.change, surprise.at), (Change::RainStarted, 300.0));
-        // No forecast: rain is a full surprise against it, and no scenarios were drawn
-        assert_eq!((surprise.forecast, surprise.plan), (1.0, 0.0));
+        // Nothing to be surprised against: no forecast, and no scenarios drawn
+        assert_eq!((surprise.forecast, surprise.plan), (0.0, None));
+        assert_eq!(surprise.label, "rain, no forecast");
     }
 
     #[test]
@@ -522,30 +552,33 @@ mod tests {
         weather.lap_started(1, Some(100.0));
         rows(&mut weather, [105.0], raining(0.15, Some(0.15)));
         // A dry forecast's scenarios hardly ever rain within the lap
-        let before = weather.pending.as_ref().unwrap().scored.plan;
+        let before = weather.pending.as_ref().unwrap().scored.plan.unwrap();
         assert!(before > 0.5, "{before}");
         // A lap starts while the change waits out the flicker window: it's still judged against
         // the scenarios drawn before it, not ones drawn from the rain it brought
         weather.lap_started(2, Some(100.0));
         weather.time_passed(115.0);
-        assert_eq!(weather.now().unwrap().surprise.unwrap().plan, before);
+        assert_eq!(weather.now().unwrap().surprise.unwrap().plan, Some(before));
     }
 
     #[test]
     fn race_clock_counts_from_the_green_flag() {
         let mut weather = LiveWeather::new(fitted());
+        let race = |t: f64, phase: &str, rain: f64| SessionRow {
+            session_type: Some("race".into()),
+            phase: Some(phase.into()),
+            remaining: Some(if t < 50.0 { 1800.0 } else { 1850.0 - t }),
+            ..raining(rain, Some(rain))
+        };
         for (t, phase) in [(0.0, "grid_walk"), (50.0, "green"), (100.0, "green")] {
-            let race = SessionRow {
-                session_type: Some("race".into()),
-                phase: Some(phase.into()),
-                remaining: Some(if t < 50.0 { 1800.0 } else { 1850.0 - t }),
-                ..row(0.0)
-            };
-            rows(&mut weather, [t], race);
+            rows(&mut weather, [t], race(t, phase, 0.0));
         }
         let now = weather.now().unwrap();
         assert_eq!((now.at, now.state.t), (100.0, 50.0));
         assert_eq!(now.forecast.length_s, 1800.0);
+        // A change's time is a session time, as `at`
+        rows(&mut weather, [200.0, 210.0], race(200.0, "green", 0.15));
+        assert_eq!(weather.now().unwrap().surprise.unwrap().at, 200.0);
     }
 
     #[test]

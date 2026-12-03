@@ -494,7 +494,8 @@ plan score's scenarios are drawn again at each of the player's lap starts.
    - **The scenarios:** at each lap start, the model draws a few hundred scenarios from the live
      state, just as the search does. They come from the same generator, so this score doesn't
      depend on the search's internals. They look two of the last lap's times ahead (1–15
-     minutes). A change before the first lap start or past that horizon scores 0.
+     minutes). A change before the first lap start or past that horizon isn't judged: it has
+     no plan score, so it never earns a call.
    - **The score:** 1 minus the share of those scenarios in which the observed change had happened
      by now, in the same direction and at least as far.
    - **What it covers:** rain starting or stopping, a rain level change, and a wetness step
@@ -516,17 +517,27 @@ plan score's scenarios are drawn again at each of the player's lap starts.
 **The thresholds for "unlikely"** belong to the proactive-calls thread.
 
 **With the scores**, the model publishes a short label of what is off, such as "rain, forecast 0%"
-or "wetting faster than usual". The analyst uses it to word the call.
+or "wetting faster than usual". The analyst uses it to word the call. A session without a forecast
+has nothing to be surprised against: its forecast score is 0, and its label says "no forecast".
 
 ### Learning after each session
 
 - **When a session ends** (its phase reads "over", a new epoch starts, or the engineer closes), the
   derived thread extracts the session's weather log through the connection it already holds, and
-  hands it to a background job: one thread for all of Bono, so one refit runs at a time and logs
-  wait their turn in order. Only LMU sessions are learned from. The game deletes `telemetry.db`
-  when it closes, but can't while the derived thread holds it open, so a log read on that
-  connection is never lost to that. Bono doesn't wait for the job as it quits, so a log still
-  queued then is lost. The log holds:
+  appends it to the history itself, one line. Then a background job refits: one thread for all of
+  Bono, so one refit runs at a time. The game deletes `telemetry.db` when it closes, but can't
+  while the derived thread holds it open, so a log read on that connection is never lost.
+  - Loading another event deletes every row as the new epoch starts, so the derived thread also
+    reads the log at each of the player's lap starts, and learns from that one when the rows are
+    gone.
+  - Only LMU sessions are followed and learned from, and none while Bono replays a recording.
+  - A session whose forecast was never read isn't learned from: its rain would be learned as
+    rain under a 0% chance.
+  - Bono restarted mid-session logs the session twice. The history keeps the longest log of each
+    session: the same track, kind and game build, starting at the same session time and time of
+    day.
+
+  The log holds:
   - the forecast;
   - the session's length and kind;
   - the rain-level changes and wetness-step changes, with times;

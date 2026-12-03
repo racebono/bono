@@ -29,7 +29,9 @@ pub enum Change {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Surprise {
     pub forecast: f64,
-    pub plan: f64,
+    /// None when it isn't judged: no scenarios drawn before the change, or it came past their
+    /// horizon
+    pub plan: Option<f64>,
     pub label: String,
     /// Session time they were computed at
     pub at: f64,
@@ -44,8 +46,11 @@ fn chance_at(f: &Forecast, t: f64) -> f64 {
 
 /// 1 − c for rain under chance c, c for no rain (stretch at `t`, no lead); 1.0 when the level is
 /// ≥ 2 levels past the sky's level in the change's direction, else 0.0 for intensity changes;
-/// wetness changes have no forecast score (0.0).
+/// wetness changes have no forecast score (0.0), and nothing does without a forecast.
 pub fn forecast_score(m: &Fitted, f: &Forecast, change: Change, level: u8, t: f64) -> f64 {
+    if f.points.is_empty() {
+        return 0.0;
+    }
     let (level, chance) = (level.min(5), chance_at(f, t));
     let sky = stretch(f, t).map_or(0, |p| sky_level(&m.rain, p.sky));
     let far_off = |off: bool| if off { 1.0 } else { 0.0 };
@@ -143,11 +148,11 @@ pub fn draw_lap(
 }
 
 /// 1 − share of the lap-start scenarios in which `change` (same direction, at least as far: to
-/// level or step `reached`) had happened by `t`. 0 with no scenarios to judge against, or when `t`
-/// is past the last time they were looked at.
-pub fn plan_score(draw: &LapDraw, change: Change, reached: u8, t: f64) -> f64 {
+/// level or step `reached`) had happened by `t`. None with no scenarios to judge against, or when
+/// `t` is past the last time they were looked at.
+pub fn plan_score(draw: &LapDraw, change: Change, reached: u8, t: f64) -> Option<f64> {
     if draw.scenarios.is_empty() || t > draw.until {
-        return 0.0;
+        return None;
     }
     let happened = draw
         .scenarios
@@ -162,29 +167,38 @@ pub fn plan_score(draw: &LapDraw, change: Change, reached: u8, t: f64) -> f64 {
             times.get(usize::from(reached)).is_some_and(|&at| at <= t)
         })
         .count();
-    1.0 - happened as f64 / draw.scenarios.len() as f64
+    Some(1.0 - happened as f64 / draw.scenarios.len() as f64)
 }
 
 /// A short label of what is off, for the analyst to word the call
-pub fn label(change: Change, f: &Forecast, t: f64, forecast_score: f64, plan_score: f64) -> String {
+pub fn label(
+    change: Change,
+    f: &Forecast,
+    t: f64,
+    forecast_score: f64,
+    plan_score: Option<f64>,
+) -> String {
     let than = if forecast_score >= 0.5 {
         "forecast"
     } else {
         "usual"
     };
-    let pace = if plan_score >= 0.5 {
-        "faster"
-    } else {
-        "slower"
+    let pace = match plan_score {
+        Some(score) if score >= 0.5 => " faster than usual",
+        Some(_) => " slower than usual",
+        None => "",
     };
-    let chance_pct = chance_at(f, t) * 100.0;
+    let forecast = match f.points.is_empty() {
+        true => "no forecast".to_owned(),
+        false => format!("forecast {:.0}%", chance_at(f, t) * 100.0),
+    };
     match change {
-        Change::RainStarted => format!("rain, forecast {chance_pct:.0}%"),
-        Change::RainStopped => format!("no rain, forecast {chance_pct:.0}%"),
+        Change::RainStarted => format!("rain, {forecast}"),
+        Change::RainStopped => format!("no rain, {forecast}"),
         Change::Heavier => format!("heavier rain than {than}"),
         Change::Lighter => format!("lighter rain than {than}"),
-        Change::Wetter => format!("wetting {pace} than usual"),
-        Change::Drier => format!("drying {pace} than usual"),
+        Change::Wetter => format!("wetting{pace}"),
+        Change::Drier => format!("drying{pace}"),
     }
 }
 
@@ -205,9 +219,14 @@ mod tests {
             length_s: 1200.0,
             points: Vec::new(),
         };
+        // Nothing to be surprised against
         assert_eq!(
             forecast_score(&m, &none, Change::RainStarted, 1, 300.0),
-            1.0
+            0.0
+        );
+        assert_eq!(
+            label(Change::RainStarted, &none, 300.0, 0.0, None),
+            "rain, no forecast"
         );
     }
 
@@ -241,15 +260,16 @@ mod tests {
             scenarios: [vec![rained; 95], vec![never; 5]].concat(),
             until: 200.0,
         };
-        assert!((plan_score(&draw, Change::RainStarted, 1, 100.0) - 0.05).abs() < 1e-12);
+        let score = plan_score(&draw, Change::RainStarted, 1, 100.0).unwrap();
+        assert!((score - 0.05).abs() < 1e-12);
         // Before the scenarios' rain, or heavier than any of them, it's a surprise
-        assert_eq!(plan_score(&draw, Change::RainStarted, 1, 40.0), 1.0);
-        assert_eq!(plan_score(&draw, Change::Heavier, 2, 100.0), 1.0);
-        // Past the scenarios' horizon nothing can be judged
-        assert_eq!(plan_score(&draw, Change::Heavier, 2, 201.0), 0.0);
+        assert_eq!(plan_score(&draw, Change::RainStarted, 1, 40.0), Some(1.0));
+        assert_eq!(plan_score(&draw, Change::Heavier, 2, 100.0), Some(1.0));
+        // Past the scenarios' horizon, or without any, nothing is judged
+        assert_eq!(plan_score(&draw, Change::Heavier, 2, 201.0), None);
         assert_eq!(
             plan_score(&LapDraw::default(), Change::RainStarted, 1, 100.0),
-            0.0
+            None
         );
     }
 
@@ -272,9 +292,9 @@ mod tests {
             300,
             &mut rng,
         );
-        assert!(plan_score(&wet, Change::RainStarted, 1, 1200.0) < 0.1);
+        assert!(plan_score(&wet, Change::RainStarted, 1, 1200.0).unwrap() < 0.1);
         // Already dry: drying to step 0 happened in every scenario
-        assert_eq!(plan_score(&wet, Change::Drier, 0, 600.0), 0.0);
+        assert_eq!(plan_score(&wet, Change::Drier, 0, 600.0), Some(0.0));
         let dry = draw_lap(
             &m,
             &flat_forecast(0.0, 1, 3600.0),
@@ -283,8 +303,8 @@ mod tests {
             300,
             &mut rng,
         );
-        assert!(plan_score(&dry, Change::RainStarted, 1, 1200.0) > 0.8);
-        assert!(plan_score(&dry, Change::Wetter, 3, 1200.0) > 0.99);
+        assert!(plan_score(&dry, Change::RainStarted, 1, 1200.0).unwrap() > 0.8);
+        assert!(plan_score(&dry, Change::Wetter, 3, 1200.0).unwrap() > 0.99);
     }
 
     #[test]
@@ -292,36 +312,37 @@ mod tests {
         let dry = flat_forecast(0.0, 1, 1200.0);
         let wet = flat_forecast(0.8, 7, 1200.0);
         assert_eq!(
-            label(Change::RainStarted, &dry, 300.0, 1.0, 0.9),
+            label(Change::RainStarted, &dry, 300.0, 1.0, Some(0.9)),
             "rain, forecast 0%"
         );
         assert_eq!(
-            label(Change::RainStopped, &wet, 300.0, 0.8, 0.9),
+            label(Change::RainStopped, &wet, 300.0, 0.8, Some(0.9)),
             "no rain, forecast 80%"
         );
         assert_eq!(
-            label(Change::Heavier, &wet, 300.0, 1.0, 0.9),
+            label(Change::Heavier, &wet, 300.0, 1.0, Some(0.9)),
             "heavier rain than forecast"
         );
         assert_eq!(
-            label(Change::Lighter, &wet, 300.0, 1.0, 0.9),
+            label(Change::Lighter, &wet, 300.0, 1.0, Some(0.9)),
             "lighter rain than forecast"
         );
         assert_eq!(
-            label(Change::Wetter, &wet, 300.0, 0.0, 0.9),
+            label(Change::Wetter, &wet, 300.0, 0.0, Some(0.9)),
             "wetting faster than usual"
         );
         assert_eq!(
-            label(Change::Wetter, &wet, 300.0, 0.0, 0.1),
+            label(Change::Wetter, &wet, 300.0, 0.0, Some(0.1)),
             "wetting slower than usual"
         );
         assert_eq!(
-            label(Change::Drier, &dry, 300.0, 0.0, 0.9),
+            label(Change::Drier, &dry, 300.0, 0.0, Some(0.9)),
             "drying faster than usual"
         );
         assert_eq!(
-            label(Change::Drier, &dry, 300.0, 0.0, 0.1),
+            label(Change::Drier, &dry, 300.0, 0.0, Some(0.1)),
             "drying slower than usual"
         );
+        assert_eq!(label(Change::Drier, &dry, 300.0, 0.0, None), "drying");
     }
 }

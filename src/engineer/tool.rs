@@ -134,10 +134,11 @@ struct Inner {
 }
 
 impl Drop for Inner {
-    /// Ends the data thread and waits for it: as it ends, it hands the session's weather log to the
-    /// learning job, which Bono quitting right after mustn't cut short. That's its current job
-    /// (one nobody waits for stops early) and reading the session's rows once. Never on the UI
-    /// thread: the tool's last reference closes its pool's connections, which waits too.
+    /// Ends the data thread and waits for it: as it ends, it keeps the session's weather log in the
+    /// history, which Bono quitting right after mustn't cut short. That's its current job (one
+    /// nobody waits for stops early), reading the session's rows once and appending one line.
+    /// Never on the UI thread: the engineer drops its tools on blocking tasks (`drop_tool`,
+    /// `drop_session`, `quit`).
     fn drop(&mut self) {
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.data, closed));
@@ -165,6 +166,8 @@ struct Shared {
     /// The live weather the data thread follows, none until it follows the water. Locked only to
     /// copy it or put a new one in.
     weather: Mutex<Option<WeatherNow>>,
+    /// Whether the data thread follows the weather: LMU's only, as the model is LMU's
+    follows_weather: bool,
     /// Where the weather model learns from the recording's finished sessions, and the numbers it
     /// loads at each session's start; none: the shipped numbers, and nothing learned
     learning: Option<Learning>,
@@ -173,17 +176,19 @@ struct Shared {
 impl Engineer {
     pub const NAME: &'static str = "engineer";
 
+    /// The tool, not following the weather
     pub fn new(db: Pool) -> Self {
-        Self::start(db, None)
+        Self::start(db, false, None)
     }
 
-    /// The tool, with the weather model learning from the recording's finished sessions. Given
-    /// here, not later: the data thread starts following the recording at once.
-    pub fn with_learning(db: Pool, learning: Learning) -> Self {
-        Self::start(db, Some(learning))
+    /// The tool for an LMU recording: it follows the weather, the model learning from the
+    /// recording's finished sessions with `learning`. Given here, not later: the data thread starts
+    /// following the recording at once.
+    pub fn with_weather(db: Pool, learning: Option<Learning>) -> Self {
+        Self::start(db, true, learning)
     }
 
-    fn start(db: Pool, learning: Option<Learning>) -> Self {
+    fn start(db: Pool, follows_weather: bool, learning: Option<Learning>) -> Self {
         let shared = Arc::new(Shared {
             path: db.database().path().to_owned(),
             calibration: Mutex::new(None),
@@ -191,6 +196,7 @@ impl Engineer {
             read: AtomicU64::new(0),
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
+            follows_weather,
             learning,
         });
         let (data, data_thread) = derived::spawn(shared.clone());
