@@ -33,6 +33,10 @@ const SLOW_GAP_S: f64 = 300.0;
 /// Air and humidity for forecast points that lack them: every recorded forecast had 55%
 const DEFAULT_AIR_C: f64 = 20.0;
 const DEFAULT_HUMIDITY: f64 = 0.55;
+/// The longest rain without `raining` that's filled from the answers around it. A session's first
+/// rows never have it (the plugin asks only once scoring arrives), so a session that loads in rain
+/// starts with a short gap.
+const MAX_RAINING_GAP_S: f64 = 60.0;
 
 /// One session's weather, as the model learns from it. Times are session times (s).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -54,7 +58,8 @@ pub struct SessionLog {
     /// The plugin's rain level (index into [`LEVELS`](super::LEVELS)) at the first row, then at
     /// each change
     pub levels: Vec<(f64, u8)>,
-    /// The web API's continuous rain, downsampled; `None` when any rainy stretch lacks it
+    /// The web API's continuous rain, downsampled. Rain without it is left to interpolation, up to
+    /// [`MAX_RAINING_GAP_S`] at a stretch; `None` past that, or when it never answered in rain.
     pub raining: Option<Vec<(f64, f64)>>,
     /// LMU's wetness step (index into [`STEPS`]) at the first row, then at each change
     pub steps: Vec<(f64, u8)>,
@@ -125,10 +130,36 @@ fn step_of(wetness: f64) -> u8 {
     nearest as u8
 }
 
-/// The weather log of `epoch`'s session, from the recording on `conn` (attached or not). Reads only
-/// the columns it needs, once, downsampling as it goes. `None` when the epoch has no rows with
-/// cars loaded.
-pub fn extract(conn: &Connection, epoch: &Epoch) -> rusqlite::Result<Option<SessionLog>> {
+/// The newest forecast and event (rules) generations in a recording. Taken while a session's rows
+/// are coming in, they tie the forecast and rules to that session: the next event's can be written
+/// before the session's log is extracted, and nothing else in the recording says which came first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Generations {
+    pub forecast: Option<i64>,
+    pub event: Option<i64>,
+}
+
+/// The recording's newest generations (see [`Generations`])
+pub fn generations(conn: &Connection) -> rusqlite::Result<Generations> {
+    let forecast = conn
+        .prepare_cached("SELECT generation FROM forecast ORDER BY id DESC LIMIT 1")?
+        .query_row([], |row| row.get(0))
+        .optional()?
+        .flatten();
+    Ok(Generations {
+        forecast,
+        event: bono_sim::sql::newest_event_generation(conn)?,
+    })
+}
+
+/// The weather log of `epoch`'s session, from the recording on `conn` (attached or not), with the
+/// forecast and rules of `upto` or older. Reads only the columns it needs, once, downsampling as it
+/// goes. `None` when the epoch has no rows with cars loaded.
+pub fn extract(
+    conn: &Connection,
+    epoch: &Epoch,
+    upto: Generations,
+) -> rusqlite::Result<Option<SessionLog>> {
     // Recordings from before these columns read them as NULL
     let column = |name: &str| -> rusqlite::Result<String> {
         Ok(if conn.column_exists(None, "session", name)? {
@@ -160,7 +191,7 @@ pub fn extract(conn: &Connection, epoch: &Epoch) -> rusqlite::Result<Option<Sess
         wet_start: None,
         forecast: Vec::new(),
         levels: Vec::new(),
-        raining: Some(Vec::new()),
+        raining: None,
         steps: Vec::new(),
         track_c: Vec::new(),
         air_c: Vec::new(),
@@ -170,8 +201,12 @@ pub fn extract(conn: &Connection, epoch: &Epoch) -> rusqlite::Result<Option<Sess
     };
     let mut session_type = None;
     let mut green: Option<(f64, Option<f64>)> = None;
-    let mut longest_remaining: Option<f64> = None;
+    // The session time the clock runs out at: Bono may have attached after the start
+    let mut clock_end: Option<f64> = None;
     let mut loaded = false;
+    let mut raining = Vec::new();
+    // Rain without `raining`: since when (s), the longest stretch, and whether it ever answered
+    let (mut gap_from, mut longest_gap, mut answered) = (None::<f64>, 0.0f64, false);
     while let Some(row) = rows.next()? {
         let t: f64 = row.get(0)?;
         let cars: Option<i64> = row.get(5)?;
@@ -187,8 +222,9 @@ pub fn extract(conn: &Connection, epoch: &Epoch) -> rusqlite::Result<Option<Sess
             log.track = row.get(2)?;
         }
         let remaining: Option<f64> = row.get(3)?;
-        if let Some(remaining) = remaining {
-            longest_remaining = Some(longest_remaining.map_or(remaining, |l| l.max(remaining)));
+        // After the end the time remaining reads 0, which says nothing
+        if let Some(end) = remaining.filter(|&r| r > 0.0).map(|r| t + r) {
+            clock_end = Some(clock_end.map_or(end, |e| e.max(end)));
         }
         if green.is_none() && row.get::<_, Option<String>>(4)?.as_deref() == Some("green") {
             green = Some((t, remaining));
@@ -199,20 +235,26 @@ pub fn extract(conn: &Connection, epoch: &Epoch) -> rusqlite::Result<Option<Sess
 
         let level = level_of(row.get::<_, Option<f64>>(6)?.unwrap_or(0.0));
         keep_change(&mut log.levels, t, level);
-        let raining: Option<f64> = row.get(7)?;
-        match (raining, level) {
-            (Some(raining), _) => {
-                if let Some(series) = &mut log.raining {
-                    keep(series, t, raining, RAINING_MOVE, RAINING_GAP_S);
+        // The plugin reads 0 only while `raining` is under 0.001, so a dry row without it is 0. A
+        // rainy one is left out: the fits interpolate between the answers around it
+        let value = match row.get::<_, Option<f64>>(7)? {
+            Some(value) => {
+                answered = true;
+                Some(value)
+            }
+            None if level == 0 => Some(0.0),
+            None => None,
+        };
+        match value {
+            Some(value) => {
+                keep(&mut raining, t, value, RAINING_MOVE, RAINING_GAP_S);
+                if let Some(from) = gap_from.take() {
+                    longest_gap = longest_gap.max(t - from);
                 }
             }
-            // The plugin reads 0 only while `raining` is under 0.001
-            (None, 0) => {
-                if let Some(series) = &mut log.raining {
-                    keep(series, t, 0.0, RAINING_MOVE, RAINING_GAP_S);
-                }
+            None => {
+                gap_from.get_or_insert(t);
             }
-            (None, _) => log.raining = None,
         }
         if let Some(wetness) = row.get::<_, Option<f64>>(8)? {
             keep_change(&mut log.steps, t, step_of(wetness));
@@ -243,33 +285,44 @@ pub fn extract(conn: &Connection, epoch: &Epoch) -> rusqlite::Result<Option<Sess
         return Ok(None);
     }
     log.session_type = session_type.unwrap_or_default();
+    if let Some(from) = gap_from {
+        longest_gap = longest_gap.max(log.end_s - from);
+    }
+    let rained = log.levels.iter().any(|&(_, level)| level > 0);
+    if longest_gap <= MAX_RAINING_GAP_S && (answered || !rained) {
+        log.raining = Some(raining);
+    }
 
     // The forecast's fractions run over the timed length: in races from the green flag
     let race_green = green.filter(|_| log.session_type == "race");
     log.clock_start_s = race_green.map_or(0.0, |(t, _)| t);
     log.length_s = race_green
         .and_then(|(_, remaining)| remaining)
-        .or(longest_remaining)
+        .or(clock_end)
         .filter(|length| *length > 0.0)
         .unwrap_or((log.end_s - log.clock_start_s).max(1.0));
 
-    log.forecast = read_forecast(conn, &log.session_type)?;
-    let rule = |name: &str, session_type: Option<&str>| read_rule(conn, name, session_type);
+    log.forecast = read_forecast(conn, &log.session_type, upto.forecast)?;
+    let rule =
+        |name: &str, session_type: Option<&str>| read_rule(conn, name, session_type, upto.event);
     log.wet_start = rule("wet_start", Some(&log.session_type))?.and_then(|v| v.parse().ok());
     log.time_scale = rule("time_scale", None)?;
     log.timescaled_weather = rule("timescaled_weather", None)?;
     Ok(Some(log))
 }
 
-/// The newest forecast's points for `session_type`
-fn read_forecast(conn: &Connection, session_type: &str) -> rusqlite::Result<Vec<ForecastPoint>> {
+/// The points for `session_type` of forecast generation `generation` (none: no points)
+fn read_forecast(
+    conn: &Connection,
+    session_type: &str,
+    generation: Option<i64>,
+) -> rusqlite::Result<Vec<ForecastPoint>> {
     let mut stmt = conn.prepare(
         "SELECT session_fraction, sky, rain_chance, temperature, humidity FROM forecast \
-         WHERE session_type = ?1 AND session_fraction IS NOT NULL \
-         AND generation = (SELECT generation FROM forecast ORDER BY id DESC LIMIT 1) \
+         WHERE session_type = ?1 AND session_fraction IS NOT NULL AND generation = ?2 \
          ORDER BY session_fraction",
     )?;
-    stmt.query_map([session_type], |row| {
+    stmt.query_map(rusqlite::params![session_type, generation], |row| {
         Ok(ForecastPoint {
             fraction: row.get(0)?,
             sky: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
@@ -281,11 +334,13 @@ fn read_forecast(conn: &Connection, session_type: &str) -> rusqlite::Result<Vec<
     .collect()
 }
 
-/// The newest event set's rule `name` for `session_type` (`None`: the event-wide rule)
+/// Rule `name` for `session_type` (`None`: the event-wide rule) in the newest event set up to
+/// generation `upto` (none: no rules)
 fn read_rule(
     conn: &Connection,
     name: &str,
     session_type: Option<&str>,
+    upto: Option<i64>,
 ) -> rusqlite::Result<Option<String>> {
     let exists = conn
         .prepare_cached("SELECT 1 FROM pragma_table_list WHERE name = 'event_rule'")?
@@ -295,9 +350,11 @@ fn read_rule(
     }
     conn.prepare_cached(
         "SELECT value FROM event_rule WHERE name = ?1 AND session_type IS ?2 \
-         AND generation = (SELECT max(generation) FROM event_rule) LIMIT 1",
+         AND generation = (SELECT max(generation) FROM event_rule WHERE generation <= ?3) LIMIT 1",
     )?
-    .query_row(rusqlite::params![name, session_type], |row| row.get(0))
+    .query_row(rusqlite::params![name, session_type, upto], |row| {
+        row.get(0)
+    })
     .optional()
     .map(Option::flatten)
 }
@@ -334,16 +391,18 @@ pub fn append(dir: &Path, log: &SessionLog) -> io::Result<()> {
 }
 
 /// The shipped calibration sessions, then the local history in `dir`. Lines that don't parse are
-/// skipped; a missing or unreadable file adds nothing.
+/// skipped, as bytes: a line torn mid-character isn't UTF-8, and mustn't cost the others. A
+/// missing or unreadable file adds nothing.
 pub fn load_history(dir: &Path) -> Vec<SessionLog> {
-    let local = fs::read_to_string(dir.join(HISTORY_FILE)).unwrap_or_default();
+    let local = fs::read(dir.join(HISTORY_FILE)).unwrap_or_default();
     SHIPPED_HISTORY
-        .lines()
-        .chain(local.lines())
-        .filter_map(|line| match serde_json::from_str(line) {
+        .as_bytes()
+        .split(|&b| b == b'\n')
+        .chain(local.split(|&b| b == b'\n'))
+        .filter_map(|line| match serde_json::from_slice(line) {
             Ok(log) => Some(log),
             Err(e) => {
-                if !line.trim().is_empty() {
+                if !line.iter().all(u8::is_ascii_whitespace) {
                     log::warn!("weather history: skipping a line that doesn't read: {e}");
                 }
                 None
@@ -474,9 +533,13 @@ pub(crate) mod tests {
         row(&conn, 400.0, 18, 0.0, Some(0.0), 0.125);
         row(&conn, 500.0, 18, 0.0, Some(0.0), 0.05);
 
-        let log = extract(&conn, &active_epoch(&conn).unwrap())
-            .unwrap()
-            .unwrap();
+        let log = extract(
+            &conn,
+            &active_epoch(&conn).unwrap(),
+            generations(&conn).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(log.levels, [(0.0, 0), (100.0, 1), (200.0, 2), (400.0, 0)]);
         assert_eq!(log.steps, [(0.0, 0), (200.0, 1), (300.0, 2), (500.0, 1)]);
         assert_eq!(
@@ -520,33 +583,133 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        let log = extract(&conn, &active_epoch(&conn).unwrap())
-            .unwrap()
-            .unwrap();
+        let log = extract(
+            &conn,
+            &active_epoch(&conn).unwrap(),
+            generations(&conn).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!((log.clock_start_s, log.length_s), (70.0, 899.5));
         // The race's wet start is the default; the forecast has no race points
         assert_eq!(log.wet_start, None);
         assert!(log.forecast.is_empty());
     }
 
+    fn extract_now(conn: &Connection) -> SessionLog {
+        extract(
+            conn,
+            &active_epoch(conn).unwrap(),
+            generations(conn).unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
     #[test]
-    fn missing_api_values_drop_raining() {
+    fn short_gaps_in_raining_are_left_to_interpolation() {
+        // Loads in rain: the first rows never have `raining`
+        let conn = recording();
+        row(&conn, 0.0, 18, 0.15, None, 0.0);
+        row(&conn, 4.0, 18, 0.15, Some(0.12), 0.0);
+        row(&conn, 100.0, 18, 0.15, None, 0.0);
+        row(&conn, 150.0, 18, 0.15, Some(0.13), 0.0);
+        row(&conn, 200.0, 18, 0.0, None, 0.0); // dry: 0
+        let log = extract_now(&conn);
+        assert_eq!(
+            log.raining,
+            Some(vec![(4.0, 0.12), (150.0, 0.13), (200.0, 0.0)])
+        );
+        assert_eq!(log.levels, [(0.0, 2), (200.0, 0)]);
+
+        // A longer gap drops it
+        row(&conn, 300.0, 18, 0.05, None, 0.0);
+        row(&conn, 400.0, 18, 0.05, Some(0.03), 0.0);
+        assert_eq!(extract_now(&conn).raining, None);
+    }
+
+    #[test]
+    fn rain_without_any_answer_has_no_raining() {
         let conn = recording();
         row(&conn, 0.0, 18, 0.0, None, 0.0); // dry: the API's silence says nothing
-        row(&conn, 50.0, 18, 0.05, Some(0.01), 0.0);
+        row(&conn, 50.0, 18, 0.05, None, 0.0);
         row(&conn, 60.0, 18, 0.05, None, 0.0);
-        let log = extract(&conn, &active_epoch(&conn).unwrap())
+        assert_eq!(extract_now(&conn).raining, None);
+        // Without rain it's 0 throughout
+        let conn = recording();
+        row(&conn, 0.0, 18, 0.0, None, 0.0);
+        row(&conn, 50.0, 18, 0.0, None, 0.0);
+        assert_eq!(
+            extract_now(&conn).raining,
+            Some(vec![(0.0, 0.0), (50.0, 0.0)])
+        );
+    }
+
+    #[test]
+    fn forecast_and_rules_are_those_written_while_the_session_ran() {
+        let conn = recording();
+        row(&conn, 0.0, 18, 0.0, Some(0.0), 0.0);
+        let upto = generations(&conn).unwrap();
+        // The next event's, written before the session's log is extracted
+        conn.execute_batch(
+            "INSERT INTO forecast (generation, session_type, session_fraction, sky, rain_chance)
+                 VALUES (6, 'practice', 0.0, 1, 0.0), (6, 'practice', 1.0, 1, 0.0);
+             INSERT INTO event_rule (generation, name, session_type, value)
+                 VALUES (2, 'wet_start', 'practice', '90');",
+        )
+        .unwrap();
+        let log = extract(&conn, &active_epoch(&conn).unwrap(), upto)
             .unwrap()
             .unwrap();
-        assert_eq!(log.raining, None);
-        assert_eq!(log.levels, [(0.0, 0), (50.0, 1)]);
+        assert_eq!(log.forecast.len(), 5);
+        assert_eq!(log.forecast[2].rain_chance, 0.5);
+        assert_eq!(log.wet_start, Some(26.0));
+        // Taken after, they're the next event's
+        let log = extract_now(&conn);
+        assert_eq!(log.forecast.len(), 2);
+        assert_eq!(log.wet_start, Some(90.0));
+        // Taken before anything was written: none
+        let log = extract(&conn, &active_epoch(&conn).unwrap(), Generations::default())
+            .unwrap()
+            .unwrap();
+        assert!(log.forecast.is_empty() && log.wet_start.is_none());
+    }
+
+    #[test]
+    fn length_holds_when_attached_mid_session() {
+        // A 1800 s practice whose clock ran from 5 s, joined 600 s in, run on past its end
+        let conn = recording();
+        for (t, remaining) in [
+            (600.0, 1205.0),
+            (900.0, 905.0),
+            (1805.0, 0.0),
+            (1900.0, 0.0),
+        ] {
+            conn.execute(
+                "INSERT INTO session (epoch, session_time, session_type, time_remaining, phase, \
+                 vehicle_count, rain, track_wetness_average) \
+                 VALUES (1, ?1, 'practice', ?2, 'green', 18, 0.0, 0.0)",
+                params![t, remaining],
+            )
+            .unwrap();
+        }
+        let log = extract_now(&conn);
+        assert_eq!((log.clock_start_s, log.length_s), (0.0, 1805.0));
     }
 
     #[test]
     fn an_epoch_without_cars_has_no_log() {
         let conn = recording();
         row(&conn, 0.0, 0, 0.0, None, 0.0);
-        assert_eq!(extract(&conn, &active_epoch(&conn).unwrap()).unwrap(), None);
+        assert_eq!(
+            extract(
+                &conn,
+                &active_epoch(&conn).unwrap(),
+                generations(&conn).unwrap()
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -584,6 +747,29 @@ pub(crate) mod tests {
         let history = load_history(dir.path());
         assert_eq!(history.len(), shipped + 3);
         assert_eq!(history[shipped + 2], dry_log(0.3));
+    }
+
+    #[test]
+    fn line_torn_mid_character_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let shipped = load_history(dir.path()).len();
+        append(dir.path(), &dry_log(0.5)).unwrap();
+        let mut torn = dry_log(0.7);
+        torn.track = Some("Interlagos — Autódromo".into());
+        let line = serde_json::to_string(&torn).unwrap();
+        let cut = line.find('ó').unwrap() + 1; // inside the two bytes of "ó"
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(HISTORY_FILE))
+            .unwrap();
+        file.write_all(&line.as_bytes()[..cut]).unwrap();
+        drop(file);
+        append(dir.path(), &dry_log(0.3)).unwrap();
+
+        let history = load_history(dir.path());
+        assert_eq!(history.len(), shipped + 2);
+        assert_eq!(history[shipped], dry_log(0.5));
+        assert_eq!(history[shipped + 1], dry_log(0.3));
     }
 
     #[test]

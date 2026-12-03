@@ -11,11 +11,14 @@ use super::{
     history::{SessionLog, value_at},
     rain::{BLOCKED, lead_s, next_boundary, sky_level, stretch, stretch_led},
     scenario::is_night,
-    water::{dew_point_c, drying_rate, starting_water, step_after, water_after},
+    water::{Tracker, dew_point_c, drying_rate, step_after, water_after},
 };
 
 /// The most evaluations a fit may take
 pub const MAX_EVALS: usize = 4000;
+/// The most a held-out water fit may take (one per wet session, for the spread): from numbers
+/// fitted on nearly the same sessions it has little to move
+const HELD_OUT_EVALS: usize = MAX_EVALS / 8;
 /// The water model's grid (s), as `r24_loo.py`
 const DT: f64 = 2.0;
 /// A rain change reversed within this many seconds is dropped, as `rain_model.py`
@@ -124,17 +127,18 @@ pub fn nelder_mead(
         .unwrap_or_default()
 }
 
-/// Nelder–Mead in two runs of half the budget each, the second restarted from the first's end: a
-/// fresh simplex gets the step-error loss, which is flat in places, moving again
-fn minimise(f: impl Fn(&[f64]) -> f64, start: &[f64], step: &[f64]) -> Vec<f64> {
-    let first = nelder_mead(&f, start, step, MAX_EVALS / 2);
-    nelder_mead(&f, &first, step, MAX_EVALS / 2)
+/// Nelder–Mead in two runs of half of `max_evals` each, the second restarted from the first's
+/// end: a fresh simplex gets the step-error loss, which is flat in places, moving again
+fn minimise(f: impl Fn(&[f64]) -> f64, start: &[f64], step: &[f64], max_evals: usize) -> Vec<f64> {
+    let first = nelder_mead(&f, start, step, max_evals / 2);
+    nelder_mead(&f, &first, step, max_evals / 2)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Water
 
 /// A session on the water model's 2 s grid
+#[derive(Clone)]
 struct WaterSession {
     /// LMU's step at each grid time
     observed: Vec<u8>,
@@ -159,8 +163,25 @@ fn interpolate(series: &[(f64, f64)], t: f64) -> f64 {
     }
 }
 
-/// The session on the grid, or `None` without its `raining` or its steps
+/// Whether the water fit learns from `log`: it has `raining` and steps, and something wet the
+/// track. A session dry throughout has no step error whatever the numbers, so it would only cost
+/// time.
+fn teaches_water(log: &SessionLog) -> bool {
+    let Some(raining) = &log.raining else {
+        return false;
+    };
+    !log.steps.is_empty()
+        && (log.steps.iter().any(|&(_, step)| step > 0)
+            || raining.iter().any(|&(_, r)| r > 0.0)
+            || log.wet_start.is_some_and(|wet| wet > 0.0)
+            || log.raining_at_load())
+}
+
+/// The session on the grid, or `None` when it doesn't [teach the water fit](teaches_water)
 fn water_session(log: &SessionLog) -> Option<WaterSession> {
+    if !teaches_water(log) {
+        return None;
+    }
     let raining = log.raining.as_ref()?;
     let &(start, first_step) = log.steps.first()?;
     let forecast = log.forecast();
@@ -196,12 +217,9 @@ fn simulate(w: &WaterParams, s: &WaterSession, fi: f64, fd: f64, mut each: impl 
         c: w.c * fi,
         ..w.clone()
     };
-    let mut water = starting_water(w, s.wet_start, s.raining_at_load);
-    // With a wet start, the reported step is where it starts; otherwise W says
-    let mut step = match s.wet_start {
-        Some(wet) if wet > 0.0 => s.first_step,
-        _ => step_after(w, 0, water),
-    };
+    // As the live tracker starts: at the reported step, W inside its band
+    let start = Tracker::start(w, 0.0, s.first_step, s.wet_start, s.raining_at_load);
+    let (mut water, mut step) = (start.water, start.step);
     for i in 0..s.observed.len() {
         let drying = drying_rate(w, s.track_c[i], s.dew_c[i]) * fd;
         water = water_after(&filled, water, s.raining[i], drying, DT);
@@ -289,22 +307,32 @@ fn water_is_finite(w: &WaterParams) -> bool {
         .all(|v| v.is_finite())
 }
 
-/// Fits the water model to the logs with `raining`, from `start`. The result explains them better
-/// than `start`, or is `start`.
+/// Fits the water model to the logs it [learns from](teaches_water), from `start`. The result
+/// explains them better than `start`, or is `start`.
 pub fn fit_water(start: &WaterParams, logs: &[&SessionLog]) -> WaterParams {
     let sessions: Vec<WaterSession> = logs.iter().filter_map(|log| water_session(log)).collect();
+    fit_water_sessions(start, &sessions, MAX_EVALS)
+}
+
+/// [`fit_water`] on sessions already on the grid, in at most `max_evals` evaluations
+fn fit_water_sessions(
+    start: &WaterParams,
+    sessions: &[WaterSession],
+    max_evals: usize,
+) -> WaterParams {
     if sessions.is_empty() || !water_is_finite(start) {
         return start.clone();
     }
     let x = minimise(
-        |x| mean_step_error(&water_from_x(x), &sessions),
+        |x| mean_step_error(&water_from_x(x), sessions),
         &water_to_x(start),
         &WATER_STEP,
+        max_evals,
     );
     let fitted = water_from_x(&x);
     // Kept only when it explains the sessions better: a fit with nothing to go on stays put
     if water_is_finite(&fitted)
-        && mean_step_error(&fitted, &sessions) < mean_step_error(start, &sessions)
+        && mean_step_error(&fitted, sessions) < mean_step_error(start, sessions)
     {
         fitted
     } else {
@@ -461,7 +489,8 @@ fn chance_and_sky(r: &RainParams, point: Option<&ForecastPoint>) -> (f64, u8) {
 
 /// Walks `log`'s rain path under `r`'s lead, calling `visit(level, to, point, seconds)` with each
 /// stretch of constant level and forecast point in force (`to` is `None`), and with each move
-/// (`to` is the new level, `seconds` 0)
+/// (`to` is the new level, `seconds` 0). A log without a forecast (a test day, or one never read)
+/// is skipped: its rain can't be tied to a chance.
 fn walk_rain(
     r: &RainParams,
     log: &SessionLog,
@@ -471,27 +500,31 @@ fn walk_rain(
         return;
     };
     let forecast = log.forecast();
+    if forecast.points.is_empty() {
+        return;
+    }
     let lead = lead_s(r, forecast.length_s);
-    let (mut level, mut t) = (first, start);
+    // On the forecast's clock throughout, which the boundaries are on: converting each piece's end
+    // back to session time can round it below the boundary, which then comes round forever
+    let to_clock = |t: f64| t - log.clock_start_s;
+    let (mut level, mut clock) = (first, to_clock(start));
     let ends = moves
         .iter()
-        .map(|&(at, _, to)| (at.min(log.end_s), Some(to)))
-        .chain([(log.end_s, None)]);
+        .map(|&(at, _, to)| (to_clock(at.min(log.end_s)), Some(to)))
+        .chain([(to_clock(log.end_s), None)]);
     for (until, to) in ends {
-        while t < until {
-            let clock = t - log.clock_start_s;
-            let piece_end = (next_boundary(&forecast, lead, clock) + log.clock_start_s).min(until);
+        while clock < until {
+            let piece_end = next_boundary(&forecast, lead, clock).min(until);
             visit(
                 level,
                 None,
                 stretch_led(&forecast, lead, clock),
-                piece_end - t,
+                piece_end - clock,
             );
-            t = piece_end;
+            clock = piece_end;
         }
         if let Some(to) = to {
-            let point = stretch_led(&forecast, lead, until - log.clock_start_s);
-            visit(level, Some(to), point, 0.0);
+            visit(level, Some(to), stretch_led(&forecast, lead, until), 0.0);
             level = to;
         }
     }
@@ -747,12 +780,14 @@ fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
 // Spread, refit and the gate
 
 /// The log-sd behind a set of held-out log multipliers: their root mean square around 0 (a
-/// multiplier of 1), within the bounds. With too few, `current`'s, within the bounds.
-fn log_sd(logs: &[f64], current: f64) -> f64 {
+/// multiplier of 1), less `noise`, the variance they'd have from chance alone, within the bounds.
+/// With too few, `current`'s, within the bounds.
+fn log_sd(logs: &[f64], noise: f64, current: f64) -> f64 {
     let sd = if logs.len() < MIN_SPREAD_SESSIONS {
         current
     } else {
-        (logs.iter().map(|x| x * x).sum::<f64>() / logs.len() as f64).sqrt()
+        let variance = logs.iter().map(|x| x * x).sum::<f64>() / logs.len() as f64;
+        (variance - noise).max(0.0).sqrt()
     };
     if sd.is_finite() {
         sd.clamp(MIN_LOG_SD, MAX_LOG_SD)
@@ -761,30 +796,42 @@ fn log_sd(logs: &[f64], current: f64) -> f64 {
     }
 }
 
+/// The water numbers fitted from `start` on every session but the `held`th, in at most
+/// [`HELD_OUT_EVALS`] evaluations
+fn held_out_water(start: &WaterParams, sessions: &[WaterSession], held: usize) -> WaterParams {
+    let others: Vec<WaterSession> = sessions
+        .iter()
+        .enumerate()
+        .filter(|&(j, _)| j != held)
+        .map(|(_, s)| s.clone())
+        .collect();
+    fit_water_sessions(start, &others, HELD_OUT_EVALS)
+}
+
 /// Leave-one-session-out: per held-out session, the multiplier that best explains its step / rain
 /// times under the fit without it; the spread is the sd of their logs. Inflow is measured on
-/// sessions that got wetter, drying on those that dried, rain on those whose rain moved.
-pub fn fit_spread(m: &Fitted, logs: &[&SessionLog]) -> Spread {
+/// sessions that got wetter, drying on those that dried, rain on those whose rain moved. The
+/// held-out water fits start from `start`, the numbers before this refit: started from `m`'s,
+/// fitted with the held-out session, they'd explain it too well and narrow the spread.
+pub fn fit_spread(m: &Fitted, start: &WaterParams, logs: &[&SessionLog]) -> Spread {
     let water_logs: Vec<&SessionLog> = logs
         .iter()
         .copied()
-        .filter(|l| l.raining.is_some())
+        .filter(|log| teaches_water(log))
+        .collect();
+    let sessions: Vec<WaterSession> = water_logs
+        .iter()
+        .filter_map(|log| water_session(log))
         .collect();
     let (mut inflow, mut drying) = (Vec::new(), Vec::new());
     for (i, held) in water_logs.iter().enumerate() {
         let wetter = held.steps.windows(2).any(|pair| pair[1].1 > pair[0].1);
         let drier = held.steps.windows(2).any(|pair| pair[1].1 < pair[0].1);
-        let Some(session) = water_session(held).filter(|_| wetter || drier) else {
+        if !wetter && !drier {
             continue;
-        };
-        let others: Vec<&SessionLog> = water_logs
-            .iter()
-            .enumerate()
-            .filter(|&(j, _)| j != i)
-            .map(|(_, log)| *log)
-            .collect();
-        let w = fit_water(&m.water, &others);
-        let sessions = [session];
+        }
+        let w = held_out_water(start, &sessions, i);
+        let sessions = [sessions[i].clone()];
         // A light pull toward 1, so a multiplier the session can't tell stays there
         let cost = |x: &[f64]| {
             let (sum, points) = step_errors(&w, &sessions, x[0].exp(), x[1].exp());
@@ -807,7 +854,7 @@ pub fn fit_spread(m: &Fitted, logs: &[&SessionLog]) -> Spread {
             stats
         })
         .collect();
-    let mut rain = Vec::new();
+    let (mut rain, mut chance_variance) = (Vec::new(), 0.0);
     for (i, own) in per_log.iter().enumerate() {
         let moves = own.moves();
         if moves == 0.0 {
@@ -818,17 +865,20 @@ pub fn fit_spread(m: &Fitted, logs: &[&SessionLog]) -> Spread {
             others.merge(stats);
         }
         let rates = fit_rates(&m.rain, &others).0;
-        // The common multiplier's maximum likelihood: moves made over moves expected
+        // The common multiplier's maximum likelihood: moves made over moves expected. From a
+        // Poisson count alone its log varies by about 1 / moves, which isn't spread
         let multiplier = (moves / own.expected_moves(&rates)).ln();
         if multiplier.is_finite() {
             rain.push(multiplier);
+            chance_variance += 1.0 / moves;
         }
     }
+    let chance_variance = chance_variance / rain.len().max(1) as f64;
 
     Spread {
-        inflow_sd: log_sd(&inflow, m.spread.inflow_sd),
-        drying_sd: log_sd(&drying, m.spread.drying_sd),
-        rain_sd: log_sd(&rain, m.spread.rain_sd),
+        inflow_sd: log_sd(&inflow, 0.0, m.spread.inflow_sd),
+        drying_sd: log_sd(&drying, 0.0, m.spread.drying_sd),
+        rain_sd: log_sd(&rain, chance_variance, m.spread.rain_sd),
     }
 }
 
@@ -842,7 +892,7 @@ pub fn refit(current: &Fitted, history: &[SessionLog]) -> Fitted {
         track_c: fit_track_c(&current.track_c, &logs),
         fitted_on: history.len(),
     };
-    m.spread = fit_spread(&m, &logs);
+    m.spread = fit_spread(&m, &current.water, &logs);
     m
 }
 
@@ -873,13 +923,10 @@ pub fn accept(current: &Fitted, candidate: &Fitted, history: &[SessionLog]) -> b
     water_loss(&candidate.water, &reference) <= GATE * water_loss(&current.water, &reference)
 }
 
-fn had_weather(log: &SessionLog) -> bool {
-    log.levels.iter().any(|&(_, level)| level > 0) || log.steps.iter().any(|&(_, step)| step > 0)
-}
-
-/// The sessions a refit is judged on: the calibration sessions, unless at least three sessions
-/// with rain or wetness come from a build above the calibration build. Then they're those of the
-/// newest such build. A build that wasn't read never counts.
+/// The sessions a refit is judged on: the calibration sessions, unless at least three sessions the
+/// water fit [learns from](teaches_water) come from a build above the calibration build. Then
+/// they're those of the newest such build. A build that wasn't read never counts: nor does a
+/// session the water loss can't use, so the gate never compares nothing with nothing.
 pub fn reference_sessions(history: &[SessionLog]) -> Vec<&SessionLog> {
     let calibration_build = history
         .iter()
@@ -888,7 +935,7 @@ pub fn reference_sessions(history: &[SessionLog]) -> Vec<&SessionLog> {
         .max();
     let newer = |log: &&SessionLog| {
         !log.calibration
-            && had_weather(log)
+            && teaches_water(log)
             && log
                 .game_build
                 .is_some_and(|build| calibration_build.is_none_or(|cal| build > cal))
@@ -1172,13 +1219,16 @@ mod tests {
 
     #[test]
     fn spread_is_bounded() {
-        assert_eq!(log_sd(&[5.0, -6.0, 7.0], 0.5), MAX_LOG_SD);
-        assert_eq!(log_sd(&[0.0, 0.0, 0.0], 0.5), MIN_LOG_SD);
-        assert!((log_sd(&[0.3, -0.4, 0.5], 0.5) - (0.5f64 / 3.0).sqrt()).abs() < 1e-12);
+        assert_eq!(log_sd(&[5.0, -6.0, 7.0], 0.0, 0.5), MAX_LOG_SD);
+        assert_eq!(log_sd(&[0.0, 0.0, 0.0], 0.0, 0.5), MIN_LOG_SD);
+        assert!((log_sd(&[0.3, -0.4, 0.5], 0.0, 0.5) - (0.5f64 / 3.0).sqrt()).abs() < 1e-12);
         // Too few sessions, or a non-finite one: the current width, itself bounded
-        assert_eq!(log_sd(&[0.3, 0.4], 0.7), 0.7);
-        assert_eq!(log_sd(&[0.3, 0.4], 9.0), MAX_LOG_SD);
-        assert_eq!(log_sd(&[f64::INFINITY, 0.0, 0.0], 0.7), 0.7);
+        assert_eq!(log_sd(&[0.3, 0.4], 0.0, 0.7), 0.7);
+        assert_eq!(log_sd(&[0.3, 0.4], 0.0, 9.0), MAX_LOG_SD);
+        assert_eq!(log_sd(&[f64::INFINITY, 0.0, 0.0], 0.0, 0.7), 0.7);
+        // Chance's share of the variance isn't spread, down to the bound
+        assert!((log_sd(&[0.6, -0.6, 0.6], 0.2, 0.7) - 0.4).abs() < 1e-12);
+        assert_eq!(log_sd(&[0.5, -0.5, 0.5], 0.3, 0.7), MIN_LOG_SD);
     }
 
     #[test]
@@ -1231,6 +1281,10 @@ mod tests {
             assert!(is_finite(&m), "{history:?} gave {m:?}");
             assert_eq!(m.fitted_on, history.len());
             // A history without rain or wetness leaves the water and the levels alone
+            let had_weather = |log: &SessionLog| {
+                log.levels.iter().any(|&(_, level)| level > 0)
+                    || log.steps.iter().any(|&(_, step)| step > 0)
+            };
             if history.iter().all(|log| !had_weather(log)) {
                 assert_eq!(m.water, current.water);
                 assert_eq!(m.rain.sky_level, current.rain.sky_level);
@@ -1241,7 +1295,7 @@ mod tests {
         assert_eq!(
             refit(&current, &[]),
             Fitted {
-                spread: fit_spread(&current, &[]),
+                spread: fit_spread(&current, &current.water, &[]),
                 fitted_on: 0,
                 ..current.clone()
             }
@@ -1306,12 +1360,121 @@ mod tests {
         assert!(
             reference
                 .iter()
-                .all(|log| log.game_build == Some(14300) && had_weather(log))
+                .all(|log| log.game_build == Some(14300) && teaches_water(log))
         );
         // An older build than the calibration one never does
         let mut older = vec![wet_log(Some(14200), true)];
         older.extend((0..3).map(|_| wet_log(Some(14100), false)));
         assert!(reference_sessions(&older).iter().all(|log| log.calibration));
+    }
+
+    #[test]
+    fn references_are_sessions_the_water_fit_can_use() {
+        // Three wet sessions from a newer build, none with `raining`: the gate would compare an
+        // error of 0 with 0, so the calibration sessions stay the reference
+        let mut history = vec![wet_log(Some(14200), true), wet_log(Some(14200), true)];
+        for _ in 0..3 {
+            let mut log = wet_log(Some(14300), false);
+            log.raining = None;
+            history.push(log);
+        }
+        assert!(
+            reference_sessions(&history)
+                .iter()
+                .all(|log| log.calibration)
+        );
+        let current = fitted();
+        let mut worse = current.clone();
+        worse.water.b *= 3.0;
+        assert!(!accept(&current, &worse, &history));
+    }
+
+    #[test]
+    fn dry_sessions_are_left_out_of_the_water_fit() {
+        // Dry throughout under a wet forecast: no step error whatever the numbers
+        assert!(water_session(&dry_log(0.5)).is_none());
+        assert!(water_session(&wet_log(None, false)).is_some());
+        // Wet at the start, or rain that never wet the track, still teach it
+        let mut wet_start = dry_log(0.0);
+        wet_start.wet_start = Some(40.0);
+        assert!(water_session(&wet_start).is_some());
+        let mut light = dry_log(0.5);
+        light.raining = Some(vec![(0.0, 0.0), (100.0, 0.01)]);
+        assert!(water_session(&light).is_some());
+    }
+
+    #[test]
+    fn a_session_found_wet_starts_in_its_step_s_band() {
+        // Wet when Bono first reads it, with no wet start setting: it starts at step 3, not dry
+        let w = water();
+        let mut log = dry_log(0.0);
+        log.steps = vec![(0.0, 3), (900.0, 2)];
+        let s = water_session(&log).unwrap();
+        // With drying off it stays there (the tracker starts W at the bottom of the band)
+        let mut steps = Vec::new();
+        simulate(&w, &s, 1.0, 0.0, |_, step| steps.push(step));
+        assert!(steps.iter().all(|&step| step == 3), "{:?}", &steps[..5]);
+    }
+
+    #[test]
+    fn a_race_s_rain_walk_reaches_its_end() {
+        // Run 03r's race, whose forecast boundaries, moved to session time and back, round to
+        // just under themselves
+        let mut log = dry_log(0.5);
+        log.session_type = "race".into();
+        (log.clock_start_s, log.length_s, log.end_s) =
+            (70.60000000000001, 899.9625244140625, 993.0);
+        log.levels = vec![(0.0, 0), (368.4, 1), (892.2, 0)];
+        let r = RainParams {
+            lead_fraction: 0.225,
+            lead_cap_s: 900.0,
+            ..rain()
+        };
+        let (done, walked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut seconds, mut moves) = (0.0, 0);
+            walk_rain(&r, &log, |_, to, _, s| {
+                seconds += s;
+                moves += usize::from(to.is_some());
+            });
+            done.send((seconds, moves)).unwrap();
+        });
+        let (seconds, moves) = walked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk ends");
+        assert!((seconds - 993.0).abs() < 1e-9, "{seconds}");
+        assert_eq!(moves, 2);
+    }
+
+    #[test]
+    fn a_log_without_a_forecast_teaches_no_rain() {
+        // A test day: rain came and went, but under no forecast
+        let mut log = dry_log(0.0);
+        log.forecast.clear();
+        log.levels = vec![(0.0, 0), (300.0, 1), (900.0, 0)];
+        let mut stats = RainStats::default();
+        rain_stats(&rain(), &log, &mut stats);
+        assert!(stats.entries.is_empty(), "{stats:?}");
+        let fit = fit_rain(&rain(), &[&log]);
+        assert_eq!((fit.on, fit.off), (rain().on, rain().off));
+    }
+
+    #[test]
+    fn rain_spread_isn_t_chance() {
+        // Sessions whose rain follows the rates exactly, each with a handful of moves: what's
+        // left of their multipliers' spread after chance is next to nothing
+        let r = rain();
+        let mut rng = StdRng::seed_from_u64(11);
+        let logs: Vec<SessionLog> = (0..60)
+            .map(|_| rain_log(&r, 0.5, 1800.0, &mut rng))
+            .collect();
+        let logs: Vec<&SessionLog> = logs.iter().collect();
+        let m = Fitted {
+            rain: r,
+            ..fitted()
+        };
+        let spread = fit_spread(&m, &m.water, &logs);
+        assert!(spread.rain_sd < 0.25, "{spread:?}");
     }
 
     #[test]
