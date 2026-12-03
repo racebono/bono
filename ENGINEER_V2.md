@@ -243,7 +243,7 @@ The parent brainstorm: [Race engineer alternative designs](t3-thread://v2/b7076a
 - Weather model:
   [Engineer v2: weather model](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:9fbc682cac40e1d062532896f5f4202563919431b87eaaa07f170e05388b8f0f)
 - Race estimators:
-  [Engineer v2: race estimators](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:7befe4b751b2a2bb1225aaa2c5b5d38cf04902acf4c38d3d35dbb6dd8f4d90bc)
+  [Race Estimators: Online Rival Data](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/131eb7a9-0a1d-43d3-90d3-864b1a3c2f8a)
 - Strategy search:
   [Race Strategy Optimization via MCTS](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/725c1760-6e9b-43e0-b29b-17b0fbeb9582)
 - Analyst and brief:
