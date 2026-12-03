@@ -145,6 +145,22 @@ pub(crate) mod test_model {
         }
     }
 
+    /// The same chance and sky at the five points LMU gives, with 20 °C air at 55% humidity
+    pub fn flat_forecast(chance: f64, sky: i64, length_s: f64) -> Forecast {
+        Forecast {
+            length_s,
+            points: [0.0, 0.25, 0.5, 0.75, 1.0]
+                .map(|fraction| ForecastPoint {
+                    fraction,
+                    sky,
+                    rain_chance: chance,
+                    air_c: 20.0,
+                    humidity: 0.55,
+                })
+                .to_vec(),
+        }
+    }
+
     /// The rates fitted in `rain_model.py`'s capped-lead fit, with the seed sky levels
     pub fn rain() -> RainParams {
         RainParams {
