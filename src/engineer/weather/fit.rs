@@ -1497,4 +1497,200 @@ mod tests {
             assert!((w.down[i] - back.down[i]).abs() < 1e-9);
         }
     }
+
+    #[test]
+    fn shipped_files_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::engineer::weather::history::load_history(dir.path());
+        assert!(history.iter().filter(|log| log.calibration).count() >= 36);
+        let shipped = crate::engineer::weather::history::load_fitted(dir.path());
+        assert_eq!(shipped, crate::engineer::weather::history::shipped_fitted());
+        assert!(is_finite(&shipped));
+        assert_eq!(shipped.fitted_on, history.len());
+        // The calibration sessions are their own reference
+        assert_eq!(reference_sessions(&history).len(), history.len());
+    }
+
+    /// The time the step first moves from `step` at grid index `from`, starting from `water`,
+    /// with the session's inputs (held past its end, up to an hour), inflow × `fi`, drying × `fd`
+    fn next_change(
+        w: &WaterParams,
+        s: &WaterSession,
+        from: usize,
+        (water, step): (f64, u8),
+        (fi, fd): (f64, f64),
+    ) -> f64 {
+        const HORIZON_S: f64 = 3600.0;
+        let filled = WaterParams {
+            c: w.c * fi,
+            ..w.clone()
+        };
+        let last = s.observed.len() - 1;
+        let mut water = water;
+        let steps = last - from + 1 + (HORIZON_S / DT) as usize;
+        for k in 0..steps {
+            let i = (from + k).min(last);
+            let drying = drying_rate(w, s.track_c[i], s.dew_c[i]) * fd;
+            water = water_after(&filled, water, s.raining[i], drying, DT);
+            if step_after(w, step, water) != step {
+                return (from + k + 1) as f64 * DT;
+            }
+        }
+        (last as f64 * DT) + HORIZON_S
+    }
+
+    /// A held-out session's next-step predictions under `w`, as `r24_loo.py`: from its start
+    /// when its water is known, and from each reported change with W pinned at the threshold
+    /// crossed, the predicted time of the next change. Each as (predicted at multipliers 1, 10%
+    /// and 90% over `spread`'s multipliers, actual), times from the session's start.
+    fn next_step_predictions(
+        w: &WaterParams,
+        spread: &Spread,
+        log: &SessionLog,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        let Some(s) = water_session(log) else {
+            return Vec::new();
+        };
+        let changes: Vec<usize> = (1..s.observed.len())
+            .filter(|&i| s.observed[i] != s.observed[i - 1])
+            .collect();
+        let mut starts = Vec::new();
+        if !log.wet_start.is_some_and(|wet| wet > 0.0) && !log.raining_at_load() {
+            starts.push((0, 0.0, 0));
+        }
+        for &i in &changes {
+            let (new, old) = (s.observed[i], s.observed[i - 1]);
+            let water = if new > old {
+                w.up[usize::from(new) - 1]
+            } else {
+                w.down[usize::from(new)]
+            };
+            starts.push((i, water, new));
+        }
+        // The band over a grid of multipliers at −2..2 sd, weighted as the lognormal
+        let grid: Vec<(f64, f64)> = (-8..=8)
+            .map(|k| {
+                (
+                    f64::from(k) / 4.0,
+                    (-(f64::from(k) / 4.0).powi(2) / 2.0).exp(),
+                )
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for (from, water, step) in starts {
+            let Some(&next) = changes.iter().find(|&&j| j > from) else {
+                continue;
+            };
+            let base = next_change(w, &s, from, (water, step), (1.0, 1.0));
+            let mut band = Vec::new();
+            for &(zi, wi) in &grid {
+                for &(zd, wd) in &grid {
+                    let mult = ((zi * spread.inflow_sd).exp(), (zd * spread.drying_sd).exp());
+                    band.push((next_change(w, &s, from, (water, step), mult), wi * wd));
+                }
+            }
+            band.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let total: f64 = band.iter().map(|b| b.1).sum();
+            let quantile = |q: f64| {
+                let mut sum = 0.0;
+                band.iter()
+                    .find(|b| {
+                        sum += b.1;
+                        sum >= q * total
+                    })
+                    .map_or(f64::INFINITY, |b| b.0)
+            };
+            rows.push((base, quantile(0.1), quantile(0.9), next as f64 * DT));
+        }
+        rows
+    }
+
+    #[test]
+    #[ignore = "refits on the shipped history for minutes: run by hand, then commit what it writes"]
+    fn writes_shipped_fitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::engineer::weather::history::load_history(dir.path());
+        assert_eq!(history.len(), 36);
+        let start = fitted();
+        let started = std::time::Instant::now();
+        let m = refit(&start, &history);
+        let refit_s = started.elapsed().as_secs_f64();
+        println!("refit in {refit_s:.1} s: {m:#?}");
+        // The rain rates' move, and what it does to rain starting under a 0% forecast
+        for (name, r) in [("before", &start.rain), ("after", &m.rain)] {
+            println!(
+                "{name}: on {:?} off {:?} up {:?} back {:?} down {:?} lead ({}, {}) skies {:?}; \
+                 under 0%, rain starts at {:.2e}/s (a mean wait of {:.0} h)",
+                r.on,
+                r.off,
+                r.up,
+                r.back,
+                r.down,
+                r.lead_fraction,
+                r.lead_cap_s,
+                r.sky_level,
+                r.on.rate(0.0),
+                1.0 / r.on.rate(0.0) / 3600.0
+            );
+        }
+
+        // Leave one session out, each fit started from the numbers before the refit: next-step
+        // error and the band's coverage
+        let water_logs: Vec<&SessionLog> = history.iter().filter(|l| teaches_water(l)).collect();
+        let sessions: Vec<WaterSession> = water_logs
+            .iter()
+            .filter_map(|log| water_session(log))
+            .collect();
+        // Rows at the refit's spread, then at the one before it
+        let (mut rows, mut rows_before) = (Vec::new(), Vec::new());
+        for (i, held) in water_logs.iter().enumerate() {
+            let w = held_out_water(&start.water, &sessions, i);
+            let held_rows = next_step_predictions(&w, &m.spread, held);
+            let mae = held_rows.iter().map(|r| (r.0 - r.3).abs()).sum::<f64>()
+                / held_rows.len().max(1) as f64;
+            println!(
+                "held out session {i:2}: {} predictions, MAE {mae:4.0} s, D {:.2}",
+                held_rows.len(),
+                w.dew_d
+            );
+            rows.extend(held_rows);
+            rows_before.extend(next_step_predictions(&w, &start.spread, held));
+        }
+        let n = rows.len() as f64;
+        let mae = rows.iter().map(|r| (r.0 - r.3).abs()).sum::<f64>() / n;
+        for (name, rows, spread) in [
+            ("refit's", &rows, &m.spread),
+            ("previous", &rows_before, &start.spread),
+        ] {
+            let inside = rows.iter().filter(|r| r.1 <= r.3 && r.3 <= r.2).count() as f64 / n;
+            let early = rows.iter().filter(|r| r.3 < r.1).count() as f64 / n;
+            println!(
+                "leave-one-out at the {name} spread ({:.2}, {:.2}): {} predictions, next-step MAE \
+                 {mae:.0} s, inside 10-90% {inside:.2}, under 10% {early:.2}",
+                spread.inflow_sd,
+                spread.drying_sd,
+                rows.len(),
+            );
+        }
+
+        // What the refit's time goes on: the water fit grows with the sessions' length, the
+        // spread's held-out fits with its square
+        let logs: Vec<&SessionLog> = history.iter().collect();
+        let timed = std::time::Instant::now();
+        fit_water(&start.water, &logs);
+        let water_s = timed.elapsed().as_secs_f64();
+        let timed = std::time::Instant::now();
+        fit_spread(&m, &start.water, &logs);
+        println!(
+            "water fit {water_s:.1} s, spread {:.1} s, over {} wet sessions",
+            timed.elapsed().as_secs_f64(),
+            sessions.len()
+        );
+        assert!(mae <= 130.0, "next-step MAE {mae:.0} s");
+        assert!((0.5..=3.0).contains(&m.water.dew_d), "D {}", m.water.dew_d);
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/engineer/weather/shipped_fitted.json");
+        std::fs::write(path, serde_json::to_string_pretty(&m).unwrap() + "\n").unwrap();
+    }
 }
