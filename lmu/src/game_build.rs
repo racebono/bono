@@ -15,9 +15,12 @@ struct SharedMemoryGeneric {
 }
 
 /// The build, or `None` if the mapping can't be read (the game isn't running, or predates it) or
-/// holds no build. It's mapped read-only, copied and closed again: a few system calls that don't
-/// wait on the game, so it can run on the game's thread. The build doesn't change while the game
-/// runs, so it's read without the SDK's lock: a 32-bit value, aligned, so never half-written.
+/// holds no build. It's mapped read-only, read and closed again: a few system calls that don't
+/// wait on the game, so it can run on the game's thread.
+///
+/// It's read without the SDK's lock. The plugin is called from the process that may hold it, so
+/// taking it could wait forever (inferred, not documented). Reading without it, the worst is a
+/// value being written, which `game_version` rejects unless it looks like a build.
 pub fn read() -> Option<i64> {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
@@ -29,25 +32,37 @@ pub fn read() -> Option<i64> {
     if handle.is_null() {
         return None;
     }
-    let mut copy = [0u8; size_of::<SharedMemoryGeneric>()];
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, copy.len()) };
-    let mapped = !view.Value.is_null();
-    if mapped {
-        unsafe {
-            std::ptr::copy_nonoverlapping(view.Value.cast::<u8>(), copy.as_mut_ptr(), copy.len());
-            UnmapViewOfFile(view);
-        }
-    }
+    // A view larger than the mapping fails, so the field is inside it when the view is there
+    let view = unsafe {
+        MapViewOfFile(
+            handle,
+            FILE_MAP_READ,
+            0,
+            0,
+            size_of::<SharedMemoryGeneric>(),
+        )
+    };
+    let raw = (!view.Value.is_null()).then(|| unsafe {
+        // The view starts on a page, so the field is aligned. Volatile: another process writes it
+        let field = view
+            .Value
+            .cast::<u8>()
+            .add(offset_of!(SharedMemoryGeneric, game_version))
+            .cast::<i32>();
+        let raw = field.read_volatile();
+        UnmapViewOfFile(view);
+        raw
+    });
     unsafe { CloseHandle(handle) };
-    mapped.then(|| game_version(&copy)).flatten()
+    raw.and_then(game_version)
 }
 
-/// The build in the start of the mapping: `None` if it's too short, or holds no build (≤ 0).
-fn game_version(bytes: &[u8]) -> Option<i64> {
-    let offset = offset_of!(SharedMemoryGeneric, game_version);
-    let field = bytes.get(offset..offset + size_of::<i32>())?;
-    let version = i32::from_le_bytes(field.try_into().ok()?);
-    (version > 0).then_some(i64::from(version))
+/// The build in `gameVersion`, or `None` if it doesn't look like one. 1.4200 reads 14200, so
+/// anything under 1000 isn't a build: unwritten (0), or another field read through a layout that
+/// changed in a newer game (the events before it hold small codes). A sanity floor, not a
+/// documented range.
+fn game_version(raw: i32) -> Option<i64> {
+    (raw >= 1000).then_some(i64::from(raw))
 }
 
 #[cfg(test)]
@@ -55,18 +70,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_game_version_from_the_generic_block() {
-        let mut block = vec![0u8; size_of::<SharedMemoryGeneric>()];
-        let offset = offset_of!(SharedMemoryGeneric, game_version);
-        block[offset..offset + 4].copy_from_slice(&14200i32.to_le_bytes());
-        assert_eq!(game_version(&block), Some(14200));
-        assert_eq!(game_version(&[]), None);
-        assert_eq!(game_version(&block[..offset + 3]), None);
-
-        // Not written yet, or not a build
-        for version in [0i32, -1] {
-            block[offset..offset + 4].copy_from_slice(&version.to_le_bytes());
-            assert_eq!(game_version(&block), None, "{version}");
+    fn only_a_plausible_build_is_read() {
+        assert_eq!(game_version(14200), Some(14200));
+        // Not written yet, or an event code read through a changed layout
+        for raw in [0, -1, 10, 999] {
+            assert_eq!(game_version(raw), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn game_version_follows_the_events() {
+        assert_eq!(offset_of!(SharedMemoryGeneric, game_version), 64);
     }
 }

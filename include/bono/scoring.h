@@ -41,7 +41,7 @@
     X(boolean, fixed_setup, true)                                                                         \
     X(i64, game_build, true)                 /* the simulator's build, e.g. 14200; NULL if unread */      \
     X(f64, rain, true)                       /* 0-1 */                                                    \
-    X(f64, raining, true)                    /* 0-1, LMU's web API's continuous rain; NULL when it didn't answer */ \
+    X(f64, raining, true)                    /* 0-1.5, LMU's web API's continuous rain; NULL when it didn't answer */ \
     X(f64, cloud_darkness, true)             /* 0-1 */                                                    \
     X(i64, cloud_coverage, true)             /* as reported by the simulator */                           \
     X(f64, ambient_temperature, true)                                                                     \

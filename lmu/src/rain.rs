@@ -1,7 +1,9 @@
 //! LMU's continuous rain, from its local web API: `raining` in `/rest/watch/sessionInfo`. The
 //! plugin interface's rain only takes six levels, read off this smooth amount, and the engineer's
 //! weather model fills the track's water with the amount itself. A thread of its own asks every
-//! 2 s, so the game's threads never wait on the web API: they only take the last answer.
+//! 2 s, so the game's threads never wait on the web API: they only take the last answer. It asks
+//! only while the game sends scoring (a session is on), not at the menus or while a track loads,
+//! so the game is asked no more than the rain is needed.
 //!
 //! The endpoint is undocumented, and doesn't always answer: not at all for minutes while a track
 //! loads, an empty body at the menus, a frozen value while paused. An answer older than `STALE`
@@ -33,6 +35,8 @@ struct State {
     answer: Option<(f64, Instant)>,
     /// Bumped by `clear`, so an answer asked for before it is dropped
     generation: u64,
+    /// When the game last sent scoring: the web API is asked only within `STALE` of it
+    scoring: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -84,7 +88,11 @@ impl RainReading {
     }
 
     fn fill_at(&self, session: &mut bono_session_info, now: Instant) {
-        let answer = lock(&self.shared.state).answer;
+        let answer = {
+            let mut state = lock(&self.shared.state);
+            state.scoring = Some(now);
+            state.answer
+        };
         session.raining = answer
             .filter(|(_, at)| now.saturating_duration_since(*at) < STALE)
             .map(|(raining, _)| raining)
@@ -122,6 +130,10 @@ impl Shared {
                 .0;
             if self.stop.load(Ordering::Relaxed) {
                 return;
+            }
+            let session_on = state.scoring.is_some_and(|at| at.elapsed() < STALE);
+            if !session_on {
+                continue;
             }
 
             // Asked without the lock: the game's threads never wait for the answer
@@ -232,6 +244,18 @@ mod tests {
     }
 
     #[test]
+    fn asks_only_while_scoring_arrives() {
+        let (asked_tx, asked) = mpsc::channel();
+        let reading = RainReading::with(Duration::from_millis(1), move || {
+            let _ = asked_tx.send(());
+            Some(0.2)
+        });
+        assert!(asked.recv_timeout(Duration::from_millis(100)).is_err());
+        raining(&reading);
+        asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
     fn an_answer_asked_for_before_clearing_is_dropped() {
         let (asked_tx, asked) = mpsc::channel();
         let (answer, answer_rx) = mpsc::channel::<Option<f64>>();
@@ -243,6 +267,8 @@ mod tests {
                 .ok()
                 .flatten()
         });
+        // A session is on
+        raining(&reading);
         asked.recv_timeout(Duration::from_secs(5)).unwrap();
         reading.clear();
         answer.send(Some(0.3)).unwrap();

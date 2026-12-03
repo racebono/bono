@@ -224,7 +224,12 @@ fn parse(info: &str, settings: &str, session_time: f64) -> Option<Event> {
             wet_start("qual1_realroad_wet"),
         ),
         ("wet_start", Some("race"), wet_start("race_realroad_wet")),
-        ("timescaled_weather", None, text("timescaled_weather")),
+        // Its number, 0 off and 1 on: unlike its text, it doesn't depend on the game's language
+        (
+            "timescaled_weather",
+            None,
+            number("timescaled_weather").map(|on| on.to_string()),
+        ),
     ];
     let rules = rules
         .into_iter()
@@ -379,7 +384,7 @@ mod tests {
             Some("default")
         );
         assert_eq!(rule(&event, "wet_start", Some("race")), Some("default"));
-        assert_eq!(rule(&event, "timescaled_weather", None), Some("On"));
+        assert_eq!(rule(&event, "timescaled_weather", None), Some("1"));
 
         // A value whose meaning isn't known isn't recorded
         let settings = offline_with(&[("SESSSET_pract1_realroad_wet", (-2).into())]);

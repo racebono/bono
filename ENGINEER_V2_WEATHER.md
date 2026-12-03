@@ -398,8 +398,8 @@ else, the weather simply carries on from what is actually on the track.
   - moderate 0.30;
   - heavy 0.50;
   - storm 1.00.
-- **Reading `raining` live.** The `lmu` crate polls `/rest/watch/sessionInfo` every 2 s, on the
-  thread that already polls the web API. The recorder stores `raining` beside the plugin's rain.
+- **Reading `raining` live.** The `lmu` crate polls `/rest/watch/sessionInfo` every 2 s, on a
+  thread of its own, and only while the game sends scoring. The recorder stores `raining` beside the plugin's rain.
   - The endpoint is undocumented, so our own code handles every case:
     - while a track loads, no answer for 1–4 minutes;
     - at the menus, an empty body;
