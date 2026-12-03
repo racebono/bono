@@ -226,6 +226,15 @@ rain:
   1.24–1.36 °C across the held-out fits.
 - **The fits stall easily.** Started from default values, they settle in poor optima, which is
   how k first came out at 0.0065. Started from a good solution, they don't.
+- **The first numbers shipped sat in a poor optimum too.** They put the first wetting of a dry
+  track 82–306 s late in all 8 sessions where rain began on a dry track, and every 1→2 rise
+  about 48 s early to make up for it. The first threshold fixes W's scale, so lowering it means
+  the inflow and every other threshold moving up together, by about 3.5. Neither fit makes that
+  joint move from the old numbers. Started on that path, the held-out next-step error falls from
+  104 s to 93 s and the first wettings land within seconds. Drying is unchanged, and one long
+  practice that reached full wetness got worse (362 s to 461 s over its 7 step times). Terms for
+  slower drying in rain, an inflow floor at onset, and rain read ahead of `raining` were tested
+  held out and added nothing (`D:\LMUData\weather\fit\first_wetting\`).
 
 ## Goals
 
@@ -303,7 +312,8 @@ the forecast gives the clock that a memoryless rain model lacks.
 - **The amount of water W** on the track changes as `dW/dt = inflow(r) − b · W`, where r is the
   continuous rain amount (`raining`).
 - **Inflow:** `inflow = c · r^p`, zero when dry. Two numbers, so a rain amount with few examples,
-  such as heavy rain, borrows from the others. Today c ≈ 0.064 and p ≈ 0.85.
+  such as heavy rain, borrows from the others. Today c ≈ 0.22 and p ≈ 0.85, with the first
+  rising threshold at 1 and the next at about 6.6.
 - **Drying:** proportional to W and to the track temperature in °C, slowing as the track nears
   the air's dew point:
   `drying = b · (T / 35 °C) · (1 − e^(−max(T − Td, 0) / D)) · W`.
@@ -453,12 +463,15 @@ The weather model is a generator, not a fixed list.
     each session, the refit scores its step times under a fit that left that session out. The
     width that best explains those held-out step times is the one used. The in-sample residuals
     of the full fit would give too narrow a spread.
-  - **Today's estimate:** about 0.5 in log for inflow and 0.7 for drying. With that width, 78%
-    of held-out step times fell inside the 10–90% band (ideal 80%) and 12% fell below the 10%
-    quantile (ideal 10%). The width is inflated by heavy rain, which only two sessions show, so
-    it should shrink as history grows.
-  - **Rain gets one multiplier too, on all its rates,** measured the same way. Today it's about
-    0.75 in log. Held out, it brings the share of rain changes inside the band from 0.63 to 0.73.
+  - **How the width is read off:** for each held-out step time, the multiplier that would have
+    predicted it exactly; the width is the one whose 10–90% band holds 80% of them.
+  - **Today's estimate:** 0.10 in log for inflow (the floor) and 0.21 for drying. With those
+    widths, 79% of held-out step times fall inside the 10–90% band (ideal 80%) and 12% before
+    the 10% quantile (ideal 10%). The first estimate, 0.5 and 0.7, was measured per session on
+    the old numbers and held 99% of them: too wide.
+  - **Rain gets one multiplier too, on all its rates.** Today it's about 0.55 in log, with 82% of
+    held-out rain changes inside the band. Its width comes from each session's moves against the
+    moves expected, less the Poisson noise of a few moves.
     A per-scenario offset on the lead was tried and added almost nothing.
   - Re-estimating the widths means one extra fit per session in the history. It runs in the
     same background job after the session, so it never touches the live path.

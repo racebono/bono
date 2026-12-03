@@ -1899,7 +1899,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let history = crate::engineer::weather::history::load_history(dir.path());
         assert_eq!(history.len(), 36);
-        let start = fitted();
+        // Started on the path to the better optimum: the inflow and every threshold but the first
+        // (which fixes W's scale) scaled together by 3.5. Neither fit makes that joint move from
+        // the spec's numbers, which put the first wetting of a dry track ~2 min late
+        // (D:\LMUData\weather\fit\first_wetting\fw_thr.out)
+        let mut start = fitted();
+        let rescale = 3.5;
+        start.water.c *= rescale;
+        start.water.wet_start_scale *= rescale;
+        start.water.load_rain_water *= rescale;
+        for threshold in start.water.up[1..].iter_mut().chain(&mut start.water.down) {
+            *threshold *= rescale;
+        }
         let started = std::time::Instant::now();
         let m = refit(&start, &history);
         let refit_s = started.elapsed().as_secs_f64();
