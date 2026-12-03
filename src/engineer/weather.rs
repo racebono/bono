@@ -2,17 +2,16 @@
 //! LMU's wetness steps, rain as steps between the plugin's levels driven by the forecast, the
 //! scenarios the strategy search samples, and how surprising the live weather is.
 //!
-//! Plain Rust over data passed in: nothing here starts threads or keeps globals, and the only I/O
-//! is reading a finished session from the recording and the two files of `history`.
-
-// The derived thread and the strategy search will use the model; until they do, parts of it are
-// only called by tests, or not yet at all
-#![allow(dead_code)]
+//! Plain Rust over data passed in, keeping no globals. The only I/O is reading the session from the
+//! recording (`history`, `live`) and the two files of `history`, and the only thread is the
+//! learning job's (`learning`). The derived thread follows the session with `live`.
 
 use serde::{Deserialize, Serialize};
 
 pub mod fit;
 pub mod history;
+pub mod learning;
+pub mod live;
 pub mod rain;
 pub mod scenario;
 pub mod surprise;

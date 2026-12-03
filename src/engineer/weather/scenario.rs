@@ -112,6 +112,7 @@ pub fn predicted_track_c(fit: &TrackTempFit, air_c: f64, sky: i64, night: bool) 
 
 /// A session that hasn't started: dry track (water 0, step 0), rain level drawn from the first
 /// stretch's chance and sky level, track temperature from [`predicted_track_c`] at the first point.
+#[cfg_attr(not(test), allow(dead_code))] // called by the strategy search, still to be built
 pub fn before_session(
     m: &Fitted,
     f: &Forecast,

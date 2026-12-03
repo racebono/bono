@@ -5,7 +5,10 @@
 //! description.
 
 use crate::{
-    engineer::pit,
+    engineer::{
+        pit,
+        weather::{learning::Learning, live::WeatherNow},
+    },
     provider::ToolHandler,
     sim::pit::PitMenu,
     sqlite::pool::Pool,
@@ -127,6 +130,23 @@ struct Inner {
     shared: Arc<Shared>,
     /// Asks the thread keeping the derived tables, which ends with this
     data: mpsc::Sender<derived::Request>,
+    data_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Inner {
+    /// Ends the data thread and waits for it: as it ends, it hands the session's weather log to the
+    /// learning job, which Bono quitting right after mustn't cut short. That's its current job
+    /// (one nobody waits for stops early) and reading the session's rows once. Never on the UI
+    /// thread: the tool's last reference closes its pool's connections, which waits too.
+    fn drop(&mut self) {
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.data, closed));
+        if let Some(thread) = self.data_thread.take()
+            && thread.join().is_err()
+        {
+            log::warn!("The engineer's data thread panicked");
+        }
+    }
 }
 
 /// What `quick` and the thread keeping the derived tables have in common.
@@ -142,24 +162,54 @@ struct Shared {
     read: AtomicU64,
     /// The conditions the data thread checks with every snapshot. Locked only to copy or swap.
     conditions: Mutex<Vec<(ConditionId, String)>>,
+    /// The live weather the data thread follows, none until it follows the water. Locked only to
+    /// copy it or put a new one in.
+    weather: Mutex<Option<WeatherNow>>,
+    /// Where the weather model learns from the recording's finished sessions, and the numbers it
+    /// loads at each session's start; none: the shipped numbers, and nothing learned
+    learning: Option<Learning>,
 }
 
 impl Engineer {
     pub const NAME: &'static str = "engineer";
 
     pub fn new(db: Pool) -> Self {
+        Self::start(db, None)
+    }
+
+    /// The tool, with the weather model learning from the recording's finished sessions. Given
+    /// here, not later: the data thread starts following the recording at once.
+    pub fn with_learning(db: Pool, learning: Learning) -> Self {
+        Self::start(db, Some(learning))
+    }
+
+    fn start(db: Pool, learning: Option<Learning>) -> Self {
         let shared = Arc::new(Shared {
             path: db.database().path().to_owned(),
             calibration: Mutex::new(None),
             progress: Mutex::new(None),
             read: AtomicU64::new(0),
             conditions: Mutex::new(Vec::new()),
+            weather: Mutex::new(None),
+            learning,
         });
-        let data = derived::spawn(shared.clone());
+        let (data, data_thread) = derived::spawn(shared.clone());
         Self {
-            inner: Arc::new(Inner { db, shared, data }),
+            inner: Arc::new(Inner {
+                db,
+                shared,
+                data,
+                data_thread,
+            }),
             sim: None,
         }
+    }
+
+    /// The live weather, for the strategy search and proactive calls: none until the water is
+    /// followed
+    #[cfg_attr(not(test), allow(dead_code))] // read by the strategy search, still to be built
+    pub fn weather(&self) -> Option<WeatherNow> {
+        lock(&self.inner.shared.weather).clone()
     }
 
     /// Scopes on-demand raw-table schema output to `sim` (e.g. `"lmu"`, `"iracing"`, `"rrre"`).
@@ -4450,7 +4500,7 @@ mod tests {
 
     /// `race()` with the session's (rain, wetness) at a time (None: not reported), and each car's
     /// compound on a lap.
-    fn race_with(
+    pub(super) fn race_with(
         weather: fn(f64) -> Option<(f64, f64)>,
         compound: fn(i64, i64) -> &'static str,
     ) -> (tempfile::TempDir, Engineer) {
@@ -4627,13 +4677,17 @@ mod tests {
 
     /// The tool, on the recording in `dir`.
     pub(super) fn reopen(dir: &tempfile::TempDir) -> Engineer {
+        Engineer::new(pool(dir))
+    }
+
+    /// Connections to the recording in `dir`.
+    pub(super) fn pool(dir: &tempfile::TempDir) -> Pool {
         let two = NonZeroUsize::new(2).unwrap();
-        let pool = Pool::new(
+        Pool::new(
             Database::read_only(Arc::new(dir.path().join(DATABASE))),
             two,
             two,
-        );
-        Engineer::new(pool)
+        )
     }
 
     /// One setting's row in the recording's `setup` table: its name and value (None: gone).
@@ -4988,6 +5042,7 @@ mod tests {
                 db: engineer.inner.db.clone(),
                 shared: engineer.inner.shared.clone(),
                 data,
+                data_thread: None,
             }),
             sim: None,
         };

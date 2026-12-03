@@ -42,6 +42,7 @@ use tokio::{
 };
 use pit::PitTool;
 use tool::{ConditionId, Engineer as EngineerTool, Progress, row, session_end};
+use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
 mod pit;
@@ -176,6 +177,8 @@ pub struct Engineer {
     scheduled_failing: bool,
     /// The model the pilot was told the conversation changes to, while it hasn't started
     announced_model: Option<ModelConfig>,
+    /// Where the weather model learns from LMU's finished sessions; none: it doesn't
+    learning: Option<Learning>,
     /// The schedule's clock, when a test sets it: it stands still, and the test moves it on
     #[cfg(test)]
     clock: Option<Instant>,
@@ -712,6 +715,7 @@ impl Engineer {
             scheduled: None,
             scheduled_failing: false,
             announced_model: None,
+            learning: None,
             #[cfg(test)]
             clock: None,
             #[cfg(test)]
@@ -721,6 +725,13 @@ impl Engineer {
             #[cfg(test)]
             conversations: None,
         }
+    }
+
+    /// Has the weather model learn from LMU's finished sessions, keeping its history and numbers
+    /// in `dir`. Starts the learning job's thread, which waits for sessions.
+    pub fn with_weather_dir(mut self, dir: PathBuf) -> Self {
+        self.learning = Some(Learning::start(dir));
+        self
     }
 
     /// How long after a question is sent the app pushes its acknowledgement to speech:
@@ -1366,9 +1377,12 @@ impl Engineer {
             return tool.clone();
         }
         self.drop_tool(rt);
-        self.tool
-            .insert(EngineerTool::new(pool.clone()).with_sim(sim))
-            .clone()
+        // The weather model is LMU's: another simulator's rain and wetness teach it nothing
+        let tool = match (sim, &self.learning) {
+            ("lmu", Some(learning)) => EngineerTool::with_learning(pool.clone(), learning.clone()),
+            _ => EngineerTool::new(pool.clone()),
+        };
+        self.tool.insert(tool.with_sim(sim)).clone()
     }
 
     /// Lets go of the recording. Closing the last of its pool's connections joins their threads:

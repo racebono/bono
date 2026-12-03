@@ -136,7 +136,8 @@ impl App {
         let guard = config.get();
         let gui = Gui::new(&pref_path, &subsystems, &guard, &client, account.as_ref());
         let synth = Synthesizer::new(rt, &guard);
-        let engineer = Engineer::new(client, account.clone());
+        let engineer = Engineer::new(client, account.clone())
+            .with_weather_dir(pref_path.join("weather").into());
         drop(guard);
 
         return Ok(Self {

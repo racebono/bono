@@ -130,7 +130,7 @@ fn keep_change<T: Copy + PartialEq>(series: &mut Vec<(f64, T)>, t: f64, value: T
 }
 
 /// The nearest of LMU's wetness [`STEPS`], as an index
-fn step_of(wetness: f64) -> u8 {
+pub fn step_of(wetness: f64) -> u8 {
     let mut nearest = 0;
     for (i, step) in STEPS.iter().enumerate() {
         if (wetness - step).abs() < (wetness - STEPS[nearest]).abs() {
@@ -162,6 +162,63 @@ pub fn generations(conn: &Connection) -> rusqlite::Result<Generations> {
     })
 }
 
+/// The `session` column `name` for a SELECT: recordings from before it read it as NULL
+pub fn session_column(conn: &Connection, name: &str) -> rusqlite::Result<String> {
+    Ok(if conn.column_exists(None, "session", name)? {
+        name.to_owned()
+    } else {
+        format!("NULL AS {name}")
+    })
+}
+
+/// When a session's forecast clock starts and how long it runs, from its rows in order: the
+/// forecast's fractions are of the timed length, in races from the green flag
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionClock {
+    /// The first green row's session time and time remaining
+    green: Option<(f64, Option<f64>)>,
+    /// A row from before the green flag was seen
+    before_green: bool,
+    /// The session time the clock runs out at: Bono may have attached after the start
+    clock_end: Option<f64>,
+}
+
+impl SessionClock {
+    /// Reads a row: its session time, time remaining and phase
+    pub fn row(&mut self, t: f64, remaining: Option<f64>, phase: Option<&str>) {
+        // After the end the time remaining reads 0, which says nothing
+        if let Some(end) = remaining.filter(|&r| r > 0.0).map(|r| t + r) {
+            self.clock_end = Some(self.clock_end.map_or(end, |e| e.max(end)));
+        }
+        if self.green.is_none() {
+            match phase {
+                Some("green") => self.green = Some((t, remaining)),
+                Some(phase) if BEFORE_GREEN.contains(&phase) => self.before_green = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// A race whose rows start at or after its green flag: its clock start and length can't be
+    /// told
+    pub fn joined_late(&self, session_type: &str) -> bool {
+        session_type == "race" && !self.before_green
+    }
+
+    /// The session time the forecast's clock starts at, and the length its fractions are of, for a
+    /// session of `session_type` whose rows have run to `end_s`
+    pub fn clock(&self, session_type: &str, end_s: f64) -> (f64, f64) {
+        let race_green = self.green.filter(|_| session_type == "race");
+        let start = race_green.map_or(0.0, |(t, _)| t);
+        let length = race_green
+            .and_then(|(_, remaining)| remaining)
+            .or(self.clock_end)
+            .filter(|length| *length > 0.0)
+            .unwrap_or((end_s - start).max(1.0));
+        (start, length)
+    }
+}
+
 /// The weather log of `epoch`'s session, from the recording on `conn` (attached or not), with the
 /// forecast and rules of `upto` or older. Reads only the columns it needs, once, downsampling as it
 /// goes. `None` when the epoch has no rows with cars loaded.
@@ -170,21 +227,13 @@ pub fn extract(
     epoch: &Epoch,
     upto: Generations,
 ) -> rusqlite::Result<Option<SessionLog>> {
-    // Recordings from before these columns read them as NULL
-    let column = |name: &str| -> rusqlite::Result<String> {
-        Ok(if conn.column_exists(None, "session", name)? {
-            name.to_owned()
-        } else {
-            format!("NULL AS {name}")
-        })
-    };
     let sql = format!(
         "SELECT session_time, session_type, track, time_remaining, phase, vehicle_count, rain, \
          {raining}, track_wetness_average, track_temperature, ambient_temperature, time_of_day, \
          {game_build} FROM session \
          WHERE id >= ?1 AND (?2 IS NULL OR epoch = ?2) AND session_time IS NOT NULL ORDER BY id",
-        raining = column("raining")?,
-        game_build = column("game_build")?,
+        raining = session_column(conn, "raining")?,
+        game_build = session_column(conn, "game_build")?,
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params![epoch.session_from, epoch.id])?;
@@ -210,11 +259,7 @@ pub fn extract(
         calibration: false,
     };
     let mut session_type = None;
-    let mut green: Option<(f64, Option<f64>)> = None;
-    // A row from before the green flag was seen
-    let mut before_green = false;
-    // The session time the clock runs out at: Bono may have attached after the start
-    let mut clock_end: Option<f64> = None;
+    let mut clock = SessionClock::default();
     let mut loaded = false;
     let mut raining = Vec::new();
     // Rain without `raining` since an answer: since when (s); the longest such stretch; and
@@ -234,19 +279,8 @@ pub fn extract(
         if log.track.is_none() {
             log.track = row.get(2)?;
         }
-        let remaining: Option<f64> = row.get(3)?;
-        // After the end the time remaining reads 0, which says nothing
-        if let Some(end) = remaining.filter(|&r| r > 0.0).map(|r| t + r) {
-            clock_end = Some(clock_end.map_or(end, |e| e.max(end)));
-        }
         let phase: Option<String> = row.get(4)?;
-        if green.is_none() {
-            match phase.as_deref() {
-                Some("green") => green = Some((t, remaining)),
-                Some(phase) if BEFORE_GREEN.contains(&phase) => before_green = true,
-                _ => {}
-            }
-        }
+        clock.row(t, row.get(3)?, phase.as_deref());
         if let Some(build) = row.get::<_, Option<i64>>(12)? {
             log.game_build = Some(build);
         }
@@ -305,34 +339,26 @@ pub fn extract(
         return Ok(None);
     }
     log.session_type = session_type.unwrap_or_default();
-    if log.session_type == "race" && !before_green {
+    if clock.joined_late(&log.session_type) {
         return Ok(None);
     }
     let rained = log.levels.iter().any(|&(_, level)| level > 0);
     if longest_gap <= MAX_RAINING_GAP_S && (answered || !rained) {
         log.raining = Some(raining);
     }
-
-    // The forecast's fractions run over the timed length: in races from the green flag
-    let race_green = green.filter(|_| log.session_type == "race");
-    log.clock_start_s = race_green.map_or(0.0, |(t, _)| t);
-    log.length_s = race_green
-        .and_then(|(_, remaining)| remaining)
-        .or(clock_end)
-        .filter(|length| *length > 0.0)
-        .unwrap_or((log.end_s - log.clock_start_s).max(1.0));
+    (log.clock_start_s, log.length_s) = clock.clock(&log.session_type, log.end_s);
 
     log.forecast = read_forecast(conn, &log.session_type, upto.forecast)?;
     let rule =
         |name: &str, session_type: Option<&str>| read_rule(conn, name, session_type, upto.event);
-    log.wet_start = rule("wet_start", Some(&log.session_type))?.and_then(|v| v.parse().ok());
+    log.wet_start = wet_start(conn, &log.session_type, upto.event)?;
     log.time_scale = rule("time_scale", None)?;
     log.timescaled_weather = rule("timescaled_weather", None)?;
     Ok(Some(log))
 }
 
 /// The points for `session_type` of forecast generation `generation` (none: no points)
-fn read_forecast(
+pub fn read_forecast(
     conn: &Connection,
     session_type: &str,
     generation: Option<i64>,
@@ -352,6 +378,17 @@ fn read_forecast(
         })
     })?
     .collect()
+}
+
+/// LMU's "wet at start" setting for `session_type` in event set `generation`; `None` when it's
+/// the default or unknown
+pub fn wet_start(
+    conn: &Connection,
+    session_type: &str,
+    generation: Option<i64>,
+) -> rusqlite::Result<Option<f64>> {
+    let value = read_rule(conn, "wet_start", Some(session_type), generation)?;
+    Ok(value.and_then(|v| v.parse().ok()))
 }
 
 /// Rule `name` for `session_type` (`None`: the event-wide rule) in event set `generation` (none:

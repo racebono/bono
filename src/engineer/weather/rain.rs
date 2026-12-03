@@ -118,28 +118,28 @@ pub fn next_move(
     None
 }
 
-/// The rain level after `dt` seconds from `level` at `t`, every rate multiplied by `rate_mult`
-pub fn advance_rain(
-    r: &RainParams,
-    f: &Forecast,
-    level: u8,
-    t: f64,
-    dt: f64,
-    rate_mult: f64,
-    rng: &mut impl rand::Rng,
-) -> u8 {
-    let (mut level, mut t, end) = (level, t, t + dt);
-    while let Some((at, to)) = next_move(r, f, level, t, end, rate_mult, rng) {
-        (level, t) = (to, at);
-    }
-    level
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engineer::weather::test_model::{flat_forecast, rain};
     use rand::{SeedableRng, rngs::StdRng};
+
+    /// The rain level after `dt` seconds from `level` at `t`, every rate multiplied by `rate_mult`
+    fn advance_rain(
+        r: &RainParams,
+        f: &Forecast,
+        level: u8,
+        t: f64,
+        dt: f64,
+        rate_mult: f64,
+        rng: &mut impl rand::Rng,
+    ) -> u8 {
+        let (mut level, mut t, end) = (level, t, t + dt);
+        while let Some((at, to)) = next_move(r, f, level, t, end, rate_mult, rng) {
+            (level, t) = (to, at);
+        }
+        level
+    }
 
     #[test]
     fn at_a_boundary_the_new_stretch_is_in_force() {

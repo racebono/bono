@@ -22,7 +22,7 @@ const HELD_OUT_EVALS: usize = MAX_EVALS / 8;
 /// The water model's grid (s), as `r24_loo.py`
 const DT: f64 = 2.0;
 /// A rain change reversed within this many seconds is dropped, as `rain_model.py`
-const FLICKER_S: f64 = 10.0;
+pub(super) const FLICKER_S: f64 = 10.0;
 /// The weak prior on the rain rates (`rain_model.py`): slopes ~ N(0, 3), intercepts ~ N(−6, 3), so a
 /// rate with no moves at some chance doesn't run off to an absurd value
 const PRIOR_SD: f64 = 3.0;
