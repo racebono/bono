@@ -480,8 +480,9 @@ The weather model is a generator, not a fixed list.
 
 ### Surprise
 
-Proactive calls use two scores, each between 0 and 1, recomputed as the weather changes and at
-each lap.
+Proactive calls use two scores, each between 0 and 1, computed at each weather change. A rain
+change is scored once it has held for 10 s, so a flicker the fits drop isn't scored either. The
+plan score's scenarios are drawn again at each of the player's lap starts.
 
 1. **Against the forecast**, as the pilot reads it.
    - **Rain or no rain:** the stretch in force here is the plain one, with no lead. Rain under a
@@ -492,7 +493,8 @@ each lap.
 2. **Against the plan.**
    - **The scenarios:** at each lap start, the model draws a few hundred scenarios from the live
      state, just as the search does. They come from the same generator, so this score doesn't
-     depend on the search's internals.
+     depend on the search's internals. They look two of the last lap's times ahead (1–15
+     minutes). A change before the first lap start or past that horizon scores 0.
    - **The score:** 1 minus the share of those scenarios in which the observed change had happened
      by now, in the same direction and at least as far.
    - **What it covers:** rain starting or stopping, a rain level change, and a wetness step
@@ -518,11 +520,13 @@ or "wetting faster than usual". The analyst uses it to word the call.
 
 ### Learning after each session
 
-- **When a session ends** (the session finishes, a new epoch starts, or the engineer closes), the
+- **When a session ends** (its phase reads "over", a new epoch starts, or the engineer closes), the
   derived thread extracts the session's weather log through the connection it already holds, and
-  hands it to a background job. The game deletes `telemetry.db` when it closes, but can't while
-  the derived thread holds it open, so a log read on that connection is never lost. The log
-  holds:
+  hands it to a background job: one thread for all of Bono, so one refit runs at a time and logs
+  wait their turn in order. Only LMU sessions are learned from. The game deletes `telemetry.db`
+  when it closes, but can't while the derived thread holds it open, so a log read on that
+  connection is never lost to that. Bono doesn't wait for the job as it quits, so a log still
+  queued then is lost. The log holds:
   - the forecast;
   - the session's length and kind;
   - the rain-level changes and wetness-step changes, with times;
@@ -579,10 +583,13 @@ or "wetting faster than usual". The analyst uses it to word the call.
   - the surprise scores;
   - the fitting.
 
-  It's plain Rust over data passed in, with no I/O of its own, so it's easy to unit-test.
+  It's plain Rust over data passed in, so it's easy to unit-test. Its only I/O is reading the
+  session from the recording (`history`, `live`) and the history's two files, and its only
+  thread is the learning job's (`learning`).
 - **The derived thread** (`src/engineer/tool/derived.rs`) already follows the session's rain and
   wetness (`read_cautions`, `wetness`/`rain` series). It feeds the tracker, computes the surprise
-  scores at each change and lap, and queues the learning job at session end.
+  scores at each change, draws the scenarios at each of the player's lap starts, and queues the
+  learning job at session end.
 - **The live weather state, scores and label** are published behind a short lock for the search
   and proactive calls. They also go into one derived table, `weather_now`, so the analyst's digest
   and the fallback can read them.
