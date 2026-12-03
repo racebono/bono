@@ -13,10 +13,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -25,7 +22,6 @@ mod class_positions;
 mod condition;
 mod event;
 mod forecast;
-mod game_build;
 mod garage;
 mod lap_validity;
 mod rain;
@@ -37,7 +33,7 @@ use lap_validity::LapValidity;
 use rain::RainReading;
 use track_limits::TrackLimits;
 
-/// What `bono_lmu_recorder*` points to. The last is the game's build (see `game_build`).
+/// What `bono_lmu_recorder*` points to. The last is the game's build, from the plugin's `Startup`.
 pub struct LmuRecorder(
     Recorder,
     Arc<CarNumbers>,
@@ -45,26 +41,8 @@ pub struct LmuRecorder(
     VehicleCondition,
     LapValidity,
     RainReading,
-    GameBuild,
+    Option<i64>,
 );
-
-/// The game's build, read again at each session start while it isn't known: 0 until then.
-#[derive(Default)]
-struct GameBuild(AtomicI64);
-
-impl GameBuild {
-    fn read_if_unknown(&self) {
-        if self.0.load(Ordering::Relaxed) == 0
-            && let Some(build) = game_build::read()
-        {
-            self.0.store(build, Ordering::Relaxed);
-        }
-    }
-
-    fn get(&self) -> Option<i64> {
-        Some(self.0.load(Ordering::Relaxed)).filter(|build| *build != 0)
-    }
-}
 
 /// What the recorder's writer thread reads from the web API now and then. Closing the recorder waits
 /// for the writer on the game's thread, so a hung web API can hold the game's exit for every
@@ -111,9 +89,14 @@ fn local_agent(step: Duration) -> ureq::Agent {
 }
 
 /// # Safety
-/// `dir` must be valid for reads of `len` UTF-16 units.
+/// `dir` must be valid for reads of `len` UTF-16 units. `game_build` is the game's build from the
+/// plugin's `Startup`, 0 if it never came.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bono_lmu_open(dir: *const u16, len: usize) -> *mut LmuRecorder {
+pub unsafe extern "C" fn bono_lmu_open(
+    dir: *const u16,
+    len: usize,
+    game_build: i64,
+) -> *mut LmuRecorder {
     let dir = unsafe { path(dir, len) };
     guard(std::ptr::null_mut(), || {
         let numbers = Arc::new(CarNumbers::default());
@@ -125,11 +108,7 @@ pub unsafe extern "C" fn bono_lmu_open(dir: *const u16, len: usize) -> *mut LmuR
                 VehicleCondition::start(),
                 LapValidity::default(),
                 RainReading::start(),
-                {
-                    let build = GameBuild::default();
-                    build.read_if_unknown();
-                    build
-                },
+                (game_build > 0).then_some(game_build),
             ))),
             Err(_) => std::ptr::null_mut(),
         }
@@ -237,7 +216,7 @@ pub unsafe extern "C" fn bono_lmu_push_scoring(
         let mut session = session;
         track_limits.fill_session(&mut session);
         rain.fill_session(&mut session);
-        session.game_build = game_build.get().into();
+        session.game_build = (*game_build).into();
         lap_validity.fill_scoring(&session, &standings);
         let mut standings = standings;
         numbers.fill(&mut standings);
@@ -267,11 +246,9 @@ pub unsafe extern "C" fn bono_lmu_clear(recorder: *const LmuRecorder) {
 /// `recorder` must come from `bono_lmu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bono_lmu_begin_session(recorder: *const LmuRecorder) {
-    let LmuRecorder(recorder, _, track_limits, condition, lap_validity, rain, game_build) =
+    let LmuRecorder(recorder, _, track_limits, condition, lap_validity, rain, _) =
         unsafe { &*recorder };
     guard((), || {
-        // In case the game hadn't written it when the plugin opened
-        game_build.read_if_unknown();
         // The session's rule, its scoring says again: until then, points are unknown
         track_limits.clear();
         // The last session's damage isn't this one's: it's asked again once the player drives

@@ -593,10 +593,13 @@ has nothing to be surprised against: its forecast score is 0, and its label says
   reference instead. Otherwise a game patch that changed the weather would make every correct
   refit look worse, and the model would stay stuck on the old numbers. Older builds' logs stay in
   the history.
-- **Where the build comes from:** the `gameVersion` field of LMU's shared memory, which the SDK
-  header (`SharedMemoryInterface.hpp`) declares. The web API's `/navigation/state` → `appBuild`
-  gives the same number (14200 today) but isn't documented. A build that can't be read is logged
-  as unknown and never triggers a switch of reference sessions.
+- **Where the build comes from:** the `version` LMU passes to the plugin interface's `Startup`
+  callback (`InternalsPlugin.hpp`). The header documents it as "version * 1000", but v1.4200
+  passes 14200, the same as shared memory's `gameVersion` and the web API's `appBuild`. So it's
+  kept as an opaque build number: the model only compares builds, never decodes one. Chosen over
+  the shared-memory read because it needs no mapping or mirrored struct layout. A build that
+  isn't known (`Startup` never came) is logged as unknown and never triggers a switch of
+  reference sessions.
 
 ### Where it lives
 

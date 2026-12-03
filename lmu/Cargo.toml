@@ -16,8 +16,6 @@ crate-type = ["cdylib"]
 bono-sim = { path = "../sim" }
 serde_json = "1.0.151"
 ureq = { version = "3", default-features = false }
-# Reading the game's build from its shared memory
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Memory"] }
 
 [build-dependencies]
 cc = "1.2"
