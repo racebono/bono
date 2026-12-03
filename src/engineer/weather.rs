@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod rain;
+pub mod scenario;
 pub mod water;
 
 /// The plugin's rain levels (its `rain` only ever takes these values)
@@ -142,6 +143,26 @@ pub(crate) mod test_model {
             down: [0.01, 0.31, 1.62, 6.84, 13.06],
             wet_start_scale: 0.229,
             load_rain_water: 0.283,
+        }
+    }
+
+    /// The spec's numbers, with the spread measured so far and a rough track temperature fit
+    pub fn fitted() -> Fitted {
+        Fitted {
+            water: water(),
+            rain: rain(),
+            spread: Spread {
+                inflow_sd: 0.5,
+                drying_sd: 0.7,
+                rain_sd: 0.75,
+            },
+            track_c: TrackTempFit {
+                intercept: 25.0,
+                per_air_c: 0.75,
+                rainy_sky: -18.0,
+                night: -25.0,
+            },
+            fitted_on: 36,
         }
     }
 
