@@ -3,7 +3,7 @@
 
 use super::{
     Fitted, Forecast, STEPS, TrackTempFit, WaterParams,
-    rain::{next_move, sky_level, stretch},
+    rain::{next_boundary, next_move, sky_level, stretch},
     water::{dew_point_c, drying_rate, step_after, water_after},
 };
 use rand::RngExt;
@@ -58,8 +58,8 @@ fn normal(rng: &mut impl rand::Rng) -> f64 {
 
 /// Advances `state` by `dt`: rain by the step model (rates × `sc.rain`), W by the water equation
 /// filled at the level's typical `raining` (inflow × `sc.inflow`), drying × `sc.drying`. Track
-/// temperature is held. The dew point comes from the forecast stretch in force (plain, no lead)
-/// at the start of each stretch of steady rain.
+/// temperature is held. The dew point comes from the forecast stretch in force (plain, no lead),
+/// re-read at each of its boundaries.
 pub fn advance(
     m: &Fitted,
     f: &Forecast,
@@ -75,10 +75,12 @@ pub fn advance(
     };
     let end = state.t + dt;
     while state.t < end {
-        // Between rain moves the inputs are constant, so W follows the closed form and only
-        // moves one way
-        let next = next_move(&m.rain, f, state.level, state.t, end, sc.rain, rng);
-        let until = next.map_or(end, |(t, _)| t);
+        // Between rain moves and forecast boundaries the inputs are constant, so W follows the
+        // closed form and only moves one way. A move drawn past the boundary is drawn again from
+        // there: the wait is memoryless
+        let piece_end = next_boundary(f, 0.0, state.t).min(end);
+        let next = next_move(&m.rain, f, state.level, state.t, piece_end, sc.rain, rng);
+        let until = next.map_or(piece_end, |(t, _)| t);
         let dew_c =
             stretch(f, state.t).map_or(f64::NEG_INFINITY, |p| dew_point_c(p.air_c, p.humidity));
         let drying = drying_rate(&water, state.track_c, dew_c) * sc.drying;

@@ -8,8 +8,9 @@ use super::{
     scenario::{WeatherState, advance, start_scenario},
 };
 
-/// How often the lap-start scenarios are looked at
-const DRAW_STEP_S: f64 = 10.0;
+/// How often the lap-start scenarios are looked at: as often as the web API is asked, so a change's
+/// time is no later than LMU's own report of it would be
+const DRAW_STEP_S: f64 = 2.0;
 
 /// A weather change LMU reported
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub fn forecast_score(m: &Fitted, f: &Forecast, change: Change, level: u8, t: f6
 #[derive(Clone, Debug, Default)]
 pub struct LapDraw {
     scenarios: Vec<FirstTimes>,
+    /// The last time looked at: a change after it can't be judged against the scenarios
+    until: f64,
 }
 
 /// One scenario's earliest session times (infinity: never) at which the rain level, or the
@@ -112,7 +115,9 @@ pub fn draw_lap(
     n: usize,
     rng: &mut impl rand::Rng,
 ) -> LapDraw {
-    // Changes are seen at the end of each look, so their times are up to one look late
+    // Changes are seen at the end of each look, so their times are up to one look late. A
+    // threshold the live state already meets counts as reached at the start: going back to it
+    // later is never surprising against the plan
     let looks = if horizon_s.is_finite() {
         (horizon_s / DRAW_STEP_S).ceil() as usize
     } else {
@@ -131,13 +136,17 @@ pub fn draw_lap(
             first
         })
         .collect();
-    LapDraw { scenarios }
+    LapDraw {
+        scenarios,
+        until: live.t + looks as f64 * DRAW_STEP_S,
+    }
 }
 
 /// 1 − share of the lap-start scenarios in which `change` (same direction, at least as far: to
-/// level or step `reached`) had happened by `t`. 0 with no scenarios to judge against.
+/// level or step `reached`) had happened by `t`. 0 with no scenarios to judge against, or when `t`
+/// is past the last time they were looked at.
 pub fn plan_score(draw: &LapDraw, change: Change, reached: u8, t: f64) -> f64 {
-    if draw.scenarios.is_empty() {
+    if draw.scenarios.is_empty() || t > draw.until {
         return 0.0;
     }
     let happened = draw
@@ -230,11 +239,14 @@ mod tests {
         rained.level_at_least[1] = 50.0;
         let draw = LapDraw {
             scenarios: [vec![rained; 95], vec![never; 5]].concat(),
+            until: 200.0,
         };
         assert!((plan_score(&draw, Change::RainStarted, 1, 100.0) - 0.05).abs() < 1e-12);
         // Before the scenarios' rain, or heavier than any of them, it's a surprise
         assert_eq!(plan_score(&draw, Change::RainStarted, 1, 40.0), 1.0);
         assert_eq!(plan_score(&draw, Change::Heavier, 2, 100.0), 1.0);
+        // Past the scenarios' horizon nothing can be judged
+        assert_eq!(plan_score(&draw, Change::Heavier, 2, 201.0), 0.0);
         assert_eq!(
             plan_score(&LapDraw::default(), Change::RainStarted, 1, 100.0),
             0.0

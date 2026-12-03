@@ -24,28 +24,35 @@ pub fn lead_s(r: &RainParams, length_s: f64) -> f64 {
     (r.lead_fraction * length_s).min(r.lead_cap_s)
 }
 
-/// The forecast point whose stretch contains `t / length_s`: each point covers the session around
-/// it, split halfway to the next point. `None` when there are no points.
+/// The forecast point whose stretch contains `t`: each point covers the session around it, split
+/// halfway to the next point. `None` when there are no points.
 pub fn stretch(f: &Forecast, t: f64) -> Option<&ForecastPoint> {
+    stretch_led(f, 0.0, t)
+}
+
+/// The forecast point in force at `max(t, 0) + lead`. Counted on the same boundaries that
+/// `next_boundary` returns, so at a boundary it's always the new stretch, whatever the rounding.
+fn stretch_led(f: &Forecast, lead: f64, t: f64) -> Option<&ForecastPoint> {
     // Before the session's clock starts, the first stretch is in force
-    let fraction = t.max(0.0) / f.length_s;
-    let i = f
-        .points
-        .windows(2)
-        .take_while(|pair| (pair[0].fraction + pair[1].fraction) / 2.0 <= fraction)
-        .count();
+    let t = t.max(0.0);
+    let i = boundaries(f, lead).take_while(|&boundary| boundary <= t).count();
     f.points.get(i)
+}
+
+/// The session times at which the stretch in force at `t + lead` changes, in order
+fn boundaries(f: &Forecast, lead: f64) -> impl Iterator<Item = f64> + '_ {
+    f.points
+        .windows(2)
+        .map(move |pair| (pair[0].fraction + pair[1].fraction) / 2.0 * f.length_s - lead)
 }
 
 /// The next time after `t` at which the stretch in force at `max(t, 0) + lead` changes, or
 /// infinity
-fn next_boundary(f: &Forecast, lead: f64, t: f64) -> f64 {
+pub(super) fn next_boundary(f: &Forecast, lead: f64, t: f64) -> f64 {
     if t < 0.0 {
         return 0.0;
     }
-    f.points
-        .windows(2)
-        .map(|pair| (pair[0].fraction + pair[1].fraction) / 2.0 * f.length_s - lead)
+    boundaries(f, lead)
         .find(|&boundary| boundary > t)
         .unwrap_or(f64::INFINITY)
 }
@@ -90,7 +97,7 @@ pub fn next_move(
     let lead = lead_s(r, f.length_s);
     let mut t = t;
     while t < until {
-        let [(up_to, up), (down_to, down)] = rates(r, level, stretch(f, t.max(0.0) + lead));
+        let [(up_to, up), (down_to, down)] = rates(r, level, stretch_led(f, lead, t));
         let total = (up + down) * rate_mult;
         let stretch_end = next_boundary(f, lead, t).min(until);
         if total > 0.0 {
@@ -133,6 +140,20 @@ mod tests {
     use super::*;
     use crate::engineer::weather::test_model::{flat_forecast, rain};
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn at_a_boundary_the_new_stretch_is_in_force() {
+        // A length whose boundaries don't round back to the points' halfway fractions
+        let mut f = flat_forecast(0.0, 6, 1700.1);
+        for point in &mut f.points[2..] {
+            point.rain_chance = 0.8;
+        }
+        let lead = lead_s(&rain(), f.length_s);
+        // 127.5075 s: the 0.5 point's stretch begins, led by 510.03 s
+        let boundary = next_boundary(&f, lead, 0.0);
+        assert_eq!(stretch_led(&f, lead, boundary).unwrap().rain_chance, 0.8);
+        assert_eq!(stretch_led(&f, lead, boundary.next_down()).unwrap().rain_chance, 0.0);
+    }
 
     #[test]
     fn level_of_is_the_nearest_level() {

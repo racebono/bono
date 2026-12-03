@@ -104,9 +104,11 @@ impl Tracker {
     ) {
         let reported_step = reported_step.min(5);
         if t < self.t - 1.0 {
-            // The clock went back (a rewind or a replay): carry on from the step LMU reports
+            // The clock went back (a rewind or a replay): carry on from the step LMU reports, at
+            // the lower edge of its band (set by `clamp` below), as W from before says nothing
             self.t = t;
             self.step = reported_step;
+            self.water = 0.0;
         } else if t > self.t {
             // While the clock stands still (paused, or the same row again), W holds
             let drying = drying_rate(w, track_c, dew_c);
@@ -229,7 +231,7 @@ mod tracker_tests {
         tracker.advance(&w, 600.0, 0.3, 35.0, FAR, 1);
         assert_eq!(tracker.t, 600.0);
         assert_eq!(tracker.step, 1);
-        assert!(tracker.water >= w.down[0] && tracker.water < w.up[1]);
+        assert_eq!(tracker.water, w.down[0]);
     }
 
     #[test]
