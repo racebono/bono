@@ -181,6 +181,9 @@ analyst, then the answer path and proactive calls. Evaluation runs throughout.
   `github.com/racebono/sqmicro`). It is a SQLite VFS that keeps the file compressed with Zstandard,
   at about a third of plain SQLite's size.
 - **Which accounts.** It may not be offered to every account; that is still to be decided.
+- **Reading without downloading (planned).** sqmicro will get HTTP range reads like bono-export's
+  (`D:\Projects\bono-export`): a query fetches only the byte ranges it reads from a saved
+  recording, not the whole file.
 
 **What it's for in v2.** Where an account has saved recordings, the engineer's history comes from
 them. Each recording holds every car in the session, not just ours. The race estimators can then
