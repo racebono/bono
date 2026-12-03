@@ -26,7 +26,15 @@
 #include <vector>
 
 #include "InternalsPlugin.hpp"
+#include "SharedMemoryInterface.hpp"
 #include "recorder.h"
+
+// src/game_build.rs reads the game's build from the start of the LMU_Data mapping: a 32-bit integer after 16
+// 32-bit events. A header that lays it out otherwise stops the build, rather than the plugin reading the wrong
+// bytes.
+static_assert(offsetof(SharedMemoryLayout, data) == 0 && offsetof(SharedMemoryObjectOut, generic) == 0);
+static_assert(offsetof(SharedMemoryGeneric, gameVersion) == 16 * sizeof(uint32_t) &&
+              sizeof(SharedMemoryGeneric::gameVersion) == sizeof(int32_t));
 
 static double kelvin_to_celsius(double kelvin) {
     return kelvin - 273.15;
