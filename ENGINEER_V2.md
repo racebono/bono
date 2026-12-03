@@ -93,11 +93,18 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
    (pilot asks)
 ```
 
-1. **Weather model.**
-   - It fits how track wetness rises in rain and dries after it, from the weather rows in the
-     recordings.
-   - It turns the forecast (`lmu/src/forecast.rs`) into rain scenarios the search can sample.
-   - It scores how surprising the live weather is, given those scenarios.
+1. **Weather model.** Designed in [ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md).
+   - Wetness: a hidden amount of water that rain fills and that dries in proportion to itself,
+     faster on a hotter track and slower when the track nears the air's dew point.
+     LMU's wetness steps are thresholds on it. A live tracker fills it from the web API's
+     continuous rain value and pins it at each reported step.
+   - Rain: a step model over the plugin's six rain levels, with rates driven by the forecast
+     (`lmu/src/forecast.rs`).
+   - Scenarios: an advance step the search calls in its rollouts. Each scenario carries its own
+     rate multipliers, with a spread measured on held-out sessions.
+   - Surprise: one score against the forecast and one against the plan's scenarios.
+   - Learning: after each session (never during one), a background job adds the session's weather
+     log to a history and refits from all of it. A fresh install starts from the calibration runs.
 2. **Race estimators.**
    - Rivals' hidden state: fuel load and tyre age, where the sim doesn't report them, giving
      estimated stop windows (for example, with a particle filter fitted to their lap times and
@@ -155,11 +162,13 @@ analyst, then the answer path and proactive calls. Evaluation runs throughout.
   - a change in the preferred strategy.
 
   Everything else waits until the pilot asks.
-- **"Unaccounted for" is measured.** It means something was unlikely in the scenarios the search
-  sampled:
-  - rain the forecast gave little chance of;
-  - wetness rising much faster than modelled;
-  - a rival stopping far outside its estimated window.
+- **"Unaccounted for" is measured.**
+  - **Weather:** a change earns a call only when it is unlikely both against the forecast, as the
+    pilot reads it, and against the plan's scenarios. Early rain the plan expected stays quiet.
+    So does wetness moving faster or slower than modelled: the spotter calls the change, and if
+    it moves the plan, the strategy-change rule speaks. The scores are defined in
+    [ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md#surprise).
+  - **Rivals:** a rival stopping far outside its estimated window.
 
   A change the plan already allowed for stays quiet.
 - **A strategy change must hold before it is called.** The new plan must lead clearly, stay
@@ -177,7 +186,7 @@ Each one is owned by one thread and read by the others.
 |---|---|---|
 | Events that wake the search and the analyst (contact, flat, damage, flag change, rain onset, rival stop, …) and how they are detected | Strategy search | Analyst, proactive calls |
 | The plan format: the top plans, how often each wins, their range, what each depends on, how stable the lead is | Strategy search | Analyst, answer path, proactive calls |
-| Weather scenarios and the surprise score | Weather model | Strategy search, proactive calls |
+| **Settled** ([ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md#connections-owned-here-mirrored-in-engineer_v2md)). Weather scenarios: the live weather state, the forecast, and an advance step the search calls in its rollouts with its own random source. Surprise: a forecast score, a plan score, a short label and their time, refreshed on each weather change and lap. The `weather_now` derived table for the analyst and the answer path | Weather model | Strategy search, proactive calls, analyst, answer path |
 | Rival stop windows; pace and wear by compound and wetness, with confidence | Race estimators | Strategy search, answer path |
 | The race digest sent to the server, and the brief's format | Analyst and brief | Answer path, proactive calls |
 | The analysis catalogue, Jev's options and the fallback's tools | Answer path | Evaluation |
