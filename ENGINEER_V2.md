@@ -60,6 +60,9 @@ results and judge.
 
 - **The telemetry is local.** It lives in the recorder's SQLite on the pilot's PC. Server-side
   parts get uploaded digests, or call back to the desktop as today's tool calls do.
+- **The recording only lasts a weekend.** The game deletes `telemetry.db` when it closes, as the
+  race estimators thread reports. Any history older than the current weekend needs another source
+  (see **Race history**).
 - **Bono Cloud's request settings live in bono-web**, not in this repo:
   - the request code: `src/lib/cloud-protocol.ts` and `src/lib/cloud-api.ts`;
   - the effort: `CLOUD_REASONING_EFFORT` in `wrangler.jsonc`;
@@ -178,6 +181,39 @@ analyst, then the answer path and proactive calls. Evaluation runs throughout.
 - **The analyst writes the call and the scheduler picks the moment.** If the moment passes or the
   plan changes again first, the call is dropped.
 
+## Race history (planned, still open)
+
+**Decided:**
+- **What's saved.** Bono Cloud accounts will be able to save Bono's whole telemetry recordings
+  (`telemetry.db`), not race results.
+- **How they're stored.** Recordings are compressed with sqmicro (`D:\Projects\sqmicro`,
+  `github.com/racebono/sqmicro`). It is a SQLite VFS that keeps the file compressed with Zstandard,
+  at about a third of plain SQLite's size.
+- **Which accounts.** It may not be offered to every account; that is still to be decided.
+- **Reading without downloading (planned).** sqmicro will get HTTP range reads like bono-export's
+  (`D:\Projects\bono-export`): a query fetches only the byte ranges it reads from a saved
+  recording, not the whole file.
+
+**What it's for in v2.** Where an account has saved recordings, the engineer's history comes from
+them. Each recording holds every car in the session, not just ours. The race estimators can then
+take earlier pace, wear and fuel use by car, track, compound and wetness, for us and for rivals and
+the class. They need it when the current weekend has few laps on a compound.
+
+**The other candidate source** is LMU's own DuckDB files in `UserData\Telemetry`. They cover the
+player's car only.
+
+**Who decides what:**
+- **The race estimators thread** settles which source it reads, and how it falls back when there is
+  no history.
+- **This page** owns the cloud store itself, for now:
+  - which accounts get it, and whether the pilot opts in;
+  - when a recording uploads. The game deletes `telemetry.db` when it closes, so the upload, or a
+    copy kept for it, has to come first.
+  - how the engineer finds and reads history across many recordings, and the server-side schema
+    in bono-web that serves it;
+  - how a saved recording records its sqmicro format version. sqmicro is at 0.1, and its file
+    format may still change.
+
 ## Connections still to settle
 
 Each one is owned by one thread and read by the others.
@@ -191,6 +227,7 @@ Each one is owned by one thread and read by the others.
 | The race digest sent to the server, and the brief's format | Analyst and brief | Answer path, proactive calls |
 | The analysis catalogue, Jev's options and the fallback's tools | Answer path | Evaluation |
 | A call candidate: text, priority, deadline, expiry | Proactive calls | Analyst |
+| Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Race estimators |
 
 ## Earlier findings to carry over
 
@@ -210,11 +247,19 @@ Each one is owned by one thread and read by the others.
 
 ## Threads
 
-- Weather model: *(link added on launch)*
-- Race estimators: *(link added on launch)*
+The parent brainstorm: [Race engineer alternative designs](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/44c6d7d5-15b7-48ec-abb8-14cdbd548ae1).
+
+- Weather model:
+  [Engineer v2: weather model](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:9fbc682cac40e1d062532896f5f4202563919431b87eaaa07f170e05388b8f0f)
+- Race estimators:
+  [Race Estimators: Online Rival Data](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/131eb7a9-0a1d-43d3-90d3-864b1a3c2f8a)
 - Strategy search:
   [Race Strategy Optimization via MCTS](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/725c1760-6e9b-43e0-b29b-17b0fbeb9582)
-- Analyst and brief: *(link added on launch)*
-- Answer path: *(link added on launch)*
-- Proactive calls and speech scheduler: *(link added on launch)*
-- Evaluation: *(link added on launch)*
+- Analyst and brief:
+  [Engineer v2: analyst and brief](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:6c17c86607530742ccccf5c5a3654b89aa5494c8463b50632cf738e2af90ac85)
+- Answer path:
+  [Engineer v2: answer path](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:0e12421259d89ff5474e4a46575b0b2998ce794e8b35b3b1a7a30ab6dc144ff2)
+- Proactive calls and speech scheduler:
+  [Engineer v2: proactive calls and speech scheduler](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:bcf2138fb79291643f30c985fdfff800efcd9ecc5027305b205ca87930840e31)
+- Evaluation:
+  [Engineer v2: evaluation](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:9d4d7f952cf7d341df03a7872ea12b0c4696859943f1c1e6828263bb7216c261)
