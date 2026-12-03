@@ -518,8 +518,11 @@ or "wetting faster than usual". The analyst uses it to word the call.
 
 ### Learning after each session
 
-- **When a session ends** (the session finishes, or a new epoch starts), the derived thread queues
-  a background job. The job extracts the session's weather log:
+- **When a session ends** (the session finishes, a new epoch starts, or the engineer closes), the
+  derived thread extracts the session's weather log through the connection it already holds, and
+  hands it to a background job. The game deletes `telemetry.db` when it closes, but can't while
+  the derived thread holds it open, so a log read on that connection is never lost. The log
+  holds:
   - the forecast;
   - the session's length and kind;
   - the rain-level changes and wetness-step changes, with times;
