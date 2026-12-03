@@ -94,6 +94,14 @@ pub fn advance(
     }
 }
 
+/// Whether a time of day (seconds since midnight) counts as night for [`predicted_track_c`]:
+/// before 7 AM or from 8 PM. Rough, as sunset moves with the track and the date; the fit learns
+/// what night does to the track from the same rule.
+pub fn is_night(time_of_day_s: f64) -> bool {
+    let hour = time_of_day_s.rem_euclid(86_400.0) / 3600.0;
+    !(7.0..20.0).contains(&hour)
+}
+
 /// Track temperature before a session starts, from the forecast's air temperature and sky and
 /// whether it's night
 pub fn predicted_track_c(fit: &TrackTempFit, air_c: f64, sky: i64, night: bool) -> f64 {
@@ -299,6 +307,15 @@ mod tests {
         let state = before_session(&m, &flat_forecast(1.0, 8, 3600.0), true, &mut rng);
         assert_eq!((state.water, state.step, state.level), (0.0, 0, 3));
         assert_eq!(state.track_c, predicted_track_c(&m.track_c, 20.0, 8, true));
+    }
+
+    #[test]
+    fn night_is_before_7_or_from_8_pm() {
+        assert!(!is_night(53_100.0)); // 2:45 PM
+        assert!(is_night(79_200.0)); // 10 PM
+        assert!(is_night(3_600.0));
+        assert!(!is_night(7.0 * 3600.0));
+        assert!(is_night(86_400.0 + 3_600.0)); // past midnight on a long race
     }
 
     #[test]

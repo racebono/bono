@@ -6,7 +6,7 @@ use rand::RngExt;
 
 /// The log of the rate a blocked move gets (rain rising at or above the sky's level), so a wrong
 /// sky level makes a move unlikely rather than impossible
-const BLOCKED: f64 = -12.0;
+pub(super) const BLOCKED: f64 = -12.0;
 
 /// The nearest of the plugin's rain [`LEVELS`], as an index
 pub fn level_of(rain: f64) -> u8 {
@@ -32,7 +32,7 @@ pub fn stretch(f: &Forecast, t: f64) -> Option<&ForecastPoint> {
 
 /// The forecast point in force at `max(t, 0) + lead`. Counted on the same boundaries that
 /// `next_boundary` returns, so at a boundary it's always the new stretch, whatever the rounding.
-fn stretch_led(f: &Forecast, lead: f64, t: f64) -> Option<&ForecastPoint> {
+pub(super) fn stretch_led(f: &Forecast, lead: f64, t: f64) -> Option<&ForecastPoint> {
     // Before the session's clock starts, the first stretch is in force
     let t = t.max(0.0);
     let i = boundaries(f, lead).take_while(|&boundary| boundary <= t).count();

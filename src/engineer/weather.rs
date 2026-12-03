@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod fit;
 pub mod history;
 pub mod rain;
 pub mod scenario;
