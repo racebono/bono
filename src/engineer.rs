@@ -48,6 +48,7 @@ mod pit;
 mod schedule;
 mod timeline;
 mod tool;
+pub(crate) mod weather;
 
 /// One line of the conversation, as the chat shows it.
 pub struct ChatEntry {
