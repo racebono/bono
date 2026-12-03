@@ -1,7 +1,7 @@
 //! The hidden water W behind LMU's wetness steps:
 //! `dW/dt = c·r^p − b·(T/35)·(1 − e^(−max(T − Td, 0)/D))·W`, with the steps as thresholds on W.
 
-use super::WaterParams;
+use super::{RainParams, WaterParams, rain::level_of};
 
 /// Track temperature (°C) floor for drying: a track near or below 0 °C still dries, slowly.
 /// Tracks below 15 °C have never been measured.
@@ -60,6 +60,191 @@ pub fn starting_water(w: &WaterParams, wet_start: Option<f64>, raining_at_load: 
         Some(wet) if wet > 0.0 => w.wet_start_scale * wet,
         _ if raining_at_load => w.load_rain_water,
         _ => 0.0,
+    }
+}
+
+/// The live estimate of the water on the track, following the session as LMU reports it
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tracker {
+    pub water: f64,
+    /// The wetness step LMU reports
+    pub step: u8,
+    /// Session time of the estimate
+    pub t: f64,
+}
+
+impl Tracker {
+    pub fn start(
+        w: &WaterParams,
+        t: f64,
+        reported_step: u8,
+        wet_start: Option<f64>,
+        raining_at_load: bool,
+    ) -> Self {
+        let mut tracker = Tracker {
+            water: starting_water(w, wet_start, raining_at_load),
+            step: reported_step.min(5),
+            t,
+        };
+        tracker.clamp(w);
+        tracker
+    }
+
+    /// Advances to `t`. `raining` is the API's value, or the plugin level's typical raining when
+    /// the API didn't answer. Pins W at a threshold when the reported step changes, and clamps W
+    /// into the reported step's band. A `t` before `self.t − 1.0` restarts from `reported_step`.
+    pub fn advance(
+        &mut self,
+        w: &WaterParams,
+        t: f64,
+        raining: f64,
+        track_c: f64,
+        dew_c: f64,
+        reported_step: u8,
+    ) {
+        let reported_step = reported_step.min(5);
+        if t < self.t - 1.0 {
+            // The clock went back (a rewind or a replay): carry on from the step LMU reports
+            self.t = t;
+            self.step = reported_step;
+        } else if t > self.t {
+            // While the clock stands still (paused, or the same row again), W holds
+            let drying = drying_rate(w, track_c, dew_c);
+            self.water = water_after(w, self.water, raining, drying, t - self.t);
+            self.t = t;
+        }
+        // A reported change pins W at the threshold just crossed
+        if reported_step > self.step {
+            self.water = w.up[usize::from(reported_step) - 1];
+        } else if reported_step < self.step {
+            self.water = w.down[usize::from(reported_step)];
+        }
+        self.step = reported_step;
+        self.clamp(w);
+    }
+
+    /// Keeps W inside the band of the step LMU reports: from the falling threshold below it up to
+    /// just under the rising one above it
+    fn clamp(&mut self, w: &WaterParams) {
+        let step = usize::from(self.step);
+        let low = if step > 0 { w.down[step - 1] } else { 0.0 };
+        let high = if step < 5 {
+            w.up[step].next_down()
+        } else {
+            f64::INFINITY
+        };
+        // `max`/`min` rather than `clamp`, which panics on odd fitted thresholds or a NaN
+        self.water = self.water.max(low).min(high);
+    }
+}
+
+/// The rain input for the tracker: the API's continuous `raining` when it answered, else the
+/// typical `raining` at the plugin's rain `level`, else 0
+pub fn raining_or_level(rain: &RainParams, raining: Option<f64>, level: Option<f64>) -> f64 {
+    match (raining, level) {
+        (Some(raining), _) if raining.is_finite() => raining,
+        (_, Some(level)) => rain.level_raining[usize::from(level_of(level))],
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tracker_tests {
+    use super::*;
+    use crate::engineer::weather::test_model;
+
+    const FAR: f64 = -100.0;
+
+    #[test]
+    fn pins_at_the_crossed_threshold() {
+        let w = test_model::water();
+        let mut tracker = Tracker::start(&w, 0.0, 1, None, false);
+        tracker.advance(&w, 10.0, 0.15, 30.0, FAR, 2);
+        assert_eq!(tracker.water, w.up[1]);
+        assert_eq!(tracker.step, 2);
+
+        let mut tracker = Tracker::start(&w, 0.0, 3, Some(30.0), false);
+        tracker.advance(&w, 10.0, 0.0, 30.0, FAR, 2);
+        assert_eq!(tracker.water, w.down[2]);
+        assert_eq!(tracker.step, 2);
+    }
+
+    #[test]
+    fn clamps_into_the_reported_band() {
+        let w = test_model::water();
+        let mut tracker = Tracker::start(&w, 0.0, 2, None, false);
+        tracker.water = 2.0 * w.up[3];
+        tracker.advance(&w, 2.0, 0.0, 30.0, FAR, 2);
+        assert!(tracker.water < w.up[2]);
+        assert!(tracker.water > 0.999 * w.up[2]);
+        assert_eq!(step_after(&w, 2, tracker.water), 2);
+
+        // A dry step the model would leave too early is held at its lower edge
+        tracker.water = 0.0;
+        tracker.advance(&w, 4.0, 0.0, 30.0, FAR, 2);
+        assert_eq!(tracker.water, w.down[1]);
+    }
+
+    #[test]
+    fn starts_in_the_reported_band() {
+        let w = test_model::water();
+        // Loads in rain: the load water, already in step 0's band
+        let tracker = Tracker::start(&w, 0.0, 0, None, true);
+        assert_eq!(tracker.water, w.load_rain_water);
+        // A wet start whose water lands outside the reported step is clamped into it
+        let tracker = Tracker::start(&w, 0.0, 1, Some(100.0), false);
+        assert!(tracker.water < w.up[1] && tracker.water >= w.down[0]);
+    }
+
+    #[test]
+    fn follows_the_water_equation_between_changes() {
+        let w = test_model::water();
+        let mut tracker = Tracker::start(&w, 0.0, 3, Some(25.0), false);
+        let start = tracker.water;
+        tracker.advance(&w, 60.0, 0.0, 35.0, FAR, 3);
+        let k = drying_rate(&w, 35.0, FAR);
+        assert!((tracker.water - water_after(&w, start, 0.0, k, 60.0)).abs() < 1e-12);
+        assert_eq!(tracker.t, 60.0);
+    }
+
+    #[test]
+    fn holds_while_the_clock_stands_still() {
+        let w = test_model::water();
+        let mut tracker = Tracker::start(&w, 100.0, 3, Some(25.0), false);
+        let before = tracker.clone();
+        tracker.advance(&w, 100.0, 0.5, 35.0, FAR, 3);
+        assert_eq!(tracker, before);
+        // A small step back (jitter) neither integrates nor moves the clock back
+        tracker.advance(&w, 99.5, 0.5, 35.0, FAR, 3);
+        assert_eq!(tracker, before);
+    }
+
+    #[test]
+    fn restarts_when_the_clock_goes_back() {
+        let w = test_model::water();
+        let mut tracker = Tracker::start(&w, 0.0, 0, None, false);
+        tracker.advance(&w, 600.0, 0.3, 35.0, FAR, 0);
+        tracker.advance(&w, 610.0, 0.3, 35.0, FAR, 4);
+        assert_eq!(tracker.step, 4);
+        tracker.advance(&w, 600.0, 0.3, 35.0, FAR, 1);
+        assert_eq!(tracker.t, 600.0);
+        assert_eq!(tracker.step, 1);
+        assert!(tracker.water >= w.down[0] && tracker.water < w.up[1]);
+    }
+
+    #[test]
+    fn falls_back_to_the_level_when_the_api_is_silent() {
+        let rain = test_model::rain();
+        assert_eq!(raining_or_level(&rain, Some(0.12), Some(0.15)), 0.12);
+        assert_eq!(
+            raining_or_level(&rain, None, Some(0.15)),
+            rain.level_raining[2]
+        );
+        assert_eq!(raining_or_level(&rain, None, None), 0.0);
+        assert_eq!(
+            raining_or_level(&rain, Some(f64::NAN), Some(1.0)),
+            rain.level_raining[5]
+        );
     }
 }
 

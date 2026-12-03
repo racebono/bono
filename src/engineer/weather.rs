@@ -4,11 +4,13 @@
 //!
 //! Plain Rust over data passed in: nothing here does I/O, starts threads or keeps globals.
 
-// The derived thread and the strategy search use the model; until they do, only the tests call it
-#![cfg_attr(not(test), allow(dead_code))]
+// The derived thread and the strategy search will use the model; until they do, parts of it are
+// only called by tests, or not yet at all
+#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 
+pub mod rain;
 pub mod water;
 
 /// The plugin's rain levels (its `rain` only ever takes these values)
@@ -140,6 +142,21 @@ pub(crate) mod test_model {
             down: [0.01, 0.31, 1.62, 6.84, 13.06],
             wet_start_scale: 0.229,
             load_rain_water: 0.283,
+        }
+    }
+
+    /// The rates fitted in `rain_model.py`'s capped-lead fit, with the seed sky levels
+    pub fn rain() -> RainParams {
+        RainParams {
+            lead_fraction: 0.30,
+            lead_cap_s: 1500.0,
+            on: LogLinear { a: -9.43, b: 5.69 },
+            off: LogLinear { a: -5.60, b: -2.46 },
+            up: LogLinear { a: -6.14, b: 0.197 },
+            back: LogLinear { a: -5.79, b: 0.863 },
+            down: LogLinear { a: -4.54, b: -4.86 },
+            sky_level: [0, 0, 0, 0, 0, 1, 2, 2, 3, 4, 5],
+            level_raining: [0.0, 0.06, 0.16, 0.30, 0.50, 0.68],
         }
     }
 }
