@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod rain;
 pub mod scenario;
+pub mod surprise;
 pub mod water;
 
 /// The plugin's rain levels (its `rain` only ever takes these values)
