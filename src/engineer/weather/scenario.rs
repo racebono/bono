@@ -16,7 +16,8 @@ const OUTLOOK_STEP_S: f64 = 30.0;
 /// The weather at one moment of a scenario, or live
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeatherState {
-    /// Session time
+    /// On the forecast's clock: session time minus the session time the forecast's fractions count
+    /// from (the green flag in races, else 0)
     pub t: f64,
     /// Rain level, an index into [`LEVELS`](super::LEVELS)
     pub level: u8,

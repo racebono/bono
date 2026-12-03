@@ -429,11 +429,23 @@ else, the weather simply carries on from what is actually on the track.
 
 The weather model is a generator, not a fixed list.
 
-- **The interface:** given a weather state (rain level, water W, session time, track
-  temperature), the forecast and a random number source, it advances the state by a time step.
-  Rain moves by the step model, and W follows the water equation, filled at the sampled level's
-  typical `raining`. The dew point comes from the air temperature and humidity of the forecast
-  stretch in force.
+- **The interface:** given a weather state, the scenario's multipliers, the forecast and a random
+  number source, it advances the state by a time step (`scenario::advance`). Rain moves by the
+  step model, and W follows the water equation, filled at the sampled level's typical `raining`.
+  The dew point comes from the air temperature and humidity of the forecast stretch in force.
+  - **The state is five values:** the rain level, the water W, the wetness step, the time and
+    the track temperature (`WeatherState`). The step is needed as well as W: rising and falling
+    thresholds differ, so W alone doesn't say which step the track is on.
+  - **The time is on the forecast's clock:** session time minus the session time the forecast's
+    fractions count from (the green flag in races, else 0). `WeatherNow.state` is already on it.
+  - **The multipliers** (inflow, drying, rain; `Scenario`) are drawn once per scenario and
+    carried with it.
+  - **Any mid-scenario state works, with any random source.** The step keeps nothing hidden
+    between calls: the rain model is memoryless, and the forecast and fitted numbers are passed
+    in. So a caller can branch several continuations from one state, each with its own random
+    source, for example the race estimators' look-ahead at rival stops.
+  - **Cost:** the step solves W in closed form between rain moves and forecast boundaries, so a
+    lap-long step costs a few rain moves, not a loop per second. It allocates nothing.
 - **How the search uses it:** inside its rollouts, lap by lap. The search's weather chance steps
   are draws from it, and it re-roots from the tracked live state.
 - **Within a scenario, track temperature stays at its current value.** This is the simplest
