@@ -87,46 +87,14 @@ impl ScheduleTool {
     }
 
     pub fn input_schema() -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["add", "cancel", "replace"]
-                },
-                "id": {
-                    "type": "string",
-                    "description": "cancel, replace: the request's id, as the pending list gives it (\"#3\")."
-                },
-                "instruction": {
-                    "type": "string",
-                    "description": "add, replace: short self-contained note of what to check or say when it fires, with session context only if it matters."
-                },
-                "trigger": trigger_schema(
-                    "add, replace: when it fires. time and laps count from now (and, when it \
-                     repeats, from its last firing); session fires when the next session starts; \
-                     condition fires when its query starts returning a row (one already true \
-                     isn't added if it's answered once, and otherwise waits until it turns false \
-                     and true again)."
-                ),
-                "repeat": {
-                    "type": "string",
-                    "enum": ["once", "every"],
-                    "description": "add, replace: answered once (the default), or every time it fires. Needed with `until`."
-                },
-                "until": trigger_schema(
-                    "add, replace: when the request stops (repeating or one-shot expiry), counted \
-                     from when it was made. A firing on the same check still counts."
-                ),
-                "stale_after": trigger_schema(&format!(
-                    "add, replace: when an answer stops being worth saying, counted from its \
-                     firing: time or laps after it, the next session starting, or while a \
-                     condition's query returns a row. Without it, {}.",
-                    describe_stale(&DEFAULT_STALE)
-                ))
-            },
-            "required": ["action"]
-        })
+        input_schema(true)
+    }
+
+    /// [`input_schema`](Self::input_schema) without `condition` triggers: for the v2 answer
+    /// path's Easy route, which has no SQL to write them with
+    #[cfg_attr(not(test), allow(dead_code))] // read by the v2 answer path, still to be built
+    pub fn simple_input_schema() -> serde_json::Value {
+        input_schema(false)
     }
 
     /// Starts staging for a turn that now holds the conversation, discarding what an earlier turn
@@ -369,33 +337,99 @@ impl ToolHandler for ScheduleTool {
 }
 
 /// A trigger's schema, for when a request fires, ends or goes stale
-fn trigger_schema(description: &str) -> serde_json::Value {
+/// The tool's input schema, with `condition` triggers only when `allow_condition`
+fn input_schema(allow_condition: bool) -> serde_json::Value {
+    let condition = |text: &'static str| if allow_condition { text } else { "" };
+    let stale_kinds = match allow_condition {
+        true => {
+            "time or laps after it, the next session starting, or while a condition's query \
+             returns a row"
+        }
+        false => "time or laps after it, or the next session starting",
+    };
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["add", "cancel", "replace"]
+            },
+            "id": {
+                "type": "string",
+                "description": "cancel, replace: the request's id, as the pending list gives it (\"#3\")."
+            },
+            "instruction": {
+                "type": "string",
+                "description": "add, replace: short self-contained note of what to check or say when it fires, with session context only if it matters."
+            },
+            "trigger": trigger_schema(
+                &format!(
+                    "add, replace: when it fires. time and laps count from now (and, when it \
+                     repeats, from its last firing); session fires when the next session \
+                     starts{}.",
+                    condition(
+                        "; condition fires when its query starts returning a row (one already \
+                         true isn't added if it's answered once, and otherwise waits until it \
+                         turns false and true again)"
+                    )
+                ),
+                allow_condition
+            ),
+            "repeat": {
+                "type": "string",
+                "enum": ["once", "every"],
+                "description": "add, replace: answered once (the default), or every time it fires. Needed with `until`."
+            },
+            "until": trigger_schema(
+                "add, replace: when the request stops (repeating or one-shot expiry), counted \
+                 from when it was made. A firing on the same check still counts.",
+                allow_condition
+            ),
+            "stale_after": trigger_schema(
+                &format!(
+                    "add, replace: when an answer stops being worth saying, counted from its \
+                     firing: {stale_kinds}. Without it, {}.",
+                    describe_stale(&DEFAULT_STALE)
+                ),
+                allow_condition
+            )
+        },
+        "required": ["action"]
+    })
+}
+
+/// A trigger's schema, with the `condition` kind and its `query` only when `allow_condition`
+fn trigger_schema(description: &str, allow_condition: bool) -> serde_json::Value {
+    let mut properties = serde_json::json!({
+        "kind": {
+            "type": "string",
+            "enum": ["time", "laps", "session"]
+        },
+        "seconds": {
+            "type": "number",
+            "description": format!("time: seconds of game clock, more than 0; at least {MIN_REPEAT_S} for the trigger of a request that repeats.")
+        },
+        "count": {
+            "type": "integer",
+            "description": "laps: laps the pilot completes, 1 or more."
+        },
+        "session_type": {
+            "type": "string",
+            "enum": SESSION_TYPES,
+            "description": "session: only a session of this type, as race_state.session_type gives it. Any session if left out."
+        }
+    });
+    if allow_condition {
+        properties["kind"]["enum"] = serde_json::json!(["time", "laps", "session", "condition"]);
+        properties["query"] = serde_json::json!({
+            "type": "string",
+            "description": "condition: one SELECT or WITH statement over the tables `sql` reads, true when it returns a row."
+        });
+    }
     serde_json::json!({
         "type": "object",
         "description": description,
-        "properties": {
-            "kind": {
-                "type": "string",
-                "enum": ["time", "laps", "session", "condition"]
-            },
-            "seconds": {
-                "type": "number",
-                "description": format!("time: seconds of game clock, more than 0; at least {MIN_REPEAT_S} for the trigger of a request that repeats.")
-            },
-            "count": {
-                "type": "integer",
-                "description": "laps: laps the pilot completes, 1 or more."
-            },
-            "session_type": {
-                "type": "string",
-                "enum": SESSION_TYPES,
-                "description": "session: only a session of this type, as race_state.session_type gives it. Any session if left out."
-            },
-            "query": {
-                "type": "string",
-                "description": "condition: one SELECT or WITH statement over the tables `sql` reads, true when it returns a row."
-            }
-        },
+        "properties": properties,
         "required": ["kind"]
     })
 }
@@ -1284,6 +1318,43 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn simple_schedule_schema_omits_condition_trigger() {
+        let simple = ScheduleTool::simple_input_schema();
+        let full = ScheduleTool::input_schema();
+        for field in ["trigger", "until", "stale_after"] {
+            assert_eq!(
+                simple["properties"][field]["properties"]["kind"]["enum"],
+                json!(["time", "laps", "session"]),
+                "{field}"
+            );
+            assert!(
+                !simple["properties"][field]
+                    .to_string()
+                    .contains("condition"),
+                "{field}: {}",
+                simple["properties"][field]
+            );
+            // The full schema keeps them
+            assert_eq!(
+                full["properties"][field]["properties"]["kind"]["enum"],
+                json!(["time", "laps", "session", "condition"]),
+                "{field}"
+            );
+            assert!(full["properties"][field]["properties"]["query"].is_object());
+        }
+        assert!(!simple.to_string().contains("condition"), "{simple}");
+        assert!(full.to_string().contains("condition"));
+        // Otherwise the same
+        for field in ["action", "id", "instruction", "repeat"] {
+            assert_eq!(
+                simple["properties"][field], full["properties"][field],
+                "{field}"
+            );
+        }
+        assert_eq!(simple["required"], full["required"]);
     }
 
     #[test]

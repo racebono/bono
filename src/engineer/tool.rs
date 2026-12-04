@@ -42,7 +42,7 @@ const SIM_LMU: &str = include_str!("../../skill/sim-lmu.md");
 const SIM_IRACING: &str = include_str!("../../skill/sim-iracing.md");
 const SIM_RRRE: &str = include_str!("../../skill/sim-rrre.md");
 /// Pit-service instructions appended only when the session has the `pit` tool.
-const PIT_SERVICE: &str = include_str!("../../skill/pit-service.md");
+pub(crate) const PIT_SERVICE: &str = include_str!("../../skill/pit-service.md");
 /// The compact raw recording table schema (`skill/raw-schema.md`), served on demand by `schema`.
 pub const RAW_SCHEMA: &str = include_str!("../../skill/raw-schema.md");
 const WHEELS: [&str; 4] = ["FL", "FR", "RL", "RR"];
