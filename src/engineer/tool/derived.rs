@@ -32,7 +32,7 @@ use std::{
 
 mod feed;
 
-pub(crate) use feed::{custom_plan_text, move_text};
+pub(crate) use feed::{call_text, custom_plan_text};
 
 /// How often the thread looks for new rows
 const TICK: Duration = Duration::from_millis(100);
@@ -578,7 +578,7 @@ fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
     .collect::<Vec<_>>();
 
     // As the answer path reads them (`summary`), in the order `feed::write_strategy_now` writes
-    let strategy = rows(
+    let mut strategy = rows(
         conn,
         "SELECT kind, summary FROM strategy_now ORDER BY CASE kind \
          WHEN 'calibration' THEN 0 WHEN 'pace' THEN 1 WHEN 'search' THEN 2 WHEN 'plan' THEN 3 \
@@ -594,6 +594,12 @@ fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
         format!("{kind}: {summary}")
     })
     .collect::<Vec<_>>();
+    // The calibration comes in every session, before the race's first plans
+    if !strategy.is_empty() && !strategy.iter().any(|line| line.starts_with("plan: ")) {
+        strategy.push(
+            "plan: none yet, the strategy engine hasn't published plans for this race".into(),
+        );
+    }
 
     let rivals = rows(
         conn,
@@ -14875,6 +14881,17 @@ mod tests {
         assert_eq!(
             (rival.car_number.as_str(), rival.vehicle_id),
             ("7", Some(12))
+        );
+
+        // Before the race's first plans, the calibration alone: it says there are none yet
+        conn.execute("DELETE FROM strategy_now WHERE kind <> 'calibration'", [])
+            .unwrap();
+        assert_eq!(
+            analyst_race(&conn).unwrap().strategy.as_deref(),
+            Some(
+                "calibration: use 3 L a lap\n\
+                 plan: none yet, the strategy engine hasn't published plans for this race"
+            )
         );
 
         conn.execute("DELETE FROM strategy_now", []).unwrap();

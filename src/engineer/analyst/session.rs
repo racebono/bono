@@ -24,7 +24,7 @@ use crate::{
     engineer::{
         game_session, pit,
         strategy::{Move, search::StrategySnapshot},
-        tool::{BriefRow, Engineer as EngineerTool, Progress, custom_plan_text, move_text},
+        tool::{BriefRow, Engineer as EngineerTool, Progress, call_text, custom_plan_text},
         weather::{scenario::WeatherState, surprise::Surprise},
     },
     provider::bono_cloud::{self, Lease},
@@ -370,12 +370,16 @@ fn next_tick(
             track_limit_points_left: race.track_limit_points_left,
             // The engine publishes once a search has run enough races
             strategy_settled: strategy.is_some(),
-            top_move_id: top.map(|plan| move_text(&plan.r#move)),
+            // The call as `held_for` counts it, whatever the fuel: a short fill that shrinks lap by
+            // lap is no flip
+            top_move_id: top.map(|plan| call_text(&plan.r#move)),
             top_move_held_for: top.map_or(0, |plan| plan.held_for),
-            // Our next stop while the engine would stay out; a box move is a stop this lap
+            // Our next stop while the engine would stay out, if most of its races make it; a box
+            // move is a stop this lap
             projected_stop_lap: top
                 .filter(|plan| plan.r#move == Move::StayOut)
                 .and_then(|plan| plan.follows.as_ref())
+                .filter(|stop| stop.share >= 0.5)
                 .map(|stop| stop.lap_median),
             in_pit_window: race.in_pit_window,
             our_pit_stops: race.pit_stops,
@@ -527,6 +531,7 @@ mod tests {
     use crate::{
         arrstr,
         engineer::{
+            analyst::gate::{WakeConfig, WakeDecision, WakeGate, WakeReason},
             strategy::{
                 Compound, FuelTarget, PitServiceChoice, WakeEvent,
                 search::{Expected, PlanSummary, RivalStopSummary, StopForecast},
@@ -805,6 +810,10 @@ mod tests {
         assert_eq!(tick.race.projected_stop_lap, Some(30));
         assert_eq!(tick.strategy_root_s, Some(250.0));
         assert!(tick.rival_stop_chances.is_empty());
+        // A stop few of its races make isn't one to approach
+        let mut unlikely = strategy(255.0, Move::StayOut, 4, None);
+        unlikely.plans[0].follows.as_mut().unwrap().share = 0.3;
+        assert_eq!(next(Some(&unlikely)).race.projected_stop_lap, None);
 
         // Boxing leads: the stop is this lap's, so none is projected beyond it
         let service = PitServiceChoice {
@@ -814,10 +823,7 @@ mod tests {
             repair_bodywork: false,
         };
         let tick = next(Some(&strategy(260.0, Move::BoxNow(service), 1, None)));
-        assert_eq!(
-            tick.race.top_move_id.as_deref(),
-            Some("box now: new Wet, fuel to the flag")
-        );
+        assert_eq!(tick.race.top_move_id.as_deref(), Some("box now: new wet"));
         assert_eq!(tick.race.projected_stop_lap, None);
 
         // A rival's stop is told once, however many snapshots carry it, and again for its next
@@ -831,5 +837,58 @@ mod tests {
         );
         let again = strategy(290.0, Move::StayOut, 7, Some(0.4));
         assert_eq!(next(Some(&again)).rival_stop_chances, vec![0.4]);
+    }
+
+    /// The engine's `held_for` counts a call whatever its fuel, so a short fill shrinking lap by
+    /// lap while one box call leads wakes the analyst for no flip; a new compound does
+    #[test]
+    fn only_a_new_call_is_a_strategy_flip() {
+        let weather = weather();
+        let (mut ticked, mut told) = (None, BTreeSet::new());
+        let mut gate = WakeGate::new(WakeConfig::default());
+        let mut woken = Vec::new();
+        let calls = [
+            ("Medium", FuelTarget::ShortFillLaps(12.0)),
+            ("Medium", FuelTarget::ShortFillLaps(11.0)),
+            ("Medium", FuelTarget::ShortFillLaps(10.0)),
+            ("Hard", FuelTarget::ShortFillLaps(10.0)),
+        ];
+        for (n, (compound, fuel)) in (1..).zip(calls) {
+            let service = PitServiceChoice {
+                compound: Compound::from_name(compound),
+                change_tyres: true,
+                fuel,
+                repair_bodywork: false,
+            };
+            // A new call has led for 2 restarts, the same one for one more each lap
+            let held_for = if compound == "Hard" { 2 } else { n + 1 };
+            let plans = strategy(0.0, Move::BoxNow(service), held_for, None);
+            // A lap and well past the cooldown apart
+            let progress = Progress {
+                race: Some(RaceNow {
+                    session_time_s: 200.0 * f64::from(n),
+                    lap: 2 + n,
+                    phase: Some("green".into()),
+                    ..RaceNow::default()
+                }),
+                ..progress(u64::from(n), "race")
+            };
+            let tick = next_tick(
+                (&mut ticked, &mut told),
+                &progress,
+                &weather,
+                None,
+                Some(&plans),
+            )
+            .unwrap();
+            if let WakeDecision::Start { reasons, .. } = gate.evaluate(&tick.race, None) {
+                woken.extend(reasons);
+                gate.mark_finished(tick.race.top_move_id.clone());
+            }
+        }
+        assert_eq!(
+            woken,
+            [WakeReason::InitialBaseline, WakeReason::StrategyFlipHeld]
+        );
     }
 }

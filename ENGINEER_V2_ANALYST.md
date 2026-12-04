@@ -272,7 +272,10 @@ exists. Spotter calls are forwarded to the analyst when they start playing.
   the wait ends on the engine's next plans re-rooted on a race state after the event (their
   snapshot's `at_s`), and at the latest after 3 s. The engine publishes a root's first snapshot
   after 64 races (`PUBLISH_RACES` in `src/engineer/strategy/worker.rs`; search sizes in
-  `ENGINEER_V2_STRATEGY.md`, "Implementation notes").
+  `ENGINEER_V2_STRATEGY.md`, "Implementation notes"). Known window: "after the event" means after
+  the last progress snapshot before the wake (about a second earlier), so an unrelated re-root on
+  a state read in that second, before the event, also ends the wait; the digest then shows plans
+  from just before the event until the next re-root.
 - **Single-flight & coalescing:** at most one analyst wake runs at a time.
   - Non-urgent triggers arriving mid-wake set a pending flag and coalesce into one follow-up wake
     when the current wake finishes (after cooldown).

@@ -117,13 +117,14 @@ impl CustomPlan {
     }
 
     /// The strategy engine's plan, its rival's car number mapped to a vehicle id by `vehicle_id`,
-    /// or why it can't be
+    /// or why it can't be. The number is looked up without the `#` the digest writes before it.
     pub fn resolve(
         self,
         vehicle_id: impl FnOnce(&str) -> Option<i64>,
     ) -> Result<EnginePlan, String> {
         let target = |number: &str| {
-            vehicle_id(number).ok_or_else(|| format!("no class rival has car number {number}"))
+            vehicle_id(number.trim().trim_start_matches('#'))
+                .ok_or_else(|| format!("no class rival has car number {number}"))
         };
         Ok(match self {
             Self::Move(PlanMove::StayOut) => EnginePlan::Move(Move::StayOut),
@@ -275,8 +276,9 @@ mod tests {
                 service: service.clone()
             }))
         );
+        // Written as the digest's RIVALS write it, `#` first
         let opposite = CustomPlan::Move(PlanMove::BoxOpposite {
-            target_car_number: "7".into(),
+            target_car_number: "#7".into(),
             service: service.clone(),
         });
         assert_eq!(

@@ -698,7 +698,7 @@ macro_rules! say {
 mod derived;
 mod progress;
 pub use derived::{AnalystRace, BriefRow};
-pub(crate) use derived::{custom_plan_text, move_text};
+pub(crate) use derived::{call_text, custom_plan_text};
 pub use progress::*;
 
 // --------------------------------------------------------------------------- rows

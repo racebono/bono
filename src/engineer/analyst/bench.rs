@@ -983,7 +983,7 @@ async fn run_case(
             .join(",");
         let seeded =
             (wake.previous_brief.clone()).map(|p| (snapshot(p.brief, p.lap, &p.trigger), p.stale));
-        let previous_brief = published.clone().map(|snap| (snap, false)).or(seeded);
+        let previous_brief = (published.clone().map(|snap| (snap, false))).or(seeded.clone());
         let seeded_call = wake
             .last_proactive_call
             .as_ref()
@@ -998,14 +998,15 @@ async fn run_case(
             previous_brief,
             pilot_remarks: wake.pilot_remarks.clone(),
             spotter_calls: wake.spotter_calls.clone(),
-            last_proactive_call: last_call.clone().or(seeded_call),
+            last_proactive_call: last_call.clone().or(seeded_call.clone()),
         };
         let digest = build_digest(&wake.digest, &context, DEFAULT_MAX_RIVALS);
-        // What grounds the brief's numbers: the digest without what an earlier wake wrote (the
-        // previous brief and proactive call), so a number invented then isn't grounded now
+        // What grounds the brief's numbers: the digest without what an earlier wake's model wrote
+        // (its brief and proactive call), so a number invented then isn't grounded now. The case's
+        // seeded ones are the author's, so they ground it when the digest shows them.
         let grounding = WakeContext {
-            previous_brief: None,
-            last_proactive_call: None,
+            previous_brief: seeded.filter(|_| published.is_none()),
+            last_proactive_call: seeded_call.filter(|_| last_call.is_none()),
             ..context.clone()
         };
         let grounding = build_digest(&wake.digest, &grounding, DEFAULT_MAX_RIVALS);

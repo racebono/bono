@@ -53,6 +53,11 @@ const MAX_TURNS_PER_WAKE: usize = MAX_TOOL_CALLS_PER_WAKE + 1;
 /// brings them (see [`AnalystTick::strategy_root_s`]). Bounded, so an event the engine doesn't
 /// re-root on, or a slow re-root, can't hold an urgent wake for long. A guess at the engine's
 /// settle time, not measured. A wake for the pilot's remark alone doesn't wait.
+///
+/// Known window: the event is only known to have happened after the last tick before the wake
+/// (progress snapshots come about once a second). An unrelated re-root on a race state from
+/// that window, read before the event, also ends the wait, so the digest can show plans from
+/// just before it. The next re-root and a later wake correct it.
 const SETTLE_WAIT: Duration = Duration::from_secs(3);
 
 /// The rows `sql` returns when the model doesn't say
