@@ -16,3 +16,7 @@ pub mod digest;
 #[cfg_attr(not(test), allow(dead_code))]
 // used by the analyst worker, still to be built
 pub mod prompt;
+
+#[cfg_attr(not(test), allow(dead_code))]
+// used by the analyst worker, still to be built
+pub mod client;

@@ -113,6 +113,21 @@ pub struct Entitlement {
     /// How long the rest of the week's allowance lasts, roughly, in hours of driving
     #[serde(default)]
     pub estimated_hours_left: Option<f64>,
+    /// The race analyst's access and allowance, from websites that offer it
+    #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))] // read when the analyst starts, still to be built
+    pub analyst: Option<AnalystEntitlement>,
+}
+
+/// Whether an account may use the race analyst (`/v1/analyst`), and its own weekly allowance,
+/// apart from the conversation's.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(test), allow(dead_code))] // read when the analyst starts, still to be built
+pub struct AnalystEntitlement {
+    pub enabled: bool,
+    #[serde(default)]
+    pub week: Option<Week>,
 }
 
 /// The week's allowance, in micro-USD.
@@ -288,7 +303,7 @@ struct LeaseBody {
 }
 
 impl Lease {
-    fn new(account: Account, client: reqwest::Client) -> Self {
+    pub fn new(account: Account, client: reqwest::Client) -> Self {
         Self(Arc::new(LeaseKeeper {
             base_url: base_url(&account),
             account,
@@ -302,9 +317,19 @@ impl Lease {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Where the website's API is (`…/api/cloud`)
+    pub fn base_url(&self) -> &str {
+        &self.0.base_url
+    }
+
+    /// The client the lease's requests go through
+    pub fn client(&self) -> &reqwest::Client {
+        &self.0.client
+    }
+
     /// The game session the requests are for now: another one ends the lease, and the next
     /// request starts one for it.
-    fn set_game(&self, game: GameSession) {
+    pub fn set_game(&self, game: GameSession) {
         let ended = {
             let mut state = self.state();
             let same = state.game.as_ref().is_some_and(|g| g.key == game.key);
@@ -517,19 +542,82 @@ fn client_session_id(nonce: u64, count: u64, key: &str) -> String {
     id
 }
 
+impl Lease {
+    /// The account's token for the next request, or a new one in place of `rejected`, which the
+    /// website turned down (`401`).
+    pub async fn bearer_token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        let account = &self.0.account;
+        let token = match rejected {
+            Some(token) => refresh_token(account, token).await,
+            None => access_token(account).await,
+        }?;
+        let mut state = self.state();
+        state.token = Some(token.clone());
+        state.last_request = Some(Instant::now());
+        Ok(token)
+    }
+
+    /// The lease's id for the next request, starting one if need be (`None`: it's sent without
+    /// one), or another in place of `rejected`, which the website said is no longer valid
+    /// (`409 invalid_session`). An error when the website won't lease anything to the account
+    /// (no access, or no allowance left).
+    pub async fn acquire_session_id(
+        &self,
+        rejected: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let (game, client_session_id, generation) = {
+            let mut state = self.state();
+            if rejected.is_some() && state.id.as_deref() == rejected {
+                state.id = None;
+            }
+            let Some(game) = state.game.clone() else {
+                return Ok(None);
+            };
+            if let Some(id) = &state.id {
+                return Ok(Some(id.clone()));
+            }
+            if state.retry_at.is_some_and(|at| Instant::now() < at) {
+                return Ok(None);
+            }
+            state.started += 1;
+            let id = client_session_id(self.0.nonce, state.started, &game.key);
+            (game, id, state.started)
+        };
+
+        match self.start(&game, &client_session_id).await {
+            Ok(id) => {
+                let mut state = self.state();
+                let current = state.game.as_ref().is_some_and(|g| g.key == game.key);
+                if current && state.started == generation && state.id.is_none() {
+                    log::info!(
+                        "Started Cloud session lease {id} for {} ({} minutes)",
+                        game.key,
+                        game.expected_minutes
+                    );
+                    state.id = Some(id.clone());
+                    return Ok(Some(id));
+                }
+                // The session changed meanwhile: the lease isn't this one's
+                drop(state);
+                self.end_in_background(id);
+                Ok(None)
+            }
+            Err(e) if no_lease_allowed(&e) => Err(readable_error(e)),
+            Err(e) => {
+                log::warn!(
+                    "Couldn't start a Cloud session lease, asking without one (it counts \
+                     against the daily ceiling): {e:#}"
+                );
+                self.state().retry_at = Some(Instant::now() + LEASE_RETRY);
+                Ok(None)
+            }
+        }
+    }
+}
+
 impl claude::BearerSource for Lease {
     fn token<'a>(&'a self, rejected: Option<&'a str>) -> BoxFuture<'a, anyhow::Result<String>> {
-        Box::pin(async move {
-            let account = &self.0.account;
-            let token = match rejected {
-                Some(token) => refresh_token(account, token).await,
-                None => access_token(account).await,
-            }?;
-            let mut state = self.state();
-            state.token = Some(token.clone());
-            state.last_request = Some(Instant::now());
-            Ok(token)
-        })
+        Box::pin(self.bearer_token(rejected))
     }
 }
 
@@ -538,55 +626,7 @@ impl claude::LeaseSource for Lease {
         &'a self,
         rejected: Option<&'a str>,
     ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-        Box::pin(async move {
-            let (game, client_session_id, generation) = {
-                let mut state = self.state();
-                if rejected.is_some() && state.id.as_deref() == rejected {
-                    state.id = None;
-                }
-                let Some(game) = state.game.clone() else {
-                    return Ok(None);
-                };
-                if let Some(id) = &state.id {
-                    return Ok(Some(id.clone()));
-                }
-                if state.retry_at.is_some_and(|at| Instant::now() < at) {
-                    return Ok(None);
-                }
-                state.started += 1;
-                let id = client_session_id(self.0.nonce, state.started, &game.key);
-                (game, id, state.started)
-            };
-
-            match self.start(&game, &client_session_id).await {
-                Ok(id) => {
-                    let mut state = self.state();
-                    let current = state.game.as_ref().is_some_and(|g| g.key == game.key);
-                    if current && state.started == generation && state.id.is_none() {
-                        log::info!(
-                            "Started Cloud session lease {id} for {} ({} minutes)",
-                            game.key,
-                            game.expected_minutes
-                        );
-                        state.id = Some(id.clone());
-                        return Ok(Some(id));
-                    }
-                    // The session changed meanwhile: the lease isn't this one's
-                    drop(state);
-                    self.end_in_background(id);
-                    Ok(None)
-                }
-                Err(e) if no_lease_allowed(&e) => Err(readable_error(e)),
-                Err(e) => {
-                    log::warn!(
-                        "Couldn't start a Cloud session lease, asking without one (it counts \
-                         against the daily ceiling): {e:#}"
-                    );
-                    self.state().retry_at = Some(Instant::now() + LEASE_RETRY);
-                    Ok(None)
-                }
-            }
-        })
+        Box::pin(self.acquire_session_id(rejected))
     }
 }
 
@@ -757,7 +797,7 @@ fn base_url(account: &Account) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         account::tests::{expire_access_token, signed_in, tokens},
@@ -778,7 +818,7 @@ mod tests {
         mock_headers(responses, "").await
     }
 
-    async fn mock_headers(
+    pub(crate) async fn mock_headers(
         responses: Vec<(u16, String)>,
         headers: &'static str,
     ) -> (Url, Arc<Mutex<Vec<(String, Value)>>>) {
@@ -1047,19 +1087,19 @@ mod tests {
         }
     }
 
-    fn rejected() -> (u16, String) {
+    pub(crate) fn rejected() -> (u16, String) {
         let error = json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid token"}});
         (401, error.to_string())
     }
 
-    fn lease_body(id: &str) -> (u16, String) {
+    pub(crate) fn lease_body(id: &str) -> (u16, String) {
         (
             200,
             json!({"id": id, "status": "active", "expires_at": "2099-01-01T00:00:00Z"}).to_string(),
         )
     }
 
-    fn cloud_error(status: u16, code: &str) -> (u16, String) {
+    pub(crate) fn cloud_error(status: u16, code: &str) -> (u16, String) {
         (
             status,
             json!({"type": "error", "error": {"type": "api_error", "code": code, "message": code}})
@@ -1067,7 +1107,7 @@ mod tests {
         )
     }
 
-    fn game(key: &str) -> GameSession {
+    pub(crate) fn game(key: &str) -> GameSession {
         GameSession::new(key.into(), "lmu", "race", Some(5400.0))
     }
 
@@ -1521,6 +1561,20 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>();
             assert_eq!(keys.len(), 3);
         }
+    }
+
+    #[test]
+    fn entitlement_deserializes_with_and_without_analyst_field() {
+        let legacy: Entitlement =
+            serde_json::from_str(r#"{"status":"active","week":null}"#).unwrap();
+        assert!(legacy.analyst.is_none());
+        let v2: Entitlement = serde_json::from_str(
+            r#"{"status":"active","analyst":{"enabled":true,"week":{"used":10,"budget":500000,"reserved":0}}}"#,
+        )
+        .unwrap();
+        let analyst = v2.analyst.unwrap();
+        assert!(analyst.enabled);
+        assert_eq!(analyst.week.unwrap().budget, 500_000);
     }
 
     #[test]
