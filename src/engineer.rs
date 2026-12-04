@@ -47,7 +47,6 @@ use weather::learning::Learning;
 pub(crate) mod acknowledgement;
 mod pit;
 mod schedule;
-#[allow(dead_code)] // used by the strategy worker, still to be built
 pub(crate) mod strategy;
 mod timeline;
 mod tool;
@@ -1346,13 +1345,15 @@ impl Engineer {
     /// and starting or dropping the tool does its work on other threads.
     pub fn follow_recording(&mut self, rt: &Handle, sim: Option<&mut Sim>) {
         let recording = sim.and_then(|sim| {
-            let id = sim.id();
-            sim.database().map(|pool| (id, pool))
+            let (id, pit) = (sim.id(), sim.pit());
+            sim.database().map(|pool| (id, pool, pit))
         });
         // Another simulator may still be running, or this recording may disappear and return
         // at the same path. Release its conversation now rather than at the next question.
         if self.session.as_ref().is_some_and(|session| {
-            recording.is_none_or(|(_, pool)| session.db != pool.database().path())
+            recording
+                .as_ref()
+                .is_none_or(|(_, pool, _)| session.db != pool.database().path())
         }) {
             let tone = self.interruption_owes_tone();
             self.stop();
@@ -1363,15 +1364,22 @@ impl Engineer {
             }
         }
         match recording {
-            Some((sim_id, pool)) => {
-                self.tool_for(rt, sim_id, pool);
+            Some((sim_id, pool, pit)) => {
+                self.tool_for(rt, sim_id, pool, pit);
             }
             None => self.drop_tool(rt),
         }
     }
 
-    /// The tool for `pool`'s recording, started if it isn't the one being followed.
-    fn tool_for(&mut self, rt: &Handle, sim: &'static str, pool: &Pool) -> EngineerTool {
+    /// The tool for `pool`'s recording, started if it isn't the one being followed. `pit`: the
+    /// game's pit menu, which an LMU tool's strategy engine reads off the UI thread.
+    fn tool_for(
+        &mut self,
+        rt: &Handle,
+        sim: &'static str,
+        pool: &Pool,
+        pit: Option<Arc<dyn PitService>>,
+    ) -> EngineerTool {
         if let Some(tool) = &self.tool
             && tool.path() == pool.database().path()
             && tool.sim() == Some(sim)
@@ -1379,9 +1387,10 @@ impl Engineer {
             return tool.clone();
         }
         self.drop_tool(rt);
-        // The weather model is LMU's: another simulator's rain and wetness say nothing to it
+        // The weather model and the strategy engine are LMU's: another simulator's rain and
+        // wetness say nothing to them
         let tool = match sim {
-            "lmu" => EngineerTool::with_weather(pool.clone(), self.learning.clone()),
+            "lmu" => EngineerTool::with_strategy(pool.clone(), self.learning.clone(), pit),
             _ => EngineerTool::new(pool.clone()),
         };
         self.tool.insert(tool.with_sim(sim)).clone()
@@ -1585,7 +1594,7 @@ impl Engineer {
             || pit_changed
             || self.session.as_ref().is_none_or(|s| s.db != db)
         {
-            let tool = self.tool_for(rt, sim, &pool);
+            let tool = self.tool_for(rt, sim, &pool, pit.clone());
             let session = self.start(config, sim, pool, tool, pit)?;
             self.drop_session(rt);
             self.session = Some(session);
@@ -4193,15 +4202,19 @@ mod tests {
         engineer.follow_recording(&rt, Some(&mut *sim));
         assert!(engineer.tool.as_ref().unwrap().is_same(&first));
         let same = pool("a.db");
-        assert!(engineer.tool_for(&rt, sim.id(), &same).is_same(&first));
+        assert!(
+            engineer
+                .tool_for(&rt, sim.id(), &same, None)
+                .is_same(&first)
+        );
 
         // Another simulator on the same recording: another tool scoped to that simulator
-        let rescoped = engineer.tool_for(&rt, "lmu", &same);
+        let rescoped = engineer.tool_for(&rt, "lmu", &same, None);
         assert!(!rescoped.is_same(&first));
         assert_eq!(rescoped.sim(), Some("lmu"));
 
         // Another recording: another tool
-        let other = engineer.tool_for(&rt, "lmu", &pool("b.db"));
+        let other = engineer.tool_for(&rt, "lmu", &pool("b.db"), None);
         assert!(!other.is_same(&rescoped));
 
         // The simulator gone: it lets go
@@ -4225,7 +4238,7 @@ mod tests {
         let one = NonZeroUsize::new(1).unwrap();
         let pool = Pool::new(Database::read_only(Arc::new(dir.path().join("a.db"))), one, one);
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let tool = engineer.tool_for(&rt, "lmu", &pool);
+        let tool = engineer.tool_for(&rt, "lmu", &pool, None);
         let schedule_tool = ScheduleTool::new(tool.clone());
         let names = |pit: Option<&PitTool>| {
             (session_tools(&tool, &schedule_tool, pit).definitions())
@@ -4400,7 +4413,7 @@ mod tests {
         let one = NonZeroUsize::new(1).unwrap();
         let pool = Pool::new(Database::read_only(Arc::new(dir.path().join("a.db"))), one, one);
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let tool = engineer.tool_for(&rt, "lmu", &pool);
+        let tool = engineer.tool_for(&rt, "lmu", &pool, None);
         let state = Arc::new(Mutex::new(SessionState {
             conversation: Box::new(RecordingModel(Arc::default())),
             pool: pool.clone(),

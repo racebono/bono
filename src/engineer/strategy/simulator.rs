@@ -278,6 +278,7 @@ pub struct SharedLookahead {
     steps: Vec<[f64; 6]>,
     /// The weather wasn't drawn: the track is dry with no rain chance left in the forecast (or
     /// there are no laps or no usable lap time to draw over), so every lap keeps today's wetness
+    #[cfg_attr(not(test), allow(dead_code))] // only the tests check when the draws are skipped
     pub skipped_weather_draws: bool,
 }
 
@@ -392,6 +393,7 @@ impl SharedLookahead {
 
     /// Our expected clear-road time (s) on lap `k` ahead, on a fresh set of `compound` with no
     /// load; past the flag, the last lap's
+    #[cfg_attr(not(test), allow(dead_code))] // only the tests read the tables lap by lap
     pub fn lap_s(&self, compound: &Compound, k: usize) -> f64 {
         self.ours[self.index(compound)].fresh_lap_s(k)
     }
@@ -532,6 +534,7 @@ pub struct LapContext<'a> {
 }
 
 /// A rival's stop at the end of this lap
+#[cfg_attr(not(test), allow(dead_code))] // the tests' view of `rival_stop`, which races call
 #[derive(Clone, Debug, PartialEq)]
 pub struct RivalDecision {
     /// 0 to 1
@@ -549,6 +552,7 @@ pub struct RivalDecision {
 /// `sigmoid(λ·Δ + φ·ln(laps of fuel) + κ·cover + δ·damage + b)`, with Δ as `StopOptions` sets it
 /// out, and without `λ·Δ` on fuel-only timing. A stop takes the best service now from the
 /// look-ahead. `cover`: a class car within one pit loss of it, us included, stopped last lap
+#[cfg_attr(not(test), allow(dead_code))] // the tests' view of `rival_stop`, which races call
 pub fn rival_stop_chance(
     params: &StopModelParams,
     car: &CarSimState,

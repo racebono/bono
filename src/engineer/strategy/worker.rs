@@ -63,7 +63,7 @@ pub struct LiveState {
     /// The weather now, with the forecast and model the search's races run on
     pub weather: Option<WeatherNow>,
     /// The search's root in a race: every car of our class at the end of its lap in progress.
-    /// `None` outside races
+    /// `None` outside races. Our `damage_residual_s` in it is replaced by the fit's
     pub race: Option<RaceState>,
     /// Session time (s), stamped on the strategy snapshots
     pub at_s: f64,
@@ -78,6 +78,7 @@ pub enum WorkerMsg {
     /// Pit stops completed since
     Stops(Vec<PitStopRecord>),
     /// A saved recording's laps and stops from Bono Cloud
+    #[allow(dead_code)] // sent by the Bono Cloud sync, still to be built
     Digest(LapDigest),
     /// The session now, with what changed since the last: each wake-up re-roots the search on
     /// this state (or a newer one in the same burst). Only the newest state of a burst counts;
@@ -508,6 +509,11 @@ impl Worker {
         };
         if !live.fit.session.session_type.eq_ignore_ascii_case("race") {
             return;
+        }
+        // Our damage's pace loss is the fit's, which the derived thread can't know
+        let mut root = root.clone();
+        for car in root.cars.iter_mut().filter(|car| car.is_us) {
+            car.damage_residual_s = fitted.damage_residual_s;
         }
         let session = SearchSession::new(
             root.clone(),
