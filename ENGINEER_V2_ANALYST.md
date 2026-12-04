@@ -399,7 +399,7 @@ PROACTIVE_CALL:            # or "none"
 - **Brief size budget *(my call)*:** keep the rendered brief compact (~150–250 words max) so the
   Answer Path's `low`-effort prompt stays fast and cheap.
 - **Publication:** stored behind one short `RwLock`/mutex in the desktop app **and** mirrored into a
-  single-row derived table **`brief_now`** (`as_of_lap`, `as_of_session_time_s`, `trigger`,
+  single-row derived table **`brief_now`** (`as_of_lap`, `as_of_session_time_s`, `wake_trigger`,
   `posture`, `stale`, `brief_text`), so both compiled analyses and the Answer Path fallback can read
   it directly.
 - **Proactive call handoff (provisional):** emitted over a channel to Proactive Calls & Speech
