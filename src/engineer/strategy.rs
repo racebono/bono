@@ -4,6 +4,7 @@
 //!
 //! Plain Rust over data passed in, keeping no globals.
 
+pub mod calibration;
 pub mod math;
 pub mod priors;
 
