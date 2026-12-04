@@ -215,8 +215,8 @@ struct StopTally {
     /// Its stops in those races by lap since the root (0: its root lap)
     by_lap: Vec<u32>,
     by_compound: Vec<(Compound, u32)>,
-    /// Stops at the end of its root lap in every race, at the flag or not
-    root_stops: u32,
+    /// Its stops in every race, at the flag or not, by lap since the root
+    all_by_lap: Vec<u32>,
 }
 
 /// What one move's races came to
@@ -575,7 +575,7 @@ impl SearchSession {
             .rivals
             .iter()
             .position(|(id, _)| id == target_vehicle_id)
-            .map_or(0, |r| self.records[m].rivals[r].root_stops);
+            .map_or(0, |r| self.records[m].rivals[r].stops_on(0));
         Some(f64::from(stops) / self.races_done.max(1) as f64)
     }
 
@@ -749,16 +749,25 @@ impl SearchSession {
         }
     }
 
-    /// The share of races so far in which `vehicle_id` stopped at the end of its root lap under
-    /// the leading move: what the model gave a stop it then made. `None` before a race has run,
-    /// or for a car that isn't a class rival
-    pub fn actual_rival_stop_probability(&self, vehicle_id: i64) -> Option<f64> {
+    /// What the model gave a stop `vehicle_id` then made at the end of its lap in progress, its
+    /// laps now being `laps_now` (counting that lap, as [`CarSimState::laps`] does): over the
+    /// races so far under the leading move, the share of those that hadn't stopped it before that
+    /// lap which stopped it there. A car behind us can be a lap on from its root lap by now.
+    /// `None` before a race has run, for a car that isn't a class rival, for a lap before its root
+    /// lap, or when every race had already stopped it
+    ///
+    /// [`CarSimState::laps`]: super::simulator::CarSimState::laps
+    pub fn actual_rival_stop_probability(&self, vehicle_id: i64, laps_now: u32) -> Option<f64> {
         let r = self.rivals.iter().position(|&(id, _)| id == vehicle_id)?;
+        let lap_idx = laps_now.checked_sub(self.rivals[r].1)? as usize;
         if self.races_done == 0 {
             return None;
         }
         let leader = *self.ranking().first()?;
-        Some(f64::from(self.records[leader].rivals[r].root_stops) / self.races_done as f64)
+        let tally = &self.records[leader].rivals[r];
+        let earlier: u32 = (0..lap_idx).map(|k| tally.stops_on(k)).sum();
+        let open = self.races_done as u32 - earlier;
+        (open > 0).then(|| f64::from(tally.stops_on(lap_idx)) / f64::from(open))
     }
 
     /// `outcome`'s row, timed `time_s` at its race's common lap
@@ -806,8 +815,11 @@ impl MoveRecord {
 impl StopTally {
     /// Counts one race's first stop (lap since the root, compound), if any
     fn add(&mut self, reached_flag: bool, stop: Option<(usize, &Compound)>) {
-        if matches!(stop, Some((0, _))) {
-            self.root_stops += 1;
+        if let Some((lap_idx, _)) = stop {
+            if self.all_by_lap.len() <= lap_idx {
+                self.all_by_lap.resize(lap_idx + 1, 0);
+            }
+            self.all_by_lap[lap_idx] += 1;
         }
         if !reached_flag {
             return;
@@ -828,6 +840,12 @@ impl StopTally {
             Some((_, count)) => *count += 1,
             None => self.by_compound.push((compound.clone(), 1)),
         }
+    }
+
+    /// Races, at the flag or not, in which its first stop came at the end of lap `lap_idx` since
+    /// the root
+    fn stops_on(&self, lap_idx: usize) -> u32 {
+        self.all_by_lap.get(lap_idx).copied().unwrap_or(0)
     }
 
     /// The stop's laps by the car's own count, its laps at the root being `root_laps`; `None`
@@ -1363,8 +1381,12 @@ mod tests {
             assert_eq!(moves.len(), 10, "{moves:?}");
             assert_eq!(moves.iter().filter(|m| conditional(m)).count(), 6);
             session.run_batch(256);
-            let modelled = session.actual_rival_stop_probability(SLOW).unwrap();
+            let modelled = session.actual_rival_stop_probability(SLOW, 10).unwrap();
             assert!((modelled - stop_chance).abs() < 0.1, "{modelled}");
+            // A lap on, it's the chance of the races that hadn't stopped it yet: the same
+            let next = session.actual_rival_stop_probability(SLOW, 11).unwrap();
+            assert!((next - stop_chance).abs() < 0.15, "{next}");
+            assert_eq!(session.actual_rival_stop_probability(SLOW, 9), None);
             let snap = session.snapshot(WakeEvent::LapFinished, 0.0);
             let leader = &snap.plans[0];
             assert_eq!(leader.held_for, 1);

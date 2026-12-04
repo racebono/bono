@@ -94,13 +94,20 @@ pub enum WakeEvent {
     PhaseChanged,
     /// The rain level or the wetness step changed
     WeatherChanged,
-    /// A class rival requested a stop, entered the pits (`entering_pits`) or left them
-    RivalPitStateChanged {
-        vehicle_id: i64,
-        entering_pits: bool,
-    },
+    /// A class rival's pit state changed
+    RivalPitStateChanged { vehicle_id: i64, pit: RivalPit },
     /// Our own pit stop finished
     OurStopFinished,
     /// The weather surprise crossed its threshold
     WeatherSurprise,
+}
+
+/// How a class rival's pit state changed, from its `pit_state` in the standings: from none to
+/// requested is `Requested`; to entering is `Entered` (with or without a request seen before);
+/// to exiting, or a request cancelled back to none, is `Left`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RivalPit {
+    Requested,
+    Entered,
+    Left,
 }
