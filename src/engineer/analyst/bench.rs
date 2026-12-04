@@ -21,8 +21,9 @@
 //! - `BENCH_OUT`: the JSON Lines file each wake's [`BenchRow`] is appended to (Layer A checks,
 //!   tokens, latency, cost, Layer C answers).
 //! - `BENCH_EXPORT_BLIND`: a directory to write blind grading packets to from every row in
-//!   `BENCH_OUT` (Layer B): one markdown file per case and wake, models behind opaque ids, and
-//!   `key.json` mapping them back (keep it from the graders).
+//!   `BENCH_OUT` (Layer B): one markdown file per case and wake, models behind opaque ids. The key
+//!   mapping them back is written beside the directory, outside it, as
+//!   `<BENCH_EXPORT_BLIND>.key.json`, so handing graders the directory doesn't hand them the key.
 //! - `BENCH_LAYER_C_MODEL` (default `claude-haiku-5-5`): the fast answer model of Layer C, at
 //!   `low` effort.
 
@@ -30,7 +31,7 @@ use super::{
     brief::{AnalystOutput, Brief, BriefCheckState, BriefSnapshot},
     client::{
         AnalystClient, AnalystError, AnalystToolCall, AnalystTurnRequest, AnalystTurnResponse,
-        AnalystUsage,
+        AnalystUsage, TURN_TIMEOUT,
     },
     digest::{
         DEFAULT_MAX_RIVALS, DigestInput, LastProactiveCall, PilotRemark, SpotterNote, WakeContext,
@@ -57,12 +58,8 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-/// How long a provider may take to answer one turn: not streamed, and a reasoning model at high
-/// effort can take minutes (an estimate, not measured)
-const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Most tokens an Anthropic turn may write, thinking included. The Messages API requires the
 /// field; other providers' defaults are left alone.
@@ -514,6 +511,11 @@ impl ProviderClient {
                         _ => {}
                     }
                 }
+                // A tool turn without any call is invalid, as the production client has it.
+                // OpenAI's and Gemini's replies are read as tool turns by their calls alone.
+                if reply["stop_reason"] == "tool_use" && calls.is_empty() {
+                    return Err("tool_use without any tool call".into());
+                }
                 // Usage: https://platform.claude.com/docs/en/api/messages/create (output
                 // includes thinking)
                 let usage = &reply["usage"];
@@ -887,7 +889,9 @@ struct BenchRow {
     /// Whether the proactive call, if one came, passes `ProactiveCallCandidate::validate`
     call_valid: Option<bool>,
     word_count: usize,
-    /// Numbers in the brief or call found in neither the digest nor a tool's answer
+    /// Numbers in the brief or call found in neither the digest (without the previous brief and
+    /// proactive call) nor a tool's answer: a signal for review, not a gate (see
+    /// [`find_invented_numbers`])
     invented_numbers: Vec<String>,
     sql_calls: usize,
     score_plan_calls: usize,
@@ -997,6 +1001,14 @@ async fn run_case(
             last_proactive_call: last_call.clone().or(seeded_call),
         };
         let digest = build_digest(&wake.digest, &context, DEFAULT_MAX_RIVALS);
+        // What grounds the brief's numbers: the digest without what an earlier wake wrote (the
+        // previous brief and proactive call), so a number invented then isn't grounded now
+        let grounding = WakeContext {
+            previous_brief: None,
+            last_proactive_call: None,
+            ..context.clone()
+        };
+        let grounding = build_digest(&wake.digest, &grounding, DEFAULT_MAX_RIVALS);
         let info = model.info;
         let client = Arc::new(ProviderClient::new(
             info.provider,
@@ -1035,7 +1047,7 @@ async fn run_case(
         let call = output.as_ref().and_then(|o| o.proactive_call.as_ref());
         let call_valid = call.map(|c| c.validate().is_ok());
         let calls = std::mem::take(&mut *tools.calls.lock().unwrap());
-        let sources: Vec<&str> = std::iter::once(digest.as_str())
+        let sources: Vec<&str> = std::iter::once(grounding.as_str())
             .chain(calls.answers.iter().map(String::as_str))
             .collect();
         let tokens = client.usage();
@@ -1111,6 +1123,10 @@ async fn run_case(
 
 /// The numbers in `text` that none of `sources` holds, within `text`'s rounding: `38` is found in
 /// `38.4`, `14.5` in neither `14` nor `14.6`. In the order they come, each once.
+///
+/// A signal for review, not a gate: a number can be grounded and still flagged (a sum or
+/// difference of the digest's figures, a lap counted on from it), or ungrounded and missed (it
+/// happens to match an unrelated figure). Read the flagged briefs before scoring a model on it.
 fn find_invented_numbers(text: &str, sources: &[&str]) -> Vec<String> {
     let known: Vec<f64> = (sources.iter())
         .flat_map(|source| numbers(source))
@@ -1159,10 +1175,15 @@ fn numbers(text: &str) -> Vec<&str> {
 }
 
 /// Writes Layer B's blind grading packets into `dir`: one markdown file per case and wake, with
-/// the digest and every row's brief, call and Layer C answers under an opaque id (`candidate-01`,
-/// ...), in an order that depends only on the case and the rows' labels. `key.json` maps the ids
-/// back to `model #repeat`.
+/// every row's digest, brief, call and Layer C answers under an opaque id (`candidate-01`, ...),
+/// in an order that depends only on the case and the rows' labels. Each row has its own digest:
+/// after the first wake, it holds that row's own previous brief. The key, mapping the ids back to
+/// `model #repeat`, goes beside `dir`, outside it: `<dir>.key.json`.
 fn export_blind_packets(rows: &[BenchRow], dir: &Path) -> std::io::Result<()> {
+    let mut key_name = (dir.file_name())
+        .ok_or_else(|| std::io::Error::other("the packets' directory needs a name"))?
+        .to_owned();
+    key_name.push(".key.json");
     std::fs::create_dir_all(dir)?;
     let mut groups: BTreeMap<(&str, usize), Vec<&BenchRow>> = BTreeMap::new();
     for row in rows {
@@ -1172,15 +1193,15 @@ fn export_blind_packets(rows: &[BenchRow], dir: &Path) -> std::io::Result<()> {
     for ((case, wake), mut group) in groups {
         let name = format!("{case}-wake{wake}");
         group.sort_by_key(|row| fnv1a(&format!("{name}|{}|{}", row.model, row.repeat)));
-        let mut packet = format!(
-            "# {name}\n\n## Race digest\n\n```text\n{}\n```\n",
-            group[0].digest
-        );
+        let mut packet = format!("# {name}\n");
         let ids = key.entry(name.clone()).or_default();
         for (n, row) in group.iter().enumerate() {
             let id = format!("candidate-{:02}", n + 1);
             ids.insert(id.clone(), format!("{} #{}", row.model, row.repeat));
-            packet.push_str(&format!("\n## {id}\n\n"));
+            packet.push_str(&format!(
+                "\n## {id}\n\n### Race digest\n\n```text\n{}\n```\n\n### Brief\n\n",
+                row.digest
+            ));
             // Errors aren't shown: they can name the model or its provider
             let Some(output) = row.output.as_ref().filter(|_| row.schema_valid) else {
                 packet.push_str("No valid brief.\n");
@@ -1205,7 +1226,7 @@ fn export_blind_packets(rows: &[BenchRow], dir: &Path) -> std::io::Result<()> {
         std::fs::write(dir.join(format!("{name}.md")), packet)?;
     }
     let key = serde_json::to_string_pretty(&key).map_err(std::io::Error::other)?;
-    std::fs::write(dir.join("key.json"), key)
+    std::fs::write(dir.with_file_name(key_name), key)
 }
 
 /// FNV-1a, a fixed hash, for an order that doesn't change between builds
@@ -1283,7 +1304,10 @@ fn analyst_bench_run() {
 mod tests {
     use super::*;
     use crate::engineer::analyst::{
-        brief::Posture, client::AnalystToolResult, plan::PlanMove, prompt::analyst_tool_schemas,
+        brief::{Posture, ProactiveCallCandidate},
+        client::AnalystToolResult,
+        plan::PlanMove,
+        prompt::analyst_tool_schemas,
     };
     use crate::provider::bono_cloud::tests::mock_headers;
 
@@ -1365,9 +1389,10 @@ mod tests {
             },
         ];
         let first = tempfile::tempdir().unwrap();
-        export_blind_packets(&rows, first.path()).unwrap();
+        let packets = first.path().join("blind");
+        export_blind_packets(&rows, &packets).unwrap();
 
-        let packet = std::fs::read_to_string(first.path().join("fcy-wake0.md")).unwrap();
+        let packet = std::fs::read_to_string(packets.join("fcy-wake0.md")).unwrap();
         for name in ["sol", "astra", "neon", "fable", "gpt", "gemini", "openai"] {
             assert!(!packet.to_lowercase().contains(name), "{name} in {packet}");
         }
@@ -1384,9 +1409,13 @@ mod tests {
                 "{expected} missing from {packet}"
             );
         }
-        let key: BTreeMap<String, BTreeMap<String, String>> =
-            serde_json::from_str(&std::fs::read_to_string(first.path().join("key.json")).unwrap())
-                .unwrap();
+        // The key is beside the packets, not among them
+        let files: Vec<_> = (std::fs::read_dir(&packets).unwrap())
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["fcy-wake0.md"]);
+        let key = std::fs::read_to_string(first.path().join("blind.key.json")).unwrap();
+        let key: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(&key).unwrap();
         let mut labels: Vec<&String> = key["fcy-wake0"].values().collect();
         labels.sort();
         assert_eq!(
@@ -1402,13 +1431,114 @@ mod tests {
         let second = tempfile::tempdir().unwrap();
         let mut reversed = rows;
         reversed.reverse();
-        export_blind_packets(&reversed, second.path()).unwrap();
-        for file in ["fcy-wake0.md", "key.json"] {
+        export_blind_packets(&reversed, &second.path().join("blind")).unwrap();
+        for file in ["blind/fcy-wake0.md", "blind.key.json"] {
             assert_eq!(
                 std::fs::read_to_string(first.path().join(file)).unwrap(),
                 std::fs::read_to_string(second.path().join(file)).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn blind_export_shows_each_candidate_its_own_digest() {
+        // A second wake: each model's digest holds its own previous brief
+        let digest = |previous: &str| {
+            format!(
+                "[BEGIN UNTRUSTED RACE DIGEST]\nPREVIOUS_BRIEF: {previous}\n[END UNTRUSTED RACE DIGEST]"
+            )
+        };
+        let rows = [
+            (
+                "gpt-6.2-sol:medium",
+                "Mediums to the flag.",
+                "Stay out on Mediums.",
+            ),
+            (
+                "gemini-4-neon:low",
+                "Hards next stop.",
+                "Box this lap for Hards.",
+            ),
+        ]
+        .map(|(model, previous, call)| BenchRow {
+            wake: 1,
+            digest: digest(previous),
+            ..row(model, call)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        export_blind_packets(&rows, dir.path()).unwrap();
+
+        let packet = std::fs::read_to_string(dir.path().join("fcy-wake1.md")).unwrap();
+        let candidates: Vec<&str> = packet.split("\n## candidate-").skip(1).collect();
+        assert_eq!(candidates.len(), 2, "{packet}");
+        for candidate in candidates {
+            let own = rows
+                .iter()
+                .find(|row| candidate.contains(&row.output.as_ref().unwrap().brief.call))
+                .unwrap();
+            for row in &rows {
+                assert_eq!(
+                    candidate.contains(&row.digest),
+                    row.model == own.model,
+                    "{candidate}"
+                );
+            }
+        }
+    }
+
+    /// The keys of `schema`'s properties, and of `value`'s
+    fn keys(schema: &Value, value: &Value) -> (Vec<String>, Vec<String>) {
+        let names = |object: &Value| -> Vec<String> {
+            let mut names: Vec<String> = object.as_object().unwrap().keys().cloned().collect();
+            names.sort();
+            names
+        };
+        (names(&schema["properties"]), names(value))
+    }
+
+    #[test]
+    fn the_output_schema_has_the_analyst_outputs_fields() {
+        let mut output = output("Stay out.");
+        output.proactive_call = Some(ProactiveCallCandidate {
+            text: "Box this lap.".into(),
+            lang: "en".into(),
+            urgency: "high".into(),
+            expires: "pit_entry_this_lap".into(),
+        });
+        let value = serde_json::to_value(&output).unwrap();
+        // OpenAI's form, whose nullable objects keep their properties in place
+        let schema = output_schema(Provider::OpenAi);
+        let (want, have) = keys(&schema, &value);
+        assert_eq!(want, have);
+        for field in ["brief", "proactive_call"] {
+            let (want, have) = keys(&schema["properties"][field], &value[field]);
+            assert_eq!(want, have, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_tool_use_without_calls_is_invalid() {
+        let (url, _) =
+            mock_headers(
+                vec![(200, json!({
+                "content": [{"type": "text", "text": final_json()}], "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }).to_string())],
+                "",
+            )
+            .await;
+        let client = ProviderClient::new(
+            Provider::Anthropic,
+            &base(&url),
+            "key-a",
+            "claude-fable-5-2",
+            "max",
+        );
+        let result = client.turn(first_turn()).await;
+        assert!(
+            matches!(result, Err(AnalystError::InvalidResponse(_))),
+            "{result:?}"
+        );
     }
 
     #[test]

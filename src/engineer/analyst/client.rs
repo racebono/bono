@@ -20,8 +20,8 @@ use std::{fmt, time::Duration};
 
 /// How long the website may take to answer a turn. It isn't streamed, and a reasoning model at
 /// high effort can take a minute or more (an estimate, not measured); an urgent wake cancels the
-/// turn sooner by dropping it.
-const TURN_TIMEOUT: Duration = Duration::from_secs(120);
+/// turn sooner by dropping it. The benchmark holds its models to it too.
+pub(super) const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One turn of a wake, as it's sent.
 #[derive(Clone, Debug, Serialize)]

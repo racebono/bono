@@ -933,6 +933,9 @@ struct Watch {
     next: ConditionId,
     /// When the last snapshot was due
     published: Option<Instant>,
+    /// Why the race for the race analyst couldn't be read, while it can't: logged once, not at
+    /// every snapshot
+    race_error: Option<String>,
     /// Snapshots only when a test asks for them
     #[cfg(test)]
     manual: bool,
@@ -1170,10 +1173,20 @@ impl Data {
         )?;
         // What the race analyst's told: the snapshot goes on without it if it can't be read
         let race = match stream.now_written && session_type.as_deref() == Some("race") {
-            true => race_now(conn).unwrap_or_else(|e| {
-                log::debug!("Couldn't read the race for the race analyst: {e:#}");
-                None
-            }),
+            true => match race_now(conn) {
+                Ok(race) => {
+                    watch.race_error = None;
+                    race
+                }
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    if watch.race_error.as_ref() != Some(&error) {
+                        log::debug!("Couldn't read the race for the race analyst: {error}");
+                    }
+                    watch.race_error = Some(error);
+                    None
+                }
+            },
             false => None,
         };
         let strategy = strategy_line(conn, session_type.as_deref() == Some("race"))?;

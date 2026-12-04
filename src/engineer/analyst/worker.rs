@@ -25,7 +25,16 @@ use crate::engineer::{tool::BriefRow, weather::surprise::Surprise};
 use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::VecDeque, mem, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    mem,
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     time::Instant,
@@ -128,6 +137,7 @@ enum Msg {
 pub struct AnalystWorkerHandle {
     tx: UnboundedSender<Msg>,
     store: BriefStore,
+    halted: Arc<AtomicBool>,
 }
 
 impl AnalystWorkerHandle {
@@ -159,6 +169,12 @@ impl AnalystWorkerHandle {
     pub fn shutdown(&self) {
         let _ = self.tx.send(Msg::Shutdown);
     }
+
+    /// Whether Bono Cloud refused the analyst (not entitled, or no allowance left): the worker
+    /// won't wake again, so it no longer draws on the lease
+    pub fn halted(&self) -> bool {
+        self.halted.load(Ordering::Relaxed)
+    }
 }
 
 /// Starts the analyst worker, on the current Tokio runtime (it panics outside one). Once Bono
@@ -175,6 +191,7 @@ pub fn spawn_analyst_worker(
     let _ = mirror_tx.send(None);
     tokio::spawn(mirror_briefs(deps.mirror.clone(), mirror_rx));
     let store = BriefStore::default();
+    let halted = Arc::new(AtomicBool::new(false));
     let worker = Worker {
         deps,
         call_tx,
@@ -188,10 +205,10 @@ pub fn spawn_analyst_worker(
         remarks: VecDeque::new(),
         spotter_calls: VecDeque::new(),
         last_call: None,
-        halted: false,
+        halted: halted.clone(),
     };
     tokio::spawn(worker.run(rx));
-    AnalystWorkerHandle { tx, store }
+    AnalystWorkerHandle { tx, store, halted }
 }
 
 /// Writes the rows into `brief_now` one after the other, in the order they were sent, so the
@@ -257,8 +274,9 @@ struct Worker {
     /// With when each came
     spotter_calls: VecDeque<(Instant, SpotterNote)>,
     last_call: Option<LastProactiveCall>,
-    /// Bono Cloud refused the analyst (not entitled, or no allowance left): no more wakes
-    halted: bool,
+    /// Bono Cloud refused the analyst (not entitled, or no allowance left): no more wakes. Shared
+    /// with the handle.
+    halted: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -334,7 +352,7 @@ impl Worker {
         self.latest = Some(input.clone());
 
         // Halted, the analyst won't wake again, so the gate isn't asked
-        if self.halted {
+        if self.halted.load(Ordering::Relaxed) {
             return;
         }
         match (self.gate).evaluate(&input, current.as_ref().map(|(snap, _)| snap)) {
@@ -452,7 +470,7 @@ impl Worker {
             Ok(Err(e @ (AnalystError::NotEntitled | AnalystError::AllowanceExhausted { .. }))) => {
                 // Logged once: no wake follows. No brief is left to go stale either.
                 log::warn!("The race analyst stops for this session: {e}");
-                self.halted = true;
+                self.halted.store(true, Ordering::Relaxed);
                 self.store.clear();
                 self.mirror(None);
                 None
@@ -1246,10 +1264,13 @@ mod tests {
             worker.push_state(tick(race(1, 100.0)));
             settle().await;
             assert!(fakes.mirror.last().is_some());
+            assert!(!worker.halted());
 
             worker.push_state(tick(fcy(2, 200.0)));
             settle().await;
             assert_eq!(fakes.client.requests().len(), 2);
+            // The handle says so, for the engineer to end the lease
+            assert!(worker.halted());
             // No brief is left to go stale
             assert_eq!(brief_call(&store, &fcy(2, 204.0)), None);
             assert_eq!(fakes.mirror.last(), None);

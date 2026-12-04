@@ -242,15 +242,16 @@ impl RaceAnalyst {
     }
 
     /// Ends the worker
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         if let Some(running) = self.running.take() {
             running.handle.shutdown();
         }
     }
 
-    /// Whether the worker runs, drawing on the lease
-    pub fn running(&self) -> bool {
-        self.running.is_some()
+    /// Whether the worker runs and may still wake, drawing on the lease: once Bono Cloud refused
+    /// it (halted), it won't ask again this race
+    pub fn draws_on_lease(&self) -> bool {
+        (self.running.as_ref()).is_some_and(|running| !running.handle.halted())
     }
 
     /// Whether the signed-in account may use the analyst, as last asked
@@ -645,7 +646,7 @@ mod tests {
         // Entitled, in the race asked about, with the setting on: it runs
         let mut analyst = asked(true, user, Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
-        assert!(analyst.running());
+        assert!(analyst.draws_on_lease());
         assert!(analyst.brief_store().is_some());
 
         // Turned off: it stops
@@ -661,7 +662,7 @@ mod tests {
         let in_race = progress(1, "race");
         let mut analyst = asked(true, "user-1", Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
-        assert!(analyst.running());
+        assert!(analyst.draws_on_lease());
 
         // The next session: the worker for this race ends, until the website says for that one
         let next = Progress {
@@ -686,7 +687,7 @@ mod tests {
         analyst.update(&rt, race(true, &account, &tool, &in_race));
 
         let released = analyst.quit();
-        assert!(!analyst.running());
+        assert!(!analyst.draws_on_lease());
         let released = tokio::time::timeout(Duration::from_secs(5), released.unwrap()).await;
         assert!(matches!(released, Ok(Ok(()))));
     }

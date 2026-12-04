@@ -1466,7 +1466,9 @@ impl Engineer {
     fn drop_tool(&mut self, rt: &Handle) {
         if let Some(tool) = self.tool.take() {
             rt.spawn_blocking(move || drop(tool));
-            // The game's over: so is its lease
+            // The game's over: so is its lease. The race analyst stops first, so a wake of its
+            // can't start the lease again for the old game.
+            self.analyst.stop();
             if let Some((_, lease)) = &self.cloud_lease {
                 lease.end();
             }
@@ -2021,10 +2023,10 @@ impl Engineer {
                 }
             }
         }
-        // Bono Cloud's no longer picked, and the race analyst isn't running: the lease isn't needed
-        // until one of them asks again
+        // Bono Cloud's no longer picked, and the race analyst doesn't draw on the lease (it isn't
+        // running, or Bono Cloud halted it): the lease isn't needed until one of them asks again
         if !matches!(config.get().model.provider(), ModelProvider::BonoCloud)
-            && !self.analyst.running()
+            && !self.analyst.draws_on_lease()
             && let Some((_, lease)) = &self.cloud_lease
         {
             lease.end();
