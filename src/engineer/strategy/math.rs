@@ -40,6 +40,7 @@ pub fn cholesky_decompose(matrix: &[f64], n: usize) -> Option<Cholesky> {
 
 /// Solves `A·x = rhs` for the factored `A`: `L·y = rhs` forward, then `Lᵀ·x = y` back
 pub fn cholesky_solve(chol: &Cholesky, rhs: &[f64]) -> Vec<f64> {
+    assert_eq!(rhs.len(), chol.n);
     let y = forward(chol, rhs);
     back(chol, &y)
 }
@@ -53,6 +54,7 @@ pub fn cholesky_sample_draws(
     count: usize,
     rng: &mut impl rand::Rng,
 ) -> Vec<Vec<f64>> {
+    assert_eq!(mean.len(), chol.n);
     (0..count)
         .map(|_| {
             let z: Vec<f64> = (0..chol.n).map(|_| normal(rng)).collect();
@@ -172,14 +174,21 @@ mod tests {
         assert!((x[0] - 1.75).abs() < 1e-10);
         assert!((x[1] - 1.50).abs() < 1e-10);
 
-        // Draws with precision A (covariance A⁻¹): the sample mean is near x, the variance near
-        // (A⁻¹)[0,0] = 3 / (12 − 4) = 0.375
+        // Draws with precision A (covariance A⁻¹): the sample mean is near x, the covariance near
+        // A⁻¹ = [[3, −2], [−2, 4]] / (12 − 4) = [[0.375, −0.25], [−0.25, 0.5]]
         let mut rng = KeyedRng::new(42, 0, 0, RngPurpose::ParamDraw);
         let draws = cholesky_sample_draws(&chol, &x, 4000, &mut rng);
-        let mean0 = draws.iter().map(|d| d[0]).sum::<f64>() / draws.len() as f64;
-        let var0 = draws.iter().map(|d| (d[0] - mean0).powi(2)).sum::<f64>() / draws.len() as f64;
+        let n = draws.len() as f64;
+        let mean = |i: usize| draws.iter().map(|d| d[i]).sum::<f64>() / n;
+        let (mean0, mean1) = (mean(0), mean(1));
+        let cov = |i: usize, mi: f64, j: usize, mj: f64| {
+            draws.iter().map(|d| (d[i] - mi) * (d[j] - mj)).sum::<f64>() / n
+        };
         assert!((mean0 - 1.75).abs() < 0.05);
-        assert!((var0 - 0.375).abs() < 0.05);
+        assert!((mean1 - 1.50).abs() < 0.05);
+        assert!((cov(0, mean0, 0, mean0) - 0.375).abs() < 0.05);
+        assert!((cov(1, mean1, 1, mean1) - 0.5).abs() < 0.05);
+        assert!((cov(0, mean0, 1, mean1) + 0.25).abs() < 0.05);
     }
 
     #[test]

@@ -89,8 +89,8 @@ pub enum WakeEvent {
     PhaseChanged,
     /// The rain level or the wetness step changed
     WeatherChanged,
-    /// A class rival requested a stop, entered the pits or left them
-    RivalPitStateChanged { vehicle_id: i64 },
+    /// A class rival requested a stop, entered the pits (`entering_pits`) or left them
+    RivalPitStateChanged { vehicle_id: i64, entering_pits: bool },
     /// Our own pit stop finished
     OurStopFinished,
     /// The weather surprise crossed its threshold
