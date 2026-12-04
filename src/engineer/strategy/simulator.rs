@@ -1129,6 +1129,9 @@ pub struct RaceOutcome {
     pub laps_completed: u32,
     /// Ours since the start (s)
     pub total_time_s: f64,
+    /// Our race time (s) at each crossing of the line: the root lap's end first, then one a lap,
+    /// to the flag or the last lap before we ran dry. Moves compare their times at a common lap
+    pub our_crossings_s: Vec<f64>,
     /// We set off on a lap without the fuel or energy for it (see [`laps_of`]); the race stops
     /// there
     pub ran_dry: bool,
@@ -1438,6 +1441,7 @@ impl<'a> Simulator<'a> {
             class_size: root.cars.len(),
             laps_completed: 0,
             total_time_s: 0.0,
+            our_crossings_s: Vec::new(),
             ran_dry: false,
             reached_flag: false,
             rival_first_stops: Vec::new(),
@@ -1459,6 +1463,7 @@ impl<'a> Simulator<'a> {
             }
         }
         let ahead = car_ahead_of_us(&state);
+        outcome.our_crossings_s.push(state.cars[us].race_time_s);
         self.cache.start(&self.env, seed);
         if self.rain_level_at(seed, state.cars[us].race_time_s) >= 2 {
             outcome.rain_reached_level2_by_lap = Some(0);
@@ -1506,6 +1511,9 @@ impl<'a> Simulator<'a> {
             if lap.ran_dry {
                 outcome.ran_dry = true;
                 break;
+            }
+            if self.scratch.runs[us] {
+                outcome.our_crossings_s.push(state.cars[us].race_time_s);
             }
         }
         outcome.reached_flag = !outcome.ran_dry && state.finished();
