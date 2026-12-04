@@ -59,8 +59,13 @@ const TELEMETRY_TEXT_CHARS: usize = 128;
 /// Quote external text at the model boundary, without changing stored names or lookups.
 /// Escaping prevents forged output lines; it cannot remove natural-language instructions.
 pub(crate) fn telemetry_text(text: &str) -> String {
+    quoted(text, TELEMETRY_TEXT_CHARS)
+}
+
+/// [`telemetry_text`], cut after `max_chars` characters
+fn quoted(text: &str, max_chars: usize) -> String {
     let mut escaped = String::from("\"");
-    for c in text.chars().take(TELEMETRY_TEXT_CHARS) {
+    for c in text.chars().take(max_chars) {
         match c {
             '\"' => escaped.push_str("\\\""),
             '\\' => escaped.push_str("\\\\"),
@@ -72,7 +77,7 @@ pub(crate) fn telemetry_text(text: &str) -> String {
             c => escaped.push(c),
         }
     }
-    if text.chars().nth(TELEMETRY_TEXT_CHARS).is_some() {
+    if text.chars().nth(max_chars).is_some() {
         escaped.push('\u{2026}');
     }
     escaped.push('"');
@@ -2930,7 +2935,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         .clone()
         .filter(|progress| progress.epoch == ctx.epoch.id);
     let progress = progress.as_ref();
-    if let Some(line) = laps_line(ctx, sc, progress.and_then(|p| p.last_lap)) {
+    if let Some(line) = laps_line(ctx, sc, progress) {
         say!(out, "LAPS {line}");
     }
 
@@ -3085,7 +3090,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         .and_then(|p| p.brief.as_ref())
         .filter(|brief| brief.status != BriefStatus::Absent);
     if let Some(brief) = brief {
-        // On one line, whatever it holds
+        // Quoted, whole: on one line whatever it holds, the session's names it may quote too
         say!(
             out,
             "BRIEF_NOW {} | call: {} | {}",
@@ -3093,8 +3098,8 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
                 BriefStatus::Stale => "STALE",
                 _ => "FRESH",
             },
-            one_line(&brief.call_line),
-            one_line(&brief.text)
+            quoted(&brief.call_line, usize::MAX),
+            quoted(&brief.text, usize::MAX)
         );
     } else {
         say!(out, "BRIEF_NOW ABSENT");
@@ -3156,35 +3161,40 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             pressures("tire_cold_pressure")
         );
     } else if reported {
-        // Each wheel's `column` as `show` has it; none when no wheel reports it
-        let per_wheel = |column: &str, show: &dyn Fn(f64) -> String| {
-            let reported = wheels.values().any(|r| r.f(column).is_some());
-            reported.then(|| {
-                (0..4)
-                    .filter_map(|w| {
-                        let value = wheels.get(&w)?.f(column);
-                        Some(format!("{} {}", WHEELS[w], value.map_or("-".into(), show)))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
+        // The data thread's: whether the sim's tire_wear is what's left or what's worn is told
+        // from how it moves (see `wheels_now`)
+        let tyre_wear = progress
+            .and_then(|p| p.tyre_wear)
+            .filter(|(vehicle, _)| *vehicle == ctx.vehicle)
+            .map(|(_, wear)| wear);
+        // Each tyre's `value` with `decimals`, none when no tyre has one
+        let per_tyre = |value: fn(&TyreWear) -> Option<f64>, decimals| {
+            let wear = tyre_wear.filter(|wear| wear.iter().any(|w| value(w).is_some()))?;
+            let tyres = (0..4)
+                .map(|w| format!("{} {}", WHEELS[w], fmt(value(&wear[w]), decimals, "%")))
+                .collect::<Vec<_>>();
+            Some(tyres.join(" "))
         };
-        // What's left, on the simulators with a reading (see the header's tire_wear)
-        let tread = per_wheel("tire_wear", &|v| pct(Some(v))).map(|t| format!(" | tread left {t}"));
-        let wear = progress
-            .and_then(|p| p.wear_per_lap)
-            .filter(|(vehicle, wear)| *vehicle == ctx.vehicle && wear.iter().any(Option::is_some))
-            .map(|(_, wear)| {
-                let rates = (0..4).map(|w| format!("{} {}", WHEELS[w], fmt(wear[w], 2, "%")));
-                format!(" | wear/lap {}", rates.collect::<Vec<_>>().join(" "))
+        let tread = per_tyre(|w| w.life_left_pct, 1).map(|t| format!(" | tread left {t}"));
+        let wear = per_tyre(|w| w.per_lap_pct, 2).map(|t| format!(" | wear/lap {t}"));
+        // Each brake's own optimum, where the sim gives it (RaceRoom)
+        let brakes = wheels
+            .values()
+            .any(|r| r.f("brake_temperature").is_some())
+            .then(|| {
+                let brake = |r: &Row| {
+                    let optimal = r.f("brake_optimal_temperature");
+                    format!(
+                        "{}{}",
+                        fmt(r.f("brake_temperature"), 0, ""),
+                        optimal.map_or(String::new(), |o| format!(" (optimal {o:.0})"))
+                    )
+                };
+                let brakes = (0..4)
+                    .filter_map(|w| Some(format!("{} {}", WHEELS[w], brake(wheels.get(&w)?))))
+                    .collect::<Vec<_>>();
+                format!(" | brake C {}", brakes.join(" "))
             });
-        let brakes = per_wheel("brake_temperature", &|v| format!("{v:.0}")).map(|b| {
-            let optimal = wheels
-                .values()
-                .find_map(|r| r.f("brake_optimal_temperature"))
-                .map(|o| format!(" (optimal {o:.0})"));
-            format!(" | brake C {b}{}", optimal.unwrap_or_default())
-        });
         say!(
             out,
             "TYRES centre temp C: {temps}{} | pressure kPa FL/FR/RL/RR {}{}{}{}",
@@ -3291,7 +3301,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         session_type: session("session_type"),
         phase: session("phase"),
         brief_status: brief.map_or(BriefStatus::Absent, |brief| brief.status),
-        brief_call: brief.map(|brief| one_line(&brief.call_line)),
+        brief_call: brief.map(|brief| brief.call_line.clone()),
         strategy_now_present: strategy_now.is_some(),
         active_alerts,
     })
@@ -3311,31 +3321,37 @@ pub struct SituationHeader {
     pub active_alerts: String,
 }
 
-/// `text` on one line: every run of whitespace, line breaks too, one space
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// The player's last and best laps, and their class leader's: the overall leader's too, when
 /// that's another class's. None without the player's standings.
-fn laps_line(ctx: &Ctx, sc: &Scoring, last_lap: Option<(i64, i64, bool)>) -> Option<String> {
+fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<String> {
     let me = sc.player.as_ref()?;
     // Some sims say 0 or less for no time
     let lap_time = |r: &Row, column| r.f(column).filter(|t| *t > 0.0);
-    let last = lap_time(me, "last_lap_time");
-    // The data thread's word on the lap before this one, the last one's
-    let validity = last_lap
-        .filter(|(vehicle, lap, _)| {
-            *vehicle == ctx.vehicle && Some(lap + 1) == ctx.player.i("lap") && last.is_some()
-        })
-        .map_or("", |(.., invalid)| match invalid {
-            true => " (invalid)",
-            false => " (valid)",
-        });
+    // The data thread's lap before this one, its time and verdict together. Else the
+    // standings', with no verdict: their last lap time can still be the lap before's for a while
+    let (last, validity) = match progress.and_then(|p| p.last_lap).filter(|lap| {
+        lap.vehicle == ctx.vehicle && Some(lap.lap + 1) == ctx.player.i("lap")
+    }) {
+        Some(lap) => (
+            lap.time_s.filter(|t| *t > 0.0),
+            match lap.invalid {
+                Some(true) => " (invalid)",
+                Some(false) => " (valid)",
+                None => " (validity pending)",
+            },
+        ),
+        None => (lap_time(me, "last_lap_time"), ""),
+    };
     let mut parts = vec![
         format!("last {}{validity}", fmt_lap(last)),
         format!("best {}", fmt_lap(lap_time(me, "best_lap_time"))),
     ];
+    // In races, the data thread's gaps: the standings' last rows are from whenever each car's
+    // last changed, so subtracting them can be far off
+    let gaps = progress
+        .and_then(|p| p.leader_gaps.as_ref())
+        .filter(|(player, _)| *player == ctx.vehicle)
+        .map_or(&[][..], |(_, gaps)| gaps.as_slice());
 
     let race = sc.session.as_ref().and_then(|s| s.text("session_type")) == Some("race");
     let leader = |r: &Row, with_class: bool| {
@@ -3352,15 +3368,16 @@ fn laps_line(ctx: &Ctx, sc: &Scoring, last_lap: Option<(i64, i64, bool)>) -> Opt
             .map_or(String::new(), |class| {
                 format!(" (class={})", telemetry_text(class))
             });
-        // In races the gap on the road, by the standings' last rows; else the best laps'
+        // In races how far ahead in the race, when known; else the best laps' difference
         let gap = if race {
-            let laps =
-                me.i("laps_behind_leader").unwrap_or(0) - r.i("laps_behind_leader").unwrap_or(0);
-            match laps {
-                1 => Some("1 lap".to_owned()),
-                laps if laps > 1 => Some(format!("{laps} laps")),
-                _ => (me.f("time_behind_leader").zip(r.f("time_behind_leader")))
-                    .map(|(me, them)| format!("{:.1}s", me - them)),
+            let gap = gaps.iter().find(|gap| Some(gap.vehicle) == r.i("vehicle_id"));
+            match gap.map(|gap| (gap.laps, gap.seconds)) {
+                Some((Some(1), _)) => Some("1 lap".to_owned()),
+                Some((Some(laps), _)) if laps > 1 => Some(format!("{laps} laps")),
+                Some((Some(0) | None, Some(seconds))) if seconds >= 0.0 => {
+                    Some(format!("{seconds:.1}s"))
+                }
+                _ => None,
             }
         } else {
             (lap_time(me, "best_lap_time").zip(lap_time(r, "best_lap_time")))
@@ -5274,9 +5291,11 @@ mod tests {
                  body_damage_left, body_damage_right, body_damage_rear_left, body_damage_rear,
                  body_damage_rear_right)
              SELECT id, vehicle_id, session_time, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-             FROM telemetry WHERE vehicle_id = 1 ORDER BY id DESC LIMIT 1;",
+             FROM telemetry WHERE vehicle_id = 1 ORDER BY id DESC LIMIT 1;
+             UPDATE telemetry_wheel SET brake_optimal_temperature = 400 + 10 * wheel;",
         )
         .unwrap();
+        drop(conn);
         let engineer = reopen(&dir);
         engineer.publish_progress().await.unwrap();
         let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
@@ -5284,17 +5303,34 @@ mod tests {
         let tyres = line_starting(&out, "TYRES ");
         assert!(tyres.starts_with("TYRES centre temp C: FL "), "{tyres}");
         assert!(
-            tyres.contains("| tread left FL 96.9% FR 96.9% RL 96.9% RR 96.9% | wear/lap FL "),
+            tyres.contains(
+                "| tread left FL 96.9% FR 96.9% RL 96.9% RR 96.9% \
+                 | wear/lap FL 1.00% FR 1.00% RL 1.00% RR 1.00% |"
+            ),
             "{tyres}"
         );
+        // Each brake with its own optimum
         assert!(
-            tyres.ends_with("| brake C FL 300 FR 300 RL 300 RR 300"),
+            tyres.ends_with(
+                "| brake C FL 300 (optimal 400) FR 300 (optimal 410) RL 300 (optimal 420) \
+                 RR 300 (optimal 430)"
+            ),
             "{tyres}"
         );
+        // The race gap to the leader is the one `cars_now` has
+        let gap = run(
+            &engineer,
+            serde_json::json!({"command": "sql", "query":
+                "SELECT printf('%.1f', race_gap_to_player_s) FROM cars_now WHERE vehicle_id = 2"}),
+        )
+        .await;
+        let gap = gap.lines().last().unwrap().trim_matches('"');
         assert_eq!(
             line_starting(&out, "LAPS "),
-            "LAPS last 1:40.000 (valid) | best 1:40.000 | class leader \"Fischer\" best \
-             1:39.800, gap 0.2s"
+            format!(
+                "LAPS last 1:40.000 (valid) | best 1:40.000 | class leader \"Fischer\" best \
+                 1:39.800, gap {gap}s"
+            )
         );
         assert_eq!(
             line_starting(&out, "ENGINE "),
@@ -5302,21 +5338,143 @@ mod tests {
         );
         let info = line_starting(&out, "INFO (only if it bears on the question)");
         assert!(info.contains("damage none"), "{info}");
+    }
 
-        // Multiclass: the player leads their class, and the overall leader is another class's
+    /// The last lap's time and verdict are the data thread's, of the same lap; there's no verdict
+    /// while the line may still cancel it, nor for the standings' time
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_gives_no_verdict_on_a_lap_the_line_may_still_cancel() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let set = |change: &dyn Fn(&mut LastLap)| {
+            let mut progress = lock(&engineer.inner.shared.progress);
+            change(progress.as_mut().unwrap().last_lap.as_mut().unwrap());
+        };
+        set(&|lap| {
+            assert_eq!((lap.vehicle, lap.lap, lap.invalid), (1, 3, Some(false)));
+            lap.time_s = Some(101.5);
+            lap.invalid = None;
+        });
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            line_starting(&out, "LAPS ")
+                .starts_with("LAPS last 1:41.500 (validity pending) | best 1:40.000 |"),
+            "{out}"
+        );
+        assert!(!out.contains("(valid)"), "{out}");
+
+        set(&|lap| lap.invalid = Some(true));
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            line_starting(&out, "LAPS ").starts_with("LAPS last 1:41.500 (invalid) |"),
+            "{out}"
+        );
+
+        // Not yet the lap just finished: the standings' last time, with no verdict
+        set(&|lap| lap.lap = 2);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            line_starting(&out, "LAPS ").starts_with("LAPS last 1:40.000 | best 1:40.000 |"),
+            "{out}"
+        );
+    }
+
+    /// In races, a leader's gap is the data thread's, given only when it's known: never one
+    /// worked out from the standings' last rows, which can be stale, not given, or laps down to
+    /// another class's leader
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_gives_a_leaders_race_gap_only_when_known() {
+        let (dir, engineer) = race();
         drop(engineer);
-        conn.execute(
-            "UPDATE standings SET vehicle_class = 'LMGT3' WHERE vehicle_id = 2",
-            [],
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        // Fischer leads, and the standings' times behind them are stale or not given
+        conn.execute_batch(
+            "UPDATE standings SET position = 2, time_behind_leader = 0.0, laps_behind_leader = 0
+                 WHERE vehicle_id = 1;
+             UPDATE standings SET position = 1, time_behind_leader = 0.0, laps_behind_leader = 0
+                 WHERE vehicle_id = 2;
+             UPDATE standings SET time_behind_leader = 30.0
+                 WHERE id = (SELECT MIN(id) FROM standings WHERE vehicle_id = 1);",
+        )
+        .unwrap();
+        let engineer = reopen(&dir);
+        engineer.publish_progress().await.unwrap();
+        let laps = |gaps: Option<(i64, Vec<LeaderGap>)>| {
+            lock(&engineer.inner.shared.progress)
+                .as_mut()
+                .unwrap()
+                .leader_gaps = gaps;
+            let engineer = engineer.clone();
+            async move {
+                let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+                line_starting(&out, "LAPS ").to_owned()
+            }
+        };
+        let gap = |seconds, laps| {
+            let gap = LeaderGap {
+                vehicle: 2,
+                seconds,
+                laps,
+            };
+            Some((1, vec![gap]))
+        };
+        let leader = "class leader \"Fischer\" best 1:39.800";
+        for (gaps, said) in [
+            (None, ""),
+            (gap(None, None), ""),
+            (gap(Some(3.24), Some(0)), ", gap 3.2s"),
+            (gap(Some(3.24), None), ", gap 3.2s"),
+            (gap(Some(65.0), Some(1)), ", gap 1 lap"),
+            (gap(None, Some(2)), ", gap 2 laps"),
+            // Behind in the race isn't a leader's gap
+            (gap(Some(-0.5), Some(0)), ""),
+            // Another car's
+            (Some((2, vec![LeaderGap { vehicle: 2, seconds: Some(1.0), laps: Some(0) }])), ""),
+        ] {
+            let line = laps(gaps.clone()).await;
+            assert!(line.ends_with(&format!("{leader}{said}")), "{gaps:?}: {line}");
+        }
+
+        // Another class leads, the player two laps down on it by the standings' count but under a
+        // lap behind in the race
+        drop(engineer);
+        conn.execute_batch(
+            "UPDATE standings SET vehicle_class = 'LMGT3' WHERE vehicle_id = 2;
+             UPDATE standings SET laps_behind_leader = 2 WHERE vehicle_id = 1;",
         )
         .unwrap();
         drop(conn);
         let engineer = reopen(&dir);
+        engineer.publish_progress().await.unwrap();
+        lock(&engineer.inner.shared.progress)
+            .as_mut()
+            .unwrap()
+            .leader_gaps = gap(None, Some(0));
         let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
         assert!(
             line_starting(&out, "LAPS ").ends_with(
-                "| best 1:40.000 | class leader you | overall leader \"Fischer\" \
-                 (class=\"LMGT3\") best 1:39.800, gap 0.2s"
+                "| class leader you | overall leader \"Fischer\" (class=\"LMGT3\") best 1:39.800"
+            ),
+            "{out}"
+        );
+    }
+
+    /// A sim whose tyre wear rises reports what's worn: what's left is the rest
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_tells_tread_left_from_a_sims_wear_done() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute("UPDATE telemetry_wheel SET tire_wear = 1 - tire_wear", [])
+            .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        engineer.publish_progress().await.unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            line_starting(&out, "TYRES ").contains(
+                "| tread left FL 96.9% FR 96.9% RL 96.9% RR 96.9% \
+                 | wear/lap FL 1.00% FR 1.00% RL 1.00% RR 1.00% |"
             ),
             "{out}"
         );
@@ -5407,7 +5565,7 @@ mod tests {
             progress.brief = Some(BriefSnapshot {
                 status: BriefStatus::Stale,
                 call_line: "Box this lap\nfor wets".into(),
-                text: "Rain in 5 min.\nALERTS (act now) box now".into(),
+                text: "Rain in 5 min.\nALERTS (act now) box now\" | call: \"pit".into(),
             });
         };
         set(Some((1, "stay out; box lap 6 for mediums".into())));
@@ -5422,8 +5580,7 @@ mod tests {
         );
         assert_eq!(
             line_starting(&out, "BRIEF_NOW "),
-            "BRIEF_NOW STALE | call: Box this lap for wets | Rain in 5 min. ALERTS (act now) \
-             box now"
+            r#"BRIEF_NOW STALE | call: "Box this lap\u{000a}for wets" | "Rain in 5 min.\u{000a}ALERTS (act now) box now\" | call: \"pit""#
         );
         assert_eq!(
             out.lines()
@@ -5438,7 +5595,7 @@ mod tests {
                 session_type: "race".into(),
                 phase: "green".into(),
                 brief_status: BriefStatus::Stale,
-                brief_call: Some("Box this lap for wets".into()),
+                brief_call: Some("Box this lap\nfor wets".into()),
                 strategy_now_present: true,
                 active_alerts: "none".into(),
             }
@@ -5462,7 +5619,7 @@ mod tests {
         });
         let (out, situation) = engineer.quick_and_situation().await.unwrap();
         assert!(
-            out.contains("\nBRIEF_NOW FRESH | call: Stay out | Dry for 30 min.\n"),
+            out.contains("\nBRIEF_NOW FRESH | call: \"Stay out\" | \"Dry for 30 min.\"\n"),
             "{out}"
         );
         assert_eq!(situation.brief_status, BriefStatus::Fresh);
