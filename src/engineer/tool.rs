@@ -6645,6 +6645,30 @@ mod evals {
         });
     }
 
+    /// The sim `EVAL_SIM` names (default `lmu`), `None` for `all`
+    fn eval_sim() -> Option<&'static str> {
+        match std::env::var("EVAL_SIM").as_deref().unwrap_or("lmu") {
+            "lmu" => Some("lmu"),
+            "iracing" => Some("iracing"),
+            "rrre" => Some("rrre"),
+            "all" => None,
+            other => panic!("unknown EVAL_SIM: {other} (expected lmu, iracing, rrre, or all)"),
+        }
+    }
+
+    /// Keeps the recording at `db` looking fresh until the task is aborted: the tool calls a
+    /// database last written over ten seconds ago stale.
+    fn keep_fresh(db: PathBuf) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                if let Ok(file) = std::fs::File::options().write(true).open(&db) {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+    }
+
     #[test]
     #[ignore]
     fn skill_evals() {
@@ -6655,13 +6679,7 @@ mod evals {
         let run = var("EVAL_RUN").unwrap_or_else(|| "run-1".into());
         let model = var("EVAL_MODEL").unwrap_or_else(|| "claude-sonnet-5-5".into());
         let effort = var("EVAL_EFFORT").unwrap_or_else(|| "high".into());
-        let sim: Option<&'static str> = match var("EVAL_SIM").as_deref().unwrap_or("lmu") {
-            "lmu" => Some("lmu"),
-            "iracing" => Some("iracing"),
-            "rrre" => Some("rrre"),
-            "all" => None,
-            other => panic!("unknown EVAL_SIM: {other} (expected lmu, iracing, rrre, or all)"),
-        };
+        let sim = eval_sim();
         let system = assemble_skill(sim, false);
         let ids = var("EVAL_IDS").map(|ids| {
             ids.split(',')
@@ -6680,16 +6698,7 @@ mod evals {
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            // The tool calls a database last written over ten seconds ago stale
-            let fresh = db.clone();
-            let freshen = tokio::spawn(async move {
-                loop {
-                    if let Ok(file) = std::fs::File::options().write(true).open(&fresh) {
-                        let _ = file.set_modified(std::time::SystemTime::now());
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            });
+            let freshen = keep_fresh(db.clone());
 
             let four = NonZeroUsize::new(4).unwrap();
             let pool = Pool::new(Database::read_only(Arc::new(db.clone())), four, four);
@@ -6871,6 +6880,148 @@ mod evals {
             });
 
             futures::future::join_all(runs).await;
+            freshen.abort();
+        });
+    }
+
+    /// Runs the answer path's tools on a recording over stdio, for
+    /// `benchmarks/answer_path/bench_answers.py`, which drives the models. `EVAL_DB` and
+    /// `EVAL_SIM` as for [`skill_evals`].
+    ///
+    /// Reads one JSON request a line from stdin, until it ends, and answers each with one line on
+    /// stdout starting `@@bench `, its JSON escaped to ASCII:
+    ///
+    /// - `{"op": "case", "case": <an eval in evals.json's format>}` starts a case: its schedule
+    ///   from `pending`, and `messages`, the turns' user messages as the app briefs them (each
+    ///   `earlier` question, then its `prompt` or scheduled-turn message, with the time asked, the
+    ///   telemetry snapshot and the eval's `pit.menu` text in it), with `mode` (`pilot` or
+    ///   `scheduled`), `reply_note`, the `situation` header, and the `prompts` and `tools` for the
+    ///   sim, with the pit menu when the eval has `pit`. No setup outline, unlike the app.
+    /// - `{"op": "tool", "name": ..., "input": {...}}` runs a call: `sql`, `track` and `schema` as
+    ///   the `engineer` tool's commands, and `schedule` as the app stages it; `pit` is only
+    ///   checked against the tool's input and recorded, changing no game. Answers `ok` and
+    ///   `output`.
+    /// - `{"op": "end"}` answers the case's staged `schedule` changes and recorded `pit` calls.
+    #[test]
+    #[ignore]
+    fn answer_tools_stdio() {
+        use crate::engineer::{
+            answer::prompt::{build_prompts, build_tools},
+            pit::PitInput,
+        };
+        use std::io::BufRead;
+
+        async fn call<H: ToolHandler>(
+            tool: &H,
+            input: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            tool.handle(serde_json::from_value(input)?).await
+        }
+
+        /// JSON with every non-ASCII character escaped, so no console code page can change it
+        fn ascii(value: &serde_json::Value) -> String {
+            let mut out = String::new();
+            for c in value.to_string().chars() {
+                match c.is_ascii() {
+                    true => out.push(c),
+                    false => {
+                        for unit in c.encode_utf16(&mut [0; 2]) {
+                            let _ = write!(out, "\\u{unit:04x}");
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        let db = PathBuf::from(std::env::var("EVAL_DB").expect("EVAL_DB isn't set"));
+        let sim = eval_sim();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let freshen = keep_fresh(db.clone());
+            let four = NonZeroUsize::new(4).unwrap();
+            let pool = Pool::new(Database::read_only(Arc::new(db.clone())), four, four);
+            let tool = match sim {
+                Some(sim) => Engineer::new(pool).with_sim(sim),
+                None => Engineer::new(pool),
+            };
+            tool.sync().await.unwrap();
+            tool.publish_progress().await.unwrap();
+            let progress = tool.peek_progress().expect("no progress for the schedule");
+            let schedule_tool = ScheduleTool::new(tool.clone());
+            let mut pit_calls = Vec::new();
+
+            for line in std::io::stdin().lock().lines() {
+                let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let reply = match request["op"].as_str() {
+                    Some("case") => {
+                        let eval = &request["case"];
+                        let setup = setup(eval, &progress);
+                        let mut questions = earlier(eval);
+                        questions.push(head(eval, &setup));
+                        let (snapshot, situation) = tool.quick_and_situation().await.unwrap();
+                        let has_pit = !eval["pit"].is_null();
+                        let pit_now = (eval["pit"]["menu"].as_str())
+                            .map_or(String::new(), |menu| format!("\n{menu}"));
+                        let asked = asked_at(SystemTime::now());
+                        let mut note = None;
+                        let messages = (questions.into_iter())
+                            .map(|question| {
+                                let (message, reply_note) = brief(eval, &setup, &progress, format!(
+                                    "{question}\n\n{asked}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{snapshot}{pit_now}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
+                                ));
+                                note = reply_note;
+                                message
+                            })
+                            .collect::<Vec<_>>();
+                        schedule_tool.begin(setup.schedule.pending_ids(), setup.schedule.next_id());
+                        pit_calls.clear();
+                        serde_json::json!({
+                            "messages": messages,
+                            "mode": if setup.batch.is_some() { "scheduled" } else { "pilot" },
+                            "reply_note": note.as_deref(),
+                            "situation": {
+                                "session_type": situation.session_type,
+                                "phase": situation.phase,
+                                "brief_status": format!("{:?}", situation.brief_status).to_lowercase(),
+                                "brief_call": situation.brief_call,
+                                "strategy_now_present": situation.strategy_now_present,
+                                "active_alerts": situation.active_alerts,
+                            },
+                            "prompts": build_prompts(sim, has_pit, false),
+                            "tools": build_tools(has_pit, false),
+                        })
+                    }
+                    Some("tool") => {
+                        let input = request["input"].clone();
+                        let result = match request["name"].as_str().unwrap_or_default() {
+                            name @ ("sql" | "track" | "schema") => {
+                                let mut fields = input.as_object().cloned().unwrap_or_default();
+                                fields.insert("command".into(), name.into());
+                                call(&tool, fields.into()).await
+                            }
+                            "schedule" => call(&schedule_tool, input).await,
+                            "pit" => serde_json::from_value::<PitInput>(input.clone())
+                                .map(|_| {
+                                    pit_calls.push(input);
+                                    "Done (a benchmark: no game's pit menu changed).".to_owned()
+                                })
+                                .map_err(Into::into),
+                            name => Err(anyhow::anyhow!("no tool named {name:?}")),
+                        };
+                        match result {
+                            Ok(output) => serde_json::json!({"ok": true, "output": output}),
+                            Err(e) => serde_json::json!({"ok": false, "output": format!("ERROR: {e:#}")}),
+                        }
+                    }
+                    Some("end") => serde_json::json!({
+                        "schedule": schedule_tool.take().iter().map(change_json).collect::<Vec<_>>(),
+                        "pit": std::mem::take(&mut pit_calls),
+                    }),
+                    op => serde_json::json!({"error": format!("unknown op {op:?}")}),
+                };
+                println!("@@bench {}", ascii(&reply));
+            }
             freshen.abort();
         });
     }

@@ -407,6 +407,20 @@ mod tests {
         }
     }
 
+    /// Writes the prompts and tools as JSON to `ANSWER_EXPORT`, for the benchmarks under
+    /// `benchmarks/answer_path/`: LMU's, with the pit menu and without the strategy engine.
+    #[test]
+    #[ignore]
+    fn export_answer_prompts() {
+        let path = std::env::var("ANSWER_EXPORT").expect("ANSWER_EXPORT isn't set");
+        let exported = serde_json::json!({
+            "prompts": build_prompts(Some("lmu"), true, false),
+            "tools": build_tools(true, false),
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&exported).unwrap())
+            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+    }
+
     #[test]
     fn orchestrator_prompt_includes_safe_hard_bias_and_wake_analyst_rules() {
         let prompts = build_prompts(Some("lmu"), true, false);
