@@ -8,15 +8,16 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Write},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError},
 };
 
-/// Most words the brief's `call`, `why`, `pilot_context` and `contingencies` may take together,
-/// so the answer path's prompt stays fast and cheap
+/// Most words the brief's text fields may take together, so the answer path's prompt stays fast
+/// and cheap
 const MAX_BRIEF_WORDS: usize = 250;
 
-/// Characters a proactive call may not contain: it's spoken as is, so no markdown or symbols
-const UNSPOKEN: [char; 5] = ['*', '#', '`', '/', '\n'];
+/// Characters a proactive call may not contain besides control characters: it's spoken as is,
+/// so no markdown or symbols
+const UNSPOKEN: [char; 4] = ['*', '#', '`', '/'];
 
 /// How the brief stands towards the strategy engine's ranking
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +29,7 @@ pub enum Posture {
 }
 
 impl Posture {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::TrustEngine => "trust_engine",
             Self::OverrideEngine => "override_engine",
@@ -70,7 +71,9 @@ impl InvalidateTag {
         })
     }
 
-    /// Whether the race has changed this way between `baseline` and `now`
+    /// Whether the race differs this way between `baseline` and `now`. A change that reverts
+    /// (FCY ends, then a new one starts) stops showing here, so `BriefStore` keeps staleness once
+    /// seen.
     fn fired(self, baseline: &BriefCheckState, now: &BriefCheckState) -> bool {
         match self {
             Self::FcyEnds => baseline.under_fcy && !now.under_fcy,
@@ -162,16 +165,16 @@ pub struct BriefCheckState {
 /// A published brief and the race it was written for
 #[derive(Clone, Debug, PartialEq)]
 pub struct BriefSnapshot {
-    pub as_of_lap: u32,
     pub as_of_session_time_s: f64,
     /// What woke the analyst (e.g. `full_course_yellow`)
     pub trigger: String,
-    /// The race when the brief was written, to check its tags against
+    /// The race when the wake's digest was built (not when the brief came back), to check the
+    /// tags against: a pit stop during the wake must still fire `our_pit_stop`
     pub baseline: BriefCheckState,
     pub brief: Brief,
 }
 
-/// Why the analyst's output can't be published
+/// Why a brief or proactive call can't be published
 #[derive(Clone, Debug, PartialEq)]
 pub enum BriefValidationError {
     EmptyCall,
@@ -205,34 +208,41 @@ impl fmt::Display for BriefValidationError {
 
 impl std::error::Error for BriefValidationError {}
 
-impl BriefSnapshot {
-    /// Checks the analyst's output before it's published: a call, a compact brief, and a
-    /// proactive call that can be spoken as is
-    pub fn validate(output: &AnalystOutput) -> Result<(), BriefValidationError> {
-        let brief = &output.brief;
-        if brief.call.trim().is_empty() {
+impl Brief {
+    /// Checks the brief before it's published: a call, and few enough words
+    pub fn validate(&self) -> Result<(), BriefValidationError> {
+        if self.call.trim().is_empty() {
             return Err(BriefValidationError::EmptyCall);
         }
-        let words = [&brief.call, &brief.why]
+        let words = [&self.call, &self.why]
             .into_iter()
-            .chain(&brief.pilot_context)
-            .chain(&brief.contingencies)
+            .chain(&self.pilot_context)
+            .chain(&self.contingencies)
+            .chain(&self.invalidate_note)
             .map(|text| text.split_whitespace().count())
             .sum();
         if words > MAX_BRIEF_WORDS {
             return Err(BriefValidationError::TooLong(words));
         }
-        if let Some(call) = &output.proactive_call {
-            if call.text.trim().is_empty() {
-                return Err(BriefValidationError::EmptyProactiveCall);
-            }
-            if let Some(c) = call.text.chars().find(|c| UNSPOKEN.contains(c)) {
-                return Err(BriefValidationError::UnspokenCharacter(c));
-            }
+        Ok(())
+    }
+}
+
+impl ProactiveCallCandidate {
+    /// Checks the call can be spoken as is. A bad call is dropped on its own: the brief that came
+    /// with it can still be published.
+    pub fn validate(&self) -> Result<(), BriefValidationError> {
+        if self.text.trim().is_empty() {
+            return Err(BriefValidationError::EmptyProactiveCall);
+        }
+        if let Some(c) = (self.text.chars()).find(|c| c.is_control() || UNSPOKEN.contains(c)) {
+            return Err(BriefValidationError::UnspokenCharacter(c));
         }
         Ok(())
     }
+}
 
+impl BriefSnapshot {
     /// Whether one of the brief's tags has fired since it was written. A lap count lower than the
     /// brief's means a new session, so the brief is stale whatever its tags.
     pub fn is_stale(&self, now: &BriefCheckState) -> bool {
@@ -240,11 +250,14 @@ impl BriefSnapshot {
             || (self.brief.invalidate_when.iter()).any(|tag| tag.fired(&self.baseline, now))
     }
 
-    /// The brief as compact text for the answer path, marked stale if it is at `now`
-    pub fn render_text(&self, now: Option<&BriefCheckState>) -> String {
+    /// The brief as compact text for the answer path, one field per line, marked if `stale`
+    pub fn render_text(&self, stale: bool) -> String {
         let brief = &self.brief;
-        let mut text = format!("BRIEF as_of=L{} trigger={}", self.as_of_lap, self.trigger);
-        if now.is_some_and(|now| self.is_stale(now)) {
+        let mut text = format!(
+            "BRIEF as_of=L{} trigger={}",
+            self.baseline.lap, self.trigger
+        );
+        if stale {
             text.push_str(" STALE");
         }
         // Writing to a String can't fail
@@ -252,16 +265,16 @@ impl BriefSnapshot {
             text,
             "\nPOSTURE: {}\nCALL: {}\nWHY: {}",
             brief.posture.as_str(),
-            brief.call,
-            brief.why
+            one_line(&brief.call),
+            one_line(&brief.why)
         );
         if let Some(context) = &brief.pilot_context {
-            let _ = write!(text, "\nPILOT_CONTEXT: {context}");
+            let _ = write!(text, "\nPILOT_CONTEXT: {}", one_line(context));
         }
         if !brief.contingencies.is_empty() {
             text.push_str("\nCONTINGENCIES:");
             for contingency in &brief.contingencies {
-                let _ = write!(text, "\n- {contingency}");
+                let _ = write!(text, "\n- {}", one_line(contingency));
             }
         }
         let tags: Vec<String> = brief
@@ -276,35 +289,42 @@ impl BriefSnapshot {
         };
         let _ = write!(text, "\nINVALIDATE_WHEN: {tags}");
         if let Some(note) = &brief.invalidate_note {
-            let _ = write!(text, " | note: {note}");
+            let _ = write!(text, " | note: {}", one_line(note));
         }
         text
     }
 }
 
-/// The latest published brief, shared between the analyst worker and its readers. The lock is
-/// only held to copy the snapshot in or out.
+/// `text` with its line breaks and runs of spaces turned into single spaces, so a field can't
+/// break the brief's one-field-per-line layout
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The latest published brief, shared between the analyst worker and its readers, and whether it
+/// has gone stale. Staleness sticks until the next brief, so a change that reverts (FCY ends, then
+/// a new one starts) can't bring an expired brief back. The lock is only held to check and copy
+/// the snapshot.
 #[derive(Clone, Default)]
-pub struct BriefStore(Arc<RwLock<Option<BriefSnapshot>>>);
+pub struct BriefStore(Arc<Mutex<Option<(BriefSnapshot, bool)>>>);
 
 impl BriefStore {
     /// Replaces the brief
     pub fn publish(&self, snap: BriefSnapshot) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(snap);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((snap, false));
     }
 
     /// Drops the brief (e.g. when the session ends)
     pub fn clear(&self) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// The latest brief and whether it's stale at `now`, if there is one
+    /// The latest brief and whether it's stale at `now` or was at an earlier read, if there is one
     pub fn read_current(&self, now: &BriefCheckState) -> Option<(BriefSnapshot, bool)> {
-        let snap = (self.0.read())
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        let stale = snap.is_stale(now);
-        Some((snap, stale))
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (snap, stale) = current.as_mut()?;
+        *stale = *stale || snap.is_stale(now);
+        Some((snap.clone(), *stale))
     }
 }
 
@@ -326,7 +346,6 @@ mod tests {
 
     fn sample_snapshot(baseline: BriefCheckState, tags: Vec<InvalidateTag>) -> BriefSnapshot {
         BriefSnapshot {
-            as_of_lap: baseline.lap,
             as_of_session_time_s: 1800.0,
             trigger: "full_course_yellow".into(),
             baseline,
@@ -423,10 +442,20 @@ mod tests {
 
     #[test]
     fn validate_rejects_empty_call_overlong_brief_and_markdown_in_proactive_call() {
-        assert!(BriefSnapshot::validate(&output_with_call("")).is_err());
-        assert!(BriefSnapshot::validate(&output_with_words(280)).is_err());
-        assert!(BriefSnapshot::validate(&output_with_proactive("**Box now!**")).is_err());
-        assert!(BriefSnapshot::validate(&valid_output()).is_ok());
+        assert!(output_with_call("").brief.validate().is_err());
+        assert!(output_with_words(280).brief.validate().is_err());
+        let output = output_with_proactive("**Box now!**");
+        assert!(output.proactive_call.unwrap().validate().is_err());
+        assert!(
+            output_with_proactive("Box now.\nStay out.")
+                .proactive_call
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        let output = valid_output();
+        assert!(output.brief.validate().is_ok());
+        assert!(output.proactive_call.unwrap().validate().is_ok());
     }
 
     #[test]
@@ -446,8 +475,14 @@ mod tests {
                 ..baseline
             })
             .unwrap();
-        assert_eq!(snap.as_of_lap, 10);
+        assert_eq!(snap.baseline.lap, 10);
         assert!(stale);
+        // A new FCY doesn't bring the expired brief back
+        assert!(store.read_current(&baseline).unwrap().1);
+        store.publish(sample_snapshot(baseline, vec![InvalidateTag::FcyEnds]));
+        assert!(!store.read_current(&baseline).unwrap().1);
+        store.clear();
+        assert!(store.read_current(&baseline).is_none());
     }
 
     #[test]
@@ -464,7 +499,7 @@ mod tests {
             vec![InvalidateTag::FcyEnds, InvalidateTag::AfterLaps(3)],
         );
         assert_eq!(
-            snap.render_text(Some(&baseline)),
+            snap.render_text(false),
             "BRIEF as_of=L23 trigger=full_course_yellow\n\
              POSTURE: override_engine\n\
              CALL: Box now under FCY for Mediums and fuel to the flag.\n\
@@ -474,12 +509,8 @@ mod tests {
              - If FCY ends before pit entry: stay out.\n\
              INVALIDATE_WHEN: fcy_ends, after_laps:3 | note: if rain reaches level 2 before pit entry"
         );
-        let stale = BriefCheckState {
-            under_fcy: false,
-            ..baseline
-        };
         assert!(
-            snap.render_text(Some(&stale))
+            snap.render_text(true)
                 .starts_with("BRIEF as_of=L23 trigger=full_course_yellow STALE\n")
         );
     }
