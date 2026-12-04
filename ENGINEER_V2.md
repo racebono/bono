@@ -47,8 +47,12 @@ results and judge.
   - a racing query language that replaces SQL with combinable domain tools;
   - a crew of specialist prompts behind a dispatcher.
 - **Rejected for this job:**
-  - **Laya:** it can't do the arithmetic, and it is weak without fine-tuning. Jev does the
-    routing.
+  - **Laya and Jev:** Laya can't do the arithmetic and is weak without fine-tuning. Jev routing
+    (previously planned for System #5) was also replaced in `ENGINEER_V2_ANSWER_PATH.md`: it
+    cannot extract values from speech or produce the `wake_analyst` summary, is sensitive to JSON
+    field order, and is unnecessary once `strategy_now` and `brief_now` cover routine race calls
+    and a parallel zero-thinking LLM Orchestrator + Speculative Easy gives zero added routing
+    latency.
   - **Automatic prompt search against the evals:** it tunes to the tests.
   - **Search-based driving coaching:** the corner data isn't precise enough yet.
 - **Deferred:**
@@ -129,13 +133,25 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
      feels.
    - It writes the brief: the chosen plan, why, what would change it, and its contingencies.
    - It writes the words of proactive calls.
-5. **Answer path.** A pilot's question goes to one of two routes:
-   - **Compiled analysis:** Jev picks the analysis and its references (which car, which
-     window). Code computes it, and a fast model phrases the result with the brief in view.
-   - **Fallback:** when Jev isn't confident, a fast model answers from the brief, the snapshot,
-     the search's digest and a few tools.
-
-   Likely analyses are prepared ahead of time after an event.
+5. **Answer path.** Designed in [ENGINEER_V2_ANSWER_PATH.md](ENGINEER_V2_ANSWER_PATH.md). Replaces
+   the earlier Jev + compiled-analysis + prepared-answers sketch (`strategy_now` and `brief_now`
+   already cover pre-computed race strategy and event calls):
+   - **Parallel Orchestrator + Speculative Easy (`POST /api/cloud/v1/answer`):** on a pilot turn,
+     `bono-web` starts a zero-thinking Orchestrator (`easy | hard`, tailored `ack`, `wake_analyst`)
+     in parallel with a buffered Speculative Easy model reading an **enriched v2 snapshot**
+     (`cmd_quick` + tyre wear/brakes, own/leader laps, damage/engine temps, `weather_now`,
+     `strategy_now`, `brief_now`). If `easy` (~78% of all turns, ~82% in Race), Easy flushes with
+     zero added latency (tools: `pit`, simple time/lap/session `schedule`, backup server-intercepted
+     `escalate`).
+   - **Hard route:** if `hard` (corner loss & coaching, setup/balance, rival/field/sector history,
+     strategy what-ifs, 50 Hz incident traces, track layout, SQL conditional `schedule`, or
+     stale-brief wrenches), `bono-web` aborts Easy, emits Orchestrator's tailored `ack` once Hard is
+     admitted, and streams a stronger Hard model with `score_custom_plan`, derived + raw 50 Hz
+     `sql`, `track`, `schema`, `pit`, and full `schedule`.
+   - **Cross-model continuity:** desktop keeps a provider-neutral spoken transcript (including
+     actually-played proactive calls) across turns and echoes signed `turn_state` within a turn's
+     tool loop, preserving acknowledgements, mid-turn steering, reply-language rules, and scheduled
+     turns (`mode: "scheduled"`).
 6. **Proactive calls and speech scheduler.**
    - It decides when a change is worth a call, and holds a new plan until it is stable.
    - It times each call against the next straight, from the call's spoken length.
@@ -153,8 +169,10 @@ analyst, then the answer path and proactive calls. Evaluation runs throughout.
   and how each plan fares across outcomes. Nothing else computes them.
 - **The analyst owns judgment only.** It never computes a figure: it asks the search, for example
   by having it score a plan it wants compared.
-- **Compiled strategy analyses read the search's output.** Driving and status analyses (corner
-  loss, tyre condition, damage) are plain Rust over the derived tables.
+- **The Answer Path owns live radio Q&A and driving/telemetry lookups.** Easy reads the enriched
+  snapshot (`weather_now`, `strategy_now`, `brief_now`, `cmd_quick`) with zero SQL; Hard uses
+  `score_custom_plan` (never inventing strategy figures by hand) and read-only derived + raw 50 Hz
+  `sql` for corner loss, setup/balance, rival/field history, and incident traces.
 - **The spotter keeps calling the fact of a change** (weather, flags, car alerts). The engineer
   adds what the change means for us, and never repeats the spotter.
 
@@ -225,19 +243,17 @@ Each one is owned by one thread and read by the others.
 | **Settled and built** ([ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md#connections-owned-here-mirrored-in-engineer_v2md)). Weather scenarios: the engineer tool's `weather()` gives a `WeatherNow`, holding the live `WeatherState`, the `Forecast` and the fitted numbers. The search's rollouts call `scenario::advance` on them, after `start_scenario`, with their own random source. The state and the outlook are on the forecast's clock (session time minus the green flag's in races, else session time); `at`, the state's time, is a session time. Surprise: in the same `WeatherNow`, a forecast score, a plan score (none when the change isn't judged: no scenarios drawn before it, or past their horizon), a short label and the change's session time, scored at each rain change that holds 10 s and each wetness step change, against scenarios drawn at each of the player's lap starts. LMU only. The `weather_now` derived table for the analyst and the answer path. Learning: each LMU session's log is read with `history::extract(conn, epoch, upto)`, `upto` being the forecast and rules generations seen while the session ran | Weather model | Strategy search, proactive calls, analyst, answer path |
 | Rival stop windows; pace and wear by compound and wetness, with confidence | Race estimators | Strategy search, answer path |
 | The race digest sent to the server, and the brief's format | Analyst and brief | Answer path, proactive calls |
-| The analysis catalogue, Jev's options and the fallback's tools | Answer path | Evaluation |
+| **Settled** ([ENGINEER_V2_ANSWER_PATH.md](ENGINEER_V2_ANSWER_PATH.md)). Answer Path contract (replaces Jev, compiled-analysis catalogue, and prepared answers): provider-neutral SSE `POST /api/cloud/v1/answer` running a parallel zero-thinking Orchestrator (`{ route, ack, wake_analyst }`) + buffered Speculative Easy; enriched v2 snapshot (`cmd_quick` + tyre wear/brakes, own/leader laps, damage/engine temps, `weather_now`, `strategy_now` with `STRATEGY` fallback, `brief_now`); Easy tools (`pit`, simple time/lap/session `schedule`, server-intercepted `escalate`); Hard tools (`score_custom_plan`, derived + raw 50 Hz `sql`, `track`, `schema`, `pit`, full `schedule`); `mode: "scheduled"` for fired requests; outgoing `wake_analyst` summary to Analyst; incoming actually-played proactive calls appended to the spoken transcript | Answer path | Evaluation, Analyst, Proactive calls |
 | A call candidate: text, priority, deadline, expiry | Proactive calls | Analyst |
 | Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Race estimators |
 
 ## Earlier findings to carry over
 
-- **Jev's input (chosen 2026-11-28):**
-  - The router input was the three earlier spoken exchanges, oldest first, with the new question
-    last, and a threshold of 0.9.
-  - The order of the fields in Jev's input moves its scores, so set the order explicitly; don't
-    rely on a serializer's key order.
-  - Re-pick the threshold whenever the input or its order changes.
-- **Recorded questions for routing work:** 1,524, already used to score router inputs.
+- **Jev's input (archived — Jev replaced by parallel LLM Orchestrator in `ENGINEER_V2_ANSWER_PATH.md`; kept for historical reference):**
+  - The 2026-11-28 Jev experiments used the three earlier spoken exchanges, oldest first, with the
+    new question last, a threshold of 0.9, and explicit field order (field order moved Jev's scores).
+- **Recorded questions for routing work:** 1,524, plus 776 audited production turns from PostHog
+  (2026-11-04 to 2026-12-04), used to benchmark the v2 Orchestrator, Easy, and Hard models.
 - **Existing evaluation tools:**
   - the `skill_evals` harness and the eval notes: `skill/evals/`, and `skill_evals` in
     `src/engineer/tool.rs`;
