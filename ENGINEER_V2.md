@@ -39,7 +39,7 @@ results and judge.
 - **Other providers:** v2 assumes Bono Cloud only, for now. Claude, Ollama and OpenAI-compatible
   providers aren't supported.
 - **Other sims:** the first version is LMU only, because it is the only sim with a forecast.
-  iRacing and RaceRoom come later. Without a forecast, the strategy search still plans fuel and
+  iRacing and RaceRoom come later. Without a forecast, the strategy engine still plans fuel and
   tyre stops, but it has no weather to branch on.
 - **A setting to switch engineers:** v2 lives on the `engineer-v2` branch until it is fully
   implemented. `master` keeps today's engineer.
@@ -70,7 +70,7 @@ results and judge.
 
   A server-side part is designed together with that repo.
 - **`AGENTS.md` applies:**
-  - Nothing blocks the UI thread. The search, estimators and scheduler run on background threads
+  - Nothing blocks the UI thread. The strategy engine and the scheduler run on background threads
     and share results behind short locks.
   - Only documented library behaviour is relied on.
   - Every design is the simplest one that works.
@@ -82,13 +82,9 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
                          │
           ┌──────────────┼──────────────────┐
           ▼              ▼                  ▼
-    weather model   race estimators    event detector
-          │              │                  │ (wakes the search and the analyst)
-          └──────┬───────┘                  │
-                 ▼                          │
-          strategy search ◀─────────────────┤
-                 │ plans                    │
-                 ▼                          ▼
+    weather model ──▶ strategy engine ◀── event detector
+                         │ plans and reads  │ (wakes the engine and the analyst)
+                         ▼                  ▼
      analyst and brief (server) ◀───────────┘
         │ brief            │ call candidates
         ▼                  ▼
@@ -108,48 +104,47 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
    - Surprise: one score against the forecast and one against the plan's scenarios.
    - Learning: after each session (never during one), a background job adds the session's weather
      log to a history and refits from all of it. A fresh install starts from the calibration runs.
-2. **Race estimators.**
-   - Rivals' hidden state: fuel load and tyre age, where the sim doesn't report them, giving
-     estimated stop windows (for example, with a particle filter fitted to their lap times and
-     stint lengths).
-   - Our pace and wear by compound and wetness. They borrow from earlier sessions and the class
-     while our own laps are few, and they carry a confidence.
-3. **Strategy search.** A receding-horizon tree search that runs all the time on its own
-   background thread on the desktop.
-   - It has chance steps for the weather and for opponents' stops.
-   - It re-roots on what actually happened, at each lap and on events.
-   - It publishes the top plans.
-
-   It is designed in
-   [Race Strategy Optimization via MCTS](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/725c1760-6e9b-43e0-b29b-17b0fbeb9582).
-4. **Analyst and brief.** A slow, high-effort model on Bono Cloud's server, woken by laps and
+2. **Strategy engine.** Designed in [ENGINEER_V2_STRATEGY.md](ENGINEER_V2_STRATEGY.md). It
+   replaces the race estimators and the strategy search, so that one race simulation gives every
+   strategy number. It runs on one background thread on the desktop:
+   - Calibration, in every session and with no simulation: pace by compound, wetness, tyre age
+     and load; fuel or energy use; pit costs; our tyre life; passing chance; and LMU rivals'
+     hidden fuel and tyre age. It borrows from shipped priors, earlier sessions and the class while
+     our own laps are few, and carries the spread.
+   - Simulation and search, in races: one full-field simulator in track order, driven by the
+     weather model's scenarios and a fitted rival stop model. Each of our moves for the end of this
+     lap (stay out, box now, `box opposite` or `mirror` a car) is scored on the same simulated
+     races, with a paired lead and error. It re-roots at each lap and on events.
+   - Rival stop projections, and how surprising a rival's stop was, come from the same
+     simulations.
+3. **Analyst and brief.** A slow, high-effort model on Bono Cloud's server, woken by laps and
    events.
    - It reads the search's plans and a digest of the race.
    - It judges what the search doesn't model: damage, safety cars, how the pilot says the car
      feels.
    - It writes the brief: the chosen plan, why, what would change it, and its contingencies.
    - It writes the words of proactive calls.
-5. **Answer path.** A pilot's question goes to one of two routes:
+4. **Answer path.** A pilot's question goes to one of two routes:
    - **Compiled analysis:** Jev picks the analysis and its references (which car, which
      window). Code computes it, and a fast model phrases the result with the brief in view.
    - **Fallback:** when Jev isn't confident, a fast model answers from the brief, the snapshot,
      the search's digest and a few tools.
 
    Likely analyses are prepared ahead of time after an event.
-6. **Proactive calls and speech scheduler.**
+5. **Proactive calls and speech scheduler.**
    - It decides when a change is worth a call, and holds a new plan until it is stable.
    - It times each call against the next straight, from the call's spoken length.
    - It stays out of braking zones, gives way to the spotter, and drops calls that have expired.
-7. **Evaluation.** It decides when the branch is fully implemented. It measures p90 and graded
+6. **Evaluation.** It decides when the branch is fully implemented. It measures p90 and graded
    accuracy against today's engineer on recorded races and the synthetic fixtures, with the
    wrench scenarios held out.
 
-The build order follows the arrows: weather model and estimators, then the search, then the
-analyst, then the answer path and proactive calls. Evaluation runs throughout.
+The build order follows the arrows: weather model, then the strategy engine, then the analyst,
+then the answer path and proactive calls. Evaluation runs throughout.
 
 ## Ownership rules
 
-- **The strategy search owns every strategy number:** stops, fuel to add, tyre choice, timing,
+- **The strategy engine owns every strategy number:** stops, fuel to add, tyre choice, timing,
   and how each plan fares across outcomes. Nothing else computes them.
 - **The analyst owns judgment only.** It never computes a figure: it asks the search, for example
   by having it score a plan it wants compared.
@@ -195,15 +190,15 @@ analyst, then the answer path and proactive calls. Evaluation runs throughout.
   recording, not the whole file.
 
 **What it's for in v2.** Where an account has saved recordings, the engineer's history comes from
-them. Each recording holds every car in the session, not just ours. The race estimators can then
+them. Each recording holds every car in the session, not just ours. The strategy engine can then
 take earlier pace, wear and fuel use by car, track, compound and wetness, for us and for rivals and
-the class. They need it when the current weekend has few laps on a compound.
+the class. It needs it when the current weekend has few laps on a compound.
 
 **The other candidate source** is LMU's own DuckDB files in `UserData\Telemetry`. They cover the
 player's car only.
 
 **Who decides what:**
-- **The race estimators thread** settles which source it reads, and how it falls back when there is
+- **The strategy engine thread** settles which source it reads, and how it falls back when there is
   no history.
 - **This page** owns the cloud store itself, for now:
   - which accounts get it, and whether the pilot opts in;
@@ -220,14 +215,13 @@ Each one is owned by one thread and read by the others.
 
 | Connection | Owner | Read by |
 |---|---|---|
-| Events that wake the search and the analyst (contact, flat, damage, flag change, rain onset, rival stop, …) and how they are detected | Strategy search | Analyst, proactive calls |
-| The plan format: the top plans, how often each wins, their range, what each depends on, how stable the lead is | Strategy search | Analyst, answer path, proactive calls |
-| **Settled and built** ([ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md#connections-owned-here-mirrored-in-engineer_v2md)). Weather scenarios: the engineer tool's `weather()` gives a `WeatherNow`, holding the live `WeatherState`, the `Forecast` and the fitted numbers. The search's rollouts call `scenario::advance` on them, after `start_scenario`, with their own random source. The state and the outlook are on the forecast's clock (session time minus the green flag's in races, else session time); `at`, the state's time, is a session time. Surprise: in the same `WeatherNow`, a forecast score, a plan score (none when the change isn't judged: no scenarios drawn before it, or past their horizon), a short label and the change's session time, scored at each rain change that holds 10 s and each wetness step change, against scenarios drawn at each of the player's lap starts. LMU only. The `weather_now` derived table for the analyst and the answer path. Learning: each LMU session's log is read with `history::extract(conn, epoch, upto)`, `upto` being the forecast and rules generations seen while the session ran | Weather model | Strategy search, proactive calls, analyst, answer path |
-| Rival stop windows; pace and wear by compound and wetness, with confidence | Race estimators | Strategy search, answer path |
+| Events that wake the search and the analyst (contact, flat, damage, flag change, rain onset, rival stop, …) and how they are detected | Strategy engine | Analyst, proactive calls |
+| **Settled** ([ENGINEER_V2_STRATEGY.md](ENGINEER_V2_STRATEGY.md#outputs--connections-owned-here-to-replace-two-rows-in-engineer_v2md)). Plans, in races: the top 3 moves, plus `stay out` and the best `box now` always, each with the expected class position and laps or time at the flag (p10–p90), the chance of running dry, the paired lead over the next move ± error in positions and in seconds, how many restarts it has led, what it hinges on and what typically follows. `score_custom_plan` scores a lap-1 move or a fixed stop schedule for the analyst on the same simulated races. Reads, in every session: our pace by compound at the current wetness (with spread and source), fuel or energy per lap, tyre life, the recent pace residual and pit costs. Per class rival, in races and from the same simulations: the next stop lap (median, p10–p90), the likely compound, and the modelled stop chance on the lap a rival actually pitted. Behind one short lock, mirrored into the `strategy_now` derived table | Strategy engine | Analyst, answer path, proactive calls |
+| **Settled and built** ([ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md#connections-owned-here-mirrored-in-engineer_v2md)). Weather scenarios: the engineer tool's `weather()` gives a `WeatherNow`, holding the live `WeatherState`, the `Forecast` and the fitted numbers. The search's rollouts call `scenario::advance` on them, after `start_scenario`, with their own random source. The state and the outlook are on the forecast's clock (session time minus the green flag's in races, else session time); `at`, the state's time, is a session time. Surprise: in the same `WeatherNow`, a forecast score, a plan score (none when the change isn't judged: no scenarios drawn before it, or past their horizon), a short label and the change's session time, scored at each rain change that holds 10 s and each wetness step change, against scenarios drawn at each of the player's lap starts. LMU only. The `weather_now` derived table for the analyst and the answer path. Learning: each LMU session's log is read with `history::extract(conn, epoch, upto)`, `upto` being the forecast and rules generations seen while the session ran | Weather model | Strategy engine, proactive calls, analyst, answer path |
 | The race digest sent to the server, and the brief's format | Analyst and brief | Answer path, proactive calls |
 | The analysis catalogue, Jev's options and the fallback's tools | Answer path | Evaluation |
 | A call candidate: text, priority, deadline, expiry | Proactive calls | Analyst |
-| Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Race estimators |
+| Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Strategy engine |
 
 ## Earlier findings to carry over
 
@@ -245,16 +239,40 @@ Each one is owned by one thread and read by the others.
     `scripts/generate_mock_telemetry.py`;
   - a tool that cuts a recording to a moment in it: `scripts/cut_recording.py`.
 
+## To revisit once v2 is implemented and tested
+
+Choices made to keep the first version simple. Each is checked once the full system runs end to
+end and the evaluation has scored it.
+
+- **Rival stop behaviour for people** (race estimators, decided 2026-12-03). The rival stop model's
+  parameters are fitted on AI cars (`control` = `ai`) plus one online race, and used for every
+  rival, people included. Revisit: test how well it predicts people's stops in online races
+  (`control` = `remote`), and fit people separately if it doesn't.
+- **Rivals' habits** (race estimators, decided 2026-12-03). The stop model has one habit term,
+  running close to empty, plus a bias. Other habits, such as always filling to full or pitting a
+  lap late for wets, are ignored. Revisit if the stop model's misses show a pattern.
+- **A second decision level** (strategy engine, decided 2026-12-04). The search decides only our
+  move for the end of this lap; later laps follow a default policy. Revisit: test on recorded and
+  synthetic races whether observation-branched MCTS with a second level changes the chosen move
+  often enough to adopt it.
+- **Tyre sets** (strategy engine, decided 2026-12-04). v1 models unlimited matched sets of 4 fresh
+  tyres, or keeping all 4. Revisit finite weekend allocations, 2-tyre changes, used sets and mixed
+  front and rear compounds for tyre-limited endurance events once v1 runs end to end.
+- **Rivals' tyre wear floor** (strategy engine, decided 2026-12-04). LMU hides rivals' tyre wear
+  online, so only our car is held to a wear floor; rivals' tyres age by laps alone. Revisit if
+  rivals often stop for tyres before fuel in high-wear races.
+
 ## Threads
 
 The parent brainstorm: [Race engineer alternative designs](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/44c6d7d5-15b7-48ec-abb8-14cdbd548ae1).
 
 - Weather model:
   [Engineer v2: weather model](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:9fbc682cac40e1d062532896f5f4202563919431b87eaaa07f170e05388b8f0f)
-- Race estimators:
-  [Race Estimators: Online Rival Data](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/131eb7a9-0a1d-43d3-90d3-864b1a3c2f8a)
-- Strategy search:
-  [Race Strategy Optimization via MCTS](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/725c1760-6e9b-43e0-b29b-17b0fbeb9582)
+- Strategy engine, merged from two threads:
+  - race estimators:
+    [Race Estimators: Online Rival Data](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/131eb7a9-0a1d-43d3-90d3-864b1a3c2f8a)
+  - strategy search:
+    [Race Strategy Optimization via MCTS](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/725c1760-6e9b-43e0-b29b-17b0fbeb9582)
 - Analyst and brief:
   [Engineer v2: analyst and brief](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:6c17c86607530742ccccf5c5a3654b89aa5494c8463b50632cf738e2af90ac85)
 - Answer path:

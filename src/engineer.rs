@@ -47,6 +47,8 @@ use weather::learning::Learning;
 pub(crate) mod acknowledgement;
 mod pit;
 mod schedule;
+#[allow(dead_code)] // used by the strategy worker, still to be built
+pub(crate) mod strategy;
 mod timeline;
 mod tool;
 pub(crate) mod weather;
