@@ -102,6 +102,16 @@ impl Acknowledgement {
         self.say(format!("{phrase}\n"))
     }
 
+    /// The server acknowledged with `phrase`: said as the timer's would be, which then says
+    /// nothing. An empty phrase acknowledges nothing.
+    pub fn server_ack(&mut self, phrase: &str) -> Option<String> {
+        let phrase = phrase.trim();
+        if phrase.is_empty() {
+            return None;
+        }
+        self.fire(phrase)
+    }
+
     /// The turn ended, however it ended: what was held is said.
     pub fn end(&mut self) -> Option<String> {
         let state = std::mem::replace(&mut self.state, State::Passed);
@@ -259,6 +269,59 @@ mod tests {
             ack.end();
             assert!(!ack.unanswered());
         }
+    }
+
+    #[test]
+    fn server_ack_cancels_timer_and_drops_models_late_pretool_ack() {
+        let mut ack = Acknowledgement::new();
+        assert_eq!(
+            ack.server_ack("Copio, controllo le curve.").as_deref(),
+            Some("Copio, controllo le curve.\n")
+        );
+        assert_eq!(ack.fire("Copiado."), None);
+        assert_eq!(ack.text("Copio, controllo.\n"), None);
+        assert_eq!(ack.tools(true), None);
+        assert_eq!(
+            ack.text("Perdi quattro decimi in curva 5.").as_deref(),
+            Some("Perdi quattro decimi in curva 5.")
+        );
+        assert_eq!(ack.end(), None);
+        assert_eq!(
+            ack.heard(),
+            Some("Copio, controllo le curve.\nPerdi quattro decimi in curva 5.")
+        );
+    }
+
+    #[test]
+    fn server_ack_releases_one_line_answer_on_end() {
+        let mut ack = Acknowledgement::new();
+        // A phrase that already ends its line isn't given another
+        assert_eq!(ack.server_ack("Copy, checking.\n").as_deref(), Some("Copy, checking.\n"));
+        assert_eq!(ack.text("Box this lap."), None);
+        assert_eq!(ack.end().as_deref(), Some("Box this lap."));
+        assert_eq!(ack.heard(), Some("Copy, checking.\nBox this lap."));
+    }
+
+    #[test]
+    fn server_ack_ignored_if_text_already_streamed() {
+        let mut ack = Acknowledgement::new();
+        assert_eq!(ack.text("P3.").as_deref(), Some("P3."));
+        assert_eq!(ack.server_ack("Copy."), None);
+        assert_eq!(ack.heard(), None);
+    }
+
+    #[test]
+    fn server_ack_ignores_an_empty_phrase() {
+        let mut ack = Acknowledgement::new();
+        assert_eq!(ack.server_ack(" \n"), None);
+        // The timer still acknowledges
+        assert_eq!(ack.fire("Copy, I'll check.").as_deref(), Some("Copy, I'll check.\n"));
+    }
+
+    #[test]
+    fn absent_server_ack_still_fires_timer() {
+        let mut ack = Acknowledgement::new();
+        assert_eq!(ack.fire("Copy, I'll check.").as_deref(), Some("Copy, I'll check.\n"));
     }
 
     #[test]
