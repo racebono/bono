@@ -791,6 +791,29 @@ impl Data {
         let strategy = strategy_line(conn, session_type.as_deref() == Some("race"))?;
         let changing_conditions = conditions_line(conn, stream.epoch.session_from)?;
         let sessions = sessions_line(conn)?;
+        // The player's last complete lap and tyre wear per lap, for `quick`, which can't read
+        // these tables
+        let last_lap = row(
+            conn,
+            "SELECT l.vehicle_id, l.lap, l.invalid FROM lap_stats l \
+             JOIN cars_now c ON c.vehicle_id = l.vehicle_id AND c.is_player = 1 \
+             WHERE l.complete = 1 ORDER BY l.lap DESC LIMIT 1",
+            [],
+        )?
+        .and_then(|r| Some((r.i("vehicle_id")?, r.i("lap")?, r.b("invalid"))));
+        let mut wear_per_lap = None::<(i64, [Option<f64>; 4])>;
+        for r in rows(
+            conn,
+            "SELECT w.vehicle_id, w.wheel, w.stint_wear_pct_per_lap FROM wheels_now w \
+             JOIN cars_now c ON c.vehicle_id = w.vehicle_id AND c.is_player = 1",
+            [],
+        )? {
+            let wheel = r.i("wheel").and_then(|w| usize::try_from(w).ok());
+            if let (Some(vehicle), Some(wheel)) = (r.i("vehicle_id"), wheel.filter(|w| *w < 4)) {
+                wear_per_lap.get_or_insert((vehicle, [None; 4])).1[wheel] =
+                    r.f("stint_wear_pct_per_lap");
+            }
+        }
         let epoch = stream.epoch.id;
         let (weekend, new_epochs) = match epoch {
             // A recording without epochs: no weekend to tell from the next
@@ -873,6 +896,11 @@ impl Data {
             new_epochs,
             session_type,
             strategy,
+            // Set by the strategy search and the analyst, still to be built
+            strategy_now: None,
+            brief: None,
+            last_lap,
+            wear_per_lap,
             changing_conditions,
             sessions,
             clock_s: watch.counters.clock_s(),

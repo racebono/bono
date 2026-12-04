@@ -7,7 +7,7 @@
 use crate::{
     engineer::{
         pit,
-        weather::{learning::Learning, live::WeatherNow},
+        weather::{LEVELS, STEPS, learning::Learning, live::WeatherNow},
     },
     provider::ToolHandler,
     sim::pit::PitMenu,
@@ -448,6 +448,11 @@ impl Engineer {
     }
 
     async fn quick(&self) -> anyhow::Result<String> {
+        self.quick_and_situation().await.map(|(out, _)| out)
+    }
+
+    /// `quick`'s text, and what the answer's prompt says of the situation, from the same read
+    pub async fn quick_and_situation(&self) -> anyhow::Result<(String, SituationHeader)> {
         let conn = self.inner.db.get().await?;
         let shared = self.inner.shared.clone();
         conn.run(move |conn| {
@@ -455,8 +460,8 @@ impl Engineer {
             let _snapshot = conn.unchecked_transaction()?;
             let ctx = Ctx::new(conn, &shared)?;
             let mut out = String::new();
-            cmd_quick(&ctx, &mut out)?;
-            Ok(out)
+            let situation = cmd_quick(&ctx, &mut out)?;
+            Ok((out, situation))
         })
         .await
     }
@@ -2868,8 +2873,9 @@ fn on_track_gaps(ctx: &Ctx, sc: &Scoring, (ahead, behind): (bool, bool)) -> Opti
     (!sides.is_empty()).then(|| format!(" | on track {}", sides.join(" ")))
 }
 
-/// Everything urgent from the latest logger frame only: a handful of indexed lookups.
-fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
+/// Everything urgent from the latest logger frame only: a handful of indexed lookups. Returns the
+/// situation as it read it, for the answer's prompt.
+fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     let p = &ctx.player;
     let now = p.f("session_time");
     let frame = ctx.frame()?;
@@ -2918,6 +2924,15 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
     if let Some(line) = sc.session_line(now, &frame) {
         say!(out, "SESSION {line}");
     }
+    // As the data thread last published it, about once a second: nothing here waits for its
+    // tables. Copied, so its lock is only held for that.
+    let progress = lock(&ctx.shared.progress)
+        .clone()
+        .filter(|progress| progress.epoch == ctx.epoch.id);
+    let progress = progress.as_ref();
+    if let Some(line) = laps_line(ctx, sc, progress.and_then(|p| p.last_lap)) {
+        say!(out, "LAPS {line}");
+    }
 
     let wheels = ctx.wheels(ctx.player_id())?;
     let weather = sc.weather_line();
@@ -2944,20 +2959,19 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
     if let Some(line) = sc.forecast_line(ctx.conn, now)? {
         say!(out, "FORECAST {line}");
     }
-    // As the data thread last published them, as `STRATEGY` is below
-    let (conditions, sessions) = lock(&ctx.shared.progress)
-        .as_ref()
-        .filter(|progress| progress.epoch == ctx.epoch.id)
-        .map_or((None, None), |progress| {
-            (
-                progress.changing_conditions.clone(),
-                progress.sessions.clone(),
-            )
-        });
-    if let Some((_, line)) = conditions.filter(|(vehicle, _)| *vehicle == ctx.vehicle) {
+    // Copied, so its lock is only held for that
+    let weather_now = lock(&ctx.shared.weather).clone();
+    if let Some(weather_now) = weather_now {
+        say!(out, "WEATHER_NOW {}", weather_now_line(&weather_now, now));
+    }
+    let player_line = |line: Option<&(i64, String)>| {
+        line.filter(|(vehicle, _)| *vehicle == ctx.vehicle)
+            .map(|(_, line)| line.clone())
+    };
+    if let Some(line) = player_line(progress.and_then(|p| p.changing_conditions.as_ref())) {
         say!(out, "CONDITIONS {line}");
     }
-    if let Some(line) = sessions {
+    if let Some(line) = progress.and_then(|p| p.sessions.as_ref()) {
         say!(out, "SESSIONS {line}");
     }
     if let Some(line) = track_line(ctx, sc) {
@@ -3060,13 +3074,30 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
         fmt(p.f("fuel"), 1, " L"),
         pct(p.f("battery_charge"))
     );
-    // As the data thread last published it, about once a second: nothing here waits for its tables
-    let strategy = lock(&ctx.shared.progress)
-        .as_ref()
-        .filter(|progress| progress.epoch == ctx.epoch.id)
-        .and_then(|progress| progress.strategy.clone());
-    if let Some((_, line)) = strategy.filter(|(vehicle, _)| *vehicle == ctx.vehicle) {
+    // The strategy search's outlook in place of the fuel and energy one, once it has one
+    let strategy_now = player_line(progress.and_then(|p| p.strategy_now.as_ref()));
+    if let Some(line) = &strategy_now {
+        say!(out, "STRATEGY_NOW {line}");
+    } else if let Some(line) = player_line(progress.and_then(|p| p.strategy.as_ref())) {
         say!(out, "STRATEGY {line}");
+    }
+    let brief = progress
+        .and_then(|p| p.brief.as_ref())
+        .filter(|brief| brief.status != BriefStatus::Absent);
+    if let Some(brief) = brief {
+        // On one line, whatever it holds
+        say!(
+            out,
+            "BRIEF_NOW {} | call: {} | {}",
+            match brief.status {
+                BriefStatus::Stale => "STALE",
+                _ => "FRESH",
+            },
+            one_line(&brief.call_line),
+            one_line(&brief.text)
+        );
+    } else {
+        say!(out, "BRIEF_NOW ABSENT");
     }
 
     let optimal = wheels
@@ -3125,13 +3156,45 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
             pressures("tire_cold_pressure")
         );
     } else if reported {
+        // Each wheel's `column` as `show` has it; none when no wheel reports it
+        let per_wheel = |column: &str, show: &dyn Fn(f64) -> String| {
+            let reported = wheels.values().any(|r| r.f(column).is_some());
+            reported.then(|| {
+                (0..4)
+                    .filter_map(|w| {
+                        let value = wheels.get(&w)?.f(column);
+                        Some(format!("{} {}", WHEELS[w], value.map_or("-".into(), show)))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+        // What's left, on the simulators with a reading (see the header's tire_wear)
+        let tread = per_wheel("tire_wear", &|v| pct(Some(v))).map(|t| format!(" | tread left {t}"));
+        let wear = progress
+            .and_then(|p| p.wear_per_lap)
+            .filter(|(vehicle, wear)| *vehicle == ctx.vehicle && wear.iter().any(Option::is_some))
+            .map(|(_, wear)| {
+                let rates = (0..4).map(|w| format!("{} {}", WHEELS[w], fmt(wear[w], 2, "%")));
+                format!(" | wear/lap {}", rates.collect::<Vec<_>>().join(" "))
+            });
+        let brakes = per_wheel("brake_temperature", &|v| format!("{v:.0}")).map(|b| {
+            let optimal = wheels
+                .values()
+                .find_map(|r| r.f("brake_optimal_temperature"))
+                .map(|o| format!(" (optimal {o:.0})"));
+            format!(" | brake C {b}{}", optimal.unwrap_or_default())
+        });
         say!(
             out,
-            "TYRES centre temp C: {temps}{} | pressure kPa FL/FR/RL/RR {}",
+            "TYRES centre temp C: {temps}{} | pressure kPa FL/FR/RL/RR {}{}{}{}",
             optimal
                 .map(|o| format!(" (optimal {o:.0})"))
                 .unwrap_or_default(),
-            pressures("tire_pressure")
+            pressures("tire_pressure"),
+            tread.unwrap_or_default(),
+            wear.unwrap_or_default(),
+            brakes.unwrap_or_default()
         );
     } else if !wheels.is_empty() {
         // Not "-" a wheel, which reads as not yet received
@@ -3141,6 +3204,19 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
         );
     } else {
         say!(out, "TYRES no tyre data recorded");
+    }
+    let engine = |column, name| p.f(column).map(|c| format!("{name} {c:.0} C"));
+    let water = engine("engine_water_temperature", "water");
+    let oil = engine("engine_oil_temperature", "oil");
+    if water.is_none() && oil.is_none() {
+        say!(out, "ENGINE not reported");
+    } else {
+        say!(
+            out,
+            "ENGINE {} | {}",
+            water.unwrap_or_else(|| "water not reported".into()),
+            oil.unwrap_or_else(|| "oil not reported".into())
+        );
     }
 
     let mut alerts = Vec::new();
@@ -3192,15 +3268,12 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
         (None, _) => {}
     }
 
-    say!(
-        out,
-        "ALERTS (act now) {}",
-        if alerts.is_empty() {
-            "none".into()
-        } else {
-            alerts.join("; ")
-        }
-    );
+    let active_alerts = if alerts.is_empty() {
+        "none".into()
+    } else {
+        alerts.join("; ")
+    };
+    say!(out, "ALERTS (act now) {active_alerts}");
     say!(
         out,
         "INFO (only if it bears on the question) {}",
@@ -3210,7 +3283,152 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<()> {
             info.join("; ")
         }
     );
-    Ok(())
+    let session = |column| {
+        let text = sc.session.as_ref().and_then(|s| s.text(column));
+        text.unwrap_or("unknown").to_owned()
+    };
+    Ok(SituationHeader {
+        session_type: session("session_type"),
+        phase: session("phase"),
+        brief_status: brief.map_or(BriefStatus::Absent, |brief| brief.status),
+        brief_call: brief.map(|brief| one_line(&brief.call_line)),
+        strategy_now_present: strategy_now.is_some(),
+        active_alerts,
+    })
+}
+
+/// What the answer's prompt says of the situation, as `quick` read it
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))] // read by the v2 answer path, still to be built
+pub struct SituationHeader {
+    pub session_type: String,
+    pub phase: String,
+    pub brief_status: BriefStatus,
+    pub brief_call: Option<String>,
+    /// Whether `quick` has `STRATEGY_NOW` in place of `STRATEGY`
+    pub strategy_now_present: bool,
+    /// `quick`'s `ALERTS`, "none" without any
+    pub active_alerts: String,
+}
+
+/// `text` on one line: every run of whitespace, line breaks too, one space
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The player's last and best laps, and their class leader's: the overall leader's too, when
+/// that's another class's. None without the player's standings.
+fn laps_line(ctx: &Ctx, sc: &Scoring, last_lap: Option<(i64, i64, bool)>) -> Option<String> {
+    let me = sc.player.as_ref()?;
+    // Some sims say 0 or less for no time
+    let lap_time = |r: &Row, column| r.f(column).filter(|t| *t > 0.0);
+    let last = lap_time(me, "last_lap_time");
+    // The data thread's word on the lap before this one, the last one's
+    let validity = last_lap
+        .filter(|(vehicle, lap, _)| {
+            *vehicle == ctx.vehicle && Some(lap + 1) == ctx.player.i("lap") && last.is_some()
+        })
+        .map_or("", |(.., invalid)| match invalid {
+            true => " (invalid)",
+            false => " (valid)",
+        });
+    let mut parts = vec![
+        format!("last {}{validity}", fmt_lap(last)),
+        format!("best {}", fmt_lap(lap_time(me, "best_lap_time"))),
+    ];
+
+    let race = sc.session.as_ref().and_then(|s| s.text("session_type")) == Some("race");
+    let leader = |r: &Row, with_class: bool| {
+        if r.i("vehicle_id") == me.i("vehicle_id") {
+            return "you".to_owned();
+        }
+        let name = match r.text("driver") {
+            Some(driver) => telemetry_text(driver.split_whitespace().last().unwrap_or(driver)),
+            None => format!("car {}", int(r.i("vehicle_id"))),
+        };
+        let class = r
+            .text("vehicle_class")
+            .filter(|_| with_class)
+            .map_or(String::new(), |class| {
+                format!(" (class={})", telemetry_text(class))
+            });
+        // In races the gap on the road, by the standings' last rows; else the best laps'
+        let gap = if race {
+            let laps =
+                me.i("laps_behind_leader").unwrap_or(0) - r.i("laps_behind_leader").unwrap_or(0);
+            match laps {
+                1 => Some("1 lap".to_owned()),
+                laps if laps > 1 => Some(format!("{laps} laps")),
+                _ => (me.f("time_behind_leader").zip(r.f("time_behind_leader")))
+                    .map(|(me, them)| format!("{:.1}s", me - them)),
+            }
+        } else {
+            (lap_time(me, "best_lap_time").zip(lap_time(r, "best_lap_time")))
+                .map(|(me, them)| format!("{:.3}s", me - them))
+        };
+        format!(
+            "{name}{class} best {}{}",
+            fmt_lap(lap_time(r, "best_lap_time")),
+            gap.map_or(String::new(), |gap| format!(", gap {gap}"))
+        )
+    };
+    let class = me.s("vehicle_class");
+    let placed = sc.order();
+    let placed = placed.iter().filter(|r| r.i("position").is_some());
+    if let Some(first) = placed.clone().find(|r| r.s("vehicle_class") == class) {
+        parts.push(format!("class leader {}", leader(first, false)));
+    }
+    if let Some(first) = placed
+        .clone()
+        .next()
+        .filter(|r| sc.multiclass() && r.s("vehicle_class") != class)
+    {
+        parts.push(format!("overall leader {}", leader(first, true)));
+    }
+    Some(parts.join(" | "))
+}
+
+/// The weather as the data thread follows it (LMU's; see `weather_now` in the instructions)
+fn weather_now_line(weather: &WeatherNow, now: Option<f64>) -> String {
+    let state = &weather.state;
+    let mut parts = vec![
+        format!(
+            "rain level {}",
+            pct(LEVELS.get(usize::from(state.level)).copied())
+        ),
+        format!("water {:.2} (the first wetness step at 1)", state.water),
+        format!(
+            "wetness step {}",
+            pct(STEPS.get(usize::from(state.step)).copied())
+        ),
+        format!("track {:.0} C", state.track_c),
+    ];
+    if let Some(outlook) = &weather.outlook {
+        parts.push(format!(
+            "rain within 10 min {:.0}%, within 30 min {:.0}% | dry track in 30 min {:.0}%, \
+             median wetness then {}",
+            outlook.rain_in_10_min_pct,
+            outlook.rain_in_30_min_pct,
+            outlook.dry_in_30_min_pct,
+            pct(Some(outlook.median_wetness_in_30_min))
+        ));
+    }
+    if let Some(surprise) = &weather.surprise {
+        parts.push(format!(
+            "last change{}: {} (how unlikely: {:.2} by the forecast, {} by the lap start's \
+             scenarios)",
+            now.map_or(String::new(), |now| format!(
+                " {} ago",
+                clock((now - surprise.at).max(0.0))
+            )),
+            surprise.label,
+            surprise.forecast,
+            surprise
+                .plan
+                .map_or("not judged".into(), |plan| format!("{plan:.2}"))
+        ));
+    }
+    parts.join(" | ")
 }
 
 #[cfg(test)]
@@ -5027,6 +5245,252 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("centre temp"), "{out}");
+    }
+
+    /// The snapshot's line starting with `prefix`
+    fn line_starting<'a>(out: &'a str, prefix: &str) -> &'a str {
+        out.lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix:?} in:\n{out}"))
+    }
+
+    /// Live tyres come with what's left of them, their wear per lap and their brakes; the laps
+    /// with the leader's; the engine with its temperatures; and a clean car says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_includes_live_tyre_wear_brakes_laps_leader_and_engine_temps() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        // Fischer leads by 0.2 s, and the player's car is clean
+        conn.execute_batch(
+            "UPDATE standings SET position = 2, time_behind_leader = 0.2 WHERE vehicle_id = 1;
+             UPDATE standings SET position = 1, time_behind_leader = 0.0 WHERE vehicle_id = 2;
+             UPDATE telemetry SET engine_water_temperature = 92, engine_oil_temperature = 105
+                 WHERE vehicle_id = 1;
+             DELETE FROM car_state WHERE vehicle_id = 1;
+             INSERT INTO car_state (telemetry_id, vehicle_id, session_time, engine_damage,
+                 transmission_damage, aerodynamics_damage, suspension_damage, parts_detached,
+                 body_damage_front, body_damage_front_left, body_damage_front_right,
+                 body_damage_left, body_damage_right, body_damage_rear_left, body_damage_rear,
+                 body_damage_rear_right)
+             SELECT id, vehicle_id, session_time, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+             FROM telemetry WHERE vehicle_id = 1 ORDER BY id DESC LIMIT 1;",
+        )
+        .unwrap();
+        let engineer = reopen(&dir);
+        engineer.publish_progress().await.unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+
+        let tyres = line_starting(&out, "TYRES ");
+        assert!(tyres.starts_with("TYRES centre temp C: FL "), "{tyres}");
+        assert!(
+            tyres.contains("| tread left FL 96.9% FR 96.9% RL 96.9% RR 96.9% | wear/lap FL "),
+            "{tyres}"
+        );
+        assert!(
+            tyres.ends_with("| brake C FL 300 FR 300 RL 300 RR 300"),
+            "{tyres}"
+        );
+        assert_eq!(
+            line_starting(&out, "LAPS "),
+            "LAPS last 1:40.000 (valid) | best 1:40.000 | class leader \"Fischer\" best \
+             1:39.800, gap 0.2s"
+        );
+        assert_eq!(
+            line_starting(&out, "ENGINE "),
+            "ENGINE water 92 C | oil 105 C"
+        );
+        let info = line_starting(&out, "INFO (only if it bears on the question)");
+        assert!(info.contains("damage none"), "{info}");
+
+        // Multiclass: the player leads their class, and the overall leader is another class's
+        drop(engineer);
+        conn.execute(
+            "UPDATE standings SET vehicle_class = 'LMGT3' WHERE vehicle_id = 2",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            line_starting(&out, "LAPS ").ends_with(
+                "| best 1:40.000 | class leader you | overall leader \"Fischer\" \
+                 (class=\"LMGT3\") best 1:39.800, gap 0.2s"
+            ),
+            "{out}"
+        );
+    }
+
+    /// Wear, brakes and engine temperatures the sim doesn't report are left out or said to be
+    /// unreported, never read as zero.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_handles_unreported_wear_brakes_and_engine_temps_without_fake_zeroes() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(
+            "UPDATE telemetry_wheel SET tire_wear = NULL, brake_temperature = NULL;
+             UPDATE telemetry SET engine_water_temperature = NULL, engine_oil_temperature = NULL;",
+        )
+        .unwrap();
+        let engineer = reopen(&dir);
+        engineer.publish_progress().await.unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let tyres = line_starting(&out, "TYRES ");
+        assert!(tyres.starts_with("TYRES centre temp C: FL "), "{tyres}");
+        for unreported in ["tread left", "wear/lap", "brake", " 0%", " 0 "] {
+            assert!(!tyres.contains(unreported), "{unreported}: {tyres}");
+        }
+        assert_eq!(line_starting(&out, "ENGINE "), "ENGINE not reported");
+
+        // Only one of them reported
+        drop(engineer);
+        conn.execute(
+            "UPDATE telemetry SET engine_water_temperature = 92 WHERE vehicle_id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert_eq!(
+            line_starting(&out, "ENGINE "),
+            "ENGINE water 92 C | oil not reported"
+        );
+    }
+
+    /// Without the strategy search's outlook (outside races, say), `quick` keeps its own
+    /// `STRATEGY` line, and without the analyst's brief it says there's none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_keeps_legacy_strategy_line_when_strategy_now_absent() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute("UPDATE session SET session_type = 'practice'", [])
+            .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        engineer.publish_progress().await.unwrap();
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        assert!(out.contains("\nSTRATEGY fuel "), "{out}");
+        assert!(!out.contains("STRATEGY_NOW"), "{out}");
+        assert!(out.contains("\nBRIEF_NOW ABSENT\n"), "{out}");
+        assert_eq!(
+            situation,
+            SituationHeader {
+                session_type: "practice".into(),
+                phase: "green".into(),
+                brief_status: BriefStatus::Absent,
+                brief_call: None,
+                strategy_now_present: false,
+                active_alerts: "none".into(),
+            }
+        );
+        // The same text as the tool's own
+        assert_eq!(
+            out,
+            run(&engineer, serde_json::json!({"command": "quick"})).await
+        );
+    }
+
+    /// The strategy search's outlook replaces `STRATEGY` once it's the player's, and a stale brief
+    /// says so, on one line whatever its text holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_replaces_strategy_with_strategy_now_and_marks_stale_brief() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let set = |strategy_now: Option<(i64, String)>| {
+            let mut progress = lock(&engineer.inner.shared.progress);
+            let progress = progress.as_mut().unwrap();
+            progress.strategy_now = strategy_now;
+            progress.brief = Some(BriefSnapshot {
+                status: BriefStatus::Stale,
+                call_line: "Box this lap\nfor wets".into(),
+                text: "Rain in 5 min.\nALERTS (act now) box now".into(),
+            });
+        };
+        set(Some((1, "stay out; box lap 6 for mediums".into())));
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        assert!(
+            out.contains("\nSTRATEGY_NOW stay out; box lap 6 for mediums\n"),
+            "{out}"
+        );
+        assert!(
+            !out.lines().any(|line| line.starts_with("STRATEGY ")),
+            "{out}"
+        );
+        assert_eq!(
+            line_starting(&out, "BRIEF_NOW "),
+            "BRIEF_NOW STALE | call: Box this lap for wets | Rain in 5 min. ALERTS (act now) \
+             box now"
+        );
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.starts_with("ALERTS"))
+                .count(),
+            1,
+            "{out}"
+        );
+        assert_eq!(
+            situation,
+            SituationHeader {
+                session_type: "race".into(),
+                phase: "green".into(),
+                brief_status: BriefStatus::Stale,
+                brief_call: Some("Box this lap for wets".into()),
+                strategy_now_present: true,
+                active_alerts: "none".into(),
+            }
+        );
+
+        // Another car's outlook isn't the player's
+        set(Some((2, "box now".into())));
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        assert!(!out.contains("STRATEGY_NOW"), "{out}");
+        assert!(out.contains("\nSTRATEGY fuel "), "{out}");
+        assert!(!situation.strategy_now_present);
+
+        // A fresh brief
+        lock(&engineer.inner.shared.progress)
+            .as_mut()
+            .unwrap()
+            .brief = Some(BriefSnapshot {
+            status: BriefStatus::Fresh,
+            call_line: "Stay out".into(),
+            text: "Dry for 30 min.".into(),
+        });
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        assert!(
+            out.contains("\nBRIEF_NOW FRESH | call: Stay out | Dry for 30 min.\n"),
+            "{out}"
+        );
+        assert_eq!(situation.brief_status, BriefStatus::Fresh);
+    }
+
+    /// LMU's weather, as the data thread follows it, comes in its own line; other sims have none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_shows_the_followed_weather() {
+        use crate::engineer::weather::rain::level_of;
+        let (dir, engineer) = changing_race();
+        engineer.publish_progress().await.unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(!out.contains("WEATHER_NOW"), "{out}");
+        drop(engineer);
+
+        let engineer = Engineer::with_weather(pool(&dir), None);
+        engineer.publish_progress().await.unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let line = line_starting(&out, "WEATHER_NOW ");
+        let level = LEVELS[usize::from(level_of(0.1))];
+        assert!(
+            line.starts_with(&format!(
+                "WEATHER_NOW rain level {} | water ",
+                pct(Some(level))
+            )),
+            "{line}"
+        );
+        assert!(line.contains(" | wetness step "), "{line}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
