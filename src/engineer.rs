@@ -45,6 +45,7 @@ use tool::{ConditionId, Engineer as EngineerTool, Progress, row, session_end};
 use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
+pub(crate) mod answer;
 mod pit;
 mod schedule;
 mod timeline;
