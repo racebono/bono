@@ -250,4 +250,21 @@ mod tests {
         let p = ShippedPriors::shipped();
         assert!(p.stop_model.sd.iter().all(|&s| s.is_finite() && s > 0.0));
     }
+
+    #[test]
+    fn pit_prior_means_and_sds_are_finite_and_positive() {
+        // The calibration weighs stops by these spreads and divides by the rates
+        let pit = &ShippedPriors::shipped().pit;
+        for v in [
+            pit.lane_loss_s,
+            pit.lane_loss_sd_s,
+            pit.refuel_rate_l_per_s,
+            pit.refuel_rate_sd_l_per_s,
+            pit.energy_rate_pct_per_s,
+            pit.tyre_change_s,
+            pit.tyre_change_sd_s,
+        ] {
+            assert!(v.is_finite() && v > 0.0, "{pit:?}");
+        }
+    }
 }

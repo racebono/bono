@@ -43,8 +43,12 @@ const MIN_FILL_SD_L: f64 = 1.0;
 const MIN_FILL_TIME_S: f64 = 1.0;
 /// A stop's pace reference: the car's clean laps within this many laps of it
 const LANE_LOSS_REFERENCE_LAPS: i64 = 5;
-/// One stop's pit-lane loss spread: two laps' noise. A guess
-const LANE_LOSS_OBS_SD_S: f64 = 3.0;
+/// A stop losing more than the prior plus this many of its spreads is taken as a bad reading
+/// (a caution, a spin on the out lap), not as the pit lane's cost
+const LANE_LOSS_MOST_SDS: f64 = 4.0;
+/// A stop this close to the rules' minimum time is taken as held to it: the minimum, not the
+/// fill, set its length
+const MIN_STOP_TOLERANCE_S: f64 = 1.0;
 
 /// A session of a recording, as `race_state` names it
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -131,8 +135,12 @@ pub struct PitStopRecord {
     pub fuel_added_l: Option<f64>,
     /// Energy added, the same way from `energy_start_pct` and `energy_end_pct`, for any energy car
     pub energy_added_pct: Option<f64>,
-    /// `lap_stats.front_compound` of the in and out laps
+    /// The compound before the stop: `lap_stats.front_compound` of the lap before the in lap.
+    /// Not the in lap's own, which is the compound at the lap's end: the standings can name the
+    /// new compound as soon as the stop begins (measured at Imola), and a stop before the line
+    /// falls within the in lap, so a real change would read as none
     pub compound_before: Option<Compound>,
+    /// The compound after it: `lap_stats.front_compound` of the out lap
     pub compound_after: Option<Compound>,
     /// Whether the tyres were changed, where that's known: ours, from `lap_wheel_stats`'s
     /// `life_start_pct` rising across the stop. `None` for rivals, whose wear is stuck at 1
@@ -284,10 +292,11 @@ impl LapPool {
     }
 
     /// The shipped pit costs, moved by every stop in the pool, history included: the pit-lane
-    /// loss by this track's stops, the refuel and recharge rates and the tyre time by this
-    /// class's. Each is the normal posterior mean, the prior weighed by its spread and each stop
-    /// by one stop's spread. The prior's refuel and tyre spreads are one stop's, so each counts
-    /// as one more stop. Whether tyres go on after refuelling and the repair time stay the prior's
+    /// loss by this track's stops, and the refuel and recharge rates and the tyre time by this
+    /// class's. Each is the normal posterior mean, with one stop weighed as much as the prior, so
+    /// the prior counts as one more stop. (The shipped refuel and tyre spreads come from one stop;
+    /// the lane loss's is wider than one stop's, but a single bad reading shouldn't outweigh the
+    /// prior.) Whether tyres go on after refuelling, and the repair time, stay the prior's
     pub fn estimate_pit_costs(
         &self,
         track: &str,
@@ -302,24 +311,30 @@ impl LapPool {
             self.batches()
                 .flat_map(|batch| batch.stops.values().map(move |stop| (batch, stop)))
         };
+        // A stop losing more than this is taken as a bad reading, not a slow pit lane
+        let most_lane_loss = p.lane_loss_s + LANE_LOSS_MOST_SDS * p.lane_loss_sd_s;
         let lane: Vec<f64> = stops()
             .filter(|(_, stop)| stop.track == track)
             .filter_map(|(batch, stop)| batch.lane_loss(stop))
+            .filter(|loss| *loss <= most_lane_loss)
             .collect();
 
-        // This class's stops that say how long they stood and whether tyres changed. A repair's
-        // time can't be told from the rest
+        // Stops of this class that say how long the car stood and whether it changed tyres. A
+        // repair's time can't be told apart from the rest, and a stop held to the rules' minimum
+        // time says nothing of how long its fill took
+        let min_stop_s = min_stop_s.filter(|s| s.is_finite() && *s > 0.0);
         let read: Vec<(&PitStopRecord, f64, bool)> = stops()
             .map(|(_, stop)| stop)
             .filter(|stop| stop.class == class && stop.repaired != Some(true))
             .filter_map(|stop| Some((stop, stationary(stop)?, tyre_case(stop)?)))
+            .filter(|&(_, stationary, _)| !at_minimum(stationary, min_stop_s))
             .collect();
-        // The rates from stops that only refuelled, so all their time went on it
+        // The rates come from stops that kept their tyres, so all their time went on the fill
         let rate_of = |added: fn(&PitStopRecord) -> Option<f64>| -> Vec<f64> {
             read.iter()
                 .filter(|&&(_, stationary, changed)| !changed && stationary >= MIN_FILL_TIME_S)
                 .filter_map(|&(stop, stationary, _)| Some(added(stop)? / stationary))
-                .filter(|rate| *rate > 0.0)
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
                 .collect()
         };
         let refuel_rate = shrink(
@@ -334,22 +349,25 @@ impl LapPool {
             &rate_of(|stop| stop.energy_added_pct),
             energy_sd,
         );
-        // With tyres fitted after refuelling, what a stop that changed them stood beyond its fill
+        // When tyres go on after refuelling, a stop that changed them took its fill's time and
+        // then the tyres'. A stop that added nothing was all tyres
         let tyres: Vec<f64> = read
             .iter()
             .filter(|&&(_, _, changed)| changed && p.tyres_after_fuel)
             .filter_map(|&(stop, stationary, _)| {
-                let fuel_time = match (stop.fuel_added_l, stop.energy_added_pct) {
-                    (Some(litres), _) if litres > 0.0 => litres / refuel_rate,
-                    (_, Some(energy)) if energy > 0.0 => energy / energy_rate,
+                let fill_time = match (stop.energy_added_pct, stop.fuel_added_l) {
+                    (Some(energy), _) if energy > 0.0 => energy / energy_rate,
+                    (_, Some(litres)) if litres >= 0.0 => litres / refuel_rate,
+                    (Some(energy), None) if energy >= 0.0 => 0.0,
                     _ => return None,
                 };
-                Some(stationary - fuel_time).filter(|t| *t > 0.0)
+                Some(stationary - fill_time).filter(|t| *t > 0.0)
             })
             .collect();
 
         PitCosts {
-            lane_loss_s: shrink(p.lane_loss_s, p.lane_loss_sd_s, &lane, LANE_LOSS_OBS_SD_S),
+            // One stop's spread is taken as the prior's, so it takes a few stops to move it far
+            lane_loss_s: shrink(p.lane_loss_s, p.lane_loss_sd_s, &lane, p.lane_loss_sd_s),
             refuel_rate_l_per_s: refuel_rate,
             refuel_rate_sd_l_per_s: p.refuel_rate_sd_l_per_s,
             energy_rate_pct_per_s: energy_rate,
@@ -362,7 +380,7 @@ impl LapPool {
             tyre_change_sd_s: p.tyre_change_sd_s,
             tyres_after_fuel: p.tyres_after_fuel,
             repair_s_per_severity: p.repair_s_per_severity,
-            min_stop_s: min_stop_s.filter(|s| s.is_finite() && *s > 0.0),
+            min_stop_s,
         }
     }
 
@@ -395,7 +413,8 @@ impl LapPool {
         let our_start = ours
             .iter()
             .find(|row| row.lap == 1)
-            .and_then(|row| row.fuel_start_l);
+            .and_then(|row| row.fuel_start_l)
+            .filter(|f| f.is_finite());
 
         cars.iter()
             .filter(|car| !car.is_player && car.class == class && car.racing())
@@ -452,16 +471,30 @@ impl LapPool {
 }
 
 impl Batch {
-    /// A stop's pit-lane loss from its in and out laps: their time beyond two of the car's clean
-    /// laps around it, less the time stationary. A cold-tyre out lap is part of what a stop costs
+    /// A stop's pit-lane loss from its in and out laps: how much longer they took than two of the
+    /// car's clean laps around the stop, less the time it stood still. The slow out lap on cold
+    /// tyres counts as part of the stop's cost.
+    ///
+    /// Read only from an ordinary stop: one or both laps in the garage or with contact, or a stop
+    /// on the lap before or after, would add time that isn't the pit lane's. A pit lap never
+    /// counts as green (`lap_stats`), so a caution is told from the laps either side: the lap
+    /// before the in lap and the one after the out lap must both be clean and green
     fn lane_loss(&self, stop: &PitStopRecord) -> Option<f64> {
         let stationary = stationary(stop)?;
-        let time = |lap| {
-            self.laps
-                .get(&(stop.session.clone(), stop.vehicle_id, lap))?
-                .time_s
+        let row = |lap| self.laps.get(&(stop.session.clone(), stop.vehicle_id, lap));
+        let stop_on = |lap| {
+            self.stops
+                .contains_key(&(stop.session.clone(), stop.vehicle_id, lap))
         };
-        let (in_lap, out_lap) = (time(stop.lap)?, time(stop.lap + 1)?);
+        if stop_on(stop.lap - 1) || stop_on(stop.lap + 1) {
+            return None;
+        }
+        let ordinary = |lap| row(lap).filter(|r| r.complete && !r.in_garage && !r.contact);
+        let (in_lap, out_lap) = (ordinary(stop.lap)?.time_s?, ordinary(stop.lap + 1)?.time_s?);
+        if !row(stop.lap - 1).is_some_and(clean_pace) || !row(stop.lap + 2).is_some_and(clean_pace)
+        {
+            return None;
+        }
         let mut clean: Vec<f64> = of_car(&self.laps, &stop.session, stop.vehicle_id)
             .into_iter()
             .filter(|row| {
@@ -488,7 +521,8 @@ impl CarNow {
 struct HiddenFuel {
     fuel: RivalFuelEstimate,
     p_changed: f64,
-    /// Its fuel at the grid's origin wasn't seen: not the session's start
+    /// Its fuel wasn't seen where the grid starts: Bono joined after the session's start, or a
+    /// stop's fill couldn't be read
     from_unknown: bool,
 }
 
@@ -498,23 +532,39 @@ struct Cell {
     burn: f64,
     /// At the start of its lap in progress
     fuel: f64,
-    /// Whether its last followed stop changed tyres
+    /// The variance of the fuel the last replayed stop added, as the refuel rate isn't exact. A
+    /// full tank is full whatever the rate, so it's 0 there
+    fill_var: f64,
+    /// Whether its last replayed stop changed tyres
     changed: bool,
 }
 
-/// Infers a fuel car's fuel and burn on a grid, `BURN_STEPS` burns around `burn` by `FUEL_STEPS`
-/// fuels from empty to `cap` at the origin: the last point its fuel wasn't seen, `seen_from`
-/// laps in (0, the session's start, unless Bono joined later), or a later stop whose fill can't be
-/// read. Each point replays the stops since, in both tyre cases for a stop that kept its compound:
-/// - a stint can't have run past empty, nor can the car now (soft, within `DRY_SOFTNESS_LAPS`);
-/// - a stop's stationary time, less the tyres' when they were changed and fitted after it, gives
-///   the fuel it added at the refuel rate, up to the tank. It can't have stood longer than its
-///   tank's room took to fill, nor changed tyres in less time than they take.
+/// What a fuel car's stop added, as `fill` reads it
+struct Fill {
+    added: f64,
+    /// Of its stationary time, given the fuel it came in with and its tyre case
+    log_likelihood: f64,
+    /// The variance of `added` from the refuel rate's spread, no wider than the room it left in
+    /// the tank: 0 for a full tank
+    var: f64,
+}
+
+/// Infers a fuel car's fuel and burn on a grid: `BURN_STEPS` burns around `burn`, by
+/// `FUEL_STEPS` fuels from empty to `cap` at the grid's origin. The origin is where the car's fuel
+/// was last unknown: the session's start (`seen_from` = 0), the lap before Bono first saw it, or a
+/// later stop whose fill can't be read (`fill_unknown`). From the session's start the fuel has the
+/// prior `start`; from anywhere else it's uniform.
 ///
-/// A grid rather than closed-form bounds because the stops couple the burn and the fills; it stays
-/// small, as only the last `MAX_FOLLOWED_STOPS` stops are replayed. Older stints, and any before a
-/// stop that can't be read, only cap the burn: none outlasted a full tank. Stops older than the
-/// origin don't otherwise count, so that fuel starts uniform there
+/// Each grid point replays the stops since the origin. A stop that kept its compound is replayed
+/// both ways, tyres changed or not. A point is weighed by how well it fits what was seen:
+/// - the car can't have run out of fuel before any stop, nor before now (a soft limit, within
+///   `DRY_SOFTNESS_LAPS` of a lap's fuel);
+/// - each stop's stationary time fits its tyre case and the fuel it added (see `fill`).
+///
+/// A grid rather than closed-form bounds, because each stop's fill depends on both the burn and
+/// the fuel the car came in with. To keep it small, only the last `MAX_FOLLOWED_STOPS` stops are
+/// replayed; the origin moves past older ones. Stints before the origin still cap the burn, as
+/// none can have lasted longer than a full tank
 fn hidden_fuel(
     stops: &[&PitStopRecord],
     seen_from: i64,
@@ -524,14 +574,25 @@ fn hidden_fuel(
     burn: Estimate,
     costs: &PitCosts,
 ) -> HiddenFuel {
+    // The origin moves to each stop that can't be read, and past stops too old to replay
     let followed_from = stops.len().saturating_sub(MAX_FOLLOWED_STOPS);
     let mut origin = seen_from;
+    let mut origin_unread = false;
     for (i, stop) in stops.iter().enumerate() {
-        if stop.lap > origin && (i < followed_from || fill_unknown(stop)) {
+        if stop.lap <= origin {
+            continue;
+        }
+        let unread = fill_unknown(stop, costs.min_stop_s);
+        if i < followed_from || unread {
             origin = stop.lap;
+            origin_unread = unread;
         }
     }
-    let from_unknown = seen_from > 0 || origin > seen_from;
+    // Only the session's start has a fuel to go by. Elsewhere the fuel starts uniform, but it's
+    // only a lack of data when Bono joined late or the origin's stop couldn't be read: moving
+    // past old stops just keeps the grid small
+    let from_start = origin == 0;
+    let from_unknown = seen_from > 0 || origin_unread;
     let mut capped = Vec::new();
     let mut stint_start = seen_from;
     for stop in stops
@@ -559,28 +620,29 @@ fn hidden_fuel(
                 .map(|laps| log_sigmoid((cap - b * laps) / soft))
                 .sum::<f64>();
         for f in grid(0.0, cap, FUEL_STEPS) {
-            // Uniform from an unknown origin
-            let start_weight = if from_unknown {
-                0.0
-            } else {
+            let start_weight = if from_start {
                 log_normal(f, start)
+            } else {
+                0.0
             };
+            // A stop that kept its compound may have changed tyres or not: each combination of
+            // those cases is one bit pattern of `cases`, all taken as equally likely before the fit
             for cases in 0..1u32 << ambiguous {
                 let (mut log_weight, mut fuel, mut at) = (burn_weight + start_weight, f, origin);
-                let (mut next_case, mut changed) = (0, false);
+                let (mut next_case, mut changed, mut fill_var) = (0, false, 0.0);
                 for &(stop, case) in &followed {
                     let before = fuel - b * (stop.lap - at) as f64;
                     log_weight += log_sigmoid(before / soft);
-                    // Each case of an ambiguous stop is taken as equally likely before its fit
                     changed = case.unwrap_or_else(|| {
                         next_case += 1;
                         (cases >> (next_case - 1)) & 1 == 1
                     });
                     let before = before.max(0.0);
-                    let (added, fit) =
+                    let stop_fill =
                         fill(stationary(stop).unwrap_or(0.0), before, cap, changed, costs);
-                    log_weight += fit;
-                    fuel = (before + added).min(cap);
+                    log_weight += stop_fill.log_likelihood;
+                    fuel = (before + stop_fill.added).min(cap);
+                    fill_var = stop_fill.var;
                     at = stop.lap;
                 }
                 let left = fuel - b * (now - at).max(0) as f64;
@@ -589,6 +651,7 @@ fn hidden_fuel(
                     log_weight,
                     burn: b,
                     fuel: left.clamp(0.0, cap),
+                    fill_var,
                     changed,
                 });
             }
@@ -599,29 +662,25 @@ fn hidden_fuel(
         .iter()
         .map(|c| c.log_weight)
         .fold(f64::NEG_INFINITY, f64::max);
-    let weighted = |keep: &dyn Fn(&Cell) -> bool, value: &dyn Fn(&Cell) -> f64| {
-        estimate(
-            cells
-                .iter()
-                .filter(|c| keep(c))
-                .map(|c| ((c.log_weight - top).exp(), value(c))),
-        )
+    let weights: Vec<f64> = cells.iter().map(|c| (c.log_weight - top).exp()).collect();
+    let fuel_where = |keep: bool| -> Option<Estimate> {
+        over_cells(&cells, &weights, |c| {
+            (c.changed == keep).then_some((c.fuel, c.fill_var))
+        })
     };
-    let all = |_: &Cell| true;
-    let now_fuel = weighted(&all, &|c| c.fuel).unwrap_or(start);
-    let burn_per_lap = weighted(&all, &|c| c.burn).unwrap_or(burn);
+    let now_fuel = over_cells(&cells, &weights, |c| Some((c.fuel, c.fill_var))).unwrap_or(start);
+    let burn_per_lap = over_cells(&cells, &weights, |c| Some((c.burn, 0.0))).unwrap_or(burn);
     let last_ambiguous = followed.last().is_some_and(|(_, case)| case.is_none());
     let (kept, changed) = if last_ambiguous {
-        (
-            weighted(&|c| !c.changed, &|c| c.fuel),
-            weighted(&|c| c.changed, &|c| c.fuel),
-        )
+        (fuel_where(false), fuel_where(true))
     } else {
         (None, None)
     };
     let p_changed = match (followed.last(), stops.last()) {
         (Some((_, Some(known))), _) => f64::from(*known),
-        (Some((_, None)), _) => weighted(&all, &|c| f64::from(c.changed)).map_or(0.5, |e| e.mean),
+        (Some((_, None)), _) => over_cells(&cells, &weights, |c| Some((f64::from(c.changed), 0.0)))
+            .map_or(0.5, |e| e.mean),
+        // The last stop set the origin: its fill, and so its tyres, couldn't be read
         (None, Some(stop)) => tyre_case(stop).map_or(0.5, f64::from),
         (None, None) => 1.0,
     };
@@ -637,30 +696,38 @@ fn hidden_fuel(
     }
 }
 
-/// What a fuel car's stop added, given the fuel it came in with and whether it changed tyres, and
-/// the log-likelihood of its stationary time: tyres take `tyre_change_s`, and it didn't stand
-/// longer than its tank's room took to fill. With tyres fitted during refuelling, the fill takes
-/// the whole stop
-fn fill(stationary: f64, before: f64, cap: f64, changed: bool, costs: &PitCosts) -> (f64, f64) {
-    let mut fit = 0.0;
+/// Reads a fuel car's stop, given the fuel it came in with (`before`) and whether it changed
+/// tyres. The time left after the tyres (when they go on after refuelling) went on fuel at the
+/// refuel rate, up to the tank. Its stationary time is likely when changing tyres took about
+/// `tyre_change_s`, and when the fill fits the room in its tank: a car doesn't stand there longer
+/// than its tank takes to fill. With tyres fitted during refuelling, the fill takes the whole stop
+fn fill(stationary: f64, before: f64, cap: f64, changed: bool, costs: &PitCosts) -> Fill {
+    let mut log_likelihood = 0.0;
     let mut fuel_time = stationary;
     if changed {
-        fit += log_phi((stationary - costs.tyre_change_s) / costs.tyre_change_sd_s);
+        log_likelihood += log_phi((stationary - costs.tyre_change_s) / costs.tyre_change_sd_s);
         if costs.tyres_after_fuel {
             fuel_time -= costs.tyre_change_s;
         }
     }
     let fuel_time = fuel_time.max(0.0);
     let added = fuel_time * costs.refuel_rate_l_per_s;
-    let sd = (fuel_time * costs.refuel_rate_sd_l_per_s).max(MIN_FILL_SD_L);
+    let sd = fuel_time * costs.refuel_rate_sd_l_per_s;
     let room = cap - before;
-    fit += log_phi((room - added) / sd);
-    (added.min(room).max(0.0), fit)
+    log_likelihood += log_phi((room - added) / sd.max(MIN_FILL_SD_L));
+    // A tank can't overfill, so a fill just short of full can't spread further than that
+    let spread = sd.min(room - added).max(0.0);
+    Fill {
+        added: added.min(room).max(0.0),
+        log_likelihood,
+        var: spread * spread,
+    }
 }
 
-/// An energy car's energy, read directly: at the end of its last lap read, else live. Its use is
-/// the mean of its clean laps', else `prior`. Also whether it's unsure: no reading at all, or no
-/// clean lap with a `guessed` prior
+/// An energy car's energy, read directly: at the end of its last completed lap when that lap's
+/// row is in, else the live reading. Its use per lap is the mean of its clean laps', else
+/// `prior`. Also whether the estimate is unsure: there's no reading at all, or no clean lap and
+/// the prior is a guess
 fn energy(
     car: &CarNow,
     laps: &[&LapRow],
@@ -673,7 +740,7 @@ fn energy(
         .filter_map(|row| row.energy_used_pct)
         .filter(|u| u.is_finite() && *u > 0.0)
         .collect();
-    let burn_per_lap = match estimate(used.iter().map(|&u| (1.0, u))) {
+    let burn_per_lap = match estimate(used.iter().map(|&u| (1.0, u, 0.0))) {
         Some(e) => {
             let n = used.len() as f64;
             Estimate {
@@ -684,12 +751,13 @@ fn energy(
         }
         None => prior,
     };
-    let last_read = laps
+    // An older row would be laps out of date
+    let last_lap = laps
         .iter()
-        .rev()
-        .filter(|row| row.lap <= car.laps_completed)
-        .find_map(|row| Some(row.energy_start_pct? - row.energy_used_pct?));
-    let reading = last_read.or(car.energy_left_pct).filter(|e| e.is_finite());
+        .find(|row| row.lap == car.laps_completed)
+        .and_then(|row| Some(row.energy_start_pct? - row.energy_used_pct?))
+        .filter(|e| e.is_finite());
+    let reading = last_lap.or(car.energy_left_pct.filter(|e| e.is_finite()));
     let fuel = RivalFuelEstimate {
         now: Estimate {
             mean: reading.unwrap_or(100.0).clamp(0.0, 100.0),
@@ -706,15 +774,19 @@ fn energy(
     (fuel, reading.is_none() || used.is_empty() && guessed)
 }
 
-/// The chance an energy car's last stop changed tyres. Its energy added is read, so the tyres'
-/// time is what its stationary time leaves: each case's expected stationary time against it,
-/// within one stop's tyre spread
+/// The chance an energy car's last stop changed tyres. The energy it added is read, so its fill
+/// time is known, and whatever time is left over went on tyres. Each case's expected stationary
+/// time is compared with the measured one, within one stop's tyre spread. A repair or the rules'
+/// minimum stop time also take up time, so such a stop says nothing either way
 fn energy_p_changed(stops: &[&PitStopRecord], costs: &PitCosts) -> f64 {
     let Some(stop) = stops.last() else {
         return 1.0;
     };
     if let Some(known) = tyre_case(stop) {
         return f64::from(known);
+    }
+    if fill_unknown(stop, costs.min_stop_s) {
+        return 0.5;
     }
     let (Some(stationary), Some(added)) = (stationary(stop), stop.energy_added_pct) else {
         return 0.5;
@@ -755,9 +827,15 @@ fn stationary(stop: &PitStopRecord) -> Option<f64> {
         .map(|s| s.max(0.0))
 }
 
-/// A stop whose fill can't be read: no stationary time, or a repair took part of it
-fn fill_unknown(stop: &PitStopRecord) -> bool {
-    stationary(stop).is_none() || stop.repaired == Some(true)
+/// A stop whose fill can't be read from its stationary time: there's none, a repair took part
+/// of it, or the car was held for the rules' minimum stop time, however little it took on
+fn fill_unknown(stop: &PitStopRecord, min_stop_s: Option<f64>) -> bool {
+    stationary(stop).is_none_or(|s| at_minimum(s, min_stop_s)) || stop.repaired == Some(true)
+}
+
+/// Whether a stop's stationary time is the rules' minimum, within `MIN_STOP_TOLERANCE_S`
+fn at_minimum(stationary: f64, min_stop_s: Option<f64>) -> bool {
+    min_stop_s.is_some_and(|min| stationary <= min + MIN_STOP_TOLERANCE_S)
 }
 
 /// A rival's burn prior: ours, a few percent either way in the same car and wider in another.
@@ -844,21 +922,39 @@ fn shrink(prior: f64, prior_sd: f64, observed: &[f64], observed_sd: f64) -> f64 
     (wp * prior + wo * observed.iter().sum::<f64>()) / (wp + wo * observed.len() as f64)
 }
 
-/// The weighted mean and spread of `(weight, value)` pairs; `None` without weight
-fn estimate(points: impl Iterator<Item = (f64, f64)>) -> Option<Estimate> {
-    let (mut sw, mut sx, mut sxx) = (0.0, 0.0, 0.0);
-    for (w, x) in points {
+/// The weighted mean and spread of `(weight, value, variance)` points, where each point's value
+/// itself has a spread: the total variance is the values' spread about the mean plus the mean of
+/// their own variances. `None` without weight
+fn estimate(points: impl Iterator<Item = (f64, f64, f64)>) -> Option<Estimate> {
+    let (mut sw, mut sx, mut sxx, mut sv) = (0.0, 0.0, 0.0, 0.0);
+    for (w, x, var) in points {
         sw += w;
         sx += w * x;
         sxx += w * x * x;
+        sv += w * var;
     }
     (sw > 0.0).then(|| {
         let mean = sx / sw;
         Estimate {
             mean,
-            sd: (sxx / sw - mean * mean).max(0.0).sqrt(),
+            sd: ((sxx / sw - mean * mean).max(0.0) + sv / sw).sqrt(),
         }
     })
+}
+
+/// The estimate of a value over the grid's cells, each weighed by its likelihood. `value` gives a
+/// cell's value and its own variance, or `None` to leave the cell out
+fn over_cells(
+    cells: &[Cell],
+    weights: &[f64],
+    value: impl Fn(&Cell) -> Option<(f64, f64)>,
+) -> Option<Estimate> {
+    estimate(
+        cells
+            .iter()
+            .zip(weights)
+            .filter_map(|(cell, &w)| value(cell).map(|(x, var)| (w, x, var))),
+    )
 }
 
 fn median(values: &mut [f64]) -> Option<f64> {
@@ -989,6 +1085,47 @@ mod tests {
             is_player: true,
             ..car(0, 0)
         }
+    }
+
+    /// A Hypercar rival's lap: its energy is sent
+    fn hyper(vehicle: i64, lap_no: i64, start: f64, used: f64, in_garage: bool) -> LapRow {
+        LapRow {
+            class: "Hypercar".into(),
+            energy_start_pct: Some(start),
+            energy_used_pct: Some(used),
+            in_garage,
+            ..lap(vehicle, lap_no)
+        }
+    }
+
+    /// A Hypercar rival reading 87% live
+    fn hypercar(vehicle: i64, laps_completed: i64) -> CarNow {
+        CarNow {
+            class: "Hypercar".into(),
+            energy_left_pct: Some(87.0),
+            ..car(vehicle, laps_completed)
+        }
+    }
+
+    /// Our clean 94 s laps from 5 before a stop at `lap_no` to 6 after, and the stop, which loses
+    /// `loss` in the lane beyond its stationary time
+    fn our_stop_laps(pool: &mut LapPool, lap_no: i64, stationary_s: f64, loss: f64) {
+        for l in lap_no - 5..=lap_no + 6 {
+            let mut row = LapRow {
+                is_player: true,
+                ..lap(1, l)
+            };
+            if l == lap_no {
+                row.time_s = Some(94.0 + loss);
+            } else if l == lap_no + 1 {
+                row.time_s = Some(94.0 + stationary_s);
+            }
+            pool.push_lap(row);
+        }
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            ..stop(1, lap_no, stationary_s, "Medium", "Medium")
+        });
     }
 
     fn shipped_costs() -> PitCosts {
@@ -1148,13 +1285,6 @@ mod tests {
         // Hypercars use 4% a lap. Car 10 went to the garage on lap 7, where its energy read its
         // start value (100%) and barely moved, then ran on from 100%. Car 11 retired to the garage
         let mut pool = LapPool::new();
-        let hyper = |vehicle, lap_no, start: f64, used: f64, in_garage| {
-            let mut row = lap(vehicle, lap_no);
-            row.class = "Hypercar".into();
-            (row.energy_start_pct, row.energy_used_pct) = (Some(start), Some(used));
-            row.in_garage = in_garage;
-            row
-        };
         for l in 1..=6 {
             pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
         }
@@ -1166,11 +1296,6 @@ mod tests {
             pool.push_lap(hyper(11, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
         }
         pool.push_lap(hyper(11, 6, 100.0, 0.0, true));
-        let hypercar = |vehicle, laps| CarNow {
-            class: "Hypercar".into(),
-            energy_left_pct: Some(87.0),
-            ..car(vehicle, laps)
-        };
         let retired = CarNow {
             in_garage: true,
             finish_status: Some("dnf".into()),
@@ -1238,10 +1363,248 @@ mod tests {
         let costs = pool.estimate_pit_costs("Imola", "LMP2", None, priors);
         // The prior's spread is one stop's, so it counts as one: (1.85 + 3 × 2.0) / 4
         assert!((costs.refuel_rate_l_per_s - 1.9625).abs() < 1e-9);
-        // 125 + 83 + stationary - 2 × 94 - stationary = 20 s at all three Imola stops, against
-        // the 30 s prior's 10 s spread
-        assert!(costs.lane_loss_s > 20.0 && costs.lane_loss_s < 21.0);
+        // 125 + 83 + stationary - 2 × 94 - stationary = 20 s at all three Imola stops, each
+        // weighed like the 30 s prior: (30 + 3 × 20) / 4
+        assert!((costs.lane_loss_s - 22.5).abs() < 1e-9);
         // 52 s less 75 L at 1.9625 L/s is 13.8 s of tyres, against the 15 s prior
         assert!(costs.tyre_change_s > 13.8 && costs.tyre_change_s < 15.0);
+
+        // A tyre-only stop (no fuel added) was all tyres: 12 s
+        let mut pool = LapPool::new();
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(0.0),
+            tyres_changed: Some(true),
+            ..stop(1, 10, 12.0, "Medium", "Medium")
+        });
+        let tyres = pool
+            .estimate_pit_costs("Imola", "LMP2", None, priors)
+            .tyre_change_s;
+        assert!((tyres - 13.5).abs() < 1e-9, "tyres {tyres}");
+    }
+
+    #[test]
+    fn lane_loss_ignores_cautions_contact_back_to_back_and_implausible_stops() {
+        let priors = ShippedPriors::shipped();
+        let prior = priors.pit.lane_loss_s;
+        let lane = |pool: &LapPool| {
+            pool.estimate_pit_costs("Imola", "LMP2", None, priors)
+                .lane_loss_s
+        };
+
+        // One ordinary stop losing 20 s, weighed like the prior, moves it halfway
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 20.0);
+        assert!((lane(&pool) - (prior + 20.0) / 2.0).abs() < 1e-9);
+
+        // Under a full-course yellow the laps either side of the stop aren't green, so its 62 s
+        // says nothing of the pit lane
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 62.0);
+        for l in [9, 12] {
+            pool.push_lap(LapRow {
+                is_player: true,
+                green: false,
+                ..lap(1, l)
+            });
+        }
+        assert_eq!(lane(&pool), prior);
+
+        // Contact on the out lap
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 62.0);
+        pool.push_lap(LapRow {
+            is_player: true,
+            contact: true,
+            time_s: Some(134.0),
+            ..lap(1, 11)
+        });
+        assert_eq!(lane(&pool), prior);
+
+        // Back-to-back stops: each one's in or out lap holds part of the other
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 62.0);
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            ..stop(1, 11, 10.0, "Medium", "Medium")
+        });
+        assert_eq!(lane(&pool), prior);
+
+        // A green stop losing 200 s, past the prior plus four of its spreads, is a bad reading
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 200.0);
+        assert_eq!(lane(&pool), prior);
+    }
+
+    #[test]
+    fn stops_held_to_the_minimum_time_say_nothing_of_their_fill() {
+        // The rules hold every stop 40 s. Car 3 came in nearly empty after 29 laps and stood the
+        // 40 s on the same compound: the minimum set that, not its fill, so it may have taken a
+        // little fuel and kept its tyres, or anything up to 40 s of either
+        let priors = ShippedPriors::shipped();
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 3, 1..=33);
+        pool.push_stop(stop(3, 29, 40.0, "Medium", "Medium"));
+        let cars = [us(), car(3, 33)];
+        let held = LapPool::new().estimate_pit_costs("Imola", "LMP2", Some(40.0), priors);
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &held, &cars);
+        let r = state(&states, 3);
+        assert_eq!(r.tyres.p_changed, 0.5);
+        assert!(r.low_confidence && r.fuel.now.sd >= 10.0, "{r:?}");
+        // Without the minimum, the same stop is read as a fill
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        assert!(!state(&states, 3).low_confidence);
+
+        // Our 25 L in a stop held to 40 s doesn't make the refuel rate 0.625 L/s
+        let mut pool = LapPool::new();
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(25.0),
+            tyres_changed: Some(false),
+            ..stop(1, 10, 40.0, "Medium", "Medium")
+        });
+        let rate = |min| {
+            pool.estimate_pit_costs("Imola", "LMP2", min, priors)
+                .refuel_rate_l_per_s
+        };
+        assert_eq!(rate(Some(40.0)), priors.pit.refuel_rate_l_per_s);
+        assert!(rate(None) < priors.pit.refuel_rate_l_per_s);
+    }
+
+    #[test]
+    fn stops_past_the_replayed_four_keep_full_confidence() {
+        // Car 2 stopped every 12 laps for new tyres and the 30 L it had used (31.2 s: 16.2 s of
+        // fuel at 1.85 L/s, then 15 s of tyres), five times. Only the last four are replayed;
+        // leaving the first behind keeps the grid small, but nothing went unseen
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 2, 1..=64);
+        for (i, lap_no) in [12, 24, 36, 48, 60].into_iter().enumerate() {
+            let (before, after) = if i % 2 == 0 {
+                ("Medium", "Wet")
+            } else {
+                ("Wet", "Medium")
+            };
+            pool.push_stop(stop(2, lap_no, 31.2, before, after));
+        }
+        let cars = [us(), car(2, 64)];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        let r = state(&states, 2);
+        assert!(!r.low_confidence);
+        assert_eq!((r.tyres.p_changed, r.tyres.laps_if_changed), (1.0, 4));
+        // Each stop put back what the stint burnt, so the level it kept dates from before the
+        // replayed stops: its spread stays wide rather than a confident guess
+        let fuel = r.fuel.now;
+        assert!(fuel.mean > 0.0 && fuel.mean < 75.0 && fuel.sd >= 10.0, "{fuel:?}");
+    }
+
+    #[test]
+    fn an_energy_cars_repair_stop_says_nothing_of_its_tyres() {
+        // Car 10 stood 90 s on the same compound for 50% of energy (20 s at 2.5%/s): far longer
+        // than either tyre case, as it was repaired. The same stop without a repair reads as tyres
+        let mut pool = LapPool::new();
+        for l in 1..=12 {
+            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
+        }
+        let repair = PitStopRecord {
+            class: "Hypercar".into(),
+            energy_added_pct: Some(50.0),
+            repaired: Some(true),
+            ..stop(10, 10, 90.0, "Medium", "Medium")
+        };
+        let p_changed = |pool: &LapPool| {
+            let states = pool.infer_rival_states(
+                &race(),
+                "Hypercar",
+                None,
+                &shipped_costs(),
+                &[hypercar(10, 12)],
+            );
+            state(&states, 10).tyres.p_changed
+        };
+        pool.push_stop(repair.clone());
+        assert_eq!(p_changed(&pool), 0.5);
+        pool.push_stop(PitStopRecord {
+            repaired: Some(false),
+            ..repair
+        });
+        assert!(p_changed(&pool) > 0.99);
+    }
+
+    #[test]
+    fn non_finite_inputs_keep_every_estimate_finite() {
+        // Our lap 1 reads NaN fuel and time; car 2's stop, tank and live energy read NaN. Car 3
+        // hasn't stopped, so its fuel rests on our NaN start
+        let mut pool = LapPool::new();
+        pool.push_lap(LapRow {
+            is_player: true,
+            fuel_start_l: Some(f64::NAN),
+            fuel_used_l: Some(f64::NAN),
+            time_s: Some(f64::NAN),
+            ..lap(0, 1)
+        });
+        push_laps(&mut pool, 2, 1..=20);
+        push_laps(&mut pool, 3, 1..=20);
+        pool.push_stop(PitStopRecord {
+            stationary_s: Some(f64::NAN),
+            fuel_added_l: Some(f64::NAN),
+            ..stop(2, 10, 0.0, "Medium", "Medium")
+        });
+        let rival = CarNow {
+            tank_capacity_l: Some(f64::NAN),
+            energy_left_pct: Some(f64::NAN),
+            ..car(2, 20)
+        };
+        let us = CarNow {
+            tank_capacity_l: Some(f64::INFINITY),
+            ..us()
+        };
+        let priors = ShippedPriors::shipped();
+        let costs = pool.estimate_pit_costs("Imola", "LMP2", Some(f64::NAN), priors);
+        assert!(costs.lane_loss_s.is_finite() && costs.refuel_rate_l_per_s.is_finite());
+        assert!(costs.tyre_change_s.is_finite() && costs.min_stop_s.is_none());
+
+        let finite = |e: Estimate| e.mean.is_finite() && e.sd.is_finite();
+        for our_use in [None, Some(f64::NAN)] {
+            let cars = [us.clone(), rival.clone(), car(3, 20)];
+            let states = pool.infer_rival_states(&race(), "LMP2", our_use, &costs, &cars);
+            let r = state(&states, 2);
+            assert!(finite(r.fuel.now) && finite(r.fuel.burn_per_lap), "{r:?}");
+            assert!(r.tyres.p_changed.is_finite() && r.low_confidence);
+            let r = state(&states, 3);
+            assert!(finite(r.fuel.now) && finite(r.fuel.burn_per_lap), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_partial_fill_carries_the_refuel_rates_spread_into_the_fuel() {
+        // Car 3 came in nearly empty after 29 laps and took 20 s of fuel (37 L at 1.85 L/s)
+        // before its Wets. One stop's rate spread (0.3 L/s) makes that fill ±6 L. Car 4's 55 s
+        // stop filled its tank, which is full whatever the rate
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 3, 1..=31);
+        pool.push_stop(stop(3, 29, 35.0, "Medium", "Wet"));
+        push_laps(&mut pool, 4, 1..=31);
+        pool.push_stop(stop(4, 29, 55.0, "Medium", "Wet"));
+        let cars = [us(), car(3, 31), car(4, 31)];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        let (partial, full) = (state(&states, 3).fuel.now, state(&states, 4).fuel.now);
+        assert!(partial.sd > 5.5, "{partial:?}");
+        assert!(full.sd < 3.0, "{full:?}");
+    }
+
+    #[test]
+    fn an_energy_reading_laps_out_of_date_gives_way_to_the_live_one() {
+        // Car 10's rows stop at lap 8 (the derived thread is behind), but it has done 10 laps and
+        // reads 52% live
+        let mut pool = LapPool::new();
+        for l in 1..=8 {
+            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
+        }
+        let live = CarNow {
+            energy_left_pct: Some(52.0),
+            ..hypercar(10, 10)
+        };
+        let states = pool.infer_rival_states(&race(), "Hypercar", None, &shipped_costs(), &[live]);
+        assert_eq!(state(&states, 10).fuel.now.mean, 52.0);
     }
 }
