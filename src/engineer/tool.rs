@@ -193,7 +193,7 @@ impl Engineer {
     /// The tool for an LMU recording: it follows the weather, the model learning from the
     /// recording's finished sessions with `learning`. Given here, not later: the data thread starts
     /// following the recording at once.
-    #[cfg_attr(not(test), allow(dead_code))] // the engineer starts LMU tools `with_strategy`
+    #[cfg(test)]
     pub fn with_weather(db: Pool, learning: Option<Learning>) -> Self {
         Self::start(db, true, learning, None)
     }

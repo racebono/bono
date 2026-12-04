@@ -3239,6 +3239,8 @@ pub(super) struct Stream {
     /// The last refresh wrote the tables of how things are now: without a player's car in the epoch
     /// yet (or failing to read it), they're empty, and a condition on them says nothing
     pub now_written: bool,
+    /// When the tables of how things are now were last refreshed, written or not
+    pub refreshed_at: Option<Instant>,
     pub session_start: i64,
     /// The recording's epoch the tables are about: its rows are the session's, whatever the clock
     pub epoch: Epoch,
@@ -4624,6 +4626,7 @@ impl Stream {
         // Written once the refresh has written them, whatever else it couldn't
         self.now_written = false;
         let refreshed = self.write_refresh(conn, shared);
+        self.refreshed_at = Some(Instant::now());
         if refreshed.is_err() {
             self.now_written = false;
             for table in NOW_TABLES {

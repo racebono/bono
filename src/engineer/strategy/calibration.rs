@@ -47,7 +47,7 @@ const GUESSED_BURN_SD: f64 = 0.3;
 /// Start fuel's spread around ours, or a full tank, as a share of the tank
 const START_FUEL_SD: f64 = 0.25;
 /// When LMU sends no tank for a car or for us. A guess: it sent rivals' at Spa
-const UNKNOWN_TANK_L: f64 = 100.0;
+pub(crate) const UNKNOWN_TANK_L: f64 = 100.0;
 /// Virtual energy's reading step: 1/255 (measured at Spa)
 const ENERGY_STEP_PCT: f64 = 100.0 / 255.0;
 /// The least spread of the fuel a stop adds (L), so a stop of no stationary time still weighs
@@ -162,9 +162,10 @@ pub struct PitStopRecord {
     /// The lap it came in on, so the laps it ran before the stop: the `stints.start_lap` of the
     /// stint it began, less one
     pub lap: i64,
-    /// Time stationary: pit-lane time (`standings.in_pits`) less the track's drive-through time,
-    /// clamped at 0. Not the time under a speed threshold, which jitters (Imola car 1). `None`
-    /// when not measured
+    /// Time stationary: from the car's first telemetry row in the pit lane below 1 m/s to its
+    /// last. The span, not the time summed under the threshold, which the speed's jitter on the
+    /// jacks cuts short. LMU records no pit speed limit, so the lane's drive-through can't be
+    /// taken off the pit-lane time instead. `None` when the car's rows don't show it stopped
     pub stationary_s: Option<f64>,
     /// Fuel added: the out lap's `lap_stats.fuel_start_l` less the in lap's `fuel_end_l`. Ours
     /// only: a rival's fuel is hidden
@@ -182,7 +183,7 @@ pub struct PitStopRecord {
     /// `life_start_pct` rising across the stop. `None` for rivals, whose wear is stuck at 1
     pub tyres_changed: Option<bool>,
     /// Whether the stop repaired bodywork: the body damage zones (`car_state.body_damage_*`)
-    /// falling to 0 across it
+    /// damaged at pit entry and at 0 by the out lap's end
     pub repaired: Option<bool>,
 }
 
@@ -1292,6 +1293,13 @@ impl FittedCalibration {
         wetness: f64,
     ) -> f64 {
         self.use_with(self.draw(draw_idx), Some(vehicle_id), compound.wet, wetness)
+    }
+
+    /// Our fuel (L), or energy (%) when `uses_energy`, per lap on `compound` at `wetness` (0–1), at
+    /// the posterior mean and the current fuel-use multiplier: the burn the search's root starts
+    /// from, as the races draw around it
+    pub fn our_mean_use_per_lap(&self, compound: &Compound, wetness: f64) -> f64 {
+        self.use_with(&self.mean, None, compound.wet, wetness)
     }
 
     /// Our most-worn tyre's wear (% per lap) under draw `draw_idx`, at the current tyre-wear

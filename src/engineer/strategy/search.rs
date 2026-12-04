@@ -13,7 +13,7 @@ use super::{
     priors::{ShippedPriors, StopModelPrior},
     simulator::{
         DecisionHook, KeepDefault, RaceOutcome, RaceSeedBundle, RaceState, Simulator,
-        car_ahead_of_us, fuel_for_laps, laps_of, race_gap_s,
+        car_ahead_of_us, fuel_for_laps, laps_of, race_gap_s, same_name,
     },
 };
 use crate::engineer::weather::{Fitted as WeatherFitted, Forecast, STEPS};
@@ -1145,10 +1145,6 @@ fn forecast_change_s(forecast: &Forecast, t: f64) -> Option<f64> {
         let changes = rainy(pair[0].rain_chance) != rainy(pair[1].rain_chance);
         (changes && at > t).then_some(at - t)
     })
-}
-
-fn same_name(a: &Compound, b: &Compound) -> bool {
-    a.name.eq_ignore_ascii_case(&b.name)
 }
 
 #[cfg(test)]

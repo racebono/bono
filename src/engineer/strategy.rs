@@ -102,9 +102,12 @@ pub enum WakeEvent {
     WeatherSurprise,
 }
 
-/// How a class rival's pit state changed, from its `pit_state` in the standings: from none to
-/// requested is `Requested`; to entering is `Entered` (with or without a request seen before);
-/// to exiting, or a request cancelled back to none, is `Left`
+/// How a class rival's pit state changed, from its `pit_state` in the standings. LMU reports
+/// `none`, `requested`, `entering` (in the pit lane, on the way to its box) and `exiting` (from
+/// arriving at the box until it drives off), then NULL to the lane's end and `none` back on track;
+/// `stopped` never appears. From none to requested is `Requested`; to entering, or to exiting when
+/// the entry wasn't seen, is `Entered`; back to none, the stop done or a request cancelled, is
+/// `Left`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RivalPit {
     Requested,

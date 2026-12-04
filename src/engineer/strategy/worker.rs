@@ -1,9 +1,9 @@
 //! The strategy engine's one background thread (`ENGINEER_V2_STRATEGY.md`, "Module layout &
 //! threading" and "Wake-up events & re-rooting"). The derived thread sends it laps, stops, the
-//! live state and wake-ups; it refits the calibration when new rows arrive and, in races, re-roots
-//! the search on each wake-up and refines it a small batch at a time until the next message,
-//! publishing both snapshots behind short locks. The pit menu is read here too, so its HTTP calls
-//! never run on the UI thread.
+//! live state and wake-ups; it refits the calibration as new rows arrive (see [`REFIT_EVERY`])
+//! and, in races, re-roots the search on each wake-up and refines it a small batch at a time
+//! until the next message, publishing both snapshots behind short locks. The pit menu is read
+//! here too, so its HTTP calls never run on the UI thread.
 //!
 //! Between batches it drains every message waiting, so a burst of wake-ups re-roots once, on the
 //! newest live state, and an analyst's query is answered before the next batch.
@@ -17,7 +17,7 @@ use super::{
     math::{KeyedRng, RngPurpose},
     priors::ShippedPriors,
     search::{CustomPlan, CustomPlanResult, SearchConfig, SearchSession, StrategySnapshot},
-    simulator::RaceState,
+    simulator::{RaceState, same_name},
 };
 use crate::{
     engineer::weather::{STEPS, live::WeatherNow},
@@ -31,7 +31,7 @@ use std::{
         mpsc::{self, TryRecvError},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -47,6 +47,10 @@ const PUBLISH_RACES: usize = 64;
 /// though a refused connection fails at once), the batch under way (under 0.5 s), the races up to
 /// [`PUBLISH_RACES`] after a re-root (about 2 s) and the query itself (about 1 s)
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Rivals' laps refit the calibration at most this often: every car's lap would refit it a few
+/// times a second in a full field. Our own laps, any stop, a new session, new compounds and our
+/// damage refit it at once. A choice: the pace of the field moves little within a few seconds
+const REFIT_EVERY: Duration = Duration::from_secs(5);
 
 /// The session as the derived thread sees it now. Task 9 fills it from the derived tables, so the
 /// worker never reads SQLite
@@ -63,7 +67,8 @@ pub struct LiveState {
     /// The weather now, with the forecast and model the search's races run on
     pub weather: Option<WeatherNow>,
     /// The search's root in a race: every car of our class at the end of its lap in progress.
-    /// `None` outside races. Our `damage_residual_s` in it is replaced by the fit's
+    /// `None` outside races. Our `damage_residual_s` and `burn_per_lap` in it are replaced by the
+    /// fit's
     pub race: Option<RaceState>,
     /// Session time (s), stamped on the strategy snapshots
     pub at_s: f64,
@@ -180,6 +185,10 @@ impl Drop for Handle {
 struct Inbox {
     /// Laps, stops or a digest arrived (already in the pool)
     new_rows: bool,
+    /// Stops or a digest arrived: they refit at once
+    new_stops: bool,
+    /// We finished a lap: it refits at once, whatever else the burst kept as its wake-up
+    our_lap: bool,
     /// The newest live state
     live: Option<LiveState>,
     /// The highest-priority wake-up (see [`priority`]), the newest of equals
@@ -228,6 +237,10 @@ struct Worker {
     /// A step panicked: the next ones only take messages in, until new rows or a new session
     /// may have changed what panicked
     stalled: bool,
+    /// Rows came that the last fit didn't have
+    unfitted: bool,
+    /// When the last fit ran
+    fitted_at: Option<Instant>,
 }
 
 impl Worker {
@@ -250,6 +263,8 @@ impl Worker {
             prev_best: None,
             stop_probs: BTreeMap::new(),
             stalled: false,
+            unfitted: false,
+            fitted_at: None,
         }
     }
 
@@ -309,6 +324,7 @@ impl Worker {
                     self.pool.push_stop(stop);
                 }
                 inbox.new_rows = true;
+                inbox.new_stops = true;
             }
             WorkerMsg::Digest(digest) => {
                 for row in &digest.laps {
@@ -316,6 +332,7 @@ impl Worker {
                 }
                 self.pool.ingest_digest(digest);
                 inbox.new_rows = true;
+                inbox.new_stops = true;
             }
             WorkerMsg::Live { state, wakes } => {
                 inbox.live = Some(*state);
@@ -325,6 +342,7 @@ impl Worker {
                             inbox.rival_pits.push((vehicle_id, pit));
                         }
                         WakeEvent::OurStopFinished => inbox.our_stop = true,
+                        WakeEvent::LapFinished => inbox.our_lap = true,
                         _ => {}
                     }
                     let kept = inbox.wake.as_ref();
@@ -339,7 +357,8 @@ impl Worker {
     }
 
     fn note_compound(&mut self, row: &LapRow) {
-        let Some(compound) = &row.front_compound else {
+        // A nameless compound is none the menu could fit
+        let Some(compound) = (row.front_compound.as_ref()).filter(|c| !c.name.is_empty()) else {
             return;
         };
         let known = (self.lap_compounds.iter())
@@ -351,7 +370,8 @@ impl Worker {
     }
 
     /// One step on the messages drained: a new session starts afresh and reads the pit menu, as
-    /// does our stop finishing; new rows (or our damage, or new compounds) refit the calibration;
+    /// does our stop finishing; new rows refit the calibration (rivals' laps at most every
+    /// [`REFIT_EVERY`]), as do our damage and new compounds;
     /// rivals' pit-state changes are read on the search before it re-roots; a wake-up re-roots it,
     /// as does a live state while there's no search; then the queries are answered and the search
     /// refined by a batch
@@ -379,7 +399,12 @@ impl Worker {
             self.menu_compounds = self.read_menu();
         }
         let compounds = self.mountable();
-        let refit = inbox.new_rows
+        self.unfitted |= inbox.new_rows;
+        let rows_due = self.unfitted
+            && (inbox.new_stops
+                || inbox.our_lap
+                || (self.fitted_at).is_none_or(|at| at.elapsed() >= REFIT_EVERY));
+        let refit = rows_due
             || started
             || !same_set(&compounds, &self.fitted_compounds)
             || inbox.wake == Some(WakeEvent::Damage);
@@ -447,6 +472,8 @@ impl Worker {
         };
         let ctx = fit_context(live, &compounds);
         self.fitted_compounds = compounds;
+        self.unfitted = false;
+        self.fitted_at = Some(Instant::now());
         let fitted = self
             .pool
             .fit(&ctx, ShippedPriors::shipped(), &mut fit_rng());
@@ -510,10 +537,16 @@ impl Worker {
         if !live.fit.session.session_type.eq_ignore_ascii_case("race") {
             return;
         }
-        // Our damage's pace loss is the fit's, which the derived thread can't know
+        // Our damage's pace loss and our burn are the fit's, which the derived thread can't know:
+        // the burn the races draw ours around, so the moves are generated on the same
+        let wetness = STEPS[usize::from(weather.state.step.min(5))];
         let mut root = root.clone();
         for car in root.cars.iter_mut().filter(|car| car.is_us) {
             car.damage_residual_s = fitted.damage_residual_s;
+            let burn = fitted.our_mean_use_per_lap(&car.compound, wetness);
+            if burn.is_finite() && burn > 0.0 {
+                car.burn_per_lap = burn;
+            }
         }
         let session = SearchSession::new(
             root.clone(),
@@ -632,10 +665,6 @@ fn fit_context(live: &LiveState, compounds: &[Compound]) -> FitContext {
 /// The fit's draws: the same for every fit, so the published numbers move only with the data
 fn fit_rng() -> KeyedRng {
     KeyedRng::new(0, 0, 0, RngPurpose::ParamDraw)
-}
-
-fn same_name(a: &Compound, b: &Compound) -> bool {
-    a.name.eq_ignore_ascii_case(&b.name)
 }
 
 /// The same compounds, in any order
