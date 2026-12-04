@@ -7,10 +7,15 @@
 use crate::{
     engineer::{
         pit,
+        strategy::{
+            calibration::CalibrationSnapshot,
+            search::{CustomPlan, CustomPlanResult, SearchConfig, StrategySnapshot},
+            worker,
+        },
         weather::{learning::Learning, live::WeatherNow},
     },
     provider::ToolHandler,
-    sim::pit::PitMenu,
+    sim::pit::{PitMenu, PitService},
     sqlite::pool::Pool,
 };
 use anyhow::{Context as _, bail};
@@ -137,8 +142,9 @@ impl Drop for Inner {
     /// Ends the data thread and waits for it: as it ends, it keeps the session's weather log in the
     /// history, which Bono quitting right after mustn't cut short. That's its current job (one
     /// nobody waits for stops early), reading the session's rows once and appending one line.
-    /// Never on the UI thread: the engineer drops its tools on blocking tasks (`drop_tool`,
-    /// `drop_session`, `quit`).
+    /// The strategy engine ends right after, with `shared`: its thread finishes the step under
+    /// way, at most a pit-menu read and a batch of races. Never on the UI thread: the engineer
+    /// drops its tools on blocking tasks (`drop_tool`, `drop_session`, `quit`).
     fn drop(&mut self) {
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.data, closed));
@@ -171,6 +177,9 @@ struct Shared {
     /// Where the weather model learns from the recording's finished sessions, and the numbers it
     /// loads at each session's start; none: the shipped numbers, and nothing learned
     learning: Option<Learning>,
+    /// The strategy engine the data thread feeds, LMU's only. Dropped with the last of the tool,
+    /// which waits for its thread: never on the UI thread (see [`Inner`]'s drop)
+    strategy: Option<worker::Handle>,
 }
 
 impl Engineer {
@@ -178,17 +187,34 @@ impl Engineer {
 
     /// The tool, not following the weather
     pub fn new(db: Pool) -> Self {
-        Self::start(db, false, None)
+        Self::start(db, false, None, None)
     }
 
     /// The tool for an LMU recording: it follows the weather, the model learning from the
     /// recording's finished sessions with `learning`. Given here, not later: the data thread starts
     /// following the recording at once.
+    #[cfg(test)]
     pub fn with_weather(db: Pool, learning: Option<Learning>) -> Self {
-        Self::start(db, true, learning)
+        Self::start(db, true, learning, None)
     }
 
-    fn start(db: Pool, follows_weather: bool, learning: Option<Learning>) -> Self {
+    /// [`Self::with_weather`], also running the strategy engine (`ENGINEER_V2_STRATEGY.md`) on
+    /// what the data thread follows, reading the pit menu through `pit` when there's one
+    pub fn with_strategy(
+        db: Pool,
+        learning: Option<Learning>,
+        pit: Option<Arc<dyn PitService>>,
+    ) -> Self {
+        let strategy = worker::spawn(pit, SearchConfig::default());
+        Self::start(db, true, learning, Some(strategy))
+    }
+
+    fn start(
+        db: Pool,
+        follows_weather: bool,
+        learning: Option<Learning>,
+        strategy: Option<worker::Handle>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             path: db.database().path().to_owned(),
             calibration: Mutex::new(None),
@@ -198,6 +224,7 @@ impl Engineer {
             weather: Mutex::new(None),
             follows_weather,
             learning,
+            strategy,
         });
         let (data, data_thread) = derived::spawn(shared.clone());
         Self {
@@ -211,10 +238,35 @@ impl Engineer {
         }
     }
 
-    /// The live weather, for the strategy search and proactive calls: none until the water is
-    /// followed
+    /// The live weather, for the analyst and proactive calls (the strategy engine reads it on
+    /// the data thread): none until the water is followed
     pub fn weather(&self) -> Option<WeatherNow> {
         lock(&self.inner.shared.weather).clone()
+    }
+
+    /// The strategy engine's latest calibration: none without the engine, or before its first fit
+    #[cfg_attr(not(test), allow(dead_code))] // read by the analyst, still to be built
+    pub fn calibration(&self) -> Option<CalibrationSnapshot> {
+        self.inner.shared.strategy.as_ref()?.calibration()
+    }
+
+    /// The strategy engine's latest plans: none without the engine, outside races, or before its
+    /// first search has run enough races
+    #[cfg_attr(not(test), allow(dead_code))] // read by the analyst, still to be built
+    pub fn strategy(&self) -> Option<StrategySnapshot> {
+        self.inner.shared.strategy.as_ref()?.strategy()
+    }
+
+    /// Scores `plan` against the strategy engine's current race search, waiting without holding a
+    /// thread (see [`worker::Handle::score_custom_plan`]). `None` without a race search
+    #[cfg_attr(not(test), allow(dead_code))] // asked by the analyst, still to be built
+    pub async fn score_custom_plan(&self, plan: CustomPlan) -> Option<CustomPlanResult> {
+        self.inner
+            .shared
+            .strategy
+            .as_ref()?
+            .score_custom_plan(plan)
+            .await
     }
 
     /// Scopes on-demand raw-table schema output to `sim` (e.g. `"lmu"`, `"iracing"`, `"rrre"`).
