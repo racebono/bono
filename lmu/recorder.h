@@ -17,8 +17,9 @@ extern "C" {
 typedef struct bono_lmu_recorder bono_lmu_recorder;
 
 // Starts recording into a new database in the folder `dir` (`len` UTF-16 units), replacing one left by an
-// earlier run. Null if it can't.
-bono_lmu_recorder* bono_lmu_open(const wchar_t* dir, size_t len);
+// earlier run. `game_build` is the game's build from Startup, recorded with every session; 0 if unknown. Null if
+// it can't.
+bono_lmu_recorder* bono_lmu_open(const wchar_t* dir, size_t len, int64_t game_build);
 // Restarts a failed writer without deleting the recording.
 void bono_lmu_restart(bono_lmu_recorder* recorder);
 // Writes what's queued, stops recording and deletes the database.

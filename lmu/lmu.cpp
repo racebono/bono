@@ -585,6 +585,13 @@ namespace {
             set_realtime(false);
         }
 
+        // The game's build, kept for every recording this run. The SDK documents `version` as "version * 1000",
+        // but LMU v1.4200 passes 14200 (measured), so it's kept as an opaque build number: the engineer only
+        // compares builds, it never decodes one.
+        void Startup(long version) override {
+            _game_build = version;
+        }
+
         void Shutdown() override {
             close();
         }
@@ -691,12 +698,14 @@ namespace {
             try {
                 const std::wstring dir = database_dir().native();
                 // Null if it can't: nothing is recorded this run, and the game carries on.
-                _recorder = bono_lmu_open(dir.data(), dir.size());
+                _recorder = bono_lmu_open(dir.data(), dir.size(), _game_build);
             } catch (...) {
             }
         }
 
         std::filesystem::path _user_data;
+        // From Startup, before any recording opens; 0 if it never came
+        long _game_build = 0;
         // The game may call the updates on other threads than the rest: they use the recorder under a shared
         // lock, and it's only opened, restarted or closed under an exclusive one.
         std::shared_timed_mutex _recorder_mutex;

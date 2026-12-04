@@ -10,6 +10,10 @@
 //! they're read, so they're written just before each query.
 
 use super::*;
+use crate::engineer::weather::{
+    LEVELS, STEPS, history,
+    live::{LiveWeather, SessionRow},
+};
 use bono_sim::sql::{Epoch, active_epoch};
 use rusqlite::{
     hooks::{AuthAction, AuthContext, Authorization},
@@ -208,6 +212,12 @@ CREATE TABLE sessions_now (
     tank_capacity_l REAL, stops_needed INTEGER, plan_source TEXT
 );
 CREATE TABLE rules_now (name TEXT, session_type TEXT, value TEXT);
+CREATE TABLE weather_now (
+    rain_level REAL, raining REAL, water REAL, wetness_step_pct REAL, track_c REAL,
+    dew_point_c REAL, forecast_score REAL, plan_score REAL, label TEXT, computed_at REAL,
+    rain_in_10_min_pct REAL, rain_in_30_min_pct REAL, dry_in_30_min_pct REAL,
+    median_wetness_in_30_min_pct REAL
+);
 CREATE TABLE earlier_laps (
     session_type TEXT, session_number INTEGER, this_session INTEGER, car TEXT, lap INTEGER,
     time_s REAL, complete INTEGER, green INTEGER, invalid INTEGER, pit INTEGER, fuel_used_l REAL,
@@ -231,7 +241,7 @@ const STREAM_TABLES: [&str; 5] = [
     "corner_passes",
     "corner_pass_wheels",
 ];
-const NOW_TABLES: [&str; 12] = [
+const NOW_TABLES: [&str; 13] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -241,6 +251,7 @@ const NOW_TABLES: [&str; 12] = [
     "forecast_now",
     "sessions_now",
     "rules_now",
+    "weather_now",
     "earlier_laps",
     "setup_now",
     "setup_changes",
@@ -432,17 +443,24 @@ pub(super) struct Request {
 }
 
 /// Starts the thread, which ends once the sender returned is dropped.
-pub(super) fn spawn(shared: Arc<Shared>) -> mpsc::Sender<Request> {
+pub(super) fn spawn(
+    shared: Arc<Shared>,
+) -> (mpsc::Sender<Request>, Option<std::thread::JoinHandle<()>>) {
     let (send, recv) = mpsc::channel();
-    if let Err(e) = std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("engineer data".into())
-        .spawn(move || thread(&shared, &recv))
-    {
-        log::warn!("The engineer's data thread didn't start: {e}");
+        .spawn(move || thread(&shared, &recv));
+    match thread {
+        Ok(thread) => (send, Some(thread)),
+        Err(e) => {
+            log::warn!("The engineer's data thread didn't start: {e}");
+            (send, None)
+        }
     }
-    send
 }
 
+/// Follows the recording and answers the requests until nobody can send any more. Then the
+/// session it followed is over for it: its weather log goes to the learning job.
 fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
     let mut data = None::<Data>;
     let mut failing = false;
@@ -460,7 +478,12 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
         let request = match requests.recv_timeout(wait) {
             Ok(request) => Some(request),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(data) = &mut data {
+                    data.stream.learn(&data.conn, shared);
+                }
+                return;
+            }
         };
         if data.is_none() {
             match open(&shared.path) {
@@ -3244,12 +3267,17 @@ pub(super) struct Stream {
     /// The epochs carried over so far, with laps or without: the last one's number, which its
     /// laps have as their `run`
     runs: u64,
+    /// The epoch's weather, from its session rows
+    weather: Option<LiveWeather>,
 }
 
 impl Stream {
     pub fn tick(&mut self, conn: &Connection, shared: &Shared) -> anyhow::Result<()> {
         let result = self.advance(conn, shared);
         self.failed = result.is_err();
+        let weather = self.weather.as_ref().and_then(LiveWeather::now);
+        let replaced = std::mem::replace(&mut *lock(&shared.weather), weather);
+        drop(replaced);
         result
     }
 
@@ -3262,13 +3290,14 @@ impl Stream {
             self.standings_cursor = epoch.standings_from - 1;
             self.session_start = session_start(conn, epoch.telemetry_from)?;
             self.cursor = self.session_start - 1;
+            self.weather = live_weather(shared);
             self.started = true;
         } else if epoch.id != self.epoch.id {
             // Another session (or another part of the timeline), with or without the player's
             // rows or the clock going back to say so
-            self.enter_epoch(conn, epoch)?;
+            self.enter_epoch(conn, shared, epoch)?;
         }
-        self.notice_recreated_file(conn)?;
+        self.notice_recreated_file(conn, shared)?;
         if self
             .checked_layout
             .is_none_or(|checked| checked.elapsed() >= LAYOUT_CHECK)
@@ -3339,6 +3368,7 @@ impl Stream {
             self.rewind(conn)?;
             return Err(e.into());
         }
+        self.follow_weather(conn, shared);
 
         // Lined up with clean laps only: not one that may yet be lost at the line
         if !self.behind
@@ -3400,7 +3430,11 @@ impl Stream {
     }
 
     /// The row last read must still be the same row, or the file's a new one.
-    fn notice_recreated_file(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+    fn notice_recreated_file(
+        &mut self,
+        conn: &Connection,
+        shared: &Shared,
+    ) -> rusqlite::Result<()> {
         let top = |table: &str| {
             scalar::<i64>(conn, &format!("SELECT MAX(id) FROM {table}"), [])
                 .map(|top| top.unwrap_or(0))
@@ -3422,12 +3456,18 @@ impl Stream {
             return Ok(());
         }
         let epoch = active_epoch(conn)?;
-        self.enter_epoch(conn, epoch)
+        self.enter_epoch(conn, shared, epoch)
     }
 
     /// Everything is read again from `epoch`'s first rows: nothing of another epoch's cars,
-    /// drivers or laps carries over, even in the same slots.
-    fn enter_epoch(&mut self, conn: &Connection, epoch: Epoch) -> rusqlite::Result<()> {
+    /// drivers or laps carries over, even in the same slots. The session left is over: its
+    /// weather log goes to the learning job.
+    fn enter_epoch(
+        &mut self,
+        conn: &Connection,
+        shared: &Shared,
+        epoch: Epoch,
+    ) -> rusqlite::Result<()> {
         // Read before anything changes: failing, it's tried again next tick
         let start = session_start(conn, epoch.telemetry_from)?;
         match self.carry_over(conn, epoch)? {
@@ -3441,6 +3481,12 @@ impl Stream {
             }
             None => self.earlier.clear(),
         }
+        // Past the reads that, failing, have all this tried again next tick. Not for a recreated
+        // file: its rows are another recording's
+        if self.epoch.id != epoch.id {
+            self.learn(conn, shared);
+        }
+        self.weather = live_weather(shared);
         self.epoch = epoch;
         self.session_cursor = epoch.session_from - 1;
         self.cautions.clear();
@@ -3619,15 +3665,20 @@ impl Stream {
 
     /// Reads the session's new rows for when the full course yellows were, and the weather. All of
     /// them at once (a row only comes as something changes): the telemetry's laps can be told with
-    /// them. Returns whether any already-written `lap_stats` rows had their weather backfilled.
+    /// them. The live weather follows them too. Returns whether any already-written `lap_stats`
+    /// rows had their weather backfilled.
     fn read_cautions(&mut self, conn: &Connection) -> rusqlite::Result<bool> {
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT id, session_time, track_wetness_average, rain, \
-             full_course_yellow <> 'none' OR phase = 'full_course_yellow' \
+             full_course_yellow <> 'none' OR phase = 'full_course_yellow', \
+             vehicle_count, session_type, phase, time_remaining, {}, track_temperature, \
+             time_of_day \
              FROM session WHERE id > ? AND session_time IS NOT NULL ORDER BY id",
-        )?;
+            history::session_column(conn, "raining")?,
+        ))?;
         let mut rows = stmt.query([self.session_cursor])?;
         let mut changed_from: Option<f64> = None;
+        let mut advanced = false;
         while let Some(row) = rows.next()? {
             let t = row.get::<_, f64>(1)?;
             // NULL: the simulator doesn't say
@@ -3656,6 +3707,24 @@ impl Stream {
                 None if caution => self.cautions.push((t, f64::INFINITY)),
                 _ => {}
             }
+            if let Some(weather) = &mut self.weather {
+                if !std::mem::replace(&mut advanced, true) {
+                    weather.rows_advanced(conn);
+                }
+                let session = SessionRow {
+                    t,
+                    cars: row.get(5)?,
+                    session_type: row.get(6)?,
+                    phase: row.get(7)?,
+                    remaining: row.get(8)?,
+                    rain: row.get(3)?,
+                    raining: row.get(9)?,
+                    wetness: row.get(2)?,
+                    track_c: row.get(10)?,
+                    time_of_day: row.get(11)?,
+                };
+                weather.row(conn, &session);
+            }
         }
         drop(rows);
         drop(stmt);
@@ -3683,6 +3752,69 @@ impl Stream {
             }
         }
         Ok(rewrote)
+    }
+
+    /// The weather after a tick's rows: the time the player's telemetry has reached, the scenarios
+    /// drawn at the player's lap start once the laps have caught up with the recording, and the
+    /// session's log learned from once it's over.
+    fn follow_weather(&mut self, conn: &Connection, shared: &Shared) {
+        if self.weather.as_ref().is_some_and(LiveWeather::session_over) {
+            self.learn(conn, shared);
+        }
+        let Some(weather) = &mut self.weather else {
+            return;
+        };
+        if let Some(t) = self.player_t {
+            weather.time_passed(t);
+        }
+        if self.behind {
+            return;
+        }
+        let Some(car) = self.player.and_then(|player| self.cars.get(&player)) else {
+            return;
+        };
+        let Some(current) = &car.current else {
+            return;
+        };
+        let last_lap_s = car.finished.last().and_then(|lap| lap.time);
+        if weather.lap_started(current.lap, last_lap_s) && shared.learning.is_some() {
+            // Read at each lap start too: loading a new event clears the recording before the
+            // stream sees the session left
+            match history::extract(conn, &self.epoch, weather.upto()) {
+                Ok(Some(log)) => weather.keep_log(log),
+                Ok(None) => {}
+                Err(e) => log::debug!("The session's weather wasn't read at the lap start: {e}"),
+            }
+        }
+    }
+
+    /// Keeps the epoch's weather log in the history, once: when its session's over, when the
+    /// stream leaves it, or when the thread ends. Nothing without a learning job. Read on the
+    /// connection the thread holds: the game deletes the recording as it closes, but can't while
+    /// it's open. When the rows are gone, the log as read at the last lap start.
+    fn learn(&mut self, conn: &Connection, shared: &Shared) {
+        let (Some(learning), Some(weather)) = (&shared.learning, &mut self.weather) else {
+            return;
+        };
+        if !weather.learn_once() {
+            return;
+        }
+        // Without one, rain would be learned as rain under a 0% chance
+        if weather.upto().forecast.is_none() {
+            log::info!("The session's weather isn't learned from: its forecast wasn't read");
+            return;
+        }
+        let log = match history::extract(conn, &self.epoch, weather.upto()) {
+            Ok(Some(log)) => Some(log),
+            Ok(None) => weather.take_log(),
+            Err(e) => {
+                log::warn!("The session's weather wasn't read as it ended: {e}");
+                weather.take_log()
+            }
+        };
+        if let Some(log) = log {
+            learning.keep(&log);
+        }
     }
 
     /// Reads the standings' new rows for official lap times and who's driving. Whether there are
@@ -4510,6 +4642,9 @@ impl Stream {
         if let Err(e) = self.write_earlier(conn) {
             problems.push(format!("earlier_laps: {e}"));
         }
+        if let Err(e) = self.write_weather(conn) {
+            problems.push(format!("weather_now: {e}"));
+        }
         if let Err(e) = tx.commit() {
             self.forget_stints();
             return Err(e.into());
@@ -4596,6 +4731,56 @@ impl Stream {
             )?;
         }
         Ok(())
+    }
+
+    /// `weather_now`: no row until the water is followed. Its times are session times.
+    fn write_weather(&self, conn: &Connection) -> rusqlite::Result<()> {
+        let Some(weather) = &self.weather else {
+            return Ok(());
+        };
+        let Some(now) = weather.now() else {
+            return Ok(());
+        };
+        let surprise = now.surprise.as_ref();
+        let outlook = now.outlook.as_ref();
+        insert(
+            conn,
+            "weather_now",
+            vec![
+                (
+                    "rain_level",
+                    real(Some(LEVELS[usize::from(now.state.level)])),
+                ),
+                ("raining", real(weather.raining())),
+                ("water", real(Some(now.state.water))),
+                (
+                    "wetness_step_pct",
+                    real(percent(Some(STEPS[usize::from(now.state.step)]))),
+                ),
+                ("track_c", real(Some(now.state.track_c))),
+                ("dew_point_c", real(weather.dew_point_c())),
+                ("forecast_score", real(surprise.map(|s| s.forecast))),
+                ("plan_score", real(surprise.and_then(|s| s.plan))),
+                ("label", text_or_null(surprise.map(|s| s.label.as_str()))),
+                ("computed_at", real(surprise.map(|s| s.at))),
+                (
+                    "rain_in_10_min_pct",
+                    real(outlook.map(|o| o.rain_in_10_min_pct)),
+                ),
+                (
+                    "rain_in_30_min_pct",
+                    real(outlook.map(|o| o.rain_in_30_min_pct)),
+                ),
+                (
+                    "dry_in_30_min_pct",
+                    real(outlook.map(|o| o.dry_in_30_min_pct)),
+                ),
+                (
+                    "median_wetness_in_30_min_pct",
+                    real(percent(outlook.map(|o| o.median_wetness_in_30_min))),
+                ),
+            ],
+        )
     }
 
     fn write_drivers(&self, conn: &Connection) -> rusqlite::Result<()> {
@@ -7200,6 +7385,19 @@ fn setup_stint(stints: &[Segment], lap: Option<i64>, time: Option<f64>) -> Optio
     }
 }
 
+/// The weather of a session starting, if the tool follows it: with the last numbers learned, or
+/// the shipped ones
+fn live_weather(shared: &Shared) -> Option<LiveWeather> {
+    if !shared.follows_weather {
+        return None;
+    }
+    let model = match &shared.learning {
+        Some(learning) => history::load_fitted(learning.dir()),
+        None => history::shipped_fitted(),
+    };
+    Some(LiveWeather::new(model))
+}
+
 /// Where the newest session starts: the epoch's first row (`from`), or after it where the player's
 /// clock last went back (the only sign of a session in recordings without epochs), on a scan of the
 /// epoch's rows, only done once.
@@ -7833,6 +8031,7 @@ fn timing_sector_ends(
 #[cfg(test)]
 mod tests {
     use super::{super::tests::*, *};
+    use crate::engineer::weather::learning::Learning;
     use bono_sim::recorder::DATABASE;
 
     async fn query(engineer: &Engineer, query: &str) -> Vec<Vec<String>> {
@@ -10074,6 +10273,211 @@ mod tests {
         );
     }
 
+    /// The tool on the recording in `dir`, following the weather as for LMU, without learning
+    fn weather_tool(dir: &tempfile::TempDir) -> Engineer {
+        Engineer::with_weather(pool(dir), None)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn weather_now_tracks_a_changing_race() {
+        use crate::engineer::weather::{history::shipped_fitted, rain::level_of};
+        // 10% rain from 100 s, the track 50% wet from 150 s
+        let (dir, engineer) = changing_race();
+        drop(engineer);
+        let engineer = weather_tool(&dir);
+        let level = LEVELS[usize::from(level_of(0.1))];
+        let step = usize::from(history::step_of(0.5));
+        assert_eq!(
+            number(&engineer, "SELECT rain_level FROM weather_now").await,
+            level
+        );
+        assert_eq!(
+            number(&engineer, "SELECT wetness_step_pct FROM weather_now").await,
+            STEPS[step] * 100.0
+        );
+        // No learning: the shipped numbers
+        let w = shipped_fitted().water;
+        let water = number(&engineer, "SELECT water FROM weather_now").await;
+        assert!(w.down[step - 1] <= water && water < w.up[step], "{water}");
+        // The query rounds to 3 decimals
+        assert!((engineer.weather().unwrap().state.water - water).abs() < 1e-3);
+        // Every change came before the scenarios were first drawn: none is judged against them
+        assert_eq!(
+            query(&engineer, "SELECT plan_score IS NULL FROM weather_now").await,
+            [["1"]]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_sims_follow_no_weather() {
+        let (_dir, engineer) = changing_race();
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM weather_now").await,
+            0.0
+        );
+        assert!(engineer.weather().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rain_under_a_dry_forecast_scores_on_both() {
+        // 15% rain from 100 s, under a forecast of none
+        let (dir, engineer) = race_with(
+            |t| Some((if t >= 100.0 { 0.15 } else { 0.0 }, 0.0)),
+            |_, _| "Medium",
+        );
+        drop(engineer);
+        edit_recording(
+            &dir,
+            "INSERT INTO forecast (generation, session_type, session_fraction, sky, rain_chance)
+             VALUES (1, 'race', 0.0, 1, 0.0), (1, 'race', 0.5, 1, 0.0), (1, 'race', 1.0, 1, 0.0);",
+        );
+        let engineer = weather_tool(&dir);
+        assert!(number(&engineer, "SELECT forecast_score FROM weather_now").await >= 0.9);
+        assert_eq!(
+            query(&engineer, "SELECT label FROM weather_now").await,
+            [["\"rain, forecast 0%\""]]
+        );
+        assert_eq!(
+            number(&engineer, "SELECT computed_at FROM weather_now").await,
+            100.0
+        );
+        let surprise = engineer.weather().unwrap().surprise.unwrap();
+        assert_eq!(
+            surprise.change,
+            crate::engineer::weather::surprise::Change::RainStarted
+        );
+        assert!(surprise.plan.is_none_or(|plan| (0.0..=1.0).contains(&plan)));
+    }
+
+    /// The tool on the recording in `dir`, following the weather and keeping its sessions in
+    /// `dir/weather`, the refits it asks for counted on the receiver
+    fn learning_tool(dir: &tempfile::TempDir) -> (Engineer, mpsc::Receiver<()>) {
+        let (learning, refits) = Learning::capture(dir.path().join("weather"));
+        (Engineer::with_weather(pool(dir), Some(learning)), refits)
+    }
+
+    /// The history's lines: the sessions kept
+    fn history_lines(dir: &tempfile::TempDir) -> Vec<String> {
+        std::fs::read_to_string(dir.path().join("weather").join("history.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `changing_race()` as a practice with a dry forecast, edited further by `sql`, whose weather
+    /// the tool learns from
+    fn changing_practice(sql: &str) -> (tempfile::TempDir, Engineer, mpsc::Receiver<()>) {
+        let (dir, engineer) = changing_race();
+        drop(engineer);
+        edit_recording(
+            &dir,
+            &format!(
+                "UPDATE session SET session_type = 'practice', session_number = 1;
+                 INSERT INTO forecast (generation, session_type, session_fraction, sky, rain_chance)
+                 VALUES (1, 'practice', 0.0, 1, 0.0), (1, 'practice', 1.0, 1, 0.0);
+                 {sql}"
+            ),
+        );
+        let (engineer, refits) = learning_tool(&dir);
+        (dir, engineer, refits)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_end_writes_history() {
+        let (dir, engineer, refits) = changing_practice("");
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        assert!(
+            history_lines(&dir).is_empty(),
+            "learned before the session ended"
+        );
+
+        next_epoch(
+            &dir,
+            i64::MAX,
+            bono_sim::sql::EpochReason::Session,
+            "qualifying",
+        );
+        query(&engineer, "SELECT 1").await;
+        let lines = history_lines(&dir);
+        assert_eq!(lines.len(), 1);
+        let log: history::SessionLog = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(log.session_type, "practice");
+        assert!(log.levels.iter().any(|&(_, level)| level > 0));
+        assert_eq!(refits.try_iter().count(), 1);
+        // The qualifying has no cars loaded: nothing to learn from as the tool ends
+        drop(engineer);
+        assert_eq!(history_lines(&dir).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_left_by_loading_another_event_is_learned() {
+        let (dir, engineer, _refits) = changing_practice("");
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        // LMU loading another event: every row deleted, and a new epoch begun in the same breath
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        bono_sim::sql::clear_tables(&conn, Some(i64::MAX)).unwrap();
+        drop(conn);
+        query(&engineer, "SELECT 1").await;
+        // As read at the last lap start
+        assert_eq!(history_lines(&dir).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_without_its_forecast_is_not_learned() {
+        let (dir, engineer, _refits) = changing_practice("DELETE FROM forecast;");
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        drop(engineer);
+        assert!(history_lines(&dir).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_read_as_over_is_learned_from_at_once() {
+        let (dir, engineer, _refits) = changing_practice(
+            "UPDATE session SET phase = 'over' WHERE id = (SELECT MAX(id) FROM session);",
+        );
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        assert_eq!(history_lines(&dir).len(), 1);
+        drop(engineer);
+        assert_eq!(history_lines(&dir).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_engineer_saves_the_session() {
+        let (dir, engineer, _refits) = changing_practice("");
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        assert!(history_lines(&dir).is_empty());
+        drop(engineer);
+        assert_eq!(history_lines(&dir).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_weather_dir_no_learning() {
+        let (dir, engineer) = changing_race();
+        drop(engineer);
+        edit_recording(
+            &dir,
+            "UPDATE session SET session_type = 'practice', session_number = 1;
+             INSERT INTO forecast (generation, session_type, session_fraction, sky, rain_chance)
+             VALUES (1, 'practice', 0.0, 1, 0.0);",
+        );
+        let engineer = weather_tool(&dir);
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM weather_now").await,
+            1.0
+        );
+        next_epoch(
+            &dir,
+            i64::MAX,
+            bono_sim::sql::EpochReason::Session,
+            "qualifying",
+        );
+        query(&engineer, "SELECT 1").await;
+        drop(engineer);
+        assert!(!dir.path().join("weather").exists());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn wheel_stats_read_the_tyres_inner_to_outer() {
         let (_dir, engineer) = race();
@@ -11882,7 +12286,11 @@ mod tests {
         let mut stream = Stream::default();
         begin_epoch(&conn, 1, EpochReason::Start).unwrap();
         stream
-            .enter_epoch(&conn, active_epoch(&conn).unwrap())
+            .enter_epoch(
+                &conn,
+                &shared_for(PathBuf::new()),
+                active_epoch(&conn).unwrap(),
+            )
             .unwrap();
         insert(100.0, "Ana Lopes", 10);
         stream.read_standings(&conn).unwrap();
@@ -11895,7 +12303,11 @@ mod tests {
         insert(300.0, "Ana Lopes", 12);
         insert(400.0, "Ana Lopes", 13);
         stream
-            .enter_epoch(&conn, active_epoch(&conn).unwrap())
+            .enter_epoch(
+                &conn,
+                &shared_for(PathBuf::new()),
+                active_epoch(&conn).unwrap(),
+            )
             .unwrap();
         stream.read_standings(&conn).unwrap();
         let runs = stream.drivers.runs(2);
@@ -14819,17 +15231,25 @@ mod tests {
         assert!(WRITER.with(|slot| slot.borrow().is_none()));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn no_progress_while_behind_or_failing() {
-        let (dir, engineer) = race();
-        drop(engineer);
-        let shared = Shared {
-            path: dir.path().join(DATABASE),
+    /// What the data thread shares, for `path`, without learning
+    fn shared_for(path: PathBuf) -> Shared {
+        Shared {
+            path,
             calibration: Mutex::new(None),
             progress: Mutex::new(None),
             read: Default::default(),
             conditions: Mutex::new(Vec::new()),
-        };
+            weather: Mutex::new(None),
+            follows_weather: false,
+            learning: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_progress_while_behind_or_failing() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let shared = shared_for(dir.path().join(DATABASE));
         let mut data = Data {
             conn: open(&shared.path).unwrap(),
             stream: Stream::default(),

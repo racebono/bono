@@ -75,6 +75,7 @@ impl App {
         let fonts = load_fonts()?;
         // Initial Steam registry discovery and starting the watcher threads can wait on the OS too.
         // So does copying a recording to replay
+        let replaying = replay.is_some();
         let simulators = rt.spawn_blocking(move || match replay {
             Some(options) => ActiveSimulator::replay(&options),
             None => Ok(ActiveSimulator::default()),
@@ -137,6 +138,11 @@ impl App {
         let gui = Gui::new(&pref_path, &subsystems, &guard, &client, account.as_ref());
         let synth = Synthesizer::new(rt, &guard);
         let engineer = Engineer::new(client, account.clone());
+        // A replayed recording's sessions were learned from as they were driven
+        let engineer = match replaying {
+            true => engineer,
+            false => engineer.with_weather_dir(pref_path.join("weather").into()),
+        };
         drop(guard);
 
         return Ok(Self {
