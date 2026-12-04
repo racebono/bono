@@ -10,6 +10,7 @@ use bono_sim::{
 };
 use std::{
     ffi::OsString,
+    num::NonZeroI64,
     os::windows::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -42,7 +43,7 @@ pub struct LmuRecorder {
     lap_validity: LapValidity,
     rain: RainReading,
     /// The game's build, from the plugin's `Startup`.
-    game_build: Option<i64>,
+    game_build: Option<NonZeroI64>,
 }
 
 /// What the recorder's writer thread reads from the web API now and then. Closing the recorder waits
@@ -109,7 +110,7 @@ pub unsafe extern "C" fn bono_lmu_open(
                 condition: VehicleCondition::start(),
                 lap_validity: LapValidity::default(),
                 rain: RainReading::start(),
-                game_build: (game_build > 0).then_some(game_build),
+                game_build: NonZeroI64::new(game_build).filter(|build| build.get() > 0),
             })),
             Err(_) => std::ptr::null_mut(),
         }
@@ -232,7 +233,7 @@ pub unsafe extern "C" fn bono_lmu_push_scoring(
         let mut session = session;
         track_limits.fill_session(&mut session);
         rain.fill_session(&mut session);
-        session.game_build = (*game_build).into();
+        session.game_build = game_build.map(NonZeroI64::get).into();
         lap_validity.fill_scoring(&session, &standings);
         let mut standings = standings;
         numbers.fill(&mut standings);
