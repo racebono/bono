@@ -1,0 +1,93 @@
+{
+  "source": [
+    "Hand-seeded until the offline fit over D:\\LMUData exists. Measured numbers come from the online Imola race (LMP2, all Oreca 07; D:\\LMUData\\real\\telemetry.db, race epoch 1795465067332910); everything marked guess is deliberately wide.",
+    "Curves are at weather::STEPS [0, 0.05, 0.125, 0.4, 0.6, 1.0]. Pace is a log lap-time offset from a dry slick on a dry track; wear is % per lap of the most-worn tyre at tyre-wear multiplier 1 (Imola's multiplier assumed 1).",
+    "LMP2 pace, dry slick: 0 at step 0 by definition (sd covers Soft/Medium/Hard); +0.03 at 0.05 measured (class median of 7 Medium laps at 2-9% wetness, 98.7 s vs 95.0 s dry); 0.125 and up are guesses (nobody ran slicks past ~10% wetness).",
+    "LMP2 pace, wet: +0.106 at 0.125 measured (our 2 Wet laps, ~104.1 s vs our dry Medium median 93.6 s); +0.137 at 0.40 measured (our 25 Wet laps, median 107.4 s; class median gives +0.154); steps 0, 0.05, 0.6 and 1.0 are guesses.",
+    "LMP2 wear, dry slick: 0.66 %/lap at step 0 measured (median of our 25 clean dry Medium laps, range 0.50-0.75); 0.05 and up are guesses.",
+    "LMP2 wear, wet: 0.55 %/lap at 0.125 measured (our 2 laps); 0.29 %/lap at 0.40 measured (median of our 25 laps); steps 0 and 0.05 (Wets on a dry track, high wear), 0.6 and 1.0 are guesses.",
+    "generic: the LMP2 means with wider spreads, since log pace offsets transfer across classes but wear in % per lap transfers less.",
+    "load: guesses (~0.03 s per litre on a ~94 s lap; 1% energy taken as ~1 L).",
+    "pit: refuel 1.85 L/s and tyres 15 s after fuel measured from our one Imola stop (ENGINEER_V2_ESTIMATORS.md, Pit stops); lane loss 30 s is a guess (our stop's two laps lost ~38 s beyond the 54.5 s stationary, including a cold-tyre out lap); energy rate and repair time are guesses.",
+    "passing: guesses (duel loss and minimum blocked gap from ENGINEER_V2_STRATEGY.md 2.2.5).",
+    "stop_model: placeholder defaults with wide sds until the offline fit (ENGINEER_V2_STRATEGY.md 2.3). sd order is lambda, phi, kappa, delta, bias. delta is set so heavy damage with ~10 laps of fuel left gives about the Imola count (4 of 9 pitted the same lap); the rest are guesses."
+  ],
+  "generic": {
+    "pace": {
+      "dry_slick": {
+        "mean": [0.0, 0.03, 0.1, 0.28, 0.38, 0.5],
+        "sd": [0.015, 0.04, 0.1, 0.15, 0.2, 0.25]
+      },
+      "wet": {
+        "mean": [0.06, 0.08, 0.106, 0.137, 0.17, 0.24],
+        "sd": [0.06, 0.06, 0.04, 0.04, 0.1, 0.15]
+      }
+    },
+    "wear": {
+      "dry_slick": {
+        "mean": [0.66, 0.6, 0.5, 0.4, 0.35, 0.3],
+        "sd": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+      },
+      "wet": {
+        "mean": [2.0, 1.2, 0.55, 0.29, 0.25, 0.2],
+        "sd": [2.0, 1.2, 0.5, 0.3, 0.3, 0.3]
+      }
+    }
+  },
+  "classes": {
+    "LMP2": {
+      "pace": {
+        "dry_slick": {
+          "mean": [0.0, 0.03, 0.1, 0.28, 0.38, 0.5],
+          "sd": [0.01, 0.03, 0.08, 0.12, 0.15, 0.2]
+        },
+        "wet": {
+          "mean": [0.06, 0.08, 0.106, 0.137, 0.17, 0.24],
+          "sd": [0.05, 0.05, 0.03, 0.03, 0.08, 0.12]
+        }
+      },
+      "wear": {
+        "dry_slick": {
+          "mean": [0.66, 0.6, 0.5, 0.4, 0.35, 0.3],
+          "sd": [0.15, 0.2, 0.25, 0.3, 0.3, 0.3]
+        },
+        "wet": {
+          "mean": [2.0, 1.2, 0.55, 0.29, 0.25, 0.2],
+          "sd": [1.5, 0.8, 0.2, 0.08, 0.15, 0.15]
+        }
+      }
+    }
+  },
+  "load": {
+    "per_litre": 0.0003,
+    "per_energy_pct": 0.0003,
+    "sd": 0.0003
+  },
+  "pit": {
+    "lane_loss_s": 30.0,
+    "refuel_rate_l_per_s": 1.85,
+    "energy_rate_pct_per_s": 2.5,
+    "tyre_change_s": 15.0,
+    "tyres_after_fuel": true,
+    "repair_s_per_severity": 5.0
+  },
+  "passing": {
+    "intercept": -3.0,
+    "intercept_sd": 1.5,
+    "per_pace_delta_s": 2.0,
+    "per_pace_delta_sd": 1.0,
+    "duel_loss_s": 0.4,
+    "min_blocked_gap_s": 0.35
+  },
+  "stop_model": {
+    "mean": {
+      "lambda": 0.5,
+      "phi": -2.5,
+      "kappa": 1.0,
+      "delta": 4.5,
+      "bias": 1.0,
+      "use_fuel_only_timing": false
+    },
+    "sd": [0.5, 1.0, 1.0, 1.5, 1.0]
+  }
+}

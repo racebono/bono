@@ -5,6 +5,7 @@
 //! Plain Rust over data passed in, keeping no globals.
 
 pub mod math;
+pub mod priors;
 
 /// A tyre compound as LMU names it. Names differ by car and language, so only wet or dry is read
 /// from the name; v1 mounts matched sets, so one compound stands for all four tyres.
