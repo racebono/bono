@@ -264,8 +264,8 @@ fn one_line(text: &str) -> String {
 /// `text` with its square brackets (fullwidth ones too) turned into parentheses, so it can't
 /// contain either marker, and into spaces its control characters, unusual whitespace and the
 /// invisible ones that could hide text from a reader: zero-width, bidirectional and tag
-/// characters
-fn unbracket(text: &str) -> String {
+/// characters. The analyst worker cleans its tools' results with it too.
+pub(crate) fn unbracket(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '[' | '\u{FF3B}' => '(',
