@@ -10,9 +10,12 @@
 //! they're read, so they're written just before each query.
 
 use super::*;
-use crate::engineer::weather::{
-    LEVELS, STEPS, history,
-    live::{LiveWeather, SessionRow},
+use crate::engineer::{
+    analyst::brief::BriefSnapshot,
+    weather::{
+        LEVELS, STEPS, history,
+        live::{LiveWeather, SessionRow},
+    },
 };
 use bono_sim::sql::{Epoch, active_epoch};
 use rusqlite::{
@@ -232,6 +235,10 @@ CREATE TABLE setup_changes (
     new_value TEXT,
     source TEXT, session_time_s REAL
 );
+CREATE TABLE brief_now (
+    as_of_lap INTEGER, as_of_session_time_s REAL, wake_trigger TEXT, posture TEXT, stale INTEGER,
+    brief_text TEXT
+);
 ";
 
 const STREAM_TABLES: [&str; 5] = [
@@ -382,6 +389,56 @@ fn insert(conn: &Connection, table: &str, columns: Columns) -> rusqlite::Result<
     Ok(())
 }
 
+/// The analyst's latest brief, as its one row in `brief_now`
+#[cfg_attr(not(test), allow(dead_code))]
+// used by the analyst worker, still to be built
+#[derive(Clone, Debug, PartialEq)]
+pub struct BriefRow {
+    pub as_of_lap: i64,
+    pub as_of_session_time_s: f64,
+    /// What woke the analyst (e.g. `full_course_yellow`)
+    pub trigger: String,
+    pub posture: String,
+    pub stale: bool,
+    /// The brief as the answer path reads it ([`BriefSnapshot::render_text`])
+    pub brief_text: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl BriefRow {
+    pub fn new(snapshot: &BriefSnapshot, stale: bool) -> Self {
+        Self {
+            as_of_lap: snapshot.baseline.lap.into(),
+            as_of_session_time_s: snapshot.as_of_session_time_s,
+            trigger: snapshot.trigger.clone(),
+            posture: snapshot.brief.posture.as_str().into(),
+            stale,
+            brief_text: snapshot.render_text(stale),
+        }
+    }
+}
+
+/// Puts `row` in `brief_now` in place of the brief there, or empties it
+fn set_brief(conn: &Connection, row: Option<BriefRow>) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    conn.execute("DELETE FROM brief_now", [])?;
+    if let Some(row) = row {
+        insert(
+            conn,
+            "brief_now",
+            vec![
+                ("as_of_lap", Value::Integer(row.as_of_lap)),
+                ("as_of_session_time_s", real(Some(row.as_of_session_time_s))),
+                ("wake_trigger", Value::Text(row.trigger)),
+                ("posture", Value::Text(row.posture)),
+                ("stale", flag(row.stale)),
+                ("brief_text", Value::Text(row.brief_text)),
+            ],
+        )?;
+    }
+    tx.commit()
+}
+
 // --------------------------------------------------------------------------- the thread
 
 /// What's asked of the thread.
@@ -390,6 +447,15 @@ pub(super) enum Job {
         query: String,
         limit: Option<usize>,
     },
+    /// The analyst's `sql`: of the derived tables only (see [`authorize_derived_only`])
+    #[cfg_attr(not(test), allow(dead_code))]
+    AnalystSql {
+        query: String,
+        limit: usize,
+    },
+    /// Mirrors the analyst's brief into `brief_now`, or empties it
+    #[cfg_attr(not(test), allow(dead_code))]
+    SetBrief(Option<BriefRow>),
     /// Whether a scheduled request's condition holds now
     Condition {
         query: String,
@@ -523,8 +589,19 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                 };
                 let result = match request.job {
                     Job::Sql { query, limit } => {
-                        (data.sql(shared, &query, limit, abandoned)).map(Answer::Text)
+                        (data.sql(shared, &query, limit, authorize, abandoned)).map(Answer::Text)
                     }
+                    Job::AnalystSql { query, limit } => (data.sql(
+                        shared,
+                        &query,
+                        Some(limit),
+                        authorize_derived_only,
+                        abandoned,
+                    ))
+                    .map(Answer::Text),
+                    Job::SetBrief(row) => (set_brief(&data.conn, row))
+                        .map(|()| Answer::Text(String::new()))
+                        .map_err(anyhow::Error::new),
                     Job::Condition { query } => {
                         let seq = data.watch.seq;
                         // Checked in the epoch the tables are of: `condition` refuses any other
@@ -648,12 +725,14 @@ impl Data {
         }
     }
 
-    /// Runs the model's `query`, stopped early once `abandoned` says nobody waits for its answer.
+    /// Runs the model's `query` with what `authorize` lets it do, stopped early once `abandoned`
+    /// says nobody waits for its answer.
     fn sql(
         &mut self,
         shared: &Shared,
         query: &str,
         limit: Option<usize>,
+        authorize: Authorizer,
         abandoned: impl Fn() -> bool + Send + 'static,
     ) -> anyhow::Result<String> {
         let query = read_only(query)?;
@@ -671,7 +750,7 @@ impl Data {
         if active_epoch(conn)?.id != self.stream.epoch.id {
             bail!("the recording moved on to another session: just retry");
         }
-        let result = guarded(conn, || {
+        let result = guarded(conn, authorize, || {
             run_query(conn, &self.stream, query, limit, note.as_deref(), abandoned)
         });
         drop(snapshot);
@@ -694,7 +773,7 @@ impl Data {
             bail!("the recording moved on to another session: just retry");
         }
         // Run all the same, so a query that can't run is told now; only its result says nothing
-        let holds = guarded(conn, || condition_holds(conn, query))?;
+        let holds = guarded(conn, authorize, || condition_holds(conn, query))?;
         drop(snapshot);
         let known = !self.stream.behind && !self.stream.failed && self.stream.now_written;
         Ok(known.then_some(holds))
@@ -829,7 +908,7 @@ impl Data {
         // Without the tables of how things are now, none is checked: they'd all read false, and a
         // condition's first real result would count as a change
         let now_written = stream.now_written;
-        guarded(conn, || {
+        guarded(conn, authorize, || {
             if !now_written {
                 return Ok(());
             }
@@ -900,10 +979,19 @@ fn read_only(query: &str) -> anyhow::Result<&str> {
     Ok(query)
 }
 
-/// Runs `run` on the connection as the model's queries get it: only allowed to read (see
-/// [`authorize`]), and with values capped. Put back afterwards, even when it fails: the thread's
-/// own writes need it.
-fn guarded<T>(conn: &Connection, run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+/// What a model's statement may do, checked as SQLite prepares it
+type Authorizer = fn(AuthContext<'_>) -> Authorization;
+
+/// Runs `run` on the connection as the model's queries get it: only allowed what `authorize` allows
+/// (see [`authorize`] and [`authorize_derived_only`]), and with values capped. Installed for all of
+/// `run`, not only while it prepares: SQLite prepares a statement again as it steps when the schema
+/// changed, under the authorizer in place then. Put back afterwards, even when it fails: the
+/// thread's own writes need it.
+fn guarded<T>(
+    conn: &Connection,
+    authorize: Authorizer,
+    run: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     conn.authorizer(Some(authorize))?;
     let result = (|| {
         let previous = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)?;
@@ -988,6 +1076,43 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
     }
 }
 
+/// What the analyst's query may do: read the derived tables in `main`, nothing of the recording
+/// attached under them (`ENGINEER_V2_ANALYST.md`: no raw telemetry), and no `PRAGMA`.
+///
+/// SQLite asks before each table's column a statement reads, naming the table's database:
+/// `recording` for an unqualified `telemetry`, which only it has. For a table a statement reads no
+/// column of (`COUNT(*)`) it asks once with an empty column name, and the database's name may be
+/// missing, as any of its names may: then only a derived table's name is allowed, which no
+/// recording table has. Names come in any case.
+/// <https://sqlite.org/c3ref/set_authorizer.html>, <https://sqlite.org/c3ref/c_alter_table.html>
+///
+/// The statement must be prepared with this in place, not taken from the statement cache: a
+/// cached one was authorized when it was first prepared.
+fn authorize_derived_only(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        AuthAction::Select | AuthAction::Function { .. } | AuthAction::Recursive => {
+            Authorization::Allow
+        }
+        AuthAction::Read { table_name, .. } => {
+            let derived = match context.database_name {
+                Some(database) => database.eq_ignore_ascii_case("main"),
+                None => {
+                    let mut tables = STREAM_TABLES
+                        .iter()
+                        .chain(&NOW_TABLES)
+                        .chain(&["brief_now"]);
+                    tables.any(|table| table.eq_ignore_ascii_case(table_name))
+                }
+            };
+            match derived {
+                true => Authorization::Allow,
+                false => Authorization::Deny,
+            }
+        }
+        _ => Authorization::Deny,
+    }
+}
+
 /// A number for the model: four significant digits, or to the millisecond for the larger ones (a
 /// lap time, a session's clock, a distance), which those would blur.
 fn real_text(x: f64) -> String {
@@ -1067,6 +1192,7 @@ fn run_query(
         say!(out, "-- the current-state tables are incomplete: {note}");
     }
 
+    // Not from the statement cache: prepared under the authorizer in place (see `guarded`)
     let mut stmt = conn.prepare(query)?;
     if !stmt.readonly() {
         bail!("only queries that read are allowed");
@@ -14242,6 +14368,129 @@ mod tests {
         );
         let table_info = query(&engineer, "PRAGMA table_info(lap_stats)").await;
         assert!(table_info.iter().any(|row| row[1] == "\"stint_id\""));
+    }
+
+    fn sample_brief_row(lap: u32, trigger: &str) -> BriefRow {
+        use crate::engineer::analyst::brief::{
+            Brief, BriefCheckState, BriefSnapshot, InvalidateTag, Posture,
+        };
+        let snapshot = BriefSnapshot {
+            as_of_session_time_s: 1800.0,
+            trigger: trigger.into(),
+            baseline: BriefCheckState {
+                lap,
+                under_fcy: true,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            brief: Brief {
+                posture: Posture::OverrideEngine,
+                call: "Box now under FCY for Mediums.".into(),
+                why: "FCY cuts the pit loss.".into(),
+                pilot_context: None,
+                contingencies: Vec::new(),
+                invalidate_when: vec![InvalidateTag::FcyEnds],
+                invalidate_note: None,
+            },
+        };
+        BriefRow::new(&snapshot, false)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_brief_replaces_single_row_and_clears_on_none() {
+        let (_dir, engineer) = race();
+        let rows = async || {
+            query(
+                &engineer,
+                "SELECT as_of_lap, wake_trigger, posture, stale, brief_text FROM brief_now",
+            )
+            .await
+        };
+        engineer
+            .set_brief(Some(sample_brief_row(10, "full_course_yellow")))
+            .await
+            .unwrap();
+        let first = rows().await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(
+            first[0][..4],
+            ["10", "\"full_course_yellow\"", "\"override_engine\"", "0"]
+        );
+        assert!(first[0][4].contains("BRIEF as_of=L10"), "{first:?}");
+        engineer
+            .set_brief(Some(sample_brief_row(12, "rival_pitted")))
+            .await
+            .unwrap();
+        let second = rows().await;
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0][..2], ["12", "\"rival_pitted\""]);
+        engineer.set_brief(None).await.unwrap();
+        assert!(rows().await.is_empty());
+    }
+
+    /// The analyst's `sql` reads the derived tables only: nothing of the recording attached under
+    /// them, by name or not, and no `PRAGMA`. The answer path's `sql` still reads all of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn analyst_sql_allows_derived_tables_and_denies_attached_recording_tables() {
+        let (_dir, engineer) = race();
+        engineer.sync().await.unwrap();
+        engineer
+            .set_brief(Some(sample_brief_row(10, "full_course_yellow")))
+            .await
+            .unwrap();
+        let brief = engineer
+            .analyst_sql("SELECT posture, brief_text FROM brief_now".into(), 10)
+            .await
+            .unwrap();
+        assert!(brief.contains("override_engine"), "{brief}");
+        for allowed in [
+            "SELECT lap FROM lap_stats LIMIT 1",
+            "SELECT * FROM weather_now",
+            "SELECT COUNT(*) FROM cars_now",
+            "WITH laps AS (SELECT lap FROM main.lap_stats) SELECT MAX(lap) FROM laps",
+        ] {
+            let out = engineer.analyst_sql(allowed.into(), 10).await;
+            assert!(out.is_ok(), "{allowed}: {out:?}");
+        }
+        let laps = engineer
+            .analyst_sql("SELECT lap FROM lap_stats".into(), 2)
+            .await
+            .unwrap();
+        assert!(laps.contains("(stopped at 2 rows)"), "{laps}");
+        for denied in [
+            "SELECT id FROM recording.telemetry LIMIT 1",
+            "SELECT id FROM telemetry LIMIT 1",
+            "SELECT COUNT(*) FROM telemetry",
+            "SELECT COUNT(*) FROM RECORDING.Telemetry",
+            "SELECT l.lap FROM lap_stats l JOIN telemetry t ON t.id = l.first_id",
+            "SELECT lap FROM lap_stats WHERE first_id IN (SELECT id FROM standings)",
+            "SELECT name FROM recording.sqlite_master",
+            "PRAGMA table_info(telemetry)",
+        ] {
+            let out = engineer.analyst_sql(denied.into(), 10).await;
+            assert!(out.is_err(), "{denied}: {out:?}");
+            // The answer path's `sql` reads it: what stopped the analyst's is its authorizer
+            let answer = engineer
+                .ask(Job::Sql {
+                    query: denied.into(),
+                    limit: Some(10),
+                })
+                .await;
+            assert!(answer.is_ok(), "{denied}");
+        }
+        for denied in [
+            "PRAGMA table_info(lap_stats)",
+            "DELETE FROM brief_now",
+            "SELECT 1; DELETE FROM brief_now",
+        ] {
+            let out = engineer.analyst_sql(denied.into(), 10).await;
+            assert!(out.is_err(), "{denied}: {out:?}");
+        }
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM brief_now").await,
+            1.0
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

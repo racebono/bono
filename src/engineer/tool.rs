@@ -426,6 +426,24 @@ impl Engineer {
             .map_err(busy_retry)
     }
 
+    /// Mirrors the analyst's brief into the derived table `brief_now`, or empties it (`None`)
+    #[cfg_attr(not(test), allow(dead_code))]
+    // used by the analyst worker, still to be built
+    pub async fn set_brief(&self, row: Option<BriefRow>) -> anyhow::Result<()> {
+        self.ask(derived::Job::SetBrief(row)).await.map(|_| ())
+    }
+
+    /// The analyst's `sql`: one query that only reads the derived tables, none of the recording's,
+    /// under `sql`'s time, row (`limit`, at most 200) and size limits
+    #[cfg_attr(not(test), allow(dead_code))]
+    // used by the analyst worker, still to be built
+    pub async fn analyst_sql(&self, query: String, limit: usize) -> anyhow::Result<String> {
+        self.ask(derived::Job::AnalystSql { query, limit })
+            .await
+            .and_then(derived::Answer::text)
+            .map_err(busy_retry)
+    }
+
     async fn run(&self, input: EngineerInput) -> anyhow::Result<String> {
         match input.command {
             Command::Quick => self.quick().await,
@@ -616,6 +634,7 @@ macro_rules! say {
 
 mod derived;
 mod progress;
+pub use derived::BriefRow;
 pub use progress::*;
 
 // --------------------------------------------------------------------------- rows
