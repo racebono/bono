@@ -76,6 +76,30 @@ pub enum WakeReason {
     BriefInvalidated,
 }
 
+impl WakeReason {
+    /// The reason's name, for the analyst's digest and the brief's trigger
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FcyChange => "fcy_change",
+            Self::PhaseChange => "phase_change",
+            Self::Damage => "damage",
+            Self::FlatOrDetached => "flat_or_detached",
+            Self::Overheating => "overheating",
+            Self::Penalty => "penalty",
+            Self::TrackLimitWarning => "track_limit_warning",
+            Self::PilotRadio => "pilot_radio",
+            Self::InitialBaseline => "initial_baseline",
+            Self::StrategyFlipHeld => "strategy_flip_held",
+            Self::WeatherSurprise => "weather_surprise",
+            Self::RivalSurpriseStop => "rival_surprise_stop",
+            Self::PitWindowEntered => "pit_window_entered",
+            Self::ApproachingStop => "approaching_stop",
+            Self::OurPitStopFinished => "our_pit_stop_finished",
+            Self::BriefInvalidated => "brief_invalidated",
+        }
+    }
+}
+
 /// The race at one tick of the worker. The gate compares it with the previous ticks itself, except
 /// for `unexpected_rival_stop` and `pilot_remark`: events the worker sets for one tick only.
 #[derive(Clone, Debug, PartialEq)]
