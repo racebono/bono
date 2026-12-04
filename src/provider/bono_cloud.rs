@@ -113,10 +113,20 @@ pub struct Entitlement {
     /// How long the rest of the week's allowance lasts, roughly, in hours of driving
     #[serde(default)]
     pub estimated_hours_left: Option<f64>,
-    /// The race analyst's access and allowance, from websites that offer it
-    #[serde(default)]
+    /// The race analyst's access and allowance, from websites that offer it. One that can't be
+    /// read is none (no access), and leaves the rest readable.
+    #[serde(default, deserialize_with = "analyst_or_none")]
     #[cfg_attr(not(test), allow(dead_code))] // read when the analyst starts, still to be built
     pub analyst: Option<AnalystEntitlement>,
+}
+
+/// The analyst's entitlement, or none if it can't be read.
+fn analyst_or_none<'de, D>(deserializer: D) -> Result<Option<AnalystEntitlement>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// Whether an account may use the race analyst (`/v1/analyst`), and its own weekly allowance,
@@ -278,6 +288,9 @@ struct LeaseKeeper {
     /// it's seen before with the same lease, even once it's ended
     nonce: u64,
     state: Mutex<LeaseState>,
+    /// Held while a lease is asked for, so requests sharing it (the conversation's and the
+    /// analyst's) start one, not one each
+    starting: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -310,6 +323,7 @@ impl Lease {
             client,
             nonce: rand::random(),
             state: Mutex::default(),
+            starting: tokio::sync::Mutex::default(),
         }))
     }
 
@@ -565,11 +579,16 @@ impl Lease {
         &self,
         rejected: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
-        let (game, client_session_id, generation) = {
+        if rejected.is_some() {
             let mut state = self.state();
-            if rejected.is_some() && state.id.as_deref() == rejected {
+            if state.id.as_deref() == rejected {
                 state.id = None;
             }
+        }
+        // One lease is asked for at a time: a request that waited for it finds it started
+        let _starting = self.0.starting.lock().await;
+        let (game, client_session_id, generation) = {
+            let mut state = self.state();
             let Some(game) = state.game.clone() else {
                 return Ok(None);
             };
@@ -1575,6 +1594,39 @@ pub(crate) mod tests {
         let analyst = v2.analyst.unwrap();
         assert!(analyst.enabled);
         assert_eq!(analyst.week.unwrap().budget, 500_000);
+    }
+
+    #[test]
+    fn unreadable_analyst_entitlement_is_none_and_leaves_the_rest() {
+        for analyst in [
+            r#"{"enabled":true,"week":{"used":10,"budget":500000}}"#,
+            r#""yes""#,
+            r#"{"week":null}"#,
+        ] {
+            let entitlement: Entitlement = serde_json::from_str(&format!(
+                r#"{{"status":"active","estimatedHoursLeft":3.5,"analyst":{analyst}}}"#
+            ))
+            .unwrap();
+            assert!(entitlement.analyst.is_none(), "{analyst}");
+            assert_eq!(entitlement.status, "active");
+            assert_eq!(entitlement.estimated_hours_left, Some(3.5));
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_sharing_a_lease_start_one() {
+        let (url, requests) = mock(vec![lease_body("only")]).await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.set_game(game("track|race|1"));
+        let (first, second) = tokio::join!(
+            lease.acquire_session_id(None),
+            lease.acquire_session_id(None)
+        );
+        assert_eq!(first.unwrap().as_deref(), Some("only"));
+        assert_eq!(second.unwrap().as_deref(), Some("only"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
     }
 
     #[test]

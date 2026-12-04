@@ -121,11 +121,13 @@ pub struct Brief {
     pub call: String,
     pub why: String,
     /// What the pilot said on the radio that bears on the call
+    #[serde(default)]
     pub pilot_context: Option<String>,
     /// "If this happens: do that" lines
     pub contingencies: Vec<String>,
     pub invalidate_when: Vec<InvalidateTag>,
     /// A short note for the answer path on what else would make the brief stale
+    #[serde(default)]
     pub invalidate_note: Option<String>,
 }
 

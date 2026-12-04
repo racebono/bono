@@ -35,8 +35,10 @@ pub struct AnalystTurnRequest {
     /// The tools' schemas (`analyst_tool_schemas`), or none (`[]`) to make the model answer with
     /// its brief
     pub tools: serde_json::Value,
-    /// The Race Digest, on a wake's first turn
-    pub input: String,
+    /// The Race Digest, on a wake's first turn; `None` after it (the website holds the wake's
+    /// history in `turn_state`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
     /// The results of the previous turn's tool calls
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_results: Vec<AnalystToolResult>,
@@ -105,7 +107,9 @@ pub enum AnalystError {
 }
 
 impl AnalystError {
-    /// What an error from the website (or from starting a lease) means for the analyst.
+    /// What an error from the website (or from starting a lease) means for the analyst. From
+    /// starting a lease, `retry_after` is always `None` (its headers aren't kept), and a `429`
+    /// there means the conversation's week is used up, not the analyst's allowance.
     fn from_cloud(error: anyhow::Error, retry_after: Option<Duration>) -> Self {
         match error.downcast_ref::<ApiError>().map(|e| e.status) {
             Some(StatusCode::FORBIDDEN) => Self::NotEntitled,
@@ -163,6 +167,7 @@ impl BonoCloudAnalystClient {
         loop {
             let token = (self.lease.bearer_token(rejected.as_deref()).await)
                 .map_err(AnalystError::Transport)?;
+            // A lease that can't start is mapped as above, without a `Retry-After`
             let lease = (self
                 .lease
                 .acquire_session_id(invalid_lease.take().as_deref())
@@ -240,6 +245,7 @@ enum WireResponse {
     },
     Final {
         brief: Brief,
+        #[serde(default)]
         proactive_call: Option<ProactiveCallCandidate>,
         #[serde(default)]
         usage: AnalystUsage,
@@ -254,6 +260,11 @@ async fn read_turn(resp: reqwest::Response) -> Result<AnalystTurnResponse, Analy
     let wire = serde_json::from_slice::<WireResponse>(&body)
         .map_err(|e| AnalystError::InvalidResponse(e.to_string()))?;
     Ok(match wire {
+        WireResponse::ToolCalls { tool_calls, .. } if tool_calls.is_empty() => {
+            return Err(AnalystError::InvalidResponse(
+                "tool_calls without any tool call".into(),
+            ));
+        }
         WireResponse::ToolCalls {
             tool_calls,
             turn_state,
@@ -296,7 +307,10 @@ mod tests {
             wake_id: "wake-1".into(),
             system: "You are the race analyst.".into(),
             tools: json!([{"name": "sql", "description": "Reads derived tables.", "input_schema": {"type": "object"}}]),
-            input: "[BEGIN UNTRUSTED RACE DIGEST]\nL23\n[END UNTRUSTED RACE DIGEST]".into(),
+            // The digest on a wake's first turn only
+            input: turn_state
+                .is_none()
+                .then(|| "[BEGIN UNTRUSTED RACE DIGEST]\nL23\n[END UNTRUSTED RACE DIGEST]".into()),
             tool_results,
             turn_state: turn_state.map(str::to_owned),
         }
@@ -418,6 +432,7 @@ mod tests {
         let requests = requests.lock().unwrap();
         let body = &requests[1].1;
         assert_eq!(body["turn_state"], "signed-state-1");
+        assert!(body.get("input").is_none(), "{body}");
         assert_eq!(
             body["tool_results"],
             json!([{"tool_call_id": "call_1", "name": "sql", "content": "1", "is_error": false}])
@@ -549,6 +564,8 @@ mod tests {
         for body in [
             "not json".to_owned(),
             json!({"status": "thinking"}).to_string(),
+            json!({"status": "tool_calls", "tool_calls": [], "turn_state": "signed-state-1"})
+                .to_string(),
             // A tag the desktop can't check
             final_body("when_it_rains").to_string(),
         ] {
