@@ -4,3 +4,7 @@
 #[cfg_attr(not(test), allow(dead_code))]
 // used by the analyst worker and the answer path, still to be built
 pub mod brief;
+
+#[cfg_attr(not(test), allow(dead_code))]
+// used by the analyst worker, still to be built
+pub mod gate;
