@@ -1837,7 +1837,7 @@ fn wetness_of(weather: &WeatherState) -> f64 {
 
 /// How far `a` runs behind `b` in the race (s): the time between their crossings of the line,
 /// less a lap of `lap_s` for each lap `a` has more
-fn race_gap_s(a: &CarSimState, b: &CarSimState, lap_s: f64) -> f64 {
+pub(super) fn race_gap_s(a: &CarSimState, b: &CarSimState, lap_s: f64) -> f64 {
     let gap_s = a.race_time_s - b.race_time_s;
     if a.laps == b.laps {
         gap_s
@@ -1914,7 +1914,7 @@ fn runs_ahead(car: &CarSimState, other: &CarSimState) -> bool {
 }
 
 /// The class car one place ahead of us
-fn car_ahead_of_us(state: &RaceState) -> Option<i64> {
+pub(super) fn car_ahead_of_us(state: &RaceState) -> Option<i64> {
     let us = state.our_car()?;
     state
         .cars
@@ -1926,7 +1926,7 @@ fn car_ahead_of_us(state: &RaceState) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engineer::{
         strategy::{
@@ -1939,21 +1939,21 @@ mod tests {
     };
 
     /// Our vehicle id, and the parameter draw every test reads
-    const US: i64 = 1;
+    pub(crate) const US: i64 = 1;
     const DRAW: usize = 0;
     /// Our `mEstimatedLapTime`, and the leader's lap the weather advances by
-    const LAP_S: f64 = 120.0;
+    pub(crate) const LAP_S: f64 = 120.0;
 
-    fn medium() -> Compound {
+    pub(crate) fn medium() -> Compound {
         Compound::from_name("Medium")
     }
 
-    fn wet() -> Compound {
+    pub(crate) fn wet() -> Compound {
         Compound::from_name("Wet")
     }
 
     /// Stage 1's fit with no laps at all: our `mEstimatedLapTime` and the shipped LMP2 priors
-    fn calibration(tyre_wear_multiplier: f64) -> FittedCalibration {
+    pub(crate) fn calibration(tyre_wear_multiplier: f64) -> FittedCalibration {
         calibration_with(tyre_wear_multiplier, &[medium(), wet()])
     }
 
@@ -1963,7 +1963,7 @@ mod tests {
     }
 
     /// The same over `pool`'s laps
-    fn calibration_from(
+    pub(crate) fn calibration_from(
         pool: &LapPool,
         tyre_wear_multiplier: f64,
         compounds: &[Compound],
@@ -2010,7 +2010,7 @@ mod tests {
         }
     }
 
-    fn dry() -> WeatherState {
+    pub(crate) fn dry() -> WeatherState {
         weather(0, 0.0, 0)
     }
 
@@ -2025,11 +2025,11 @@ mod tests {
         weather(5, 20.0, 5)
     }
 
-    fn dry_forecast() -> Forecast {
+    pub(crate) fn dry_forecast() -> Forecast {
         flat_forecast(0.0, 1, 7200.0)
     }
 
-    fn rain_forecast() -> Forecast {
+    pub(crate) fn rain_forecast() -> Forecast {
         flat_forecast(1.0, 10, 7200.0)
     }
 
@@ -2100,7 +2100,7 @@ mod tests {
     }
 
     /// A rival 10 laps into its set, with 20 laps of fuel in a 75 L tank
-    fn rival(compound: Compound) -> CarSimState {
+    pub(crate) fn rival(compound: Compound) -> CarSimState {
         CarSimState {
             vehicle_id: 2,
             is_us: false,
@@ -2124,7 +2124,7 @@ mod tests {
     }
 
     /// Us, with 80% tread left
-    fn us(compound: Compound) -> CarSimState {
+    pub(crate) fn us(compound: Compound) -> CarSimState {
         CarSimState {
             vehicle_id: US,
             is_us: true,
@@ -2610,7 +2610,7 @@ mod tests {
         }
     }
 
-    fn race(length: RaceLength, weather: WeatherState, cars: Vec<CarSimState>) -> RaceState {
+    pub(crate) fn race(length: RaceLength, weather: WeatherState, cars: Vec<CarSimState>) -> RaceState {
         RaceState {
             length,
             pit_window: None,
@@ -2630,7 +2630,7 @@ mod tests {
     }
 
     /// A new set of `compound`, fuel to the flag
-    fn new_set(compound: Compound) -> PitServiceChoice {
+    pub(crate) fn new_set(compound: Compound) -> PitServiceChoice {
         PitServiceChoice {
             compound,
             change_tyres: true,
@@ -2654,7 +2654,7 @@ mod tests {
 
     /// A clean dry lap at Imola on Mediums, its fuel as LMU sends a rival's online, with `ahead`
     /// the class car close in front
-    fn pool_lap(vehicle: i64, lap: i64, time_s: f64, ahead: Option<CarAhead>) -> LapRow {
+    pub(crate) fn pool_lap(vehicle: i64, lap: i64, time_s: f64, ahead: Option<CarAhead>) -> LapRow {
         LapRow {
             session: SessionId {
                 session_type: "race".into(),

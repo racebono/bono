@@ -7,6 +7,7 @@
 pub mod calibration;
 pub mod math;
 pub mod priors;
+pub mod search;
 pub mod simulator;
 
 /// A tyre compound as LMU names it. Names differ by car and language, so only wet or dry is read
