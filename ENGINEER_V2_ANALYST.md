@@ -217,6 +217,12 @@ Practice and Qualifying.
 - When active, the shared session `Lease` lifecycle is decoupled from first push-to-talk
   (`src/engineer.rs:2411-2462`) so the analyst can run from Lap 1 and hand the same `Lease` to the
   Answer Path when the pilot later speaks.
+- *As built:* the Engineer owns one Bono Cloud `Lease` per signed-in account, shared by the
+  conversation and the analyst. It ends the lease when the game is over (the analyst is stopped
+  first), the account changes, the app quits, or Bono Cloud isn't the Q&A model and the analyst
+  no longer draws on it (not running, or halted by a `403`/`429`). The analyst's turns use the
+  lease's background token, so they don't count as the pilot's requests for keeping the website
+  warm.
 
 The Strategy Engine continues re-rooting on every lap and event locally in Rust. The desktop's
 **Wake Gate** is a separate, deterministic filter deciding when to spend a Cloud analyst call:
@@ -254,12 +260,19 @@ reports new car feel, grip/visibility feedback, risk preference, traffic trouble
 intent (e.g. *"front left feels dead"*, *"can't pass him"*, *"play it safe for P3"*). Routine
 telemetry/driving questions are answered by the Answer Path without waking the analyst.
 
+*Not yet wired:* pilot remarks aren't forwarded until the Answer Path exists (the worker takes
+them, but nothing sends them yet), and proactive calls are logged until the speech scheduler
+exists. Spotter calls are forwarded to the analyst when they start playing.
+
 #### Timing, concurrency & graceful degradation
 - **Wait for Strategy Engine settle first:** when a trigger fires (except a pure pilot-radio remark
   where telemetry hasn't changed), wait until the Strategy Engine publishes its first settled batch
-  (≥ 256 races, `ENGINEER_V2_STRATEGY.md`) for the post-event root so the analyst never reads stale
-  pre-event plans. Bound this wait (e.g. a few seconds) so a slow re-root cannot stall urgent FCY
-  calls indefinitely *(my call)*.
+  for the post-event root so the analyst never reads stale pre-event plans. Bound this wait (e.g. a
+  few seconds) so a slow re-root cannot stall urgent FCY calls indefinitely *(my call)*. *As built:*
+  the wait ends on the engine's next plans re-rooted on a race state after the event (their
+  snapshot's `at_s`), and at the latest after 3 s. The engine publishes a root's first snapshot
+  after 64 races (`PUBLISH_RACES` in `src/engineer/strategy/worker.rs`; search sizes in
+  `ENGINEER_V2_STRATEGY.md`, "Implementation notes").
 - **Single-flight & coalescing:** at most one analyst wake runs at a time.
   - Non-urgent triggers arriving mid-wake set a pending flag and coalesce into one follow-up wake
     when the current wake finishes (after cooldown).
@@ -334,6 +347,12 @@ The analyst has exactly **two** local tools, executed on the desktop off the UI 
    - Returns the same metrics as `strategy_now` (expected class pos & time p10–p90, `P(dry)`, paired
      `pos_lead ± err` and `time_lead_s ± err` vs the current #1 move, what typically follows).
    - No condition AST or fuel-saving targets in v1 (`ENGINEER_V2_STRATEGY.md`).
+   - *As built:* the input is one flat JSON object (`analyst_tool_schemas` in
+     `src/engineer/analyst/prompt.rs`): `plan` (`stay_out`, `box_now`, `box_opposite`, `mirror` or
+     `stop_on_lap`), `target_car_number` for `box_opposite`/`mirror` (the worker maps it to a
+     vehicle id), `lap` for `stop_on_lap`, and `service` for every plan but `stay_out`
+     (`compound`, `change_tyres`, `fuel`: `to_flag` | `full` | `short_fill`, `short_fill_laps`,
+     `repair_bodywork`).
 2. **`sql` (read-only over derived tables only):**
    - Executes one read-only SQLite query against the derived tables (`lap_stats`, `lap_wheel_stats`,
      `lap_sector_stats`, `corner_passes`, `corner_pass_wheels`, `race_state`, `cars_now`,
@@ -341,7 +360,8 @@ The analyst has exactly **two** local tools, executed on the desktop off the UI 
      `rules_now`, `earlier_laps`, `setup_now`, `setup_changes`, `weather_now`, `strategy_now`),
      reusing `derived.rs`'s existing 10 s timeout, row limit, and byte caps.
    - Raw 50 Hz recording tables (`telemetry`, `telemetry_wheel`, `car_state`, `scoring`) and the
-     `schema` tool are **not** exposed to the analyst *(my call)*.
+     `schema` tool are **not** exposed to the analyst *(my call)*. *As built:* the query runs with
+     the recording detached from the derived connection, so it can't reach the recording's tables.
    - **Tool-use rules in the analyst prompt:**
      - Call `sql` **only** when the digest lacks a specific fact that could flip strategic judgment
        (e.g. a rival's lap-by-lap pace drop after contact, tyre temperature trend over recent laps,
@@ -362,7 +382,7 @@ The analyst produces one structured payload containing **the living brief** (alw
 #### Logical schema (rendered as compact text for the Answer Path, stored structurally in Rust)
 
 ```text
-BRIEF as_of=L23 trigger=full_course_yellow
+BRIEF as_of=L23 trigger=fcy_change
 POSTURE: override_engine   # trust_engine | override_engine | wait_and_see
 CALL: Box now under FCY for Mediums + fuel to flag (skip bodywork repair).
 WHY: Engine ranks stay out #1 under green assumptions, but FCY cuts effective pit loss and bunches the field; best box-now service in strategy_now reaches the flag on one stop. Minor front damage isn't slowing us enough to justify repair time.
@@ -398,12 +418,16 @@ PROACTIVE_CALL:            # or "none"
   notes for the Answer Path model.
 - **Brief size budget *(my call)*:** keep the rendered brief compact (~150–250 words max) so the
   Answer Path's `low`-effort prompt stays fast and cheap.
-- **Publication:** stored behind one short `RwLock`/mutex in the desktop app **and** mirrored into a
+- **Publication:** stored behind one short `Mutex` in the desktop app **and** mirrored into a
   single-row derived table **`brief_now`** (`as_of_lap`, `as_of_session_time_s`, `wake_trigger`,
   `posture`, `stale`, `brief_text`), so both compiled analyses and the Answer Path fallback can read
-  it directly.
+  it directly. `wake_trigger` (and the rendered brief's `trigger=`) is the wake's reasons by their
+  gate names (`WakeReason::as_str`, e.g. `fcy_change`), joined by commas. Once a read finds the
+  brief stale, it stays stale until the next brief is published, even if the change reverts (FCY
+  ends, then a new one starts).
 - **Proactive call handoff (provisional):** emitted over a channel to Proactive Calls & Speech
-  Scheduler using a provisional struct (`text`, `lang`, `urgency`, `expires`, `reason`). Its exact
+  Scheduler using a provisional struct (`text`, `lang`, `urgency`, `expires`; no `reason` field
+  yet). Its exact
   field names will match whatever [Engineer v2: proactive calls and speech scheduler](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:bcf2138fb79291643f30c985fdfff800efcd9ecc5027305b205ca87930840e31)
   settles in `ENGINEER_V2.md`.
 
@@ -593,7 +617,7 @@ benchmark the shortlisted models against this exact contract.
     `bono_cloud.rs` bearer auth, `/v1/entitlement` analyst check, and shared session `Lease`.
   - `worker.rs` — single background async task gated on the desktop settings toggle + entitlement,
     running the settle wait, single-flight tool loop (`score_custom_plan` + read-only derived-table
-    `sql`, max 4 calls), cancellation on urgent triggers, and publication behind a short `RwLock`.
+    `sql`, max 4 calls), cancellation on urgent triggers, and publication behind a short `Mutex`.
 - **In `bono-web`** *(tracked in [racebono/bono-web#172](https://github.com/racebono/bono-web/issues/172))*:
   - `src/pages/api/cloud/v1/analyst.ts` + `src/lib/cloud-analyst.ts` — endpoint wiring into
     `authenticated`, entitlement flag/allowlist + `CLOUD_ANALYST_TRIALS_ENABLED` gate, analyst
