@@ -1,36 +1,48 @@
 {
   "source": [
     "Hand-seeded until the offline fit over D:\\LMUData exists. Measured numbers come from the online Imola race (LMP2, all Oreca 07; D:\\LMUData\\real\\telemetry.db, race epoch 1795465067332910); everything marked guess is deliberately wide.",
-    "Curves are at weather::STEPS [0, 0.05, 0.125, 0.4, 0.6, 1.0]. Pace is a log lap-time offset from a dry slick on a dry track; wear is % per lap of the most-worn tyre at tyre-wear multiplier 1 (Imola's multiplier assumed 1).",
-    "LMP2 pace, dry slick: 0 at step 0 by definition (sd covers Soft/Medium/Hard); +0.03 at 0.05 measured (class median of 7 Medium laps at 2-9% wetness, 98.7 s vs 95.0 s dry); 0.125 and up are guesses (nobody ran slicks past ~10% wetness).",
-    "LMP2 pace, wet: +0.106 at 0.125 measured (our 2 Wet laps, ~104.1 s vs our dry Medium median 93.6 s); +0.137 at 0.40 measured (our 25 Wet laps, median 107.4 s; class median gives +0.154); steps 0, 0.05, 0.6 and 1.0 are guesses.",
-    "LMP2 wear, dry slick: 0.66 %/lap at step 0 measured (median of our 25 clean dry Medium laps, range 0.50-0.75); 0.05 and up are guesses.",
-    "LMP2 wear, wet: 0.55 %/lap at 0.125 measured (our 2 laps); 0.29 %/lap at 0.40 measured (median of our 25 laps); steps 0 and 0.05 (Wets on a dry track, high wear), 0.6 and 1.0 are guesses.",
-    "generic: the LMP2 means with wider spreads, since log pace offsets transfer across classes but wear in % per lap transfers less.",
+    "Curves are at weather::STEPS [0, 0.05, 0.125, 0.4, 0.6, 1.0]. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age. wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1 (Imola's multiplier assumed 1), so wear draws are log-normal.",
+    "Pace spreads are set so the wet/slick ordering holds by at least 2 combined sds at step 0 (slicks faster) and at 0.4 and up (Wets faster), as every Imola car switched to Wets between 5% and 12.5% wetness.",
+    "LMP2 pace, dry slick: 0 at step 0 by definition (sd covers Soft/Medium/Hard); +0.035 at 0.05 measured (class Medium laps at ~5% wetness, against each car's dry median); +0.14 at 0.125 from Car 12 on Mediums over a 5% to 12.5% lap (+0.127); +0.22 at 0.4 measured (Car 12 on Mediums at 40%, laps 32-33: +0.19 and +0.22 against its 100.1 s dry median); 0.6 and 1.0 are guesses.",
+    "LMP2 pace, wet: +0.115 at 0.125 and +0.148 at 0.4 measured (median over cars of each car's Wet laps against its dry Medium median; ours +0.106 and +0.138); steps 0, 0.05, 0.6 and 1.0 are guesses.",
+    "LMP2 age_slope: the dry Medium stints' raw slope is -0.00013 log/lap (median over 12 cars), fuel burning off included; adding back ~2.5 L/lap at load.per_litre gives ~+0.0006 for the tyres, used for slicks and for Wets from 0.125 up. Wets on a dry or damp track (steps 0 and 0.05) are guesses.",
+    "LMP2 wear, dry slick: 0.66 %/lap at step 0 measured (median of our clean dry Medium laps, range 0.50-0.75); 0.05 and up are guesses.",
+    "LMP2 wear, wet: 0.40 %/lap at 0.05 (our out lap), 0.55 at 0.125 (our 2 laps) and 0.29 at 0.4 (median of our 25 laps) measured; step 0 (Wets on a dry track, high wear), 0.6 and 1.0 are guesses.",
+    "generic: the LMP2 means with wider spreads, since log pace offsets transfer across classes but wear and tyre-age slopes transfer less.",
     "load: guesses (~0.03 s per litre on a ~94 s lap; 1% energy taken as ~1 L).",
-    "pit: refuel 1.85 L/s and tyres 15 s after fuel measured from our one Imola stop (ENGINEER_V2_ESTIMATORS.md, Pit stops); lane loss 30 s is a guess (our stop's two laps lost ~38 s beyond the 54.5 s stationary, including a cold-tyre out lap); energy rate and repair time are guesses.",
+    "pit: refuel 1.85 L/s and tyres 15 s after fuel measured from our one Imola stop (ENGINEER_V2_ESTIMATORS.md, Pit stops), with spreads for one stop; lane loss 30 s is a guess (our stop's two laps lost ~38 s beyond the 54.5 s stationary, including a cold-tyre out lap); energy rate and repair time are guesses.",
     "passing: guesses (duel loss and minimum blocked gap from ENGINEER_V2_STRATEGY.md 2.2.5).",
-    "stop_model: placeholder defaults with wide sds until the offline fit (ENGINEER_V2_STRATEGY.md 2.3). sd order is lambda, phi, kappa, delta, bias. delta is set so heavy damage with ~10 laps of fuel left gives about the Imola count (4 of 9 pitted the same lap); the rest are guesses."
+    "stop_model: placeholder defaults until the offline fit (ENGINEER_V2_STRATEGY.md 2.3). sd order is lambda, phi, kappa, delta, bias. delta is set so heavy damage with ~10 laps of fuel left gives about the Imola count (4 of 9 pitted the same lap); the rest are guesses."
   ],
   "generic": {
     "pace": {
       "dry_slick": {
-        "mean": [0.0, 0.03, 0.1, 0.28, 0.38, 0.5],
-        "sd": [0.015, 0.04, 0.1, 0.15, 0.2, 0.25]
+        "mean": [0.0, 0.035, 0.14, 0.22, 0.32, 0.45],
+        "sd": [0.015, 0.02, 0.04, 0.032, 0.06, 0.09]
       },
       "wet": {
-        "mean": [0.06, 0.08, 0.106, 0.137, 0.17, 0.24],
-        "sd": [0.06, 0.06, 0.04, 0.04, 0.1, 0.15]
+        "mean": [0.06, 0.08, 0.115, 0.148, 0.17, 0.22],
+        "sd": [0.025, 0.04, 0.03, 0.016, 0.035, 0.06]
+      }
+    },
+    "age_slope": {
+      "dry_slick": {
+        "mean": [0.0006, 0.0006, 0.0006, 0.0006, 0.0006, 0.0006],
+        "sd": [0.0012, 0.0015, 0.003, 0.003, 0.003, 0.003]
+      },
+      "wet": {
+        "mean": [0.003, 0.0015, 0.0006, 0.0006, 0.0006, 0.0006],
+        "sd": [0.004, 0.003, 0.0015, 0.0012, 0.0015, 0.0015]
       }
     },
     "wear": {
       "dry_slick": {
-        "mean": [0.66, 0.6, 0.5, 0.4, 0.35, 0.3],
-        "sd": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        "mean": [-0.416, -0.511, -0.693, -0.916, -1.05, -1.204],
+        "sd": [0.5, 0.6, 0.7, 0.8, 0.8, 0.8]
       },
       "wet": {
-        "mean": [2.0, 1.2, 0.55, 0.29, 0.25, 0.2],
-        "sd": [2.0, 1.2, 0.5, 0.3, 0.3, 0.3]
+        "mean": [0.693, -0.916, -0.598, -1.238, -1.386, -1.609],
+        "sd": [0.9, 0.6, 0.5, 0.4, 0.6, 0.7]
       }
     }
   },
@@ -38,22 +50,32 @@
     "LMP2": {
       "pace": {
         "dry_slick": {
-          "mean": [0.0, 0.03, 0.1, 0.28, 0.38, 0.5],
-          "sd": [0.01, 0.03, 0.08, 0.12, 0.15, 0.2]
+          "mean": [0.0, 0.035, 0.14, 0.22, 0.32, 0.45],
+          "sd": [0.01, 0.015, 0.03, 0.03, 0.05, 0.08]
         },
         "wet": {
-          "mean": [0.06, 0.08, 0.106, 0.137, 0.17, 0.24],
-          "sd": [0.05, 0.05, 0.03, 0.03, 0.08, 0.12]
+          "mean": [0.06, 0.08, 0.115, 0.148, 0.17, 0.22],
+          "sd": [0.025, 0.03, 0.025, 0.015, 0.03, 0.05]
+        }
+      },
+      "age_slope": {
+        "dry_slick": {
+          "mean": [0.0006, 0.0006, 0.0006, 0.0006, 0.0006, 0.0006],
+          "sd": [0.0008, 0.001, 0.002, 0.002, 0.002, 0.002]
+        },
+        "wet": {
+          "mean": [0.003, 0.0015, 0.0006, 0.0006, 0.0006, 0.0006],
+          "sd": [0.003, 0.002, 0.001, 0.0008, 0.001, 0.001]
         }
       },
       "wear": {
         "dry_slick": {
-          "mean": [0.66, 0.6, 0.5, 0.4, 0.35, 0.3],
-          "sd": [0.15, 0.2, 0.25, 0.3, 0.3, 0.3]
+          "mean": [-0.416, -0.511, -0.693, -0.916, -1.05, -1.204],
+          "sd": [0.25, 0.4, 0.5, 0.6, 0.6, 0.6]
         },
         "wet": {
-          "mean": [2.0, 1.2, 0.55, 0.29, 0.25, 0.2],
-          "sd": [1.5, 0.8, 0.2, 0.08, 0.15, 0.15]
+          "mean": [0.693, -0.916, -0.598, -1.238, -1.386, -1.609],
+          "sd": [0.7, 0.4, 0.3, 0.15, 0.4, 0.5]
         }
       }
     }
@@ -65,9 +87,12 @@
   },
   "pit": {
     "lane_loss_s": 30.0,
+    "lane_loss_sd_s": 10.0,
     "refuel_rate_l_per_s": 1.85,
+    "refuel_rate_sd_l_per_s": 0.3,
     "energy_rate_pct_per_s": 2.5,
     "tyre_change_s": 15.0,
+    "tyre_change_sd_s": 5.0,
     "tyres_after_fuel": true,
     "repair_s_per_severity": 5.0
   },
@@ -88,6 +113,6 @@
       "bias": 1.0,
       "use_fuel_only_timing": false
     },
-    "sd": [0.5, 1.0, 1.0, 1.5, 1.0]
+    "sd": [0.25, 1.0, 0.5, 1.5, 1.0]
   }
 }

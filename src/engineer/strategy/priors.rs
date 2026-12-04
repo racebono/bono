@@ -1,10 +1,12 @@
-//! The offline priors shipped with Bono (`shipped_priors.json`): pace and tyre wear by compound
-//! and wetness, fuel load, pit stop costs, the passing chance and the rival stop model. Stage 1's
-//! fits are centred on them, so a weekend with no wet laps still knows that Wets beat slicks on a
-//! wet track, and they give way as laps come in (`ENGINEER_V2_STRATEGY.md`, 1.3 and 2.3).
+//! The offline priors shipped with Bono (`shipped_priors.json`): pace, tyre-age slope and tyre
+//! wear by compound and wetness, fuel load, pit stop costs, the passing chance and the rival stop
+//! model. Stage 1's fits are centred on them, so a weekend with no wet laps still knows that Wets
+//! beat slicks on a wet track, and they give way as laps come in (`ENGINEER_V2_STRATEGY.md`, 1.3
+//! and 2.3).
 //!
 //! The numbers are hand-seeded from the online Imola race until the offline fit over
-//! `D:\LMUData` exists; the file's `source` says where each came from and which are guesses.
+//! `D:\LMUData` exists. The file's `source` list says where each came from and which are guesses;
+//! nothing reads it, and serde ignores fields a struct doesn't name.
 
 use super::Compound;
 use serde::Deserialize;
@@ -18,10 +20,8 @@ static SHIPPED: LazyLock<ShippedPriors> = LazyLock::new(|| {
         .expect("the shipped strategy priors read")
 });
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct ShippedPriors {
-    /// Where each number came from, for people reading the file
-    pub source: Vec<String>,
     /// For a class with no entry of its own
     pub generic: ClassPriors,
     /// Keyed by the start of LMU's class name, so `LMP2` also covers `LMP2_ELMS`
@@ -32,33 +32,37 @@ pub struct ShippedPriors {
     pub stop_model: StopModelPrior,
 }
 
-/// One class's pace and wear curves
-#[derive(Clone, Debug, Deserialize)]
+/// One class's curves. The spreads are independent per knot, so they're kept tight enough that
+/// draws keep slicks faster on a dry track and Wets faster from 0.4 wetness up
+#[derive(Debug, Deserialize)]
 pub struct ClassPriors {
     /// Log lap-time offset from a dry slick on a dry track. Relative, so it transfers across
     /// classes
     pub pace: CompoundCurves,
-    /// Wear of the most-worn tyre, in % per lap at tyre-wear multiplier 1
+    /// Log lap time added per lap of effective tyre age
+    pub age_slope: CompoundCurves,
+    /// Log of the most-worn tyre's wear in % per lap, at tyre-wear multiplier 1. Fit and draw it
+    /// in log space, so wear stays positive
     pub wear: CompoundCurves,
 }
 
 /// Every non-wet compound (Soft, Medium, Hard, or a name we don't know) shares the dry-slick
 /// curve; its spread covers the difference between them
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct CompoundCurves {
     pub dry_slick: WetnessPriorCurve,
     pub wet: WetnessPriorCurve,
 }
 
 /// A prior mean and spread at each of `weather::STEPS`, linear between them
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct WetnessPriorCurve {
     pub mean: [f64; 6],
     pub sd: [f64; 6],
 }
 
 /// Lap time per unit of load, as a log lap-time coefficient
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct LoadCoeffPrior {
     pub per_litre: f64,
     pub per_energy_pct: f64,
@@ -66,15 +70,19 @@ pub struct LoadCoeffPrior {
     pub sd: f64,
 }
 
-/// What a stop costs before any of this track's or class's stops are seen
-#[derive(Clone, Debug, Deserialize)]
+/// What a stop costs before any of this track's or class's stops are seen. The spreads weigh an
+/// observed stop against the prior
+#[derive(Debug, Deserialize)]
 pub struct PitCostPrior {
     /// Pit entry to exit, minus the time the lap would have taken there, minus time stationary
     pub lane_loss_s: f64,
+    pub lane_loss_sd_s: f64,
     pub refuel_rate_l_per_s: f64,
+    pub refuel_rate_sd_l_per_s: f64,
     pub energy_rate_pct_per_s: f64,
     /// All four tyres
     pub tyre_change_s: f64,
+    pub tyre_change_sd_s: f64,
     /// Tyres fitted once refuelling ends, else during it
     pub tyres_after_fuel: bool,
     /// Per damage level summed over the body damage zones
@@ -83,7 +91,7 @@ pub struct PitCostPrior {
 
 /// `P(pass this lap) = sigmoid(intercept + per_pace_delta_s × pace delta)` for a car close behind,
 /// the pace delta in seconds per lap in its favour
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct PassingPrior {
     pub intercept: f64,
     pub intercept_sd: f64,
@@ -97,7 +105,7 @@ pub struct PassingPrior {
 
 /// One draw of the rival stop model: `P(pits) = sigmoid(λ·Δ + φ·ln(laps of fuel left) +
 /// κ·cover + δ·damage + b)` (`ENGINEER_V2_STRATEGY.md`, 2.2.3)
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct StopModelParams {
     pub lambda: f64,
     pub phi: f64,
@@ -109,9 +117,10 @@ pub struct StopModelParams {
     pub use_fuel_only_timing: bool,
 }
 
-/// The stop model's prior. Placeholder defaults with wide spreads until the offline fit exists;
-/// the parameters are drawn independently
-#[derive(Clone, Debug, Deserialize)]
+/// The stop model's prior. Placeholder defaults with wide spreads until the offline fit exists.
+/// The parameters are drawn independently, and the race seed clamps `lambda`, `kappa` and
+/// `delta` at 0 or more: a rival never avoids the better stop, an undercut or a repair
+#[derive(Debug, Deserialize)]
 pub struct StopModelPrior {
     pub mean: StopModelParams,
     /// For `lambda`, `phi`, `kappa`, `delta` and `bias`, in that order
@@ -128,7 +137,12 @@ impl ShippedPriors {
         self.class(class).pace.for_compound(compound)
     }
 
-    /// The wear prior for `compound` in `class`, or the generic class's
+    /// The tyre-age slope prior for `compound` in `class`, or the generic class's
+    pub fn age_slope_curve(&self, class: &str, compound: &Compound) -> &WetnessPriorCurve {
+        self.class(class).age_slope.for_compound(compound)
+    }
+
+    /// The log wear prior for `compound` in `class`, or the generic class's
     pub fn wear_curve(&self, class: &str, compound: &Compound) -> &WetnessPriorCurve {
         self.class(class).wear.for_compound(compound)
     }
@@ -157,6 +171,13 @@ impl CompoundCurves {
 mod tests {
     use super::*;
 
+    /// The generic class and every class entry
+    fn all_classes(p: &ShippedPriors) -> Vec<(&str, &ClassPriors)> {
+        let mut all = vec![("generic", &p.generic)];
+        all.extend(p.classes.iter().map(|(k, c)| (k.as_str(), c)));
+        all
+    }
+
     #[test]
     fn shipped_priors_extrapolate_wet_vs_slick_and_handle_unknown_compounds() {
         let p = ShippedPriors::shipped();
@@ -178,6 +199,37 @@ mod tests {
         // Unknown localized dry compound maps to generic dry slick curve with finite positive SDs
         assert!(unk_curve.sd.iter().all(|&s| s.is_finite() && s > 0.0));
         assert!(unk_curve.mean[3] > unk_curve.mean[0]);
+    }
+
+    #[test]
+    fn wet_vs_slick_ordering_holds_by_two_combined_sds() {
+        let p = ShippedPriors::shipped();
+        for (name, class) in all_classes(p) {
+            let (slick, wet) = (&class.pace.dry_slick, &class.pace.wet);
+            let z = |i: usize| {
+                (wet.mean[i] - slick.mean[i]) / (wet.sd[i].powi(2) + slick.sd[i].powi(2)).sqrt()
+            };
+            // Slicks faster on a dry track, Wets faster from 0.4 (steps 3..) up
+            assert!(z(0) >= 2.0, "{name}: step 0 z = {}", z(0));
+            for i in 3..6 {
+                assert!(z(i) <= -2.0, "{name}: step {i} z = {}", z(i));
+            }
+        }
+    }
+
+    #[test]
+    fn every_curve_sd_is_finite_and_positive() {
+        let p = ShippedPriors::shipped();
+        for (name, class) in all_classes(p) {
+            for curves in [&class.pace, &class.age_slope, &class.wear] {
+                for curve in [&curves.dry_slick, &curves.wet] {
+                    assert!(
+                        curve.sd.iter().all(|&s| s.is_finite() && s > 0.0),
+                        "{name}: {curve:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
