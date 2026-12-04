@@ -3,8 +3,6 @@
 //! back as server-sent events; the tools run here, and their results go back with the round's
 //! signed `turn_state`, which keeps the rest of the turn on the same engineer.
 
-#![cfg_attr(not(test), allow(dead_code))] // wired into the engineer by the v2 answer path, still to be built
-
 use super::{
     prompt::{AnswerPrompts, AnswerTools, ToolDef},
     transcript::TranscriptEntry,

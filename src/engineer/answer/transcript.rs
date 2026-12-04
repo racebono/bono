@@ -1,7 +1,8 @@
 //! What was said on the radio in the turns before, kept by desktop rather than by a provider:
 //! Easy and Hard can be different providers from one turn to the next, so each turn sends them
 //! this instead of a provider's message array. It has only what was spoken, never old snapshots or
-//! tool results.
+//! tool results. Notes for the next turn (unheard answers, pit changes whose turn was lost) go
+//! with its question, as v1's do (see `Engineer::unheard`).
 
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -9,6 +10,7 @@ use std::collections::VecDeque;
 /// How many exchanges [`SpokenTranscript::for_answer`] keeps (the design's 6–10)
 pub const ANSWER_EXCHANGES: usize = 8;
 /// How many exchanges [`SpokenTranscript::for_orchestrator`] is asked for (the design's 3–5)
+#[allow(dead_code)] // the website picks the Orchestrator's own
 pub const ORCHESTRATOR_EXCHANGES: usize = 4;
 
 /// Who said it
@@ -36,7 +38,7 @@ enum Said {
     ProactiveCall(String),
 }
 
-/// The last exchanges and proactive calls said on the radio, and the notes for the next turn.
+/// The last exchanges and proactive calls said on the radio.
 ///
 /// A proactive call counts like an exchange against the limit, so the transcript stays bounded
 /// even when the pilot says nothing for a long time; calls stay in order between the exchanges and
@@ -44,9 +46,6 @@ enum Said {
 pub struct SpokenTranscript {
     max_exchanges: usize,
     said: VecDeque<Said>,
-    /// Unheard answers, pit changes whose turn was dropped and scheduled requests that fired,
-    /// told with the next turn
-    notes: Vec<String>,
 }
 
 impl SpokenTranscript {
@@ -56,7 +55,6 @@ impl SpokenTranscript {
         Self {
             max_exchanges,
             said: VecDeque::new(),
-            notes: Vec::new(),
         }
     }
 
@@ -78,16 +76,6 @@ impl SpokenTranscript {
         }
     }
 
-    /// Adds a note to tell with the next turn.
-    pub fn push_note(&mut self, note: String) {
-        self.notes.push(note);
-    }
-
-    /// The notes to tell with this turn, which aren't told again.
-    pub fn take_notes(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.notes)
-    }
-
     /// Everything kept, oldest first, for Easy and Hard.
     pub fn for_answer(&self) -> Vec<TranscriptEntry> {
         entries(self.said.iter())
@@ -96,6 +84,7 @@ impl SpokenTranscript {
     /// The last `max_exchanges` exchanges and the proactive calls among and after them, oldest
     /// first, for the Orchestrator (see [`ORCHESTRATOR_EXCHANGES`]). Everything kept if there are
     /// fewer exchanges.
+    #[cfg_attr(not(test), allow(dead_code))] // the website picks the Orchestrator's own
     pub fn for_orchestrator(&self, max_exchanges: usize) -> Vec<TranscriptEntry> {
         let start = self
             .said
@@ -108,10 +97,9 @@ impl SpokenTranscript {
         entries(self.said.range(start..))
     }
 
-    /// Forgets everything kept and every note, for a new session, weekend or a manual reset.
+    /// Forgets everything kept, for a new session, weekend or a manual reset.
     pub fn clear(&mut self) {
         self.said.clear();
-        self.notes.clear();
     }
 }
 
@@ -195,16 +183,14 @@ mod tests {
     }
 
     #[test]
-    fn clear_resets_history_and_notes() {
+    fn clear_resets_history() {
         let mut transcript = SpokenTranscript::new(8);
         transcript.push_exchange("Gap behind?".into(), "Ruiz is 1.4 seconds behind.".into());
         transcript.push_proactive_call("FCY, box this lap.".into());
-        transcript.push_note("The pilot didn't hear: box this lap.".into());
 
         transcript.clear();
 
         assert!(transcript.for_answer().is_empty());
         assert!(transcript.for_orchestrator(4).is_empty());
-        assert!(transcript.take_notes().is_empty());
     }
 }

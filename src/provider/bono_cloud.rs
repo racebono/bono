@@ -662,12 +662,53 @@ fn no_lease_allowed(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A conversation with Bono Cloud, as `account`.
-pub struct Conversation {
-    inner: claude::Conversation,
+/// A conversation's [`Lease`], kept warm while it follows a game session (see
+/// [`Self::set_game`]), and ended once it's let go of.
+pub struct HeldLease {
     lease: Lease,
     /// Keeps the website warm while the engineer follows a game session
     keep_warm: Option<tokio::task::AbortHandle>,
+}
+
+impl HeldLease {
+    /// A lease for `account`'s requests (see [`Lease::new`]).
+    pub fn new(account: Account, client: reqwest::Client) -> Self {
+        Self {
+            lease: Lease::new(account, client),
+            keep_warm: None,
+        }
+    }
+
+    #[inline]
+    pub fn lease(&self) -> &Lease {
+        &self.lease
+    }
+
+    /// The game session the requests are for now (see [`Lease::set_game`]): the website is kept
+    /// warm from the first one on.
+    pub fn set_game(&mut self, game: &GameSession) {
+        self.lease.set_game(game.clone());
+        if self.keep_warm.is_none()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
+        }
+    }
+}
+
+impl Drop for HeldLease {
+    fn drop(&mut self) {
+        if let Some(keep_warm) = self.keep_warm.take() {
+            keep_warm.abort();
+        }
+        self.lease.end();
+    }
+}
+
+/// A conversation with Bono Cloud, as `account`.
+pub struct Conversation {
+    inner: claude::Conversation,
+    lease: HeldLease,
 }
 
 impl Conversation {
@@ -678,7 +719,7 @@ impl Conversation {
         client: reqwest::Client,
     ) -> anyhow::Result<Self> {
         let account = signed_in(account)?;
-        let lease = Lease::new(account.clone(), client.clone());
+        let lease = HeldLease::new(account.clone(), client.clone());
         // The rest is Claude's defaults: none of it is the pilot's to change
         let mut builder = claude::ConversationBuilder::from_config(&ClaudeConfig::default());
         builder
@@ -693,8 +734,8 @@ impl Conversation {
                 target: 0.5,
             })
             .base_url(base_url(account))
-            .bearer_source(Arc::new(lease.clone()))
-            .lease_source(Arc::new(lease.clone()))
+            .bearer_source(Arc::new(lease.lease().clone()))
+            .lease_source(Arc::new(lease.lease().clone()))
             .server_settings()
             .request_ids()
             .system(system)
@@ -702,7 +743,6 @@ impl Conversation {
         Ok(Self {
             inner: builder.build(client)?,
             lease,
-            keep_warm: None,
         })
     }
 }
@@ -723,7 +763,7 @@ impl Model for Conversation {
     /// Also ends the lease: the next request starts another.
     fn reset(&mut self) {
         self.inner.reset();
-        self.lease.end();
+        self.lease.lease().end();
     }
 
     #[inline]
@@ -736,16 +776,11 @@ impl Model for Conversation {
     }
 
     fn set_game_session(&mut self, game: &GameSession) {
-        self.lease.set_game(game.clone());
-        if self.keep_warm.is_none()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
-        }
+        self.lease.set_game(game);
     }
 
     fn lease(&self) -> Option<Lease> {
-        Some(self.lease.clone())
+        Some(self.lease.lease().clone())
     }
 
     fn set_tool_result_note(&mut self, note: Option<Arc<str>>) {
@@ -754,15 +789,6 @@ impl Model for Conversation {
 
     fn set_steer(&mut self, steer: Option<Steer>) {
         self.inner.set_steer(steer);
-    }
-}
-
-impl Drop for Conversation {
-    fn drop(&mut self) {
-        if let Some(keep_warm) = self.keep_warm.take() {
-            keep_warm.abort();
-        }
-        self.lease.end();
     }
 }
 

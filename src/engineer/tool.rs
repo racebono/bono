@@ -345,6 +345,24 @@ impl Engineer {
         )
     }
 
+    /// The telemetry snapshot Bono Cloud's answer path sends with a turn, between its
+    /// untrusted-telemetry markers: `quick`, then what the pit menu (in games the engineer can
+    /// change it in) is set to and can take, every turn, as nothing is kept from one to the next.
+    /// With what the answer's prompt says of the situation, from the same read.
+    pub async fn answer_snapshot(
+        &self,
+        pit: Option<&PitMenu>,
+    ) -> anyhow::Result<(String, SituationHeader)> {
+        let (quick, situation) = self.quick_and_situation().await.map_err(busy_retry)?;
+        let pit = pit.map_or(String::new(), |pit| {
+            format!("\n{}\n{}", pit::current_text(pit), pit::options_text(pit))
+        });
+        let snapshot = format!(
+            "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{quick}{pit}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
+        );
+        Ok((snapshot, situation))
+    }
+
     /// The names of the player's setup's settings now, sorted.
     async fn setup_names(&self) -> anyhow::Result<Vec<String>> {
         let conn = self.inner.db.get().await?;
@@ -3309,7 +3327,6 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
 
 /// What the answer's prompt says of the situation, as `quick` read it
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))] // read by the v2 answer path, still to be built
 pub struct SituationHeader {
     pub session_type: String,
     pub phase: String,

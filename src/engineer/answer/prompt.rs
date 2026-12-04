@@ -1,8 +1,6 @@
 //! The prompts and tools desktop sends Bono Cloud for a turn: the Orchestrator's routing rules,
 //! and Easy's and Hard's instructions and tools (`ENGINEER_V2_ANSWER_PATH.md`).
 
-#![cfg_attr(not(test), allow(dead_code))] // read by the v2 answer path's client, still to be built
-
 use crate::engineer::{
     self, pit::PitTool, schedule::tool::ScheduleTool, tool::Engineer as EngineerTool,
 };
