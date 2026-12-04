@@ -55,9 +55,7 @@ pub struct WeatherNow {
     /// On the track now, where every scenario starts
     pub state: WeatherState,
     /// With `model`, what the strategy search's rollouts `advance` with
-    #[cfg_attr(not(test), allow(dead_code))] // read by the strategy search, still to be built
     pub forecast: Forecast,
-    #[cfg_attr(not(test), allow(dead_code))] // read by the strategy search, still to be built
     pub model: Arc<Fitted>,
     /// The scores of the latest rain or wetness change
     pub surprise: Option<Surprise>,

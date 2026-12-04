@@ -27,6 +27,8 @@ use std::{
     sync::mpsc::{self, RecvTimeoutError},
 };
 
+mod feed;
+
 /// How often the thread looks for new rows
 const TICK: Duration = Duration::from_millis(100);
 /// How often the thread publishes its progress for the scheduled requests
@@ -232,6 +234,15 @@ CREATE TABLE setup_changes (
     new_value TEXT,
     source TEXT, session_time_s REAL
 );
+CREATE TABLE strategy_now (
+    kind TEXT, rank INTEGER, subject TEXT, vehicle_id INTEGER, summary TEXT, at_s REAL,
+    use_per_lap REAL, use_unit TEXT, laps_to_floor REAL, residual_s REAL, damage_s REAL,
+    lane_loss_s REAL, lap_s REAL, lap_sd_s REAL,
+    position REAL, position_p10 REAL, position_p90 REAL, time_s REAL, dry_pct REAL,
+    lead_position REAL, lead_position_err REAL, lead_s REAL, lead_err_s REAL, held_for INTEGER,
+    stop_lap INTEGER, stop_lap_p10 INTEGER, stop_lap_p90 INTEGER, stop_pct REAL,
+    stop_compound TEXT, surprise_pct REAL
+);
 ";
 
 const STREAM_TABLES: [&str; 5] = [
@@ -241,7 +252,7 @@ const STREAM_TABLES: [&str; 5] = [
     "corner_passes",
     "corner_pass_wheels",
 ];
-const NOW_TABLES: [&str; 13] = [
+const NOW_TABLES: [&str; 14] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -255,6 +266,7 @@ const NOW_TABLES: [&str; 13] = [
     "earlier_laps",
     "setup_now",
     "setup_changes",
+    "strategy_now",
 ];
 
 type Columns = Vec<(&'static str, Value)>;
@@ -488,10 +500,16 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
         if data.is_none() {
             match open(&shared.path) {
                 Ok(conn) => {
+                    let feed = shared.strategy.as_ref().and_then(|_| {
+                        feed::Feed::new(&conn)
+                            .inspect_err(|e| log::warn!("The strategy engine won't be fed: {e}"))
+                            .ok()
+                    });
                     data = Some(Data {
                         conn,
                         stream: Stream::default(),
                         watch: Watch::default(),
+                        feed,
                     });
                 }
                 Err(e) => {
@@ -561,6 +579,7 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                     }
                 }
                 data.follow_progress(shared);
+                data.feed_strategy(shared);
             }
         }
     }
@@ -600,6 +619,8 @@ struct Data {
     conn: Connection,
     stream: Stream,
     watch: Watch,
+    /// Feeds the strategy engine, when the tool runs one
+    feed: Option<feed::Feed>,
 }
 
 /// What the progress snapshots are worked out from, from one to the next.
@@ -625,6 +646,14 @@ struct Watch {
 }
 
 impl Data {
+    /// Sends the strategy engine what's new, on the thread's tick (see [`feed`])
+    fn feed_strategy(&mut self, shared: &Shared) {
+        let (Some(feed), Some(handle)) = (&mut self.feed, &shared.strategy) else {
+            return;
+        };
+        feed.tick(&self.conn, &mut self.stream, shared, handle);
+    }
+
     fn catch_up(&mut self, shared: &Shared) {
         let started = Instant::now();
         loop {
@@ -764,6 +793,7 @@ impl Data {
             conn,
             stream,
             watch,
+            ..
         } = self;
         // Once for every condition. What it couldn't write (no player's car yet, say) is missing
         // from the snapshot too.
@@ -3209,6 +3239,8 @@ pub(super) struct Stream {
     /// The last refresh wrote the tables of how things are now: without a player's car in the epoch
     /// yet (or failing to read it), they're empty, and a condition on them says nothing
     pub now_written: bool,
+    /// When the tables of how things are now were last refreshed, written or not
+    pub refreshed_at: Option<Instant>,
     pub session_start: i64,
     /// The recording's epoch the tables are about: its rows are the session's, whatever the clock
     pub epoch: Epoch,
@@ -4594,6 +4626,7 @@ impl Stream {
         // Written once the refresh has written them, whatever else it couldn't
         self.now_written = false;
         let refreshed = self.write_refresh(conn, shared);
+        self.refreshed_at = Some(Instant::now());
         if refreshed.is_err() {
             self.now_written = false;
             for table in NOW_TABLES {
@@ -4644,6 +4677,11 @@ impl Stream {
         }
         if let Err(e) = self.write_weather(conn) {
             problems.push(format!("weather_now: {e}"));
+        }
+        if let Some(strategy) = &shared.strategy
+            && let Err(e) = feed::write_strategy_now(conn, strategy)
+        {
+            problems.push(format!("strategy_now: {e}"));
         }
         if let Err(e) = tx.commit() {
             self.forget_stints();
@@ -10278,6 +10316,88 @@ mod tests {
         Engineer::with_weather(pool(dir), None)
     }
 
+    /// Polls `read` until it gives something, for up to a minute
+    async fn eventually<T>(read: impl Fn() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(found) = read() {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "nothing came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_strategy_engine_follows_the_race_into_strategy_now() {
+        use crate::engineer::strategy::{
+            Move, WakeEvent,
+            search::{CustomPlan, SearchConfig},
+            worker,
+        };
+        let (dir, engineer) = race();
+        drop(engineer);
+        let config = SearchConfig {
+            batch_size: 4,
+            max_races: 64,
+            max_query_races: 16,
+            ..SearchConfig::default()
+        };
+        let engineer = Engineer::start(pool(&dir), true, None, Some(worker::spawn(None, config)));
+
+        // Fitted from the race's laps, and searched from its root
+        let calibration = eventually(|| engineer.calibration()).await;
+        assert!(!calibration.pace.is_empty(), "{calibration:?}");
+        let strategy = eventually(|| engineer.strategy()).await;
+        assert!(
+            (strategy.plans.iter()).any(|plan| plan.r#move == Move::StayOut),
+            "{:?}",
+            strategy.plans
+        );
+        // And answers a plan of the analyst's on the same races
+        let scored = engineer
+            .score_custom_plan(CustomPlan::Move(Move::StayOut))
+            .await
+            .unwrap();
+        assert_eq!(scored.plan, CustomPlan::Move(Move::StayOut));
+
+        // A flat on our newest row wakes it, and staying out is no longer a move
+        edit_recording(
+            &dir,
+            "UPDATE telemetry_wheel SET tire_flat = 1 WHERE wheel = 0 AND telemetry_id = \
+             (SELECT MAX(id) FROM telemetry WHERE vehicle_id = 1)",
+        );
+        let damaged = eventually(|| {
+            (engineer.strategy()).filter(|strategy| strategy.wake_event == WakeEvent::Damage)
+        })
+        .await;
+        assert!(!damaged.plans.is_empty());
+        assert!(
+            (damaged.plans.iter()).all(|plan| plan.r#move != Move::StayOut),
+            "{:?}",
+            damaged.plans
+        );
+
+        // Mirrored for the model, a row each with its summary
+        let kinds = query(
+            &engineer,
+            "SELECT kind, COUNT(*), MIN(summary IS NOT NULL AND summary <> '') FROM strategy_now \
+             WHERE kind IN ('calibration', 'search') GROUP BY kind ORDER BY kind",
+        )
+        .await;
+        assert_eq!(
+            kinds,
+            [[r#""calibration""#, "1", "1"], [r#""search""#, "1", "1"]]
+        );
+        let plans = query(
+            &engineer,
+            "SELECT COUNT(*) FROM strategy_now WHERE kind = 'plan' AND rank IS NOT NULL \
+             AND summary NOT LIKE '%stay out%'",
+        )
+        .await;
+        assert_eq!(plans, [[damaged.plans.len().to_string()]]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn weather_now_tracks_a_changing_race() {
         use crate::engineer::weather::{history::shipped_fitted, rain::level_of};
@@ -15242,6 +15362,7 @@ mod tests {
             weather: Mutex::new(None),
             follows_weather: false,
             learning: None,
+            strategy: None,
         }
     }
 
@@ -15254,6 +15375,7 @@ mod tests {
             conn: open(&shared.path).unwrap(),
             stream: Stream::default(),
             watch: Watch::default(),
+            feed: None,
         };
         data.sync(&shared).unwrap();
         data.follow_progress(&shared);
