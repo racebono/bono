@@ -328,6 +328,10 @@ impl Spotter {
                 .as_ref()
                 .and_then(|running| running.calls.try_recv().ok())
             {
+                // The race analyst is told what the spotter said, so it doesn't say it again
+                if let Heard::Call(call) = &heard {
+                    engineer.notify_spotter_call(call.words(arrstr!("en")));
+                }
                 self.heard(heard, Instant::now());
             }
             self.warm(rt, config, synth, lang);

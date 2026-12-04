@@ -116,7 +116,6 @@ pub struct Entitlement {
     /// The race analyst's access and allowance, from websites that offer it. One that can't be
     /// read is none (no access), and leaves the rest readable.
     #[serde(default, deserialize_with = "analyst_or_none")]
-    #[cfg_attr(not(test), allow(dead_code))] // read when the analyst starts, still to be built
     pub analyst: Option<AnalystEntitlement>,
 }
 
@@ -133,10 +132,10 @@ where
 /// apart from the conversation's.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(not(test), allow(dead_code))] // read when the analyst starts, still to be built
 pub struct AnalystEntitlement {
     pub enabled: bool,
     #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))] // shown with the allowance, still to be built
     pub week: Option<Week>,
 }
 
@@ -339,6 +338,11 @@ impl Lease {
     /// The client the lease's requests go through
     pub fn client(&self) -> &reqwest::Client {
         &self.0.client
+    }
+
+    /// Whether `other` is this lease (a clone of it), not just one for the same account
+    pub fn same(&self, other: &Lease) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// The game session the requests are for now: another one ends the lease, and the next

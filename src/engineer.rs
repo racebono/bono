@@ -35,6 +35,10 @@ use std::{
     time::{Duration, Instant},
 };
 use acknowledgement::Acknowledgement;
+use analyst::{
+    brief::BriefStore,
+    session::{Race, RaceAnalyst},
+};
 use timeline::Timeline;
 use tokio::{
     runtime::Handle,
@@ -180,6 +184,8 @@ pub struct Engineer {
     announced_model: Option<ModelConfig>,
     /// Where the weather model learns from LMU's finished sessions; none: it doesn't
     learning: Option<Learning>,
+    /// The race analyst, for LMU races
+    analyst: RaceAnalyst,
     /// The schedule's clock, when a test sets it: it stands still, and the test moves it on
     #[cfg(test)]
     clock: Option<Instant>,
@@ -692,6 +698,7 @@ struct SessionState {
 impl Engineer {
     pub fn new(client: reqwest::Client, account: Option<Account>) -> Self {
         Self {
+            analyst: RaceAnalyst::new(client.clone()),
             client,
             account,
             chat: Vec::new(),
@@ -1177,6 +1184,45 @@ impl Engineer {
             ));
         }
         self.sync_conditions();
+    }
+
+    /// Has the race analyst follow the race: it starts and stops its worker, and tells it about
+    /// the race at each new progress snapshot. Nothing here waits: what it reads is in memory,
+    /// and what it asks of the website or the recording runs on the runtime.
+    fn follow_race(&mut self, rt: &Handle, sim: Option<&Sim>, config: &Config) {
+        let lang = self.language(config);
+        let config_now = config.get();
+        // The conversation's lease, while it's the signed-in account's and its model is the one
+        // picked (another one's lease is ended: see `update`)
+        let lease = (self.session.as_ref())
+            .filter(|s| s.user.is_some() && self.signed_in_as(s) && s.model == config_now.model)
+            .and_then(|s| s.lease.as_ref());
+        let race = Race {
+            enabled: *config_now.race_analyst(),
+            account: self.account.as_ref(),
+            tool: self.tool.as_ref(),
+            progress: self.progress.as_ref(),
+            pit: sim.and_then(|sim| sim.pit()),
+            lease,
+            lang,
+        };
+        self.analyst.update(rt, race);
+    }
+
+    /// Whether the signed-in account may use the race analyst, as last asked
+    pub fn analyst_entitled(&self) -> bool {
+        self.analyst.entitled()
+    }
+
+    /// The race analyst's brief, while it runs, for the answer path
+    #[cfg_attr(not(test), allow(dead_code))] // read by the answer path, still to be built
+    pub fn brief_store(&self) -> Option<BriefStore> {
+        self.analyst.brief_store()
+    }
+
+    /// The spotter just said `text` (in English): the race analyst doesn't repeat it
+    pub fn notify_spotter_call(&self, text: String) {
+        self.analyst.spotter_called(text);
     }
 
     /// Applies a finished turn's changes to the requests, at the newest progress. Those that
@@ -1953,6 +1999,7 @@ impl Engineer {
 
         // Before a turn's changes are applied, at the newest progress
         self.follow_progress();
+        self.follow_race(rt, sim.as_deref(), config);
 
         if let Some(turn) = &mut self.turn {
             turn.write_into(&mut self.chat);
@@ -2485,15 +2532,16 @@ impl Engineer {
 
         self.stop();
         self.schedule.clear();
+        let (analyst_lease, analyst_released) = self.analyst.quit();
         let session = self.session.take();
         let tool = self.tool.take();
         let aborted = std::mem::take(&mut self.aborted);
         rt.spawn(async move {
-            if let Some(lease) = session.as_ref().and_then(|s| s.lease.as_ref())
-                && tokio::time::timeout(WAIT, lease.end_and_wait())
-                    .await
-                    .is_err()
-            {
+            let leases = (session.as_ref().and_then(|s| s.lease.as_ref()))
+                .into_iter()
+                .chain(&analyst_lease);
+            let ended = futures::future::join_all(leases.map(Lease::end_and_wait));
+            if tokio::time::timeout(WAIT, ended).await.is_err() {
                 log::warn!("Gave up ending the Cloud session lease: it expires on its own");
             }
             // Closing the final pool reference joins SQLite workers, including an interrupted
@@ -2503,6 +2551,13 @@ impl Engineer {
                 task.ended().await;
             }
             let _ = tokio::task::spawn_blocking(move || drop((session, tool))).await;
+            // The race analyst's worker may hold the recording's last reference a little longer,
+            // as it clears its brief
+            if let Some(released) = analyst_released
+                && tokio::time::timeout(WAIT, released).await.is_err()
+            {
+                log::warn!("Gave up waiting for the race analyst to let go of the recording");
+            }
         })
     }
 }

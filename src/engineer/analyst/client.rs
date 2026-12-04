@@ -96,7 +96,11 @@ pub enum AnalystError {
     NotEntitled,
     /// No allowance left (`429`): no more wakes this session. `retry_after_s` is the website's
     /// `Retry-After`, in seconds, if it sent one
-    AllowanceExhausted { retry_after_s: Option<u64> },
+    AllowanceExhausted {
+        // For waking again at the reset, still to be built
+        #[cfg_attr(not(test), allow(dead_code))]
+        retry_after_s: Option<u64>,
+    },
     /// The answer couldn't be read, including a brief with an `invalidate_when` tag the desktop
     /// doesn't know (see [`InvalidateTag`](super::brief::InvalidateTag)). Treated like a brief that
     /// fails validation: the previous brief is kept and wakes go on.

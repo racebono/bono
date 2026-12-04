@@ -11,7 +11,9 @@ use bono_i18n::t;
 pub struct EngineerTopbar;
 
 impl EngineerTopbar {
-    pub fn update(&mut self, ui: &mut egui::Ui, config: &mut Config) {
+    /// `analyst_entitled`: whether the signed-in account may use the race analyst, which shows its
+    /// toggle
+    pub fn update(&mut self, ui: &mut egui::Ui, config: &mut Config, analyst_entitled: bool) {
         config.maybe_update(|raw| {
             let mut spoken = vec![(None, t!("engineer.pilots_language").to_owned())];
             spoken.extend(
@@ -74,5 +76,14 @@ impl EngineerTopbar {
                     .changed()
             })
         });
+        if analyst_entitled {
+            config.maybe_update(|raw| {
+                raw.race_analyst.edit(*raw.race_analyst(), |on| {
+                    ui.checkbox(on, t!("engineer.race_analyst"))
+                        .on_hover_text(t!("engineer.race_analyst_hover"))
+                        .changed()
+                })
+            });
+        }
     }
 }

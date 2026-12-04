@@ -115,6 +115,7 @@ pub struct AnalystTick {
 
 enum Msg {
     Tick(Box<AnalystTick>),
+    #[cfg_attr(not(test), allow(dead_code))] // sent once the answer path flags remarks
     PilotRemark(PilotRemark),
     SpotterCall(SpotterNote),
     Shutdown,
@@ -135,6 +136,7 @@ impl AnalystWorkerHandle {
 
     /// The answer path flagged this remark of the pilot's as bearing on strategy: it wakes the
     /// analyst at the next tick
+    #[cfg_attr(not(test), allow(dead_code))] // called by the answer path, still to be built
     pub fn notify_pilot_remark(&self, remark: PilotRemark) {
         let _ = self.tx.send(Msg::PilotRemark(remark));
     }

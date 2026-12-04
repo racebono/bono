@@ -213,7 +213,6 @@ impl Engineer {
 
     /// The live weather, for the strategy search and proactive calls: none until the water is
     /// followed
-    #[cfg_attr(not(test), allow(dead_code))] // read by the strategy search, still to be built
     pub fn weather(&self) -> Option<WeatherNow> {
         lock(&self.inner.shared.weather).clone()
     }
@@ -232,6 +231,11 @@ impl Engineer {
     /// The recording it reads.
     pub fn path(&self) -> &Path {
         &self.inner.shared.path
+    }
+
+    /// The recording's pool, which it reads with.
+    pub fn pool(&self) -> &Pool {
+        &self.inner.db
     }
 
     /// Whether it's the same tool, not just one for the same recording.
@@ -427,21 +431,30 @@ impl Engineer {
     }
 
     /// Mirrors the analyst's brief into the derived table `brief_now`, or empties it (`None`)
-    #[cfg_attr(not(test), allow(dead_code))]
-    // used by the analyst worker, still to be built
     pub async fn set_brief(&self, row: Option<BriefRow>) -> anyhow::Result<()> {
         self.ask(derived::Job::SetBrief(row)).await.map(|_| ())
     }
 
     /// The analyst's `sql`: one query that only reads the derived tables, none of the recording's,
     /// under `sql`'s time, row (`limit`, at most 200) and size limits
-    #[cfg_attr(not(test), allow(dead_code))]
-    // used by the analyst worker, still to be built
     pub async fn analyst_sql(&self, query: String, limit: usize) -> anyhow::Result<String> {
         self.ask(derived::Job::AnalystSql { query, limit })
             .await
             .and_then(derived::Answer::text)
             .map_err(busy_retry)
+    }
+
+    /// The race for the analyst's digest, from the derived tables of how things are now
+    pub async fn analyst_race(&self) -> anyhow::Result<AnalystRace> {
+        self.ask(derived::Job::AnalystRace)
+            .await
+            .and_then(derived::Answer::analyst_race)
+            .map_err(busy_retry)
+    }
+
+    /// `quick`'s text, as the model's tool gives it
+    pub async fn quick_text(&self) -> anyhow::Result<String> {
+        self.run(EngineerInput::command(Command::Quick)).await
     }
 
     async fn run(&self, input: EngineerInput) -> anyhow::Result<String> {
@@ -634,7 +647,7 @@ macro_rules! say {
 
 mod derived;
 mod progress;
-pub use derived::BriefRow;
+pub use derived::{AnalystRace, BriefRow};
 pub use progress::*;
 
 // --------------------------------------------------------------------------- rows

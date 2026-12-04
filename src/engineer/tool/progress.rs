@@ -49,6 +49,32 @@ pub struct Progress {
     /// The conditions checked for this snapshot: the others weren't reached within the tick's
     /// budget, and their result in `conditions` is an older one
     pub checked: BTreeSet<ConditionId>,
+    /// The player's race now, for the race analyst's wake gate: none outside races, and while the
+    /// tables of how things are now aren't written (see `derived::race_now`)
+    pub race: Option<RaceNow>,
+}
+
+/// The player's race as the race analyst's wake gate reads it, from `race_state`, `cars_now` and
+/// `wheels_now`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RaceNow {
+    pub session_time_s: f64,
+    /// The player's lap
+    pub lap: u32,
+    /// The session's phase (`green`, `full_course_yellow`, ...), if the simulator reports it
+    pub phase: Option<String>,
+    pub under_fcy: bool,
+    /// The most damaged mechanical part (0-1)
+    pub max_damage: f64,
+    pub parts_detached: bool,
+    /// A tyre flat or a wheel detached
+    pub tire_flat_or_detached: bool,
+    pub engine_overheating: bool,
+    pub penalties: u32,
+    pub track_limit_points_left: Option<u32>,
+    /// The pit window is open
+    pub in_pit_window: bool,
+    pub pit_stops: u32,
 }
 
 /// The furthest the session clock can step back without the recorder starting a new epoch (see
