@@ -447,7 +447,7 @@ pub(super) enum Job {
         query: String,
         limit: Option<usize>,
     },
-    /// The analyst's `sql`: of the derived tables only (see [`authorize_derived_only`])
+    /// The analyst's `sql`: of the derived tables only (see [`Data::analyst_sql`])
     #[cfg_attr(not(test), allow(dead_code))]
     AnalystSql {
         query: String,
@@ -551,6 +551,11 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                 return;
             }
         };
+        // A connection the recording couldn't be attached to again (see `Data::analyst_sql`) is
+        // opened anew, as one that failed to open is
+        if data.as_ref().is_some_and(|data| data.detached) {
+            data = None;
+        }
         if data.is_none() {
             match open(&shared.path) {
                 Ok(conn) => {
@@ -558,6 +563,7 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                         conn,
                         stream: Stream::default(),
                         watch: Watch::default(),
+                        detached: false,
                     });
                 }
                 Err(e) => {
@@ -576,8 +582,11 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
         };
         match request {
             // Nobody waits for its answer anymore (a dropped turn's lookup): the jobs after it don't
-            // wait for it either
-            Some(request) if request.reply.is_closed() => {
+            // wait for it either. A brief is mirrored all the same: the wake that published it may
+            // have been dropped since, and `brief_now` would otherwise keep the one before.
+            Some(request)
+                if request.reply.is_closed() && !matches!(request.job, Job::SetBrief(_)) =>
+            {
                 log::debug!("The engineer's data thread skipped a job nobody waits for");
             }
             Some(request) => {
@@ -589,16 +598,11 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                 };
                 let result = match request.job {
                     Job::Sql { query, limit } => {
-                        (data.sql(shared, &query, limit, authorize, abandoned)).map(Answer::Text)
+                        (data.sql(shared, &query, limit, abandoned)).map(Answer::Text)
                     }
-                    Job::AnalystSql { query, limit } => (data.sql(
-                        shared,
-                        &query,
-                        Some(limit),
-                        authorize_derived_only,
-                        abandoned,
-                    ))
-                    .map(Answer::Text),
+                    Job::AnalystSql { query, limit } => {
+                        (data.analyst_sql(shared, &query, limit, abandoned)).map(Answer::Text)
+                    }
                     Job::SetBrief(row) => (set_brief(&data.conn, row))
                         .map(|()| Answer::Text(String::new()))
                         .map_err(anyhow::Error::new),
@@ -668,15 +672,24 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     // The writer can briefly hold the database (a checkpoint, clearing it): wait for it
     conn.busy_timeout(Duration::from_secs(1))?;
     conn.set_prepared_statement_cache_capacity(64);
-    conn.execute("ATTACH DATABASE ?1 AS recording", [file_uri(path)])?;
+    attach(&conn, path)?;
     conn.execute_batch(TABLES)?;
     Ok(conn)
+}
+
+/// Attaches the recording at `path` under the derived tables, as `recording`, read-only
+fn attach(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
+    conn.execute("ATTACH DATABASE ?1 AS recording", [file_uri(path)])?;
+    Ok(())
 }
 
 struct Data {
     conn: Connection,
     stream: Stream,
     watch: Watch,
+    /// The recording couldn't be attached again after the analyst's query: the thread opens a
+    /// new connection
+    detached: bool,
 }
 
 /// What the progress snapshots are worked out from, from one to the next.
@@ -725,14 +738,12 @@ impl Data {
         }
     }
 
-    /// Runs the model's `query` with what `authorize` lets it do, stopped early once `abandoned`
-    /// says nobody waits for its answer.
+    /// Runs the model's `query`, stopped early once `abandoned` says nobody waits for its answer.
     fn sql(
         &mut self,
         shared: &Shared,
         query: &str,
         limit: Option<usize>,
-        authorize: Authorizer,
         abandoned: impl Fn() -> bool + Send + 'static,
     ) -> anyhow::Result<String> {
         let query = read_only(query)?;
@@ -750,10 +761,57 @@ impl Data {
         if active_epoch(conn)?.id != self.stream.epoch.id {
             bail!("the recording moved on to another session: just retry");
         }
-        let result = guarded(conn, authorize, || {
-            run_query(conn, &self.stream, query, limit, note.as_deref(), abandoned)
+        let header = recording_header(conn, &self.stream);
+        let result = guarded(conn, || {
+            run_query(conn, &header, query, limit, note.as_deref(), abandoned)
         });
         drop(snapshot);
+        result
+    }
+
+    /// Runs the analyst's `query` on the derived tables alone (`ENGINEER_V2_ANALYST.md`: no raw
+    /// telemetry), as `sql` runs the model's but without `PRAGMA`. The recording is detached while
+    /// it runs, so no statement can read it, however it's written; [`authorize`] still keeps it to
+    /// reading, and from attaching the recording again.
+    fn analyst_sql(
+        &mut self,
+        shared: &Shared,
+        query: &str,
+        limit: usize,
+        abandoned: impl Fn() -> bool + Send + 'static,
+    ) -> anyhow::Result<String> {
+        let query = match read_only(query) {
+            Ok(query)
+                if !without_leading_comments(query)
+                    .to_lowercase()
+                    .starts_with("pragma") =>
+            {
+                query
+            }
+            _ => bail!("only SELECT / WITH queries are allowed"),
+        };
+        self.catch_up(shared);
+        let note = match self.stream.refresh_now(&self.conn, shared) {
+            Ok(note) => note,
+            Err(e) => Some(format!("{e:#}")),
+        };
+
+        let conn = &self.conn;
+        // No statement prepared against the recording outlives its attachment: the cached ones are
+        // finalized (`Connection::flush_prepared_statement_cache`), and prepared afresh once it's
+        // back. SQLite recompiles a statement as it steps after a schema change
+        // (https://sqlite.org/c3ref/prepare.html), but doesn't say a DETACH and ATTACH is one.
+        conn.flush_prepared_statement_cache();
+        conn.execute("DETACH DATABASE recording", [])?;
+        let (header, limit) = (derived_header(&self.stream), Some(limit));
+        let result = guarded(conn, || {
+            run_query(conn, &header, query, limit, note.as_deref(), abandoned)
+        });
+        // Whatever the query did
+        if let Err(e) = attach(conn, &shared.path) {
+            log::warn!("The engineer's data thread couldn't attach the recording again: {e}");
+            self.detached = true;
+        }
         result
     }
 
@@ -773,7 +831,7 @@ impl Data {
             bail!("the recording moved on to another session: just retry");
         }
         // Run all the same, so a query that can't run is told now; only its result says nothing
-        let holds = guarded(conn, authorize, || condition_holds(conn, query))?;
+        let holds = guarded(conn, || condition_holds(conn, query))?;
         drop(snapshot);
         let known = !self.stream.behind && !self.stream.failed && self.stream.now_written;
         Ok(known.then_some(holds))
@@ -843,6 +901,7 @@ impl Data {
             conn,
             stream,
             watch,
+            ..
         } = self;
         // Once for every condition. What it couldn't write (no player's car yet, say) is missing
         // from the snapshot too.
@@ -908,7 +967,7 @@ impl Data {
         // Without the tables of how things are now, none is checked: they'd all read false, and a
         // condition's first real result would count as a change
         let now_written = stream.now_written;
-        guarded(conn, authorize, || {
+        guarded(conn, || {
             if !now_written {
                 return Ok(());
             }
@@ -979,19 +1038,10 @@ fn read_only(query: &str) -> anyhow::Result<&str> {
     Ok(query)
 }
 
-/// What a model's statement may do, checked as SQLite prepares it
-type Authorizer = fn(AuthContext<'_>) -> Authorization;
-
-/// Runs `run` on the connection as the model's queries get it: only allowed what `authorize` allows
-/// (see [`authorize`] and [`authorize_derived_only`]), and with values capped. Installed for all of
-/// `run`, not only while it prepares: SQLite prepares a statement again as it steps when the schema
-/// changed, under the authorizer in place then. Put back afterwards, even when it fails: the
-/// thread's own writes need it.
-fn guarded<T>(
-    conn: &Connection,
-    authorize: Authorizer,
-    run: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+/// Runs `run` on the connection as the model's queries get it: only allowed to read (see
+/// [`authorize`]), and with values capped. Put back afterwards, even when it fails: the thread's
+/// own writes need it.
+fn guarded<T>(conn: &Connection, run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     conn.authorizer(Some(authorize))?;
     let result = (|| {
         let previous = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)?;
@@ -1076,43 +1126,6 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
     }
 }
 
-/// What the analyst's query may do: read the derived tables in `main`, nothing of the recording
-/// attached under them (`ENGINEER_V2_ANALYST.md`: no raw telemetry), and no `PRAGMA`.
-///
-/// SQLite asks before each table's column a statement reads, naming the table's database:
-/// `recording` for an unqualified `telemetry`, which only it has. For a table a statement reads no
-/// column of (`COUNT(*)`) it asks once with an empty column name, and the database's name may be
-/// missing, as any of its names may: then only a derived table's name is allowed, which no
-/// recording table has. Names come in any case.
-/// <https://sqlite.org/c3ref/set_authorizer.html>, <https://sqlite.org/c3ref/c_alter_table.html>
-///
-/// The statement must be prepared with this in place, not taken from the statement cache: a
-/// cached one was authorized when it was first prepared.
-fn authorize_derived_only(context: AuthContext<'_>) -> Authorization {
-    match context.action {
-        AuthAction::Select | AuthAction::Function { .. } | AuthAction::Recursive => {
-            Authorization::Allow
-        }
-        AuthAction::Read { table_name, .. } => {
-            let derived = match context.database_name {
-                Some(database) => database.eq_ignore_ascii_case("main"),
-                None => {
-                    let mut tables = STREAM_TABLES
-                        .iter()
-                        .chain(&NOW_TABLES)
-                        .chain(&["brief_now"]);
-                    tables.any(|table| table.eq_ignore_ascii_case(table_name))
-                }
-            };
-            match derived {
-                true => Authorization::Allow,
-                false => Authorization::Deny,
-            }
-        }
-        _ => Authorization::Deny,
-    }
-}
-
 /// A number for the model: four significant digits, or to the millisecond for the larger ones (a
 /// lap time, a session's clock, a distance), which those would blur.
 fn real_text(x: f64) -> String {
@@ -1150,17 +1163,9 @@ fn format_lap_time(x: f64) -> String {
     }
 }
 
-/// Runs `query`, stopped once it's taken [`SQL_TIME`], or as soon as `abandoned` says nobody waits
-/// for its answer.
-fn run_query(
-    conn: &Connection,
-    stream: &Stream,
-    query: &str,
-    limit: Option<usize>,
-    note: Option<&str>,
-    abandoned: impl Fn() -> bool + Send + 'static,
-) -> anyhow::Result<String> {
-    let limit = limit.unwrap_or(60).clamp(1, SQL_MAX_ROWS);
+/// The lines before the rows of the model's query: the ids it can scope a query of the recording
+/// by, and whether the lap and corner tables are partial.
+fn recording_header(conn: &Connection, stream: &Stream) -> String {
     let mut out = String::new();
     let latest = scalar::<i64>(conn, "SELECT MAX(id) FROM telemetry", [])
         .ok()
@@ -1188,6 +1193,33 @@ fn run_query(
             stream.cursor
         );
     }
+    out
+}
+
+/// The same for the analyst's, which can't read the recording: only whether they're partial.
+fn derived_header(stream: &Stream) -> String {
+    let mut out = String::new();
+    if stream.behind || stream.failed {
+        say!(
+            out,
+            "-- the lap and corner tables are still reading the session: their figures are partial"
+        );
+    }
+    out
+}
+
+/// Runs `query` after `header`, stopped once it's taken [`SQL_TIME`], or as soon as `abandoned`
+/// says nobody waits for its answer.
+fn run_query(
+    conn: &Connection,
+    header: &str,
+    query: &str,
+    limit: Option<usize>,
+    note: Option<&str>,
+    abandoned: impl Fn() -> bool + Send + 'static,
+) -> anyhow::Result<String> {
+    let limit = limit.unwrap_or(60).clamp(1, SQL_MAX_ROWS);
+    let mut out = header.to_owned();
     if let Some(note) = note {
         say!(out, "-- the current-state tables are incomplete: {note}");
     }
@@ -14427,10 +14459,17 @@ mod tests {
         assert_eq!(second[0][..2], ["12", "\"rival_pitted\""]);
         engineer.set_brief(None).await.unwrap();
         assert!(rows().await.is_empty());
+        // Mirrored even when the wake that published it was dropped before the thread got to it
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        drop(answer);
+        let job = Job::SetBrief(Some(sample_brief_row(14, "our_pit_stop")));
+        engineer.inner.data.send(Request { job, reply }).unwrap();
+        assert_eq!(rows().await[0][..2], ["14", "\"our_pit_stop\""]);
     }
 
     /// The analyst's `sql` reads the derived tables only: nothing of the recording attached under
-    /// them, by name or not, and no `PRAGMA`. The answer path's `sql` still reads all of it.
+    /// them, however it's named or joined, and no `PRAGMA`. The answer path's `sql` still reads all
+    /// of it, before and after.
     #[tokio::test(flavor = "multi_thread")]
     async fn analyst_sql_allows_derived_tables_and_denies_attached_recording_tables() {
         let (_dir, engineer) = race();
@@ -14444,6 +14483,8 @@ mod tests {
             .await
             .unwrap();
         assert!(brief.contains("override_engine"), "{brief}");
+        // Nothing about the recording's ids, which it can't read
+        assert!(!brief.contains("vehicle_id"), "{brief}");
         for allowed in [
             "SELECT lap FROM lap_stats LIMIT 1",
             "SELECT * FROM weather_now",
@@ -14466,11 +14507,16 @@ mod tests {
             "SELECT l.lap FROM lap_stats l JOIN telemetry t ON t.id = l.first_id",
             "SELECT lap FROM lap_stats WHERE first_id IN (SELECT id FROM standings)",
             "SELECT name FROM recording.sqlite_master",
+            "SELECT COUNT(*) FROM lap_stats NATURAL JOIN telemetry",
+            "SELECT lap_distance FROM (SELECT NULL AS lap_distance) x \
+             FULL JOIN recording.telemetry USING (lap_distance) \
+             WHERE lap_distance IS NOT NULL ORDER BY lap_distance DESC LIMIT 3",
             "PRAGMA table_info(telemetry)",
         ] {
             let out = engineer.analyst_sql(denied.into(), 10).await;
             assert!(out.is_err(), "{denied}: {out:?}");
-            // The answer path's `sql` reads it: what stopped the analyst's is its authorizer
+            // The answer path's `sql` reads it, the recording attached again: the analyst's alone
+            // can't
             let answer = engineer
                 .ask(Job::Sql {
                     query: denied.into(),
@@ -14481,6 +14527,8 @@ mod tests {
         }
         for denied in [
             "PRAGMA table_info(lap_stats)",
+            "  /* a comment */ pragma table_list",
+            "ATTACH DATABASE 'other.db' AS recording",
             "DELETE FROM brief_now",
             "SELECT 1; DELETE FROM brief_now",
         ] {
@@ -15503,6 +15551,7 @@ mod tests {
             conn: open(&shared.path).unwrap(),
             stream: Stream::default(),
             watch: Watch::default(),
+            detached: false,
         };
         data.sync(&shared).unwrap();
         data.follow_progress(&shared);
