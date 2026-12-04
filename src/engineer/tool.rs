@@ -63,7 +63,7 @@ pub(crate) fn telemetry_text(text: &str) -> String {
 }
 
 /// [`telemetry_text`], cut after `max_chars` characters
-fn quoted(text: &str, max_chars: usize) -> String {
+pub(crate) fn quoted(text: &str, max_chars: usize) -> String {
     let mut escaped = String::from("\"");
     for c in text.chars().take(max_chars) {
         match c {
