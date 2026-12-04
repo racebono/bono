@@ -6,7 +6,8 @@
 use serde_json::{Value, json};
 
 /// The analyst's rules, the derived tables its `sql` reads, and the output it must give. The
-/// tables are those of `tool/derived.rs`, less the columns that only point into the recording.
+/// catalog is a curated subset of `tool/derived.rs`'s tables and columns, those that bear on
+/// strategy; `brief_now` is left out, as the digest carries the previous brief.
 const SYSTEM_PROMPT: &str = "\
 You are the race strategist behind a sim racing pilot's radio engineer. You wake only at turning \
 points of a race. Each wake you read one race digest and write the living brief: the standing \
@@ -32,19 +33,21 @@ recheck the digest.
 - Keep the previous brief's call unless something changed; don't flip on a narrow or noisy lead.
 
 SQL
-sql runs one read-only SQLite query (SELECT or WITH) on these derived tables and nothing else; raw \
-telemetry samples can't be read. Our car is cars_now.is_player = 1. Vehicle ids can change \
-between sessions: join on them within one query, never write one literally.
+sql runs one read-only SQLite query (SELECT or WITH) on these derived tables and nothing else. \
+Our car is cars_now.is_player = 1. Vehicle ids can change between sessions: join on them within \
+one query, never write one literally. race_gap_to_player_s and race_laps_to_player are positive \
+when the car is ahead of us, negative when behind.
 - race_state(session_type, phase, track, max_laps, session_time_s, time_left_s, \
 leader_laps_completed, player_vehicle_id, full_course_yellow, air_c, track_c, rain_pct, \
 wetness_avg_pct, grip_level, pit_window_status, pit_window_start_lap, pit_window_end_lap, \
 track_limit_steps_per_penalty, track_limit_steps_per_point, max_incident_points): 1 row
 - cars_now(vehicle_id, is_player, team, car_number, vehicle_class, position, class_position, lap, \
-laps_completed, gap_place_ahead_s, gap_place_behind_s, race_gap_to_player_s, last_lap_s, \
-best_lap_s, fuel_l, energy_left_pct, front_compound, rear_compound, water_c, oil_c, \
+laps_completed, laps_behind_leader, gap_place_ahead_s, gap_place_behind_s, race_gap_to_player_s, \
+race_laps_to_player, last_lap_s, best_lap_s, fuel_l, energy_left_pct, front_compound, rear_compound, water_c, oil_c, \
 engine_overheating, engine_damage, transmission_damage, aero_damage, suspension_damage, \
 parts_detached, body_damage, pit_state, pit_stops, pit_services_selected, flag, penalties, \
-penalty_reason, track_limit_points_left, incident_points, current_stint_id): 1 row a car
+penalty_reason, track_limit_points_left, incident_points, finish_status, current_stint_id): 1 \
+row a car
 - lap_stats(vehicle_id, lap, stint_id, time_s, official_time_s, top_speed_kmh, complete, invalid, \
 pit, refuelled, contact, green, track_limit_steps, fuel_used_l, energy_used_pct, gap_ahead_end_s, \
 gap_behind_end_s, wetness_avg_pct, rain_avg_pct, front_compound, rear_compound): 1 row a car and \
@@ -78,7 +81,6 @@ label, rain_in_10_min_pct, rain_in_30_min_pct, dry_in_30_min_pct, median_wetness
 energy_used_pct, wetness_avg_pct, track_c, compound): our laps in the event's earlier sessions
 - setup_now(name, value, changed_lap)
 - setup_changes(name, lap, old_value, new_value, source)
-- brief_now(as_of_lap, wake_trigger, posture, stale, brief_text): the current brief
 
 OUTPUT
 brief, always:
@@ -91,7 +93,7 @@ brief, always:
 our_pit_stop, wetness_step_change, rain_level_change or after_laps:N, N a whole number of laps, 1 \
 or more.
 - invalidate_note: anything else that would make the brief stale, in a few words, or null.
-The brief's text takes at most 250 words in all. It holds standing judgment, thresholds and \
+Aim for about 200 words of brief text in all; 250 words is the hard limit. It holds standing judgment, thresholds and \
 triggers, never live figures that go stale within laps (fuel left, gaps, laps left): the answer \
 model reads those live.
 
@@ -110,35 +112,42 @@ pub fn analyst_system_prompt() -> &'static str {
 }
 
 /// The analyst's two tools, `score_custom_plan` and `sql`, each with its name, description and
-/// JSON Schema input (`input_schema`)
+/// JSON Schema input (`input_schema`). `score_custom_plan`'s input follows the strategy engine's
+/// `CustomPlan`, `Move` and `PitServiceChoice`, except that a rival is named by its car number
+/// (the worker maps it to a vehicle id). A box without `service` is left for the worker to refuse:
+/// a required field that depends on another's value would need a conditional schema, which not
+/// every provider accepts.
 pub fn analyst_tool_schemas() -> Value {
     json!([
         {
             "name": "score_custom_plan",
-            "description": "Scores one plan against the strategy engine's current batch of \
-                simulated races, with the same figures as STRATEGY_NOW: expected class position \
-                and time (p10-p90), P(dry), lead over the current #1 move with its error, and \
-                what typically follows. Give either move (what we do this lap) or stay_until_lap \
-                (stay out until that lap, then box with service; the engine's default policy \
-                after). No conditions or fuel-saving targets.",
+            "description": "Scores one plan against the strategy engine's current simulated \
+                races and returns the same figures as a STRATEGY_NOW move: expected class \
+                position and time (p10-p90), P(dry), and its lead over the leading move with its \
+                error. After the plan's stop, the engine's default policy runs. No conditions or \
+                fuel-saving targets.",
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "move": {
+                    "plan": {
                         "type": "string",
-                        "enum": ["stay_out", "box_now", "box_opposite", "mirror"],
-                        "description": "This lap's move. box_now needs service; box_opposite \
-                            and mirror need rival."
+                        "enum": ["stay_out", "box_now", "box_opposite", "mirror", "stop_on_lap"],
+                        "description": "stay_out or box_now at the end of this lap; box_opposite: \
+                            box if the target stays out this lap, else stay out; mirror: box if \
+                            the target pits this lap, else stay out; stop_on_lap: stay out, then \
+                            box at the end of lap, our own lap count. Every plan but stay_out \
+                            needs service."
                     },
-                    "rival": {
+                    "target_car_number": {
                         "type": "string",
-                        "description": "The rival to box opposite or mirror, as the digest \
-                            names it"
+                        "description": "For box_opposite and mirror: the rival's car number, as \
+                            the digest's # gives it"
                     },
-                    "stay_until_lap": {
+                    "lap": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Instead of move: the lap to box on, with service"
+                        "description": "For stop_on_lap: the lap at whose end we box, our own \
+                            lap count"
                     },
                     "service": {
                         "type": "object",
@@ -146,35 +155,42 @@ pub fn analyst_tool_schemas() -> Value {
                         "properties": {
                             "compound": {
                                 "type": "string",
-                                "description": "The compound to fit, as the pit menu names it"
+                                "description": "The compound fitted, as the pit menu names it, \
+                                    or the one kept when change_tyres is false"
                             },
-                            "tyres": {
-                                "type": "string",
-                                "enum": ["all", "fronts", "rears", "none"],
-                                "description": "Which tyres to change"
+                            "change_tyres": {
+                                "type": "boolean",
+                                "description": "All four tyres changed, else all four kept"
                             },
                             "fuel": {
-                                "type": "number",
-                                "minimum": 0,
-                                "description": "Fuel or virtual energy to add, in the pit \
-                                    menu's unit; omit for the engine's default fill"
+                                "type": "string",
+                                "enum": ["to_flag", "full", "short_fill"],
+                                "description": "Fuel or virtual energy added: enough for the \
+                                    flag, a full tank, or enough for short_fill_laps"
                             },
-                            "repair": {
+                            "short_fill_laps": {
+                                "type": "number",
+                                "minimum": 1,
+                                "description": "For short_fill: the laps to fuel for, short of \
+                                    the flag"
+                            },
+                            "repair_bodywork": {
                                 "type": "boolean",
-                                "description": "Whether to repair damage"
+                                "description": "Whether to repair the bodywork"
                             }
                         },
+                        "required": ["compound", "change_tyres", "fuel", "repair_bodywork"],
                         "additionalProperties": false
                     }
                 },
+                "required": ["plan"],
                 "additionalProperties": false
             }
         },
         {
             "name": "sql",
-            "description": "Runs one read-only SQLite query (SELECT or WITH) on the derived \
-                tables listed in the system prompt, nothing else, and returns its rows. Only for \
-                a specific fact missing from the digest that could flip the call.",
+            "description": "Runs one read-only SQLite query on the derived tables in the system \
+                prompt.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -238,11 +254,16 @@ mod tests {
             "earlier_laps",
             "setup_now",
             "setup_changes",
-            "brief_now",
         ] {
             assert!(prompt.contains(&format!("{table}(")), "{table} missing");
         }
-        for raw in ["telemetry(", "telemetry_wheel", "car_state", "scoring("] {
+        for raw in [
+            "telemetry(",
+            "telemetry_wheel",
+            "car_state",
+            "scoring(",
+            "brief_now",
+        ] {
             assert!(!prompt.contains(raw), "{raw} named");
         }
     }
@@ -265,6 +286,10 @@ mod tests {
             "250 words",
             "pilot_lang",
             "sql",
+            "about 200 words",
+            "finish_status",
+            "laps_behind_leader",
+            "positive when the car is ahead of us",
         ] {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
@@ -282,14 +307,39 @@ mod tests {
             assert_eq!(schema["additionalProperties"], false);
         }
         let sql = &tools[1]["input_schema"];
-        assert_eq!(sql["required"], serde_json::json!(["query"]));
+        assert_eq!(sql["required"], json!(["query"]));
         assert_eq!(sql["properties"]["limit"]["maximum"], 200);
-        let plan = &tools[0]["input_schema"]["properties"];
-        assert_eq!(plan["stay_until_lap"]["minimum"], 1);
+        let plan = &tools[0];
+        let description = plan["description"].as_str().unwrap();
+        assert!(description.contains("STRATEGY_NOW move") && !description.contains("follows"));
+        let input = &plan["input_schema"];
+        assert_eq!(input["required"], json!(["plan"]));
+        let plan = &input["properties"];
+        assert_eq!(
+            plan["plan"]["enum"],
+            json!([
+                "stay_out",
+                "box_now",
+                "box_opposite",
+                "mirror",
+                "stop_on_lap"
+            ])
+        );
+        assert_eq!(plan["target_car_number"]["type"], "string");
+        assert_eq!(plan["lap"]["minimum"], 1);
         let service = &plan["service"];
         assert_eq!(service["type"], "object");
         assert_eq!(service["additionalProperties"], false);
-        let moves = plan["move"]["enum"].as_array().unwrap();
-        assert!(moves.contains(&"stay_out".into()) && moves.contains(&"box_now".into()));
+        assert_eq!(
+            service["required"],
+            json!(["compound", "change_tyres", "fuel", "repair_bodywork"])
+        );
+        let service = &service["properties"];
+        assert_eq!(service["change_tyres"]["type"], "boolean");
+        assert_eq!(
+            service["fuel"]["enum"],
+            json!(["to_flag", "full", "short_fill"])
+        );
+        assert_eq!(service["short_fill_laps"]["type"], "number");
     }
 }
