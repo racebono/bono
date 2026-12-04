@@ -13,7 +13,7 @@ use crate::{
         tool::{self, BriefStatus, Engineer as EngineerTool, SituationHeader},
     },
     provider::{
-        Steer, StopReason, Tools,
+        Steer, StopReason, Tools, Usage,
         bono_cloud::{self, Lease},
         claude::{ServerEvent, ServerEvents},
     },
@@ -84,7 +84,8 @@ pub struct ReplyLanguage {
     pub code: String,
     /// e.g. `Italian`
     pub name: String,
-    /// The pilot set it, rather than it being detected
+    /// Told as v1 tells it, with a `[Reply in <name>.]` note: the language is selected, or the
+    /// pilot was heard speaking it. Without, the engineer replies in the question's own language
     pub explicit: bool,
 }
 
@@ -109,6 +110,10 @@ pub struct AnswerReply {
     pub stop: StopReason,
     /// The engineer that answered last, if the website said
     pub route: Option<Route>,
+    /// The pilot's questions Hard took from the steer, in order, answered with the turn's
+    pub steered: Vec<String>,
+    /// The tokens of every response that ended, as their `done` said
+    pub usage: Usage,
 }
 
 /// Bono Cloud's answer path, for one engineer session.
@@ -168,6 +173,8 @@ impl AnswerClient {
             text: String::new(),
             said: 0,
             woke: false,
+            steered: Vec::new(),
+            usage: Usage::default(),
         };
         // What goes back after the first request: the turn's state, the tool results and the
         // pilot's new questions
@@ -252,8 +259,9 @@ impl AnswerClient {
                 Route::Hard => (steer.as_ref().map(Steer::take)).filter(|q| !q.is_empty()),
                 Route::Easy => None,
             };
-            if questions.is_some() {
+            if let Some(questions) = &questions {
                 on_event(AnswerEvent::Unanswered);
+                turn.steered.extend(questions.iter().cloned());
             }
             continuation = Some(Continuation {
                 turn_state: calls.turn_state,
@@ -312,6 +320,9 @@ struct Turn {
     said: usize,
     /// A `wake_analyst` was handed out
     woke: bool,
+    /// The pilot's questions taken from the steer
+    steered: Vec<String>,
+    usage: Usage,
 }
 
 /// Why a response broke off before its end, when asking again may get the answer
@@ -394,10 +405,12 @@ impl Turn {
                         calls = Some(data::<Calls>(&event)?);
                     }
                     "done" => {
+                        let done = data::<Done>(&event)?;
+                        self.usage += done.usage.into();
                         if let Some(calls) = calls.take() {
                             return Ok(Round::Calls(calls));
                         }
-                        return Ok(Round::Done(stop_reason(&data::<Done>(&event)?.stop_reason)?));
+                        return Ok(Round::Done(stop_reason(&done.stop_reason)?));
                     }
                     "error" => {
                         let error = data::<Failure>(&event)?;
@@ -431,6 +444,8 @@ impl Turn {
             text: self.text,
             stop,
             route: self.route,
+            steered: self.steered,
+            usage: self.usage,
         }
     }
 }
@@ -563,9 +578,34 @@ struct ToolCall {
     input: serde_json::Value,
 }
 
+/// A `done` event's data. One ending a round of tool calls needs no `stop_reason`
 #[derive(Deserialize)]
 struct Done {
+    #[serde(default)]
     stop_reason: String,
+    #[serde(default)]
+    usage: Tokens,
+}
+
+/// A response's tokens, as its `done` counts them: any left out are none
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Tokens {
+    input_tokens: u64,
+    cache_write_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+}
+
+impl From<Tokens> for Usage {
+    fn from(tokens: Tokens) -> Self {
+        Usage {
+            input_tokens: tokens.input_tokens,
+            cache_write_tokens: tokens.cache_write_tokens,
+            cache_read_tokens: tokens.cache_read_tokens,
+            output_tokens: tokens.output_tokens,
+        }
+    }
 }
 
 /// An `error` event's data
@@ -720,6 +760,9 @@ mod tests {
         assert_eq!(reply.text, "P3, gap 1.2.");
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert_eq!(reply.route, Some(Route::Easy));
+        assert!(reply.steered.is_empty());
+        // None counted
+        assert_eq!(reply.usage, Usage::default());
         assert_eq!(
             events,
             [
@@ -773,8 +816,20 @@ mod tests {
                         json!([{"id": "call-1", "name": "sql", "input": {"query": "SELECT 1"}}]),
                         "signed-1",
                     ),
+                    (
+                        "done",
+                        json!({"usage": {"input_tokens": 100, "cache_read_tokens": 900,
+                            "output_tokens": 20}}),
+                    ),
                 ]),
-                sse(&[text("Posteriore destra a posto."), done()]),
+                sse(&[
+                    text("Posteriore destra a posto."),
+                    (
+                        "done",
+                        json!({"stop_reason": "end_turn", "usage": {"input_tokens": 50,
+                            "cache_write_tokens": 10, "output_tokens": 30, "later": 1}}),
+                    ),
+                ]),
             ],
             "",
         )
@@ -793,6 +848,18 @@ mod tests {
         let reply = reply.unwrap();
         assert_eq!(reply.text, "Posteriore destra a posto.");
         assert_eq!(reply.route, Some(Route::Hard));
+        // The question it took, for the transcript
+        assert_eq!(reply.steered, ["And check my rear right"]);
+        // Both responses' tokens
+        assert_eq!(
+            reply.usage,
+            Usage {
+                input_tokens: 150,
+                cache_write_tokens: 10,
+                cache_read_tokens: 900,
+                output_tokens: 50,
+            }
+        );
         assert_eq!(
             events,
             [

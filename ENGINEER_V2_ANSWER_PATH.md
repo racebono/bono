@@ -525,6 +525,13 @@ Provider-neutral SSE endpoint under `bono-web`'s existing `authenticated(...)` w
   `Steer::take()`). `snapshot` and `prompts.orchestrator` are omitted; everything else from Round 1
   is sent again. On the final wrap-up round (round cap hit), desktop sends `last_round: true` with
   empty `tools.easy` / `tools.hard`.
+- **`reply_language.explicit`** is v1's "told" flag: `true` when desktop would tell a v1 model
+  `[Reply in <Name>.]` (a reply language is selected, the pilot was heard speaking it, or the turn is
+  scheduled); `false` when the language is only the last one the pilot used, and the engineer
+  replies in the question's own language.
+- **`question`** carries the pilot's words, any one-off notes (unheard answers, lost pit changes),
+  then v1's `[Asked at <UTC time>]` line. A failed telemetry read still sends `snapshot` between
+  its markers, holding one `SNAPSHOT UNAVAILABLE` line, with an `unknown` `situation`.
 
 #### SSE Response (`bono-web` -> Desktop)
 Normalized provider-neutral SSE events:
@@ -532,8 +539,13 @@ Normalized provider-neutral SSE events:
 - `event: ack` — `{ "text": "Copio, controllo le curve." }` (only on `hard`, `mode: "pilot"`)
 - `event: text_delta` — `{ "text": "..." }` (streamed directly to `Acknowledgement` -> TTS)
 - `event: tool_calls` — `{ "calls": [{ "id": "...", "name": "...", "input": { ... } }], "turn_state": "<hmac-signed opaque blob>" }`
-- `event: done` — `{ "stop_reason": "end_turn" | "max_tokens" | "refusal", "usage": { ... } }`
+- `event: done` — `{ "stop_reason": "end_turn" | "max_tokens" | "refusal", "usage": { "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0 } }`
 - `event: error` — `{ "code": "...", "message": "..." }`
+
+`usage` counts the tokens of every inference this response ran (Orchestrator, Easy, Hard):
+`input_tokens` excludes cache reads and writes. A missing field counts as `0`. A response ending in
+`tool_calls` may also end with `done` (its `stop_reason` is ignored) to report its usage; desktop
+adds up every response's usage for the turn's chat detail and log.
 
 #### Server obligations (what desktop's client relies on)
 - **`escalate` is intercepted on every round**, continuations included: Easy's refused tool calls
@@ -545,6 +557,8 @@ Normalized provider-neutral SSE events:
   list.
 - **Tool results** are `[{ "id": "<the call's id>", "content": "...", "is_error": bool }]`, and
   `request_id` is desktop's own (`req-` and 32 hex digits), new for every inference including retries.
+- **`reply_language.explicit: false`:** add no `[Reply in <Name>.]` to any model's messages (turn 1
+  or after tool results); the engineer replies in the question's own language.
 - **Repeated continuation fields:** the server takes the turn's messages from `turn_state` and
   ignores the repeated `question`, `transcript`, `situation` and `mode`; it uses each round's
   `prompts.easy` / `prompts.hard`, `tools`, `reply_language` and `steer`.
@@ -594,7 +608,7 @@ Normalized provider-neutral SSE events:
 | **Acknowledgements before slow work** (`src/engineer/acknowledgement.rs`, `ACKNOWLEDGE_AFTER = 2 s`) | Orchestrator (`ack` on Hard) + Desktop `Acknowledgement` safety net | **Easy:** no upfront ack; desktop's 2 s timer stays active as fallback. **Hard:** `bono-web` emits SSE `ack` (~0.6 s); desktop feeds it into `Acknowledgement` as an already-spoken ack (cancelling the 2 s timer and suppressing any redundant pre-tool ack text if Hard writes one). Hard's prompt also suppresses pre-tool acks. **Scheduled:** zero acks. |
 | **Pilot speaking again mid-turn ("Steering")** (`src/engineer.rs:1482-1491`) | Desktop `Steer` queue + `bono-web` continuation injection | Unchanged desktop `Steer` queue. During **Hard's tool loop**, desktop drains `Steer::take()` and passes `steer: [...]` alongside `tool_results` + `turn_state`; `bono-web` injects `[The pilot spoke again...]` before `[Reply in X.]`, staying on Hard without re-routing. Speech arriving during **Easy** or during final text streaming waits for the turn to end and runs immediately as the next normal turn (`src/engineer.rs:1967-2010`). |
 | **Misheard speech / STT noise** (`skill/SKILL.md`) | Orchestrator routes to **Easy**; Easy applies STT rules | Garbled/truncated transcripts route to Easy (cheap & fast), unless a typo obviously masks a deep question (*"tragedy for next stint"*). Easy infers obvious racing mishearings in context, asks *"Say again?"* when unclear, and never executes `pit` or `schedule` on garbled speech. |
-| **Reply-language rules** (`src/engineer.rs:1510-1515, 1644-1646`) | Desktop `LanguageDetector` + structured `reply_language` across all 3 models | Desktop owns language detection, fixed-language setting, voice availability, and `last_lang`, sending `reply_language: { code, name, explicit }`. `bono-web` passes it to Orchestrator (`ack` — desktop falls back to `acknowledgement::phrase(&lang)` if empty/unusable), Easy, and Hard, repeating `[Reply in <Name>.]` at the end of turn 1 and after every `tool_results` round. |
+| **Reply-language rules** (`src/engineer.rs:1510-1515, 1644-1646`) | Desktop `LanguageDetector` + structured `reply_language` across all 3 models | Desktop owns language detection, fixed-language setting, voice availability, and `last_lang`, sending `reply_language: { code, name, explicit }`. `bono-web` passes it to Orchestrator (`ack` — desktop falls back to `acknowledgement::phrase(&lang)` if empty/unusable), Easy, and Hard, repeating `[Reply in <Name>.]` at the end of turn 1 and after every `tool_results` round when `explicit` (never when it's `false`; see §5). |
 | **Scheduled requests (`schedule`)** (`src/engineer/schedule.rs`) | Desktop `Schedule` + Easy (simple) / Hard (SQL conditions) + `mode: "scheduled"` | **Creation:** `time`/`laps`/`session`/`cancel` live on Easy (and Hard); SQL `condition` triggers route to Hard (omitted from Easy's schema). Speculative Easy buffering prevents premature execution. **Firing:** desktop keeps gathering (`GATHER_SNAPSHOTS`), staleness (`DEFAULT_STALE`), and drop-on-pilot-speech; fired batches call `/api/cloud/v1/answer` with `mode: "scheduled"` (no speculation, no ack, `[SILENCE]` kept). Spoken output hands off to Proactive Calls & Speech Scheduler once built (keeping `speak_scheduled` until then). |
 | **Pit-menu changes (`pit`)** (`src/engineer/pit.rs`) | Desktop `PitTool` + both Easy and Hard | Both Easy and Hard have `pit`. Speculative Easy buffering ensures `pit` never runs on a turn routed to Hard. Desktop preserves `PitTool::begin/keep` cross-turn change notes (`pit.rs:82-102`) inside the cross-turn briefing notes. |
 

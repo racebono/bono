@@ -348,19 +348,24 @@ impl Engineer {
     /// The telemetry snapshot Bono Cloud's answer path sends with a turn, between its
     /// untrusted-telemetry markers: `quick`, then what the pit menu (in games the engineer can
     /// change it in) is set to and can take, every turn, as nothing is kept from one to the next.
-    /// With what the answer's prompt says of the situation, from the same read.
-    pub async fn answer_snapshot(
-        &self,
-        pit: Option<&PitMenu>,
-    ) -> anyhow::Result<(String, SituationHeader)> {
-        let (quick, situation) = self.quick_and_situation().await.map_err(busy_retry)?;
+    /// With what the answer's prompt says of the situation, from the same read. A failed read
+    /// says so in `quick`'s place, so the engineer knows it has no telemetry, and the situation
+    /// is [unknown](SituationHeader::unknown).
+    pub async fn answer_snapshot(&self, pit: Option<&PitMenu>) -> (String, SituationHeader) {
+        let (quick, situation) = match self.quick_and_situation().await.map_err(busy_retry) {
+            Ok(read) => read,
+            Err(e) => {
+                log::warn!("Error reading the engineer's telemetry snapshot: {e:#}");
+                (SNAPSHOT_UNAVAILABLE.to_owned(), SituationHeader::unknown())
+            }
+        };
         let pit = pit.map_or(String::new(), |pit| {
             format!("\n{}\n{}", pit::current_text(pit), pit::options_text(pit))
         });
         let snapshot = format!(
             "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{quick}{pit}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
         );
-        Ok((snapshot, situation))
+        (snapshot, situation)
     }
 
     /// The names of the player's setup's settings now, sorted.
@@ -3325,6 +3330,10 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     })
 }
 
+/// What [`Engineer::answer_snapshot`] says in `quick`'s place when it couldn't be read
+pub const SNAPSHOT_UNAVAILABLE: &str =
+    "SNAPSHOT UNAVAILABLE: the telemetry couldn't be read for this question";
+
 /// What the answer's prompt says of the situation, as `quick` read it
 #[derive(Clone, Debug, PartialEq)]
 pub struct SituationHeader {
@@ -3336,6 +3345,20 @@ pub struct SituationHeader {
     pub strategy_now_present: bool,
     /// `quick`'s `ALERTS`, "none" without any
     pub active_alerts: String,
+}
+
+impl SituationHeader {
+    /// The situation when `quick` couldn't be read
+    pub fn unknown() -> Self {
+        Self {
+            session_type: "unknown".into(),
+            phase: "unknown".into(),
+            brief_status: BriefStatus::Absent,
+            brief_call: None,
+            strategy_now_present: false,
+            active_alerts: "none".into(),
+        }
+    }
 }
 
 /// The player's last and best laps, and their class leader's: the overall leader's too, when
