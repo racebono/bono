@@ -40,6 +40,8 @@ impl Default for WakeConfig {
 
 /// Why the analyst wakes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Read by name (`as_str`) from the benchmark's cases (`bench.rs`)
+#[cfg_attr(test, derive(serde::Deserialize), serde(rename_all = "snake_case"))]
 pub enum WakeReason {
     // Urgent: start at once, superseding a wake in flight
     /// A full course yellow started or ended

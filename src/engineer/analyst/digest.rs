@@ -25,6 +25,7 @@ const MAX_FIELD_CHARS: usize = 240;
 
 /// A class rival, as the digest lists it
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct RivalDigestLine {
     pub class_pos: u32,
     /// As the standings show it (`cars_now.car_number`): how the analyst names the rival to
@@ -40,6 +41,7 @@ pub struct RivalDigestLine {
 
 /// Something the pilot said on the radio
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct PilotRemark {
     pub lap: u32,
     pub session_time_s: f64,
@@ -48,6 +50,7 @@ pub struct PilotRemark {
 
 /// A call the spotter made
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct SpotterNote {
     /// Seconds since the call
     pub ago_s: f64,
@@ -67,6 +70,8 @@ pub struct LastProactiveCall {
 /// written by their owners (`strategy_now`, `weather_now`, `cmd_quick`, the pit menu); the digest
 /// only frames them.
 #[derive(Clone, Debug, PartialEq)]
+// The benchmark reads its cases' wakes from JSON (`bench.rs`)
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct DigestInput {
     pub track: String,
     /// Our car's lap

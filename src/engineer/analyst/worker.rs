@@ -529,8 +529,9 @@ fn since_last_brief(last: Option<&BriefCheckState>, now: &BriefCheckState) -> St
 }
 
 /// A wake once it has settled: reads the race for its digest, then takes its turns with Bono
-/// Cloud, the digest first, then the tools' results, until the model answers with its brief
-async fn take_turns(
+/// Cloud, the digest first, then the tools' results, until the model answers with its brief. The
+/// benchmark (`bench.rs`) runs its wakes through it too, so they get the same loop and limits.
+pub(super) async fn take_turns(
     deps: Arc<WorkerDeps>,
     wake_id: String,
     context: WakeContext,
