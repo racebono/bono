@@ -22,5 +22,9 @@ pub mod prompt;
 pub mod client;
 
 #[cfg_attr(not(test), allow(dead_code))]
+// scored by the strategy engine, still to be wired
+pub mod plan;
+
+#[cfg_attr(not(test), allow(dead_code))]
 // started by the engineer, still to be wired
 pub mod worker;
