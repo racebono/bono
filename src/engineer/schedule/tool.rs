@@ -90,8 +90,8 @@ impl ScheduleTool {
         input_schema(true)
     }
 
-    /// [`input_schema`](Self::input_schema) without `condition` triggers: for the v2 answer
-    /// path's Easy route, which has no SQL to write them with
+    /// [`input_schema`](Self::input_schema) without `condition` triggers or `replace`: for the
+    /// v2 answer path's Easy route, which has no SQL to write conditions with
     #[cfg_attr(not(test), allow(dead_code))] // read by the v2 answer path, still to be built
     pub fn simple_input_schema() -> serde_json::Value {
         input_schema(false)
@@ -337,9 +337,14 @@ impl ToolHandler for ScheduleTool {
 }
 
 /// A trigger's schema, for when a request fires, ends or goes stale
-/// The tool's input schema, with `condition` triggers only when `allow_condition`
+/// The tool's input schema, with `condition` triggers and `replace` only when `allow_condition`
+/// (a replace restates the whole request, which may be on a condition)
 fn input_schema(allow_condition: bool) -> serde_json::Value {
     let condition = |text: &'static str| if allow_condition { text } else { "" };
+    let actions = match allow_condition {
+        true => serde_json::json!(["add", "cancel", "replace"]),
+        false => serde_json::json!(["add", "cancel"]),
+    };
     let stale_kinds = match allow_condition {
         true => {
             "time or laps after it, the next session starting, or while a condition's query \
@@ -352,7 +357,7 @@ fn input_schema(allow_condition: bool) -> serde_json::Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["add", "cancel", "replace"]
+                "enum": actions
             },
             "id": {
                 "type": "string",
@@ -1347,8 +1352,14 @@ mod tests {
         }
         assert!(!simple.to_string().contains("condition"), "{simple}");
         assert!(full.to_string().contains("condition"));
+        // Easy can't restate a request on a condition, so it can't replace one
+        assert_eq!(simple["properties"]["action"]["enum"], json!(["add", "cancel"]));
+        assert_eq!(
+            full["properties"]["action"]["enum"],
+            json!(["add", "cancel", "replace"])
+        );
         // Otherwise the same
-        for field in ["action", "id", "instruction", "repeat"] {
+        for field in ["id", "instruction", "repeat"] {
             assert_eq!(
                 simple["properties"][field], full["properties"][field],
                 "{field}"

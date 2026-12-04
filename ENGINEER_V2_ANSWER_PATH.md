@@ -512,7 +512,8 @@ Provider-neutral SSE endpoint under `bono-web`'s existing `authenticated(...)` w
   },
   "turn_state": null,
   "tool_results": null,
-  "steer": null
+  "steer": null,
+  "last_round": false
 }
 ```
 - On **Round 1**, `turn_state` and `tool_results` are `null`. Desktop sends `prompts` and `tools`
@@ -521,8 +522,9 @@ Provider-neutral SSE endpoint under `bono-web`'s existing `authenticated(...)` w
   server-pinned static prompts if payload size ever matters, though prompts are only a few KB.)*
 - On **tool continuations (Round 2+)**, desktop sends `turn_id`, `session_id`, `reply_language`,
   `turn_state` (echoed verbatim), `tool_results`, and optional `steer: string[]` (drained from
-  `Steer::take()`). `snapshot` and `prompts.orchestrator` are omitted; `bono-web` sends `tools: []`
-  on the final wrap-up round if the round cap is hit.
+  `Steer::take()`). `snapshot` and `prompts.orchestrator` are omitted; everything else from Round 1
+  is sent again. On the final wrap-up round (round cap hit), desktop sends `last_round: true` with
+  empty `tools.easy` / `tools.hard`.
 
 #### SSE Response (`bono-web` -> Desktop)
 Normalized provider-neutral SSE events:
@@ -532,6 +534,25 @@ Normalized provider-neutral SSE events:
 - `event: tool_calls` — `{ "calls": [{ "id": "...", "name": "...", "input": { ... } }], "turn_state": "<hmac-signed opaque blob>" }`
 - `event: done` — `{ "stop_reason": "end_turn" | "max_tokens" | "refusal", "usage": { ... } }`
 - `event: error` — `{ "code": "...", "message": "..." }`
+
+#### Server obligations (what desktop's client relies on)
+- **`escalate` is intercepted on every round**, continuations included: Easy's refused tool calls
+  tell it to escalate, so it can call `escalate` in round 2. Desktop never runs it.
+- **An invalid or expired `turn_state`** is answered `400` with code `invalid_request` and no
+  `x-should-retry` / `Retry-After` header, never `409` (desktop retries `409`s).
+- **`last_round: true`:** keep the turn's tool definitions (the history holds tool calls) and send
+  the provider's "no tool use" choice (e.g. Claude's `tool_choice: none`), rather than an empty tool
+  list.
+- **Tool results** are `[{ "id": "<the call's id>", "content": "...", "is_error": bool }]`, and
+  `request_id` is desktop's own (`req-` and 32 hex digits), new for every inference including retries.
+- **Repeated continuation fields:** the server takes the turn's messages from `turn_state` and
+  ignores the repeated `question`, `transcript`, `situation` and `mode`; it uses each round's
+  `prompts.easy` / `prompts.hard`, `tools`, `reply_language` and `steer`.
+- **Retries after `200`:** desktop asks again (same body, new `request_id`, at most twice per round)
+  when a stream ends early or sends `error` before any `ack`, `text_delta`, `tool_calls` or escalated
+  `meta`, unless the code is `invalid_request`, `allowance_exhausted` or
+  `daily_allowance_exhausted`. A repeated `meta` is fine; desktop forwards `wake_analyst` once per
+  turn.
 
 #### `bono-web` responsibilities & billing safeguards
 - **Independent model config:** `wrangler.jsonc` owns provider, model, effort, and `max_tokens` for

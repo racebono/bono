@@ -16,7 +16,7 @@ use crate::{
     },
     provider::{
         Steer, StopReason, Tools,
-        bono_cloud::Lease,
+        bono_cloud::{self, Lease},
         claude::{ServerEvent, ServerEvents},
     },
 };
@@ -137,9 +137,27 @@ impl AnswerClient {
     /// `condition` triggers or replacing a request, calls of tools the engineer wasn't given and
     /// `escalate` (the website's) never run: they're answered with an error.
     ///
-    /// After Easy's 2 rounds of tool calls or Hard's 5, the next request offers no tools; calls
-    /// made in it anyway don't run, and the turn ends with what was written.
+    /// After Easy's 2 rounds of tool calls or Hard's 5, the next request is the last round's,
+    /// offering no tools; calls made in it anyway don't run, and the turn ends with what was
+    /// written.
+    ///
+    /// A response that breaks off before handing out anything but a plain `meta` is asked for
+    /// again, as a conversation's is (its `meta` then comes again; a `wake_analyst` is handed out
+    /// once per turn). Once it's handed out an acknowledgement, text or tool calls, or said
+    /// Easy escalated, it never is.
     pub async fn send_streaming(
+        &self,
+        request: AnswerRequest,
+        tools: &Tools,
+        steer: Option<Steer>,
+        on_event: &mut (dyn FnMut(AnswerEvent<'_>) + Send),
+    ) -> anyhow::Result<AnswerReply> {
+        let reply = self.run_turn(request, tools, steer, on_event).await;
+        bono_cloud::count_turn();
+        reply
+    }
+
+    async fn run_turn(
         &self,
         request: AnswerRequest,
         tools: &Tools,
@@ -150,6 +168,8 @@ impl AnswerClient {
         let mut turn = Turn {
             route: None,
             text: String::new(),
+            said: 0,
+            woke: false,
         };
         // What goes back after the first request: the turn's state, the tool results and the
         // pilot's new questions
@@ -179,9 +199,23 @@ impl AnswerClient {
                 turn_state: continuation.as_ref().map(|c| c.turn_state.as_str()),
                 tool_results: continuation.as_ref().map(|c| c.results.as_slice()),
                 steer: continuation.as_ref().and_then(|c| c.steer.as_deref()),
+                last_round: last,
             };
-            let response = self.lease.post(PATH, &body).await?;
-            let calls = match turn.read(response, on_event).await? {
+            let mut attempts = bono_cloud::attempts();
+            let round = loop {
+                let response = self.lease.post(PATH, &body, &mut attempts).await?;
+                let said = turn.said;
+                match turn.read(response, on_event).await {
+                    Ok(round) => break round,
+                    // Nothing was said yet: asking again won't say it twice
+                    Err(e) if turn.said == said && attempts.left() && e.is::<BrokenOff>() => {
+                        log::warn!("Bono Cloud's answer broke off before saying anything, retrying: {e:#}");
+                        attempts.retry(None).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let calls = match round {
                 Round::Done(stop) => return Ok(turn.reply(stop)),
                 Round::Calls(calls) => calls,
             };
@@ -275,7 +309,29 @@ struct Turn {
     /// The engineer answering, as the last `meta` said
     route: Option<Route>,
     text: String,
+    /// How many acknowledgements, texts, rounds of tool calls and escalations were handed out:
+    /// a response that broke off after one isn't asked for again
+    said: usize,
+    /// A `wake_analyst` was handed out
+    woke: bool,
 }
+
+/// Why a response broke off before its end, when asking again may get the answer
+#[derive(Debug)]
+struct BrokenOff(&'static str);
+
+impl std::fmt::Display for BrokenOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// The `error` codes asking again can't help with
+const FINAL_ERRORS: [&str; 3] = [
+    "invalid_request",
+    "allowance_exhausted",
+    "daily_allowance_exhausted",
+];
 
 /// How one response ended
 enum Round {
@@ -299,7 +355,7 @@ impl Turn {
         let mut separate = !self.text.is_empty();
         let mut calls = None;
         while let Some(chunk) = (response.chunk().await)
-            .context("Bono Cloud's answer stream failed")?
+            .context(BrokenOff("Bono Cloud's answer stream failed"))?
         {
             parser.feed(&chunk, &mut events);
             for event in events.drain(..) {
@@ -307,14 +363,22 @@ impl Turn {
                     "meta" => {
                         let meta: Meta = data(&event)?;
                         self.route = Some(meta.route);
+                        // Desktop acknowledges an escalation itself
+                        self.said += usize::from(meta.escalated);
+                        let wake_analyst = meta.wake_analyst.filter(|_| !self.woke);
+                        self.woke |= wake_analyst.is_some();
                         on_event(AnswerEvent::Meta {
                             route: meta.route,
                             escalated: meta.escalated,
-                            wake_analyst: meta.wake_analyst.as_deref(),
+                            wake_analyst: wake_analyst.as_deref(),
                         });
                     }
-                    "ack" => on_event(AnswerEvent::Ack(&data::<Said>(&event)?.text)),
+                    "ack" => {
+                        self.said += 1;
+                        on_event(AnswerEvent::Ack(&data::<Said>(&event)?.text));
+                    }
                     "text_delta" => {
+                        self.said += 1;
                         let piece = data::<Said>(&event)?.text;
                         if separate && !piece.trim().is_empty() {
                             separate = false;
@@ -324,7 +388,13 @@ impl Turn {
                         }
                         self.say(&piece, on_event);
                     }
-                    "tool_calls" => calls = Some(data::<Calls>(&event)?),
+                    "tool_calls" => {
+                        self.said += 1;
+                        if calls.is_some() {
+                            bail!("Bono Cloud sent two rounds of tool calls in one response");
+                        }
+                        calls = Some(data::<Calls>(&event)?);
+                    }
                     "done" => {
                         if let Some(calls) = calls.take() {
                             return Ok(Round::Calls(calls));
@@ -333,16 +403,24 @@ impl Turn {
                     }
                     "error" => {
                         let error = data::<Failure>(&event)?;
-                        bail!("Bono Cloud couldn't answer ({}): {}", error.code, error.message);
+                        let failed = anyhow::anyhow!(
+                            "Bono Cloud couldn't answer ({}): {}",
+                            error.code,
+                            error.message
+                        );
+                        return Err(match FINAL_ERRORS.contains(&error.code.as_str()) {
+                            true => failed,
+                            false => failed.context(BrokenOff("Bono Cloud's answer failed")),
+                        });
                     }
                     // Events added later
                     _ => {}
                 }
             }
         }
-        calls
-            .map(Round::Calls)
-            .context("Bono Cloud's answer stream ended before the answer did")
+        calls.map(Round::Calls).context(BrokenOff(
+            "Bono Cloud's answer stream ended before the answer did",
+        ))
     }
 
     fn say(&mut self, text: &str, on_event: &mut (dyn FnMut(AnswerEvent<'_>) + Send)) {
@@ -391,6 +469,9 @@ struct Body<'a> {
     turn_state: Option<&'a str>,
     tool_results: Option<&'a [ToolResult]>,
     steer: Option<&'a [String]>,
+    /// No more tool rounds: the engineer answers with what it has (its tools stay listed, but
+    /// empty here)
+    last_round: bool,
 }
 
 #[derive(Serialize)]
@@ -667,6 +748,7 @@ mod tests {
         assert_eq!(body["turn_state"], Value::Null);
         assert_eq!(body["tool_results"], Value::Null);
         assert_eq!(body["steer"], Value::Null);
+        assert_eq!(body["last_round"], false);
         // The analyst's call is quoted on one line, so it can't forge the prompt's lines
         assert_eq!(
             body["situation"],
@@ -874,6 +956,7 @@ mod tests {
                 let empty = body["tools"]["hard"].as_array().unwrap().is_empty()
                     && body["tools"]["easy"].as_array().unwrap().is_empty();
                 assert_eq!(empty, index == cap, "{route} request {index}");
+                assert_eq!(body["last_round"], index == cap, "{route} request {index}");
                 if index > 0 {
                     assert_eq!(body["turn_state"], format!("signed-{}", index - 1));
                 }
@@ -934,5 +1017,81 @@ mod tests {
             .map(|result| result["is_error"].as_bool().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(errors, [true, true, true, false, true]);
+    }
+
+    #[tokio::test]
+    async fn retries_a_stream_that_broke_off_before_saying_anything() {
+        let hard = || meta("hard", false, Some("FL dead"));
+        let failed = |code: &str| ("error", json!({"code": code, "message": "failed"}));
+        let answer = sse(&[
+            hard(),
+            ("ack", json!({"text": "Copy."})),
+            text("Fronts are fine."),
+            done(),
+        ]);
+        // The first response, and whether it's asked for again
+        for (first, retried) in [
+            // Ended early, or failed, with only its meta handed out
+            (sse(&[hard()]), true),
+            (sse(&[hard(), failed("overloaded")]), true),
+            // An acknowledgement, text, tool calls or an escalation were handed out
+            (sse(&[hard(), ("ack", json!({"text": "Copy."})), failed("overloaded")]), false),
+            (sse(&[hard(), text("Box")]), false),
+            (sse(&[hard(), calls(json!([]), "signed-1"), failed("overloaded")]), false),
+            (sse(&[meta("hard", true, None), failed("overloaded")]), false),
+            // Asking again can't help
+            (sse(&[hard(), failed("allowance_exhausted")]), false),
+        ] {
+            let case = first.1.clone();
+            let (url, requests) = mock_headers(vec![first, answer.clone()], "").await;
+            let (client, _) = client(url);
+            let recorder = Recorder::default();
+            let tools = tools(&recorder, &recorder, &recorder);
+
+            let (reply, events) = run(&client, &tools, None).await;
+            assert_eq!(reply.is_ok(), retried, "{case}");
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if retried { 2 } else { 1 }, "{case}");
+            if retried {
+                assert_eq!(reply.unwrap().text, "Fronts are fine.");
+                assert_ne!(requests[0].1["request_id"], requests[1].1["request_id"]);
+                assert_eq!(requests[0].1["question"], requests[1].1["question"]);
+                // The meta comes again, the analyst woken once
+                assert_eq!(
+                    events,
+                    [
+                        "Meta { route: Hard, escalated: false, wake_analyst: Some(\"FL dead\") }",
+                        "Meta { route: Hard, escalated: false, wake_analyst: None }",
+                        "Ack(\"Copy.\")",
+                        "Text(\"Fronts are fine.\")",
+                    ],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_rounds_of_tool_calls_in_one_response_fail_the_turn() {
+        let call = |id: &str| json!([{"id": id, "name": "sql", "input": {"query": "SELECT 1"}}]);
+        let (url, requests) = mock_headers(
+            vec![sse(&[
+                meta("hard", false, None),
+                calls(call("a"), "signed-1"),
+                calls(call("b"), "signed-2"),
+                done(),
+            ])],
+            "",
+        )
+        .await;
+        let (client, _) = client(url);
+        let recorder = Recorder::default();
+        let tools = tools(&recorder, &recorder, &recorder);
+
+        let (reply, _) = run(&client, &tools, None).await;
+        let error = format!("{:#}", reply.unwrap_err());
+        assert!(error.contains("two rounds of tool calls"), "{error}");
+        assert!(recorder.inputs.lock().unwrap().is_empty());
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 }

@@ -157,6 +157,17 @@ pub fn turns() -> u64 {
     TURNS.load(Ordering::Relaxed)
 }
 
+/// Counts a turn had with Bono Cloud, answered or not (see [`turns`]).
+pub(crate) fn count_turn() {
+    TURNS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A new request's tries: retried as often as a conversation's, each inference with its own
+/// `request_id` (see [`Lease::post`]).
+pub(crate) fn attempts() -> claude::Attempts {
+    claude::Attempts::new(MAX_RETRIES, true)
+}
+
 /// Sends the request `send` makes with the account's token, and once more with a new one if the
 /// website rejects it. A response that isn't a success is an error ([`claude::ApiError`]).
 async fn call<F>(account: &Account, send: impl Fn(&str) -> F) -> anyhow::Result<reqwest::Response>
@@ -483,11 +494,13 @@ impl Lease {
     /// lease's `session_id` (if there's one) and a `request_id` for each inference added, and
     /// returns the response once the website takes it, its body unread. A rejected token, an
     /// invalid lease and failures are handled as for a conversation's requests (see
-    /// [`claude::send`]); errors are readable.
+    /// [`claude::send`]), counting against `attempts` (see [`attempts`]), which a response that
+    /// breaks off may retry too; errors are readable.
     pub(crate) async fn post<T: Serialize>(
         &self,
         path: &str,
         body: &T,
+        attempts: &mut claude::Attempts,
     ) -> anyhow::Result<reqwest::Response> {
         #[derive(Serialize)]
         struct Leased<'a, T> {
@@ -500,9 +513,8 @@ impl Lease {
 
         let keeper = &self.0;
         let url = format!("{}{path}", keeper.base_url);
-        let mut attempts = claude::Attempts::new(MAX_RETRIES, true);
         let (resp, mut timing) = claude::send(
-            &mut attempts,
+            attempts,
             Some(self as &dyn claude::BearerSource),
             Some(self as &dyn claude::LeaseSource),
             |bearer, session_id, request_id| {
@@ -703,7 +715,7 @@ impl Model for Conversation {
     ) -> BoxFuture<'a, anyhow::Result<Reply>> {
         Box::pin(async move {
             let reply = self.inner.send_streaming(text, on_event).await;
-            TURNS.fetch_add(1, Ordering::Relaxed);
+            count_turn();
             reply.map_err(readable_error)
         })
     }

@@ -214,7 +214,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 
 /// One request's tries so far (see [`send`]), kept across the retries of a response that failed
 /// midway, which count against the same limit.
-pub(super) struct Attempts {
+pub(crate) struct Attempts {
     attempt: u32,
     max_retries: u32,
     /// The token the server rejected: a new one is asked for in its place, once per request
@@ -245,12 +245,12 @@ impl Attempts {
     }
 
     /// Whether a retry is left.
-    pub(super) fn left(&self) -> bool {
+    pub(crate) fn left(&self) -> bool {
         self.attempt < self.max_retries
     }
 
     /// Waits `wait` (a backoff without one) before retrying, as a new inference.
-    pub(super) async fn retry(&mut self, wait: Option<Duration>) {
+    pub(crate) async fn retry(&mut self, wait: Option<Duration>) {
         if self.request_id.is_some() {
             self.request_id = Some(new_request_id());
         }
