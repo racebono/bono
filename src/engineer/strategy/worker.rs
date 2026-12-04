@@ -1,0 +1,945 @@
+//! The strategy engine's one background thread (`ENGINEER_V2_STRATEGY.md`, "Module layout &
+//! threading" and "Wake-up events & re-rooting"). The derived thread sends it laps, stops, the
+//! live state and wake-ups; it refits the calibration when new rows arrive and, in races, re-roots
+//! the search on each wake-up and refines it a small batch at a time until the next message,
+//! publishing both snapshots behind short locks. The pit menu is read here too, so its HTTP calls
+//! never run on the UI thread.
+//!
+//! Between batches it drains every message waiting, so a burst of wake-ups re-roots once, on the
+//! newest live state, and an analyst's query is answered before the next batch.
+
+use super::{
+    Compound, Move, WakeEvent,
+    calibration::{
+        CalibrationSnapshot, FitContext, FittedCalibration, LapDigest, LapPool, LapRow,
+        PitStopRecord,
+    },
+    math::{KeyedRng, RngPurpose},
+    priors::ShippedPriors,
+    search::{CustomPlan, CustomPlanResult, SearchConfig, SearchSession, StrategySnapshot},
+    simulator::RaceState,
+};
+use crate::{
+    engineer::weather::{STEPS, live::WeatherNow},
+    sim::pit::{CornerMenu, PitMenu, PitService},
+};
+use std::{
+    collections::BTreeMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        mpsc::{self, TryRecvError},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+/// A search publishes its first snapshot once it has run this many races, then again every this
+/// many more, and when it reaches `max_races`. 64 paired races already separate moves a few
+/// tenths of a second apart, and take about 1.2 to 2 s in release with 20 to 36 moves (estimated
+/// from the measured 18 to 31 ms a race), where 256 would leave the analyst on the last root's
+/// plans for 5 to 8 s after each wake-up. Ranking for a snapshot costs about 0.1 s at 16k races,
+/// a small share of the 64 races between two
+const PUBLISH_RACES: usize = 64;
+/// How long [`Handle::score_custom_plan`] waits for its answer, over the worst case in release: a
+/// pit-menu read under way (LMU's two requests, each step of which may take 750 ms when LMU hangs,
+/// though a refused connection fails at once), the batch under way (under 0.5 s), the races up to
+/// [`PUBLISH_RACES`] after a re-root (about 2 s) and the query itself (about 1 s)
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The session as the derived thread sees it now. Task 9 fills it from the derived tables, so the
+/// worker never reads SQLite
+#[derive(Clone, Debug)]
+pub struct LiveState {
+    /// What the calibration fits for: the session (its `session_type` tells a race from practice,
+    /// qualifying or warmup), track, our class, `cars_now` and the rest. Its `compounds` is
+    /// replaced by the ones the worker finds we can fit
+    pub fit: FitContext,
+    /// The compounds our class runs in the standings now, for when the pit menu can't be read
+    pub standings_compounds: Vec<Compound>,
+    /// Our most-worn tyre's tread left (%), for the calibration's tyre life
+    pub our_wear_left_pct: Option<f64>,
+    /// The weather now, with the forecast and model the search's races run on
+    pub weather: Option<WeatherNow>,
+    /// The search's root in a race: every car of our class at the end of its lap in progress.
+    /// `None` outside races
+    pub race: Option<RaceState>,
+    /// Session time (s), stamped on the strategy snapshots
+    pub at_s: f64,
+}
+
+/// What the worker is sent. Task 9's derived thread sends the rows as they're written, the live
+/// state, then any wake-up it detects on the same tick
+#[derive(Debug)]
+pub enum WorkerMsg {
+    /// Laps of any car and session written to `lap_stats` since the last message
+    Laps(Vec<LapRow>),
+    /// Pit stops completed since
+    Stops(Vec<PitStopRecord>),
+    /// A saved recording's laps and stops from Bono Cloud
+    Digest(LapDigest),
+    /// The session now; only the newest of a burst counts
+    Live(Box<LiveState>),
+    /// Something the search re-roots on; sent after the `Live` that carries it
+    Wake(WakeEvent),
+    /// An analyst's query, answered on `reply` against the current search; dropped unanswered
+    /// when there's no race search
+    CustomPlan {
+        plan: CustomPlan,
+        reply: mpsc::Sender<CustomPlanResult>,
+    },
+    Shutdown,
+}
+
+/// The latest snapshots, each locked only to put a new one in or clone it out
+#[derive(Default)]
+struct Published {
+    calibration: Mutex<Option<CalibrationSnapshot>>,
+    strategy: Mutex<Option<StrategySnapshot>>,
+}
+
+/// The worker, for the derived thread and the tool. Dropping it ends the worker
+pub struct Handle {
+    send: mpsc::Sender<WorkerMsg>,
+    published: Arc<Published>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Starts the worker on its own thread, reading the pit menu through `pit_service` when there's
+/// one
+pub fn spawn(pit_service: Option<Arc<dyn PitService>>, config: SearchConfig) -> Handle {
+    let (send, recv) = mpsc::channel();
+    let published = Arc::new(Published::default());
+    let worker = Worker::new(pit_service, config, published.clone());
+    let thread = std::thread::Builder::new()
+        .name("bono-strategy".into())
+        .spawn(move || worker.run(&recv));
+    let thread = match thread {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            log::warn!("The strategy engine didn't start: {e}");
+            None
+        }
+    };
+    Handle {
+        send,
+        published,
+        thread,
+    }
+}
+
+impl Handle {
+    /// Queues `msg` without waiting
+    pub fn send(&self, msg: WorkerMsg) {
+        if self.send.send(msg).is_err() {
+            log::debug!("The strategy engine isn't running: a message to it was dropped");
+        }
+    }
+
+    pub fn calibration(&self) -> Option<CalibrationSnapshot> {
+        lock(&self.published.calibration).clone()
+    }
+
+    /// `None` outside races, and until a race's first search has run [`PUBLISH_RACES`] races
+    pub fn strategy(&self) -> Option<StrategySnapshot> {
+        lock(&self.published.strategy).clone()
+    }
+
+    /// Scores `plan` against the current race search. Blocks the caller for up to
+    /// [`QUERY_TIMEOUT`], so never call it on the UI thread. `None` without a race search, when
+    /// the worker has stopped, or when the answer takes longer
+    pub fn score_custom_plan(&self, plan: CustomPlan) -> Option<CustomPlanResult> {
+        let (reply, answer) = mpsc::channel();
+        self.send.send(WorkerMsg::CustomPlan { plan, reply }).ok()?;
+        answer.recv_timeout(QUERY_TIMEOUT).ok()
+    }
+}
+
+impl Drop for Handle {
+    /// Ends the worker and waits for it: at most the batch, refit or pit-menu read under way, so
+    /// drop it off the UI thread, as the engineer drops its tools
+    fn drop(&mut self) {
+        let _ = self.send.send(WorkerMsg::Shutdown);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            log::warn!("The strategy engine's thread panicked");
+        }
+    }
+}
+
+/// The messages drained between two batches, coalesced
+#[derive(Default)]
+struct Inbox {
+    /// Laps, stops or a digest arrived (already in the pool)
+    new_rows: bool,
+    /// The newest live state
+    live: Option<LiveState>,
+    /// The highest-priority wake-up (see [`priority`]), the newest of equals
+    wake: Option<WakeEvent>,
+    /// Every rival's pit-state change, in order: (vehicle id, entering the pits)
+    rival_pits: Vec<(i64, bool)>,
+    /// Our stop finished, so the pit menu is read again
+    our_stop: bool,
+    queries: Vec<(CustomPlan, mpsc::Sender<CustomPlanResult>)>,
+    shutdown: bool,
+}
+
+/// One root's search
+struct Search {
+    session: SearchSession,
+    /// What re-rooted it, and the session time of its root
+    wake: WakeEvent,
+    at_s: f64,
+    /// The rivals whose stop was requested at its root: the simulator stops them there in every
+    /// race, so its stop share for them says nothing about the stop's surprise
+    requested: Vec<i64>,
+    /// Races in the last snapshot published from it
+    published_races: usize,
+}
+
+struct Worker {
+    pit: Option<Arc<dyn PitService>>,
+    config: SearchConfig,
+    published: Arc<Published>,
+    pool: LapPool,
+    /// The compounds seen on laps, with the class that ran them, for when the pit menu can't be
+    /// read
+    lap_compounds: Vec<(String, Compound)>,
+    live: Option<LiveState>,
+    /// The matched sets the pit menu offers, read at the session's start and after our stops;
+    /// `None` when it couldn't be read
+    menu_compounds: Option<Vec<Compound>>,
+    /// The last fit, and the compounds it was given, which the search mounts
+    fitted: Option<Arc<FittedCalibration>>,
+    fitted_compounds: Vec<Compound>,
+    search: Option<Search>,
+    /// The leading move of the last strategy published this session, with its `held_for`
+    prev_best: Option<(Move, u32)>,
+    /// Each rival's stop surprise for the stop under way (see [`Worker::note_rival_pit`])
+    stop_probs: BTreeMap<i64, f64>,
+}
+
+impl Worker {
+    fn new(
+        pit: Option<Arc<dyn PitService>>,
+        config: SearchConfig,
+        published: Arc<Published>,
+    ) -> Self {
+        Self {
+            pit,
+            config,
+            published,
+            pool: LapPool::new(),
+            lap_compounds: Vec::new(),
+            live: None,
+            menu_compounds: None,
+            fitted: None,
+            fitted_compounds: Vec::new(),
+            search: None,
+            prev_best: None,
+            stop_probs: BTreeMap::new(),
+        }
+    }
+
+    /// Takes the messages waiting, a step's worth at a time, until shut down. While there's
+    /// nothing to refine it waits for a message without using the processor.
+    ///
+    /// A panic in a step (the fit or the search on some state nobody foresaw) is caught and logged:
+    /// the search it was on is dropped, the published snapshots stay, and the next wake-up
+    /// re-roots. Queries taken in that step get no answer, so their callers get `None` at once
+    fn run(mut self, recv: &mpsc::Receiver<WorkerMsg>) {
+        loop {
+            let first = if self.refining() {
+                match recv.try_recv() {
+                    Ok(msg) => Some(msg),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            } else {
+                match recv.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => return,
+                }
+            };
+            let mut inbox = Inbox::default();
+            for msg in first.into_iter().chain(recv.try_iter()) {
+                self.take(msg, &mut inbox);
+            }
+            if inbox.shutdown {
+                return;
+            }
+            if catch_unwind(AssertUnwindSafe(|| self.step(inbox))).is_err() {
+                log::error!("The strategy engine panicked; its search waits for the next wake-up");
+                self.search = None;
+            }
+        }
+    }
+
+    /// Whether the search has races left to run
+    fn refining(&self) -> bool {
+        (self.search.as_ref()).is_some_and(|s| s.session.races_done() < self.config.max_races)
+    }
+
+    /// Adds `msg` to `inbox`, rows straight into the pool
+    fn take(&mut self, msg: WorkerMsg, inbox: &mut Inbox) {
+        match msg {
+            WorkerMsg::Laps(rows) => {
+                for row in rows {
+                    self.note_compound(&row);
+                    self.pool.push_lap(row);
+                }
+                inbox.new_rows = true;
+            }
+            WorkerMsg::Stops(stops) => {
+                for stop in stops {
+                    self.pool.push_stop(stop);
+                }
+                inbox.new_rows = true;
+            }
+            WorkerMsg::Digest(digest) => {
+                for row in &digest.laps {
+                    self.note_compound(row);
+                }
+                self.pool.ingest_digest(digest);
+                inbox.new_rows = true;
+            }
+            WorkerMsg::Live(live) => inbox.live = Some(*live),
+            WorkerMsg::Wake(wake) => {
+                match wake {
+                    WakeEvent::RivalPitStateChanged {
+                        vehicle_id,
+                        entering_pits,
+                    } => inbox.rival_pits.push((vehicle_id, entering_pits)),
+                    WakeEvent::OurStopFinished => inbox.our_stop = true,
+                    _ => {}
+                }
+                if (inbox.wake.as_ref()).is_none_or(|kept| priority(&wake) >= priority(kept)) {
+                    inbox.wake = Some(wake);
+                }
+            }
+            WorkerMsg::CustomPlan { plan, reply } => inbox.queries.push((plan, reply)),
+            WorkerMsg::Shutdown => inbox.shutdown = true,
+        }
+    }
+
+    fn note_compound(&mut self, row: &LapRow) {
+        let Some(compound) = &row.front_compound else {
+            return;
+        };
+        let known = (self.lap_compounds.iter())
+            .any(|(class, c)| *class == row.class && same_name(c, compound));
+        if !known {
+            self.lap_compounds
+                .push((row.class.clone(), compound.clone()));
+        }
+    }
+
+    /// One step on the messages drained: a new session starts afresh and reads the pit menu, as
+    /// does our stop finishing; new rows (or our damage, or new compounds) refit the calibration;
+    /// rivals' pit-state changes are read on the search before it re-roots; then the queries are
+    /// answered and the search refined by a batch
+    fn step(&mut self, inbox: Inbox) {
+        let started = (inbox.live.as_ref()).is_some_and(|live| {
+            (self.live.as_ref()).is_none_or(|old| old.fit.session != live.fit.session)
+        });
+        if started {
+            self.search = None;
+            self.prev_best = None;
+            self.stop_probs.clear();
+            *lock(&self.published.strategy) = None;
+        }
+        if let Some(live) = inbox.live {
+            self.live = Some(live);
+        }
+        if self.live.is_none() {
+            return;
+        }
+        if started || inbox.our_stop {
+            self.menu_compounds = self.read_menu();
+        }
+        let compounds = self.mountable();
+        let refit = inbox.new_rows
+            || started
+            || self.fitted.is_none()
+            || compounds != self.fitted_compounds
+            || inbox.wake == Some(WakeEvent::Damage);
+        if refit {
+            self.refit(compounds);
+        }
+        if refit || inbox.wake.is_some() {
+            self.publish_calibration();
+        }
+        for &(vehicle_id, entering) in &inbox.rival_pits {
+            self.note_rival_pit(vehicle_id, entering);
+        }
+        if let Some(wake) = (inbox.wake).or(started.then_some(WakeEvent::PhaseChanged)) {
+            self.reroot(wake);
+        }
+        for (plan, reply) in inbox.queries {
+            self.answer(&plan, reply);
+        }
+        self.refine();
+    }
+
+    /// The matched sets the pit menu offers, read on this thread. `None` without a pit service,
+    /// when the read fails or the menu has no tyres
+    fn read_menu(&self) -> Option<Vec<Compound>> {
+        match self.pit.as_ref()?.read() {
+            Ok(menu) => menu_compounds(&menu),
+            Err(e) => {
+                log::debug!(
+                    "The strategy engine couldn't read the pit menu, so it takes the compounds \
+                     from the standings and laps: {e:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// The compounds we can fit: the pit menu's, else those in the standings and on our class's
+    /// laps
+    fn mountable(&self) -> Vec<Compound> {
+        if let Some(menu) = &self.menu_compounds {
+            return menu.clone();
+        }
+        let Some(live) = &self.live else {
+            return Vec::new();
+        };
+        let laps = (self.lap_compounds.iter())
+            .filter(|(class, _)| *class == live.fit.class)
+            .map(|(_, compound)| compound);
+        let mut found: Vec<Compound> = Vec::new();
+        for compound in live.standings_compounds.iter().chain(laps) {
+            if !found.iter().any(|known| same_name(known, compound)) {
+                found.push(compound.clone());
+            }
+        }
+        found
+    }
+
+    /// Fits the pool for the live session, able to fit `compounds`
+    fn refit(&mut self, compounds: Vec<Compound>) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        let ctx = FitContext {
+            compounds: compounds.clone(),
+            ..live.fit.clone()
+        };
+        let fitted = self
+            .pool
+            .fit(&ctx, ShippedPriors::shipped(), &mut fit_rng());
+        self.fitted = Some(Arc::new(fitted));
+        self.fitted_compounds = compounds;
+    }
+
+    fn publish_calibration(&self) {
+        let (Some(live), Some(fitted)) = (&self.live, &self.fitted) else {
+            return;
+        };
+        let wetness = (live.weather.as_ref())
+            .map_or(0.0, |weather| STEPS[usize::from(weather.state.step.min(5))]);
+        let wear_left = live.our_wear_left_pct.unwrap_or(f64::NAN);
+        let snapshot = fitted.snapshot(wetness, wear_left);
+        *lock(&self.published.calibration) = Some(snapshot);
+    }
+
+    /// The stop surprise for a rival whose pit state changed. The share of races in which the
+    /// search stopped it at the end of its root lap under the leading move is read from the search
+    /// as it was before this change re-roots it: on the first change of a stop (the request, or
+    /// the pit entry when no request was seen), as the next root has the stop requested, which
+    /// the simulator then makes in every race. It's read whenever no value is held for the stop
+    /// yet, unless the search's root already had the stop requested, and kept until the rival
+    /// leaves the pits
+    fn note_rival_pit(&mut self, vehicle_id: i64, entering: bool) {
+        if !entering {
+            self.stop_probs.remove(&vehicle_id);
+            return;
+        }
+        if self.stop_probs.contains_key(&vehicle_id) {
+            return;
+        }
+        let Some(search) = &self.search else {
+            return;
+        };
+        if search.requested.contains(&vehicle_id) {
+            return;
+        }
+        if let Some(p) = search.session.actual_rival_stop_probability(vehicle_id) {
+            self.stop_probs.insert(vehicle_id, p);
+        }
+    }
+
+    /// A new search from the live root, in a race with the weather and a fit to run on; none
+    /// otherwise
+    fn reroot(&mut self, wake: WakeEvent) {
+        self.search = None;
+        let (Some(live), Some(fitted)) = (&self.live, &self.fitted) else {
+            return;
+        };
+        let (Some(root), Some(weather)) = (&live.race, &live.weather) else {
+            return;
+        };
+        if !live.fit.session.session_type.eq_ignore_ascii_case("race") {
+            return;
+        }
+        let session = SearchSession::new(
+            root.clone(),
+            fitted.clone(),
+            weather.model.clone(),
+            weather.forecast.clone(),
+            self.fitted_compounds.clone(),
+            self.prev_best.clone(),
+            self.config.clone(),
+        );
+        // Without a car of ours there are no moves, and nothing to run
+        if session.moves().is_empty() {
+            return;
+        }
+        let requested = (root.cars.iter())
+            .filter(|car| !car.is_us && car.pit_requested)
+            .map(|car| car.vehicle_id)
+            .collect();
+        self.search = Some(Search {
+            session,
+            wake,
+            at_s: live.at_s,
+            requested,
+            published_races: 0,
+        });
+    }
+
+    /// Answers a query on the search, once it has the races a first snapshot has; no answer
+    /// without a search
+    fn answer(&mut self, plan: &CustomPlan, reply: mpsc::Sender<CustomPlanResult>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let session = &mut search.session;
+        session.run_batch(PUBLISH_RACES.saturating_sub(session.races_done()));
+        if session.races_done() > 0 {
+            // Nobody waiting for it any more is no error
+            let _ = reply.send(session.score_custom_plan(plan));
+        }
+    }
+
+    /// Runs the next batch, and publishes when due
+    fn refine(&mut self) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let max = self.config.max_races;
+        if search.session.races_done() < max {
+            search.session.run_batch(self.config.batch_size.max(1));
+        }
+        let races = search.session.races_done();
+        let due = races > search.published_races
+            && (races >= search.published_races + PUBLISH_RACES || races >= max);
+        if !due {
+            return;
+        }
+        let mut snapshot = search.session.snapshot(search.wake.clone(), search.at_s);
+        for rival in &mut snapshot.rivals {
+            rival.last_actual_stop_prob = self.stop_probs.get(&rival.vehicle_id).copied();
+        }
+        search.published_races = races;
+        self.prev_best = (snapshot.plans.first()).map(|plan| (plan.r#move.clone(), plan.held_for));
+        *lock(&self.published.strategy) = Some(snapshot);
+    }
+}
+
+/// How much a wake-up says, for the one a burst keeps: what it changed in our race, rarer and
+/// more decisive first. A lap finishing is routine; our damage most changes the moves
+fn priority(wake: &WakeEvent) -> u8 {
+    match wake {
+        WakeEvent::LapFinished => 0,
+        WakeEvent::WeatherChanged => 1,
+        WakeEvent::WeatherSurprise => 2,
+        WakeEvent::PhaseChanged => 3,
+        WakeEvent::RivalPitStateChanged { .. } => 4,
+        WakeEvent::OurStopFinished => 5,
+        WakeEvent::Damage => 6,
+    }
+}
+
+/// The matched sets `menu` offers: the compounds with a new tyre at all four corners, else those
+/// listed at all four. `None` without tyres in the menu
+fn menu_compounds(menu: &PitMenu) -> Option<Vec<Compound>> {
+    let corners = menu.corners.as_ref()?;
+    let on_all = |new_only: bool| {
+        let listed = |corner: &CornerMenu, name: &str| {
+            (corner.tyres.iter())
+                .any(|tyre| (!new_only || !tyre.used) && tyre.compound.eq_ignore_ascii_case(name))
+        };
+        let mut found: Vec<Compound> = Vec::new();
+        for tyre in &corners[0].tyres {
+            let name = &tyre.compound;
+            if corners.iter().all(|corner| listed(corner, name))
+                && !found
+                    .iter()
+                    .any(|known| known.name.eq_ignore_ascii_case(name))
+            {
+                found.push(Compound::from_name(name));
+            }
+        }
+        found
+    };
+    let new = on_all(true);
+    let found = if new.is_empty() { on_all(false) } else { new };
+    (!found.is_empty()).then_some(found)
+}
+
+/// The fit's draws: the same for every fit, so the published numbers move only with the data
+fn fit_rng() -> KeyedRng {
+    KeyedRng::new(0, 0, 0, RngPurpose::ParamDraw)
+}
+
+fn same_name(a: &Compound, b: &Compound) -> bool {
+    a.name.eq_ignore_ascii_case(&b.name)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engineer::{
+            strategy::{
+                calibration::{CarNow, SessionId},
+                simulator::{
+                    CarSimState, RaceLength,
+                    tests::{
+                        LAP_S, US, dry, dry_forecast, medium, new_set, pool_lap, race, rival, us,
+                        wet,
+                    },
+                },
+            },
+            weather::test_model::fitted,
+        },
+        sim::pit::Tyre,
+    };
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
+    };
+
+    /// The class car ahead of us, a second up the road, and the one behind
+    const AHEAD: i64 = 4;
+    const BEHIND: i64 = 5;
+
+    /// Polls `ready` until it gives a value, for up to a minute: debug builds are slow
+    fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(value) = ready() {
+                return value;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A search small enough for a debug build
+    fn config(max_races: usize) -> SearchConfig {
+        SearchConfig {
+            batch_size: 4,
+            max_races,
+            max_query_races: 16,
+            ..SearchConfig::default()
+        }
+    }
+
+    fn soft() -> Compound {
+        Compound::from_name("Soft")
+    }
+
+    /// Us and two rivals on lap 10 of 16 at Imola, dry, all with fuel to the flag; `requested`
+    /// the car ahead's stop
+    fn live(session_type: &str, at_s: f64, requested: bool) -> LiveState {
+        let ahead = CarSimState {
+            vehicle_id: AHEAD,
+            race_time_s: 1199.0,
+            pit_requested: requested,
+            ..rival(medium())
+        };
+        let behind = CarSimState {
+            vehicle_id: BEHIND,
+            race_time_s: 1203.0,
+            ..rival(medium())
+        };
+        let cars = vec![us(medium()), ahead, behind];
+        LiveState {
+            fit: FitContext {
+                session: SessionId {
+                    session_type: session_type.into(),
+                    number: 1,
+                },
+                track: "Imola".into(),
+                class: "LMP2".into(),
+                game_build: None,
+                cars: vec![CarNow {
+                    vehicle_id: US,
+                    is_player: true,
+                    class: "LMP2".into(),
+                    car_model: Some("Oreca 07".into()),
+                    laps_completed: 10,
+                    tank_capacity_l: Some(75.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                }],
+                compounds: Vec::new(),
+                estimated_lap_time_s: Some(LAP_S),
+                track_temp_c: Some(25.0),
+                game_use_per_lap: Some(2.5),
+                fuel_use_multiplier: Some(1.0),
+                tyre_wear_multiplier: Some(1.0),
+                min_stop_s: None,
+                live_damage: None,
+            },
+            standings_compounds: vec![medium(), wet()],
+            our_wear_left_pct: Some(80.0),
+            weather: Some(WeatherNow {
+                state: dry(),
+                forecast: dry_forecast(),
+                model: Arc::new(fitted()),
+                surprise: None,
+                outlook: None,
+                at: 600.0,
+            }),
+            race: Some(race(RaceLength::Laps { total: 16 }, dry(), cars)),
+            at_s,
+        }
+    }
+
+    fn send_live(handle: &Handle, live: LiveState) {
+        handle.send(WorkerMsg::Live(Box::new(live)));
+    }
+
+    /// The strategy published from the root taken at `at_s`, once it has `races`
+    fn strategy_at(handle: &Handle, at_s: f64, races: usize) -> StrategySnapshot {
+        wait_for(|| {
+            (handle.strategy()).filter(|snap| snap.at_s == at_s && snap.races_simulated >= races)
+        })
+    }
+
+    #[test]
+    fn practice_session_publishes_calibration_only_without_race_search() {
+        let handle = spawn(None, config(16));
+        let practice = |lap| {
+            let mut row = pool_lap(US, lap, 121.0, None);
+            row.session.session_type = "practice".into();
+            row.is_player = true;
+            row.fuel_used_l = Some(2.5);
+            row
+        };
+        handle.send(WorkerMsg::Laps((1..=5).map(practice).collect()));
+        // A root and weather too: still no search outside a race
+        send_live(&handle, live("practice", 1.0, false));
+        handle.send(WorkerMsg::Wake(WakeEvent::LapFinished));
+
+        let cal = wait_for(|| handle.calibration());
+        assert!(cal.pace.iter().any(|pace| pace.compound == medium()));
+        // Answered in order after the wake-up: no search to score against
+        let query = CustomPlan::Move(Move::StayOut);
+        assert!(handle.score_custom_plan(query).is_none());
+        assert!(handle.strategy().is_none());
+    }
+
+    /// A pit menu that hangs until the test lets it go, then fails, as LMU's web API does when it
+    /// doesn't answer
+    struct Hanging {
+        reads: AtomicUsize,
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl PitService for Hanging {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let _ = lock(&self.gate).recv_timeout(Duration::from_secs(60));
+            anyhow::bail!("timeout")
+        }
+
+        fn write(
+            &self,
+            _menu: &PitMenu,
+            _change: &crate::sim::pit::Resolved,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+    }
+
+    #[test]
+    fn failing_pit_service_falls_back_to_standings_without_blocking_and_burst_wakeups_coalesce() {
+        let (release, gate) = mpsc::channel();
+        let pit = Arc::new(Hanging {
+            reads: AtomicUsize::new(0),
+            gate: Mutex::new(gate),
+        });
+        let handle = spawn(Some(pit.clone()), config(16));
+        let mut first = live("race", 1.0, false);
+        first.standings_compounds = vec![soft(), wet()];
+        send_live(&handle, first);
+        // The worker is reading the pit menu at the session's start: the handle still answers
+        wait_for(|| (pit.reads.load(Ordering::SeqCst) == 1).then_some(()));
+        assert!(handle.calibration().is_none() && handle.strategy().is_none());
+
+        // A crash, a rival's pit entry, a wetness step, our stop and laps, all in a second, then
+        // the newest state: one re-root on it, for the crash
+        let mut burst = vec![
+            WakeEvent::Damage,
+            WakeEvent::RivalPitStateChanged {
+                vehicle_id: BEHIND,
+                entering_pits: true,
+            },
+            WakeEvent::WeatherChanged,
+            WakeEvent::OurStopFinished,
+            WakeEvent::PhaseChanged,
+        ];
+        burst.resize(20, WakeEvent::LapFinished);
+        for wake in burst {
+            handle.send(WorkerMsg::Wake(wake));
+        }
+        let mut newest = live("race", 2.0, false);
+        newest.standings_compounds = vec![soft(), wet()];
+        send_live(&handle, newest);
+        // The read fails, now and after our stop
+        drop(release);
+
+        let snap = strategy_at(&handle, 2.0, 16);
+        assert_eq!(snap.wake_event, WakeEvent::Damage);
+        assert_eq!(snap.races_simulated, 16);
+        assert!(!snap.plans.is_empty());
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
+        // The standings' compounds are fitted, without a lap on Softs
+        let cal = handle.calibration().unwrap();
+        assert!(cal.pace.iter().any(|pace| pace.compound == soft()));
+    }
+
+    #[test]
+    fn rival_pit_entry_captures_pre_reset_stop_surprise_probability() {
+        let handle = spawn(None, config(16));
+        send_live(&handle, live("race", 1.0, false));
+        let before = strategy_at(&handle, 1.0, 16);
+        let ahead = |snap: &StrategySnapshot| {
+            let rival = snap.rivals.iter().find(|r| r.vehicle_id == AHEAD);
+            rival.unwrap().clone()
+        };
+        assert_eq!(ahead(&before).last_actual_stop_prob, None);
+
+        // The same search, run here: the share the worker must have read before re-rooting
+        let state = live("race", 1.0, false);
+        let ctx = FitContext {
+            compounds: vec![medium(), wet()],
+            ..state.fit.clone()
+        };
+        let cal = LapPool::new().fit(&ctx, ShippedPriors::shipped(), &mut fit_rng());
+        let weather = state.weather.unwrap();
+        let mut session = SearchSession::new(
+            state.race.unwrap(),
+            Arc::new(cal),
+            weather.model,
+            weather.forecast,
+            vec![medium(), wet()],
+            None,
+            config(16),
+        );
+        session.run_batch(16);
+        let expected = session.actual_rival_stop_probability(AHEAD).unwrap();
+        assert!(expected < 1.0, "{expected}");
+
+        // The car ahead requests a stop: the new root stops it in every race...
+        send_live(&handle, live("race", 2.0, true));
+        handle.send(WorkerMsg::Wake(WakeEvent::RivalPitStateChanged {
+            vehicle_id: AHEAD,
+            entering_pits: true,
+        }));
+        let requested = ahead(&strategy_at(&handle, 2.0, 16));
+        assert_eq!(requested.next_stop.unwrap().lap_p90, 10);
+        // ...but the surprise is the share before it
+        assert_eq!(requested.last_actual_stop_prob, Some(expected));
+        // Entering the pits keeps it, rather than reading the requested root's share
+        send_live(&handle, live("race", 3.0, true));
+        handle.send(WorkerMsg::Wake(WakeEvent::RivalPitStateChanged {
+            vehicle_id: AHEAD,
+            entering_pits: true,
+        }));
+        let entering = ahead(&strategy_at(&handle, 3.0, 16));
+        assert_eq!(entering.last_actual_stop_prob, Some(expected));
+        // Leaving them ends the stop
+        send_live(&handle, live("race", 4.0, false));
+        handle.send(WorkerMsg::Wake(WakeEvent::RivalPitStateChanged {
+            vehicle_id: AHEAD,
+            entering_pits: false,
+        }));
+        let left = ahead(&strategy_at(&handle, 4.0, 16));
+        assert_eq!(left.last_actual_stop_prob, None);
+    }
+
+    #[test]
+    fn priority_custom_plan_preempts_continuous_search_promptly() {
+        // A search that would run for hours
+        let handle = spawn(None, config(1_000_000));
+        send_live(&handle, live("race", 1.0, false));
+        let first = strategy_at(&handle, 1.0, PUBLISH_RACES);
+
+        let start = Instant::now();
+        let plan = CustomPlan::StopOnLap {
+            lap: 12,
+            service: new_set(wet()),
+        };
+        let res = handle.score_custom_plan(plan.clone());
+        let res = res.expect("answered between batches");
+        assert!(start.elapsed() < QUERY_TIMEOUT);
+        assert_eq!(res.plan, plan);
+        assert_eq!(res.expected.races, 16);
+        assert!(res.vs_leader.is_some());
+        // The search goes on after it
+        let races = first.races_simulated;
+        wait_for(|| (handle.strategy()).filter(|snap| snap.races_simulated > races));
+    }
+
+    #[test]
+    fn pit_menu_offers_compounds_new_at_all_four_corners() {
+        let tyre = |compound: &str, used: bool| Tyre {
+            compound: compound.into(),
+            used,
+            tread_pct: None,
+        };
+        let menu = |corner: &dyn Fn(usize) -> Vec<Tyre>| PitMenu {
+            corners: Some(std::array::from_fn(|i| CornerMenu {
+                fitted: None,
+                tyres: corner(i),
+                pressure_kpa: None,
+            })),
+            ..PitMenu::default()
+        };
+        // Mediums new everywhere, Softs used at one corner, Wets only used
+        let mixed = menu(&|i| {
+            vec![
+                tyre("Medium", false),
+                tyre("Soft", i == 3),
+                tyre("Wet", true),
+            ]
+        });
+        assert_eq!(menu_compounds(&mixed), Some(vec![medium()]));
+        // Nothing new: every compound listed at all four corners
+        let used = menu(&|i| {
+            let mut tyres = vec![tyre("Medium", true), tyre("wet", true)];
+            if i > 0 {
+                tyres.push(tyre("Soft", true));
+            }
+            tyres
+        });
+        assert_eq!(
+            menu_compounds(&used),
+            Some(vec![medium(), Compound::from_name("wet")])
+        );
+        assert_eq!(menu_compounds(&PitMenu::default()), None);
+        assert_eq!(menu_compounds(&menu(&|_| Vec::new())), None);
+    }
+}

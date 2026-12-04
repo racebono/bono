@@ -30,8 +30,9 @@ const MIN_POS_DIFF: f64 = 0.05;
 /// twin, and its gain comes from a handful of races
 const MIN_SPLIT_SHARE: f64 = 0.1;
 /// The most races an analyst's query replays: the first of the races run, so an answer takes
-/// about 2 × this many races' simulation however long the search has run
-const MAX_QUERY_RACES: usize = 1024;
+/// about 2 × this many races' simulation however long the search has run. About 1 s in release,
+/// estimated from 2 × 1024 races measured at about 4 s, while the worker's search waits for it
+const MAX_QUERY_RACES: usize = 256;
 /// A forecast point with this rain chance or more counts as rain, for the short fill to the
 /// forecast's next change
 const RAINY_CHANCE: f64 = 0.5;
@@ -39,7 +40,9 @@ const RAINY_CHANCE: f64 = 0.5;
 /// The search's knobs (the spec's "left to the builder")
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
-    /// Races a batch runs every move on
+    /// Races a batch runs every move on. The worker runs one between messages, so it stays short:
+    /// with 20 to 36 moves a race takes about 18 to 31 ms in release (measured), so 16 races keep
+    /// a batch under about 0.5 s, and a wake-up or query waits no longer
     pub batch_size: usize,
     /// The most races a root runs, after which the search waits for the next wake-up
     pub max_races: usize,
@@ -60,7 +63,7 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            batch_size: 256,
+            batch_size: 16,
             max_races: 16_384,
             max_run_dry_prob: 0.015,
             pos_tie_z: 1.0,
