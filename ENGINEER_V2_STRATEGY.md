@@ -401,9 +401,9 @@ options forbidden by pit window, fuel limits, or required compound rules):
    condition AST or fuel-saving targets in v1).
 
 #### 2.2 One simulated race, lap by lap (Common Random Numbers)
-Races are generated in paired batches (e.g. batches of 128 or 256 races at a time so published
-results refresh smoothly as compute accumulates, *my call*). Every root move is simulated on the
-**exact same batch** of races `#1 … #M`.
+Races are generated in paired batches (16 races at a time as built, published every 64, so
+results refresh smoothly as compute accumulates, *my call*; see **Implementation notes**).
+Every root move is simulated on the **exact same batch** of races `#1 … #M`.
 
 Before lap 1 of race `#k`, draw once from race `#k`'s seed:
 - one weather `Scenario` multiplier triple via `weather::scenario::start_scenario`;
@@ -531,8 +531,8 @@ engine (and the analyst):
 - weather surprise crosses its threshold.
 
 On each wake-up, the engine updates its live state (and refits Calibration if new laps/stops
-arrived), resets the search root, and begins publishing fresh paired batches once a minimum batch
-(e.g. 256 races, *my call*) separates the moves, refining continuously until the next wake-up.
+arrived), resets the search root, and publishes fresh paired results every 64 races (as built,
+*my call*), refining continuously until the next wake-up.
 
 ---
 
@@ -636,3 +636,54 @@ analyst digest and fallback model can read it in words without extra tools):
     beat staying out; `box opposite` stays suppressed when rival stop chance is near zero;
   - ignored back-test over `D:\LMUData\` recordings checking rival stop timing/compound accuracy
     and measuring rollouts/second on one core.
+
+---
+
+## Implementation notes (v1 as built)
+
+Where the build departs from, or pins down, the design above.
+
+- **Priors:** `shipped_priors.json` is hand-seeded from measurements of the online Imola race; its
+  `source` list says where each number came from and which are guesses. The offline fitting
+  harness over `D:\LMUData` (priors, rival stop model `λ, φ, κ, δ, b`, passing chance, repair
+  durations) and the ignored Imola back-test are deferred.
+- **Search sizes:** batches of 16 races, a snapshot published every 64 races, at most 16,384 races
+  per root; an analyst query replays at most the first 256 races.
+- **Weather in the simulator:** each race's weather is drawn on a fixed time grid (the root's
+  reference lap as the step), and the forecast look-ahead is cached per race at each grid step, so
+  every move of a race reads the same weather and look-ahead.
+- **Simplicity guard:** besides its time margin, a conditional move (`box opposite`, `mirror`) is
+  promoted above staying out or the best `box now` only when its target stops on the root lap in
+  10–90% of the races; the same 10–90% split rule decides whether a hinge is shown.
+- **Stop surprise:** the modelled chance of the stop a rival just made is taken over the races in
+  which it hadn't already stopped before that lap.
+- **Fits:** tyre wear priors are in log space, so wear stays positive; the lap-time knots have
+  AR(1) priors with ρ = 0.7; the damage residual is capped at 10% of a clean lap and is measured
+  only while the car has bodywork damage.
+- **Damage measure:** one measure, the sum of the body zones' damage, decides whether a stop
+  repaired (damaged at pit entry, none by the out lap's end), what a repair costs (zones ×
+  the calibration's `repair_s_per_severity`, read from its published `PitCosts`; the fit currently
+  passes the prior through), and whether the live damage residual is measured.
+- **Stationary time:** LMU records no pit speed limit, so a stop's stationary time is the span
+  from the first to the last pit-lane telemetry row under 1 m/s between the in lap's start and the
+  out lap's end. Checked read-only on the recordings: offline AI stops measured 39–46 s; the span
+  moves under a second for thresholds between 0.3 and 3 m/s (speed jitters up to about 0.6 m/s on
+  the jacks, so summing time under a low threshold undercounts); and it agrees within 0.4 s with
+  the `exiting` → NULL interval of `pit_state` on several cars, offline and online.
+- **LMU `pit_state`:** `none` → `requested` → `entering` (from pit lane entry) → `exiting` (from
+  arrival at the box until the car drives off) → NULL (box to the lane's end) → `none` (back on
+  track, as its lap count rises). `stopped` never appears, and some cars go to `entering` without
+  `requested`. Standings rows are written on change, so they're sparse. So: our stop is finished
+  on `entering`/`exiting` → `none`; a rival's `Entered` fires on `entering`, or `exiting` when the
+  entry fell between two reads; its `Left` on any → `none`; and `requested`, `entering` and
+  `exiting` all count as committed to stopping at the root.
+- **Refits:** a refit for rivals' new laps waits at most 5 s after the last one (a choice, to keep
+  the worker searching on a full field); our own laps, new stops, a new session, a new compound and
+  our damage refit at once.
+- **Race rules in LMU:** none reach the engine yet: LMU's recordings carry no pit window or
+  compound-change rule (both NULL), and no minimum stop time is read, so the pit window is always
+  open, `min_stop_s` is `None` and `must_change_compound` is false.
+- **Bono Cloud digests:** not produced yet; history comes only from the local recordings.
+- **Passing chance:** `class_car_ahead` isn't derived from live data yet (it needs the class's track
+  order at each lap's line, which the sparse standings don't give reliably), so live laps don't
+  update the passing-chance fit and it stays on its prior.
