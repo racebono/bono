@@ -124,7 +124,7 @@ pub struct GateInput {
     /// Our outstanding penalties
     pub penalties: u32,
     pub track_limit_points_left: Option<u32>,
-    /// Whether the strategy engine has published a settled batch for the current root
+    /// Whether the strategy engine has published plans this race (its first settled batch)
     pub strategy_settled: bool,
     /// The strategy engine's top move
     pub top_move_id: Option<String>,

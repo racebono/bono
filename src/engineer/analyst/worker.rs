@@ -39,12 +39,11 @@ pub const MAX_TOOL_CALLS_PER_WAKE: usize = 4;
 /// at the latest after `MAX_TOOL_CALLS_PER_WAKE` of them
 const MAX_TURNS_PER_WAKE: usize = MAX_TOOL_CALLS_PER_WAKE + 1;
 
-/// How long a wake waits after it's started before reading the race for its digest, so events
-/// that come together make one wake and the strategy engine can re-root on them first (a guess at
-/// its settle time, not measured). A wake for the pilot's remark alone doesn't wait.
-///
-/// The spec asks to wait for the strategy engine's first settled batch for the new root, bounded
-/// by a wait like this one. That engine isn't merged here yet: until it is, this is a fixed wait.
+/// Most a wake waits after it's started before reading the race for its digest, for the strategy
+/// engine to publish plans re-rooted on the race after the event: it ends sooner once a tick
+/// brings them (see [`AnalystTick::strategy_root_s`]). Bounded, so an event the engine doesn't
+/// re-root on, or a slow re-root, can't hold an urgent wake for long. A guess at the engine's
+/// settle time, not measured. A wake for the pilot's remark alone doesn't wait.
 const SETTLE_WAIT: Duration = Duration::from_secs(3);
 
 /// The rows `sql` returns when the model doesn't say
@@ -111,6 +110,10 @@ pub struct AnalystTick {
     pub weather_surprise: Option<Surprise>,
     /// The chance (0-1) the strategy engine gave each class rival that pitted this tick
     pub rival_stop_chances: Vec<f64>,
+    /// The session time of the race state the strategy engine's latest plans start from (its
+    /// snapshot's `at_s`), if it has published any. Plans from a state after the last tick before
+    /// a wake started are the engine's settled answer to the wake's event.
+    pub strategy_root_s: Option<f64>,
 }
 
 enum Msg {
@@ -209,9 +212,11 @@ type Turns = BoxFuture<'static, std::thread::Result<Result<AnalystOutput, Analys
 
 /// The wake in flight
 enum Wake {
-    /// Waiting for events to settle before the race is read for its digest
+    /// Waiting for events to settle before the race is read for its digest: until the strategy
+    /// engine publishes plans from a race state after `after_s` (session time), or `until`
     Settling {
         until: Instant,
+        after_s: f64,
         reasons: Vec<WakeReason>,
     },
     /// Reading the race, then talking to Bono Cloud. Dropping it cancels whichever is under way.
@@ -309,6 +314,12 @@ impl Worker {
         if !input.is_race || restarted {
             self.end_session();
         }
+        // What a wake this tick starts for happened since the last tick: the engine's plans from a
+        // later state have seen it
+        let event_after_s = match (&self.latest, restarted) {
+            (Some(prev), false) => prev.now_s,
+            _ => f64::NEG_INFINITY,
+        };
         // Every tick, so staleness is seen (and mirrored) as soon as it happens
         let current = self.read_brief(&input.check_state());
 
@@ -337,10 +348,18 @@ impl Worker {
                 } else {
                     self.wake = Some(Wake::Settling {
                         until: Instant::now() + SETTLE_WAIT,
+                        after_s: event_after_s,
                         reasons,
                     });
                 }
             }
+        }
+        // The engine settled on the race after the event: the wait ends
+        if let Some(Wake::Settling { after_s, .. }) = &self.wake
+            && tick.strategy_root_s.is_some_and(|root_s| root_s > *after_s)
+            && let Some(Wake::Settling { reasons, .. }) = self.wake.take()
+        {
+            self.run_wake(reasons, &input);
         }
     }
 
@@ -855,6 +874,7 @@ mod tests {
             race,
             weather_surprise: None,
             rival_stop_chances: vec![],
+            strategy_root_s: None,
         }
     }
 
@@ -1300,6 +1320,37 @@ mod tests {
         // Mirrored as the race reads it now
         let row = fakes.mirror.last().unwrap();
         assert!(row.stale, "{row:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_runs_once_the_engine_publishes_plans_from_after_its_event() {
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            final_reply("Box under the FCY."),
+        ]);
+        let (worker, _calls) = fakes.spawn();
+        let rooted = |race: GateInput, root_s: f64| AnalystTick {
+            strategy_root_s: Some(root_s),
+            ..tick(race)
+        };
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 1);
+        worker.push_state(rooted(race(1, 150.0), 140.0));
+        step().await;
+
+        // The FCY came after the tick at 150 s: plans from the state at 140 s or 150 s predate it
+        worker.push_state(rooted(fcy(1, 200.0), 140.0));
+        step().await;
+        worker.push_state(rooted(fcy(1, 201.0), 150.0));
+        step().await;
+        assert_eq!(fakes.client.requests().len(), 1);
+        // Plans from after it end the wait at once
+        worker.push_state(rooted(fcy(1, 202.0), 199.0));
+        step().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: fcy_change"));
     }
 
     #[tokio::test(start_paused = true)]

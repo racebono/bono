@@ -19,13 +19,16 @@
 use super::*;
 use crate::engineer::{
     strategy::{
-        Compound, FuelTarget, Move, PitServiceChoice, RivalPit, WakeEvent,
+        Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, RivalPit, WakeEvent,
         calibration::{
             CalibrationSnapshot, CarNow, FitContext, LapRow, LiveDamageInput, PaceSource,
             PitStopRecord, SessionId, UNKNOWN_TANK_L,
         },
         priors::ShippedPriors,
-        search::{PlanSummary, StopForecast, StrategySnapshot, Trigger},
+        search::{
+            CustomPlan, CustomPlanResult, Expected, PlanSummary, StopForecast, StrategySnapshot,
+            Trigger,
+        },
         simulator::{CarSimState, RaceLength, RaceState},
         worker::{Handle, LiveState, WorkerMsg},
     },
@@ -1286,22 +1289,13 @@ fn write_strategy(conn: &Connection, strategy: &StrategySnapshot) -> rusqlite::R
 fn write_plan(conn: &Connection, plan: &PlanSummary) -> rusqlite::Result<()> {
     let e = &plan.expected;
     let mut summary = format!(
-        "#{} {}: P{:.1} (P{:.0}–P{:.0}) in class, {:.1} laps",
+        "#{} {}: {}",
         plan.rank,
         move_text(&plan.r#move),
-        e.pos_mean,
-        e.pos_p10,
-        e.pos_p90,
-        e.laps_mean,
+        expected_text(e)
     );
-    if e.p_dry > 0.0 {
-        summary.push_str(&format!(", runs dry in {:.1}% of races", e.p_dry * 100.0));
-    }
     if let Some(lead) = &plan.lead_over_next {
-        summary.push_str(&format!(
-            "; ahead of the next by {:+.2} places (±{:.2}) and {:+.1} s (±{:.1})",
-            lead.pos_mean, lead.pos_se, lead.time_s_mean, lead.time_s_se,
-        ));
+        summary.push_str(&format!("; ahead of the next by {}", lead_text(lead)));
     }
     if plan.held_for > 0 {
         summary.push_str(&format!("; has led {} restarts in a row", plan.held_for));
@@ -1361,6 +1355,58 @@ fn write_plan(conn: &Connection, plan: &PlanSummary) -> rusqlite::Result<()> {
     )
 }
 
+/// A plan's figures, as a `plan` row's summary gives them: "P3.2 (P2–P5) in class, 41.0 laps,
+/// runs dry in 1.5% of races"
+fn expected_text(e: &Expected) -> String {
+    let mut text = format!(
+        "P{:.1} (P{:.0}–P{:.0}) in class, {:.1} laps",
+        e.pos_mean, e.pos_p10, e.pos_p90, e.laps_mean,
+    );
+    if e.p_dry > 0.0 {
+        text.push_str(&format!(", runs dry in {:.1}% of races", e.p_dry * 100.0));
+    }
+    text
+}
+
+/// "+0.40 places (±0.10) and +3.2 s (±1.1)"
+fn lead_text(lead: &LeadDelta) -> String {
+    format!(
+        "{:+.2} places (±{:.2}) and {:+.1} s (±{:.1})",
+        lead.pos_mean, lead.pos_se, lead.time_s_mean, lead.time_s_se,
+    )
+}
+
+/// The analyst's `score_custom_plan` answer, with the figures of a `plan` row of `strategy_now`
+/// and its race time: "stay out to lap 30, then box: new Wet, full tank: P3.2 (P2–P5) in class,
+/// 41.0 laps, 3712.4 s (3700.1–3725.0 s) at the flag; against the leading move (stay out): -0.20
+/// places (±0.10) and -2.1 s (±0.9), over 256 races"
+pub(crate) fn custom_plan_text(result: &CustomPlanResult) -> String {
+    let e = &result.expected;
+    let plan = match &result.plan {
+        CustomPlan::Move(m) => move_text(m),
+        CustomPlan::StopOnLap { lap, service } => {
+            format!("stay out to lap {lap}, then box: {}", service_text(service))
+        }
+    };
+    let mut text = format!("{plan}: {}", expected_text(e));
+    if e.time_s_mean > 0.0 {
+        text.push_str(&format!(
+            ", {:.1} s ({:.1}–{:.1} s) at the flag",
+            e.time_s_mean, e.time_s_p10, e.time_s_p90
+        ));
+    }
+    match &result.vs_leader {
+        Some((leader, lead)) => text.push_str(&format!(
+            "; against the leading move ({}): {}",
+            move_text(leader),
+            lead_text(lead)
+        )),
+        None => text.push_str("; no leading move to compare with"),
+    }
+    text.push_str(&format!(", over {} races", e.races));
+    text
+}
+
 /// "stops ~L31 (L29–L33) in 80% of races, Wet 70%"
 fn stop_text(who: &str, stop: &StopForecast) -> String {
     format!(
@@ -1376,7 +1422,7 @@ fn stop_text(who: &str, stop: &StopForecast) -> String {
 
 /// A move in words: "stay out", "box now: new Medium, fuel to the flag", "box opposite vehicle 4
 /// (if it stays out): ..."
-fn move_text(m: &Move) -> String {
+pub(crate) fn move_text(m: &Move) -> String {
     match m {
         Move::StayOut => "stay out".into(),
         Move::BoxNow(service) => format!("box now: {}", service_text(service)),
@@ -1477,6 +1523,64 @@ mod tests {
         (states.iter())
             .map(|(vehicle, state)| (*vehicle, (*state).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn a_custom_plan_reads_as_a_strategy_now_plan() {
+        let service = PitServiceChoice {
+            compound: Compound::from_name("Wet"),
+            change_tyres: true,
+            fuel: FuelTarget::Full,
+            repair_bodywork: true,
+        };
+        let expected = Expected {
+            races: 256,
+            pos_mean: 3.24,
+            pos_p10: 2.0,
+            pos_p90: 5.0,
+            laps_mean: 41.0,
+            time_s_mean: 3712.44,
+            time_s_p10: 3700.1,
+            time_s_p90: 3725.0,
+            p_dry: 0.015,
+        };
+        let lead = LeadDelta {
+            pos_mean: -0.2,
+            pos_se: 0.1,
+            time_s_mean: -2.14,
+            time_s_se: 0.9,
+        };
+        let mut result = CustomPlanResult {
+            plan: CustomPlan::StopOnLap {
+                lap: 30,
+                service: service.clone(),
+            },
+            expected: expected.clone(),
+            vs_leader: Some((Move::StayOut, lead)),
+        };
+        assert_eq!(
+            custom_plan_text(&result),
+            "stay out to lap 30, then box: new Wet, full tank, repair: P3.2 (P2–P5) in class, \
+             41.0 laps, runs dry in 1.5% of races, 3712.4 s (3700.1–3725.0 s) at the flag; \
+             against the leading move (stay out): -0.20 places (±0.10) and -2.1 s (±0.9), \
+             over 256 races"
+        );
+
+        // A move names its rival by vehicle id, as the plan rows do
+        result.plan = CustomPlan::Move(Move::Mirror {
+            target_vehicle_id: 12,
+            service,
+        });
+        result.vs_leader = None;
+        let text = custom_plan_text(&result);
+        assert!(
+            text.starts_with("mirror vehicle 12 (if it pits): new Wet, full tank, repair: P3.2"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("; no leading move to compare with, over 256 races"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -32,6 +32,8 @@ use std::{
 
 mod feed;
 
+pub(crate) use feed::{custom_plan_text, move_text};
+
 /// How often the thread looks for new rows
 const TICK: Duration = Duration::from_millis(100);
 /// How often the thread publishes its progress for the scheduled requests
@@ -501,6 +503,8 @@ pub struct AnalystRace {
     pub weather: Option<String>,
     /// The event's tyre rules, if it has any
     pub tyre_rules: Option<String>,
+    /// `strategy_now`'s rows in words, a line each: none before the strategy engine has any
+    pub strategy: Option<String>,
     /// The other cars of the player's class
     pub rivals: Vec<RivalDigestLine>,
 }
@@ -573,9 +577,27 @@ fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
     })
     .collect::<Vec<_>>();
 
+    // As the answer path reads them (`summary`), in the order `feed::write_strategy_now` writes
+    let strategy = rows(
+        conn,
+        "SELECT kind, summary FROM strategy_now ORDER BY CASE kind \
+         WHEN 'calibration' THEN 0 WHEN 'pace' THEN 1 WHEN 'search' THEN 2 WHEN 'plan' THEN 3 \
+         ELSE 4 END, rank, rowid",
+        [],
+    )?
+    .iter()
+    .map(|r| {
+        let (kind, summary) = (
+            r.text("kind").unwrap_or("?"),
+            r.text("summary").unwrap_or(""),
+        );
+        format!("{kind}: {summary}")
+    })
+    .collect::<Vec<_>>();
+
     let rivals = rows(
         conn,
-        "SELECT c.class_position, c.car_number, c.team, c.race_gap_to_player_s, \
+        "SELECT c.vehicle_id, c.class_position, c.car_number, c.team, c.race_gap_to_player_s, \
          c.front_compound, c.rear_compound, c.pit_stops, c.last_lap_s, \
          (SELECT d.name FROM drivers_now d WHERE d.vehicle_id = c.vehicle_id \
          ORDER BY d.last_seen_s DESC LIMIT 1) AS driver \
@@ -588,6 +610,7 @@ fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
         Some(RivalDigestLine {
             class_pos: count(r, "class_position")?,
             car_number: r.text("car_number").unwrap_or("?").to_owned(),
+            vehicle_id: r.i("vehicle_id"),
             name: (r.text("driver").or(r.text("team")))
                 .unwrap_or("unknown")
                 .to_owned(),
@@ -614,6 +637,7 @@ fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
         },
         weather,
         tyre_rules: (!tyre_rules.is_empty()).then(|| tyre_rules.join("; ")),
+        strategy: (!strategy.is_empty()).then(|| strategy.join("\n")),
         rivals,
     })
 }
@@ -14805,6 +14829,43 @@ mod tests {
         assert_eq!(rival.name, "Lena Fischer");
         assert_eq!(rival.compound, "Medium");
         assert!(rival.summary.starts_with("pit stops "), "{rival:?}");
+        assert!(rival.vehicle_id.is_some(), "{rival:?}");
+        // Without a strategy engine, nothing in `strategy_now` to say
+        assert_eq!(race.strategy, None);
+    }
+
+    #[test]
+    fn the_analysts_strategy_is_strategy_now_in_words() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO race_state (track) VALUES ('Test Ring');
+             INSERT INTO cars_now (vehicle_id, is_player, car_number, vehicle_class, \
+                 class_position, lap) \
+             VALUES (1, 1, '22', 'LMP2', 2, 5), (12, 0, '7', 'LMP2', 1, 5);
+             INSERT INTO strategy_now (kind, rank, summary) VALUES \
+                 ('rival', NULL, 'vehicle 12: stops ~L31'), ('plan', 2, '#2 box now'), \
+                 ('plan', 1, '#1 stay out'), ('search', NULL, '1024 races'), \
+                 ('pace', NULL, 'Medium: 100 s'), ('calibration', NULL, 'use 3 L a lap');",
+        )
+        .unwrap();
+        let race = analyst_race(&conn).unwrap();
+        assert_eq!(
+            race.strategy.as_deref(),
+            Some(
+                "calibration: use 3 L a lap\npace: Medium: 100 s\nsearch: 1024 races\n\
+                 plan: #1 stay out\nplan: #2 box now\nrival: vehicle 12: stops ~L31"
+            )
+        );
+        // The rival as `score_custom_plan` names it, and as the strategy rows do
+        let rival = &race.rivals[0];
+        assert_eq!(
+            (rival.car_number.as_str(), rival.vehicle_id),
+            ("7", Some(12))
+        );
+
+        conn.execute("DELETE FROM strategy_now", []).unwrap();
+        assert_eq!(analyst_race(&conn).unwrap().strategy, None);
     }
 
     /// The analyst's `sql` reads the derived tables only: nothing of the recording attached under

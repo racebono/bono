@@ -81,6 +81,12 @@ label, rain_in_10_min_pct, rain_in_30_min_pct, dry_in_30_min_pct, median_wetness
 energy_used_pct, wetness_avg_pct, track_c, compound): our laps in the event's earlier sessions
 - setup_now(name, value, changed_lap)
 - setup_changes(name, lap, old_value, new_value, source)
+- strategy_now(kind, rank, subject, vehicle_id, summary, at_s, use_per_lap, use_unit, \
+laps_to_floor, residual_s, damage_s, lane_loss_s, lap_s, lap_sd_s, position, position_p10, \
+position_p90, time_s, dry_pct, lead_position, lead_position_err, lead_s, lead_err_s, held_for, \
+stop_lap, stop_lap_p10, stop_lap_p90, stop_pct, stop_compound, surprise_pct): the rows behind \
+STRATEGY_NOW, by kind: calibration, pace (1 a compound), search, plan (by rank), rival (1 a class \
+rival)
 
 OUTPUT
 brief, always:
@@ -141,7 +147,8 @@ pub fn analyst_tool_schemas() -> Value {
                     "target_car_number": {
                         "type": "string",
                         "description": "For box_opposite and mirror: the rival's car number, as \
-                            the digest's # gives it"
+                            the digest's # gives it (RIVALS also gives the vehicle id \
+                            STRATEGY_NOW names it by)"
                     },
                     "lap": {
                         "type": "integer",
@@ -254,6 +261,7 @@ mod tests {
             "earlier_laps",
             "setup_now",
             "setup_changes",
+            "strategy_now",
         ] {
             assert!(prompt.contains(&format!("{table}(")), "{table} missing");
         }

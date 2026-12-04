@@ -1,29 +1,12 @@
-//! The plans the analyst's `score_custom_plan` tool scores, mirroring the strategy engine's
-//! `CustomPlan`, `Move`, `PitServiceChoice` and `FuelTarget` until that engine merges here, and
-//! the tool's input read into one.
+//! The plans the analyst's `score_custom_plan` tool scores: the tool's input read into the strategy
+//! engine's `CustomPlan`, `Move` and `PitServiceChoice`, except that a rival is named by its car
+//! number until [`CustomPlan::resolve`] maps it to a vehicle id.
 
+use crate::engineer::strategy::{
+    Compound, FuelTarget, Move, PitServiceChoice, search::CustomPlan as EnginePlan,
+};
 use serde::Deserialize;
 use serde_json::Value;
-
-/// How much fuel or virtual energy a stop adds (the strategy engine's `FuelTarget`)
-#[derive(Clone, Debug, PartialEq)]
-pub enum FuelTarget {
-    ToFlag,
-    Full,
-    /// Enough for this many laps, short of the flag
-    ShortFillLaps(f64),
-}
-
-/// What a stop does (the strategy engine's `PitServiceChoice`)
-#[derive(Clone, Debug, PartialEq)]
-pub struct PitServiceChoice {
-    /// The compound fitted, or kept when `change_tyres` is false, as the pit menu names it
-    pub compound: String,
-    /// All four tyres changed, else all four kept
-    pub change_tyres: bool,
-    pub fuel: FuelTarget,
-    pub repair_bodywork: bool,
-}
 
 /// Our move for the end of this lap (the strategy engine's `Move`, with a rival named by its car
 /// number as the standings show it)
@@ -117,6 +100,51 @@ impl CustomPlan {
             },
         })
     }
+
+    /// The rival's car number a `box_opposite` or `mirror` plan names
+    pub fn target_car_number(&self) -> Option<&str> {
+        match self {
+            Self::Move(
+                PlanMove::BoxOpposite {
+                    target_car_number, ..
+                }
+                | PlanMove::Mirror {
+                    target_car_number, ..
+                },
+            ) => Some(target_car_number),
+            Self::Move(PlanMove::StayOut | PlanMove::BoxNow(_)) | Self::StopOnLap { .. } => None,
+        }
+    }
+
+    /// The strategy engine's plan, its rival's car number mapped to a vehicle id by `vehicle_id`,
+    /// or why it can't be
+    pub fn resolve(
+        self,
+        vehicle_id: impl FnOnce(&str) -> Option<i64>,
+    ) -> Result<EnginePlan, String> {
+        let target = |number: &str| {
+            vehicle_id(number).ok_or_else(|| format!("no class rival has car number {number}"))
+        };
+        Ok(match self {
+            Self::Move(PlanMove::StayOut) => EnginePlan::Move(Move::StayOut),
+            Self::Move(PlanMove::BoxNow(service)) => EnginePlan::Move(Move::BoxNow(service)),
+            Self::Move(PlanMove::BoxOpposite {
+                target_car_number,
+                service,
+            }) => EnginePlan::Move(Move::BoxOpposite {
+                target_vehicle_id: target(&target_car_number)?,
+                service,
+            }),
+            Self::Move(PlanMove::Mirror {
+                target_car_number,
+                service,
+            }) => EnginePlan::Move(Move::Mirror {
+                target_vehicle_id: target(&target_car_number)?,
+                service,
+            }),
+            Self::StopOnLap { lap, service } => EnginePlan::StopOnLap { lap, service },
+        })
+    }
 }
 
 /// The stop a plan boxes for, or why it's missing
@@ -134,7 +162,7 @@ fn parse_service(service: Option<ServiceArgs>) -> Result<PitServiceChoice, Strin
         },
     };
     Ok(PitServiceChoice {
-        compound: service.compound,
+        compound: Compound::from_name(&service.compound),
         change_tyres: service.change_tyres,
         fuel,
         repair_bodywork: service.repair_bodywork,
@@ -155,7 +183,7 @@ mod tests {
             "repair_bodywork": false
         });
         let medium = PitServiceChoice {
-            compound: "Medium".into(),
+            compound: Compound::from_name("Medium"),
             change_tyres: true,
             fuel: FuelTarget::ToFlag,
             repair_bodywork: false,
@@ -222,5 +250,69 @@ mod tests {
             let error = parse(input.clone()).unwrap_err();
             assert!(error.contains(why), "{input}: {error}");
         }
+    }
+
+    #[test]
+    fn a_plan_names_its_rival_by_vehicle_id_for_the_engine() {
+        let service = PitServiceChoice {
+            compound: Compound::from_name("Wet"),
+            change_tyres: true,
+            fuel: FuelTarget::Full,
+            repair_bodywork: true,
+        };
+        let cars = [("7", 12), ("51", 3)];
+        let vehicle_id =
+            |number: &str| (cars.iter()).find(|(n, _)| *n == number).map(|(_, id)| *id);
+        let mirror = CustomPlan::Move(PlanMove::Mirror {
+            target_car_number: "51".into(),
+            service: service.clone(),
+        });
+        assert_eq!(mirror.target_car_number(), Some("51"));
+        assert_eq!(
+            mirror.resolve(vehicle_id),
+            Ok(EnginePlan::Move(Move::Mirror {
+                target_vehicle_id: 3,
+                service: service.clone()
+            }))
+        );
+        let opposite = CustomPlan::Move(PlanMove::BoxOpposite {
+            target_car_number: "7".into(),
+            service: service.clone(),
+        });
+        assert_eq!(
+            opposite.resolve(vehicle_id),
+            Ok(EnginePlan::Move(Move::BoxOpposite {
+                target_vehicle_id: 12,
+                service: service.clone()
+            }))
+        );
+        // Plans without a rival don't look one up
+        let stop = CustomPlan::StopOnLap {
+            lap: 30,
+            service: service.clone(),
+        };
+        assert_eq!(stop.target_car_number(), None);
+        assert_eq!(
+            stop.resolve(|_| unreachable!()),
+            Ok(EnginePlan::StopOnLap {
+                lap: 30,
+                service: service.clone()
+            })
+        );
+        assert_eq!(
+            CustomPlan::Move(PlanMove::BoxNow(service.clone())).resolve(|_| unreachable!()),
+            Ok(EnginePlan::Move(Move::BoxNow(service.clone())))
+        );
+
+        // A car number that isn't a class rival's is the tool's error
+        let unknown = CustomPlan::Move(PlanMove::Mirror {
+            target_car_number: "99".into(),
+            service,
+        });
+        let error = unknown.resolve(vehicle_id).unwrap_err();
+        assert!(
+            error.contains("no class rival has car number 99"),
+            "{error}"
+        );
     }
 }

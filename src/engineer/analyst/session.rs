@@ -3,8 +3,9 @@
 //!
 //! It runs in LMU races only, for a signed-in account whose Bono Cloud plan has the analyst, with
 //! the setting on: until all of that holds, no worker starts and no lease is opened. What it asks
-//! of the website and the recording is asked on the runtime; the UI thread only starts tasks and
-//! copies what's already in memory (the progress snapshot, the live weather).
+//! of the website, the recording and the strategy engine is asked on the runtime; the UI thread
+//! only starts tasks and copies what's already in memory (the progress snapshot, the live weather,
+//! the strategy engine's latest plans).
 
 use super::{
     brief::{BriefStore, ProactiveCallCandidate},
@@ -22,15 +23,18 @@ use crate::{
     config::ArrayStr,
     engineer::{
         game_session, pit,
-        tool::{BriefRow, Engineer as EngineerTool, Progress},
+        strategy::{Move, search::StrategySnapshot},
+        tool::{BriefRow, Engineer as EngineerTool, Progress, custom_plan_text, move_text},
         weather::{scenario::WeatherState, surprise::Surprise},
     },
     provider::bono_cloud::{self, Lease},
     sim::pit::PitService,
     task::Task,
 };
+use anyhow::Context as _;
 use futures::future::BoxFuture;
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -42,8 +46,8 @@ use tokio::{
 /// How long after the entitlement couldn't be read it's asked again
 const ACCESS_RETRY: Duration = Duration::from_secs(60);
 
-/// What the digest says of the strategy engine, until it's attached
-const NO_STRATEGY: &str = "not available: the strategy engine isn't attached yet (the fuel and \
+/// What the digest says of the strategy engine before it has anything in `strategy_now`
+const NO_STRATEGY: &str = "not available: the strategy engine has no plans yet (the fuel and \
      energy outlook is in CAR)";
 
 /// The race analyst for the race being driven. Everything it does on the UI thread returns at
@@ -80,6 +84,8 @@ struct Running {
     released: oneshot::Receiver<()>,
     /// The progress snapshot it was last told about
     ticked: Option<u64>,
+    /// The class rivals whose stop under way the worker was told the chance of
+    stops_told: BTreeSet<i64>,
 }
 
 /// The engineer's side of the race, as the analyst needs it at each frame
@@ -150,10 +156,11 @@ impl RaceAnalyst {
         if let Some(progress) = race.progress.filter(|p| running.ticked != Some(p.seq))
             && let Some(weather) = running.deps.tool().weather()
             && let Some(tick) = next_tick(
-                &mut running.ticked,
+                (&mut running.ticked, &mut running.stops_told),
                 progress,
                 &weather.state,
                 weather.surprise.as_ref(),
+                running.deps.tool().strategy().as_ref(),
             )
         {
             running.handle.push_state(tick);
@@ -297,7 +304,7 @@ impl Running {
             WorkerDeps {
                 client: Arc::new(BonoCloudAnalystClient::new(lease.clone())),
                 digest: deps.clone(),
-                scorer: Arc::new(UnavailableStrategyScorer),
+                scorer: deps.clone(),
                 sql: deps.clone(),
                 mirror: deps.clone(),
             },
@@ -311,6 +318,7 @@ impl Running {
             calls,
             released,
             ticked: None,
+            stops_told: BTreeSet::new(),
         }
     }
 }
@@ -330,19 +338,22 @@ fn lease_game(tool: &EngineerTool, lease: &Lease) {
     });
 }
 
-/// The race at `progress`, for the worker, once per snapshot: none for the snapshot `ticked`
-/// last, or without the player's race in it
+/// The race at `progress`, with the strategy engine's latest plans, for the worker, once per
+/// snapshot: none for the snapshot `ticked` last, or without the player's race in it.
+/// `stops_told` keeps the rivals whose stop's chance was told, so each stop is told once.
 fn next_tick(
-    ticked: &mut Option<u64>,
+    (ticked, stops_told): (&mut Option<u64>, &mut BTreeSet<i64>),
     progress: &Progress,
     weather: &WeatherState,
     surprise: Option<&Surprise>,
+    strategy: Option<&StrategySnapshot>,
 ) -> Option<AnalystTick> {
     if *ticked == Some(progress.seq) {
         return None;
     }
     *ticked = Some(progress.seq);
     let race = progress.race.as_ref()?;
+    let top = strategy.and_then(|strategy| strategy.plans.first());
     Some(AnalystTick {
         race: GateInput {
             is_race: progress.session_type.as_deref() == Some("race"),
@@ -356,12 +367,15 @@ fn next_tick(
             engine_overheating: race.engine_overheating,
             penalties: race.penalties,
             track_limit_points_left: race.track_limit_points_left,
-            // No strategy engine to wait for yet: the baseline wakes at the green flag, and
-            // nothing flips or approaches a stop
-            strategy_settled: true,
-            top_move_id: None,
-            top_move_held_for: 0,
-            projected_stop_lap: None,
+            // The engine publishes once a search has run enough races
+            strategy_settled: strategy.is_some(),
+            top_move_id: top.map(|plan| move_text(&plan.r#move)),
+            top_move_held_for: top.map_or(0, |plan| plan.held_for),
+            // Our next stop while the engine would stay out; a box move is a stop this lap
+            projected_stop_lap: top
+                .filter(|plan| plan.r#move == Move::StayOut)
+                .and_then(|plan| plan.follows.as_ref())
+                .map(|stop| stop.lap_median),
             in_pit_window: race.in_pit_window,
             our_pit_stops: race.pit_stops,
             // The worker's to set, from the tick's surprise and its own remarks
@@ -374,8 +388,21 @@ fn next_tick(
             pilot_remark: None,
         },
         weather_surprise: surprise.cloned(),
-        // No strategy engine yet to say how likely a rival's stop was
-        rival_stop_chances: Vec::new(),
+        rival_stop_chances: strategy.map_or_else(Vec::new, |strategy| {
+            let mut chances = Vec::new();
+            for rival in &strategy.rivals {
+                match rival.last_actual_stop_prob {
+                    // Held from the stop's start to its end: told once
+                    Some(p) if stops_told.insert(rival.vehicle_id) => chances.push(p),
+                    Some(_) => {}
+                    None => {
+                        stops_told.remove(&rival.vehicle_id);
+                    }
+                }
+            }
+            chances
+        }),
+        strategy_root_s: strategy.map(|strategy| strategy.at_s),
     })
 }
 
@@ -440,7 +467,7 @@ impl DigestSource for ToolDeps {
                 our_class_pos: race.class_pos,
                 time_or_laps_left: race.time_or_laps_left,
                 pilot_lang: lock(&self.lang).to_string(),
-                strategy_now_text: NO_STRATEGY.into(),
+                strategy_now_text: race.strategy.unwrap_or_else(|| NO_STRATEGY.into()),
                 weather_now_text: (race.weather)
                     .unwrap_or_else(|| "not available: the weather isn't followed yet".into()),
                 car_quick_text,
@@ -464,14 +491,27 @@ impl BriefMirror for ToolDeps {
     }
 }
 
-/// Scores no plan: the strategy engine isn't attached yet. The analyst reads the error as the
-/// tool's result.
-struct UnavailableStrategyScorer;
-
-impl StrategyScorer for UnavailableStrategyScorer {
-    fn score_custom_plan(&self, _: CustomPlan) -> BoxFuture<'_, anyhow::Result<String>> {
-        Box::pin(async {
-            anyhow::bail!("the strategy engine isn't available yet: plans can't be scored")
+impl StrategyScorer for ToolDeps {
+    /// Asks the strategy engine's thread, which answers between its batches: nothing here waits
+    /// on a thread. A rival's car number is looked up among the class rivals the digest lists.
+    fn score_custom_plan(&self, plan: CustomPlan) -> BoxFuture<'_, anyhow::Result<String>> {
+        Box::pin(async move {
+            let tool = self.tool();
+            let rivals = match plan.target_car_number() {
+                Some(_) => tool.analyst_race().await?.rivals,
+                None => Vec::new(),
+            };
+            let plan = plan
+                .resolve(|number| {
+                    (rivals.iter())
+                        .find(|rival| rival.car_number == number)
+                        .and_then(|rival| rival.vehicle_id)
+                })
+                .map_err(anyhow::Error::msg)?;
+            let result = (tool.score_custom_plan(plan).await).context(
+                "the strategy engine didn't score it: no race search yet, or no answer in time",
+            )?;
+            Ok(custom_plan_text(&result))
         })
     }
 }
@@ -485,7 +525,13 @@ mod tests {
     use super::*;
     use crate::{
         arrstr,
-        engineer::tool::RaceNow,
+        engineer::{
+            strategy::{
+                Compound, FuelTarget, PitServiceChoice, WakeEvent,
+                search::{Expected, PlanSummary, RivalStopSummary, StopForecast},
+            },
+            tool::RaceNow,
+        },
         sqlite::{Database, pool::Pool},
     };
     use std::num::NonZeroUsize;
@@ -647,28 +693,142 @@ mod tests {
 
     #[test]
     fn the_race_is_told_once_per_progress_snapshot() {
-        let weather = WeatherState {
-            t: 0.0,
-            level: 2,
-            water: 0.5,
-            step: 3,
-            track_c: 20.0,
+        let weather = weather();
+        let (mut ticked, mut told) = (None, BTreeSet::new());
+        let mut next = |progress: &Progress| {
+            next_tick((&mut ticked, &mut told), progress, &weather, None, None)
         };
-        let mut ticked = None;
-        let tick = next_tick(&mut ticked, &progress(1, "race"), &weather, None).unwrap();
+        let tick = next(&progress(1, "race")).unwrap();
         assert!(tick.race.is_race);
         assert_eq!((tick.race.now_s, tick.race.lap), (1.0, 2));
         assert_eq!(tick.race.phase.as_deref(), Some("green"));
         assert_eq!((tick.race.wetness_step, tick.race.rain_level), (3, 2));
         // Every frame until the next snapshot: not again
-        assert!(next_tick(&mut ticked, &progress(1, "race"), &weather, None).is_none());
-        assert!(next_tick(&mut ticked, &progress(2, "race"), &weather, None).is_some());
+        assert!(next(&progress(1, "race")).is_none());
+        assert!(next(&progress(2, "race")).is_some());
 
         // Without the player's race in it: nothing to tell
         let empty = Progress {
             race: None,
             ..progress(3, "race")
         };
-        assert!(next_tick(&mut ticked, &empty, &weather, None).is_none());
+        assert!(next(&empty).is_none());
+    }
+
+    fn weather() -> WeatherState {
+        WeatherState {
+            t: 0.0,
+            level: 2,
+            water: 0.5,
+            step: 3,
+            track_c: 20.0,
+        }
+    }
+
+    /// The engine's plans from the state at `at_s`: `top` leading for `held_for` restarts, with our
+    /// next stop after it on lap 30, and rival 12's stop under way given `stop_chance`
+    fn strategy(at_s: f64, top: Move, held_for: u32, stop_chance: Option<f64>) -> StrategySnapshot {
+        let expected = Expected {
+            races: 64,
+            pos_mean: 3.0,
+            pos_p10: 2.0,
+            pos_p90: 4.0,
+            laps_mean: 40.0,
+            time_s_mean: 3600.0,
+            time_s_p10: 3590.0,
+            time_s_p90: 3610.0,
+            p_dry: 0.0,
+        };
+        let stop = StopForecast {
+            share: 0.9,
+            lap_p10: 29,
+            lap_median: 30,
+            lap_p90: 31,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+        };
+        let plan = |r#move, rank, held_for| PlanSummary {
+            r#move,
+            rank,
+            expected: expected.clone(),
+            lead_over_next: None,
+            held_for,
+            hinges_on: vec![],
+            follows: Some(stop.clone()),
+        };
+        StrategySnapshot {
+            at_s,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 64,
+            moves_evaluated: 2,
+            plans: vec![plan(top, 1, held_for), plan(Move::StayOut, 2, 0)],
+            rivals: vec![RivalStopSummary {
+                vehicle_id: 12,
+                next_stop: None,
+                last_actual_stop_prob: stop_chance,
+            }],
+        }
+    }
+
+    #[test]
+    fn the_gate_reads_the_strategy_engines_latest_plans() {
+        let weather = weather();
+        let (mut ticked, mut told) = (None, BTreeSet::new());
+        let mut seq = 0;
+        let mut next = |strategy: Option<&StrategySnapshot>| {
+            seq += 1;
+            let progress = progress(seq, "race");
+            next_tick(
+                (&mut ticked, &mut told),
+                &progress,
+                &weather,
+                None,
+                strategy,
+            )
+            .unwrap()
+        };
+
+        // Before the engine's first plans: nothing settled, nothing to wait for
+        let tick = next(None);
+        assert!(!tick.race.strategy_settled);
+        assert_eq!(tick.race.top_move_id, None);
+        assert_eq!(tick.race.top_move_held_for, 0);
+        assert_eq!(tick.race.projected_stop_lap, None);
+        assert_eq!(tick.strategy_root_s, None);
+
+        // Staying out leads: our next stop is the one projected
+        let tick = next(Some(&strategy(250.0, Move::StayOut, 4, None)));
+        assert!(tick.race.strategy_settled);
+        assert_eq!(tick.race.top_move_id.as_deref(), Some("stay out"));
+        assert_eq!(tick.race.top_move_held_for, 4);
+        assert_eq!(tick.race.projected_stop_lap, Some(30));
+        assert_eq!(tick.strategy_root_s, Some(250.0));
+        assert!(tick.rival_stop_chances.is_empty());
+
+        // Boxing leads: the stop is this lap's, so none is projected beyond it
+        let service = PitServiceChoice {
+            compound: Compound::from_name("Wet"),
+            change_tyres: true,
+            fuel: FuelTarget::ToFlag,
+            repair_bodywork: false,
+        };
+        let tick = next(Some(&strategy(260.0, Move::BoxNow(service), 1, None)));
+        assert_eq!(
+            tick.race.top_move_id.as_deref(),
+            Some("box now: new Wet, fuel to the flag")
+        );
+        assert_eq!(tick.race.projected_stop_lap, None);
+
+        // A rival's stop is told once, however many snapshots carry it, and again for its next
+        let pitting = strategy(270.0, Move::StayOut, 5, Some(0.05));
+        assert_eq!(next(Some(&pitting)).rival_stop_chances, vec![0.05]);
+        assert!(next(Some(&pitting)).rival_stop_chances.is_empty());
+        assert!(
+            next(Some(&strategy(280.0, Move::StayOut, 6, None)))
+                .rival_stop_chances
+                .is_empty()
+        );
+        let again = strategy(290.0, Move::StayOut, 7, Some(0.4));
+        assert_eq!(next(Some(&again)).rival_stop_chances, vec![0.4]);
     }
 }
