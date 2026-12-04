@@ -33,16 +33,17 @@ use lap_validity::LapValidity;
 use rain::RainReading;
 use track_limits::TrackLimits;
 
-/// What `bono_lmu_recorder*` points to. The last is the game's build, from the plugin's `Startup`.
-pub struct LmuRecorder(
-    Recorder,
-    Arc<CarNumbers>,
-    TrackLimits,
-    VehicleCondition,
-    LapValidity,
-    RainReading,
-    Option<i64>,
-);
+/// What `bono_lmu_recorder*` points to.
+pub struct LmuRecorder {
+    recorder: Recorder,
+    numbers: Arc<CarNumbers>,
+    track_limits: TrackLimits,
+    condition: VehicleCondition,
+    lap_validity: LapValidity,
+    rain: RainReading,
+    /// The game's build, from the plugin's `Startup`.
+    game_build: Option<i64>,
+}
 
 /// What the recorder's writer thread reads from the web API now and then. Closing the recorder waits
 /// for the writer on the game's thread, so a hung web API can hold the game's exit for every
@@ -101,15 +102,15 @@ pub unsafe extern "C" fn bono_lmu_open(
     guard(std::ptr::null_mut(), || {
         let numbers = Arc::new(CarNumbers::default());
         match Recorder::new(dir, Some(web_api(numbers.clone()))) {
-            Ok(recorder) => Box::into_raw(Box::new(LmuRecorder(
+            Ok(recorder) => Box::into_raw(Box::new(LmuRecorder {
                 recorder,
                 numbers,
-                TrackLimits::default(),
-                VehicleCondition::start(),
-                LapValidity::default(),
-                RainReading::start(),
-                (game_build > 0).then_some(game_build),
-            ))),
+                track_limits: TrackLimits::default(),
+                condition: VehicleCondition::start(),
+                lap_validity: LapValidity::default(),
+                rain: RainReading::start(),
+                game_build: (game_build > 0).then_some(game_build),
+            })),
             Err(_) => std::ptr::null_mut(),
         }
     })
@@ -119,7 +120,9 @@ pub unsafe extern "C" fn bono_lmu_open(
 /// `recorder` must come from `bono_lmu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bono_lmu_restart(recorder: *mut LmuRecorder) {
-    let LmuRecorder(recorder, numbers, ..) = unsafe { &mut *recorder };
+    let LmuRecorder {
+        recorder, numbers, ..
+    } = unsafe { &mut *recorder };
     guard((), || {
         let _ = recorder.restart(Some(web_api(numbers.clone())));
     })
@@ -131,13 +134,13 @@ pub unsafe extern "C" fn bono_lmu_restart(recorder: *mut LmuRecorder) {
 pub unsafe extern "C" fn bono_lmu_close(recorder: *mut LmuRecorder) {
     let recorder = unsafe { Box::from_raw(recorder) };
     guard((), move || {
-        let dir = recorder.0.dir().to_owned();
+        let dir = recorder.recorder.dir().to_owned();
         // The damage's and the rain's threads stop first, so their requests and the writer's time
         // out together: the game waits about 12 s at most (see `web_api`), not one wait after the
         // other. Then this waits for the writer, so the database is closed before it's deleted,
         // and for those threads (see `VehicleCondition`'s and `RainReading`'s `drop`)
-        recorder.3.stop();
-        recorder.5.stop();
+        recorder.condition.stop();
+        recorder.rain.stop();
         drop(recorder);
         recorder::remove_database(&dir);
     })
@@ -160,7 +163,7 @@ pub unsafe extern "C" fn bono_lmu_wants_telemetry(
     session_time: f64,
     speed: f64,
 ) -> bool {
-    let recorder = unsafe { &(*recorder).0 };
+    let recorder = unsafe { &(*recorder).recorder };
     guard(false, || {
         recorder.wants_telemetry(vehicle_id, session_time, speed)
     })
@@ -173,7 +176,13 @@ pub unsafe extern "C" fn bono_lmu_push_telemetry(
     recorder: *const LmuRecorder,
     telemetry: *const bono_telemetry,
 ) {
-    let LmuRecorder(recorder, _, track_limits, condition, lap_validity, ..) = unsafe { &*recorder };
+    let LmuRecorder {
+        recorder,
+        track_limits,
+        condition,
+        lap_validity,
+        ..
+    } = unsafe { &*recorder };
     let mut telemetry = unsafe { *telemetry };
     guard((), || {
         track_limits.fill_telemetry(&mut telemetry);
@@ -202,8 +211,15 @@ pub unsafe extern "C" fn bono_lmu_push_scoring(
     standings: *mut bono_standing,
     count: usize,
 ) {
-    let LmuRecorder(recorder, numbers, track_limits, condition, lap_validity, rain, game_build) =
-        unsafe { &*recorder };
+    let LmuRecorder {
+        recorder,
+        numbers,
+        track_limits,
+        condition,
+        lap_validity,
+        rain,
+        game_build,
+    } = unsafe { &*recorder };
     let session = std::mem::take(unsafe { &mut *session });
     let standings = match count {
         0 => Vec::new(),
@@ -230,8 +246,15 @@ pub unsafe extern "C" fn bono_lmu_push_scoring(
 /// `recorder` must come from `bono_lmu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bono_lmu_clear(recorder: *const LmuRecorder) {
-    let LmuRecorder(recorder, numbers, track_limits, condition, lap_validity, rain, _) =
-        unsafe { &*recorder };
+    let LmuRecorder {
+        recorder,
+        numbers,
+        track_limits,
+        condition,
+        lap_validity,
+        rain,
+        ..
+    } = unsafe { &*recorder };
     guard((), || {
         numbers.clear();
         track_limits.clear();
@@ -246,8 +269,14 @@ pub unsafe extern "C" fn bono_lmu_clear(recorder: *const LmuRecorder) {
 /// `recorder` must come from `bono_lmu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bono_lmu_begin_session(recorder: *const LmuRecorder) {
-    let LmuRecorder(recorder, _, track_limits, condition, lap_validity, rain, _) =
-        unsafe { &*recorder };
+    let LmuRecorder {
+        recorder,
+        track_limits,
+        condition,
+        lap_validity,
+        rain,
+        ..
+    } = unsafe { &*recorder };
     guard((), || {
         // The session's rule, its scoring says again: until then, points are unknown
         track_limits.clear();
@@ -265,7 +294,7 @@ pub unsafe extern "C" fn bono_lmu_begin_session(recorder: *const LmuRecorder) {
 /// `recorder` must come from `bono_lmu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bono_lmu_set_realtime(recorder: *const LmuRecorder, realtime: bool) {
-    let condition = unsafe { &(*recorder).3 };
+    let condition = unsafe { &(*recorder).condition };
     guard((), || condition.set_realtime(realtime))
 }
 
@@ -273,7 +302,7 @@ pub unsafe extern "C" fn bono_lmu_set_realtime(recorder: *const LmuRecorder, rea
 /// `recorder` must come from `bono_lmu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bono_lmu_failed(recorder: *const LmuRecorder) -> bool {
-    let recorder = unsafe { &(*recorder).0 };
+    let recorder = unsafe { &(*recorder).recorder };
     recorder.failed()
 }
 
