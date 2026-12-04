@@ -1273,6 +1273,13 @@ impl FittedCalibration {
         self.lap_time_with(self.draw(draw_idx), Some(vehicle_id), lap)
     }
 
+    /// A class car's clear-road lap time (s) under draw `draw_idx`, at the class's mean level and
+    /// without our own deviations (tyre age, wetness): the simulator reads rivals' stops at it
+    pub fn class_lap_time_s(&self, draw_idx: usize, lap: &LapConditions) -> f64 {
+        let p = self.draw(draw_idx);
+        (p.lap.default_level + self.layout.log_offset(&p.lap.shared, lap, false, false)).exp()
+    }
+
     /// A car's fuel (L), or energy (%) when `uses_energy`, per lap under draw `draw_idx`, at the
     /// current fuel-use multiplier. A car without its own readings (a rival whose fuel is hidden)
     /// draws its own around the class's: the simulator takes such a rival's burn from its

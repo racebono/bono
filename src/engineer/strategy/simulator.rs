@@ -15,16 +15,21 @@ use crate::engineer::weather::{
 
 /// The look-ahead's continuation draws of the weather (the spec's 8)
 const LOOKAHEAD_DRAWS: usize = 8;
-/// Laps ahead the look-ahead draws the weather for; later laps keep the last one's wetness. Bounds
-/// its cost to `8 × 31` steps of `advance` a simulated lap, while covering the laps on which a stop
-/// now or soon is decided
+/// Laps ahead the look-ahead draws the weather for at least; later laps keep the last one's
+/// wetness. Each lap is one step of `advance` per draw (its first half a lap), so `8 × 30` steps a
+/// simulated lap
 const LOOKAHEAD_LAPS: usize = 30;
+/// The most laps ahead it draws, when a full tank lasts longer than [`LOOKAHEAD_LAPS`]: `8 × 100`
+/// steps at most
+const MAX_LOOKAHEAD_LAPS: usize = 100;
 /// The most laps to the flag the look-ahead covers, a guard against a malformed lap count: a longer
 /// race is read as this long
 const MAX_LAPS_AHEAD: usize = 1000;
 /// Fuel or energy a car keeps in hand, in laps: it doesn't start a lap with less than the lap's
-/// burn and this, so below 1.05 laps it must stop
+/// burn and this, so below 1.05 laps it must stop (see [`laps_of`])
 const FUEL_MARGIN_LAPS: f64 = 0.05;
+/// Slack (laps) on the fuel a load lasts, so a fill for `n` laps lasts `n` whatever the rounding
+const FUEL_ROUNDING_LAPS: f64 = 1e-9;
 /// The fast skip: fuel or energy for this many laps beyond the flag is far from the limit
 const SKIP_FUEL_MARGIN_LAPS: f64 = 2.0;
 /// The stop model reads `ln` of at least this many laps of fuel
@@ -113,14 +118,17 @@ impl RaceState {
 }
 
 /// The expected clear-road pace on each lap to the flag, by compound, that every car's stop
-/// decision on one simulated lap reads. Taken at one car's level (ours) and shared by all: a stop
-/// is judged on differences between compounds, ages and loads, which a car's own level barely
-/// moves
+/// decision on one simulated lap reads. Two tables over the same weather draws: ours, and a class
+/// car's for every rival (the class's level, without our own deviations). A rival's own level
+/// barely moves a stop decision, which compares compounds, ages and loads. Nothing in it depends
+/// on our move, so a race's look-ahead on a lap can be shared across root moves
 #[derive(Clone, Debug)]
 pub struct SharedLookahead {
     pub compounds: Vec<Compound>,
-    /// By compound
-    sums: Vec<PaceSums>,
+    /// Ours, by compound
+    ours: Vec<PaceSums>,
+    /// A class car's, by compound
+    class: Vec<PaceSums>,
     /// The chance of each wetness step on each lap ahead to the horizon; later laps keep the last
     steps: Vec<[f64; 6]>,
     /// The weather wasn't drawn: the track is dry with no rain chance left in the forecast (or
@@ -130,7 +138,7 @@ pub struct SharedLookahead {
 
 /// Running sums over the laps ahead, lap 0 being the one after this: entry `k` sums laps `0..k`.
 /// Lap `k`'s expected time is `fresh + age·(laps on the set) + load·(fuel at its start)`, linear in
-/// both (see [`SharedLookahead::stint_s`])
+/// both (see [`PaceSums::stint_s`])
 #[derive(Clone, Debug)]
 struct PaceSums {
     fresh: Vec<f64>,
@@ -142,24 +150,27 @@ struct PaceSums {
 }
 
 impl SharedLookahead {
-    /// The table for `remaining_laps` to the flag. Unless the track is dry with no rain chance
+    /// The tables for `remaining_laps` to the flag. Unless the track is dry with no rain chance
     /// left in the forecast, it runs [`LOOKAHEAD_DRAWS`] continuations of `scenario::advance` from
     /// `state` under the race's `sc`, a lap of `lap_s` at a time, with `rng` (the race's
     /// look-ahead stream, so no car sees the race's true weather), reading each lap's wetness
-    /// halfway round. Each lap's pace is then the expected time over those wetness steps under
-    /// parameter draw `draw_idx`, for `vehicle_id`. A compound list left empty reads the generic
-    /// dry slick
+    /// halfway round. They go [`LOOKAHEAD_LAPS`] ahead, or as far as `full_tank_laps` (the laps
+    /// our full tank lasts) up to [`MAX_LOOKAHEAD_LAPS`], so the stint a stop now starts is
+    /// covered. Each lap's pace is then the expected time over those wetness steps under
+    /// parameter draw `draw_idx`, ours as `our_vehicle_id`. A compound list left empty reads the
+    /// generic dry slick
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         cal: &FittedCalibration,
         draw_idx: usize,
-        vehicle_id: i64,
+        our_vehicle_id: i64,
         weather_model: &WeatherFitted,
         forecast: &Forecast,
         sc: &Scenario,
         state: &WeatherState,
         remaining_laps: usize,
         lap_s: f64,
+        full_tank_laps: usize,
         compounds: &[Compound],
         rng: &mut impl rand::Rng,
     ) -> Self {
@@ -173,7 +184,10 @@ impl SharedLookahead {
             only[now] = 1.0;
             vec![only]
         } else {
-            let mut steps = vec![[0.0; 6]; laps.min(LOOKAHEAD_LAPS)];
+            let horizon = full_tank_laps
+                .clamp(LOOKAHEAD_LAPS, MAX_LOOKAHEAD_LAPS)
+                .min(laps);
+            let mut steps = vec![[0.0; 6]; horizon];
             for _ in 0..LOOKAHEAD_DRAWS {
                 let mut ahead = state.clone();
                 advance(weather_model, forecast, sc, &mut ahead, lap_s / 2.0, rng);
@@ -191,124 +205,157 @@ impl SharedLookahead {
         } else {
             compounds.to_vec()
         };
-        let sums = compounds
+        let age_unit = cal.tyre_wear_multiplier();
+        let conditions = |compound, step: usize, tyre_age, load| LapConditions {
+            compound,
+            wetness: STEPS[step],
+            tyre_age,
+            load,
+            lapped: false,
+            track_c: state.track_c,
+        };
+        let ours = compounds
             .iter()
             .map(|compound| {
-                let lap = |step: usize, tyre_age: f64, load: f64| {
-                    cal.lap_time_s(
-                        draw_idx,
-                        vehicle_id,
-                        &LapConditions {
-                            compound,
-                            wetness: STEPS[step],
-                            tyre_age,
-                            load,
-                            lapped: false,
-                            track_c: state.track_c,
-                        },
-                    )
-                };
-                // At each wetness step the laps reach: fresh and empty, and the slopes per lap on
-                // the set (its age is counted × the tyre-wear multiplier) and per unit of load
-                let mut by_step = [[0.0; 3]; 6];
-                for (step, values) in by_step.iter_mut().enumerate() {
-                    if steps.iter().any(|lap| lap[step] > 0.0) {
-                        let fresh = lap(step, 0.0, 0.0);
-                        *values = [
-                            fresh,
-                            lap(step, cal.tyre_wear_multiplier(), 0.0) - fresh,
-                            lap(step, 0.0, 1.0) - fresh,
-                        ];
-                    }
-                }
-                let mut sums = PaceSums {
-                    fresh: vec![0.0],
-                    age: vec![0.0],
-                    age_k: vec![0.0],
-                    load: vec![0.0],
-                    load_k: vec![0.0],
-                };
-                for k in 0..laps {
-                    let chances = &steps[k.min(steps.len() - 1)];
-                    let [fresh, age, load]: [f64; 3] = std::array::from_fn(|i| {
-                        (0..6).map(|step| chances[step] * by_step[step][i]).sum()
-                    });
-                    let i = k as f64;
-                    for (sum, x) in [
-                        (&mut sums.fresh, fresh),
-                        (&mut sums.age, age),
-                        (&mut sums.age_k, age * i),
-                        (&mut sums.load, load),
-                        (&mut sums.load_k, load * i),
-                    ] {
-                        sum.push(sum[k] + x);
-                    }
-                }
-                sums
+                pace_sums(&steps, laps, age_unit, |step, age, load| {
+                    let lap = conditions(compound, step, age, load);
+                    cal.lap_time_s(draw_idx, our_vehicle_id, &lap)
+                })
+            })
+            .collect();
+        let class = compounds
+            .iter()
+            .map(|compound| {
+                pace_sums(&steps, laps, age_unit, |step, age, load| {
+                    cal.class_lap_time_s(draw_idx, &conditions(compound, step, age, load))
+                })
             })
             .collect();
         Self {
             compounds,
-            sums,
+            ours,
+            class,
             steps,
             skipped_weather_draws: skipped,
         }
     }
 
-    /// Laps to the flag the table covers
+    /// Laps to the flag the tables cover
     pub fn laps(&self) -> usize {
-        self.sums[0].fresh.len() - 1
+        self.ours[0].fresh.len() - 1
     }
 
-    /// The expected clear-road time (s) of lap `k` ahead on a fresh set of `compound` with no
+    /// Our expected clear-road time (s) on lap `k` ahead, on a fresh set of `compound` with no
     /// load; past the flag, the last lap's
     pub fn lap_s(&self, compound: &Compound, k: usize) -> f64 {
-        self.fresh_lap_s(self.index(compound), k)
+        self.ours[self.index(compound)].fresh_lap_s(k)
+    }
+
+    /// Our table, or a class car's
+    fn table(&self, us: bool) -> &[PaceSums] {
+        if us { &self.ours } else { &self.class }
     }
 
     /// A compound's place in the table: by name in any case, else the first of its kind (wet or
     /// dry), else the first
     fn index(&self, compound: &Compound) -> usize {
-        let named =
-            |c: &Compound| !c.name.is_empty() && c.name.eq_ignore_ascii_case(&compound.name);
         self.compounds
             .iter()
-            .position(named)
+            .position(|c| same_name(c, compound))
             .or_else(|| self.compounds.iter().position(|c| c.wet == compound.wet))
             .unwrap_or(0)
-    }
-
-    fn fresh_lap_s(&self, c: usize, k: usize) -> f64 {
-        let fresh = &self.sums[c].fresh;
-        let k = k.min(fresh.len().saturating_sub(2));
-        match (fresh.get(k), fresh.get(k + 1)) {
-            (Some(before), Some(after)) => after - before,
-            _ => 0.0,
-        }
     }
 
     /// The wetness steps' chances on lap `k` ahead
     fn steps_on(&self, k: usize) -> &[f64; 6] {
         &self.steps[k.min(self.steps.len() - 1)]
     }
+}
 
-    /// The expected time (s) of laps `from..to` on compound `c`, starting them `age` laps into the
-    /// set with `load` aboard and burning `burn` a lap:
-    /// `Σ fresh_k + age_k·(age + k − from) + load_k·(load − burn·(k − from))`, from the running
-    /// sums
-    fn stint_s(&self, c: usize, from: usize, to: usize, age: f64, load: f64, burn: f64) -> f64 {
+/// The running sums over `laps` for one car and compound, `lap(step, tyre age, load)` giving its
+/// lap time at a wetness step. At each step the laps reach: fresh and empty, and the slopes per
+/// lap on the set (its age counted × `age_unit`, the tyre-wear multiplier) and per unit of load
+fn pace_sums(
+    steps: &[[f64; 6]],
+    laps: usize,
+    age_unit: f64,
+    lap: impl Fn(usize, f64, f64) -> f64,
+) -> PaceSums {
+    let mut by_step = [[0.0; 3]; 6];
+    for (step, values) in by_step.iter_mut().enumerate() {
+        if steps.iter().any(|chances| chances[step] > 0.0) {
+            let fresh = lap(step, 0.0, 0.0);
+            *values = [
+                fresh,
+                lap(step, age_unit, 0.0) - fresh,
+                lap(step, 0.0, 1.0) - fresh,
+            ];
+        }
+    }
+    let mut sums = PaceSums {
+        fresh: vec![0.0],
+        age: vec![0.0],
+        age_k: vec![0.0],
+        load: vec![0.0],
+        load_k: vec![0.0],
+    };
+    for k in 0..laps {
+        let chances = &steps[k.min(steps.len() - 1)];
+        let [fresh, age, load]: [f64; 3] =
+            std::array::from_fn(|i| (0..6).map(|step| chances[step] * by_step[step][i]).sum());
+        let i = k as f64;
+        for (sum, x) in [
+            (&mut sums.fresh, fresh),
+            (&mut sums.age, age),
+            (&mut sums.age_k, age * i),
+            (&mut sums.load, load),
+            (&mut sums.load_k, load * i),
+        ] {
+            sum.push(sum[k] + x);
+        }
+    }
+    sums
+}
+
+impl PaceSums {
+    /// Lap `k`'s expected time on a fresh set with no load; past the flag, the last lap's
+    fn fresh_lap_s(&self, k: usize) -> f64 {
+        self.lap_term(&self.fresh, k)
+    }
+
+    /// Lap `k`'s time per lap on the set
+    fn age_per_lap_s(&self, k: usize) -> f64 {
+        self.lap_term(&self.age, k)
+    }
+
+    fn lap_term(&self, sum: &[f64], k: usize) -> f64 {
+        let k = k.min(sum.len().saturating_sub(2));
+        match (sum.get(k), sum.get(k + 1)) {
+            (Some(before), Some(after)) => after - before,
+            _ => 0.0,
+        }
+    }
+
+    /// The expected time (s) of laps `from..to`, starting them `age` laps into the set with `load`
+    /// aboard and burning `burn` a lap:
+    /// `Σ fresh_k + age_k·(age + k − from) + load_k·(load − burn·(k − from))`
+    fn stint_s(&self, from: usize, to: usize, age: f64, load: f64, burn: f64) -> f64 {
         if to <= from {
             return 0.0;
         }
-        let sums = &self.sums[c];
         let over = |sum: &[f64]| sum[to] - sum[from];
         let start = from as f64;
-        over(&sums.fresh)
-            + (age - start) * over(&sums.age)
-            + over(&sums.age_k)
-            + (load + burn * start) * over(&sums.load)
-            - burn * over(&sums.load_k)
+        over(&self.fresh)
+            + (age - start) * over(&self.age)
+            + over(&self.age_k)
+            + (load + burn * start) * over(&self.load)
+            - burn * over(&self.load_k)
     }
+}
+
+/// The same compound name, in any case; an empty name (a generic compound) matches none
+fn same_name(a: &Compound, b: &Compound) -> bool {
+    !a.name.is_empty() && a.name.eq_ignore_ascii_case(&b.name)
 }
 
 /// Whether no forecast stretch in force from `t` on has a chance of rain. Each point's stretch
@@ -349,12 +396,12 @@ pub struct RivalDecision {
 /// A class rival's chance of stopping at the end of this lap, by score-and-react (2.2.3). Hard
 /// limits first: no stop at the flag; a stop requested at the root, a lap's fuel left, or a flat
 /// or detached wheel forces one; a closed pit window keeps it out; a compound owed to the rules
-/// forces a stop before the final lap. Then the fast skip: far from the fuel limit, with no other
-/// compound faster on any lap ahead, nothing to cover, no heavy damage and no compound owed, it
-/// stays out. Otherwise `sigmoid(λ·Δ + φ·ln(laps of fuel) + κ·cover + δ·damage + b)`, with Δ as
-/// `StopOptions` sets it out, and without `λ·Δ` on fuel-only timing. A stop takes the best service
-/// now from the look-ahead. `cover`: a class car within one pit loss of it, us included, stopped
-/// last lap
+/// forces a stop before the final lap. Then the fast skip: far from the fuel limit, with fresh
+/// tyres of no compound worth a lane loss to the flag, nothing to cover, no heavy damage and no
+/// compound owed, it stays out. Otherwise
+/// `sigmoid(λ·Δ + φ·ln(laps of fuel) + κ·cover + δ·damage + b)`, with Δ as `StopOptions` sets it
+/// out, and without `λ·Δ` on fuel-only timing. A stop takes the best service now from the
+/// look-ahead. `cover`: a class car within one pit loss of it, us included, stopped last lap
 pub fn rival_stop_chance(
     params: &StopModelParams,
     car: &CarSimState,
@@ -382,8 +429,8 @@ pub fn rival_stop_chance(
     if fuel_laps > options.laps as f64 + SKIP_FUEL_MARGIN_LAPS
         && !cover
         && !car.heavy_damage
-        && !car.must_change_compound
-        && options.no_compound_gain()
+        && !options.owes
+        && options.switch_gain_s() < non_neg(ctx.cal.pit_costs.lane_loss_s)
     {
         return stays_out;
     }
@@ -495,6 +542,8 @@ pub fn stop_time_s(
 struct StopOptions<'a> {
     car: &'a CarSimState,
     ctx: LapContext<'a>,
+    /// The look-ahead's table it reads: ours, or a class car's
+    sums: &'a [PaceSums],
     /// The car's compound in the look-ahead
     current: usize,
     /// Laps to the flag after this one
@@ -505,6 +554,8 @@ struct StopOptions<'a> {
     wear_laps: usize,
     /// The tyres a stop may fit, as look-ahead compounds; `None` keeps the set
     fits: Vec<Option<usize>>,
+    /// The rules still want a stop onto another compound, and the look-ahead has one
+    owes: bool,
 }
 
 impl<'a> StopOptions<'a> {
@@ -513,22 +564,17 @@ impl<'a> StopOptions<'a> {
         let laps = ctx.remaining_laps.min(look.laps());
         let current = look.index(&car.compound);
         let wear_laps = our_wear_laps(car, &ctx, laps);
-        let fuel_laps = car.fuel_laps();
-        let fuel_stay = if fuel_laps >= 1.0 + FUEL_MARGIN_LAPS {
-            (fuel_laps - FUEL_MARGIN_LAPS) as usize
-        } else {
-            0
-        };
         let wheel_off = car.tire_flat || car.wheel_detached;
         let max_stay = if wheel_off {
             0
         } else {
-            fuel_stay.min(wear_laps).min(laps)
+            laps_of(car.fuel, car.burn_per_lap).min(wear_laps).min(laps)
         };
-        // A compound owed rules out the current one, when there's another
-        let owes = car.must_change_compound && look.compounds.len() > 1;
+        // A compound owed rules out the car's own, by name, when the look-ahead has another
+        let owned = |c: &Compound| same_name(c, &car.compound);
+        let owes = car.must_change_compound && look.compounds.iter().any(|c| !owned(c));
         let mut fits: Vec<Option<usize>> = (0..look.compounds.len())
-            .filter(|&c| !(owes && c == current))
+            .filter(|&c| !(owes && owned(&look.compounds[c])))
             .map(Some)
             .collect();
         if !wheel_off && !owes {
@@ -537,18 +583,20 @@ impl<'a> StopOptions<'a> {
         Self {
             car,
             ctx,
+            sums: look.table(car.is_us),
             current,
             laps,
             max_stay,
             wear_laps,
             fits,
+            owes,
         }
     }
 
-    /// A stop is forced: it can't run another lap, or the rules' compound is still owed with only
-    /// the final lap to go
+    /// A stop is forced: it can't run another lap, or a compound is still owed with only the
+    /// final lap to go
     fn forced(&self) -> bool {
-        self.max_stay == 0 || (self.car.must_change_compound && self.laps <= 1)
+        self.max_stay == 0 || (self.owes && self.laps <= 1)
     }
 
     /// Seconds to the flag of the best stop now, and the tyres it fits
@@ -566,7 +614,7 @@ impl<'a> StopOptions<'a> {
         for stay in 1..=self.max_stay {
             if stay >= self.laps {
                 // To the flag without stopping, unless a compound is owed
-                if !self.car.must_change_compound {
+                if !self.owes {
                     later_s = later_s.min(self.time_to_flag_s(stay, None));
                 }
             } else {
@@ -586,21 +634,21 @@ impl<'a> StopOptions<'a> {
     /// Seconds to the flag running `stay` more laps on the set, then stopping to fit `fit` (`None`
     /// keeps the set), unless `stay` reaches the flag
     fn time_to_flag_s(&self, stay: usize, fit: Option<usize>) -> f64 {
-        let (car, look, cal) = (self.car, self.ctx.lookahead, self.ctx.cal);
+        let (car, cal) = (self.car, self.ctx.cal);
         let burn = non_neg(car.burn_per_lap);
         let tank = non_neg(car.tank);
         let fuel = non_neg(car.fuel);
         let residual = non_neg(car.damage_residual_s);
         let age = non_neg(car.tyre_age_laps);
         let mut time =
-            look.stint_s(self.current, 0, stay, age, fuel, burn) + residual * stay as f64;
+            self.sums[self.current].stint_s(0, stay, age, fuel, burn) + residual * stay as f64;
         if stay >= self.laps {
             return time;
         }
 
         let after = self.laps - stay;
         let left = (fuel - burn * stay as f64).max(0.0);
-        let fill = (((after as f64 + FUEL_MARGIN_LAPS) * burn).min(tank) - left).max(0.0);
+        let fill = (fuel_for_laps(after, burn).min(tank) - left).max(0.0);
         let repair = self.repairs(after);
         let repair_s = if repair { non_neg(car.repair_s) } else { 0.0 };
         time += stop_time_s(
@@ -620,16 +668,19 @@ impl<'a> StopOptions<'a> {
         };
         let (mut from, mut load, mut kept) = (stay, left + fill, fit.is_none());
         loop {
-            let to = from.saturating_add(stint_laps(load, burn)).min(self.laps);
+            // At least a lap, so the stints always move on
+            let to = from
+                .saturating_add(laps_of(load, burn).max(1))
+                .min(self.laps);
             if kept && to > self.wear_laps {
                 return f64::INFINITY;
             }
-            time += look.stint_s(compound, from, to, age, load, burn);
+            time += self.sums[compound].stint_s(from, to, age, load, burn);
             if to >= self.laps {
                 return time;
             }
             // A later stop, when the fuel runs out
-            load = (((self.laps - to) as f64 + FUEL_MARGIN_LAPS) * burn).min(tank);
+            load = fuel_for_laps(self.laps - to, burn).min(tank);
             time += stop_time_s(&cal.pit_costs, cal.uses_energy, load, true, 0.0);
             (from, age, kept) = (to, 0.0, false);
         }
@@ -644,7 +695,7 @@ impl<'a> StopOptions<'a> {
     /// The stop that fits `fit`, to the flag when the tank holds it, else full
     fn service(&self, fit: Option<usize>) -> PitServiceChoice {
         let car = self.car;
-        let need = (self.laps as f64 + FUEL_MARGIN_LAPS) * non_neg(car.burn_per_lap);
+        let need = fuel_for_laps(self.laps, car.burn_per_lap);
         PitServiceChoice {
             compound: fit.map_or_else(
                 || car.compound.clone(),
@@ -660,13 +711,24 @@ impl<'a> StopOptions<'a> {
         }
     }
 
-    /// No other compound is faster, fresh, on any lap to the flag the look-ahead tells apart
-    fn no_compound_gain(&self) -> bool {
-        let look = self.ctx.lookahead;
-        (0..self.laps.min(look.steps.len())).all(|k| {
-            let ours = look.fresh_lap_s(self.current, k);
-            (0..look.compounds.len()).all(|c| look.fresh_lap_s(c, k) >= ours)
-        })
+    /// The most a fresh set of any compound, the car's own included, could gain on the car's set
+    /// to the flag: its time saved summed over the laps where it's faster. No plan of stops gains
+    /// more, so below one lane loss no stop pays for itself
+    fn switch_gain_s(&self) -> f64 {
+        let age = non_neg(self.car.tyre_age_laps);
+        let ours = &self.sums[self.current];
+        self.sums
+            .iter()
+            .map(|new| {
+                (0..self.laps)
+                    .map(|k| {
+                        let kept = ours.fresh_lap_s(k) + ours.age_per_lap_s(k) * (age + k as f64);
+                        let fresh = new.fresh_lap_s(k) + new.age_per_lap_s(k) * k as f64;
+                        (kept - fresh).max(0.0)
+                    })
+                    .sum::<f64>()
+            })
+            .fold(0.0, f64::max)
     }
 }
 
@@ -694,13 +756,23 @@ fn our_wear_laps(car: &CarSimState, ctx: &LapContext, laps: usize) -> usize {
     laps
 }
 
-/// Laps a load lasts, keeping the margin in hand; at least one, so stints always move on
-fn stint_laps(load: f64, burn: f64) -> usize {
-    if burn > 0.0 {
-        (load / burn - FUEL_MARGIN_LAPS).max(1.0) as usize
-    } else {
-        usize::MAX
+/// Whole laps `load` (fuel or energy) lasts at `burn` a lap with [`FUEL_MARGIN_LAPS`] still in
+/// hand: the one rule for running dry, so a car must stop when it's 0. The inverse of
+/// [`fuel_for_laps`]: a load filled for `n` laps lasts exactly `n`, whatever the rounding. Endless
+/// at a burn of 0 or one that isn't a number; none for a load that isn't finite
+pub fn laps_of(load: f64, burn: f64) -> usize {
+    if !load.is_finite() {
+        return 0;
     }
+    if !(burn > 0.0 && burn.is_finite()) {
+        return usize::MAX;
+    }
+    (load / burn - FUEL_MARGIN_LAPS + FUEL_ROUNDING_LAPS).max(0.0) as usize
+}
+
+/// Fuel or energy to run `laps` laps at `burn` a lap with [`FUEL_MARGIN_LAPS`] in hand at the end
+pub fn fuel_for_laps(laps: usize, burn: f64) -> f64 {
+    (laps as f64 + FUEL_MARGIN_LAPS) * non_neg(burn)
 }
 
 /// `x` when it's finite and not negative, else 0
@@ -736,6 +808,11 @@ mod tests {
 
     /// Stage 1's fit with no laps at all: our `mEstimatedLapTime` and the shipped LMP2 priors
     fn calibration(tyre_wear_multiplier: f64) -> FittedCalibration {
+        calibration_with(tyre_wear_multiplier, &[medium(), wet()])
+    }
+
+    /// The same, able to fit `compounds`
+    fn calibration_with(tyre_wear_multiplier: f64, compounds: &[Compound]) -> FittedCalibration {
         let ctx = FitContext {
             session: SessionId {
                 session_type: "race".into(),
@@ -755,7 +832,7 @@ mod tests {
                 in_garage: false,
                 finish_status: None,
             }],
-            compounds: vec![medium(), wet()],
+            compounds: compounds.to_vec(),
             estimated_lap_time_s: Some(LAP_S),
             track_temp_c: Some(25.0),
             game_use_per_lap: Some(2.5),
@@ -801,11 +878,14 @@ mod tests {
         flat_forecast(1.0, 10, 7200.0)
     }
 
+    /// The look-ahead with us as `our_id`, on `compounds`; our full tank lasts 30 laps
     fn lookahead_with(
         cal: &FittedCalibration,
         state: &WeatherState,
         forecast: &Forecast,
         remaining_laps: usize,
+        our_id: i64,
+        compounds: &[Compound],
         rng: &mut KeyedRng,
     ) -> SharedLookahead {
         let sc = Scenario {
@@ -816,14 +896,15 @@ mod tests {
         SharedLookahead::compute(
             cal,
             DRAW,
-            US,
+            our_id,
             &fitted(),
             forecast,
             &sc,
             state,
             remaining_laps,
             LAP_S,
-            &[medium(), wet()],
+            30,
+            compounds,
             rng,
         )
     }
@@ -835,7 +916,16 @@ mod tests {
         remaining_laps: usize,
     ) -> SharedLookahead {
         let mut rng = KeyedRng::new(7, 0, 3, RngPurpose::Lookahead);
-        lookahead_with(cal, state, forecast, remaining_laps, &mut rng)
+        let compounds = [medium(), wet()];
+        lookahead_with(
+            cal,
+            state,
+            forecast,
+            remaining_laps,
+            US,
+            &compounds,
+            &mut rng,
+        )
     }
 
     fn ctx<'a>(
@@ -906,7 +996,8 @@ mod tests {
         let cal = calibration(1.0);
         let mut rng = KeyedRng::new(7, 0, 3, RngPurpose::Lookahead);
         let untouched = rng.clone();
-        let look = lookahead_with(&cal, &dry(), &dry_forecast(), 40, &mut rng);
+        let compounds = [medium(), wet()];
+        let look = lookahead_with(&cal, &dry(), &dry_forecast(), 40, US, &compounds, &mut rng);
         assert!(look.skipped_weather_draws);
         // No weather was drawn
         assert_eq!(rng.next_f64(), untouched.clone().next_f64());
@@ -1158,6 +1249,7 @@ mod tests {
                 &downpour(),
                 remaining,
                 f64::NAN,
+                0,
                 &[],
                 &mut rng,
             );
@@ -1190,6 +1282,176 @@ mod tests {
                     let _ = DefaultPolicy::choose(&car, ctx(&cal, look, remaining, 1));
                 }
             }
+        }
+    }
+
+    /// Review fix: a stop filling exactly to the flag lasts to it, whatever the rounding, so the
+    /// plan pays one stop, not a phantom second
+    #[test]
+    fn a_fill_to_the_flag_lasts_to_it_without_a_phantom_stop() {
+        for hundredths in 50..=500 {
+            let burn = f64::from(hundredths) / 100.0;
+            for laps in 1..=60 {
+                assert_eq!(
+                    laps_of(fuel_for_laps(laps, burn), burn),
+                    laps,
+                    "{burn} × {laps}"
+                );
+            }
+        }
+        // 7 laps to go at 2.52 a lap with 2 laps of fuel: keeping the set now is one stop that
+        // fills to the flag, then 7 laps on it
+        let cal = calibration(1.0);
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 7);
+        let car = CarSimState {
+            fuel: 2.0 * 2.52,
+            burn_per_lap: 2.52,
+            ..rival(medium())
+        };
+        let options = StopOptions::new(&car, ctx(&cal, &look, 7, 3));
+        let fill = fuel_for_laps(7, 2.52) - car.fuel;
+        let by_hand = stop_time_s(&cal.pit_costs, false, fill, false, 0.0)
+            + options.sums[options.current].stint_s(0, 7, 10.0, car.fuel + fill, 2.52);
+        let keep_now = options.time_to_flag_s(0, None);
+        assert!(
+            (keep_now - by_hand).abs() < 1e-9,
+            "{keep_now} against {by_hand}"
+        );
+    }
+
+    /// Review fix, Review Focus #3: fuel filled to the flag and burnt lap by lap reaches the final
+    /// lap with just over a lap left, which never forces a stop
+    #[test]
+    fn a_fill_to_the_flag_never_forces_a_stop_into_the_final_lap() {
+        let cal = calibration(1.0);
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 1);
+        let model = params(false);
+        for hundredths in (50..=500).step_by(7) {
+            let burn = f64::from(hundredths) / 100.0;
+            for after in 2..=30 {
+                let mut fuel = fuel_for_laps(after, burn);
+                for _ in 1..after {
+                    fuel -= burn;
+                }
+                assert_eq!(laps_of(fuel, burn), 1, "{burn} × {after}: {fuel}");
+                let car = CarSimState {
+                    fuel,
+                    burn_per_lap: burn,
+                    ..us(medium())
+                };
+                assert_eq!(
+                    DefaultPolicy::choose(&car, ctx(&cal, &look, 1, 4)),
+                    Move::StayOut
+                );
+                let rival = CarSimState {
+                    is_us: false,
+                    ..car
+                };
+                let d = rival_stop_chance(&model, &rival, ctx(&cal, &look, 1, 4), false);
+                assert!(d.pit_chance < 0.5, "{burn} × {after}: {d:?}");
+            }
+        }
+    }
+
+    /// Review fix: on a dry track a faster dry compound doesn't stop the fast skip when fresh
+    /// tyres of it can't win back a lane loss to the flag
+    #[test]
+    fn fast_skip_fires_in_a_dry_race_with_a_faster_soft() {
+        let soft = Compound::from_name("Soft");
+        let compounds = [soft.clone(), medium(), wet()];
+        let cal = calibration_with(1.0, &compounds);
+        let mut rng = KeyedRng::new(7, 0, 3, RngPurpose::Lookahead);
+        let look = lookahead_with(&cal, &dry(), &dry_forecast(), 60, US, &compounds, &mut rng);
+        // The slower of the two dry compounds, for a class car
+        let class_lap = |c: &Compound| look.class[look.index(c)].fresh_lap_s(0);
+        let (slow, fast) = if class_lap(&soft) < class_lap(&medium()) {
+            (medium(), soft)
+        } else {
+            (soft, medium())
+        };
+        assert!(class_lap(&fast) < class_lap(&slow));
+        let model = params(false);
+        // Fuel far past the flag on a fresh set, three laps to go: skipped
+        let fresh = CarSimState {
+            tyre_age_laps: 0.0,
+            fuel: 1000.0,
+            tank: 1000.0,
+            ..rival(slow)
+        };
+        let d = rival_stop_chance(&model, &fresh, ctx(&cal, &look, 3, 3), false);
+        assert_eq!(
+            d,
+            RivalDecision {
+                pit_chance: 0.0,
+                service: None
+            }
+        );
+        // On a 60-lap-old set with 60 laps to go, fresh tyres win back far more: scored
+        let old = CarSimState {
+            tyre_age_laps: 60.0,
+            ..fresh
+        };
+        let d = rival_stop_chance(&model, &old, ctx(&cal, &look, 60, 3), false);
+        assert!(d.service.is_some(), "{d:?}");
+    }
+
+    /// Review fix: a rival's stop reads the class's pace, never our own deviations (here our
+    /// drawn tyre-age slope), so it doesn't move with who we are
+    #[test]
+    fn rival_stops_read_the_class_pace_not_ours() {
+        let cal = calibration(1.0);
+        let at = |age: f64, us: bool| {
+            let lap = LapConditions {
+                compound: &medium(),
+                wetness: 0.0,
+                tyre_age: age,
+                load: 0.0,
+                lapped: false,
+                track_c: 25.0,
+            };
+            if us {
+                cal.lap_time_s(DRAW, US, &lap)
+            } else {
+                cal.class_lap_time_s(DRAW, &lap)
+            }
+        };
+        // Our drawn tyre-age slope isn't the class's
+        let slope = |us: bool| (at(20.0, us) / at(0.0, us)).ln() / 20.0;
+        assert!(
+            (slope(true) - slope(false)).abs() > 1e-5,
+            "{} {}",
+            slope(true),
+            slope(false)
+        );
+        // The same race seen with us as car 1, then as a car with no laps (car 99)
+        let compounds = [medium(), wet()];
+        let looks = [US, 99].map(|our_id| {
+            let mut rng = KeyedRng::new(7, 0, 3, RngPurpose::Lookahead);
+            lookahead_with(
+                &cal,
+                &downpour(),
+                &rain_forecast(),
+                25,
+                our_id,
+                &compounds,
+                &mut rng,
+            )
+        });
+        assert_ne!(looks[0].lap_s(&medium(), 5), looks[1].lap_s(&medium(), 5));
+        let model = params(false);
+        for car in [
+            CarSimState {
+                fuel: 10.0,
+                ..rival(medium())
+            },
+            CarSimState {
+                tyre_age_laps: 25.0,
+                ..rival(medium())
+            },
+        ] {
+            let [as_us, as_other] = [&looks[0], &looks[1]]
+                .map(|look| rival_stop_chance(&model, &car, ctx(&cal, look, 25, 3), false));
+            assert_eq!(as_us, as_other);
         }
     }
 }
