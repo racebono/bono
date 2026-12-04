@@ -1,0 +1,5 @@
+//! Engineer v2's analyst (`ENGINEER_V2_ANALYST.md`): the slow background strategist that keeps a
+//! living race brief for the answer path and writes proactive race calls.
+
+#[allow(dead_code)] // used by the analyst worker and the answer path, still to be built
+pub mod brief;
