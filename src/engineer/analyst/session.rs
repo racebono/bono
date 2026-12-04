@@ -8,10 +8,7 @@
 
 use super::{
     brief::{BriefStore, ProactiveCallCandidate},
-    client::{
-        AnalystClient, AnalystError, AnalystTurnRequest, AnalystTurnResponse,
-        BonoCloudAnalystClient,
-    },
+    client::BonoCloudAnalystClient,
     digest::{DigestInput, SpotterNote},
     gate::GateInput,
     plan::CustomPlan,
@@ -26,7 +23,7 @@ use crate::{
     engineer::{
         game_session, pit,
         tool::{BriefRow, Engineer as EngineerTool, Progress},
-        weather::live::WeatherNow,
+        weather::{scenario::WeatherState, surprise::Surprise},
     },
     provider::bono_cloud::{self, Lease},
     sim::pit::PitService,
@@ -78,11 +75,6 @@ struct Running {
     key: (String, i64),
     handle: AnalystWorkerHandle,
     deps: Arc<ToolDeps>,
-    client: Arc<LeasedClient>,
-    /// The lease its turns draw on: the conversation's, or its own until there's one
-    lease: Lease,
-    /// Whether `lease` is its own, ended with it (the conversation ends its own)
-    own: bool,
     calls: mpsc::UnboundedReceiver<ProactiveCallCandidate>,
     /// Told once the worker let go of the recording's tool
     released: oneshot::Receiver<()>,
@@ -100,7 +92,7 @@ pub struct Race<'a> {
     pub progress: Option<&'a Progress>,
     /// The game's pit menu, in games the engineer can read it in
     pub pit: Option<Arc<dyn PitService>>,
-    /// The conversation's lease, while the conversation is the signed-in account's, on Bono Cloud
+    /// The signed-in account's lease, which the conversation shares: the engineer ends it
     pub lease: Option<&'a Lease>,
     /// The language the pilot speaks
     pub lang: ArrayStr<2>,
@@ -118,6 +110,8 @@ impl RaceAnalyst {
     /// Called every frame: asks whether the account may use the analyst, starts and stops the
     /// worker, and tells it about the race once per progress snapshot.
     pub fn update(&mut self, rt: &Handle, race: Race) {
+        // For the tasks it starts
+        let _entered = rt.enter();
         let user = race.account.and_then(|account| match account.status() {
             Status::SignedIn(user) => Some(user.id),
             Status::SignedOut => None,
@@ -144,31 +138,25 @@ impl RaceAnalyst {
         }
         if self.running.is_none()
             && let Some((key, tool)) = wanted
-            && let Some(account) = race.account
+            && let Some(lease) = race.lease
         {
-            let _entered = rt.enter();
-            self.running = Some(Running::start(
-                key,
-                tool,
-                race.pit,
-                account,
-                &self.client,
-                race.lease,
-                race.lang,
-            ));
+            self.running = Some(Running::start(key, tool, race.pit, lease, race.lang));
         }
         let Some(running) = &mut self.running else {
             return;
         };
-        if let Some(account) = race.account {
-            running.follow_lease(race.lease, account, &self.client);
-        }
         *lock(&running.deps.lang) = race.lang;
-        if let Some(progress) = race.progress.filter(|p| running.ticked != Some(p.seq)) {
-            let weather = running.deps.tool().weather();
-            if let Some(tick) = next_tick(&mut running.ticked, progress, weather.as_ref()) {
-                running.handle.push_state(tick);
-            }
+        // Not until the weather's known: a brief's baseline would read it as dry
+        if let Some(progress) = race.progress.filter(|p| running.ticked != Some(p.seq))
+            && let Some(weather) = running.deps.tool().weather()
+            && let Some(tick) = next_tick(
+                &mut running.ticked,
+                progress,
+                &weather.state,
+                weather.surprise.as_ref(),
+            )
+        {
+            running.handle.push_state(tick);
         }
         while let Ok(call) = running.calls.try_recv() {
             // TODO(Engineer v2: proactive calls and speech scheduler): hand the call to the speech
@@ -205,13 +193,11 @@ impl RaceAnalyst {
                 .filter(|access| access.key.0 == user)
                 .and_then(|access| access.last);
             let (account, client) = (account.clone(), self.client.clone());
-            let _entered = rt.enter();
             self.access = Some(Access {
                 key,
                 asked: Instant::now(),
                 check: Some(Task::spawn(async move {
-                    let entitlement = bono_cloud::entitlement(Some(&account), &client).await?;
-                    Ok(entitlement.analyst.is_some_and(|analyst| analyst.enabled))
+                    bono_cloud::analyst_enabled(&account, &client).await
                 })),
                 entitled: None,
                 last,
@@ -248,14 +234,16 @@ impl RaceAnalyst {
             .then(|| (user.to_owned(), race))
     }
 
-    /// Ends the worker, and its own lease
+    /// Ends the worker
     fn stop(&mut self) {
         if let Some(running) = self.running.take() {
             running.handle.shutdown();
-            if running.own {
-                running.lease.end();
-            }
         }
+    }
+
+    /// Whether the worker runs, drawing on the lease
+    pub fn running(&self) -> bool {
+        self.running.is_some()
     }
 
     /// Whether the signed-in account may use the analyst, as last asked
@@ -279,14 +267,12 @@ impl RaceAnalyst {
         }
     }
 
-    /// The app is quitting: the worker ends. Returns its own lease, to be ended, and what's told
-    /// once the worker let go of the recording (whose last reference joins its data thread).
-    pub fn quit(&mut self) -> (Option<Lease>, Option<oneshot::Receiver<()>>) {
-        let Some(running) = self.running.take() else {
-            return (None, None);
-        };
+    /// The app is quitting: the worker ends. Returns what's told once the worker let go of the
+    /// recording (whose last reference joins its data thread).
+    pub fn quit(&mut self) -> Option<oneshot::Receiver<()>> {
+        let running = self.running.take()?;
         running.handle.shutdown();
-        (running.own.then_some(running.lease), Some(running.released))
+        Some(running.released)
     }
 }
 
@@ -295,19 +281,10 @@ impl Running {
         key: (String, i64),
         tool: &EngineerTool,
         pit: Option<Arc<dyn PitService>>,
-        account: &Account,
-        client: &reqwest::Client,
-        shared: Option<&Lease>,
+        lease: &Lease,
         lang: ArrayStr<2>,
     ) -> Self {
         log::info!("The race analyst starts for this race");
-        let (lease, own) = match shared {
-            Some(lease) => (lease.clone(), false),
-            None => (Lease::new(account.clone(), client.clone()), true),
-        };
-        let client = Arc::new(LeasedClient(Mutex::new(Arc::new(
-            BonoCloudAnalystClient::new(lease.clone()),
-        ))));
         let (released_tx, released) = oneshot::channel();
         let deps = Arc::new(ToolDeps {
             tool: Some(tool.clone()),
@@ -318,7 +295,7 @@ impl Running {
         let (call_tx, calls) = mpsc::unbounded_channel();
         let handle = spawn_analyst_worker(
             WorkerDeps {
-                client: client.clone(),
+                client: Arc::new(BonoCloudAnalystClient::new(lease.clone())),
                 digest: deps.clone(),
                 scorer: Arc::new(UnavailableStrategyScorer),
                 sql: deps.clone(),
@@ -326,44 +303,15 @@ impl Running {
             },
             call_tx,
         );
-        lease_game(tool, &lease);
+        lease_game(tool, lease);
         Self {
             key,
             handle,
             deps,
-            client,
-            lease,
-            own,
             calls,
             released,
             ticked: None,
         }
-    }
-
-    /// Moves the turns onto the conversation's lease once there's one (or a new one: the
-    /// conversation was started over), and onto a lease of its own while there's none
-    fn follow_lease(
-        &mut self,
-        shared: Option<&Lease>,
-        account: &Account,
-        client: &reqwest::Client,
-    ) {
-        match shared {
-            Some(shared) if !self.lease.same(shared) => {
-                if self.own {
-                    self.lease.end();
-                }
-                self.lease = shared.clone();
-                self.own = false;
-            }
-            None if !self.own => {
-                self.lease = Lease::new(account.clone(), client.clone());
-                self.own = true;
-            }
-            _ => return,
-        }
-        *lock(&self.client.0) = Arc::new(BonoCloudAnalystClient::new(self.lease.clone()));
-        lease_game(self.deps.tool(), &self.lease);
     }
 }
 
@@ -387,7 +335,8 @@ fn lease_game(tool: &EngineerTool, lease: &Lease) {
 fn next_tick(
     ticked: &mut Option<u64>,
     progress: &Progress,
-    weather: Option<&WeatherNow>,
+    weather: &WeatherState,
+    surprise: Option<&Surprise>,
 ) -> Option<AnalystTick> {
     if *ticked == Some(progress.seq) {
         return None;
@@ -420,28 +369,14 @@ fn next_tick(
             weather_forecast_surprising: false,
             weather_plan_surprising: false,
             unexpected_rival_stop: None,
-            wetness_step: weather.map_or(0, |weather| weather.state.step),
-            rain_level: weather.map_or(0, |weather| weather.state.level),
+            wetness_step: weather.step,
+            rain_level: weather.level,
             pilot_remark: None,
         },
-        weather_surprise: weather.and_then(|weather| weather.surprise.clone()),
+        weather_surprise: surprise.cloned(),
         // No strategy engine yet to say how likely a rival's stop was
         rival_stop_chances: Vec::new(),
     })
-}
-
-/// The analyst on Bono Cloud, on the lease it's given now (see [`Running::follow_lease`]). A
-/// turn under way keeps the one it started on.
-struct LeasedClient(Mutex<Arc<BonoCloudAnalystClient>>);
-
-impl AnalystClient for LeasedClient {
-    fn turn(
-        &self,
-        request: AnalystTurnRequest,
-    ) -> BoxFuture<'_, Result<AnalystTurnResponse, AnalystError>> {
-        let client = lock(&self.0).clone();
-        Box::pin(async move { client.turn(request).await })
-    }
 }
 
 /// What the worker reads and writes through the recording's tool
@@ -596,7 +531,7 @@ mod tests {
 
     fn race<'a>(
         enabled: bool,
-        account: &'a Account,
+        (account, lease): &'a (Account, Lease),
         tool: &'a EngineerTool,
         progress: &'a Progress,
     ) -> Race<'a> {
@@ -606,16 +541,23 @@ mod tests {
             tool: Some(tool),
             progress: Some(progress),
             pit: None,
-            lease: None,
+            lease: Some(lease),
             lang: arrstr!("en"),
         }
+    }
+
+    /// A signed-in account, with its lease
+    fn signed_in() -> (Account, Lease) {
+        let account = account();
+        let lease = Lease::new(account.clone(), reqwest::Client::new());
+        (account, lease)
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_worker_starts_only_in_an_entitled_race_with_the_setting_on() {
         let rt = Handle::current();
         let dir = tempfile::tempdir().unwrap();
-        let (account, tool) = (account(), lmu_tool(&dir));
+        let (account, tool) = (signed_in(), lmu_tool(&dir));
         let user = "user-1";
         let in_race = progress(1, "race");
 
@@ -649,15 +591,15 @@ mod tests {
         // Signed out
         let mut analyst = asked(true, user, Some(7));
         let mut signed_out = race(true, &account, &tool, &in_race);
-        signed_out.account = None;
+        (signed_out.account, signed_out.lease) = (None, None);
         analyst.update(&rt, signed_out);
         assert!(analyst.running.is_none());
         assert!(analyst.access.is_none());
 
-        // Entitled, in the race asked about, with the setting on: it runs, on a lease of its own
+        // Entitled, in the race asked about, with the setting on: it runs
         let mut analyst = asked(true, user, Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
-        assert!(analyst.running.as_ref().is_some_and(|running| running.own));
+        assert!(analyst.running());
         assert!(analyst.brief_store().is_some());
 
         // Turned off: it stops
@@ -666,27 +608,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_worker_takes_the_conversations_lease_and_stops_with_the_race() {
+    async fn the_worker_stops_with_the_race() {
         let rt = Handle::current();
         let dir = tempfile::tempdir().unwrap();
-        let (account, tool) = (account(), lmu_tool(&dir));
+        let (account, tool) = (signed_in(), lmu_tool(&dir));
         let in_race = progress(1, "race");
         let mut analyst = asked(true, "user-1", Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
-        assert!(analyst.running.as_ref().unwrap().own);
-
-        // A conversation starts: its lease is shared
-        let conversation = Lease::new(account.clone(), reqwest::Client::new());
-        let mut with_lease = race(true, &account, &tool, &in_race);
-        with_lease.lease = Some(&conversation);
-        analyst.update(&rt, with_lease);
-        let running = analyst.running.as_ref().unwrap();
-        assert!(!running.own && running.lease.same(&conversation));
-
-        // Gone again: back on one of its own
-        analyst.update(&rt, race(true, &account, &tool, &in_race));
-        let running = analyst.running.as_ref().unwrap();
-        assert!(running.own && !running.lease.same(&conversation));
+        assert!(analyst.running());
 
         // The next session: the worker for this race ends, until the website says for that one
         let next = Progress {
@@ -705,33 +634,41 @@ mod tests {
     async fn quitting_tells_once_the_worker_let_go_of_the_recording() {
         let rt = Handle::current();
         let dir = tempfile::tempdir().unwrap();
-        let (account, tool) = (account(), lmu_tool(&dir));
+        let (account, tool) = (signed_in(), lmu_tool(&dir));
         let in_race = progress(1, "race");
         let mut analyst = asked(true, "user-1", Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
 
-        let (lease, released) = analyst.quit();
-        assert!(analyst.running.is_none() && lease.is_some());
+        let released = analyst.quit();
+        assert!(!analyst.running());
         let released = tokio::time::timeout(Duration::from_secs(5), released.unwrap()).await;
         assert!(matches!(released, Ok(Ok(()))));
     }
 
     #[test]
     fn the_race_is_told_once_per_progress_snapshot() {
+        let weather = WeatherState {
+            t: 0.0,
+            level: 2,
+            water: 0.5,
+            step: 3,
+            track_c: 20.0,
+        };
         let mut ticked = None;
-        let tick = next_tick(&mut ticked, &progress(1, "race"), None).unwrap();
+        let tick = next_tick(&mut ticked, &progress(1, "race"), &weather, None).unwrap();
         assert!(tick.race.is_race);
         assert_eq!((tick.race.now_s, tick.race.lap), (1.0, 2));
         assert_eq!(tick.race.phase.as_deref(), Some("green"));
+        assert_eq!((tick.race.wetness_step, tick.race.rain_level), (3, 2));
         // Every frame until the next snapshot: not again
-        assert!(next_tick(&mut ticked, &progress(1, "race"), None).is_none());
-        assert!(next_tick(&mut ticked, &progress(2, "race"), None).is_some());
+        assert!(next_tick(&mut ticked, &progress(1, "race"), &weather, None).is_none());
+        assert!(next_tick(&mut ticked, &progress(2, "race"), &weather, None).is_some());
 
         // Without the player's race in it: nothing to tell
         let empty = Progress {
             race: None,
             ..progress(3, "race")
         };
-        assert!(next_tick(&mut ticked, &empty, None).is_none());
+        assert!(next_tick(&mut ticked, &empty, &weather, None).is_none());
     }
 }

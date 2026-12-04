@@ -169,7 +169,7 @@ impl BonoCloudAnalystClient {
         let mut invalid_lease = None::<String>;
         let mut released = false;
         loop {
-            let token = (self.lease.bearer_token(rejected.as_deref()).await)
+            let token = (self.lease.background_token(rejected.as_deref()).await)
                 .map_err(AnalystError::Transport)?;
             // A lease that can't start is mapped as above, without a `Retry-After`
             let lease = (self

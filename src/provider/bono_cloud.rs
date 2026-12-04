@@ -102,6 +102,22 @@ pub async fn authorized(account: &Account, client: &reqwest::Client) -> anyhow::
     }
 }
 
+/// Whether `account` may use the race analyst, as the website says. Like [`authorized`], a `403`
+/// or `404` is a final no.
+pub async fn analyst_enabled(account: &Account, client: &reqwest::Client) -> anyhow::Result<bool> {
+    match entitlement(Some(account), client).await {
+        Ok(entitlement) => Ok(entitlement.analyst.is_some_and(|analyst| analyst.enabled)),
+        Err(e)
+            if e.downcast_ref::<claude::ApiError>().is_some_and(|e| {
+                matches!(e.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+            }) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// What an account may still use of Bono Cloud, as the website says (`/v1/entitlement`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,11 +285,11 @@ impl GameSession {
     }
 }
 
-/// A conversation's Cloud session lease: a share of the week's allowance the website reserves for
-/// one game session, which its requests draw on (sent as their `session_id`) instead of the daily
-/// ceiling. Started before the session's first request, and ended when the session changes, the
-/// conversation starts over, or it's let go of. One never ended expires on its own, and gives
-/// back what it held then.
+/// An account's Cloud session lease, shared by the engineer's conversation and the race analyst: a
+/// share of the week's allowance the website reserves for one game session, which their requests
+/// draw on (sent as their `session_id`) instead of the daily ceiling. Started before the session's
+/// first request, and ended when the session changes or by whoever holds it (the engineer) once
+/// it's not needed. One never ended expires on its own, and gives back what it held then.
 ///
 /// Clones share the lease: ending any ends it.
 #[derive(Clone)]
@@ -304,8 +320,10 @@ struct LeaseState {
     /// The token the last request was sent with: once the account signs out, the lease is
     /// ended with it
     token: Option<String>,
-    /// When the conversation last sent a request (pings aren't counted)
+    /// When the conversation last sent a request (pings and the analyst's turns aren't counted)
     last_request: Option<Instant>,
+    /// Ended for good (see [`Lease::close`]): no request starts another
+    closed: bool,
 }
 
 /// What the website answers a lease with.
@@ -338,11 +356,6 @@ impl Lease {
     /// The client the lease's requests go through
     pub fn client(&self) -> &reqwest::Client {
         &self.0.client
-    }
-
-    /// Whether `other` is this lease (a clone of it), not just one for the same account
-    pub fn same(&self, other: &Lease) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// The game session the requests are for now: another one ends the lease, and the next
@@ -379,11 +392,19 @@ impl Lease {
         }
     }
 
-    /// Ends the lease, if there's one, and waits for the website to say so (e.g. as the app
-    /// quits, when nothing would be left to wait for it).
-    pub async fn end_and_wait(&self) {
+    /// Ends the lease for good, without waiting for the website: no request starts another, so a
+    /// turn still under way on it can't start one nobody would end.
+    pub fn close(&self) {
+        self.state().closed = true;
+        self.end();
+    }
+
+    /// Ends the lease for good, as [`Lease::close`], and waits for the website to say so (e.g.
+    /// as the app quits, when nothing would be left to wait for it).
+    pub async fn close_and_wait(&self) {
         let ended = {
             let mut state = self.state();
+            state.closed = true;
             state.started += 1;
             state.id.take()
         };
@@ -561,17 +582,28 @@ fn client_session_id(nonce: u64, count: u64, key: &str) -> String {
 }
 
 impl Lease {
-    /// The account's token for the next request, or a new one in place of `rejected`, which the
-    /// website turned down (`401`).
+    /// The account's token for the conversation's next request, or a new one in place of
+    /// `rejected`, which the website turned down (`401`). The request counts as the pilot's, for
+    /// keeping the website warm.
     pub async fn bearer_token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        let token = self.token(rejected).await?;
+        self.state().last_request = Some(Instant::now());
+        Ok(token)
+    }
+
+    /// The account's token as [`Lease::bearer_token`], for a request that isn't the pilot's (the
+    /// race analyst's): it doesn't keep the website warm.
+    pub async fn background_token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        self.token(rejected).await
+    }
+
+    async fn token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
         let account = &self.0.account;
         let token = match rejected {
             Some(token) => refresh_token(account, token).await,
             None => access_token(account).await,
         }?;
-        let mut state = self.state();
-        state.token = Some(token.clone());
-        state.last_request = Some(Instant::now());
+        self.state().token = Some(token.clone());
         Ok(token)
     }
 
@@ -593,6 +625,9 @@ impl Lease {
         let _starting = self.0.starting.lock().await;
         let (game, client_session_id, generation) = {
             let mut state = self.state();
+            if state.closed {
+                anyhow::bail!("the Cloud session lease was closed");
+            }
             let Some(game) = state.game.clone() else {
                 return Ok(None);
             };
@@ -620,10 +655,14 @@ impl Lease {
                     state.id = Some(id.clone());
                     return Ok(Some(id));
                 }
-                // The session changed meanwhile: the lease isn't this one's
+                // The session changed meanwhile, or the lease was closed: it isn't this one's
+                let closed = state.closed;
                 drop(state);
                 self.end_in_background(id);
-                Ok(None)
+                match closed {
+                    true => anyhow::bail!("the Cloud session lease was closed"),
+                    false => Ok(None),
+                }
             }
             Err(e) if no_lease_allowed(&e) => Err(readable_error(e)),
             Err(e) => {
@@ -661,7 +700,7 @@ fn no_lease_allowed(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A conversation with Bono Cloud, as `account`.
+/// A conversation with Bono Cloud, as its lease's account.
 pub struct Conversation {
     inner: claude::Conversation,
     lease: Lease,
@@ -670,14 +709,17 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    /// A conversation drawing on `lease`, the signed-in account's: whoever holds it ends it.
     pub fn new(
-        account: Option<&Account>,
+        lease: Option<&Lease>,
         system: Arc<str>,
         tools: Tools,
         client: reqwest::Client,
     ) -> anyhow::Result<Self> {
-        let account = signed_in(account)?;
-        let lease = Lease::new(account.clone(), client.clone());
+        let lease = (lease.filter(|lease| signed_in(Some(&lease.0.account)).is_ok()))
+            .with_context(|| t!("provider.bono_cloud_sign_in"))?
+            .clone();
+        let account = &lease.0.account;
         // The rest is Claude's defaults: none of it is the pilot's to change
         let mut builder = claude::ConversationBuilder::from_config(&ClaudeConfig::default());
         builder
@@ -719,10 +761,9 @@ impl Model for Conversation {
         })
     }
 
-    /// Also ends the lease: the next request starts another.
+    /// The lease goes on: it's the game session's, not the conversation's.
     fn reset(&mut self) {
         self.inner.reset();
-        self.lease.end();
     }
 
     #[inline]
@@ -743,10 +784,6 @@ impl Model for Conversation {
         }
     }
 
-    fn lease(&self) -> Option<Lease> {
-        Some(self.lease.clone())
-    }
-
     fn set_tool_result_note(&mut self, note: Option<Arc<str>>) {
         self.inner.set_tool_result_note(note);
     }
@@ -761,7 +798,6 @@ impl Drop for Conversation {
         if let Some(keep_warm) = self.keep_warm.take() {
             keep_warm.abort();
         }
-        self.lease.end();
     }
 }
 
@@ -970,7 +1006,7 @@ pub(crate) mod tests {
 
     fn conversation(account: &Account, tools: Tools) -> Conversation {
         Conversation::new(
-            Some(account),
+            Some(&Lease::new(account.clone(), reqwest::Client::new())),
             "You are a race engineer.".into(),
             tools,
             reqwest::Client::new(),
@@ -1057,7 +1093,7 @@ pub(crate) mod tests {
         let mut tools = Tools::default();
         tools.insert("gap", None, json!({"type": "object"}), Gap);
         let mut conversation = Conversation::new(
-            Some(&account),
+            Some(&Lease::new(account.clone(), reqwest::Client::new())),
             "x".repeat(66_000).into(),
             tools,
             reqwest::Client::new(),
@@ -1615,6 +1651,57 @@ pub(crate) mod tests {
             assert_eq!(entitlement.status, "active");
             assert_eq!(entitlement.estimated_hours_left, Some(3.5));
         }
+    }
+
+    #[tokio::test]
+    async fn analyst_access_is_final_on_403_and_404_but_not_on_other_errors() {
+        for (status, enabled) in [(403, Some(false)), (404, Some(false)), (500, None)] {
+            let (url, _) = mock(vec![cloud_error(status, "error")]).await;
+            let account = signed_in(url, "access-1");
+            let result = analyst_enabled(&account, &reqwest::Client::new()).await;
+            assert_eq!(result.ok(), enabled, "{status}");
+        }
+        let (url, _) = mock(vec![(
+            200,
+            json!({"status": "active", "analyst": {"enabled": true}}).to_string(),
+        )])
+        .await;
+        let account = signed_in(url, "access-1");
+        assert!(
+            analyst_enabled(&account, &reqwest::Client::new())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_lease_starts_no_other_and_background_requests_dont_keep_it_warm() {
+        let (url, requests) = mock(vec![
+            lease_body("only"),
+            (200, json!({"ok": true}).to_string()),
+        ])
+        .await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.set_game(game("track|race|1"));
+        lease.background_token(None).await.unwrap();
+        assert!(lease.state().last_request.is_none());
+        lease.bearer_token(None).await.unwrap();
+        assert!(lease.state().last_request.is_some());
+
+        assert_eq!(
+            lease.acquire_session_id(None).await.unwrap().as_deref(),
+            Some("only")
+        );
+        lease.close_and_wait().await;
+        // A turn still under way on it
+        assert!(lease.acquire_session_id(None).await.is_err());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .0
+                .starts_with("post /api/cloud/v1/sessions/only/end ")
+        );
     }
 
     #[tokio::test]

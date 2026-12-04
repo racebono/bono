@@ -328,10 +328,6 @@ impl Spotter {
                 .as_ref()
                 .and_then(|running| running.calls.try_recv().ok())
             {
-                // The race analyst is told what the spotter said, so it doesn't say it again
-                if let Heard::Call(call) = &heard {
-                    engineer.notify_spotter_call(call.words(arrstr!("en")));
-                }
                 self.heard(heard, Instant::now());
             }
             self.warm(rt, config, synth, lang);
@@ -604,6 +600,7 @@ impl Spotter {
                     }
                     if let Some(Saying::Synthesizing { call, .. }) = self.saying.take() {
                         self.saying = self.play(config, speaker, &speech, call);
+                        tell_said(&self.saying, engineer);
                     }
                 }
                 Ok(Err(e)) => {
@@ -656,6 +653,7 @@ impl Spotter {
                         })
                     }
                 };
+                tell_said(&self.saying, engineer);
             }
         }
 
@@ -691,6 +689,13 @@ impl Spotter {
                 None
             }
         }
+    }
+}
+
+/// Tells the race analyst the call that just started playing, if one did: it doesn't say it again
+fn tell_said(saying: &Option<Saying>, engineer: &Engineer) {
+    if let Some(Saying::Playing { call, .. }) = saying {
+        engineer.notify_spotter_call(call.words(arrstr!("en")));
     }
 }
 

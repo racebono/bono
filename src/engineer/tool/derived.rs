@@ -1115,8 +1115,12 @@ impl Data {
             "SELECT laps_completed FROM cars_now WHERE is_player = 1",
             [],
         )?;
+        // What the race analyst's told: the snapshot goes on without it if it can't be read
         let race = match stream.now_written && session_type.as_deref() == Some("race") {
-            true => race_now(conn)?,
+            true => race_now(conn).unwrap_or_else(|e| {
+                log::debug!("Couldn't read the race for the race analyst: {e:#}");
+                None
+            }),
             false => None,
         };
         let strategy = strategy_line(conn, session_type.as_deref() == Some("race"))?;
