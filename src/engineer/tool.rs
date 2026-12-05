@@ -198,6 +198,17 @@ impl Engineer {
         Self::start(db, true, learning, None)
     }
 
+    /// [`Self::with_weather`], also running the strategy engine with `config`, reading the pit
+    /// menu through `pit` when there's one: the analyst benchmark's, on its recordings
+    #[cfg(test)]
+    pub fn with_search(
+        db: Pool,
+        pit: Option<Arc<dyn PitService>>,
+        config: SearchConfig,
+    ) -> Self {
+        Self::start(db, true, None, Some(worker::spawn(pit, config)))
+    }
+
     /// [`Self::with_weather`], also running the strategy engine (`ENGINEER_V2_STRATEGY.md`) on
     /// what the data thread follows, reading the pit menu through `pit` when there's one
     pub fn with_strategy(
@@ -554,7 +565,7 @@ impl Engineer {
 
     /// Waits for the derived tables to catch up with the recording.
     #[cfg(test)]
-    async fn sync(&self) -> anyhow::Result<()> {
+    pub(crate) async fn sync(&self) -> anyhow::Result<()> {
         self.ask(derived::Job::Sync).await.map(|_| ())
     }
 }

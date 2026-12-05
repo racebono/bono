@@ -606,6 +606,38 @@ benchmark the shortlisted models against this exact contract.
      chaotic wet), add baseline Q&A spend, and pick the production model, effort, and Bono Cloud
      tier.
 
+#### Benchmark outcome (settled 2026-12-05)
+- **Production pick:** **`gpt-6.2-sol` at `medium` effort** through OpenAI's Responses API
+  (`CLOUD_ANALYST_PROVIDER=openai`, `CLOUD_ANALYST_MODEL=gpt-6.2-sol`,
+  `CLOUD_ANALYST_EFFORT=medium`). Upgrading to `high` later is a single server config change.
+- **What was run:** 285 comparison wakes across 15 cases (19 wakes, including 3 multi-wake arcs,
+  backed by 6 cuts of a real Imola LMP2 wet race and the real deterministic Strategy Engine at
+  256 races): `gpt-6.2-sol` (`medium`, `high`, 3 repeats each), `gemini-4-neon` (`low` 3 repeats,
+  `medium` 1 repeat, `high` 2 repeats), and `claude-sonnet-5-5` (`low`, `medium`, `high`, 1 repeat
+  each). `dev/` calibration (7 wakes on `gemini-4-neon:high`) passed without prompt or schema
+  changes. `Fable 5.2` and `GPT-6.2 Astra` were skipped to stay under budget.
+- **Results summary:**
+  - `gpt-6.2-sol:medium` (57 wakes): 57/57 valid, 24/24 expected calls, 0 invented digits, 2 SQL /
+    14 `score_custom_plan` calls, p50 6.5 s / p90 9.6 s, **$0.0127/wake**, **#1 in blind Opus 5.5
+    high Layer B grading (95.2% overall / 96.9% core-4)**.
+  - `gpt-6.2-sol:high` (57 wakes): 57/57 valid, 24/24 expected calls, 0 invented digits, 4 SQL /
+    11 `score_custom_plan` calls, p50 10.0 s / p90 17.8 s, **$0.0168/wake**, #2 in blind Layer B
+    (94.3% / 95.8% core-4).
+  - `gemini-4-neon:low` (57 wakes): 57/57 valid, 24/24 expected calls, 0 tool calls, p50 13.8 s /
+    p90 18.9 s, **$0.0293/wake**, 91.1% overall in blind Layer B (strong on FCY box call, thinner
+    briefs/contingencies). `neon:medium` ($0.0485/wake) scored 91.2%; `neon:high` ($0.0990/wake)
+    hit 2 HTTP timeouts past production's 120 s turn limit (36/38 valid, p90 107.6 s, 90.0%).
+  - `claude-sonnet-5-5` (`low`/`medium`/`high`, 19 wakes each): missed the FCY call at every
+    effort, had invented digits (`low`, `high`) and 2 word-limit failures (`high`), leaked internal
+    terms 15 times, and ranked last in blind Layer B (77.4% / 78.9% / 69.7%) at ~$0.024–$0.031/wake
+    race-like cost.
+- **Baseline Q&A spend (PostHog, 30 days):** `bono_cloud_message` + router totaled $0.75 across
+  34 users (~$0.019 per active hour; per user-week p50 $0.0085, p90 $0.027, max $0.19 against
+  €0.20/week). At an assumed 8–15 wakes/hr, `gpt-6.2-sol:medium` is ~$0.10–$0.19 per race hour —
+  well above Q&A spend — confirming the need for the separate analyst budget/tier on
+  `racebono/bono-web#172`.
+- **Held-out wrenches:** `BONO_WRENCH_DIR` final check run separately on `gpt-6.2-sol:medium`.
+
 ---
 
 ### Module layout & threading *(my call)*

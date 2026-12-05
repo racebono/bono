@@ -451,10 +451,6 @@ impl Drop for ToolDeps {
 impl DigestSource for ToolDeps {
     fn digest_input(&self) -> BoxFuture<'_, anyhow::Result<DigestInput>> {
         Box::pin(async move {
-            let tool = self.tool();
-            let race = tool.analyst_race().await?;
-            let car_quick_text =
-                (tool.quick_text().await).unwrap_or_else(|e| format!("not available: {e:#}"));
             let pit_menu_and_tyres_text = match self.pit.clone() {
                 Some(service) => match tokio::task::spawn_blocking(move || service.read()).await {
                     Ok(Ok(menu)) => {
@@ -465,23 +461,37 @@ impl DigestSource for ToolDeps {
                 },
                 None => "not available in this game".into(),
             };
-            Ok(DigestInput {
-                track: race.track,
-                lap: race.lap,
-                sector: race.sector,
-                our_class_pos: race.class_pos,
-                time_or_laps_left: race.time_or_laps_left,
-                pilot_lang: lock(&self.lang).to_string(),
-                strategy_now_text: race.strategy.unwrap_or_else(|| NO_STRATEGY.into()),
-                weather_now_text: (race.weather)
-                    .unwrap_or_else(|| "not available: the weather isn't followed yet".into()),
-                car_quick_text,
-                pit_menu_and_tyres_text,
-                static_tires_in_garage: race.tyre_rules,
-                rivals: race.rivals,
-            })
+            let lang = lock(&self.lang).to_string();
+            read_digest_input(self.tool(), lang, pit_menu_and_tyres_text).await
         })
     }
+}
+
+/// The digest's race as `tool` reads it now, in the pilot's `lang`, with the pit menu's text
+/// (also the benchmark's, on its recordings)
+pub(super) async fn read_digest_input(
+    tool: &EngineerTool,
+    pilot_lang: String,
+    pit_menu_and_tyres_text: String,
+) -> anyhow::Result<DigestInput> {
+    let race = tool.analyst_race().await?;
+    let car_quick_text =
+        (tool.quick_text().await).unwrap_or_else(|e| format!("not available: {e:#}"));
+    Ok(DigestInput {
+        track: race.track,
+        lap: race.lap,
+        sector: race.sector,
+        our_class_pos: race.class_pos,
+        time_or_laps_left: race.time_or_laps_left,
+        pilot_lang,
+        strategy_now_text: race.strategy.unwrap_or_else(|| NO_STRATEGY.into()),
+        weather_now_text: (race.weather)
+            .unwrap_or_else(|| "not available: the weather isn't followed yet".into()),
+        car_quick_text,
+        pit_menu_and_tyres_text,
+        static_tires_in_garage: race.tyre_rules,
+        rivals: race.rivals,
+    })
 }
 
 impl DerivedSqlExecutor for ToolDeps {
@@ -497,28 +507,33 @@ impl BriefMirror for ToolDeps {
 }
 
 impl StrategyScorer for ToolDeps {
-    /// Asks the strategy engine's thread, which answers between its batches: nothing here waits
-    /// on a thread. A rival's car number is looked up among the class rivals the digest lists.
     fn score_custom_plan(&self, plan: CustomPlan) -> BoxFuture<'_, anyhow::Result<String>> {
-        Box::pin(async move {
-            let tool = self.tool();
-            let rivals = match plan.target_car_number() {
-                Some(_) => tool.analyst_race().await?.rivals,
-                None => Vec::new(),
-            };
-            let plan = plan
-                .resolve(|number| {
-                    (rivals.iter())
-                        .find(|rival| rival.car_number == number)
-                        .and_then(|rival| rival.vehicle_id)
-                })
-                .map_err(anyhow::Error::msg)?;
-            let result = (tool.score_custom_plan(plan).await).context(
-                "the strategy engine didn't score it: no race search yet, or no answer in time",
-            )?;
-            Ok(custom_plan_text(&result))
-        })
+        Box::pin(score_with_engine(self.tool(), plan))
     }
+}
+
+/// Scores `plan` with the strategy engine `tool` runs (also the benchmark's, on its recordings).
+/// It asks the engine's thread, which answers between its batches: nothing here waits on a
+/// thread. A rival's car number is looked up among the class rivals the digest lists.
+pub(super) async fn score_with_engine(
+    tool: &EngineerTool,
+    plan: CustomPlan,
+) -> anyhow::Result<String> {
+    let rivals = match plan.target_car_number() {
+        Some(_) => tool.analyst_race().await?.rivals,
+        None => Vec::new(),
+    };
+    let plan = plan
+        .resolve(|number| {
+            (rivals.iter())
+                .find(|rival| rival.car_number == number)
+                .and_then(|rival| rival.vehicle_id)
+        })
+        .map_err(anyhow::Error::msg)?;
+    let result = (tool.score_custom_plan(plan).await).context(
+        "the strategy engine didn't score it: no race search yet, or no answer in time",
+    )?;
+    Ok(custom_plan_text(&result))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

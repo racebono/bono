@@ -25,7 +25,7 @@ const MAX_FIELD_CHARS: usize = 240;
 
 /// A class rival, as the digest lists it
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(test, derive(serde::Deserialize))]
+#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
 pub struct RivalDigestLine {
     pub class_pos: u32,
     /// As the standings show it (`cars_now.car_number`): how the analyst names the rival to
@@ -34,7 +34,9 @@ pub struct RivalDigestLine {
     /// The engine's id for the car, as `STRATEGY_NOW` names it, if known
     pub vehicle_id: Option<i64>,
     pub name: String,
-    /// Seconds the rival is ahead of us (behind if negative); not a number if unknown
+    /// Seconds the rival is ahead of us (behind if negative); not a number if unknown (`null` in
+    /// the benchmark's JSON, which has no NaN)
+    #[cfg_attr(test, serde(deserialize_with = "nan_if_null"))]
     pub gap_to_us_s: f64,
     pub compound: String,
     /// The rest worth knowing, e.g. its next stop's window
@@ -72,8 +74,8 @@ pub struct LastProactiveCall {
 /// written by their owners (`strategy_now`, `weather_now`, `cmd_quick`, the pit menu); the digest
 /// only frames them.
 #[derive(Clone, Debug, PartialEq)]
-// The benchmark reads its cases' wakes from JSON (`bench.rs`)
-#[cfg_attr(test, derive(serde::Deserialize))]
+// The benchmark reads its cases' wakes from JSON, over the race its recording gives (`bench.rs`)
+#[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
 pub struct DigestInput {
     pub track: String,
     /// Our car's lap
@@ -297,6 +299,13 @@ pub(crate) fn unbracket(text: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+/// A number, or NaN for `null` (as `serde_json` writes NaN)
+#[cfg(test)]
+fn nan_if_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    let number: Option<f64> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(number.unwrap_or(f64::NAN))
 }
 
 #[cfg(test)]

@@ -12,12 +12,19 @@
 //!   BENCH_OUT=<file.jsonl> just test analyst_bench_run -- --ignored --nocapture
 //! ```
 //!
+//! Each wake's race is read from its recording as the analyst reads it in a race, and its plans
+//! are scored by the strategy engine run on that recording: the search from the recording's last
+//! root, stopped at the races a query replays, so every model is answered from the same races.
+//!
 //! - `BENCH_CASES`: a directory of case bundles, one JSON file each ([`CaseFile`]). The held-out
 //!   wrenches live outside the repository: run them with `BENCH_CASES` set to `BONO_WRENCH_DIR`.
 //! - `BENCH_MODELS`: `alias:effort` points, comma separated, the aliases from [`MODELS`]. A
 //!   model's API id can be overridden with `BENCH_MODEL_ID_<ALIAS>` (e.g. `BENCH_MODEL_ID_GPT_6_2_SOL`).
-//!   Unset, nothing runs: only the export below.
+//!   Unset, no model runs: each wake's digest is printed instead (to write and check cases), and
+//!   then the export below.
 //! - `BENCH_REPEATS` (default 1): runs of each case on each point.
+//! - `BENCH_FIRST_REPEAT` (default 1): the first run's number, to add later repeats to a
+//!   `BENCH_OUT` that already holds the earlier ones.
 //! - `BENCH_OUT`: the JSON Lines file each wake's [`BenchRow`] is appended to (Layer A checks,
 //!   tokens, latency, cost, Layer C answers).
 //! - `BENCH_EXPORT_BLIND`: a directory to write blind grading packets to from every row in
@@ -39,18 +46,27 @@ use super::{
     },
     gate::WakeReason,
     plan::CustomPlan,
+    session::{read_digest_input, score_with_engine},
     worker::{
         BriefMirror, DerivedSqlExecutor, DigestSource, StrategyScorer, WorkerDeps, take_turns,
     },
 };
 use crate::{
-    engineer::tool::{BriefRow, Engineer as EngineerTool},
+    engineer::{
+        pit::{current_text, options_text},
+        strategy::{
+            Move,
+            search::{CustomPlan as EnginePlan, SearchConfig},
+        },
+        tool::{BriefRow, Engineer as EngineerTool},
+    },
+    sim::pit::{CornerMenu, PitMenu, PitService, Resolved, Tyre},
     sqlite::{Database, pool::Pool},
 };
 use anyhow::{Context, anyhow};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -58,7 +74,7 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Most tokens an Anthropic turn may write, thinking included. The Messages API requires the
@@ -107,16 +123,23 @@ struct ModelInfo {
 /// The shortlist. Ids and prices as the providers' docs gave them on 2026-12-04, standard tier:
 /// - Claude Fable 5.2: https://platform.claude.com/docs/en/about-claude/models/overview and
 ///   https://platform.claude.com/docs/en/about-claude/pricing (cache reads $0.20)
+/// - Claude Sonnet 5.5: the same pages, on 2026-12-05 (cache reads $0.10)
 /// - GPT-6.2 Sol and Astra: https://developers.openai.com/api/docs/models and
 ///   https://developers.openai.com/api/docs/pricing (input up to 272K tokens)
 /// - Gemini 4 Neon: https://aistudio.google.com/docs/models and
 ///   https://aistudio.google.com/docs/pricing (implicit caching only)
-const MODELS: [ModelInfo; 4] = [
+const MODELS: [ModelInfo; 5] = [
     ModelInfo {
         alias: "fable-5.2",
         provider: Provider::Anthropic,
         id: "claude-fable-5-2",
         price: [8.0, 0.20, 40.0],
+    },
+    ModelInfo {
+        alias: "sonnet-5.5",
+        provider: Provider::Anthropic,
+        id: "claude-sonnet-5-5",
+        price: [2.0, 0.10, 10.0],
     },
     ModelInfo {
         alias: "gpt-6.2-sol",
@@ -370,8 +393,8 @@ impl ProviderClient {
         match self.provider {
             // https://platform.claude.com/docs/en/api/messages/create: `output_config.effort`
             // (low to max) and `output_config.format` (json_schema). Thinking isn't set: Fable 5.2
-            // always thinks, and accepts nothing but adaptive. The top-level `cache_control`
-            // caches the prefix as `bono-web` would
+            // always thinks and Sonnet 5.5 defaults to adaptive; neither accepts `disabled`. The
+            // top-level `cache_control` caches the prefix as `bono-web` would
             // (https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
             Provider::Anthropic => {
                 let mut body = json!({
@@ -618,7 +641,9 @@ impl ProviderClient {
             "output_config": {"effort": self.effort},
         });
         let reply = self.post(&body).await.map_err(|e| anyhow!("{e}"))?;
-        Ok(self.read(&reply).map_err(|e| anyhow!(e))?.text)
+        let reply = self.read(&reply).map_err(|e| anyhow!(e))?;
+        *self.usage.lock().unwrap() += reply.usage;
+        Ok(reply.text)
     }
 }
 
@@ -678,16 +703,47 @@ fn output_schema(provider: Provider) -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CaseFile {
-    /// The race's recording (`telemetry.db`, cut or generated), which the analyst's `sql` reads,
-    /// relative to the case file
+    /// The race's recording (`telemetry.db`, cut or generated), relative to the case file: what
+    /// its wakes' races are read from, the analyst's `sql` reads, and the strategy engine runs on,
+    /// unless a wake has its own
     db: PathBuf,
-    /// `score_custom_plan`'s answers, the strategy engine's frozen figures. A plan not listed
-    /// can't be scored, and the model is told so.
+    /// `score_custom_plan`'s answers, written by hand, in place of the strategy engine's: a plan
+    /// not listed can't be scored, and the model is told so. Empty, the engine scores them.
     #[serde(default)]
     plans: Vec<PlanEntry>,
+    /// The tyres the pit menu lists at every corner, which recordings don't keep: the strategy
+    /// engine reads them as it reads the game's menu in a race (the compounds we can fit), and
+    /// the digest shows the menu as the analyst sees it. None given, the engine takes the
+    /// compounds the standings show, and the digest says there's no menu.
+    #[serde(default)]
+    pit_tyres: Vec<CaseTyre>,
     /// The wakes, in order: each after the first reads the brief and proactive call the one
     /// before published, as the worker would pass them on (a multi-wake arc)
     wakes: Vec<WakeCase>,
+}
+
+/// A tyre in the case's pit menu, as the game lists it
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseTyre {
+    compound: String,
+    #[serde(default)]
+    used: bool,
+    #[serde(default)]
+    tread_pct: Option<f64>,
+}
+
+/// A case's pit menu, as the game would give it: read, never changed
+struct CasePit(PitMenu);
+
+impl PitService for CasePit {
+    fn read(&self) -> anyhow::Result<PitMenu> {
+        Ok(self.0.clone())
+    }
+
+    fn write(&self, _: &PitMenu, _: &Resolved) -> anyhow::Result<()> {
+        anyhow::bail!("the benchmark's pit menu is read only")
+    }
 }
 
 #[derive(Deserialize)]
@@ -703,8 +759,14 @@ struct PlanEntry {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WakeCase {
-    /// The race, frozen: what the digest is built from
-    digest: DigestInput,
+    /// This wake's recording (a later cut of the race, in an arc), relative to the case file;
+    /// the case's if not given. Once loaded, always the path to read.
+    #[serde(default)]
+    db: Option<PathBuf>,
+    /// [`DigestInput`] fields that replace the recording's (`pilot_lang`, the pit menu, ...):
+    /// any or all of them. The recording has no pit menu, and the pilot speaks `en`, unless given.
+    #[serde(default)]
+    digest: Map<String, Value>,
     reasons: Vec<WakeReason>,
     since_last_wake: String,
     /// The brief before this wake, unless an earlier wake of the case published one
@@ -768,8 +830,10 @@ struct Question {
 struct Case {
     /// The case file's name, without `.json`
     id: String,
-    db: PathBuf,
     plans: Vec<(CustomPlan, String)>,
+    /// The pit menu, if the case lists its tyres
+    pit: Option<PitMenu>,
+    /// Each with its recording's path
     wakes: Vec<WakeCase>,
 }
 
@@ -794,18 +858,41 @@ fn load_cases(dir: &Path) -> anyhow::Result<Vec<Case>> {
                     Ok((plan, entry.result))
                 })
                 .collect::<anyhow::Result<_>>()?;
+            let dir = path.parent().unwrap();
+            let mut wakes = file.wakes;
+            for wake in &mut wakes {
+                // Absolute: the recording is opened by URI, which a relative path can't be
+                let db = dir.join(wake.db.as_ref().unwrap_or(&file.db));
+                wake.db = Some(std::path::absolute(db)?);
+            }
+            let tyres: Vec<Tyre> = (file.pit_tyres.into_iter())
+                .map(|t| Tyre {
+                    compound: t.compound,
+                    used: t.used,
+                    tread_pct: t.tread_pct,
+                })
+                .collect();
+            let pit = (!tyres.is_empty()).then(|| PitMenu {
+                corners: Some(std::array::from_fn(|_| CornerMenu {
+                    fitted: None,
+                    tyres: tyres.clone(),
+                    pressure_kpa: None,
+                })),
+                ..PitMenu::default()
+            });
             Ok(Case {
                 id: path.file_stem().unwrap().to_string_lossy().into_owned(),
-                db: path.parent().unwrap().join(file.db),
                 plans,
-                wakes: file.wakes,
+                pit,
+                wakes,
             })
         })
         .collect()
 }
 
-/// One wake's tools: the case's recording for `sql`, its table for `score_custom_plan`, its
-/// frozen race for the digest. Counts the calls and keeps what they answered, for the audit.
+/// One wake's tools: its recording for `sql` and the strategy engine (or the case's table) for
+/// `score_custom_plan`, its race for the digest. Counts the calls and keeps what they answered,
+/// for the audit.
 struct CaseTools {
     digest: DigestInput,
     tool: EngineerTool,
@@ -842,11 +929,16 @@ impl DigestSource for CaseTools {
 
 impl StrategyScorer for CaseTools {
     fn score_custom_plan(&self, plan: CustomPlan) -> BoxFuture<'_, anyhow::Result<String>> {
-        let answer = (self.plans.iter().find(|(p, _)| *p == plan))
-            .map(|(_, result)| result.clone())
-            .ok_or_else(|| anyhow!("the strategy engine can't score this plan here"));
-        self.record(false, &answer);
-        Box::pin(async move { answer })
+        Box::pin(async move {
+            let answer = match self.plans.is_empty() {
+                true => score_with_engine(&self.tool, plan).await,
+                false => (self.plans.iter().find(|(p, _)| *p == plan))
+                    .map(|(_, result)| result.clone())
+                    .ok_or_else(|| anyhow!("the strategy engine can't score this plan here")),
+            };
+            self.record(false, &answer);
+            answer
+        })
     }
 }
 
@@ -903,7 +995,11 @@ struct BenchRow {
     spotter_repeat_violation: bool,
     tokens: TokenUsage,
     latency_ms: u64,
+    /// The analyst's turns
     cost_usd: f64,
+    /// Layer C's answers, apart from the analyst's: what the benchmark spent on top
+    #[serde(default)]
+    layer_c_cost_usd: f64,
 
     /// Layer C
     answers: Vec<PilotAnswer>,
@@ -958,16 +1054,138 @@ fn spoken_text(output: &AnalystOutput) -> String {
         .join("\n")
 }
 
+/// Claude Haiku 5.5, Layer C's default model, in US dollars per million tokens: input, cached
+/// input, output (https://platform.claude.com/docs/en/about-claude/pricing, $0.10 / $0.50 as of
+/// 2026-11-03). Layer C's questions aren't cached, so the cached price is never charged; it's
+/// written as the input's. Another `BENCH_LAYER_C_MODEL` is costed at this price all the same.
+const LAYER_C_PRICE: [f64; 3] = [0.10, 0.10, 0.50];
+
 /// Layer C's instructions for the fast answer model
 const LAYER_C_SYSTEM: &str = "You are a sim racing pilot's race engineer, answering on the \
 radio. Answer the pilot's question in one or two short spoken sentences in the pilot's language, \
 plain words, no markdown. Follow the brief's standing judgment unless it's marked STALE; take \
 live figures only from STRATEGY_NOW.";
 
+/// Races the strategy engine runs from a recording's root: the most a query replays, so the search
+/// stops once every plan is scored on the same races, whichever model asks and when
+fn engine_config() -> SearchConfig {
+    let config = SearchConfig::default();
+    SearchConfig {
+        max_races: config.max_query_races,
+        ..config
+    }
+}
+
+/// How long a recording may take to be read and searched
+const ENGINE_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// What a wake's digest says of the pit menu, unless the case says
+const NO_PIT_MENU: &str = "not available: no pit menu was recorded";
+
+/// A wake ready to run: the tool on its recording, and its race
+struct PreparedWake {
+    tool: EngineerTool,
+    digest: DigestInput,
+}
+
+/// Opens each of `case`'s recordings once, runs the strategy engine on it unless the case scores
+/// its plans by hand, and reads each wake's race
+async fn prepare_case(case: &Case) -> anyhow::Result<Vec<PreparedWake>> {
+    let four = NonZeroUsize::new(4).unwrap();
+    let mut tools: BTreeMap<&Path, EngineerTool> = BTreeMap::new();
+    let mut prepared = Vec::new();
+    for wake in &case.wakes {
+        let path = wake.db.as_deref().expect("set as the case loads");
+        let tool = match tools.get(path) {
+            Some(tool) => tool.clone(),
+            None => {
+                let pool = Pool::new(Database::read_only(Arc::new(path.to_owned())), four, four);
+                let pit = (case.pit.clone())
+                    .map(|menu| Arc::new(CasePit(menu)) as Arc<dyn PitService>);
+                let tool = match case.plans.is_empty() {
+                    true => EngineerTool::with_search(pool, pit, engine_config()),
+                    false => EngineerTool::with_weather(pool, None),
+                };
+                if case.plans.is_empty() {
+                    engine_ready(&tool, engine_config().max_races)
+                        .await
+                        .with_context(|| format!("{}", path.display()))?;
+                }
+                tools.insert(path, tool.clone());
+                tool
+            }
+        };
+        let digest = wake_digest(&tool, case.pit.as_ref(), &wake.digest)
+            .await
+            .with_context(|| format!("{}: the digest of {}", case.id, path.display()))?;
+        prepared.push(PreparedWake { tool, digest });
+    }
+    Ok(prepared)
+}
+
+/// Waits until `tool` has caught up with its recording and its strategy engine has run all
+/// `races` from the recording's last root. The engine answers a query after every message sent
+/// before it, so a query replaying all of them is answered by the search from the last root,
+/// done (and published: the search publishes as it reaches its last race).
+async fn engine_ready(tool: &EngineerTool, races: usize) -> anyhow::Result<()> {
+    tool.sync().await?;
+    let deadline = Instant::now() + ENGINE_WAIT;
+    loop {
+        let probe = EnginePlan::Move(Move::StayOut);
+        if (tool.score_custom_plan(probe).await).is_some_and(|s| s.expected.races >= races) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the strategy engine didn't run {races} races in {ENGINE_WAIT:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// A wake's race: the recording's, read as the analyst reads it in a race, with the case's `pit`
+/// menu, and the case's `fields` in place of its own. All from the case when the recording can't
+/// give one.
+async fn wake_digest(
+    tool: &EngineerTool,
+    pit: Option<&PitMenu>,
+    fields: &Map<String, Value>,
+) -> anyhow::Result<DigestInput> {
+    // As the analyst's session writes it
+    let pit_text = pit.map_or(NO_PIT_MENU.into(), |menu| {
+        format!("{}\n{}", options_text(menu), current_text(menu))
+    });
+    let read = read_digest_input(tool, "en".into(), pit_text).await;
+    let mut digest = match &read {
+        Ok(read) => serde_json::to_value(DigestInput {
+            car_quick_text: without_data_age(&read.car_quick_text),
+            ..read.clone()
+        })?,
+        Err(_) => json!({}),
+    };
+    let object = digest.as_object_mut().expect("a struct");
+    object.extend(fields.clone());
+    serde_json::from_value(digest).map_err(|e| match read {
+        Ok(_) => anyhow!("{e}"),
+        Err(read) => anyhow!("{e}, and the recording gave none: {read:#}"),
+    })
+}
+
+/// `quick`'s text without its data's age (`| data 1574s old STALE`), which it reads from the
+/// recording's file time: a benchmark's recording is old by design, and would read as stale data
+/// where a race's is live
+fn without_data_age(text: &str) -> String {
+    let lines = text.lines().map(|line| match line.find(" | data ") {
+        Some(at) if line.starts_with("QUICK ") => &line[..at],
+        _ => line,
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// Runs `case`'s wakes in order on `model`, each through the worker's tool loop
 async fn run_case(
     case: &Case,
-    tool: &EngineerTool,
+    prepared: &[PreparedWake],
     model: &BenchModel,
     repeat: u32,
     keys: &BTreeMap<&'static str, String>,
@@ -977,7 +1195,8 @@ async fn run_case(
     let mut published: Option<BriefSnapshot> = None;
     let mut last_call: Option<LastProactiveCall> = None;
     let mut rows = Vec::new();
-    for (index, wake) in case.wakes.iter().enumerate() {
+    for (index, (wake, ready)) in case.wakes.iter().zip(prepared).enumerate() {
+        let race = &ready.digest;
         let trigger = (wake.reasons.iter().map(|r| r.as_str()))
             .collect::<Vec<_>>()
             .join(",");
@@ -1000,7 +1219,7 @@ async fn run_case(
             spotter_calls: wake.spotter_calls.clone(),
             last_proactive_call: last_call.clone().or(seeded_call.clone()),
         };
-        let digest = build_digest(&wake.digest, &context, DEFAULT_MAX_RIVALS);
+        let digest = build_digest(race, &context, DEFAULT_MAX_RIVALS);
         // What grounds the brief's numbers: the digest without what an earlier wake's model wrote
         // (its brief and proactive call), so a number invented then isn't grounded now. The case's
         // seeded ones are the author's, so they ground it when the digest shows them.
@@ -1009,7 +1228,7 @@ async fn run_case(
             last_proactive_call: seeded_call.filter(|_| last_call.is_none()),
             ..context.clone()
         };
-        let grounding = build_digest(&wake.digest, &grounding, DEFAULT_MAX_RIVALS);
+        let grounding = build_digest(race, &grounding, DEFAULT_MAX_RIVALS);
         let info = model.info;
         let client = Arc::new(ProviderClient::new(
             info.provider,
@@ -1019,8 +1238,8 @@ async fn run_case(
             &model.effort,
         ));
         let tools = Arc::new(CaseTools {
-            digest: wake.digest.clone(),
-            tool: tool.clone(),
+            digest: race.clone(),
+            tool: ready.tool.clone(),
             plans: plans.clone(),
             calls: Mutex::default(),
         });
@@ -1057,7 +1276,7 @@ async fn run_case(
             wake: index,
             model: model.label.clone(),
             repeat,
-            lap: wake.digest.lap,
+            lap: race.lap,
             trigger: trigger.clone(),
             digest: digest.clone(),
             output: output.clone(),
@@ -1084,20 +1303,22 @@ async fn run_case(
             tokens,
             latency_ms,
             cost_usd: tokens.cost_usd(info.price),
+            layer_c_cost_usd: 0.0,
             answers: Vec::new(),
         };
 
         // What the worker would publish, and pass on to the next wake
         if let (true, Some(output)) = (schema_valid, output) {
-            let snap = snapshot(output.brief, wake.digest.lap, &trigger);
+            let snap = snapshot(output.brief, race.lap, &trigger);
             if let Some(layer_c) = layer_c {
+                let before = layer_c.usage();
                 for question in &wake.questions {
                     let strategy =
-                        (question.strategy_now.as_ref()).unwrap_or(&wake.digest.strategy_now_text);
+                        (question.strategy_now.as_ref()).unwrap_or(&race.strategy_now_text);
                     let prompt = format!(
                         "{}\n\nSTRATEGY_NOW:\n{strategy}\n\npilot_lang: {}\nPilot: {}",
                         snap.render_text(false),
-                        wake.digest.pilot_lang,
+                        race.pilot_lang,
                         question.text
                     );
                     let answer = (layer_c.ask(LAYER_C_SYSTEM, &prompt).await)
@@ -1107,11 +1328,14 @@ async fn run_case(
                         answer,
                     });
                 }
+                let after = layer_c.usage();
+                let spent = after.cost_usd(LAYER_C_PRICE) - before.cost_usd(LAYER_C_PRICE);
+                row.layer_c_cost_usd = spent;
             }
             published = Some(snap);
             if let Some(call) = output.proactive_call.filter(|c| c.validate().is_ok()) {
                 last_call = Some(LastProactiveCall {
-                    lap: wake.digest.lap,
+                    lap: race.lap,
                     status: "played",
                     text: call.text,
                 });
@@ -1242,13 +1466,14 @@ fn fnv1a(text: &str) -> u64 {
 #[ignore = "calls paid model APIs: BENCH_CASES, BENCH_MODELS, BENCH_OUT and API keys"]
 fn analyst_bench_run() {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
-    let out = PathBuf::from(var("BENCH_OUT").expect("BENCH_OUT isn't set"));
     let models = parse_models(&var("BENCH_MODELS").unwrap_or_default(), var).unwrap();
     let repeats: u32 = var("BENCH_REPEATS").map_or(1, |n| n.parse().expect("BENCH_REPEATS"));
+    let first_repeat: u32 =
+        var("BENCH_FIRST_REPEAT").map_or(1, |n| n.parse().expect("BENCH_FIRST_REPEAT"));
+    let budget: f64 = var("BENCH_BUDGET_USD").map_or(f64::INFINITY, |n| n.parse().expect("BENCH_BUDGET_USD"));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        if !models.is_empty() {
-            let cases_dir = var("BENCH_CASES").expect("BENCH_CASES isn't set");
+        if let Some(cases_dir) = var("BENCH_CASES") {
             let cases = load_cases(Path::new(&cases_dir)).unwrap();
             let mut keys = BTreeMap::new();
             for model in &models {
@@ -1256,35 +1481,48 @@ fn analyst_bench_run() {
                 keys.insert(name, var(name).unwrap_or_else(|| panic!("{name} isn't set")));
             }
             let questions = cases.iter().flat_map(|c| &c.wakes).any(|w| !w.questions.is_empty());
-            let layer_c = questions.then(|| {
+            let layer_c = (questions && !models.is_empty()).then(|| {
                 let key = var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY isn't set (Layer C)");
                 let model = var("BENCH_LAYER_C_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into());
                 ProviderClient::new(Provider::Anthropic, Provider::Anthropic.base_url(), &key, &model, "low")
             });
-            let mut file = (std::fs::OpenOptions::new().create(true).append(true).open(&out))
-                .expect("BENCH_OUT can't be opened");
-            let four = NonZeroUsize::new(4).unwrap();
+            let mut file = (!models.is_empty()).then(|| {
+                let out = var("BENCH_OUT").expect("BENCH_OUT isn't set");
+                (std::fs::OpenOptions::new().create(true).append(true).open(out))
+                    .expect("BENCH_OUT can't be opened")
+            });
+            let mut spent = 0.0;
             for case in &cases {
-                let db = Database::read_only(Arc::new(case.db.clone()));
-                let tool = EngineerTool::with_weather(Pool::new(db, four, four), None);
+                let prepared = prepare_case(case).await.unwrap();
+                if models.is_empty() {
+                    print_digests(case, &prepared);
+                }
                 for model in &models {
-                    for repeat in 1..=repeats {
-                        let rows = run_case(case, &tool, model, repeat, &keys, layer_c.as_ref()).await;
+                    for repeat in first_repeat..first_repeat + repeats {
+                        if spent >= budget {
+                            println!("BENCH_BUDGET_USD reached (${spent:.4}): {} {model_label} #{repeat} not run", case.id, model_label = model.label);
+                            continue;
+                        }
+                        let rows = run_case(case, &prepared, model, repeat, &keys, layer_c.as_ref()).await;
                         for row in rows {
+                            spent += row.cost_usd + row.layer_c_cost_usd;
                             println!(
-                                "{} wake {} {} #{}: valid {} invented {:?} sql {} plans {} {} ms ${:.4}{}",
+                                "{} wake {} {} #{}: valid {} call {:?} invented {:?} sql {} plans {} {} ms ${:.4} (+C ${:.4}) total ${spent:.4}{}",
                                 row.case,
                                 row.wake,
                                 row.model,
                                 row.repeat,
                                 row.schema_valid,
+                                row.proactive_call_match,
                                 row.invented_numbers,
                                 row.sql_calls,
                                 row.score_plan_calls,
                                 row.latency_ms,
                                 row.cost_usd,
+                                row.layer_c_cost_usd,
                                 row.error.as_ref().map_or(String::new(), |e| format!(" ({e})")),
                             );
+                            let file = file.as_mut().expect("opened with models to run");
                             writeln!(file, "{}", serde_json::to_string(&row).unwrap()).unwrap();
                         }
                     }
@@ -1292,6 +1530,7 @@ fn analyst_bench_run() {
             }
         }
         if let Some(dir) = var("BENCH_EXPORT_BLIND") {
+            let out = var("BENCH_OUT").expect("BENCH_OUT isn't set");
             let text = std::fs::read_to_string(&out).expect("BENCH_OUT can't be read");
             let rows: Vec<BenchRow> = (text.lines().filter(|l| !l.trim().is_empty()))
                 .map(|line| serde_json::from_str(line).unwrap())
@@ -1300,6 +1539,33 @@ fn analyst_bench_run() {
             println!("{} rows exported to {dir}", rows.len());
         }
     });
+}
+
+/// Prints each of `case`'s wakes as its first run would see it: the digest, with the brief and
+/// call the case seeds (none from earlier wakes). For writing cases and checking them, without
+/// any model.
+fn print_digests(case: &Case, prepared: &[PreparedWake]) {
+    for (index, (wake, ready)) in case.wakes.iter().zip(prepared).enumerate() {
+        let context = WakeContext {
+            reasons: wake.reasons.clone(),
+            since_last_wake: wake.since_last_wake.clone(),
+            previous_brief: (wake.previous_brief.clone())
+                .map(|p| (snapshot(p.brief, p.lap, &p.trigger), p.stale)),
+            pilot_remarks: wake.pilot_remarks.clone(),
+            spotter_calls: wake.spotter_calls.clone(),
+            last_proactive_call: (wake.last_proactive_call.as_ref()).map(|c| LastProactiveCall {
+                lap: c.lap,
+                status: "played",
+                text: c.text.clone(),
+            }),
+        };
+        println!(
+            "===== {} wake {index} ({})\n{}",
+            case.id,
+            wake.db.as_deref().unwrap().display(),
+            build_digest(&ready.digest, &context, DEFAULT_MAX_RIVALS)
+        );
+    }
 }
 
 mod tests {
@@ -1370,6 +1636,7 @@ mod tests {
             tokens: TokenUsage::default(),
             latency_ms: 1000,
             cost_usd: 0.01,
+            layer_c_cost_usd: 0.0,
             answers: vec![PilotAnswer {
                 question: "Do we box?".into(),
                 answer: "Stay out.".into(),
@@ -1547,6 +1814,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let case = json!({
             "db": "recordings/fcy.db",
+            "pit_tyres": [{"compound": "Medium"}, {"compound": "Wet", "used": true, "tread_pct": 80.0}],
             "plans": [
                 {"plan": {"plan": "stay_out"}, "result": "stay out: P4.2 (p10-p90 P3-P6)"}
             ],
@@ -1574,6 +1842,11 @@ mod tests {
                 "expected_lang": "es",
                 "spotter_forbidden_phrases": ["yellow flag"],
                 "questions": [{"text": "¿Paramos?"}]
+            }, {
+                "db": "recordings/fcy-lap26.db",
+                "digest": {"pilot_lang": "es"},
+                "reasons": ["brief_invalidated"],
+                "since_last_wake": "3 laps"
             }]
         });
         std::fs::write(dir.path().join("b-fcy.json"), case.to_string()).unwrap();
@@ -1585,14 +1858,30 @@ mod tests {
         let ids: Vec<&str> = cases.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["a-routine", "b-fcy"]);
         let case = &cases[1];
-        assert_eq!(case.db, dir.path().join("recordings/fcy.db"));
         assert_eq!(case.plans[0].0, CustomPlan::Move(PlanMove::StayOut));
+        // The pit menu lists the case's tyres at every corner
+        let corners = case.pit.as_ref().unwrap().corners.as_ref().unwrap();
+        for corner in corners {
+            let tyres: Vec<_> = corner.tyres.iter().map(|t| (t.compound.as_str(), t.used)).collect();
+            assert_eq!(tyres, [("Medium", false), ("Wet", true)]);
+        }
+        assert!(cases[0].pit.is_none());
+        // Each wake reads the case's recording unless it has its own
+        let dbs: Vec<_> = case.wakes.iter().map(|w| w.db.clone().unwrap()).collect();
+        assert_eq!(
+            dbs,
+            [
+                dir.path().join("recordings/fcy.db"),
+                dir.path().join("recordings/fcy-lap26.db")
+            ]
+        );
+        assert_eq!(case.wakes[1].digest["pilot_lang"], "es");
         let wake = &case.wakes[0];
         assert_eq!(
             wake.reasons,
             [WakeReason::FcyChange, WakeReason::PilotRadio]
         );
-        assert_eq!(wake.digest.rivals[0].car_number, "7");
+        assert_eq!(wake.digest["rivals"][0]["car_number"], "7");
         assert_eq!(wake.previous_brief.as_ref().unwrap().lap, 18);
         assert_eq!(wake.spotter_calls[0].text, "Yellow flag, sector 2");
         assert_eq!(wake.expect_proactive_call, Some(true));
@@ -1603,6 +1892,46 @@ mod tests {
         let typo = json!({"db": "r.db", "wakes": [], "plan": []});
         std::fs::write(dir.path().join("c-typo.json"), typo.to_string()).unwrap();
         assert!(load_cases(dir.path()).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wake_without_a_recording_takes_its_whole_race_from_the_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let four = NonZeroUsize::new(4).unwrap();
+        let db = Database::read_only(Arc::new(dir.path().join("missing.db")));
+        let tool = EngineerTool::with_weather(Pool::new(db, four, four), None);
+        let mut fields = json!({
+            "track": "Spa", "lap": 23, "sector": 2, "our_class_pos": 4,
+            "time_or_laps_left": "14 laps left", "pilot_lang": "es",
+            "strategy_now_text": "#1 stay out", "weather_now_text": "dry",
+            "car_quick_text": "fuel 38.4 L", "pit_menu_and_tyres_text": "Medium",
+            "static_tires_in_garage": null,
+            "rivals": [{
+                "class_pos": 3, "car_number": "7", "vehicle_id": null, "name": "Rival",
+                "gap_to_us_s": null, "compound": "Medium", "summary": ""
+            }]
+        });
+        let digest = wake_digest(&tool, None, fields.as_object().unwrap()).await.unwrap();
+        assert_eq!((digest.lap, digest.pilot_lang.as_str()), (23, "es"));
+        // A gap the recording doesn't know is written null, as `serde_json` writes NaN
+        assert!(digest.rivals[0].gap_to_us_s.is_nan());
+        let value = serde_json::to_value(&digest).unwrap();
+        assert_eq!(value["rivals"][0]["gap_to_us_s"], Value::Null);
+
+        // A field missing, with no recording to give it: an error that says so
+        fields.as_object_mut().unwrap().remove("track");
+        let error = wake_digest(&tool, None, fields.as_object().unwrap()).await.unwrap_err();
+        assert!(error.to_string().contains("the recording gave none"), "{error}");
+    }
+
+    #[test]
+    fn a_recordings_data_age_is_left_out_of_quick() {
+        let text = "QUICK lap 11 S2 | P2/14 | data 1574s old STALE\nSESSION race | green";
+        let want = "QUICK lap 11 S2 | P2/14\nSESSION race | green";
+        assert_eq!(without_data_age(text), want);
+        let fresh = "QUICK lap 3 S1 | P1/2 | data 2s old\nENERGY fuel 40 L";
+        assert_eq!(without_data_age(fresh), "QUICK lap 3 S1 | P1/2\nENERGY fuel 40 L");
+        assert_eq!(without_data_age("not available: no car"), "not available: no car");
     }
 
     #[test]
