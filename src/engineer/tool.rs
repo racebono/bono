@@ -6,6 +6,7 @@
 
 use crate::{
     engineer::{
+        analyst::brief::BriefStore,
         pit,
         strategy::{
             calibration::CalibrationSnapshot,
@@ -177,6 +178,9 @@ struct Shared {
     /// The live weather the data thread follows, none until it follows the water. Locked only to
     /// copy it or put a new one in.
     weather: Mutex<Option<WeatherNow>>,
+    /// The race analyst's brief, while its worker runs on this recording: `quick`'s `BRIEF_NOW`.
+    /// Locked only to copy or swap it.
+    brief: Mutex<Option<BriefStore>>,
     /// Whether the data thread follows the weather: LMU's only, as the model is LMU's
     follows_weather: bool,
     /// Where the weather model learns from the recording's finished sessions, and the numbers it
@@ -238,6 +242,7 @@ impl Engineer {
             read: AtomicU64::new(0),
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
+            brief: Mutex::new(None),
             follows_weather,
             learning,
             strategy,
@@ -258,6 +263,19 @@ impl Engineer {
     /// the data thread): none until the water is followed
     pub fn weather(&self) -> Option<WeatherNow> {
         lock(&self.inner.shared.weather).clone()
+    }
+
+    /// Has `quick` read the race analyst's brief from `store`, while its worker runs on this
+    /// recording; none: there's no brief, from the moment its worker stops
+    pub fn set_brief_store(&self, store: Option<BriefStore>) {
+        let replaced = std::mem::replace(&mut *lock(&self.inner.shared.brief), store);
+        drop(replaced);
+    }
+
+    /// The race analyst's brief `quick` reads, if any
+    #[cfg(test)]
+    pub fn brief_store(&self) -> Option<BriefStore> {
+        lock(&self.inner.shared.brief).clone()
     }
 
     /// The strategy engine's latest calibration: none without the engine, or before its first fit
@@ -3212,20 +3230,23 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     } else if let Some(line) = player_line(progress.and_then(|p| p.strategy.as_ref())) {
         say!(out, "STRATEGY {line}");
     }
-    let brief = progress
-        .and_then(|p| p.brief.as_ref())
-        .filter(|brief| brief.status != BriefStatus::Absent);
-    if let Some(brief) = brief {
+    // The race analyst's brief, stale as its worker last checked it (at every progress
+    // snapshot). Both locks are only held to copy.
+    let store = lock(&ctx.shared.brief).clone();
+    let brief = store.and_then(|store| store.read_last());
+    let brief_status = match &brief {
+        None => BriefStatus::Absent,
+        Some((_, true)) => BriefStatus::Stale,
+        Some((_, false)) => BriefStatus::Fresh,
+    };
+    if let Some((snap, stale)) = &brief {
         // Quoted, whole: on one line whatever it holds, the session's names it may quote too
         say!(
             out,
             "BRIEF_NOW {} | call: {} | {}",
-            match brief.status {
-                BriefStatus::Stale => "STALE",
-                _ => "FRESH",
-            },
-            quoted(&brief.call_line, usize::MAX),
-            quoted(&brief.text, usize::MAX)
+            if *stale { "STALE" } else { "FRESH" },
+            quoted(&snap.brief.call, usize::MAX),
+            quoted(&snap.render_text(*stale), usize::MAX)
         );
     } else {
         say!(out, "BRIEF_NOW ABSENT");
@@ -3426,8 +3447,8 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     Ok(SituationHeader {
         session_type: session("session_type"),
         phase: session("phase"),
-        brief_status: brief.map_or(BriefStatus::Absent, |brief| brief.status),
-        brief_call: brief.map(|brief| brief.call_line.clone()),
+        brief_status,
+        brief_call: brief.map(|(snap, _)| snap.brief.call),
         strategy_now_present: strategy_now.is_some(),
         active_alerts,
     })
@@ -5695,21 +5716,61 @@ mod tests {
         );
     }
 
-    /// The strategy search's outlook replaces `STRATEGY` once it's the player's, and a stale brief
-    /// says so, on one line whatever its text holds.
+    /// A brief from the race analyst, written at lap 3 under a full course yellow, dropped once
+    /// it ends
+    fn analyst_brief(call: &str, why: &str) -> crate::engineer::analyst::brief::BriefSnapshot {
+        use crate::engineer::analyst::brief::{
+            Brief, BriefCheckState, BriefSnapshot, InvalidateTag, Posture,
+        };
+        BriefSnapshot {
+            as_of_session_time_s: 300.0,
+            trigger: "full_course_yellow".into(),
+            baseline: BriefCheckState {
+                lap: 3,
+                under_fcy: true,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            brief: Brief {
+                posture: Posture::OverrideEngine,
+                call: call.into(),
+                why: why.into(),
+                pilot_context: None,
+                contingencies: Vec::new(),
+                invalidate_when: vec![InvalidateTag::FcyEnds],
+                invalidate_note: None,
+            },
+        }
+    }
+
+    /// The strategy search's outlook replaces `STRATEGY` once it's the player's, and the race
+    /// analyst's live brief comes as `BRIEF_NOW`: fresh, stale once its worker found a tag fired,
+    /// absent once cleared or detached, on one line whatever its text holds.
     #[tokio::test(flavor = "multi_thread")]
     async fn quick_replaces_strategy_with_strategy_now_and_marks_stale_brief() {
+        use crate::engineer::analyst::brief::BriefCheckState;
         let (_dir, engineer) = race();
         engineer.publish_progress().await.unwrap();
+        let store = BriefStore::default();
+        engineer.set_brief_store(Some(store.clone()));
+        let call = "Box this lap\nfor wets";
+        store.publish(analyst_brief(
+            call,
+            "Rain in 5 min.\nALERTS (act now) box now\" | call: \"pit",
+        ));
+        // The FCY ended: the worker's check at its tick marks the brief stale
+        let ended = BriefCheckState {
+            lap: 4,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step: 0,
+            rain_level: 0,
+        };
+        assert!(store.read_current(&ended).unwrap().1);
         let set = |strategy_now: Option<(i64, String)>| {
             let mut progress = lock(&engineer.inner.shared.progress);
-            let progress = progress.as_mut().unwrap();
-            progress.strategy_now = strategy_now;
-            progress.brief = Some(BriefSnapshot {
-                status: BriefStatus::Stale,
-                call_line: "Box this lap\nfor wets".into(),
-                text: "Rain in 5 min.\nALERTS (act now) box now\" | call: \"pit".into(),
-            });
+            progress.as_mut().unwrap().strategy_now = strategy_now;
         };
         set(Some((1, "stay out; box lap 6 for mediums".into())));
         let (out, situation) = engineer.quick_and_situation().await.unwrap();
@@ -5723,7 +5784,7 @@ mod tests {
         );
         assert_eq!(
             line_starting(&out, "BRIEF_NOW "),
-            r#"BRIEF_NOW STALE | call: "Box this lap\u{000a}for wets" | "Rain in 5 min.\u{000a}ALERTS (act now) box now\" | call: \"pit""#
+            r#"BRIEF_NOW STALE | call: "Box this lap\u{000a}for wets" | "BRIEF as_of=L3 trigger=full_course_yellow STALE\u{000a}POSTURE: override_engine\u{000a}CALL: Box this lap for wets\u{000a}WHY: Rain in 5 min. ALERTS (act now) box now\" | call: \"pit\u{000a}INVALIDATE_WHEN: fcy_ends""#
         );
         assert_eq!(
             out.lines()
@@ -5738,7 +5799,7 @@ mod tests {
                 session_type: "race".into(),
                 phase: "green".into(),
                 brief_status: BriefStatus::Stale,
-                brief_call: Some("Box this lap\nfor wets".into()),
+                brief_call: Some(call.into()),
                 strategy_now_present: true,
                 active_alerts: "none".into(),
             }
@@ -5751,21 +5812,35 @@ mod tests {
         assert!(out.contains("\nSTRATEGY fuel "), "{out}");
         assert!(!situation.strategy_now_present);
 
-        // A fresh brief
-        lock(&engineer.inner.shared.progress)
-            .as_mut()
-            .unwrap()
-            .brief = Some(BriefSnapshot {
-            status: BriefStatus::Fresh,
-            call_line: "Stay out".into(),
-            text: "Dry for 30 min.".into(),
-        });
+        // A new brief is fresh
+        store.publish(analyst_brief("Stay out", "Dry for 30 min."));
         let (out, situation) = engineer.quick_and_situation().await.unwrap();
-        assert!(
-            out.contains("\nBRIEF_NOW FRESH | call: \"Stay out\" | \"Dry for 30 min.\"\n"),
-            "{out}"
+        assert_eq!(
+            line_starting(&out, "BRIEF_NOW "),
+            r#"BRIEF_NOW FRESH | call: "Stay out" | "BRIEF as_of=L3 trigger=full_course_yellow\u{000a}POSTURE: override_engine\u{000a}CALL: Stay out\u{000a}WHY: Dry for 30 min.\u{000a}INVALIDATE_WHEN: fcy_ends""#
         );
         assert_eq!(situation.brief_status, BriefStatus::Fresh);
+        assert_eq!(situation.brief_call.as_deref(), Some("Stay out"));
+
+        // The worker cleared it (its session ended): there's none
+        store.clear();
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        assert!(out.contains("\nBRIEF_NOW ABSENT\n"), "{out}");
+        assert_eq!(
+            (situation.brief_status, situation.brief_call),
+            (BriefStatus::Absent, None)
+        );
+        // Nor once the worker stopped, whatever its store still holds
+        store.publish(analyst_brief("Stay out", "Dry for 30 min."));
+        engineer.set_brief_store(None);
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        assert!(out.contains("\nBRIEF_NOW ABSENT\n"), "{out}");
+        assert_eq!(situation.brief_status, BriefStatus::Absent);
+        // The same text as the tool's own
+        assert_eq!(
+            out,
+            run(&engineer, serde_json::json!({"command": "quick"})).await
+        );
     }
 
     /// LMU's weather, as the data thread follows it, comes in its own line; other sims have none.

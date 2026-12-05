@@ -20,23 +20,12 @@ pub enum ConditionState {
 
 /// Whether the analyst's brief still holds
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // set by the analyst, still to be built
 pub enum BriefStatus {
     Fresh,
     /// Something it was to be dropped on has happened, and a new one is on its way
     Stale,
     /// There is none
     Absent,
-}
-
-/// The analyst's latest brief
-#[derive(Clone, Debug)]
-#[cfg_attr(not(test), allow(dead_code))] // set by the analyst, still to be built
-pub struct BriefSnapshot {
-    pub status: BriefStatus,
-    /// What it says to do now
-    pub call_line: String,
-    pub text: String,
 }
 
 /// A car's last complete lap, as `lap_stats` has it
@@ -88,8 +77,6 @@ pub struct Progress {
     /// text it ends with), with the car it's of; none outside races and until the search has
     /// published one (see `feed::strategy_now_line`)
     pub strategy_now: Option<(i64, String)>,
-    /// The analyst's latest brief, for `quick`'s `BRIEF_NOW`; none: there is none
-    pub brief: Option<BriefSnapshot>,
     /// The player's last complete lap, for `quick`'s `LAPS`
     pub last_lap: Option<LastLap>,
     /// The race gaps to the player of the cars leading the race or a class, for `quick`'s `LAPS`,

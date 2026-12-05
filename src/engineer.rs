@@ -36,7 +36,7 @@ use std::{
 };
 use acknowledgement::Acknowledgement;
 use analyst::{
-    brief::BriefStore,
+    digest::PilotRemark,
     session::{Race, RaceAnalyst},
 };
 use answer::{
@@ -194,10 +194,6 @@ pub struct Engineer {
     announced_model: Option<ModelConfig>,
     /// Where the weather model learns from LMU's finished sessions; none: it doesn't
     learning: Option<Learning>,
-    /// Where the race analyst hears what the pilot told that the telemetry can't show (Bono
-    /// Cloud's `wake_analyst`, in races), once something listens (see
-    /// [`Self::set_analyst_wake_tx`])
-    analyst_wake: Option<mpsc::UnboundedSender<String>>,
     /// The race analyst, for LMU races
     analyst: RaceAnalyst,
     /// Bono Cloud's session lease for the signed-in account (its user id), which the
@@ -840,7 +836,6 @@ impl Engineer {
             scheduled_failing: false,
             announced_model: None,
             learning: None,
-            analyst_wake: None,
             #[cfg(test)]
             clock: None,
             #[cfg(test)]
@@ -881,14 +876,6 @@ impl Engineer {
     fn note(&mut self, text: String) {
         let conversation = self.session.as_ref().map(Conversation::of);
         self.unheard.push(Note { text, conversation });
-    }
-
-    /// Sends what the pilot tells that the telemetry can't show (Bono Cloud's `wake_analyst`, in
-    /// races) to `tx` as it comes, without waiting: the race analyst's thread owns the receiver,
-    /// and wakes on it.
-    #[cfg_attr(not(test), allow(dead_code))] // the race analyst isn't built yet
-    pub fn set_analyst_wake_tx(&mut self, tx: mpsc::UnboundedSender<String>) {
-        self.analyst_wake = Some(tx);
     }
 
     /// A proactive call the pilot heard on the radio (only one actually played, never one that
@@ -1374,12 +1361,6 @@ impl Engineer {
     /// Whether the signed-in account may use the race analyst, as last asked
     pub fn analyst_entitled(&self) -> bool {
         self.analyst.entitled()
-    }
-
-    /// The race analyst's brief, while it runs, for the answer path
-    #[allow(dead_code)] // read by the answer path, still to be built
-    pub fn brief_store(&self) -> Option<BriefStore> {
-        self.analyst.brief_store()
     }
 
     /// The spotter just said `text` (in English): the race analyst doesn't repeat it
@@ -1876,7 +1857,13 @@ impl Engineer {
         let phrase = acknowledgement::phrase(&lang);
         // Pushed a little early, to be heard on time once it's synthesized
         let acknowledge = phrase.zip(self.acknowledge_delay());
-        let analyst_wake = self.analyst_wake.clone();
+        // What the pilot tells that the telemetry can't show (Bono Cloud's `wake_analyst`, in
+        // races) goes to the race analyst running now, if any, as of the race when they asked
+        let analyst_wake = self.analyst.remark_sender().map(|tx| {
+            let race = self.progress.as_ref().and_then(|p| p.race.as_ref());
+            let (lap, session_time_s) = race.map_or((0, 0.0), |r| (r.lap, r.session_time_s));
+            (tx, lap, session_time_s)
+        });
         // Questions steering the turn join it, so the notes are told once. The language is told
         // last, after the question (and its snapshot) and after each tool result: by the answer,
         // the skill, the telemetry and often earlier answers are all in English
@@ -1930,11 +1917,15 @@ impl Engineer {
                             wake_analyst,
                             ..
                         } => {
-                            // Never waits: the analyst's thread takes it in its own time
-                            if let Some(remark) = wake_analyst
-                                && let Some(wake) = &analyst_wake
+                            // Never waits: the analyst's worker takes it in its own time
+                            if let Some(text) = wake_analyst
+                                && let Some((wake, lap, session_time_s)) = &analyst_wake
                             {
-                                let _ = wake.send(remark.to_owned());
+                                wake.send(PilotRemark {
+                                    lap: *lap,
+                                    session_time_s: *session_time_s,
+                                    text: text.to_owned(),
+                                });
                             }
                             // Easy handed the turn to Hard without a word: acknowledged now, as
                             // Hard takes a while (unless something was said already)
@@ -8240,8 +8231,8 @@ mod tests {
             };
             let session = scripted.engineer.session.as_ref().unwrap();
             session.state.try_lock().unwrap().sim = sim;
-            let (wake, mut woken) = mpsc::unbounded_channel();
-            scripted.engineer.set_analyst_wake_tx(wake);
+            let (wake, mut woken) = analyst::worker::RemarkSender::channel();
+            scripted.engineer.analyst.listen_for_remarks(wake);
             scripted.ask("The front left feels dead.");
             scripted.acts.send(Act::Meta(Route::Easy, false, Some(REMARK))).unwrap();
             scripted.acts.send(Act::Write("Copy, I'll watch it.")).unwrap();
@@ -8249,11 +8240,11 @@ mod tests {
             // Woken while the answer is still being said, only in a race
             assert!(scripted.engineer.is_thinking());
             match race && sim == "lmu" {
-                true => assert_eq!(woken.try_recv().unwrap(), REMARK),
-                false => assert!(woken.try_recv().is_err(), "race: {race}, {sim}"),
+                true => assert_eq!(woken().unwrap().text, REMARK),
+                false => assert!(woken().is_none(), "race: {race}, {sim}"),
             }
             scripted.finish(Act::Reply);
-            assert!(woken.try_recv().is_err(), "race: {race}, {sim}");
+            assert!(woken().is_none(), "race: {race}, {sim}");
             if !race {
                 // Nothing recorded to read: the engineer is told it has no telemetry
                 let request = &scripted.requests()[0];

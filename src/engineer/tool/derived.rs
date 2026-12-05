@@ -1145,8 +1145,7 @@ impl Data {
         Ok(())
     }
 
-    /// A new snapshot, measured afresh: its `brief` is none every time, whatever the last one had
-    /// (nothing sets it yet)
+    /// A new snapshot, measured afresh
     fn measure(
         &mut self,
         shared: &Shared,
@@ -1307,9 +1306,6 @@ impl Data {
             session_type,
             strategy,
             strategy_now,
-            // None with every snapshot: the analyst's brief isn't wired into `quick` yet; it will
-            // need to be set here, or carried over from the last snapshot
-            brief: None,
             last_lap,
             leader_gaps,
             tyre_wear,
@@ -16142,6 +16138,7 @@ mod tests {
             read: Default::default(),
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
+            brief: Mutex::new(None),
             follows_weather: false,
             learning: None,
             strategy: None,
