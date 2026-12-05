@@ -8,14 +8,14 @@
 //! the strategy engine's latest plans).
 
 use super::{
-    brief::{BriefStore, ProactiveCallCandidate},
+    brief::ProactiveCallCandidate,
     client::BonoCloudAnalystClient,
     digest::{DigestInput, SpotterNote},
     gate::GateInput,
     plan::CustomPlan,
     worker::{
         AnalystTick, AnalystWorkerHandle, BriefMirror, DerivedSqlExecutor, DigestSource,
-        StrategyScorer, WorkerDeps, spawn_analyst_worker,
+        RemarkSender, StrategyScorer, WorkerDeps, spawn_analyst_worker,
     },
 };
 use crate::{
@@ -58,6 +58,9 @@ pub struct RaceAnalyst {
     access: Option<Access>,
     /// The worker for the race session being driven
     running: Option<Running>,
+    /// Hears the pilot's remarks in the worker's place, for tests of the answer path
+    #[cfg(test)]
+    listener: Option<RemarkSender>,
 }
 
 /// Whether one account may use the analyst, asked of the website (`/v1/entitlement`)
@@ -110,6 +113,8 @@ impl RaceAnalyst {
             client,
             access: None,
             running: None,
+            #[cfg(test)]
+            listener: None,
         }
     }
 
@@ -244,7 +249,7 @@ impl RaceAnalyst {
     /// Ends the worker
     pub fn stop(&mut self) {
         if let Some(running) = self.running.take() {
-            running.handle.shutdown();
+            running.shutdown();
         }
     }
 
@@ -261,9 +266,21 @@ impl RaceAnalyst {
             .is_some_and(|access| access.last == Some(true))
     }
 
-    /// The worker's brief, while it runs
-    pub fn brief_store(&self) -> Option<BriefStore> {
-        (self.running.as_ref()).map(|running| running.handle.brief_store())
+    /// Where the answer path sends what the pilot said that bears on strategy (Bono Cloud's
+    /// `wake_analyst`), while the worker runs: to that worker only, so a remark taken for one race
+    /// never wakes the next
+    pub fn remark_sender(&self) -> Option<RemarkSender> {
+        #[cfg(test)]
+        if let Some(listener) = &self.listener {
+            return Some(listener.clone());
+        }
+        (self.running.as_ref()).map(|running| running.handle.remark_sender())
+    }
+
+    /// Has `listener` hear the pilot's remarks, as a running worker would
+    #[cfg(test)]
+    pub fn listen_for_remarks(&mut self, listener: RemarkSender) {
+        self.listener = Some(listener);
     }
 
     /// The spotter just said `text`
@@ -279,12 +296,19 @@ impl RaceAnalyst {
     /// recording (whose last reference joins its data thread).
     pub fn quit(&mut self) -> Option<oneshot::Receiver<()>> {
         let running = self.running.take()?;
-        running.handle.shutdown();
+        running.shutdown();
         Some(running.released)
     }
 }
 
 impl Running {
+    /// Ends the worker. `quick` stops reading its brief at once: the worker only clears it as it
+    /// gets to the message.
+    fn shutdown(&self) {
+        self.deps.tool().set_brief_store(None);
+        self.handle.shutdown();
+    }
+
     fn start(
         key: (String, i64),
         tool: &EngineerTool,
@@ -312,6 +336,8 @@ impl Running {
             call_tx,
         );
         lease_game(tool, lease);
+        // `quick` reads its brief from now on
+        tool.set_brief_store(Some(handle.brief_store()));
         Self {
             key,
             handle,
@@ -546,7 +572,10 @@ mod tests {
     use crate::{
         arrstr,
         engineer::{
-            analyst::gate::{WakeConfig, WakeDecision, WakeGate, WakeReason},
+            analyst::{
+                digest::PilotRemark,
+                gate::{WakeConfig, WakeDecision, WakeGate, WakeReason},
+            },
             strategy::{
                 Compound, FuelTarget, PitServiceChoice, WakeEvent,
                 search::{Expected, PlanSummary, RivalStopSummary, StopForecast},
@@ -639,7 +668,8 @@ mod tests {
         let mut analyst = asked(false, user, Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
         assert!(analyst.running.is_none());
-        assert!(analyst.brief_store().is_none());
+        assert!(analyst.remark_sender().is_none());
+        assert!(tool.brief_store().is_none());
 
         // Practice and qualifying
         for session_type in ["practice", "qualifying"] {
@@ -667,11 +697,14 @@ mod tests {
         let mut analyst = asked(true, user, Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
         assert!(analyst.draws_on_lease());
-        assert!(analyst.brief_store().is_some());
+        assert!(analyst.remark_sender().is_some());
+        assert!(tool.brief_store().is_some());
 
-        // Turned off: it stops
+        // Turned off: it stops, and `quick` no longer reads its brief
         analyst.update(&rt, race(false, &account, &tool, &in_race));
         assert!(analyst.running.is_none());
+        assert!(analyst.remark_sender().is_none());
+        assert!(tool.brief_store().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -683,14 +716,24 @@ mod tests {
         let mut analyst = asked(true, "user-1", Some(7));
         analyst.update(&rt, race(true, &account, &tool, &in_race));
         assert!(analyst.draws_on_lease());
+        let remarks = analyst.remark_sender().unwrap();
 
-        // The next session: the worker for this race ends, until the website says for that one
+        // The next session: the worker for this race ends, until the website says for that one,
+        // and its brief with it
         let next = Progress {
             epoch: Some(8),
             ..progress(2, "race")
         };
         analyst.update(&rt, race(true, &account, &tool, &next));
         assert!(analyst.running.is_none());
+        assert!(tool.brief_store().is_none());
+        // A remark taken for the race that ended is dropped, without waiting
+        remarks.send(PilotRemark {
+            lap: 2,
+            session_time_s: 1.0,
+            text: "front left feels dead".into(),
+        });
+        assert!(analyst.remark_sender().is_none());
         assert_eq!(
             analyst.access.as_ref().unwrap().key,
             ("user-1".into(), Some(8))

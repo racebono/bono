@@ -287,16 +287,7 @@ impl PitTool {
             when if when == timing(after.position, iracing) => when,
             _ => Timing::Unknown,
         };
-        let when = match when {
-            Timing::ThisStop => "this stop",
-            Timing::NextStop => "the next stop",
-            Timing::Lost => {
-                "not kept: iRacing ticks every service again as the car leaves the pits (the \
-                 pilot can ask again once back on track)"
-            }
-            Timing::Unknown => "unknown (say you're not sure which stop)",
-        };
-        let _ = write!(text, "\nApplied for: {when}");
+        let _ = write!(text, "\nApplied for: {}", applied_for(when));
         let left = left_as_set(&after, &resolved);
         if !left.is_empty() {
             let _ = write!(text, "\nLeft as set (a clear doesn't change it): {}", left.join(", "));
@@ -332,6 +323,19 @@ impl PitTool {
             StopOutcome::NotRequested => "No pit stop was requested: nothing changed.",
         }
         .into())
+    }
+}
+
+/// What a change's result says after "Applied for: ", for when it counts.
+pub fn applied_for(when: Timing) -> &'static str {
+    match when {
+        Timing::ThisStop => "this stop",
+        Timing::NextStop => "the next stop",
+        Timing::Lost => {
+            "not kept: iRacing ticks every service again as the car leaves the pits (the pilot \
+             can ask again once back on track)"
+        }
+        Timing::Unknown => "unknown (say you're not sure which stop)",
     }
 }
 

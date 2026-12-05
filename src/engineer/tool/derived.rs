@@ -1145,6 +1145,7 @@ impl Data {
         Ok(())
     }
 
+    /// A new snapshot, measured afresh
     fn measure(
         &mut self,
         shared: &Shared,
@@ -1179,8 +1180,27 @@ impl Data {
             "SELECT laps_completed FROM cars_now WHERE is_player = 1",
             [],
         )?;
+        let in_race = session_type.as_deref() == Some("race");
+        let strategy = strategy_line(conn, in_race)?;
+        // The strategy search's outlook in races, once it has one, with the stint's for the levels
+        // a stop leaves with. Its snapshot is copied behind the worker's short lock
+        let searched = (shared.strategy.as_ref())
+            .filter(|_| in_race)
+            .and_then(|handle| handle.strategy());
+        let strategy_now = match searched {
+            Some(searched) => scalar::<i64>(
+                conn,
+                "SELECT vehicle_id FROM cars_now WHERE is_player = 1",
+                [],
+            )?
+            .map(|vehicle| {
+                let stint = strategy.as_ref().map(|(_, line)| line.as_str());
+                (vehicle, feed::strategy_now_line(&searched, stint))
+            }),
+            None => None,
+        };
         // What the race analyst's told: the snapshot goes on without it if it can't be read
-        let race = match stream.now_written && session_type.as_deref() == Some("race") {
+        let race = match stream.now_written && in_race {
             true => match race_now(conn) {
                 Ok(race) => {
                     watch.race_error = None;
@@ -1197,9 +1217,12 @@ impl Data {
             },
             false => None,
         };
-        let strategy = strategy_line(conn, session_type.as_deref() == Some("race"))?;
         let changing_conditions = conditions_line(conn, stream.epoch.session_from)?;
         let sessions = sessions_line(conn)?;
+        // For `quick`, which can't read these tables
+        let last_lap = last_lap(conn, stream)?;
+        let leader_gaps = leader_gaps(conn)?;
+        let tyre_wear = tyre_wear(conn)?;
         let epoch = stream.epoch.id;
         let (weekend, new_epochs) = match epoch {
             // A recording without epochs: no weekend to tell from the next
@@ -1282,6 +1305,10 @@ impl Data {
             new_epochs,
             session_type,
             strategy,
+            strategy_now,
+            last_lap,
+            leader_gaps,
+            tyre_wear,
             changing_conditions,
             sessions,
             clock_s: watch.counters.clock_s(),
@@ -1295,6 +1322,68 @@ impl Data {
             race,
         }))
     }
+}
+
+/// The player's last complete lap, its validity none while the line may yet cancel it.
+fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastLap>> {
+    let lap = row(
+        conn,
+        "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid \
+         FROM lap_stats l JOIN cars_now c ON c.vehicle_id = l.vehicle_id AND c.is_player = 1 \
+         WHERE l.complete = 1 ORDER BY l.lap DESC LIMIT 1",
+        [],
+    )?;
+    Ok(lap.and_then(|r| {
+        let vehicle = r.i("vehicle_id")?;
+        Some(LastLap {
+            vehicle,
+            lap: r.i("lap")?,
+            time_s: r.f("time_s"),
+            invalid: (!stream.verdict_pending(vehicle)).then(|| r.b("invalid")),
+        })
+    }))
+}
+
+/// The race gaps to the player of the cars leading the race or a class, with the player's car.
+fn leader_gaps(conn: &Connection) -> rusqlite::Result<Option<(i64, Vec<LeaderGap>)>> {
+    let mut gaps = None::<(i64, Vec<LeaderGap>)>;
+    for r in rows(
+        conn,
+        "SELECT p.vehicle_id AS player, c.vehicle_id, c.race_gap_to_player_s, \
+                c.race_laps_to_player \
+         FROM cars_now c JOIN cars_now p ON p.is_player = 1 \
+         WHERE c.position = 1 OR c.class_position = 1",
+        [],
+    )? {
+        if let (Some(player), Some(vehicle)) = (r.i("player"), r.i("vehicle_id")) {
+            gaps.get_or_insert((player, Vec::new())).1.push(LeaderGap {
+                vehicle,
+                seconds: r.f("race_gap_to_player_s"),
+                laps: r.i("race_laps_to_player"),
+            });
+        }
+    }
+    Ok(gaps)
+}
+
+/// The player's tyres' wear, by wheel, with the player's car.
+fn tyre_wear(conn: &Connection) -> rusqlite::Result<Option<(i64, [TyreWear; 4])>> {
+    let mut wear = None::<(i64, [TyreWear; 4])>;
+    for r in rows(
+        conn,
+        "SELECT w.vehicle_id, w.wheel, w.life_left_pct, w.stint_wear_pct_per_lap \
+         FROM wheels_now w JOIN cars_now c ON c.vehicle_id = w.vehicle_id AND c.is_player = 1",
+        [],
+    )? {
+        let wheel = r.i("wheel").and_then(|w| usize::try_from(w).ok());
+        if let (Some(vehicle), Some(wheel)) = (r.i("vehicle_id"), wheel.filter(|w| *w < 4)) {
+            wear.get_or_insert((vehicle, Default::default())).1[wheel] = TyreWear {
+                life_left_pct: r.f("life_left_pct"),
+                per_lap_pct: r.f("stint_wear_pct_per_lap"),
+            };
+        }
+    }
+    Ok(wear)
 }
 
 /// A model's statement, if it's one that may only read: SELECT, WITH or PRAGMA.
@@ -6874,6 +6963,30 @@ fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64,
                     ", {stops} stop{plural} needed at today's pace and use"
                 ));
             }
+            // With one stop left, the level to leave the box with when stopping at the end of
+            // this lap: what reaching the flag takes, less the rest of this lap
+            if let (Some(1), Some(done)) = (s.i("stops_needed"), s.f("lap_fraction")) {
+                let rest = 1.0 - done.clamp(0.0, 1.0);
+                let mut exit = Vec::new();
+                if let (Some(need), Some(per_lap)) = (s.f("fuel_to_finish_l"), s.f("fuel_per_lap_l"))
+                {
+                    let tank = s.f("tank_capacity_l").filter(|tank| *tank > 0.0);
+                    let leave = (need - rest * per_lap).clamp(0.0, tank.unwrap_or(f64::INFINITY));
+                    exit.push(format!("{leave:.1} L"));
+                }
+                if let (Some(need), Some(per_lap)) =
+                    (s.f("energy_to_finish_pct"), s.f("energy_per_lap_pct"))
+                {
+                    let leave = (need - rest * per_lap).clamp(0.0, 100.0);
+                    exit.push(format!("{leave:.1}% VE"));
+                }
+                if !exit.is_empty() {
+                    finish.push_str(&format!(
+                        ", boxing at the end of this lap leave with {}",
+                        exit.join(", ")
+                    ));
+                }
+            }
             // More than this isn't driven
             if let Some(save) = s.f("save_pct_needed").filter(|save| *save < 10.0) {
                 finish.push_str(&format!(", or {save:.1}% less use a lap"));
@@ -10730,10 +10843,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_strategy_engine_follows_the_race_into_strategy_now() {
-        use crate::engineer::strategy::{
-            Move, WakeEvent,
-            search::{CustomPlan, SearchConfig},
-            worker,
+        use crate::{
+            engineer::strategy::{
+                Move, WakeEvent,
+                search::{CustomPlan, SearchConfig},
+                worker,
+            },
+            provider::ToolHandler,
         };
         let (dir, engineer) = race();
         drop(engineer);
@@ -10760,6 +10876,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scored.plan, CustomPlan::Move(Move::StayOut));
+        // And Hard's, as its tool says it
+        let answer = crate::engineer::tool::ScorePlanTool::new(engineer.clone())
+            .handle(serde_json::json!({"plan": "stay_out"}))
+            .await
+            .unwrap();
+        assert!(answer.starts_with("stay out: P"), "{answer}");
+        assert!(answer.contains(" races"), "{answer}");
+
+        // `quick` gives its plans in `STRATEGY`'s place, ending with the stint's outlook
+        engineer.publish_progress().await.unwrap();
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        let line = (out.lines())
+            .find(|line| line.starts_with("STRATEGY_NOW "))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(line.starts_with("STRATEGY_NOW #1 "), "{line}");
+        assert!(line.contains(" | stint now: fuel "), "{line}");
+        assert!(
+            !out.lines().any(|line| line.starts_with("STRATEGY ")),
+            "{out}"
+        );
+        assert!(situation.strategy_now_present);
 
         // A flat on our newest row wakes it, and staying out is no longer a move
         edit_recording(
@@ -11727,6 +11864,37 @@ mod tests {
         assert!(stream.cars[&1].finished[0].invalid);
         stream.find_braking_zones(&conn).unwrap();
         assert_eq!(stream.zones_from, Some((1, 1)));
+    }
+
+    #[test]
+    fn quicks_last_lap_has_no_verdict_while_the_line_may_cancel_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player) VALUES (1, 1);
+             INSERT INTO lap_stats (vehicle_id, lap, start_s, time_s, official_time_s, complete,
+                 invalid, pit) VALUES (1, 1, 0, 100.2, 100.0, 1, 0, 0),
+                 (1, 2, 100, 99.0, NULL, 1, 0, 0), (1, 3, 199, 30.0, NULL, 0, 0, 0);",
+        )
+        .unwrap();
+        // The lap's end awaits its official time
+        let stream = Stream {
+            awaiting: HashMap::from([(1, 199.0)]),
+            ..Stream::default()
+        };
+        let lap = last_lap(&conn, &stream).unwrap().unwrap();
+        assert_eq!(
+            (lap.vehicle, lap.lap, lap.time_s, lap.invalid),
+            (1, 2, Some(99.0), None)
+        );
+        // Settled
+        let lap = last_lap(&conn, &Stream::default()).unwrap().unwrap();
+        assert_eq!(lap.invalid, Some(false));
+        conn.execute("UPDATE lap_stats SET invalid = 1 WHERE lap = 2", [])
+            .unwrap();
+        let lap = last_lap(&conn, &Stream::default()).unwrap().unwrap();
+        assert_eq!(lap.invalid, Some(true));
     }
 
     #[test]
@@ -15970,6 +16138,7 @@ mod tests {
             read: Default::default(),
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
+            brief: Mutex::new(None),
             follows_weather: false,
             learning: None,
             strategy: None,
@@ -17077,6 +17246,52 @@ mod tests {
         conn.execute("UPDATE stints SET avg_lap_s = NULL", []).unwrap();
         let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
         assert!(!line.contains("full refill"), "{line}");
+    }
+
+    #[test]
+    fn strategy_line_gives_the_exit_level_for_boxing_this_lap() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        // 55.3% to the flag at 4% a lap, 16% into lap 11: 55.3 - 0.84 * 4 = 51.94% on leaving
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, lap) \
+             VALUES (1, 1, 1, 11);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, fuel_per_lap_l, \
+                 fuel_laps_left, fuel_runs_out_lap, energy_per_lap_pct, energy_laps_left, \
+                 energy_runs_out_lap, tank_capacity_l, lap_fraction, laps_needed, margin_laps, \
+                 stops_needed, fuel_to_finish_l, energy_to_finish_pct) \
+             VALUES (1, 1, 1, 2.5, 20.0, 31.0, 4.0, 5.0, 16.0, 30.0, 0.16, 13.8, -8.8, 1, \
+                 34.5, 55.3);",
+        )
+        .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        // 34.5 - 0.84 * 2.5 = 32.4 L, more than the tank holds
+        assert!(
+            line.ends_with(", boxing at the end of this lap leave with 30.0 L, 51.9% VE"),
+            "{line}"
+        );
+        // Fuel only
+        conn.execute(
+            "UPDATE stints SET energy_per_lap_pct = NULL, energy_to_finish_pct = NULL, \
+             tank_capacity_l = 90.0",
+            [],
+        )
+        .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(line.ends_with("leave with 32.4 L"), "{line}");
+        // At the line: the whole lap is still to come
+        conn.execute("UPDATE stints SET lap_fraction = 0.0", [])
+            .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(line.ends_with("leave with 32.0 L"), "{line}");
+        // Not with more than one stop left, nor without the lap's progress
+        conn.execute("UPDATE stints SET stops_needed = 2", []).unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(!line.contains("leave with"), "{line}");
+        conn.execute("UPDATE stints SET stops_needed = 1, lap_fraction = NULL", [])
+            .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(!line.contains("leave with"), "{line}");
     }
 
     /// The derived tables `now` seconds into a session, with the recording's session rows from
