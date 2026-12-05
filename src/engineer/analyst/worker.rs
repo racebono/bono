@@ -8,7 +8,7 @@
 //! the [`BriefStore`] directly, never through the task, so a reader never waits on a wake.
 
 use super::{
-    brief::{AnalystOutput, BriefCheckState, BriefSnapshot, BriefStore, ProactiveCallCandidate},
+    brief::{AnalystOutput, BriefCheckState, BriefSnapshot, BriefStore, Posture},
     client::{
         AnalystClient, AnalystError, AnalystToolCall, AnalystToolResult, AnalystTurnRequest,
         AnalystTurnResponse,
@@ -21,7 +21,14 @@ use super::{
     plan::CustomPlan,
     prompt::{analyst_system_prompt, analyst_tool_schemas},
 };
-use crate::engineer::{tool::BriefRow, weather::surprise::Surprise};
+use crate::engineer::{
+    proactive::{
+        CallOutcome, CallStatus, FlipKind, ProactiveThresholds, QueuedCall, StrategyFlipTracker,
+    },
+    strategy::search::{StopForecast, StrategySnapshot},
+    tool::{BriefRow, call_text},
+    weather::surprise::Surprise,
+};
 use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
 use serde_json::json;
@@ -62,10 +69,6 @@ const SETTLE_WAIT: Duration = Duration::from_secs(3);
 
 /// The rows `sql` returns when the model doesn't say
 const DEFAULT_SQL_LIMIT: usize = 60;
-
-/// A weather change surprises the forecast, or the plan, when its score (0-1) reaches this. An
-/// unmeasured placeholder, until proactive calls settle their own thresholds.
-const WEATHER_SURPRISE_MIN: f64 = 0.8;
 
 /// How long the spotter's calls stay in the digest
 const SPOTTER_WINDOW: Duration = Duration::from_secs(60);
@@ -124,10 +127,22 @@ pub struct AnalystTick {
     pub weather_surprise: Option<Surprise>,
     /// The chance (0-1) the strategy engine gave each class rival that pitted this tick
     pub rival_stop_chances: Vec<f64>,
-    /// The session time of the race state the strategy engine's latest plans start from (its
-    /// snapshot's `at_s`), if it has published any. Plans from a state after the last tick before
-    /// a wake started are the engine's settled answer to the wake's event.
-    pub strategy_root_s: Option<f64>,
+    /// The strategy engine's latest plans, if it has published any. Plans from a race state (its
+    /// `at_s`) after the last tick before a wake started are the engine's settled answer to the
+    /// wake's event.
+    pub strategy: Option<StrategySnapshot>,
+    /// The recording's epoch (the race session)
+    pub epoch: i64,
+}
+
+/// What the worker hands the speech scheduler
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnalystEvent {
+    /// A proactive call to say
+    Call(QueuedCall),
+    /// A brief was published with a new call and no proactive call: an older call not yet said
+    /// is out of date
+    BriefChanged { call: String },
 }
 
 enum Msg {
@@ -135,6 +150,7 @@ enum Msg {
     #[cfg_attr(not(test), allow(dead_code))] // sent once the answer path flags remarks
     PilotRemark(PilotRemark),
     SpotterCall(SpotterNote),
+    CallOutcome(CallOutcome),
     Shutdown,
 }
 
@@ -164,6 +180,11 @@ impl AnalystWorkerHandle {
         let _ = self.tx.send(Msg::SpotterCall(note));
     }
 
+    /// What became of a proactive call the worker sent
+    pub fn report_call_outcome(&self, outcome: CallOutcome) {
+        let _ = self.tx.send(Msg::CallOutcome(outcome));
+    }
+
     /// The latest brief, to read at once (`BriefStore::read_current`)
     pub fn brief_store(&self) -> BriefStore {
         self.store.clone()
@@ -184,10 +205,10 @@ impl AnalystWorkerHandle {
 
 /// Starts the analyst worker, on the current Tokio runtime (it panics outside one). Once Bono
 /// Cloud refuses the analyst it stops waking for good, so start one for each race session. Valid
-/// proactive calls go out on `call_tx`.
+/// proactive calls, and briefs that make older ones out of date, go out on `call_tx`.
 pub fn spawn_analyst_worker(
     deps: WorkerDeps,
-    call_tx: UnboundedSender<ProactiveCallCandidate>,
+    call_tx: UnboundedSender<AnalystEvent>,
 ) -> AnalystWorkerHandle {
     let deps = Arc::new(deps);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -203,13 +224,19 @@ pub fn spawn_analyst_worker(
         mirror_tx,
         store: store.clone(),
         gate: WakeGate::new(WakeConfig::default()),
+        thresholds: ProactiveThresholds::default(),
+        flips: StrategyFlipTracker::new(ProactiveThresholds::default()),
+        immediate_flip: false,
         wake: None,
         latest: None,
+        strategy: None,
+        epoch: 0,
         mirrored: None,
         pending_remark: None,
         remarks: VecDeque::new(),
         spotter_calls: VecDeque::new(),
         last_call: None,
+        next_call_id: 1,
         halted: halted.clone(),
     };
     tokio::spawn(worker.run(rx));
@@ -250,8 +277,14 @@ struct WakeBasis {
     as_of_session_time_s: f64,
     trigger: String,
     baseline: BriefCheckState,
-    /// The strategy engine's top move then
+    /// The strategy engine's top move then (see `call_text`), and our next stop after it
     top_move_id: Option<String>,
+    top_follows: Option<StopForecast>,
+    /// The wake is for a different call this lap that held (`FlipKind::ImmediateMove`)
+    immediate_flip: bool,
+    /// The wake may propose a proactive call: not the race's first brief alone
+    allow_call: bool,
+    epoch: i64,
 }
 
 enum Event {
@@ -263,14 +296,22 @@ enum Event {
 
 struct Worker {
     deps: Arc<WorkerDeps>,
-    call_tx: UnboundedSender<ProactiveCallCandidate>,
+    call_tx: UnboundedSender<AnalystEvent>,
     mirror_tx: UnboundedSender<Option<BriefRow>>,
     store: BriefStore,
     gate: WakeGate,
+    thresholds: ProactiveThresholds,
+    /// The strategy engine's preferred plan against the one the brief covers
+    flips: StrategyFlipTracker,
+    /// The latest flip since the brief last committed was a different call this lap
+    immediate_flip: bool,
     /// In flight exactly when the gate has a wake in flight
     wake: Option<Wake>,
     /// The latest tick's race, as the gate was given it
     latest: Option<GateInput>,
+    /// The latest tick's strategy engine plans, and epoch
+    strategy: Option<StrategySnapshot>,
+    epoch: i64,
     /// The stale flag of the brief in `brief_now`, `None` when it's empty
     mirrored: Option<bool>,
     /// The remark for the next tick's gate input only
@@ -278,7 +319,9 @@ struct Worker {
     remarks: VecDeque<PilotRemark>,
     /// With when each came
     spotter_calls: VecDeque<(Instant, SpotterNote)>,
-    last_call: Option<LastProactiveCall>,
+    /// The last proactive call sent, and its id
+    last_call: Option<(u64, LastProactiveCall)>,
+    next_call_id: u64,
     /// Bono Cloud refused the analyst (not entitled, or no allowance left): no more wakes. Shared
     /// with the handle.
     halted: Arc<AtomicBool>,
@@ -301,6 +344,14 @@ impl Worker {
                     self.remarks.push_back(remark);
                     if self.remarks.len() > MAX_KEPT {
                         self.remarks.pop_front();
+                    }
+                }
+                Event::Msg(Some(Msg::CallOutcome(outcome))) => {
+                    // Only the latest call's: a late outcome of an older one changes nothing
+                    if let Some((id, call)) = &mut self.last_call
+                        && *id == outcome.id
+                    {
+                        call.status = outcome.status.as_str();
                     }
                 }
                 Event::Msg(Some(Msg::SpotterCall(note))) => {
@@ -349,11 +400,20 @@ impl Worker {
         input.pilot_remark = self.pending_remark.take();
         input.unexpected_rival_stop = tick.rival_stop_chances.iter().copied().reduce(f64::min);
         let surprise = tick.weather_surprise.as_ref();
+        let t = &self.thresholds;
         input.weather_change_at = surprise.map(|s| s.at);
         input.weather_forecast_surprising =
-            surprise.is_some_and(|s| s.forecast >= WEATHER_SURPRISE_MIN);
+            surprise.is_some_and(|s| s.forecast >= t.weather_forecast_min);
         input.weather_plan_surprising =
-            (surprise.and_then(|s| s.plan)).is_some_and(|plan| plan >= WEATHER_SURPRISE_MIN);
+            (surprise.and_then(|s| s.plan)).is_some_and(|plan| plan >= t.weather_plan_min);
+        if let Some(flip) = (tick.strategy.as_ref()).and_then(|snap| self.flips.observe(input.lap, snap))
+        {
+            self.immediate_flip = matches!(flip, FlipKind::ImmediateMove(_));
+            input.strategy_flip = true;
+        }
+        let strategy_root_s = tick.strategy.as_ref().map(|snap| snap.at_s);
+        self.strategy = tick.strategy;
+        self.epoch = tick.epoch;
         self.latest = Some(input.clone());
 
         // Halted, the analyst won't wake again, so the gate isn't asked
@@ -379,7 +439,7 @@ impl Worker {
         }
         // The engine settled on the race after the event: the wait ends
         if let Some(Wake::Settling { after_s, .. }) = &self.wake
-            && tick.strategy_root_s.is_some_and(|root_s| root_s > *after_s)
+            && strategy_root_s.is_some_and(|root_s| root_s > *after_s)
             && let Some(Wake::Settling { reasons, .. }) = self.wake.take()
         {
             self.run_wake(reasons, &input);
@@ -389,8 +449,10 @@ impl Worker {
     /// The session ended, or restarted: its wake, its brief and what was said in it go
     fn end_session(&mut self) {
         if self.wake.take().is_some() {
-            self.gate.mark_finished(None);
+            self.gate.mark_finished();
         }
+        self.flips.reset();
+        self.immediate_flip = false;
         self.store.clear();
         if self.mirrored.is_some() {
             self.mirror(None);
@@ -435,15 +497,21 @@ impl Worker {
             previous_brief,
             pilot_remarks: self.remarks.iter().cloned().collect(),
             spotter_calls: self.recent_spotter_calls(),
-            last_proactive_call: self.last_call.clone(),
+            last_proactive_call: self.last_call.as_ref().map(|(_, call)| call.clone()),
+            allow_proactive_call: reasons != [WakeReason::InitialBaseline],
         };
+        let top = (self.strategy.as_ref()).and_then(|snap| snap.plans.first());
         let basis = WakeBasis {
             as_of_session_time_s: race.now_s,
             trigger: (reasons.iter().map(|reason| reason.as_str()))
                 .collect::<Vec<_>>()
                 .join(","),
             baseline,
-            top_move_id: race.top_move_id.clone(),
+            top_move_id: top.map(|plan| call_text(&plan.r#move)),
+            top_follows: top.and_then(|plan| plan.follows.clone()),
+            immediate_flip: self.immediate_flip && reasons.contains(&WakeReason::StrategyFlipHeld),
+            allow_call: context.allow_proactive_call,
+            epoch: self.epoch,
         };
         let wake_id = format!("wake-{:032x}", rand::random::<u128>());
         let turns = AssertUnwindSafe(take_turns(self.deps.clone(), wake_id, context))
@@ -470,38 +538,46 @@ impl Worker {
         let Some(Wake::Running { basis, .. }) = self.wake.take() else {
             return;
         };
-        let committed = match result {
-            Ok(Ok(output)) => self.publish(output, basis),
+        let published = match result {
+            Ok(Ok(output)) => self.publish(output, &basis),
             Ok(Err(e @ (AnalystError::NotEntitled | AnalystError::AllowanceExhausted { .. }))) => {
                 // Logged once: no wake follows. No brief is left to go stale either.
                 log::warn!("The race analyst stops for this session: {e}");
                 self.halted.store(true, Ordering::Relaxed);
                 self.store.clear();
                 self.mirror(None);
-                None
+                false
             }
             Ok(Err(e)) => {
                 log::warn!("The race analyst's wake failed, keeping its brief: {e}");
-                None
+                false
             }
             Err(_) => {
                 log::error!("The race analyst's wake panicked, keeping its brief");
-                None
+                false
             }
         };
-        self.gate.mark_finished(committed);
+        // The published brief covers the plans of its wake: flips count from them
+        if published {
+            (self.flips).commit(basis.top_move_id, basis.top_follows.as_ref());
+            self.immediate_flip = false;
+        }
+        self.gate.mark_finished();
     }
 
-    /// Publishes the wake's brief, and sends its proactive call if it's valid. The brief's top
-    /// move, if it was published.
-    fn publish(&mut self, output: AnalystOutput, basis: WakeBasis) -> Option<String> {
+    /// Publishes the wake's brief, and sends its proactive call if it's valid and allowed.
+    /// Whether the brief was published.
+    fn publish(&mut self, output: AnalystOutput, basis: &WakeBasis) -> bool {
         if let Err(e) = output.brief.validate() {
             log::warn!("The race analyst's brief can't be published, keeping the last one: {e}");
-            return None;
+            return false;
         }
+        let previous_call =
+            (self.store.read_current(&basis.baseline)).map(|(snap, _)| snap.brief.call);
+        let (call, posture) = (output.brief.call.clone(), output.brief.posture);
         self.store.publish(BriefSnapshot {
             as_of_session_time_s: basis.as_of_session_time_s,
-            trigger: basis.trigger,
+            trigger: basis.trigger.clone(),
             baseline: basis.baseline,
             brief: output.brief,
         });
@@ -511,21 +587,51 @@ impl Worker {
         if let Some((snap, stale)) = self.store.read_current(&now) {
             self.mirror(Some(BriefRow::new(&snap, stale)));
         }
-        if let Some(call) = output.proactive_call {
-            match call.validate() {
-                Ok(()) => {
-                    self.last_call = Some(LastProactiveCall {
-                        lap: basis.baseline.lap,
-                        // Handed over: the speech scheduler doesn't say yet whether it played
-                        status: "pending",
-                        text: call.text.clone(),
-                    });
-                    let _ = self.call_tx.send(call);
-                }
-                Err(e) => log::warn!("Dropping the race analyst's proactive call: {e}"),
+        let candidate = match output.proactive_call {
+            Some(_) if !basis.allow_call => {
+                log::info!("Dropping the race analyst's proactive call on its first brief");
+                None
             }
-        }
-        basis.top_move_id
+            Some(candidate) => match candidate.validate() {
+                Ok(()) => Some(candidate),
+                Err(e) => {
+                    log::warn!("Dropping the race analyst's proactive call: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some(candidate) = candidate else {
+            if previous_call.as_ref() != Some(&call) {
+                let _ = self.call_tx.send(AnalystEvent::BriefChanged { call });
+            }
+            return true;
+        };
+        let id = self.next_call_id;
+        self.next_call_id += 1;
+        self.last_call = Some((
+            id,
+            LastProactiveCall {
+                lap: basis.baseline.lap,
+                // Handed over: the speech scheduler reports whether it played
+                status: CallStatus::Pending.as_str(),
+                text: candidate.text.clone(),
+            },
+        ));
+        // A call that follows the engine on a flip goes stale once the engine leads with another;
+        // one that overrides it (a stop under a yellow) doesn't
+        let strategy_move_id = (posture == Posture::TrustEngine && basis.immediate_flip)
+            .then(|| basis.top_move_id.clone())
+            .flatten();
+        let _ = self.call_tx.send(AnalystEvent::Call(QueuedCall {
+            id,
+            candidate,
+            baseline: basis.baseline,
+            baseline_session_time_s: basis.as_of_session_time_s,
+            strategy_move_id,
+            epoch: basis.epoch,
+        }));
+        true
     }
 }
 
@@ -665,7 +771,12 @@ fn untrusted(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::engineer::{
-        analyst::brief::{Brief, InvalidateTag, Posture},
+        analyst::brief::{Brief, InvalidateTag},
+        proactive::{CallDeadline, CallPriority, ProactiveCallCandidate},
+        strategy::{
+            Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, WakeEvent,
+            search::{Expected, PlanSummary},
+        },
         weather::surprise::Change,
     };
     use serde_json::Value;
@@ -849,7 +960,7 @@ mod tests {
             &self,
         ) -> (
             AnalystWorkerHandle,
-            UnboundedReceiver<ProactiveCallCandidate>,
+            UnboundedReceiver<AnalystEvent>,
         ) {
             let (call_tx, call_rx) = mpsc::unbounded_channel();
             let deps = WorkerDeps {
@@ -877,8 +988,7 @@ mod tests {
             penalties: 0,
             track_limit_points_left: Some(3),
             strategy_settled: true,
-            top_move_id: Some("stay_out".into()),
-            top_move_held_for: 5,
+            strategy_flip: false,
             projected_stop_lap: Some(30),
             in_pit_window: false,
             our_pit_stops: 0,
@@ -897,8 +1007,101 @@ mod tests {
             race,
             weather_surprise: None,
             rival_stop_chances: vec![],
-            strategy_root_s: None,
+            strategy: None,
+            epoch: 7,
         }
+    }
+
+    /// The tick for `race` with the strategy engine's plans `plans`
+    fn planned(race: GateInput, plans: StrategySnapshot) -> AnalystTick {
+        AnalystTick {
+            strategy: Some(plans),
+            ..tick(race)
+        }
+    }
+
+    /// A lead well clear of the noise
+    const CLEAR: LeadDelta = LeadDelta {
+        pos_mean: 0.0,
+        pos_se: 0.0,
+        time_s_mean: 4.5,
+        time_s_se: 0.4,
+    };
+
+    fn stop(lap_median: u32, compound: &str, share: f64) -> StopForecast {
+        StopForecast {
+            share,
+            lap_p10: lap_median - 1,
+            lap_median,
+            lap_p90: lap_median + 1,
+            compound: Compound::from_name(compound),
+            compound_share: 1.0,
+        }
+    }
+
+    /// The engine's plans from the state at `at_s` after `races` races: `top` leading for
+    /// `held_for` restarts by `lead`, our next stop after it `follows`
+    fn plans(
+        at_s: f64,
+        races: usize,
+        top: Move,
+        held_for: u32,
+        lead: LeadDelta,
+        follows: Option<StopForecast>,
+    ) -> StrategySnapshot {
+        let plan = PlanSummary {
+            r#move: top,
+            rank: 1,
+            expected: Expected {
+                races,
+                pos_mean: 3.0,
+                pos_p10: 2.0,
+                pos_p90: 4.0,
+                laps_mean: 40.0,
+                time_s_mean: 3600.0,
+                time_s_p10: 3590.0,
+                time_s_p90: 3610.0,
+                p_dry: 0.0,
+            },
+            lead_over_next: Some(lead),
+            lead_over_distinct_call: Some(lead),
+            held_for,
+            hinges_on: vec![],
+            follows,
+        };
+        StrategySnapshot {
+            at_s,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: races,
+            moves_evaluated: 2,
+            plans: vec![plan],
+            rivals: vec![],
+        }
+    }
+
+    /// Staying out, stopping on lap 30 for mediums
+    fn staying(at_s: f64) -> StrategySnapshot {
+        let follows = Some(stop(30, "Medium", 0.9));
+        plans(at_s, 512, Move::StayOut, 5, CLEAR, follows)
+    }
+
+    fn wets() -> Move {
+        Move::BoxNow(PitServiceChoice {
+            compound: Compound::from_name("Wet"),
+            change_tyres: true,
+            fuel: FuelTarget::ToFlag,
+            repair_bodywork: false,
+        })
+    }
+
+    /// The next proactive call sent, skipping the briefs' changes
+    fn next_call(events: &mut UnboundedReceiver<AnalystEvent>) -> Option<QueuedCall> {
+        while let Ok(event) = events.try_recv() {
+            if let AnalystEvent::Call(call) = event {
+                return Some(call);
+            }
+        }
+        None
     }
 
     fn fcy(lap: u32, now_s: f64) -> GateInput {
@@ -918,10 +1121,19 @@ mod tests {
     }
 
     fn final_output(call: &str, tags: Vec<InvalidateTag>, proactive: Option<&str>) -> TurnResult {
+        final_posture(call, Posture::TrustEngine, tags, proactive)
+    }
+
+    fn final_posture(
+        call: &str,
+        posture: Posture,
+        tags: Vec<InvalidateTag>,
+        proactive: Option<&str>,
+    ) -> TurnResult {
         Ok(AnalystTurnResponse::Final {
             output: AnalystOutput {
                 brief: Brief {
-                    posture: Posture::TrustEngine,
+                    posture,
                     call: call.into(),
                     why: "The engine covers it.".into(),
                     pilot_context: None,
@@ -932,8 +1144,9 @@ mod tests {
                 proactive_call: proactive.map(|text| ProactiveCallCandidate {
                     text: text.into(),
                     lang: "en".into(),
-                    urgency: "immediate".into(),
-                    expires: "end_of_lap".into(),
+                    priority: CallPriority::Urgent,
+                    deadline: CallDeadline::EndOfLap,
+                    invalidate_when: vec![],
                 }),
             },
             usage: Default::default(),
@@ -1195,24 +1408,20 @@ mod tests {
             final_reply("Stay out after all."),
         ]);
         let (worker, _calls) = fakes.spawn();
-        worker.push_state(tick(race(1, 100.0)));
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
         settle().await;
 
         // An FCY wake while the engine's new top move hasn't held yet: its brief covers that move
-        let top = |input: GateInput, top: &str, held_for| GateInput {
-            top_move_id: Some(top.into()),
-            top_move_held_for: held_for,
-            ..input
-        };
-        worker.push_state(tick(top(fcy(2, 200.0), "box_now", 1)));
+        let boxing = |at_s, held_for| plans(at_s, 64, wets(), held_for, CLEAR, None);
+        worker.push_state(planned(fcy(2, 200.0), boxing(190.0, 1)));
         settle().await;
         assert_eq!(fakes.client.requests().len(), 2);
         // The move holds now, but the brief covers it
-        worker.push_state(tick(top(fcy(3, 400.0), "box_now", 5)));
+        worker.push_state(planned(fcy(3, 400.0), boxing(390.0, 5)));
         settle().await;
         assert_eq!(fakes.client.requests().len(), 2);
         // A move the brief doesn't cover wakes the analyst
-        worker.push_state(tick(top(fcy(4, 600.0), "stay_out", 5)));
+        worker.push_state(planned(fcy(4, 600.0), staying(590.0)));
         settle().await;
         let requests = fakes.client.requests();
         assert_eq!(requests.len(), 3);
@@ -1222,7 +1431,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn invalid_proactive_call_is_dropped_but_the_brief_is_published() {
         let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
             final_with("Box now.", Some("**Box!**")),
+            final_with("Box now still.", Some(&vec!["box"; 41].join(" "))),
             final_with("Stay out.", Some("Box this lap for mediums.")),
             final_reply("Stay out still."),
         ]);
@@ -1230,27 +1441,41 @@ mod tests {
         let store = worker.brief_store();
         worker.push_state(tick(race(1, 100.0)));
         settle().await;
-        assert_eq!(
-            brief_call(&store, &race(1, 104.0)).as_deref(),
-            Some("Box now.")
-        );
-        assert!(calls.try_recv().is_err());
 
+        // Markdown, or too many words: the call goes, the brief is published
         worker.push_state(tick(fcy(2, 200.0)));
         settle().await;
         assert_eq!(
             brief_call(&store, &fcy(2, 204.0)).as_deref(),
+            Some("Box now.")
+        );
+        worker.push_state(tick(race(2, 250.0)));
+        settle().await;
+        assert_eq!(
+            brief_call(&store, &race(2, 254.0)).as_deref(),
+            Some("Box now still.")
+        );
+        assert_eq!(next_call(&mut calls), None);
+
+        worker.push_state(tick(fcy(3, 300.0)));
+        settle().await;
+        assert_eq!(
+            brief_call(&store, &fcy(3, 304.0)).as_deref(),
             Some("Stay out.")
         );
-        assert_eq!(calls.try_recv().unwrap().text, "Box this lap for mediums.");
+        let call = next_call(&mut calls).unwrap();
+        assert_eq!(call.candidate.text, "Box this lap for mediums.");
+        assert_eq!(call.baseline.lap, 3);
+        assert_eq!(call.baseline_session_time_s, 300.0);
+        assert_eq!(call.epoch, 7);
 
         // The next digest knows the call was made
-        worker.push_state(tick(race(3, 300.0)));
+        worker.push_state(tick(race(4, 400.0)));
         settle().await;
         let requests = fakes.client.requests();
-        let digest = digest_of(&requests[2]);
+        let digest = digest_of(&requests[4]);
         assert!(
-            digest.contains("LAST_PROACTIVE_CALL: L2 pending: Box this lap for mediums."),
+            digest.contains("LAST_PROACTIVE_CALL: L3 pending: Box this lap for mediums."),
             "{digest}"
         );
     }
@@ -1355,10 +1580,7 @@ mod tests {
             final_reply("Box under the FCY."),
         ]);
         let (worker, _calls) = fakes.spawn();
-        let rooted = |race: GateInput, root_s: f64| AnalystTick {
-            strategy_root_s: Some(root_s),
-            ..tick(race)
-        };
+        let rooted = |race: GateInput, root_s: f64| planned(race, staying(root_s));
         worker.push_state(tick(race(1, 100.0)));
         settle().await;
         assert_eq!(fakes.client.requests().len(), 1);
@@ -1630,7 +1852,177 @@ mod tests {
         let mut quiet = tick(race(9, 900.0));
         quiet.weather_surprise = Some(surprise(890.0, 0.9, None));
         worker.push_state(quiet);
+        // Under the shared thresholds: the plan's score falls short
+        let mut quiet = tick(race(10, 1000.0));
+        quiet.weather_surprise = Some(surprise(990.0, 0.8, Some(0.84)));
+        worker.push_state(quiet);
         settle().await;
         assert_eq!(fakes.client.requests().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_baseline_wake_suppresses_proactive_call() {
+        let fakes = Fakes::new(vec![
+            final_with("Stay out.", Some("Box this lap.")),
+            final_with("Box under the yellow.", Some("Box this lap.")),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        let store = worker.brief_store();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        assert!(digest_of(&fakes.client.requests()[0]).contains("PROACTIVE_CALL_ALLOWED: no"));
+        assert_eq!(
+            brief_call(&store, &race(1, 104.0)).as_deref(),
+            Some("Stay out.")
+        );
+        assert_eq!(next_call(&mut calls), None);
+
+        worker.push_state(tick(fcy(2, 200.0)));
+        settle().await;
+        assert!(digest_of(&fakes.client.requests()[1]).contains("PROACTIVE_CALL_ALLOWED: yes"));
+        assert!(next_call(&mut calls).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_outcome_updates_last_call_only_for_matching_id() {
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            final_with("Box under the yellow.", Some("Box this lap for mediums.")),
+            final_with("Stay out.", Some("Stay out, stay out.")),
+            final_reply("Stay out still."),
+            final_reply("Stay out still."),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        worker.push_state(tick(fcy(2, 200.0)));
+        settle().await;
+        let first = next_call(&mut calls).unwrap();
+        worker.push_state(tick(race(3, 300.0)));
+        settle().await;
+        let second = next_call(&mut calls).unwrap();
+        assert_ne!(first.id, second.id);
+
+        // The first call's outcome comes late: the second's still pending
+        worker.report_call_outcome(CallOutcome {
+            id: first.id,
+            status: CallStatus::Dropped,
+        });
+        worker.push_state(tick(fcy(4, 400.0)));
+        settle().await;
+        let digest = digest_of(&fakes.client.requests()[3]).to_owned();
+        assert!(
+            digest.contains("LAST_PROACTIVE_CALL: L3 pending: Stay out, stay out."),
+            "{digest}"
+        );
+
+        worker.report_call_outcome(CallOutcome {
+            id: second.id,
+            status: CallStatus::Played,
+        });
+        worker.push_state(tick(race(5, 500.0)));
+        settle().await;
+        let digest = digest_of(&fakes.client.requests()[4]).to_owned();
+        assert!(
+            digest.contains("LAST_PROACTIVE_CALL: L3 played: Stay out, stay out."),
+            "{digest}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_call_attaches_strategy_move_id_only_on_trust_engine_depth1_flip() {
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            Reply::Answer(final_posture(
+                "Box for wets.",
+                Posture::TrustEngine,
+                vec![],
+                Some("Box this lap for wets."),
+            )),
+            Reply::Answer(final_posture(
+                "Box under the yellow.",
+                Posture::OverrideEngine,
+                vec![InvalidateTag::FcyEnds],
+                Some("Box this lap under the yellow."),
+            )),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+
+        // Boxing for wets leads and held across a re-root: the call follows the engine
+        let boxing = plans(190.0, 64, wets(), 2, CLEAR, None);
+        worker.push_state(planned(race(2, 200.0), boxing));
+        settle().await;
+        let call = next_call(&mut calls).unwrap();
+        assert!(digest_of(&fakes.client.requests()[1]).contains("wake: strategy_flip_held"));
+        assert_eq!(
+            call.strategy_move_id.as_deref(),
+            Some("box now: new wet")
+        );
+
+        // An override under a yellow doesn't, whatever the engine ranks first
+        worker.push_state(planned(fcy(3, 300.0), staying(290.0)));
+        settle().await;
+        let call = next_call(&mut calls).unwrap();
+        assert_eq!(call.strategy_move_id, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn strategy_flips_wake_the_analyst_at_two_speeds() {
+        // This lap: a new call converging within one root, past 256 races and 2 snapshots
+        let replies = || vec![final_reply("Stay out."), final_reply("Box for wets.")];
+        let fakes = Fakes::new(replies());
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        for n in 1..=3 {
+            let converging = plans(195.0, 64 * n, wets(), 1, CLEAR, None);
+            worker.push_state(planned(race(2, 199.0 + n as f64), converging));
+        }
+        step().await;
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 1);
+        worker.push_state(planned(race(2, 204.0), plans(195.0, 256, wets(), 1, CLEAR, None)));
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
+
+        // A lead within the noise never wakes it
+        let fakes = Fakes::new(replies());
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        let noisy = LeadDelta {
+            time_s_mean: 1.0,
+            time_s_se: 0.8,
+            ..CLEAR
+        };
+        for n in 1..=6 {
+            let converging = plans(195.0, 64 * n, wets(), 1, noisy, None);
+            worker.push_state(planned(race(2, 199.0 + n as f64), converging));
+        }
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 1);
+
+        // Staying out still leads, but our next stop moved to lap 15 for wets: it must hold
+        // across two re-roots
+        let fakes = Fakes::new(replies());
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        let shifted = |at_s| {
+            let follows = Some(stop(15, "Wet", 0.85));
+            plans(at_s, 256, Move::StayOut, 6, CLEAR, follows)
+        };
+        worker.push_state(planned(race(12, 1200.0), shifted(1195.0)));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 1);
+        worker.push_state(planned(race(12, 1300.0), shifted(1295.0)));
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
     }
 }

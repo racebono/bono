@@ -693,8 +693,9 @@ fn output_schema(provider: Provider) -> Value {
         "proactive_call": nullable(object(json!({
             "text": text,
             "lang": text,
-            "urgency": text,
-            "expires": text,
+            "priority": {"type": "string", "enum": ["urgent", "normal"]},
+            "deadline": text,
+            "invalidate_when": texts,
         }))),
     }))
 }
@@ -1218,6 +1219,7 @@ async fn run_case(
             pilot_remarks: wake.pilot_remarks.clone(),
             spotter_calls: wake.spotter_calls.clone(),
             last_proactive_call: last_call.clone().or(seeded_call.clone()),
+            allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
         };
         let digest = build_digest(race, &context, DEFAULT_MAX_RIVALS);
         // What grounds the brief's numbers: the digest without what an earlier wake's model wrote
@@ -1436,8 +1438,8 @@ fn export_blind_packets(rows: &[BenchRow], dir: &Path) -> std::io::Result<()> {
             packet.push_str(&format!("```text\n{}\n```\n\n", brief.render_text(false)));
             match &output.proactive_call {
                 Some(call) => packet.push_str(&format!(
-                    "Proactive call ({}, {}, expires {}): {}\n",
-                    call.lang, call.urgency, call.expires, call.text
+                    "Proactive call ({}, {:?}, deadline {}): {}\n",
+                    call.lang, call.priority, call.deadline, call.text
                 )),
                 None => packet.push_str("Proactive call: none\n"),
             }
@@ -1558,6 +1560,7 @@ fn print_digests(case: &Case, prepared: &[PreparedWake]) {
                 status: "played",
                 text: c.text.clone(),
             }),
+            allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
         };
         println!(
             "===== {} wake {index} ({})\n{}",
@@ -1570,6 +1573,7 @@ fn print_digests(case: &Case, prepared: &[PreparedWake]) {
 
 mod tests {
     use super::*;
+    use crate::engineer::proactive::{CallDeadline, CallPriority};
     use crate::engineer::analyst::{
         brief::{Posture, ProactiveCallCandidate},
         client::AnalystToolResult,
@@ -1770,8 +1774,9 @@ mod tests {
         output.proactive_call = Some(ProactiveCallCandidate {
             text: "Box this lap.".into(),
             lang: "en".into(),
-            urgency: "high".into(),
-            expires: "pit_entry_this_lap".into(),
+            priority: CallPriority::Urgent,
+            deadline: CallDeadline::PitEntryThisLap,
+            invalidate_when: vec![],
         });
         let value = serde_json::to_value(&output).unwrap();
         // OpenAI's form, whose nullable objects keep their properties in place

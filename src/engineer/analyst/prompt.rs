@@ -103,14 +103,16 @@ Aim for about 200 words of brief text in all; 250 words is the hard limit. It ho
 triggers, never live figures that go stale within laps (fuel left, gaps, laps left): the answer \
 model reads those live.
 
-proactive_call: null unless a change needs the pilot to act or know now, and neither \
-SPOTTER_CALLS nor LAST_PROACTIVE_CALL already said it. When earned:
-- text: what the engineer says on the radio, in the pilot's language (pilot_lang), terse, saying \
-what the change means for us. Plain spoken words on one line: no markdown, no symbols such as / * \
-#, no abbreviations. Figures only exactly as the digest or a tool result gives them.
+proactive_call: null unless PROACTIVE_CALL_ALLOWED is yes and one of these holds:
+- a sudden or unaccounted-for change needs the pilot to act or know now (a full course yellow's cheap stop, rain the plan didn't expect, damage, a flat, overheating, a penalty, a botched stop);
+- the preferred strategy changed and calls for action soon (box or stay out this lap, our next stop moved, an override after the pilot's remark, a contingency of the brief that came true);
+- approaching_stop: one short heads-up a stint, with the target lap and the service.
+Stay silent for a track-limit warning, a routine confirmation, a rival's stop that doesn't change our plan, and anything SPOTTER_CALLS or LAST_PROACTIVE_CALL already said: add what the change means for us, never repeat the spotter. When earned:
+- text: what the engineer says on the radio, in the pilot's language (pilot_lang), 40 words at most. Plain spoken words on one line: no markdown, no symbols such as / * #, no abbreviations. Figures only exactly as the digest or a tool result gives them.
 - lang: pilot_lang.
-- urgency: immediate if the pilot must act this lap, else normal.
-- expires: when the call is no longer worth saying, e.g. pit_entry_this_lap or end_of_lap.";
+- priority: urgent if the pilot must act this lap, said at once wherever the car is; else normal, said on the next straight long enough for it.
+- deadline: when it's no longer worth saying: pit_entry_this_lap, end_of_lap, after_laps:N or after_seconds:N (5 to 180).
+- invalidate_when: the brief's tags that would make it wrong, or an empty list.";
 
 /// The analyst's system prompt
 pub fn analyst_system_prompt() -> &'static str {
@@ -298,6 +300,13 @@ mod tests {
             "finish_status",
             "laps_behind_leader",
             "positive when the car is ahead of us",
+            "PROACTIVE_CALL_ALLOWED",
+            "approaching_stop",
+            "track-limit warning",
+            "priority: urgent",
+            "pit_entry_this_lap",
+            "after_seconds:N",
+            "40 words",
         ] {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }

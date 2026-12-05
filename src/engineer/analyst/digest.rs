@@ -114,6 +114,8 @@ pub struct WakeContext {
     /// lists the latest `MAX_RECENT`.
     pub spotter_calls: Vec<SpotterNote>,
     pub last_proactive_call: Option<LastProactiveCall>,
+    /// Whether this wake may propose a proactive call: not for the race's first brief alone
+    pub allow_proactive_call: bool,
 }
 
 /// The digest for `input` and `wake`, listing the `max_rivals` rivals nearest to us in the class
@@ -179,6 +181,8 @@ pub fn build_digest(input: &DigestInput, wake: &WakeContext, max_rivals: usize) 
             )
         });
     let _ = writeln!(out, "LAST_PROACTIVE_CALL: {last_call}");
+    let allowed = if wake.allow_proactive_call { "yes" } else { "no" };
+    let _ = writeln!(out, "PROACTIVE_CALL_ALLOWED: {allowed}");
     out.push_str(END_MARKER);
     out
 }
@@ -377,6 +381,7 @@ mod tests {
                 status: "played",
                 text: "Stay out, the engine likes one stop.".into(),
             }),
+            allow_proactive_call: true,
         }
     }
 
@@ -659,8 +664,24 @@ mod tests {
             "PILOT_REMARKS:\n- L20 at 1700s: front left feels dead",
             "SPOTTER_CALLS:\n- 12s ago: full course yellow",
             "LAST_PROACTIVE_CALL: L18 played: Stay out, the engine likes one stop.",
+            "PROACTIVE_CALL_ALLOWED: yes",
         ] {
             assert!(out.contains(expected), "{expected:?} missing: {out}");
+        }
+    }
+
+    #[test]
+    fn digest_says_whether_a_proactive_call_is_allowed_and_how_the_last_one_went() {
+        let mut wake = sample_wake();
+        wake.allow_proactive_call = false;
+        for status in ["pending", "played", "dropped"] {
+            wake.last_proactive_call.as_mut().unwrap().status = status;
+            let out = build_digest(&sample_digest_input(), &wake, 10);
+            assert!(out.contains("PROACTIVE_CALL_ALLOWED: no"), "{out}");
+            assert!(
+                out.contains(&format!("LAST_PROACTIVE_CALL: L18 {status}: Stay out")),
+                "{out}"
+            );
         }
     }
 

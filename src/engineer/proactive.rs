@@ -4,7 +4,7 @@
 //! Pure rules and types: nothing here waits, reads the database or talks to the model.
 
 use super::{
-    analyst::brief::{BriefCheckState, BriefValidationError, InvalidateTag, UNSPOKEN},
+    analyst::brief::{BriefCheckState, BriefValidationError, InvalidateTag},
     strategy::{
         LeadDelta, Move,
         search::{StopForecast, StrategySnapshot},
@@ -17,6 +17,10 @@ use std::fmt;
 
 /// Most words a proactive call may take, so it stays terse and fits on a straight
 pub const MAX_CALL_WORDS: usize = 40;
+
+/// Characters a proactive call may not contain besides control characters: it's spoken as is,
+/// so no markdown or symbols
+const UNSPOKEN: [char; 4] = ['*', '#', '`', '/'];
 
 /// The oldest a proactive call may get before it's dropped unsaid, in session or wall-clock
 /// seconds
@@ -268,7 +272,7 @@ pub enum FlipKind {
 /// must hold across re-roots.
 pub struct StrategyFlipTracker {
     thresholds: ProactiveThresholds,
-    /// The call the brief covers: nothing flips until there is one
+    /// The call the brief covers: until there's one, the first leading call seen
     committed_move: Option<String>,
     /// Its projected next stop: compound (lower case) and lap
     committed_follows: Option<(String, u32)>,
@@ -325,7 +329,8 @@ impl StrategyFlipTracker {
     }
 
     /// The flip `snap` shows against the committed plan, once it has held; each is reported once
-    /// until the next commit. `current_lap`: our car's lap.
+    /// until the next commit. With nothing committed yet, `snap`'s plan is committed instead.
+    /// `current_lap`: our car's lap.
     pub fn observe(&mut self, current_lap: u32, snap: &StrategySnapshot) -> Option<FlipKind> {
         let top = snap.plans.first()?;
         let call = call_text(&top.r#move);
@@ -346,7 +351,11 @@ impl StrategyFlipTracker {
                 })
             }
         }
-        let committed = self.committed_move.as_ref()?;
+        // The first plans seen are the baseline the race's first brief covers
+        let Some(committed) = &self.committed_move else {
+            self.commit(Some(call), top.follows.as_ref());
+            return None;
+        };
         let t = &self.thresholds;
 
         // A different call this lap
@@ -660,11 +669,16 @@ mod tests {
     #[test]
     fn tracker_track1_converges_within_one_root_for_box_now_and_stay_out_cancel() {
         let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
-        // Nothing flips before the brief commits to a call
+        // The first plans seen are committed: they don't flip from anything
         assert_eq!(
             tracker.observe(10, &snap(90.0, 512, plan(wets(), 3, CLEAR, None))),
             None
         );
+        assert_eq!(
+            tracker.observe(10, &snap(90.0, 576, plan(wets(), 3, CLEAR, None))),
+            None
+        );
+        assert!(tracker.observe(10, &snap(95.0, 64, plan(Move::StayOut, 2, CLEAR, None))).is_some());
 
         tracker.commit(Some(call_text(&Move::StayOut)), None);
         // 64, 128, 192: too few races; 256 after 4 snapshots in a row: fires, once
