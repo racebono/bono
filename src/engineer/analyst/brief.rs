@@ -17,7 +17,7 @@ const MAX_BRIEF_WORDS: usize = 250;
 
 /// Characters a proactive call may not contain besides control characters: it's spoken as is,
 /// so no markdown or symbols
-const UNSPOKEN: [char; 4] = ['*', '#', '`', '/'];
+pub(crate) const UNSPOKEN: [char; 4] = ['*', '#', '`', '/'];
 
 /// How the brief stands towards the strategy engine's ranking
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +185,8 @@ pub enum BriefValidationError {
     EmptyProactiveCall,
     /// The proactive call contains this character, which can't be spoken
     UnspokenCharacter(char),
+    /// The proactive call takes this many words, more than `proactive::MAX_CALL_WORDS`
+    ProactiveCallTooLong(usize),
 }
 
 impl fmt::Display for BriefValidationError {
@@ -204,6 +206,11 @@ impl fmt::Display for BriefValidationError {
                     "the proactive call contains {c:?}, which can't be spoken"
                 )
             }
+            Self::ProactiveCallTooLong(words) => write!(
+                f,
+                "the proactive call takes {words} words, more than {}",
+                crate::engineer::proactive::MAX_CALL_WORDS
+            ),
         }
     }
 }

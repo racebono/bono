@@ -18,6 +18,7 @@
 
 use super::*;
 use crate::engineer::{
+    proactive::ProactiveThresholds,
     strategy::{
         Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, RivalPit, WakeEvent,
         calibration::{
@@ -37,10 +38,6 @@ use crate::engineer::{
 
 /// Our worst mechanical damage (0–1) wakes the engine each time it rises past another step of this
 const DAMAGE_STEP: f64 = 0.1;
-/// A weather change wakes the engine when it was at least this unlikely (0–1) on both surprise
-/// scores: the pilot's rule for a weather call (`ENGINEER_V2_WEATHER.md`, "Surprise"). A guess
-/// until the proactive calls settle theirs
-const SURPRISE_SCORE: f64 = 0.9;
 /// A tyre's life rising by more than this (%) over two laps is a new set
 const NEW_SET_PCT: f64 = 1.0;
 /// A car in the pit lane below this speed (m/s) is stopped in its box. Its first and last rows
@@ -369,9 +366,10 @@ impl Followed {
     ) -> rusqlite::Result<Signals> {
         let weather = lock(&shared.weather);
         let weather = weather.as_ref();
-        let surprise = weather.and_then(|w| w.surprise.as_ref()).filter(|s| {
-            s.forecast >= SURPRISE_SCORE && s.plan.is_some_and(|plan| plan >= SURPRISE_SCORE)
-        });
+        // The proactive calls' rule for a weather call (`ENGINEER_V2_PROACTIVE.md`, section 1)
+        let thresholds = ProactiveThresholds::default();
+        let surprise = (weather.and_then(|w| w.surprise.as_ref()))
+            .filter(|s| thresholds.weather_is_surprising(s));
         Ok(Signals {
             our_lap: (stream.cars.get(&us))
                 .and_then(|car| car.finished.last())
