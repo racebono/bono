@@ -26,9 +26,10 @@ pub(crate) struct LapTruth {
     pub wear_pct: Option<f64>,
     /// The most-worn tyre's life left (%) as the lap started
     pub life_start_pct: Option<f64>,
-    /// A new set went on at the stop ending the lap before (or, with the box before the line, at
-    /// the one ending this lap): a tyre's life rose from the previous lap's start to this one's end
-    pub new_set: bool,
+    /// The tyres changed at the stop ending the lap before (or, with the box before the line, at
+    /// the one ending this lap): how many wheels' life rose from the previous lap's start to this
+    /// one's end, 0 to 4
+    pub wheels_changed: u8,
 }
 
 /// One race as the strategy engine would have been fed it, at its end
@@ -133,23 +134,26 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
                 fuel_used_l: r.f("fuel_used_l"),
                 wear_pct: r.f("wear_pct"),
                 life_start_pct: r.f("life_start_pct"),
-                new_set: false,
+                wheels_changed: 0,
             },
         );
     }
     for r in rows(
         &conn,
-        // `NEW_SET` for every car: `o` is the out lap when the set went on at `i`'s end (and the
-        // in lap too when it went on before the line, as at Imola)
-        "SELECT DISTINCT o.vehicle_id, o.lap FROM lap_wheel_stats o JOIN lap_wheel_stats i \
+        // `NEW_SET` for every car, by wheel: `o` is the out lap when the tyres went on at `i`'s end
+        // (and the in lap too when they went on before the line, as at Imola). A stop can change
+        // two tyres rather than four
+        "SELECT o.vehicle_id, o.lap, COUNT(DISTINCT o.wheel) AS wheels \
+         FROM lap_wheel_stats o JOIN lap_wheel_stats i \
          ON i.vehicle_id = o.vehicle_id AND i.wheel = o.wheel AND i.lap = o.lap - 1 \
-         WHERE o.life_end_pct > i.life_start_pct + ?1",
+         WHERE o.life_end_pct > i.life_start_pct + ?1 GROUP BY o.vehicle_id, o.lap",
         [NEW_SET_PCT],
     )? {
-        if let (Some(vehicle), Some(lap)) = (r.i("vehicle_id"), r.i("lap"))
+        if let (Some(vehicle), Some(lap), Some(wheels)) =
+            (r.i("vehicle_id"), r.i("lap"), r.i("wheels"))
             && let Some(t) = truth.get_mut(&(vehicle, lap))
         {
-            t.new_set = true;
+            t.wheels_changed = wheels.clamp(0, 4) as u8;
         }
     }
 

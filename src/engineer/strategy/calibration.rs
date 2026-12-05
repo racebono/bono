@@ -273,10 +273,10 @@ pub struct PitCosts {
     /// One stop's spread of it
     pub refuel_rate_sd_l_per_s: f64,
     pub energy_rate_pct_per_s: f64,
-    /// All four tyres, and one stop's spread of it
+    /// All four tyres, and one stop's spread of it: the class's, a fuel or an energy car's
     pub tyre_change_s: f64,
     pub tyre_change_sd_s: f64,
-    /// Tyres fitted once refuelling ends, else during it
+    /// Tyres fitted once refuelling (or recharging) ends, else during it
     pub tyres_after_fuel: bool,
     pub repair_s_per_severity: f64,
     /// The rules' shortest stop (`pit_min_duration_*`), when the session has one
@@ -336,15 +336,25 @@ impl LapPool {
     /// class's. Each is the normal posterior mean, with one stop weighed as much as the prior, so
     /// the prior counts as one more stop. (The shipped refuel and tyre spreads come from one stop;
     /// the lane loss's is wider than one stop's, but a single bad reading shouldn't outweigh the
-    /// prior.) Whether tyres go on after refuelling, and the repair time, stay the prior's
+    /// prior.) Whether tyres go on after refuelling, and the repair time, stay the prior's. The
+    /// tyre time and order are the fuel cars' or, when the class `uses_energy`, the energy cars'
     pub fn estimate_pit_costs(
         &self,
         track: &str,
         class: &str,
+        uses_energy: bool,
         min_stop_s: Option<f64>,
         priors: &ShippedPriors,
     ) -> PitCosts {
         let p = &priors.pit;
+        let (tyre_change_s, tyre_change_sd_s, tyres_after_fuel) = match uses_energy {
+            true => (
+                p.energy_tyre_change_s,
+                p.energy_tyre_change_sd_s,
+                p.energy_tyres_after_fill,
+            ),
+            false => (p.tyre_change_s, p.tyre_change_sd_s, p.tyres_after_fuel),
+        };
         // No spread is shipped for the recharge rate: it's taken as the refuel rate's, relative
         let energy_sd = p.energy_rate_pct_per_s * p.refuel_rate_sd_l_per_s / p.refuel_rate_l_per_s;
         let stops = || {
@@ -393,7 +403,7 @@ impl LapPool {
         // then the tyres'. A stop that added nothing was all tyres
         let tyres: Vec<f64> = read
             .iter()
-            .filter(|&&(_, _, changed)| changed && p.tyres_after_fuel)
+            .filter(|&&(_, _, changed)| changed && tyres_after_fuel)
             .filter_map(|&(stop, stationary, _)| {
                 let fill_time = match (stop.energy_added_pct, stop.fuel_added_l) {
                     (Some(energy), _) if energy > 0.0 => energy / energy_rate,
@@ -413,14 +423,9 @@ impl LapPool {
             refuel_rate_l_per_s: refuel_rate,
             refuel_rate_sd_l_per_s: p.refuel_rate_sd_l_per_s,
             energy_rate_pct_per_s: energy_rate,
-            tyre_change_s: shrink(
-                p.tyre_change_s,
-                p.tyre_change_sd_s,
-                &tyres,
-                p.tyre_change_sd_s,
-            ),
-            tyre_change_sd_s: p.tyre_change_sd_s,
-            tyres_after_fuel: p.tyres_after_fuel,
+            tyre_change_s: shrink(tyre_change_s, tyre_change_sd_s, &tyres, tyre_change_sd_s),
+            tyre_change_sd_s,
+            tyres_after_fuel,
             repair_s_per_severity: p.repair_s_per_severity,
             min_stop_s,
         }
@@ -1510,11 +1515,12 @@ impl LapPool {
         priors: &ShippedPriors,
         rng: &mut impl rand::Rng,
     ) -> FittedCalibration {
-        let pit_costs = self.estimate_pit_costs(&ctx.track, &ctx.class, ctx.min_stop_s, priors);
         let uses_energy = self
             .batches()
             .flat_map(|batch| batch.laps.values())
             .any(|row| row.class == ctx.class && row.energy_start_pct.is_some_and(|e| e > 0.0));
+        let pit_costs =
+            self.estimate_pit_costs(&ctx.track, &ctx.class, uses_energy, ctx.min_stop_s, priors);
         let us = ctx.cars.iter().find(|car| car.is_player);
         let our_vehicle_id = us.map(|car| car.vehicle_id).or_else(|| {
             self.weekend
@@ -3240,7 +3246,9 @@ mod tests {
                 "lane_loss_s": 30.0, "lane_loss_sd_s": 10.0,
                 "refuel_rate_l_per_s": 1.85, "refuel_rate_sd_l_per_s": 0.3,
                 "energy_rate_pct_per_s": 2.5, "tyre_change_s": 15.0, "tyre_change_sd_s": 5.0,
-                "tyres_after_fuel": true, "repair_s_per_severity": 5.0,
+                "tyres_after_fuel": true, "energy_tyre_change_s": 15.0,
+                "energy_tyre_change_sd_s": 5.0, "energy_tyres_after_fill": true,
+                "repair_s_per_severity": 5.0,
             });
             v["passing"] = serde_json::json!({
                 "intercept": -3.0, "intercept_sd": 1.5, "per_pace_delta_s": 2.0,
@@ -3251,7 +3259,7 @@ mod tests {
     }
 
     fn shipped_costs() -> PitCosts {
-        LapPool::new().estimate_pit_costs("Imola", "LMP2", None, fixture_priors())
+        LapPool::new().estimate_pit_costs("Imola", "LMP2", false, None, fixture_priors())
     }
 
     fn state(states: &[RivalStartingState], vehicle: i64) -> &RivalStartingState {
@@ -3398,11 +3406,26 @@ mod tests {
     }
 
     #[test]
+    fn an_energy_class_takes_the_energy_cars_tyre_time_and_order() {
+        let priors = ShippedPriors::shipped();
+        let p = &priors.pit;
+        let costs =
+            |energy| LapPool::new().estimate_pit_costs("Imola", "Hyper", energy, None, priors);
+        let (fuel, energy) = (costs(false), costs(true));
+        assert_eq!(fuel.tyre_change_s, p.tyre_change_s);
+        assert_eq!(fuel.tyre_change_sd_s, p.tyre_change_sd_s);
+        assert_eq!(fuel.tyres_after_fuel, p.tyres_after_fuel);
+        assert_eq!(energy.tyre_change_s, p.energy_tyre_change_s);
+        assert_eq!(energy.tyre_change_sd_s, p.energy_tyre_change_sd_s);
+        assert_eq!(energy.tyres_after_fuel, p.energy_tyres_after_fill);
+    }
+
+    #[test]
     fn empty_pool_and_garage_retired_energy_rival_handle_gracefully() {
         // Review Focus #2: an empty pool gives the shipped pit costs and no rivals
         let pool = LapPool::new();
         let priors = ShippedPriors::shipped();
-        let costs = pool.estimate_pit_costs("Unknown", "LMP2", Some(25.0), priors);
+        let costs = pool.estimate_pit_costs("Unknown", "LMP2", false, Some(25.0), priors);
         assert!(costs.lane_loss_s > 0.0 && costs.refuel_rate_l_per_s > 0.0);
         assert_eq!(costs.lane_loss_s, priors.pit.lane_loss_s);
         assert_eq!(costs.refuel_rate_l_per_s, priors.pit.refuel_rate_l_per_s);
@@ -3501,7 +3524,7 @@ mod tests {
         our_stop(70, 37.5, false, "Spa");
         pool.push_stop(stop(2, 30, 30.0, "Medium", "Medium"));
 
-        let costs = pool.estimate_pit_costs("Imola", "LMP2", None, priors);
+        let costs = pool.estimate_pit_costs("Imola", "LMP2", false, None, priors);
         // The prior's spread is one stop's, so it counts as one: (1.85 + 3 × 2.0) / 4
         assert!((costs.refuel_rate_l_per_s - 1.9625).abs() < 1e-9);
         // 125 + 83 + stationary - 2 × 94 - stationary = 20 s at all three Imola stops, each
@@ -3519,7 +3542,7 @@ mod tests {
             ..stop(1, 10, 12.0, "Medium", "Medium")
         });
         let tyres = pool
-            .estimate_pit_costs("Imola", "LMP2", None, priors)
+            .estimate_pit_costs("Imola", "LMP2", false, None, priors)
             .tyre_change_s;
         assert!((tyres - 13.5).abs() < 1e-9, "tyres {tyres}");
     }
@@ -3529,7 +3552,7 @@ mod tests {
         let priors = fixture_priors();
         let prior = priors.pit.lane_loss_s;
         let lane = |pool: &LapPool| {
-            pool.estimate_pit_costs("Imola", "LMP2", None, priors)
+            pool.estimate_pit_costs("Imola", "LMP2", false, None, priors)
                 .lane_loss_s
         };
 
@@ -3587,7 +3610,7 @@ mod tests {
         push_laps(&mut pool, 3, 1..=33);
         pool.push_stop(stop(3, 29, 40.0, "Medium", "Medium"));
         let cars = [us(), car(3, 33)];
-        let held = LapPool::new().estimate_pit_costs("Imola", "LMP2", Some(40.0), priors);
+        let held = LapPool::new().estimate_pit_costs("Imola", "LMP2", false, Some(40.0), priors);
         let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &held, &cars);
         let r = state(&states, 3);
         assert_eq!(r.tyres.p_changed, 0.5);
@@ -3605,7 +3628,7 @@ mod tests {
             ..stop(1, 10, 40.0, "Medium", "Medium")
         });
         let rate = |min| {
-            pool.estimate_pit_costs("Imola", "LMP2", min, priors)
+            pool.estimate_pit_costs("Imola", "LMP2", false, min, priors)
                 .refuel_rate_l_per_s
         };
         assert_eq!(rate(Some(40.0)), priors.pit.refuel_rate_l_per_s);
@@ -3703,7 +3726,7 @@ mod tests {
             ..us()
         };
         let priors = ShippedPriors::shipped();
-        let costs = pool.estimate_pit_costs("Imola", "LMP2", Some(f64::NAN), priors);
+        let costs = pool.estimate_pit_costs("Imola", "LMP2", false, Some(f64::NAN), priors);
         assert!(costs.lane_loss_s.is_finite() && costs.refuel_rate_l_per_s.is_finite());
         assert!(costs.tyre_change_s.is_finite() && costs.min_stop_s.is_none());
 

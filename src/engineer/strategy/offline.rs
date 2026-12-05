@@ -125,7 +125,15 @@ fn races() -> &'static [Race] {
         let started = std::time::Instant::now();
         let races: Vec<Race> = SOURCES
             .iter()
-            .map(|src| Race::new(src, replay(Path::new(src.path)).unwrap()))
+            .map(|src| {
+                let race = Race::new(src, replay(Path::new(src.path)).unwrap());
+                println!(
+                    "  replayed {} at {:.0} s",
+                    src.name,
+                    started.elapsed().as_secs_f64()
+                );
+                race
+            })
             .collect();
         println!(
             "replayed {} races in {:.0} s",
@@ -340,17 +348,29 @@ impl Race {
         self.laps.get(&v)?.get(&lap)?.front_compound.clone()
     }
 
-    /// Whether a stop changed tyres: the recording's tyre life rising (offline), else a compound
-    /// change, else taken as changed (online, where wear is hidden)
-    fn changed_tyres(&self, stop: &PitStopRecord) -> bool {
-        let new_set = self
+    /// How many tyres a stop changed: the wheels whose recorded life rose (every offline car, and
+    /// ours online), else all four on a compound change, else all four on an online rival (its
+    /// wear hidden, taken as changed)
+    fn wheels_changed(&self, stop: &PitStopRecord) -> u8 {
+        let seen = self
             .truth(stop.vehicle_id, stop.lap + 1)
-            .is_some_and(|t| t.new_set);
+            .map_or(0, |t| t.wheels_changed);
         let compound = match (&stop.compound_before, &stop.compound_after) {
             (Some(a), Some(b)) => a.name != b.name,
             _ => false,
         };
-        new_set || compound || self.src.online
+        let hidden = self.src.online && !stop.is_player;
+        if seen > 0 {
+            seen
+        } else if compound || hidden {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn changed_tyres(&self, stop: &PitStopRecord) -> bool {
+        self.wheels_changed(stop) > 0
     }
 
     /// Laps on a car's set by the end of `lap`
@@ -972,82 +992,85 @@ fn measure_duels(races: &[&Race]) -> (Option<f64>, Option<f64>, usize) {
 
 // --------------------------------------------------------------------------- wear
 
-/// The least spread of the cars' own log wear at a knot for it to count: where every car wears at
-/// one rate, it's the AI's scripted rate, not its tyres
-const MIN_WEAR_SPREAD: f64 = 0.02;
+/// The least of our own clean laps nearest a knot for its wear to be taken as measured
+const MIN_WEAR_LAPS: usize = 10;
 
-/// The class's most-worn tyre's log wear per lap at the knots, from every car's recorded wear on
-/// clean green laps (offline AI cars show it; online, only ours): the median at each knot the
-/// laps fall nearest, spread by the cars' own medians and wide enough to hold our own online
+/// Our most-worn tyre's log wear per lap at the knots, from our own recorded wear on clean green
+/// laps online. The wear curve is drawn for our car alone (a rival's wear is hidden online), and
+/// the offline AI cars wear at a scripted rate several times ours at multiplier 1, so theirs is
+/// left out. A knot with at least [`MIN_WEAR_LAPS`] of our laps nearest it takes their median, its
+/// spread the larger of theirs (1.4826 × MAD) and the class's earlier one: one car on one track
+/// says little of other tracks and cars. Other knots keep their earlier values
 fn fit_wear(races: &[&Race], fit: &mut ClassFit) {
-    // (curve, knot) → car → log wears
-    let mut by: BTreeMap<(usize, usize), BTreeMap<(usize, i64), Vec<f64>>> = BTreeMap::new();
-    for (ri, race) in races.iter().enumerate() {
-        for (&v, laps) in &race.laps {
-            for row in laps.values() {
-                let (Some(compound), Some(wetness), Some(wear)) = (
-                    &row.front_compound,
-                    row.wetness_avg_pct,
-                    race.truth(v, row.lap).and_then(|t| t.wear_pct),
-                ) else {
-                    continue;
-                };
-                if !(clean_pace(row) && row.lap > 1 && wear > 0.0) {
-                    continue;
-                }
-                let multiplier = row.tyre_wear_multiplier.unwrap_or(1.0).max(0.01);
-                let w = wetness / 100.0;
-                let knot = (0..6)
-                    .min_by(|&a, &b| (STEPS[a] - w).abs().total_cmp(&(STEPS[b] - w).abs()))
-                    .unwrap();
-                by.entry((usize::from(compound.wet), knot))
-                    .or_default()
-                    .entry((ri, v))
-                    .or_default()
-                    .push((wear / multiplier).ln());
+    let mut by: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+    for race in races.iter().filter(|r| r.src.online) {
+        for row in race.laps.values().flat_map(BTreeMap::values) {
+            let wear = race.truth(row.vehicle_id, row.lap).and_then(|t| t.wear_pct);
+            let (Some(compound), Some(wetness), Some(wear)) =
+                (&row.front_compound, row.wetness_avg_pct, wear)
+            else {
+                continue;
+            };
+            if !(row.is_player && clean_pace(row) && row.lap > 1 && wear > 0.0) {
+                continue;
             }
+            let multiplier = row.tyre_wear_multiplier.unwrap_or(1.0).max(0.01);
+            by.entry((usize::from(compound.wet), knot_of(wetness)))
+                .or_default()
+                .push((wear / multiplier).ln());
         }
     }
-    for ((curve, knot), cars) in by {
-        let laps: usize = cars.values().map(Vec::len).sum();
-        let mut all: Vec<f64> = cars.values().flatten().copied().collect();
-        let car_medians: Vec<f64> = cars
-            .values()
-            .filter(|w| w.len() >= 3)
-            .filter_map(|w| median(&mut w.clone()))
-            .collect();
-        let note = format!(
-            "{} wear {} knot {}: {} laps, {} cars",
+    for ((curve, knot), mut wears) in by {
+        let Some(mid) = median(&mut wears) else {
+            continue;
+        };
+        let spread = robust_sd(&wears);
+        let earlier = earlier_class_sd(races[0].key, "wear", curve, knot);
+        let taken = wears.len() >= MIN_WEAR_LAPS;
+        let sd = spread.max(earlier);
+        fit.notes.push(format!(
+            "{} wear {} knot {knot}: {} of our laps, median {:.3} %/lap (log {mid:.3}), laps' spread {spread:.3}, earlier sd {earlier}; {}",
             races[0].key,
             ["dry", "wet"][curve],
-            knot,
-            laps,
-            car_medians.len()
-        );
-        fit.notes.push(note);
-        if laps < 30 || car_medians.len() < 3 {
-            continue;
-        }
-        let spread = mean_sd(&car_medians).sd;
-        let mean = median(&mut all).unwrap();
-        // Our own car online, where it ran the knot: the AI wears its tyres harder than we did, so
-        // the spread holds ours too
-        let ours = cars
-            .iter()
-            .filter(|((ri, v), w)| races[*ri].src.online && *v == races[*ri].r.us && w.len() >= 3)
-            .find_map(|(_, w)| median(&mut w.clone()));
-        let from_ours = ours.map_or(0.0, |o| (o - mean).abs());
-        fit.notes.push(format!(
-            "    median {mean:.3} (cars' spread {spread:.3}); ours online {ours:?}"
+            wears.len(),
+            mid.exp(),
+            if taken {
+                format!(
+                    "taken, sd {sd:.3}: p90 {:.2} %/lap, p99 {:.2} %/lap",
+                    (mid + Z90 * sd).exp(),
+                    (mid + Z99 * sd).exp()
+                )
+            } else {
+                "too few laps: kept as before".to_owned()
+            }
         ));
-        if spread < MIN_WEAR_SPREAD {
-            continue;
+        if taken {
+            fit.wear[curve][knot] = Some(Estimate { mean: mid, sd });
         }
-        fit.wear[curve][knot] = Some(Estimate {
-            mean,
-            sd: (1.5 * spread).max(0.15).max(from_ours),
-        });
     }
+}
+
+/// The normal's 90th and 99th percentiles, in sds
+const Z90: f64 = 1.2816;
+const Z99: f64 = 2.3263;
+
+/// The robust spread of `values`: 1.4826 × their median absolute deviation
+fn robust_sd(values: &[f64]) -> f64 {
+    let mut v = values.to_vec();
+    let Some(mid) = median(&mut v) else {
+        return f64::NAN;
+    };
+    let mut dev: Vec<f64> = v.iter().map(|x| (x - mid).abs()).collect();
+    1.4826 * median(&mut dev).unwrap_or(f64::NAN)
+}
+
+/// A class's earlier spread at a knot (the generic one's for a class the file doesn't name)
+fn earlier_class_sd(key: &str, kind: &str, curve: usize, k: usize) -> f64 {
+    let v: Value = serde_json::from_str(include_str!("shipped_priors.json")).unwrap();
+    let class = v["classes"].get(key).unwrap_or(&v["generic"]);
+    class[kind][["dry_slick", "wet"][curve]]["sd"][k]
+        .as_f64()
+        .unwrap_or(0.0)
 }
 
 // --------------------------------------------------------------------------- pit costs
@@ -1057,24 +1080,43 @@ fn fit_wear(races: &[&Race], fit: &mut ClassFit) {
 struct PitFit {
     refuel_rate: Option<Estimate>,
     energy_rate: Option<Estimate>,
+    /// Four tyres, and whether they go on after the fill: at a fuel car's stop, at an energy car's
     tyre_change_s: Option<Estimate>,
     tyres_after_fuel: Option<bool>,
+    energy_tyre_change_s: Option<Estimate>,
+    energy_tyres_after_fill: Option<bool>,
     lane_loss_s: Option<f64>,
-    repaired_stops: usize,
+    /// Stops that repaired bodywork: offline, online
+    repaired_stops: (usize, usize),
     notes: Vec<String>,
 }
 
 /// One stop's work and time
 struct StopWork {
+    /// Which stop, for the notes: race, car, in lap
+    at: (&'static str, i64, i64),
     stationary_s: f64,
     /// Fuel (L) or energy (%) added
     added: f64,
-    changed: bool,
+    /// Tyres changed, 0 to 4
+    wheels: u8,
 }
 
-/// The fill rate and tyre time that best fit `stops` under each way of fitting tyres (after the
-/// fill, or during it), with no time of its own besides: as the engine costs a stop. A grid over
-/// both, least squares
+impl StopWork {
+    /// The stop's time as the engine costs it (`simulator::stop_time_s`), at a fill rate and a
+    /// four-tyre time, with tyres fitted after the fill or during it. A stop changing two tyres
+    /// takes half the four-tyre time
+    fn model_s(&self, rate: f64, tyres: f64, after: bool) -> f64 {
+        let fill = self.added / rate;
+        let tyre = tyres * f64::from(self.wheels) / 4.0;
+        if after { fill + tyre } else { fill.max(tyre) }
+    }
+}
+
+/// The fill rate and four-tyre time that best fit `stops` under each way of fitting tyres (after
+/// the fill, or during it), with no time of its own besides: as the engine costs a stop. A grid
+/// over both, by the least summed absolute error, so a stop held far longer than its work doesn't
+/// pull the fit. Also the mean absolute error
 fn fit_stop_shape(stops: &[StopWork]) -> Option<(f64, f64, bool, f64)> {
     if stops.len() < 5 {
         return None;
@@ -1085,111 +1127,133 @@ fn fit_stop_shape(stops: &[StopWork]) -> Option<(f64, f64, bool, f64)> {
             let rate = r as f64 * 0.025;
             for t in 0..=120 {
                 let tyres = t as f64 * 0.5;
-                let sse: f64 = stops
+                let error: f64 = stops
                     .iter()
-                    .map(|s| {
-                        let fuel = s.added / rate;
-                        let tyre = if s.changed { tyres } else { 0.0 };
-                        let model = if after { fuel + tyre } else { fuel.max(tyre) };
-                        (s.stationary_s - model).powi(2)
-                    })
+                    .map(|s| (s.stationary_s - s.model_s(rate, tyres, after)).abs())
                     .sum();
-                if best.is_none_or(|b| sse < b.3) {
-                    best = Some((rate, tyres, after, sse));
+                if best.is_none_or(|b| error < b.3) {
+                    best = Some((rate, tyres, after, error));
                 }
             }
         }
     }
-    best.map(|(rate, tyres, after, sse)| (rate, tyres, after, (sse / stops.len() as f64).sqrt()))
+    best.map(|(rate, tyres, after, error)| (rate, tyres, after, error / stops.len() as f64))
 }
 
-/// The spreads of a stop's fill rate and tyre time about the fitted shape: the robust spread
-/// (1.4826 × the median absolute deviation) of each stop's own rate, given the tyre time, over
-/// stops that added at least 10 s of fill; and of its own tyre time, given the rate, over stops
-/// that changed tyres
+/// The spreads of a stop's fill rate and four-tyre time about the fitted shape: the robust spread
+/// of each stop's own rate, given the tyre time, over stops that added at least 10 s of fill; and
+/// of its own four-tyre time, given the rate, over stops that changed tyres
 fn stop_spreads(stops: &[StopWork], rate: f64, tyres: f64, after: bool) -> (f64, f64) {
-    let mad = |mut v: Vec<f64>| -> f64 {
-        let Some(mid) = median(&mut v) else {
-            return f64::NAN;
-        };
-        let mut dev: Vec<f64> = v.iter().map(|x| (x - mid).abs()).collect();
-        1.4826 * median(&mut dev).unwrap_or(f64::NAN)
-    };
-    let rates = stops
+    let rates: Vec<f64> = stops
         .iter()
         .filter(|s| s.added / rate >= 10.0)
         .map(|s| {
-            let tyre = if s.changed && after { tyres } else { 0.0 };
+            let tyre = if after {
+                tyres * f64::from(s.wheels) / 4.0
+            } else {
+                0.0
+            };
             s.added / (s.stationary_s - tyre).max(1.0)
         })
         .collect();
-    let tyre_times = stops
+    let tyre_times: Vec<f64> = stops
         .iter()
-        .filter(|s| s.changed)
-        .map(|s| match after {
-            true => s.stationary_s - s.added / rate,
-            false => s.stationary_s,
+        .filter(|s| s.wheels > 0)
+        .map(|s| {
+            let own = match after {
+                true => s.stationary_s - s.added / rate,
+                false => s.stationary_s,
+            };
+            own * 4.0 / f64::from(s.wheels)
         })
         .collect();
-    (mad(rates), mad(tyre_times))
+    (robust_sd(&rates), robust_sd(&tyre_times))
+}
+
+/// Every stop against the fitted shape, for the notes
+fn describe_stops(
+    kind: &str,
+    stops: &[StopWork],
+    shape: Option<(f64, f64, bool, f64)>,
+) -> Vec<String> {
+    let mut by_wheels = [0; 5];
+    for s in stops {
+        by_wheels[usize::from(s.wheels.min(4))] += 1;
+    }
+    let mut notes = vec![format!(
+        "{kind} stops: {} (by tyres changed 0..4: {by_wheels:?})",
+        stops.len()
+    )];
+    let Some((rate, tyres, after, mae)) = shape else {
+        return notes;
+    };
+    notes.push(format!(
+        "{kind} stop shape: {rate:.3} per s, four tyres {tyres:.1} s {}, mean absolute error {mae:.1} s",
+        if after { "after the fill" } else { "during it" }
+    ));
+    let mut sorted: Vec<&StopWork> = stops.iter().collect();
+    sorted.sort_by(|a, b| a.added.total_cmp(&b.added));
+    for s in sorted {
+        let model = s.model_s(rate, tyres, after);
+        notes.push(format!(
+            "    {} car {} lap {}: added {:.1}, {} tyres, stationary {:.1} s, model {:.1} s ({:+.1})",
+            s.at.0,
+            s.at.1,
+            s.at.2,
+            s.added,
+            s.wheels,
+            s.stationary_s,
+            model,
+            s.stationary_s - model
+        ));
+    }
+    notes
 }
 
 fn fit_pit(races: &[&Race]) -> PitFit {
     let mut fit = PitFit::default();
     let mut fuel_stops = Vec::new();
     let mut energy_stops = Vec::new();
-    for race in races.iter().filter(|r| !r.src.online) {
+    for race in races {
         for stop in race.stops.values().flat_map(BTreeMap::values) {
             if stop.repaired == Some(true) {
-                fit.repaired_stops += 1;
+                match race.src.online {
+                    true => fit.repaired_stops.1 += 1,
+                    false => fit.repaired_stops.0 += 1,
+                }
+                continue;
+            }
+            // Online, a rival's fill is hidden: only our own stop shows its work
+            if race.src.online && !stop.is_player {
                 continue;
             }
             let Some(stationary_s) = stop.stationary_s.filter(|s| *s > 0.0) else {
                 continue;
             };
-            let changed = race.changed_tyres(stop);
-            let v = stop.vehicle_id;
+            let work = |added: f64| StopWork {
+                at: (race.src.name, stop.vehicle_id, stop.lap),
+                stationary_s,
+                added,
+                wheels: race.wheels_changed(stop),
+            };
             if race.uses_energy() {
                 if let Some(added) = stop.energy_added_pct.filter(|e| *e >= 0.0) {
-                    energy_stops.push(StopWork {
-                        stationary_s,
-                        added,
-                        changed,
-                    });
+                    energy_stops.push(work(added));
                 }
-            } else if let Some(&added) = race.r.stop_fuel_l.get(&(v, stop.lap))
+            } else if let Some(&added) = race.r.stop_fuel_l.get(&(stop.vehicle_id, stop.lap))
                 && added >= 0.0
             {
-                fuel_stops.push(StopWork {
-                    stationary_s,
-                    added,
-                    changed,
-                });
+                fuel_stops.push(work(added));
             }
         }
     }
-    let describe = |stops: &[StopWork]| {
-        let changed = stops.iter().filter(|s| s.changed).count();
-        let mut idle: Vec<f64> = stops
-            .iter()
-            .filter(|s| s.added < 1.0)
-            .map(|s| s.stationary_s)
-            .collect();
-        format!(
-            "{} stops, {changed} changed tyres, {} added nothing (median {:?} s stationary)",
-            stops.len(),
-            idle.len(),
-            median(&mut idle)
-        )
-    };
-    fit.notes.push(format!("fuel stops: {}", describe(&fuel_stops)));
+    let fuel_shape = fit_stop_shape(&fuel_stops);
+    let energy_shape = fit_stop_shape(&energy_stops);
     fit.notes
-        .push(format!("energy stops: {}", describe(&energy_stops)));
-    if let Some((rate, tyres, after, rmse)) = fit_stop_shape(&fuel_stops) {
-        fit.notes.push(format!(
-            "fuel stop shape: {rate:.3} L/s, tyres {tyres:.1} s {}, rmse {rmse:.1} s",
-            if after { "after the fill" } else { "during it" }
-        ));
+        .extend(describe_stops("fuel", &fuel_stops, fuel_shape));
+    fit.notes
+        .extend(describe_stops("energy", &energy_stops, energy_shape));
+    if let Some((rate, tyres, after, _)) = fuel_shape {
         let (rate_sd, tyres_sd) = stop_spreads(&fuel_stops, rate, tyres, after);
         fit.refuel_rate = Some(Estimate {
             mean: rate,
@@ -1201,15 +1265,17 @@ fn fit_pit(races: &[&Race]) -> PitFit {
         });
         fit.tyres_after_fuel = Some(after);
     }
-    if let Some((rate, tyres, after, rmse)) = fit_stop_shape(&energy_stops) {
-        fit.notes.push(format!(
-            "energy stop shape: {rate:.3} %/s, tyres {tyres:.1} s {}, rmse {rmse:.1} s",
-            if after { "after the fill" } else { "during it" }
-        ));
+    if let Some((rate, tyres, after, _)) = energy_shape {
+        let (rate_sd, tyres_sd) = stop_spreads(&energy_stops, rate, tyres, after);
         fit.energy_rate = Some(Estimate {
             mean: rate,
-            sd: stop_spreads(&energy_stops, rate, tyres, after).0,
+            sd: rate_sd,
         });
+        fit.energy_tyre_change_s = Some(Estimate {
+            mean: tyres,
+            sd: tyres_sd,
+        });
+        fit.energy_tyres_after_fill = Some(after);
     }
     // The engine's own lane-loss reading over every race's stops (offline and online)
     let mut lane = Vec::new();
@@ -1217,6 +1283,7 @@ fn fit_pit(races: &[&Race]) -> PitFit {
         let costs = race.pool(None, None).estimate_pit_costs(
             &race.r.fit.track,
             &race.class,
+            race.uses_energy(),
             None,
             ShippedPriors::shipped(),
         );
@@ -1267,8 +1334,13 @@ fn hidden_fuel_errors(race: &Race) -> FuelErrors {
             continue;
         };
         let pool = race.pool(Some(t), Some(us));
-        let costs =
-            pool.estimate_pit_costs(&race.r.fit.track, &race.class, None, ShippedPriors::shipped());
+        let costs = pool.estimate_pit_costs(
+            &race.r.fit.track,
+            &race.class,
+            race.uses_energy(),
+            None,
+            ShippedPriors::shipped(),
+        );
         let cars = race.cars_at(t, Some(us));
         let states = pool.infer_rival_states(&session, &race.class, Some(our_use), &costs, &cars);
         for state in states.iter().filter(|s| !s.uses_energy) {
@@ -1339,8 +1411,8 @@ struct StopRow {
 
 /// The stop model's rows over a race's racing cars: every lap end before the car's last, its
 /// state there read from the recording (an online car's fuel inferred as the engine would, its
-/// tyres taken as changed at every stop), the look-ahead from the weather as tracked then, and
-/// `cover` from the cars' line crossings
+/// tyres taken as changed at every stop; heavy damage flagged online only), the look-ahead from
+/// the weather as tracked then, and `cover` from the cars' line crossings
 fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
     let cal = race.calibration(None, None, ri as u64);
     let compounds = race.compounds();
@@ -1383,6 +1455,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 let costs = pool.estimate_pit_costs(
                     &race.r.fit.track,
                     &race.class,
+                    race.uses_energy(),
                     None,
                     ShippedPriors::shipped(),
                 );
@@ -1410,7 +1483,10 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 wear_left_pct: None,
                 tire_flat: false,
                 wheel_detached: false,
-                heavy_damage: race.laps[&v].get(&lap).and_then(|r| r.heavy_damage) == Some(true),
+                // Online only: the offline AI drives on with heavy damage and never repairs it, so
+                // its flag says nothing of when a person stops to repair
+                heavy_damage: race.src.online
+                    && race.laps[&v].get(&lap).and_then(|r| r.heavy_damage) == Some(true),
                 damage_residual_s: 0.0,
                 repair_s: 0.0,
                 pit_requested: false,
@@ -1607,6 +1683,10 @@ struct StopModelFit {
     /// Over the stops on wet races: (stops, the look-ahead's compound right, keeping the
     /// compound right)
     compound: (usize, usize, usize),
+    /// What δ rests on: the online scored lap ends, by heavy damage (with, without), as (stops,
+    /// lap ends); and the offline AI's laps run with heavy damage and its stops that repaired
+    online_damage: [(usize, usize); 2],
+    offline_damage: (usize, usize),
     notes: Vec<String>,
 }
 
@@ -1665,9 +1745,10 @@ fn fit_stop_models(races: &[Race]) -> StopModelFit {
             format!("{stops}/{}", with.len())
         };
         notes.push(format!(
-            "    stops / lap ends with a cover: {}; with heavy damage: {}",
+            "    scored stops / lap ends with a cover: {}; with heavy damage: {}, without: {}",
             flagged(|t| matches!(t, StopTerms::Scored { cover: true, .. })),
             flagged(|t| matches!(t, StopTerms::Scored { damage: true, .. })),
+            flagged(|t| matches!(t, StopTerms::Scored { damage: false, .. })),
         ));
     }
     let mut held_out = Vec::new();
@@ -1706,6 +1787,26 @@ fn fit_stop_models(races: &[Race]) -> StopModelFit {
         compound.1 += usize::from(model == actual);
         compound.2 += usize::from(row.current_wet == actual);
     }
+    let online_damage = [true, false].map(|damaged| {
+        let with: Vec<&StopRow> = rows
+            .iter()
+            .filter(|r| races[r.race].src.online)
+            .filter(|r| matches!(r.terms, StopTerms::Scored { damage, .. } if damage == damaged))
+            .collect();
+        (with.iter().filter(|r| r.stopped).count(), with.len())
+    });
+    let offline = || races.iter().filter(|r| !r.src.online);
+    let offline_damage = (
+        offline()
+            .flat_map(|r| r.cars.iter().map(move |v| &r.laps[v]))
+            .flat_map(BTreeMap::values)
+            .filter(|row| row.heavy_damage == Some(true))
+            .count(),
+        offline()
+            .flat_map(|r| r.stops.values().flat_map(BTreeMap::values))
+            .filter(|stop| stop.repaired == Some(true))
+            .count(),
+    );
     StopModelFit {
         theta,
         se,
@@ -1716,6 +1817,8 @@ fn fit_stop_models(races: &[Race]) -> StopModelFit {
         free_se,
         held_out,
         compound,
+        online_damage,
+        offline_damage,
         notes,
     }
 }
@@ -1887,32 +1990,43 @@ fn writes_shipped_priors() {
             "lane_loss_s {lane:.1} s: the median over the races of the engine's own pit-lane loss reading (in and out laps against nearby clean laps, less the time stationary) at Imola; its sd stays the guess of 10 s, for other tracks"
         ));
     }
+    let order = |after: bool| if after { "after the fill" } else { "during it" };
     if let (Some(rate), Some(tyres), Some(after)) =
         (pit.refuel_rate, pit.tyre_change_s, pit.tyres_after_fuel)
     {
         out["pit"]["refuel_rate_l_per_s"] = json!(sig(rate.mean, 3));
         out["pit"]["refuel_rate_sd_l_per_s"] = json!(sig(rate.sd.max(0.05), 2));
         out["pit"]["tyre_change_s"] = json!(sig(tyres.mean, 3));
-        out["pit"]["tyre_change_sd_s"] = json!(sig(tyres.sd, 2));
+        out["pit"]["tyre_change_sd_s"] = json!(sig(tyres.sd.max(1.0), 2));
         out["pit"]["tyres_after_fuel"] = json!(after);
         pit_note.push(format!(
-            "refuel {:.2} L/s, four tyres {:.1} s {}: the least-squares fit of the AI fuel stops' stationary time (true fuel added, tyres changed by the recorded tyre life) to the engine's own stop cost (fill time plus tyre time, or the longer of the two), both tried on a grid; sds the robust spread (1.4826 × MAD) of each stop's own rate and tyre time about the fit",
+            "refuel {:.2} L/s, four tyres {:.1} s {}: the fit of the LMP2 stops' stationary time (the offline AI's and our own online, true fuel added; tyres changed counted by wheel from the recorded tyre life, a two-tyre stop taking half the four-tyre time) to the engine's own stop cost (fill time plus tyre time, or the longer of the two), both tried on a grid by least absolute error, so the few stops held far longer than their work don't pull it ({}); sds the robust spread (1.4826 × MAD) of each stop's own rate and four-tyre time about the fit (tyres at least 1 s)",
             rate.mean,
             tyres.mean,
-            if after { "after the fill" } else { "during it" }
+            order(after),
+            pit.notes.iter().find(|n| n.starts_with("fuel stop shape")).map_or("", String::as_str),
         ));
     }
-    if let Some(rate) = pit.energy_rate {
+    if let (Some(rate), Some(tyres), Some(after)) = (
+        pit.energy_rate,
+        pit.energy_tyre_change_s,
+        pit.energy_tyres_after_fill,
+    ) {
         out["pit"]["energy_rate_pct_per_s"] = json!(sig(rate.mean, 3));
+        out["pit"]["energy_tyre_change_s"] = json!(sig(tyres.mean, 3));
+        out["pit"]["energy_tyre_change_sd_s"] = json!(sig(tyres.sd.max(1.0), 2));
+        out["pit"]["energy_tyres_after_fill"] = json!(after);
         pit_note.push(format!(
-            "energy_rate_pct_per_s {:.2}: the same fit over the energy cars' stops (Hypercar and GT3), by virtual energy added. Their tyres fit better as going on during the fill ({}); the pit prior has one tyre time and order for every class, so it ships LMP2's",
+            "energy_rate_pct_per_s {:.2}, energy cars' four tyres {:.1} s {}: the same fit over the energy cars' stops (Hypercar and GT3), by virtual energy added ({})",
             rate.mean,
+            tyres.mean,
+            order(after),
             pit.notes.iter().find(|n| n.starts_with("energy stop shape")).map_or("", String::as_str),
         ));
     }
     pit_note.push(format!(
-        "repair_s_per_severity stays a guess: {} repairing stops in the recordings",
-        pit.repaired_stops
+        "repair_s_per_severity stays a guess: {} repairing stops offline and {} online, and an online rival's fill is hidden, so a repair's time can't be parted from its fill",
+        pit.repaired_stops.0, pit.repaired_stops.1
     ));
 
     // Passing
@@ -1966,7 +2080,7 @@ fn writes_shipped_priors() {
         println!("{note}");
     }
     println!(
-        "stop model (κ, δ held): theta {:?} se {:?} loro sd {:?}; fuel-only {:?} se {:?}; all free {:?} se {:?}",
+        "stop model (κ held): theta {:?} se {:?} loro sd {:?}; fuel-only {:?} se {:?}; all free {:?} se {:?}",
         stop.theta, stop.se, stop.loro_sd, stop.fuel_only_theta, stop.fuel_only_se, stop.free_theta, stop.free_se
     );
     let mut ll = (0.0, 0.0);
@@ -2009,7 +2123,7 @@ fn writes_shipped_priors() {
     }
     out["stop_model"]["mean"]["use_fuel_only_timing"] = json!(fuel_only);
     let stop_note = format!(
-        "stop_model fitted by maximum posterior on {} lap ends of the racing cars of {} (AI fuel and energy as recorded; the online race's fuel inferred as the engine does, its tyres taken as changed at every stop; post-flag stops, pit-lane starts and retired cars left out), on the simulator's own terms (rival_stop_terms), the prior the earlier one widened {FIT_PRIOR_WIDEN}×. Held-out bar, leave one race out: log-likelihood score-and-react {:.1} vs fuel-only logistic {:.1}, so use_fuel_only_timing = {fuel_only}; compound right at {}/{} stops of the wet races by the look-ahead ({} keeping the compound). kappa held at the earlier prior in every fit: the AI stops in waves its fuel and the weather set, so stopping next to a car that just stopped isn't evidence of covering (left free, kappa fits {:.2} ± {:.2}). delta is fitted: cars flagged with heavy damage (the simulator's flag) ran on far more often than they stopped, and no stop in the recordings repaired damage. sd the larger of the posterior's and the leave-one-race-out spread. Kept as before: {:?}",
+        "stop_model fitted by maximum posterior on {} lap ends of the racing cars of {} (AI fuel and energy as recorded; the online rivals' fuel inferred as the engine does, their tyres taken as changed at every stop; post-flag stops, pit-lane starts and retired cars left out), on the simulator's own terms (rival_stop_terms), the prior the earlier one widened {FIT_PRIOR_WIDEN}×. Held-out bar, leave one race out: log-likelihood score-and-react {:.1} vs fuel-only logistic {:.1}, so use_fuel_only_timing = {fuel_only}; compound right at {}/{} stops of the wet races by the look-ahead ({} keeping the compound). kappa held at the earlier prior in every fit: the AI stops in waves its fuel and the weather set, so stopping next to a car that just stopped isn't evidence of covering (left free, kappa fits {:.2} ± {:.2}). delta rests on the online race alone, heavy damage (the simulator's flag) flagged there only: the offline AI ran {} laps with it and repaired at {} stops, so its flag says nothing of a person's call. Online scored lap ends with heavy damage: {}/{} stopped, without: {}/{}; delta fits {:.2} ± {:.2}. sd the larger of the posterior's and the leave-one-race-out spread. Kept as before: {:?}",
         stop.held_out.iter().map(|h| h.1).sum::<usize>(),
         names(&races.iter().collect::<Vec<_>>()),
         ll.0,
@@ -2019,13 +2133,21 @@ fn writes_shipped_priors() {
         stop.compound.2,
         stop.free_theta[2],
         stop.free_se[2],
+        stop.offline_damage.0,
+        stop.offline_damage.1,
+        stop.online_damage[0].0,
+        stop.online_damage[0].1,
+        stop.online_damage[1].0,
+        stop.online_damage[1].1,
+        theta[3],
+        se[3],
         kept,
     );
 
     source.push("Fitted by strategy::offline::writes_shipped_priors over D:\\LMUData (index: D:\\LMUData\\stops\\index.md), every race replayed through the derived tables into the laps and stops the feed sends the engine; held-out wrench scenarios never read. Anything not named below as fitted is an earlier hand-seeded value or a guess.".into());
     source.push("Curves are at weather::STEPS [0, 0.05, 0.125, 0.4, 0.6, 1.0]. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age. wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1, so wear draws are log-normal.".into());
     source.push(format!(
-        "Pace knots: the engine's own lap-time fit (LapPool::fit) over each class's races as Bono Cloud digests, the fit's priors widened (pace sd 0.1; the dry slick on a dry track pinned at 0, defining the offsets) and the load and tyre-age slopes held at their true-fuel measurement (below); a knot is taken where at least {MIN_KNOT_LAPS} fitted laps sit at its wetness step, its sd the posterior's × {TRANSFER_WIDEN} for other tracks and cars (at least {MIN_PACE_SD}). age_slope knots: the true-fuel measurement (fit_slopes) where at least {MIN_KNOT_LAPS} laps sit at the knot and the slope isn't negative (a negative one is the track changing over the stint, not the tyre), sd its se × {TRANSFER_WIDEN} (at least {MIN_AGE_SD}). Wear knots: the median log wear of the most-worn tyre over clean green laps nearest the knot (offline AI cars' recorded wear, and our own online), sd 1.5× the cars' spread (at least 0.15) and wide enough to hold our own online median there, from at least 30 laps of 3 cars; a knot where the cars' spread is under {MIN_WEAR_SPREAD} (every car at one rate: the AI's scripted wear) isn't taken."
+        "Pace knots: the engine's own lap-time fit (LapPool::fit) over each class's races as Bono Cloud digests, the fit's priors widened (pace sd 0.1; the dry slick on a dry track pinned at 0, defining the offsets) and the load and tyre-age slopes held at their true-fuel measurement (below); a knot is taken where at least {MIN_KNOT_LAPS} fitted laps sit at its wetness step, its sd the posterior's × {TRANSFER_WIDEN} for other tracks and cars (at least {MIN_PACE_SD}). age_slope knots: the true-fuel measurement (fit_slopes) where at least {MIN_KNOT_LAPS} laps sit at the knot and the slope isn't negative (a negative one is the track changing over the stint, not the tyre), sd its se × {TRANSFER_WIDEN} (at least {MIN_AGE_SD}). Wear knots: the curve is drawn for our own car alone, so only our own laps online count (the offline AI's wear is scripted, several times ours at multiplier 1): the median log wear of our most-worn tyre over our clean green laps nearest the knot, from at least {MIN_WEAR_LAPS} laps, sd the larger of the laps' robust spread and the earlier sd; every other wear knot keeps its hand-seeded value."
     ));
     source.extend(class_notes);
     source.push("generic: at each knot any class measured, the classes' mean, sd wide enough for every class and never narrower than before; other knots as before (the LMP2 hand-seeded means, wider).".into());
@@ -2043,14 +2165,38 @@ fn writes_shipped_priors() {
     );
     std::fs::write(path, format!("{}\n", format_json(&out, 0))).unwrap();
     println!("wrote {path}");
+    // The wear draws each knot ships: median, p90 and p99 (%/lap at multiplier 1)
+    let mut classes = vec![("generic", &out["generic"])];
+    classes.extend(["LMP2", "Hyper", "GT3"].map(|k| (k, &out["classes"][k])));
+    for (name, class) in classes {
+        for curve in curve_names {
+            let w = &class["wear"][curve];
+            let knots: Vec<String> = (0..6)
+                .filter_map(|k| {
+                    let (m, sd) = (w["mean"][k].as_f64()?, w["sd"][k].as_f64()?);
+                    Some(format!(
+                        "{:.2}/{:.2}/{:.2}",
+                        m.exp(),
+                        (m + Z90 * sd).exp(),
+                        (m + Z99 * sd).exp()
+                    ))
+                })
+                .collect();
+            println!(
+                "wear {name} {curve} median/p90/p99 %/lap by knot: {}",
+                knots.join(", ")
+            );
+        }
+    }
 }
 
 /// The shipped file's key order; keys not named here follow, alphabetically
-const KEY_ORDER: [&str; 39] = [
+const KEY_ORDER: [&str; 42] = [
     "source", "generic", "classes", "LMP2", "Hyper", "GT3", "pace", "age_slope", "wear",
     "dry_slick", "wet", "load", "per_litre", "per_energy_pct", "mean", "sd", "pit", "lane_loss_s",
     "lane_loss_sd_s", "refuel_rate_l_per_s", "refuel_rate_sd_l_per_s", "energy_rate_pct_per_s",
-    "tyre_change_s", "tyre_change_sd_s", "tyres_after_fuel", "repair_s_per_severity", "passing",
+    "tyre_change_s", "tyre_change_sd_s", "tyres_after_fuel", "energy_tyre_change_s",
+    "energy_tyre_change_sd_s", "energy_tyres_after_fill", "repair_s_per_severity", "passing",
     "intercept", "intercept_sd", "per_pace_delta_s", "per_pace_delta_sd", "duel_loss_s",
     "min_blocked_gap_s", "stop_model", "lambda", "phi", "kappa", "delta", "bias",
 ];

@@ -81,11 +81,15 @@ pub struct PitCostPrior {
     pub refuel_rate_l_per_s: f64,
     pub refuel_rate_sd_l_per_s: f64,
     pub energy_rate_pct_per_s: f64,
-    /// All four tyres
+    /// All four tyres, at a fuel car's stop
     pub tyre_change_s: f64,
     pub tyre_change_sd_s: f64,
     /// Tyres fitted once refuelling ends, else during it
     pub tyres_after_fuel: bool,
+    /// The same at an energy car's stop, which LMU services differently
+    pub energy_tyre_change_s: f64,
+    pub energy_tyre_change_sd_s: f64,
+    pub energy_tyres_after_fill: bool,
     /// Per damage level summed over the body damage zones
     pub repair_s_per_severity: f64,
 }
@@ -234,6 +238,20 @@ mod tests {
     }
 
     #[test]
+    fn wear_draws_stay_physical() {
+        // The 99th percentile of every knot's log-normal wear draw stays a believable % per lap
+        let p = ShippedPriors::shipped();
+        for (name, class) in all_classes(p) {
+            for curve in [&class.wear.dry_slick, &class.wear.wet] {
+                for (m, sd) in curve.mean.iter().zip(&curve.sd) {
+                    let p99 = (m + 2.3263 * sd).exp();
+                    assert!(p99 < 25.0, "{name}: p99 {p99:.1} %/lap in {curve:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn class_names_match_by_prefix_and_fall_back_to_generic() {
         let p = ShippedPriors::shipped();
         let dry = Compound::from_name("Medium");
@@ -265,6 +283,8 @@ mod tests {
             pit.energy_rate_pct_per_s,
             pit.tyre_change_s,
             pit.tyre_change_sd_s,
+            pit.energy_tyre_change_s,
+            pit.energy_tyre_change_sd_s,
         ] {
             assert!(v.is_finite() && v > 0.0, "{pit:?}");
         }

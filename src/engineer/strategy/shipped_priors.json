@@ -2,24 +2,24 @@
   "source": [
     "Fitted by strategy::offline::writes_shipped_priors over D:\\LMUData (index: D:\\LMUData\\stops\\index.md), every race replayed through the derived tables into the laps and stops the feed sends the engine; held-out wrench scenarios never read. Anything not named below as fitted is an earlier hand-seeded value or a guess.",
     "Curves are at weather::STEPS [0, 0.05, 0.125, 0.4, 0.6, 1.0]. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age. wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1, so wear draws are log-normal.",
-    "Pace knots: the engine's own lap-time fit (LapPool::fit) over each class's races as Bono Cloud digests, the fit's priors widened (pace sd 0.1; the dry slick on a dry track pinned at 0, defining the offsets) and the load and tyre-age slopes held at their true-fuel measurement (below); a knot is taken where at least 40 fitted laps sit at its wetness step, its sd the posterior's × 3 for other tracks and cars (at least 0.008). age_slope knots: the true-fuel measurement (fit_slopes) where at least 40 laps sit at the knot and the slope isn't negative (a negative one is the track changing over the stint, not the tyre), sd its se × 3 (at least 0.0004). Wear knots: the median log wear of the most-worn tyre over clean green laps nearest the knot (offline AI cars' recorded wear, and our own online), sd 1.5× the cars' spread (at least 0.15) and wide enough to hold our own online median there, from at least 30 laps of 3 cars; a knot where the cars' spread is under 0.02 (every car at one rate: the AI's scripted wear) isn't taken.",
-    "GT3: fitted from weather/03-rain-0-0-0-80-70-race, weather/03r-rain-0-0-0-80-70-race, weather/06-rain-flat-50-race, weather/06r-rain-flat-50-race — pace.wet[2], pace.wet[3], wear.dry_slick[0], wear.wet[2], wear.wet[3]; every other knot keeps its earlier value (a guess or the hand-seeded Imola measurement)",
-    "Hyper: fitted from stops/05-hypercar-90m-dry — wear.dry_slick[0]; every other knot keeps its earlier value (a guess or the hand-seeded Imola measurement)",
-    "LMP2: fitted from stops/02-lmp2-2h-dry, stops/03-lmp2-75m-rain-arrives, stops/04-lmp2-75m-wet-start-dries, real (online Imola) — pace.dry_slick[1], pace.wet[1], pace.wet[2], pace.wet[3], pace.wet[4], age_slope.dry_slick[0], age_slope.wet[4], wear.dry_slick[0], wear.wet[2], wear.wet[3]; every other knot keeps its earlier value (a guess or the hand-seeded Imola measurement)",
+    "Pace knots: the engine's own lap-time fit (LapPool::fit) over each class's races as Bono Cloud digests, the fit's priors widened (pace sd 0.1; the dry slick on a dry track pinned at 0, defining the offsets) and the load and tyre-age slopes held at their true-fuel measurement (below); a knot is taken where at least 40 fitted laps sit at its wetness step, its sd the posterior's × 3 for other tracks and cars (at least 0.008). age_slope knots: the true-fuel measurement (fit_slopes) where at least 40 laps sit at the knot and the slope isn't negative (a negative one is the track changing over the stint, not the tyre), sd its se × 3 (at least 0.0004). Wear knots: the curve is drawn for our own car alone, so only our own laps online count (the offline AI's wear is scripted, several times ours at multiplier 1): the median log wear of our most-worn tyre over our clean green laps nearest the knot, from at least 10 laps, sd the larger of the laps' robust spread and the earlier sd; every other wear knot keeps its hand-seeded value.",
+    "GT3: fitted from weather/03-rain-0-0-0-80-70-race, weather/03r-rain-0-0-0-80-70-race, weather/06-rain-flat-50-race, weather/06r-rain-flat-50-race — pace.wet[2], pace.wet[3]; every other knot keeps its earlier value (a guess or the hand-seeded Imola measurement)",
+    "Hyper: fitted from stops/05-hypercar-90m-dry — no knot measured; every other knot keeps its earlier value (a guess or the hand-seeded Imola measurement)",
+    "LMP2: fitted from stops/02-lmp2-2h-dry, stops/03-lmp2-75m-rain-arrives, stops/04-lmp2-75m-wet-start-dries, real (online Imola) — pace.dry_slick[1], pace.wet[1], pace.wet[2], pace.wet[3], pace.wet[4], age_slope.dry_slick[0], age_slope.wet[4], wear.dry_slick[0], wear.wet[3]; every other knot keeps its earlier value (a guess or the hand-seeded Imola measurement)",
     "generic: at each knot any class measured, the classes' mean, sd wide enough for every class and never narrower than before; other knots as before (the LMP2 hand-seeded means, wider).",
     "Load: log lap time per litre (fuel cars) or per % of virtual energy, measured with the tyre-age slopes on the AI cars' true fuel or energy over clean green laps, within each car, with a level per tyre kind and wetness knot and track evolution (fit_slopes; the engine's own fit can't part load from tyre age on hidden fuel): load.per_litre 0.000226: LMP2 0.000226 ± 0.000017 on 2333 laps; Hyper 0.000529 ± 0.000467 on 148 laps (not narrower than the earlier sd 0.0003: kept as before); sd the widest of each class's se × 3 and its distance from the shipped mean, and the earlier sd where a kind went unmeasured (at least 0.0001)",
-    "lane_loss_s 32.9 s: the median over the races of the engine's own pit-lane loss reading (in and out laps against nearby clean laps, less the time stationary) at Imola; its sd stays the guess of 10 s, for other tracks; refuel 3.45 L/s, four tyres 28.5 s after the fill: the least-squares fit of the AI fuel stops' stationary time (true fuel added, tyres changed by the recorded tyre life) to the engine's own stop cost (fill time plus tyre time, or the longer of the two), both tried on a grid; sds the robust spread (1.4826 × MAD) of each stop's own rate and tyre time about the fit; energy_rate_pct_per_s 2.23: the same fit over the energy cars' stops (Hypercar and GT3), by virtual energy added. Their tyres fit better as going on during the fill (energy stop shape: 2.225 %/s, tyres 14.5 s during it, rmse 1.6 s); the pit prior has one tyre time and order for every class, so it ships LMP2's; repair_s_per_severity stays a guess: 0 repairing stops in the recordings",
-    "passing intercept -3.96, per_pace_delta_s 1.82: the engine's own passing fit (close-gap laps, the car directly ahead on the same lap from the line crossings) over 1154 LMP2 battles at Imola; class fits [(\"LMP2\", [(\"intercept\", -3.9607471870766653), (\"intercept_sd\", 0.22830848674432402), (\"slope\", 1.8182523296944686), (\"slope_sd\", 0.39920286323134124), (\"battles\", 1154.0)]), (\"Hyper\", [(\"intercept\", -3.9167671581272523), (\"intercept_sd\", 0.706989757370015), (\"slope\", 2.2712062179847985), (\"slope_sd\", 0.6520886011734554), (\"battles\", 3.0)]), (\"GT3\", [(\"intercept\", -2.6611375535726207), (\"intercept_sd\", 0.3001994807415904), (\"slope\", 1.3465502170162988), (\"slope_sd\", 0.34393459252408476), (\"battles\", 181.0)])]; sds widened 3× and to hold every class; duel_loss_s 0.75: median time lost by both cars on 79 pass laps against their nearby clean laps, less the same on laps with no car within 3 s ahead; min_blocked_gap_s 0.40: median gap at the end of close laps without a pass",
-    "stop_model fitted by maximum posterior on 5192 lap ends of the racing cars of stops/02-lmp2-2h-dry, stops/03-lmp2-75m-rain-arrives, stops/04-lmp2-75m-wet-start-dries, stops/05-hypercar-90m-dry, weather/03-rain-0-0-0-80-70-race, weather/03r-rain-0-0-0-80-70-race, weather/06-rain-flat-50-race, weather/06r-rain-flat-50-race, real (online Imola) (AI fuel and energy as recorded; the online race's fuel inferred as the engine does, its tyres taken as changed at every stop; post-flag stops, pit-lane starts and retired cars left out), on the simulator's own terms (rival_stop_terms), the prior the earlier one widened 4×. Held-out bar, leave one race out: log-likelihood score-and-react -579.5 vs fuel-only logistic -535.4, so use_fuel_only_timing = true; compound right at 53/98 stops of the wet races by the look-ahead (34 keeping the compound). kappa held at the earlier prior in every fit: the AI stops in waves its fuel and the weather set, so stopping next to a car that just stopped isn't evidence of covering (left free, kappa fits 2.99 ± 0.24). delta is fitted: cars flagged with heavy damage (the simulator's flag) ran on far more often than they stopped, and no stop in the recordings repaired damage. sd the larger of the posterior's and the leave-one-race-out spread. Kept as before: [\"lambda\", \"kappa\"]"
+    "lane_loss_s 32.9 s: the median over the races of the engine's own pit-lane loss reading (in and out laps against nearby clean laps, less the time stationary) at Imola; its sd stays the guess of 10 s, for other tracks; refuel 1.90 L/s, four tyres 18.5 s after the fill: the fit of the LMP2 stops' stationary time (the offline AI's and our own online, true fuel added; tyres changed counted by wheel from the recorded tyre life, a two-tyre stop taking half the four-tyre time) to the engine's own stop cost (fill time plus tyre time, or the longer of the two), both tried on a grid by least absolute error, so the few stops held far longer than their work don't pull it (fuel stop shape: 1.900 per s, four tyres 18.5 s after the fill, mean absolute error 2.7 s); sds the robust spread (1.4826 × MAD) of each stop's own rate and four-tyre time about the fit (tyres at least 1 s); energy_rate_pct_per_s 2.38, energy cars' four tyres 14.0 s after the fill: the same fit over the energy cars' stops (Hypercar and GT3), by virtual energy added (energy stop shape: 2.375 per s, four tyres 14.0 s after the fill, mean absolute error 0.9 s); repair_s_per_severity stays a guess: 0 repairing stops offline and 4 online, and an online rival's fill is hidden, so a repair's time can't be parted from its fill",
+    "passing intercept -3.95, per_pace_delta_s 1.67: the engine's own passing fit (close-gap laps, the car directly ahead on the same lap from the line crossings) over 1154 LMP2 battles at Imola; class fits [(\"LMP2\", [(\"intercept\", -3.9491747968256514), (\"intercept_sd\", 0.22753716825923725), (\"slope\", 1.6665953819356936), (\"slope_sd\", 0.38874251460522125), (\"battles\", 1154.0)]), (\"Hyper\", [(\"intercept\", -3.9247328007165865), (\"intercept_sd\", 0.7067212787480266), (\"slope\", 2.26313496431983), (\"slope_sd\", 0.6487745305864258), (\"battles\", 3.0)]), (\"GT3\", [(\"intercept\", -2.667448265165475), (\"intercept_sd\", 0.3016419624794023), (\"slope\", 1.3328726294158333), (\"slope_sd\", 0.3411110539213456), (\"battles\", 181.0)])]; sds widened 3× and to hold every class; duel_loss_s 0.75: median time lost by both cars on 79 pass laps against their nearby clean laps, less the same on laps with no car within 3 s ahead; min_blocked_gap_s 0.40: median gap at the end of close laps without a pass",
+    "stop_model fitted by maximum posterior on 5192 lap ends of the racing cars of stops/02-lmp2-2h-dry, stops/03-lmp2-75m-rain-arrives, stops/04-lmp2-75m-wet-start-dries, stops/05-hypercar-90m-dry, weather/03-rain-0-0-0-80-70-race, weather/03r-rain-0-0-0-80-70-race, weather/06-rain-flat-50-race, weather/06r-rain-flat-50-race, real (online Imola) (AI fuel and energy as recorded; the online rivals' fuel inferred as the engine does, their tyres taken as changed at every stop; post-flag stops, pit-lane starts and retired cars left out), on the simulator's own terms (rival_stop_terms), the prior the earlier one widened 4×. Held-out bar, leave one race out: log-likelihood score-and-react -621.8 vs fuel-only logistic -574.9, so use_fuel_only_timing = true; compound right at 60/99 stops of the wet races by the look-ahead (33 keeping the compound). kappa held at the earlier prior in every fit: the AI stops in waves its fuel and the weather set, so stopping next to a car that just stopped isn't evidence of covering (left free, kappa fits 3.15 ± 0.25). delta rests on the online race alone, heavy damage (the simulator's flag) flagged there only: the offline AI ran 1471 laps with it and repaired at 0 stops, so its flag says nothing of a person's call. Online scored lap ends with heavy damage: 4/65 stopped, without: 8/312; delta fits 1.43 ± 0.53. sd the larger of the posterior's and the leave-one-race-out spread. Kept as before: [\"lambda\", \"kappa\"]"
   ],
   "generic": {
     "pace": {
       "dry_slick": {
-        "mean": [0.0, -0.00181, 0.14, 0.22, 0.32, 0.45],
+        "mean": [0.0, -0.00109, 0.14, 0.22, 0.32, 0.45],
         "sd": [0.015, 0.02, 0.04, 0.032, 0.06, 0.09]
       },
       "wet": {
-        "mean": [0.06, 0.151, 0.104, 0.119, 0.165, 0.22],
+        "mean": [0.06, 0.0764, 0.0961, 0.12, 0.165, 0.22],
         "sd": [0.025, 0.04, 0.038, 0.026, 0.035, 0.06]
       }
     },
@@ -35,12 +35,12 @@
     },
     "wear": {
       "dry_slick": {
-        "mean": [0.254, -0.511, -0.693, -0.916, -1.05, -1.204],
-        "sd": [0.61, 0.6, 0.7, 0.8, 0.8, 0.8]
+        "mean": [-0.395, -0.511, -0.693, -0.916, -1.05, -1.204],
+        "sd": [0.5, 0.6, 0.7, 0.8, 0.8, 0.8]
       },
       "wet": {
-        "mean": [0.693, -0.916, 1.14, 1.15, -1.386, -1.609],
-        "sd": [0.9, 0.6, 1.7, 2.1, 0.6, 0.7]
+        "mean": [0.693, -0.916, -0.598, -1.21, -1.386, -1.609],
+        "sd": [0.9, 0.6, 0.5, 0.4, 0.6, 0.7]
       }
     }
   },
@@ -48,12 +48,12 @@
     "LMP2": {
       "pace": {
         "dry_slick": {
-          "mean": [0.0, -0.00181, 0.14, 0.22, 0.32, 0.45],
-          "sd": [0.01, 0.008, 0.03, 0.03, 0.05, 0.08]
+          "mean": [0.0, -0.00109, 0.14, 0.22, 0.32, 0.45],
+          "sd": [0.01, 0.0089, 0.03, 0.03, 0.05, 0.08]
         },
         "wet": {
-          "mean": [0.06, 0.151, 0.128, 0.133, 0.165, 0.22],
-          "sd": [0.025, 0.008, 0.0083, 0.008, 0.008, 0.05]
+          "mean": [0.06, 0.0764, 0.11, 0.134, 0.165, 0.22],
+          "sd": [0.025, 0.008, 0.008, 0.008, 0.008, 0.05]
         }
       },
       "age_slope": {
@@ -68,12 +68,12 @@
       },
       "wear": {
         "dry_slick": {
-          "mean": [0.21, -0.511, -0.693, -0.916, -1.05, -1.204],
-          "sd": [0.61, 0.4, 0.5, 0.6, 0.6, 0.6]
+          "mean": [-0.395, -0.511, -0.693, -0.916, -1.05, -1.204],
+          "sd": [0.25, 0.4, 0.5, 0.6, 0.6, 0.6]
         },
         "wet": {
-          "mean": [0.693, -0.916, 0.909, 0.916, -1.386, -1.609],
-          "sd": [0.7, 0.4, 1.7, 2.1, 0.4, 0.5]
+          "mean": [0.693, -0.916, -0.598, -1.21, -1.386, -1.609],
+          "sd": [0.7, 0.4, 0.3, 0.15, 0.4, 0.5]
         }
       }
     },
@@ -100,8 +100,8 @@
       },
       "wear": {
         "dry_slick": {
-          "mean": [0.314, -0.511, -0.693, -0.916, -1.05, -1.204],
-          "sd": [0.15, 0.6, 0.7, 0.8, 0.8, 0.8]
+          "mean": [-0.416, -0.511, -0.693, -0.916, -1.05, -1.204],
+          "sd": [0.5, 0.6, 0.7, 0.8, 0.8, 0.8]
         },
         "wet": {
           "mean": [0.693, -0.916, -0.598, -1.238, -1.386, -1.609],
@@ -116,8 +116,8 @@
           "sd": [0.015, 0.02, 0.04, 0.032, 0.06, 0.09]
         },
         "wet": {
-          "mean": [0.06, 0.08, 0.0798, 0.104, 0.17, 0.22],
-          "sd": [0.025, 0.04, 0.015, 0.016, 0.035, 0.06]
+          "mean": [0.06, 0.08, 0.0821, 0.106, 0.17, 0.22],
+          "sd": [0.025, 0.04, 0.0085, 0.01, 0.035, 0.06]
         }
       },
       "age_slope": {
@@ -132,12 +132,12 @@
       },
       "wear": {
         "dry_slick": {
-          "mean": [0.237, -0.511, -0.693, -0.916, -1.05, -1.204],
-          "sd": [0.15, 0.6, 0.7, 0.8, 0.8, 0.8]
+          "mean": [-0.416, -0.511, -0.693, -0.916, -1.05, -1.204],
+          "sd": [0.5, 0.6, 0.7, 0.8, 0.8, 0.8]
         },
         "wet": {
-          "mean": [0.693, -0.916, 1.38, 1.39, -1.386, -1.609],
-          "sd": [0.9, 0.6, 0.15, 0.15, 0.6, 0.7]
+          "mean": [0.693, -0.916, -0.598, -1.238, -1.386, -1.609],
+          "sd": [0.9, 0.6, 0.5, 0.4, 0.6, 0.7]
         }
       }
     }
@@ -150,18 +150,21 @@
   "pit": {
     "lane_loss_s": 32.9,
     "lane_loss_sd_s": 10.0,
-    "refuel_rate_l_per_s": 3.45,
-    "refuel_rate_sd_l_per_s": 0.57,
-    "energy_rate_pct_per_s": 2.23,
-    "tyre_change_s": 28.5,
-    "tyre_change_sd_s": 2.0,
+    "refuel_rate_l_per_s": 1.9,
+    "refuel_rate_sd_l_per_s": 0.068,
+    "energy_rate_pct_per_s": 2.38,
+    "tyre_change_s": 18.5,
+    "tyre_change_sd_s": 1.3,
     "tyres_after_fuel": true,
+    "energy_tyre_change_s": 14.0,
+    "energy_tyre_change_sd_s": 1.0,
+    "energy_tyres_after_fill": true,
     "repair_s_per_severity": 5.0
   },
   "passing": {
-    "intercept": -3.96,
-    "intercept_sd": 0.74,
-    "per_pace_delta_s": 1.82,
+    "intercept": -3.95,
+    "intercept_sd": 0.73,
+    "per_pace_delta_s": 1.67,
     "per_pace_delta_sd": 1.2,
     "duel_loss_s": 0.75,
     "min_blocked_gap_s": 0.4
@@ -169,12 +172,12 @@
   "stop_model": {
     "mean": {
       "lambda": 0.5,
-      "phi": -1.01,
+      "phi": -0.996,
       "kappa": 1.0,
-      "delta": -1.12,
-      "bias": -1.18,
+      "delta": 1.43,
+      "bias": -1.41,
       "use_fuel_only_timing": true
     },
-    "sd": [0.25, 0.31, 0.5, 0.28, 0.63]
+    "sd": [0.25, 0.34, 0.5, 0.95, 0.67]
   }
 }
