@@ -369,12 +369,15 @@ impl AppState {
                 heard,
             );
         }
+        // Before the spotter's update, which this frame may start a call: told whether one is
+        // being said or waits, so the engineer's unprompted speech doesn't start over it
         self.engineer.update(
             rt,
             self.simulators.current_mut(),
             &self.config,
             &mut self.synth,
             self.gui.topbar.audio.speaker.get(),
+            self.spotter.is_busy(),
         );
         self.spotter.update(
             rt,

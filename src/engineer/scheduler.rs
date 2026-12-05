@@ -439,9 +439,10 @@ impl<S, P> SpeechScheduler<S, P> {
         }
     }
 
-    /// A newer brief replaced the one the waiting call came with: dropped
-    pub fn on_brief_changed(&mut self) -> Option<CallOutcome> {
-        self.drop_proactive()
+    /// Whether the waiting call follows the strategy engine's leading call (its `strategy_move_id`),
+    /// so stepping needs that call
+    pub fn follows_strategy(&self) -> bool {
+        (self.proactive.as_ref()).is_some_and(|parked| parked.call.strategy_move_id.is_some())
     }
 
     pub fn enqueue_scheduled(&mut self, id: u64, answer: S) {
@@ -469,12 +470,6 @@ impl<S, P> SpeechScheduler<S, P> {
         Some(self.scheduled.remove(i).answer)
     }
 
-    /// Drops everything waiting
-    pub fn clear_all(&mut self) -> (Option<CallOutcome>, Vec<S>) {
-        let answers = self.scheduled.drain(..).map(|parked| parked.answer).collect();
-        (self.drop_proactive(), answers)
-    }
-
     /// Drops the scheduled turns `pred` picks
     pub fn drop_scheduled_where(&mut self, pred: impl Fn(&S) -> bool) -> Vec<S> {
         let (dropped, kept) = std::mem::take(&mut self.scheduled)
@@ -484,7 +479,14 @@ impl<S, P> SpeechScheduler<S, P> {
         dropped.into_iter().map(|parked| parked.answer).collect()
     }
 
-    fn drop_proactive(&mut self) -> Option<CallOutcome> {
+    /// The scheduled turns waiting, and whether each one's audio is ready
+    #[cfg(test)]
+    pub fn scheduled_waiting(&self) -> impl Iterator<Item = (&S, bool)> {
+        (self.scheduled.iter()).map(|parked| (&parked.answer, parked.audio.is_some()))
+    }
+
+    /// Drops the waiting call: a newer brief replaced the one it came with, or the game stopped
+    pub fn drop_proactive(&mut self) -> Option<CallOutcome> {
         self.proactive.take().map(|parked| CallOutcome {
             id: parked.call.id,
             status: CallStatus::Dropped,
@@ -1105,8 +1107,8 @@ mod tests {
             dropped(1)
         );
         assert!(!scheduler.set_proactive_ready(1, audio(2.0)));
-        assert_eq!(scheduler.on_brief_changed(), dropped(2));
-        assert_eq!(scheduler.on_brief_changed(), None);
+        assert_eq!(scheduler.drop_proactive(), dropped(2));
+        assert_eq!(scheduler.drop_proactive(), None);
 
         // Dropped by the step once stale
         let mut scheduler = parked(CallPriority::Normal, 2.0, now);
@@ -1206,6 +1208,6 @@ mod tests {
             scheduler.drop_scheduled_where(|answer| *answer == "picked"),
             vec!["picked"]
         );
-        assert_eq!(scheduler.clear_all(), (None, vec!["long"]));
+        assert_eq!(scheduler.drop_scheduled_where(|_| true), vec!["long"]);
     }
 }
