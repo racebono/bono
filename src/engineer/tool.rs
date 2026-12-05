@@ -710,6 +710,8 @@ mod derived;
 mod progress;
 pub use derived::{AnalystRace, BriefRow};
 pub(crate) use derived::{call_text, custom_plan_text};
+#[cfg(test)]
+pub(crate) use derived::replay;
 pub use progress::*;
 
 // --------------------------------------------------------------------------- rows

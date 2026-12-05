@@ -63,11 +63,16 @@ pub fn sky_level(r: &RainParams, sky: i64) -> u8 {
 }
 
 /// The two possible next levels from `level` and their rates per second: up first, then down.
-/// A move that can't happen (down from dry, up from the top) has rate 0. A missing point means
-/// chance 0 and sky level 0.
+/// A move that can't happen (down from dry, up from the top) has rate 0. Without a forecast
+/// point: when dry, rain starts at the chance-0 baseline; once raining, the sky ceiling is
+/// unknown rather than clear, so rain may still intensify or ease at neutral chance (0.5).
 pub fn rates(r: &RainParams, level: u8, point: Option<&ForecastPoint>) -> [(u8, f64); 2] {
     let level = level.min(5);
-    let (chance, sky) = point.map_or((0.0, 0), |p| (p.rain_chance, sky_level(r, p.sky)));
+    let (chance, sky) = match point {
+        Some(p) => (p.rain_chance, sky_level(r, p.sky)),
+        None if level == 0 => (0.0, 0),
+        None => (0.5, 5),
+    };
     let up = match level {
         0 => r.on.rate(chance),
         5 => 0.0,
@@ -200,9 +205,11 @@ mod tests {
         // Below the sky's level rain may rise; above it, it falls back
         assert_eq!(rates(&r, 1, f.points.first())[0].1, r.up.rate(0.5));
         assert_eq!(rates(&r, 4, f.points.first())[1].1, r.back.rate(0.5));
-        // Dry and light rain have their own rates; no point means chance 0, sky level 0
+        // Dry with no point uses the chance-0 baseline; once raining with no point, the sky
+        // ceiling is unknown so escalation isn't blocked and rates use neutral chance (0.5)
         assert_eq!(rates(&r, 0, None), [(1, r.on.rate(0.0)), (0, 0.0)]);
-        assert_eq!(rates(&r, 1, None)[1], (0, r.off.rate(0.0)));
+        assert_eq!(rates(&r, 1, None), [(2, r.up.rate(0.5)), (0, r.off.rate(0.5))]);
+        assert_eq!(rates(&r, 2, None), [(3, r.up.rate(0.5)), (1, r.down.rate(0.5))]);
         assert_eq!(rates(&r, 5, None)[0], (5, 0.0));
     }
 

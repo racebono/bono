@@ -31,6 +31,8 @@ use std::{
 };
 
 mod feed;
+#[cfg(test)]
+pub(crate) use feed::replay;
 
 pub(crate) use feed::{call_text, custom_plan_text};
 

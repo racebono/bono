@@ -273,10 +273,10 @@ pub struct PitCosts {
     /// One stop's spread of it
     pub refuel_rate_sd_l_per_s: f64,
     pub energy_rate_pct_per_s: f64,
-    /// All four tyres, and one stop's spread of it
+    /// All four tyres, and one stop's spread of it: the class's, a fuel or an energy car's
     pub tyre_change_s: f64,
     pub tyre_change_sd_s: f64,
-    /// Tyres fitted once refuelling ends, else during it
+    /// Tyres fitted once refuelling (or recharging) ends, else during it
     pub tyres_after_fuel: bool,
     pub repair_s_per_severity: f64,
     /// The rules' shortest stop (`pit_min_duration_*`), when the session has one
@@ -336,15 +336,25 @@ impl LapPool {
     /// class's. Each is the normal posterior mean, with one stop weighed as much as the prior, so
     /// the prior counts as one more stop. (The shipped refuel and tyre spreads come from one stop;
     /// the lane loss's is wider than one stop's, but a single bad reading shouldn't outweigh the
-    /// prior.) Whether tyres go on after refuelling, and the repair time, stay the prior's
+    /// prior.) Whether tyres go on after refuelling, and the repair time, stay the prior's. The
+    /// tyre time and order are the fuel cars' or, when the class `uses_energy`, the energy cars'
     pub fn estimate_pit_costs(
         &self,
         track: &str,
         class: &str,
+        uses_energy: bool,
         min_stop_s: Option<f64>,
         priors: &ShippedPriors,
     ) -> PitCosts {
         let p = &priors.pit;
+        let (tyre_change_s, tyre_change_sd_s, tyres_after_fuel) = match uses_energy {
+            true => (
+                p.energy_tyre_change_s,
+                p.energy_tyre_change_sd_s,
+                p.energy_tyres_after_fill,
+            ),
+            false => (p.tyre_change_s, p.tyre_change_sd_s, p.tyres_after_fuel),
+        };
         // No spread is shipped for the recharge rate: it's taken as the refuel rate's, relative
         let energy_sd = p.energy_rate_pct_per_s * p.refuel_rate_sd_l_per_s / p.refuel_rate_l_per_s;
         let stops = || {
@@ -393,7 +403,7 @@ impl LapPool {
         // then the tyres'. A stop that added nothing was all tyres
         let tyres: Vec<f64> = read
             .iter()
-            .filter(|&&(_, _, changed)| changed && p.tyres_after_fuel)
+            .filter(|&&(_, _, changed)| changed && tyres_after_fuel)
             .filter_map(|&(stop, stationary, _)| {
                 let fill_time = match (stop.energy_added_pct, stop.fuel_added_l) {
                     (Some(energy), _) if energy > 0.0 => energy / energy_rate,
@@ -413,14 +423,9 @@ impl LapPool {
             refuel_rate_l_per_s: refuel_rate,
             refuel_rate_sd_l_per_s: p.refuel_rate_sd_l_per_s,
             energy_rate_pct_per_s: energy_rate,
-            tyre_change_s: shrink(
-                p.tyre_change_s,
-                p.tyre_change_sd_s,
-                &tyres,
-                p.tyre_change_sd_s,
-            ),
-            tyre_change_sd_s: p.tyre_change_sd_s,
-            tyres_after_fuel: p.tyres_after_fuel,
+            tyre_change_s: shrink(tyre_change_s, tyre_change_sd_s, &tyres, tyre_change_sd_s),
+            tyre_change_sd_s,
+            tyres_after_fuel,
             repair_s_per_severity: p.repair_s_per_severity,
             min_stop_s,
         }
@@ -663,7 +668,7 @@ fn hidden_fuel(
                 .sum::<f64>();
         for f in grid(0.0, cap, FUEL_STEPS) {
             let start_weight = if from_start {
-                log_normal(f, start)
+                start_log_weight(f, cap, start)
             } else {
                 0.0
             };
@@ -736,6 +741,25 @@ fn hidden_fuel(
         p_changed,
         from_unknown,
     }
+}
+
+/// A start-fuel grid point's prior weight (log, less a constant shared by every point): the
+/// prior's density over the point's share of the grid. A car can't start with more than its tank
+/// holds, so the prior's mass above the tank is a full tank: it all goes to the top point. Cut off
+/// at the tank instead, a prior centred on a full tank would read every car's start well short of
+/// full
+fn start_log_weight(f: f64, cap: f64, start: Estimate) -> f64 {
+    let step = cap / (FUEL_STEPS - 1) as f64;
+    let density = log_normal(f, start);
+    if f < cap {
+        return density + step.ln();
+    }
+    // The top point's half cell, and everything above it, in the same units as the density
+    let sd = start.sd.max(f64::MIN_POSITIVE);
+    let above = log_phi((start.mean - cap) / sd) + (sd * (2.0 * std::f64::consts::PI).sqrt()).ln();
+    let half_cell = density + (step / 2.0).ln();
+    let top = half_cell.max(above);
+    top + ((half_cell - top).exp() + (above - top).exp()).ln()
 }
 
 /// Reads a fuel car's stop, given the fuel it came in with (`before`) and whether it changed
@@ -1439,6 +1463,46 @@ impl FittedCalibration {
     }
 }
 
+/// The lap-time fit's terms for one compound, for the offline fit of the shipped priors
+/// (`strategy::offline`)
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct FittedLapTerms {
+    /// Log pace offset and log lap time per lap of tyre age at each of `weather::STEPS`: the
+    /// posterior mean, and the spread over the draws
+    pub pace: [Estimate; 6],
+    pub age: [Estimate; 6],
+    /// Log lap time per litre, or per % of energy
+    pub load: Estimate,
+    /// The fitted laps on it at each wetness step, weighed
+    pub laps: [f64; 6],
+    /// The passing logistic's intercept and slope, at the mode and over the draws
+    pub passing: [Estimate; 2],
+}
+
+#[cfg(test)]
+impl FittedCalibration {
+    pub(crate) fn fitted_lap_terms(&self, compound: &Compound) -> FittedLapTerms {
+        let c = self.layout.index(compound);
+        let shared = |i: usize| self.over_draws(|p| p.lap.shared[i]);
+        let mut laps = [0.0; 6];
+        for seen in self.seen.iter().filter(|s| s.compound == c) {
+            laps[usize::from(seen.step.min(5))] += seen.weight;
+        }
+        let passing = |i: usize| Estimate {
+            mean: self.mean.passing[i],
+            sd: self.over_draws(|p| p.passing[i]).sd,
+        };
+        FittedLapTerms {
+            pace: std::array::from_fn(|k| shared(self.layout.pace(c) + k)),
+            age: std::array::from_fn(|k| shared(self.layout.age(c) + k)),
+            load: shared(self.layout.load()),
+            laps,
+            passing: [passing(0), passing(1)],
+        }
+    }
+}
+
 impl LapPool {
     /// Stage 1.3's fits for `ctx`'s session over every lap of our class in the pool: lap time,
     /// fuel or energy use, our tyre wear and the passing chance, with the pit costs and our
@@ -1451,11 +1515,12 @@ impl LapPool {
         priors: &ShippedPriors,
         rng: &mut impl rand::Rng,
     ) -> FittedCalibration {
-        let pit_costs = self.estimate_pit_costs(&ctx.track, &ctx.class, ctx.min_stop_s, priors);
         let uses_energy = self
             .batches()
             .flat_map(|batch| batch.laps.values())
             .any(|row| row.class == ctx.class && row.energy_start_pct.is_some_and(|e| e > 0.0));
+        let pit_costs =
+            self.estimate_pit_costs(&ctx.track, &ctx.class, uses_energy, ctx.min_stop_s, priors);
         let us = ctx.cars.iter().find(|car| car.is_player);
         let our_vehicle_id = us.map(|car| car.vehicle_id).or_else(|| {
             self.weekend
@@ -1903,12 +1968,34 @@ impl Layout {
         x
     }
 
-    /// A lap's log time beyond its car's level under `beta`
+    /// A lap's log time beyond its car's level under `beta`. Ageing tyres and heavier fuel never
+    /// make a car faster, so effective tyre-age and load slopes are clamped at 0 on every draw.
     fn log_offset(&self, beta: &[f64], lap: &LapConditions, ours: bool, close: bool) -> f64 {
-        self.entries(lap, ours, close)
-            .iter()
-            .map(|&(i, x)| beta[i] * x)
-            .sum()
+        let tyre_age = finite_or(Some(lap.tyre_age), 0.0).max(0.0);
+        let load = finite_or(Some(lap.load), 0.0).max(0.0);
+        let track_c = finite_or(Some(lap.track_c), TRACK_REF_C);
+        let c = self.index(lap.compound);
+        let pace: f64 = knot_entries(self.pace(c), lap.wetness)
+            .map(|(i, h)| beta[i] * h)
+            .sum();
+        let age_slope = knot_entries(self.age(c), lap.wetness)
+            .map(|(i, h)| beta[i] * h)
+            .sum::<f64>()
+            + if ours { beta[self.our_age(c)] } else { 0.0 };
+        let mut total = pace
+            + age_slope.max(0.0) * tyre_age
+            + beta[self.load()].max(0.0) * load
+            + beta[self.temp()] * (track_c - TRACK_REF_C);
+        if close {
+            total += beta[self.close()];
+        }
+        if lap.lapped {
+            total += beta[self.lapped()];
+        }
+        if ours {
+            total += beta[self.our_wet()] * knot_wetness(lap.wetness);
+        }
+        total
     }
 }
 
@@ -2163,13 +2250,44 @@ fn fit_laps<'a>(
             });
         }
     }
-    let ridge = fit_ridge(
-        &rows,
-        &layout.prior(&ctx.class, uses_energy, priors),
-        &cars.priors(CAR_OFFSET_SD, CAR_SESSION_SD),
-        LAP_SIGMA_START,
-        LAP_SIGMA_MIN,
-    );
+    let mut prior = layout.prior(&ctx.class, uses_energy, priors);
+    let car_priors = cars.priors(CAR_OFFSET_SD, CAR_SESSION_SD);
+    let mut ridge = fit_ridge(&rows, &prior, &car_priors, LAP_SIGMA_START, LAP_SIGMA_MIN);
+    // Tyre ageing and fuel load cannot make a car faster; on a drying track, track evolution can
+    // pull an unconstrained age slope negative and bias car levels upward. Pin any negative slope
+    // at 0 and refit so car levels and pace offsets stay consistent.
+    let mut pinned = vec![false; layout.len()];
+    for _ in 0..3 {
+        let mut any = false;
+        let mut pin = |i: usize| {
+            if !pinned[i] {
+                pinned[i] = true;
+                prior.pin_zero(i);
+                any = true;
+            }
+        };
+        if ridge.shared[layout.load()] < 0.0 {
+            pin(layout.load());
+        }
+        for c in 0..layout.n() {
+            for k in 0..6 {
+                let i = layout.age(c) + k;
+                if ridge.shared[i] < 0.0 {
+                    pin(i);
+                }
+            }
+            let oi = layout.our_age(c);
+            if ridge.shared[oi] < 0.0
+                && (0..6).any(|k| ridge.shared[layout.age(c) + k].max(0.0) + ridge.shared[oi] < 0.0)
+            {
+                pin(oi);
+            }
+        }
+        if !any {
+            break;
+        }
+        ridge = fit_ridge(&rows, &prior, &car_priors, LAP_SIGMA_START, LAP_SIGMA_MIN);
+    }
     // Every level in the current session includes its shared level. Our estimate is taken at half
     // a tank and the current track temperature, so in each draw the level puts it there
     let now = layout
@@ -2181,7 +2299,7 @@ fn fit_laps<'a>(
     let track_c = finite_or(ctx.track_temp_c, TRACK_REF_C);
     let anchor = |shared: &[f64]| {
         estimate
-            - shared[layout.load()] * full / 2.0
+            - shared[layout.load()].max(0.0) * full / 2.0
             - shared[layout.temp()] * (track_c - TRACK_REF_C)
             - shared[now]
     };
@@ -2443,6 +2561,18 @@ impl Gaussian {
         let n = self.n();
         self.mean[i] = mean;
         self.precision[i * n + i] += sd.powi(-2);
+    }
+
+    /// Pins parameter `i` to 0 independently of its neighbours so the remaining precision matrix
+    /// stays symmetric positive definite and neighbour means are untouched.
+    fn pin_zero(&mut self, i: usize) {
+        let n = self.n();
+        for j in 0..n {
+            self.precision[i * n + j] = 0.0;
+            self.precision[j * n + i] = 0.0;
+        }
+        self.mean[i] = 0.0;
+        self.precision[i * n + i] = 1e12;
     }
 
     /// A curve over the knots from `offset`, each knot centred on the prior's mean with the
@@ -3104,8 +3234,32 @@ mod tests {
         });
     }
 
+    /// The priors these tests' numbers were worked out on: the shipped ones with the pit costs and
+    /// passing chance first hand-seeded (1.85 L/s and 15 s of tyres after the fuel, a 30 s lane;
+    /// passing -3 + 2 per second of pace), so refitting the shipped file doesn't move them
+    fn fixture_priors() -> &'static ShippedPriors {
+        static PRIORS: std::sync::OnceLock<ShippedPriors> = std::sync::OnceLock::new();
+        PRIORS.get_or_init(|| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("shipped_priors.json")).unwrap();
+            v["pit"] = serde_json::json!({
+                "lane_loss_s": 30.0, "lane_loss_sd_s": 10.0,
+                "refuel_rate_l_per_s": 1.85, "refuel_rate_sd_l_per_s": 0.3,
+                "energy_rate_pct_per_s": 2.5, "tyre_change_s": 15.0, "tyre_change_sd_s": 5.0,
+                "tyres_after_fuel": true, "energy_tyre_change_s": 15.0,
+                "energy_tyre_change_sd_s": 5.0, "energy_tyres_after_fill": true,
+                "repair_s_per_severity": 5.0,
+            });
+            v["passing"] = serde_json::json!({
+                "intercept": -3.0, "intercept_sd": 1.5, "per_pace_delta_s": 2.0,
+                "per_pace_delta_sd": 1.0, "duel_loss_s": 0.4, "min_blocked_gap_s": 0.35,
+            });
+            serde_json::from_value(v).unwrap()
+        })
+    }
+
     fn shipped_costs() -> PitCosts {
-        LapPool::new().estimate_pit_costs("Imola", "LMP2", None, ShippedPriors::shipped())
+        LapPool::new().estimate_pit_costs("Imola", "LMP2", false, None, fixture_priors())
     }
 
     fn state(states: &[RivalStartingState], vehicle: i64) -> &RivalStartingState {
@@ -3113,6 +3267,25 @@ mod tests {
             .iter()
             .find(|s| s.vehicle_id == vehicle)
             .unwrap_or_else(|| panic!("no state for car {vehicle}"))
+    }
+
+    #[test]
+    fn a_full_tank_start_reads_full_not_cut_off_short() {
+        // We started full (75 L); a rival hasn't stopped after 3 laps. Its start's prior is ours,
+        // and the part of it above the tank is a full tank, not lost: the read stays near
+        // 75 - 3 × 2.5. Cut off at the tank instead, it read about 52 L
+        let mut pool = LapPool::new();
+        pool.push_lap(LapRow {
+            is_player: true,
+            fuel_start_l: Some(75.0),
+            fuel_used_l: Some(2.5),
+            ..lap(0, 1)
+        });
+        push_laps(&mut pool, 1, 1..=3);
+        let cars = [car(1, 3), CarNow { laps_completed: 1, ..us() }];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.5), &shipped_costs(), &cars);
+        let fuel = state(&states, 1).fuel.now;
+        assert!(fuel.mean > 58.0 && fuel.mean <= 67.5, "fuel {fuel:?}");
     }
 
     #[test]
@@ -3233,11 +3406,26 @@ mod tests {
     }
 
     #[test]
+    fn an_energy_class_takes_the_energy_cars_tyre_time_and_order() {
+        let priors = ShippedPriors::shipped();
+        let p = &priors.pit;
+        let costs =
+            |energy| LapPool::new().estimate_pit_costs("Imola", "Hyper", energy, None, priors);
+        let (fuel, energy) = (costs(false), costs(true));
+        assert_eq!(fuel.tyre_change_s, p.tyre_change_s);
+        assert_eq!(fuel.tyre_change_sd_s, p.tyre_change_sd_s);
+        assert_eq!(fuel.tyres_after_fuel, p.tyres_after_fuel);
+        assert_eq!(energy.tyre_change_s, p.energy_tyre_change_s);
+        assert_eq!(energy.tyre_change_sd_s, p.energy_tyre_change_sd_s);
+        assert_eq!(energy.tyres_after_fuel, p.energy_tyres_after_fill);
+    }
+
+    #[test]
     fn empty_pool_and_garage_retired_energy_rival_handle_gracefully() {
         // Review Focus #2: an empty pool gives the shipped pit costs and no rivals
         let pool = LapPool::new();
         let priors = ShippedPriors::shipped();
-        let costs = pool.estimate_pit_costs("Unknown", "LMP2", Some(25.0), priors);
+        let costs = pool.estimate_pit_costs("Unknown", "LMP2", false, Some(25.0), priors);
         assert!(costs.lane_loss_s > 0.0 && costs.refuel_rate_l_per_s > 0.0);
         assert_eq!(costs.lane_loss_s, priors.pit.lane_loss_s);
         assert_eq!(costs.refuel_rate_l_per_s, priors.pit.refuel_rate_l_per_s);
@@ -3303,7 +3491,7 @@ mod tests {
     fn our_stops_move_pit_costs_from_the_prior_by_their_weight() {
         // Two fuel-only stops of ours at Imola: 75 L in 37.5 s (2.0 L/s), each losing 20 s in the
         // lane beyond its stationary time. Then one with tyres: 52 s for 75 L
-        let priors = ShippedPriors::shipped();
+        let priors = fixture_priors();
         let mut pool = LapPool::new();
         let ours = |lap_no| LapRow {
             is_player: true,
@@ -3336,7 +3524,7 @@ mod tests {
         our_stop(70, 37.5, false, "Spa");
         pool.push_stop(stop(2, 30, 30.0, "Medium", "Medium"));
 
-        let costs = pool.estimate_pit_costs("Imola", "LMP2", None, priors);
+        let costs = pool.estimate_pit_costs("Imola", "LMP2", false, None, priors);
         // The prior's spread is one stop's, so it counts as one: (1.85 + 3 × 2.0) / 4
         assert!((costs.refuel_rate_l_per_s - 1.9625).abs() < 1e-9);
         // 125 + 83 + stationary - 2 × 94 - stationary = 20 s at all three Imola stops, each
@@ -3354,17 +3542,17 @@ mod tests {
             ..stop(1, 10, 12.0, "Medium", "Medium")
         });
         let tyres = pool
-            .estimate_pit_costs("Imola", "LMP2", None, priors)
+            .estimate_pit_costs("Imola", "LMP2", false, None, priors)
             .tyre_change_s;
         assert!((tyres - 13.5).abs() < 1e-9, "tyres {tyres}");
     }
 
     #[test]
     fn lane_loss_ignores_cautions_contact_back_to_back_and_implausible_stops() {
-        let priors = ShippedPriors::shipped();
+        let priors = fixture_priors();
         let prior = priors.pit.lane_loss_s;
         let lane = |pool: &LapPool| {
-            pool.estimate_pit_costs("Imola", "LMP2", None, priors)
+            pool.estimate_pit_costs("Imola", "LMP2", false, None, priors)
                 .lane_loss_s
         };
 
@@ -3417,12 +3605,12 @@ mod tests {
         // The rules hold every stop 40 s. Car 3 came in nearly empty after 29 laps and stood the
         // 40 s on the same compound: the minimum set that, not its fill, so it may have taken a
         // little fuel and kept its tyres, or anything up to 40 s of either
-        let priors = ShippedPriors::shipped();
+        let priors = fixture_priors();
         let mut pool = LapPool::new();
         push_laps(&mut pool, 3, 1..=33);
         pool.push_stop(stop(3, 29, 40.0, "Medium", "Medium"));
         let cars = [us(), car(3, 33)];
-        let held = LapPool::new().estimate_pit_costs("Imola", "LMP2", Some(40.0), priors);
+        let held = LapPool::new().estimate_pit_costs("Imola", "LMP2", false, Some(40.0), priors);
         let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &held, &cars);
         let r = state(&states, 3);
         assert_eq!(r.tyres.p_changed, 0.5);
@@ -3440,7 +3628,7 @@ mod tests {
             ..stop(1, 10, 40.0, "Medium", "Medium")
         });
         let rate = |min| {
-            pool.estimate_pit_costs("Imola", "LMP2", min, priors)
+            pool.estimate_pit_costs("Imola", "LMP2", false, min, priors)
                 .refuel_rate_l_per_s
         };
         assert_eq!(rate(Some(40.0)), priors.pit.refuel_rate_l_per_s);
@@ -3538,7 +3726,7 @@ mod tests {
             ..us()
         };
         let priors = ShippedPriors::shipped();
-        let costs = pool.estimate_pit_costs("Imola", "LMP2", Some(f64::NAN), priors);
+        let costs = pool.estimate_pit_costs("Imola", "LMP2", false, Some(f64::NAN), priors);
         assert!(costs.lane_loss_s.is_finite() && costs.refuel_rate_l_per_s.is_finite());
         assert!(costs.tyre_change_s.is_finite() && costs.min_stop_s.is_none());
 
@@ -3612,7 +3800,7 @@ mod tests {
 
     fn fit(pool: &LapPool, ctx: &FitContext) -> FittedCalibration {
         let mut rng = KeyedRng::new(1, 0, 0, RngPurpose::ParamDraw);
-        pool.fit(ctx, ShippedPriors::shipped(), &mut rng)
+        pool.fit(ctx, fixture_priors(), &mut rng)
     }
 
     /// A clear lap at 25 °C
@@ -3919,7 +4107,7 @@ mod tests {
 
     #[test]
     fn passing_chance_shrinks_toward_all_tracks_prior_when_track_has_no_battles() {
-        let prior = &ShippedPriors::shipped().passing;
+        let prior = &fixture_priors().passing;
         let shipped = |delta: f64| sigmoid(prior.intercept + prior.per_pace_delta_s * delta);
         // Car 2 runs half a second behind car 3, as fast, for 40 laps, passing it on `passes`
         let battles = |track: &str, passes: i64| -> Vec<LapRow> {
@@ -4221,5 +4409,75 @@ mod tests {
         // A car keeps its level within a draw, and at the mean both take the class's
         assert_eq!(cal.lap_time_s(3, 7, &at), cal.lap_time_s(3, 7, &at));
         assert_eq!(mean_lap(&cal, 7, &at), mean_lap(&cal, 8, &at));
+    }
+
+    #[test]
+    fn drying_stint_keeps_tyre_age_slope_non_negative() {
+        // Laps get faster over a damp Wet stint as the track evolves; the fit must not turn
+        // ageing Wets faster than fresh Wets or bias their dry pace below slicks.
+        let mut pool = LapPool::new();
+        let wet = Compound::from_name("Wet");
+        for l in 2..=15 {
+            let fuel = 75.0 - 2.5 * (l - 1) as f64;
+            let time = 104.0 - 0.5 * (l - 2) as f64;
+            for (v, is_player) in [(0, true), (2, false), (3, false)] {
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(wet.clone()),
+                    rear_compound: Some(wet.clone()),
+                    wetness_avg_pct: Some(5.0),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars: vec![
+                CarNow { laps_completed: 15, ..us() },
+                car(2, 15),
+                car(3, 15),
+            ],
+            compounds: vec![Compound::from_name("Medium"), wet.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let terms = cal.fitted_lap_terms(&wet);
+        for (k, slope) in terms.age.iter().enumerate() {
+            assert!(slope.mean >= -1e-5, "wet age knot {k} went negative: {slope:?}");
+        }
+        let fresh = cond(&wet, 0.0, 0.0, 20.0);
+        let aged = cond(&wet, 0.0, 20.0, 20.0);
+        for d in 0..DRAWS {
+            assert!(
+                cal.lap_time_s(d, 0, &aged) >= cal.lap_time_s(d, 0, &fresh) - 1e-9,
+                "draw {d}: aged {} < fresh {}",
+                cal.lap_time_s(d, 0, &aged),
+                cal.lap_time_s(d, 0, &fresh),
+            );
+        }
+    }
+
+    #[test]
+    fn load_effect_stays_non_negative_across_all_draws() {
+        // Even when the load prior sd exceeds its mean, no draw may make heavier fuel faster.
+        let pool = LapPool::new();
+        let mut priors = fixture_priors().clone();
+        priors.load.per_litre = 0.0002;
+        priors.load.sd = 0.0004;
+        let mut rng = KeyedRng::new(7, 0, 0, RngPurpose::ParamDraw);
+        let cal = pool.fit(&fit_ctx(), &priors, &mut rng);
+        let medium = Compound::from_name("Medium");
+        let light = cond(&medium, 0.0, 5.0, 5.0);
+        let heavy = cond(&medium, 0.0, 5.0, 70.0);
+        for d in 0..DRAWS {
+            assert!(
+                cal.lap_time_s(d, 0, &heavy) >= cal.lap_time_s(d, 0, &light) - 1e-9,
+                "draw {d}: heavy {} < light {}",
+                cal.lap_time_s(d, 0, &heavy),
+                cal.lap_time_s(d, 0, &light),
+            );
+        }
     }
 }
