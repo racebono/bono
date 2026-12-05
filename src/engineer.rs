@@ -35,6 +35,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use acknowledgement::Acknowledgement;
+use analyst::{
+    brief::BriefStore,
+    session::{Race, RaceAnalyst},
+};
 use answer::{
     client::{
         AnswerClient, AnswerEvent, AnswerMode, AnswerReply, AnswerRequest, ReplyLanguage, Route,
@@ -53,6 +57,7 @@ use tool::{ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool, row, 
 use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
+pub(crate) mod analyst;
 pub(crate) mod answer;
 mod pit;
 mod schedule;
@@ -193,6 +198,12 @@ pub struct Engineer {
     /// Cloud's `wake_analyst`, in races), once something listens (see
     /// [`Self::set_analyst_wake_tx`])
     analyst_wake: Option<mpsc::UnboundedSender<String>>,
+    /// The race analyst, for LMU races
+    analyst: RaceAnalyst,
+    /// Bono Cloud's session lease for the signed-in account (its user id), which the
+    /// conversation and the race analyst share: ended here, once the game's over, neither uses
+    /// it, the account changes, or the app quits
+    cloud_lease: Option<(String, Lease)>,
     /// The schedule's clock, when a test sets it: it stands still, and the test moves it on
     #[cfg(test)]
     clock: Option<Instant>,
@@ -672,8 +683,6 @@ struct Session {
     /// The account's user id, when the conversation is the account's (Bono Cloud's): it ends
     /// once that account signs out
     user: Option<String>,
-    /// Bono Cloud's session lease, ended without waiting for the conversation
-    lease: Option<Lease>,
     state: Arc<Mutex<SessionState>>,
     /// [`SessionState::starts`], read without waiting for the conversation
     starts: Arc<AtomicU32>,
@@ -730,17 +739,12 @@ impl Answers for AnswerClient {
 }
 
 impl Answerer {
-    /// Starts the conversation over: forgets what was said, and ends Bono Cloud's lease (the next
-    /// request starts another).
+    /// Starts the conversation over: forgets what was said. Bono Cloud's lease goes on: it's the
+    /// game session's (see `Engineer::cloud_lease`).
     fn reset(&mut self) {
         match self {
             Answerer::Model(model) => model.reset(),
-            Answerer::Cloud(cloud) => {
-                lock(&cloud.transcript).clear();
-                if let Some(lease) = &cloud.lease {
-                    lease.lease().end();
-                }
-            }
+            Answerer::Cloud(cloud) => lock(&cloud.transcript).clear(),
         }
     }
 
@@ -764,13 +768,6 @@ impl Answerer {
         }
     }
 
-    /// Bono Cloud's lease, to end it without the conversation (which may be answering).
-    fn lease(&self) -> Option<Lease> {
-        match self {
-            Answerer::Model(model) => model.lease(),
-            Answerer::Cloud(cloud) => cloud.lease.as_ref().map(|lease| lease.lease().clone()),
-        }
-    }
 }
 
 /// `mutex`, locked: one a panic poisoned is taken as it is.
@@ -816,6 +813,8 @@ struct SessionState {
 impl Engineer {
     pub fn new(client: reqwest::Client, account: Option<Account>) -> Self {
         Self {
+            analyst: RaceAnalyst::new(client.clone()),
+            cloud_lease: None,
             client,
             account,
             chat: Vec::new(),
@@ -1236,9 +1235,6 @@ impl Engineer {
     /// requests.)
     pub fn new_session(&mut self) {
         self.stop();
-        if let Some(lease) = self.session.as_ref().and_then(|s| s.lease.as_ref()) {
-            lease.end();
-        }
         self.new_session = true;
         self.clear_requests();
         // About the conversation that's over
@@ -1332,6 +1328,63 @@ impl Engineer {
             ));
         }
         self.sync_conditions();
+    }
+
+    /// Has the race analyst follow the race: it starts and stops its worker, and tells it about
+    /// the race at each new progress snapshot. Nothing here waits: what it reads is in memory,
+    /// and what it asks of the website or the recording runs on the runtime.
+    fn follow_race(&mut self, rt: &Handle, sim: Option<&Sim>, config: &Config) {
+        let lang = self.language(config);
+        let lease = self.cloud_lease();
+        let config_now = config.get();
+        let race = Race {
+            enabled: *config_now.race_analyst(),
+            account: self.account.as_ref(),
+            tool: self.tool.as_ref(),
+            progress: self.progress.as_ref(),
+            pit: sim.and_then(|sim| sim.pit()),
+            lease: lease.as_ref(),
+            lang,
+        };
+        self.analyst.update(rt, race);
+    }
+
+    /// Bono Cloud's lease for the signed-in account, made the first time it's asked for. Another
+    /// account's is closed: a turn of its still under way can't start another.
+    fn cloud_lease(&mut self) -> Option<Lease> {
+        let user = self
+            .account
+            .as_ref()
+            .and_then(|account| match account.status() {
+                Status::SignedIn(user) => Some(user.id),
+                Status::SignedOut => None,
+            });
+        if self.cloud_lease.as_ref().map(|(id, _)| id) != user.as_ref()
+            && let Some((_, lease)) = self.cloud_lease.take()
+        {
+            lease.close();
+        }
+        let (user, account) = (user?, self.account.as_ref()?);
+        let (_, lease) = self
+            .cloud_lease
+            .get_or_insert_with(|| (user, Lease::new(account.clone(), self.client.clone())));
+        Some(lease.clone())
+    }
+
+    /// Whether the signed-in account may use the race analyst, as last asked
+    pub fn analyst_entitled(&self) -> bool {
+        self.analyst.entitled()
+    }
+
+    /// The race analyst's brief, while it runs, for the answer path
+    #[allow(dead_code)] // read by the answer path, still to be built
+    pub fn brief_store(&self) -> Option<BriefStore> {
+        self.analyst.brief_store()
+    }
+
+    /// The spotter just said `text` (in English): the race analyst doesn't repeat it
+    pub fn notify_spotter_call(&self, text: String) {
+        self.analyst.spotter_called(text);
     }
 
     /// Applies a finished turn's changes to the requests, at the newest progress. Those that
@@ -1556,6 +1609,12 @@ impl Engineer {
     fn drop_tool(&mut self, rt: &Handle) {
         if let Some(tool) = self.tool.take() {
             rt.spawn_blocking(move || drop(tool));
+            // The game's over: so is its lease. The race analyst stops first, so a wake of its
+            // can't start the lease again for the old game.
+            self.analyst.stop();
+            if let Some((_, lease)) = &self.cloud_lease {
+                lease.end();
+            }
             // Registered with the tool that's gone
             self.registered.clear();
             self.progress = None;
@@ -2164,17 +2223,18 @@ impl Engineer {
                 }
             }
         }
-        // Bono Cloud's no longer picked: its lease isn't needed until it is again (the conversation
-        // goes with the next question)
-        if let Some(session) = &self.session
-            && let Some(lease) = &session.lease
-            && session.model != config.get().model
+        // Bono Cloud's no longer picked, and the race analyst doesn't draw on the lease (it isn't
+        // running, or Bono Cloud halted it): the lease isn't needed until one of them asks again
+        if !matches!(config.get().model.provider(), ModelProvider::BonoCloud)
+            && !self.analyst.draws_on_lease()
+            && let Some((_, lease)) = &self.cloud_lease
         {
             lease.end();
         }
 
         // Before a turn's changes are applied, at the newest progress
         self.follow_progress();
+        self.follow_race(rt, sim.as_deref(), config);
 
         if let Some(turn) = &mut self.turn {
             turn.write_into(&mut self.chat);
@@ -2624,10 +2684,11 @@ impl Engineer {
         });
     }
 
-    /// A new conversation with `model`, given `tools`.
+    /// A new conversation with `model`, given `tools`. Bono Cloud's draws on `lease`.
     fn conversation(
         &self,
         model: &ModelConfig,
+        lease: Option<&Lease>,
         sim: &'static str,
         has_pit: bool,
         corner_names: bool,
@@ -2639,26 +2700,27 @@ impl Engineer {
         }
         provider::conversation(
             model,
-            self.account.as_ref(),
+            lease,
             system_prompt(Some(sim), has_pit, corner_names),
             tools,
             self.client.clone(),
         )
     }
 
-    /// Bono Cloud's answer path, as `account` (signed in), for `sim`, with the pit service rules
-    /// when the session `has_pit` and calling corners by name when `corner_names`. Its tool calls
-    /// run on `tools`, and Hard's `score_custom_plan` on `tool`'s strategy engine, when it has one.
+    /// Bono Cloud's answer path, drawing on `lease` (the signed-in account's), for `sim`, with the
+    /// pit service rules when the session `has_pit` and calling corners by name when
+    /// `corner_names`. Its tool calls run on `tools`, and Hard's `score_custom_plan` on `tool`'s
+    /// strategy engine, when it has one.
     fn cloud(
         &self,
-        account: &Account,
+        lease: &Lease,
         sim: &'static str,
         has_pit: bool,
         corner_names: bool,
         tool: &EngineerTool,
         mut tools: Tools,
     ) -> Cloud {
-        let lease = HeldLease::new(account.clone(), self.client.clone());
+        let lease = HeldLease::new(lease.clone());
         let prompts = build_prompts(Some(sim), has_pit, corner_names);
         let tool_defs = answer_tools(tool, has_pit, &mut tools);
         let client = AnswerClient::new(lease.lease().clone(), prompts, tool_defs);
@@ -2673,7 +2735,7 @@ impl Engineer {
     }
 
     fn start(
-        &self,
+        &mut self,
         config: &Config,
         sim: &'static str,
         pool: Pool,
@@ -2690,16 +2752,20 @@ impl Engineer {
         // Taken before the conversation: if the account signs out meanwhile, it ends next frame
         let (user, answerer) = match model.provider() {
             ModelProvider::BonoCloud => {
-                let account = self.account.as_ref();
-                let Some((account, Status::SignedIn(user))) = account.map(|a| (a, a.status()))
-                else {
+                let user = match self.account.as_ref().map(Account::status) {
+                    Some(Status::SignedIn(user)) => user.id,
+                    Some(Status::SignedOut) | None => {
+                        anyhow::bail!(t!("provider.bono_cloud_sign_in"))
+                    }
+                };
+                let Some(lease) = self.cloud_lease() else {
                     anyhow::bail!(t!("provider.bono_cloud_sign_in"));
                 };
-                let cloud = self.cloud(account, sim, has_pit, corner_names, &tool, tools);
-                (Some(user.id), Answerer::Cloud(cloud))
+                let cloud = self.cloud(&lease, sim, has_pit, corner_names, &tool, tools);
+                (Some(user), Answerer::Cloud(cloud))
             }
             ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
-                let model = self.conversation(&model, sim, has_pit, corner_names, tools)?;
+                let model = self.conversation(&model, None, sim, has_pit, corner_names, tools)?;
                 (None, Answerer::Model(model))
             }
         };
@@ -2714,7 +2780,6 @@ impl Engineer {
             has_pit,
             corner_names,
             user,
-            lease: answerer.lease(),
             transcript: match &answerer {
                 Answerer::Cloud(cloud) => Some(cloud.transcript.clone()),
                 Answerer::Model(_) => None,
@@ -2744,17 +2809,31 @@ impl Engineer {
 
         self.stop();
         self.schedule.clear();
+        let analyst_released = self.analyst.quit();
+        let lease = self.cloud_lease.take().map(|(_, lease)| lease);
         let session = self.session.take();
         let tool = self.tool.take();
         let aborted = std::mem::take(&mut self.aborted);
         rt.spawn(async move {
-            if let Some(lease) = session.as_ref().and_then(|s| s.lease.as_ref())
-                && tokio::time::timeout(WAIT, lease.end_and_wait())
-                    .await
-                    .is_err()
-            {
-                log::warn!("Gave up ending the Cloud session lease: it expires on its own");
-            }
+            let ended = async {
+                if let Some(lease) = &lease
+                    && tokio::time::timeout(WAIT, lease.close_and_wait())
+                        .await
+                        .is_err()
+                {
+                    log::warn!("Gave up ending the Cloud session lease: it expires on its own");
+                }
+            };
+            // The race analyst's worker may hold the recording's last reference a little longer,
+            // as it clears its brief
+            let analyst = async {
+                if let Some(released) = analyst_released
+                    && tokio::time::timeout(WAIT, released).await.is_err()
+                {
+                    log::warn!("Gave up waiting for the race analyst to let go of the recording");
+                }
+            };
+            tokio::join!(ended, analyst);
             // Closing the final pool reference joins SQLite workers, including an interrupted
             // snapshot's job. Keep this off both the UI and the async executor's workers, and
             // so after the aborted turns holding it are gone (see `drop_session`).
@@ -4730,7 +4809,6 @@ mod tests {
                 has_pit: false,
                 corner_names: false,
                 user: None,
-                lease: None,
                 transcript: None,
                 state: Arc::new(Mutex::new(SessionState {
                     answerer: Answerer::Model(Box::new(RecordingModel(Arc::new(
@@ -4813,7 +4891,6 @@ mod tests {
             has_pit: false,
             corner_names: false,
             user: None,
-            lease: None,
             transcript: None,
             state,
             starts: Arc::default(),
@@ -5158,7 +5235,6 @@ mod tests {
                 has_pit: false,
                 corner_names: *config.get().corner_names(),
                 user: None,
-                lease: None,
                 transcript,
                 state: Arc::new(Mutex::new(SessionState {
                     answerer,

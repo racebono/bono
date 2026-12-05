@@ -108,6 +108,22 @@ pub async fn authorized(account: &Account, client: &reqwest::Client) -> anyhow::
     }
 }
 
+/// Whether `account` may use the race analyst, as the website says. Like [`authorized`], a `403`
+/// or `404` is a final no.
+pub async fn analyst_enabled(account: &Account, client: &reqwest::Client) -> anyhow::Result<bool> {
+    match entitlement(Some(account), client).await {
+        Ok(entitlement) => Ok(entitlement.analyst.is_some_and(|analyst| analyst.enabled)),
+        Err(e)
+            if e.downcast_ref::<claude::ApiError>().is_some_and(|e| {
+                matches!(e.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+            }) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// What an account may still use of Bono Cloud, as the website says (`/v1/entitlement`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,6 +135,30 @@ pub struct Entitlement {
     /// How long the rest of the week's allowance lasts, roughly, in hours of driving
     #[serde(default)]
     pub estimated_hours_left: Option<f64>,
+    /// The race analyst's access and allowance, from websites that offer it. One that can't be
+    /// read is none (no access), and leaves the rest readable.
+    #[serde(default, deserialize_with = "analyst_or_none")]
+    pub analyst: Option<AnalystEntitlement>,
+}
+
+/// The analyst's entitlement, or none if it can't be read.
+fn analyst_or_none<'de, D>(deserializer: D) -> Result<Option<AnalystEntitlement>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// Whether an account may use the race analyst (`/v1/analyst`), and its own weekly allowance,
+/// apart from the conversation's.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalystEntitlement {
+    pub enabled: bool,
+    #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))] // shown with the allowance, still to be built
+    pub week: Option<Week>,
 }
 
 /// The week's allowance, in micro-USD.
@@ -262,11 +302,11 @@ impl GameSession {
     }
 }
 
-/// A conversation's Cloud session lease: a share of the week's allowance the website reserves for
-/// one game session, which its requests draw on (sent as their `session_id`) instead of the daily
-/// ceiling. Started before the session's first request, and ended when the session changes, the
-/// conversation starts over, or it's let go of. One never ended expires on its own, and gives
-/// back what it held then.
+/// An account's Cloud session lease, shared by the engineer's conversation and the race analyst: a
+/// share of the week's allowance the website reserves for one game session, which their requests
+/// draw on (sent as their `session_id`) instead of the daily ceiling. Started before the session's
+/// first request, and ended when the session changes or by whoever holds it (the engineer) once
+/// it's not needed. One never ended expires on its own, and gives back what it held then.
 ///
 /// Clones share the lease: ending any ends it.
 #[derive(Clone)]
@@ -280,6 +320,9 @@ struct LeaseKeeper {
     /// it's seen before with the same lease, even once it's ended
     nonce: u64,
     state: Mutex<LeaseState>,
+    /// Held while a lease is asked for, so requests sharing it (the conversation's and the
+    /// analyst's) start one, not one each
+    starting: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -294,8 +337,10 @@ struct LeaseState {
     /// The token the last request was sent with: once the account signs out, the lease is
     /// ended with it
     token: Option<String>,
-    /// When the conversation last sent a request (pings aren't counted)
+    /// When the conversation last sent a request (pings and the analyst's turns aren't counted)
     last_request: Option<Instant>,
+    /// Ended for good (see [`Lease::close`]): no request starts another
+    closed: bool,
 }
 
 /// What the website answers a lease with.
@@ -307,13 +352,14 @@ struct LeaseBody {
 impl Lease {
     /// A lease for `account`'s requests, started by the first one with a game session to draw
     /// on (see [`Self::set_game`]).
-    pub(crate) fn new(account: Account, client: reqwest::Client) -> Self {
+    pub fn new(account: Account, client: reqwest::Client) -> Self {
         Self(Arc::new(LeaseKeeper {
             base_url: base_url(&account),
             account,
             client,
             nonce: rand::random(),
             state: Mutex::default(),
+            starting: tokio::sync::Mutex::default(),
         }))
     }
 
@@ -321,9 +367,19 @@ impl Lease {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Where the website's API is (`…/api/cloud`)
+    pub fn base_url(&self) -> &str {
+        &self.0.base_url
+    }
+
+    /// The client the lease's requests go through
+    pub fn client(&self) -> &reqwest::Client {
+        &self.0.client
+    }
+
     /// The game session the requests are for now: another one ends the lease, and the next
     /// request starts one for it.
-    pub(crate) fn set_game(&self, game: GameSession) {
+    pub fn set_game(&self, game: GameSession) {
         let ended = {
             let mut state = self.state();
             let same = state.game.as_ref().is_some_and(|g| g.key == game.key);
@@ -355,11 +411,19 @@ impl Lease {
         }
     }
 
-    /// Ends the lease, if there's one, and waits for the website to say so (e.g. as the app
-    /// quits, when nothing would be left to wait for it).
-    pub async fn end_and_wait(&self) {
+    /// Ends the lease for good, without waiting for the website: no request starts another, so a
+    /// turn still under way on it can't start one nobody would end.
+    pub fn close(&self) {
+        self.state().closed = true;
+        self.end();
+    }
+
+    /// Ends the lease for good, as [`Lease::close`], and waits for the website to say so (e.g.
+    /// as the app quits, when nothing would be left to wait for it).
+    pub async fn close_and_wait(&self) {
         let ended = {
             let mut state = self.state();
+            state.closed = true;
             state.started += 1;
             state.id.take()
         };
@@ -581,19 +645,105 @@ fn client_session_id(nonce: u64, count: u64, key: &str) -> String {
     id
 }
 
+impl Lease {
+    /// The account's token for the conversation's next request, or a new one in place of
+    /// `rejected`, which the website turned down (`401`). The request counts as the pilot's, for
+    /// keeping the website warm.
+    pub async fn bearer_token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        let token = self.token(rejected).await?;
+        self.state().last_request = Some(Instant::now());
+        Ok(token)
+    }
+
+    /// The account's token as [`Lease::bearer_token`], for a request that isn't the pilot's (the
+    /// race analyst's): it doesn't keep the website warm.
+    pub async fn background_token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        self.token(rejected).await
+    }
+
+    async fn token(&self, rejected: Option<&str>) -> anyhow::Result<String> {
+        let account = &self.0.account;
+        let token = match rejected {
+            Some(token) => refresh_token(account, token).await,
+            None => access_token(account).await,
+        }?;
+        self.state().token = Some(token.clone());
+        Ok(token)
+    }
+
+    /// The lease's id for the next request, starting one if need be (`None`: it's sent without
+    /// one), or another in place of `rejected`, which the website said is no longer valid
+    /// (`409 invalid_session`). An error when the website won't lease anything to the account
+    /// (no access, or no allowance left).
+    pub async fn acquire_session_id(
+        &self,
+        rejected: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        if rejected.is_some() {
+            let mut state = self.state();
+            if state.id.as_deref() == rejected {
+                state.id = None;
+            }
+        }
+        // One lease is asked for at a time: a request that waited for it finds it started
+        let _starting = self.0.starting.lock().await;
+        let (game, client_session_id, generation) = {
+            let mut state = self.state();
+            if state.closed {
+                anyhow::bail!("the Cloud session lease was closed");
+            }
+            let Some(game) = state.game.clone() else {
+                return Ok(None);
+            };
+            if let Some(id) = &state.id {
+                return Ok(Some(id.clone()));
+            }
+            if state.retry_at.is_some_and(|at| Instant::now() < at) {
+                return Ok(None);
+            }
+            state.started += 1;
+            let id = client_session_id(self.0.nonce, state.started, &game.key);
+            (game, id, state.started)
+        };
+
+        match self.start(&game, &client_session_id).await {
+            Ok(id) => {
+                let mut state = self.state();
+                let current = state.game.as_ref().is_some_and(|g| g.key == game.key);
+                if current && state.started == generation && state.id.is_none() {
+                    log::info!(
+                        "Started Cloud session lease {id} for {} ({} minutes)",
+                        game.key,
+                        game.expected_minutes
+                    );
+                    state.id = Some(id.clone());
+                    return Ok(Some(id));
+                }
+                // The session changed meanwhile, or the lease was closed: it isn't this one's
+                let closed = state.closed;
+                drop(state);
+                self.end_in_background(id);
+                match closed {
+                    true => anyhow::bail!("the Cloud session lease was closed"),
+                    false => Ok(None),
+                }
+            }
+            Err(e) if no_lease_allowed(&e) => Err(readable_error(e)),
+            Err(e) => {
+                log::warn!(
+                    "Couldn't start a Cloud session lease, asking without one (it counts \
+                     against the daily ceiling): {e:#}"
+                );
+                self.state().retry_at = Some(Instant::now() + LEASE_RETRY);
+                Ok(None)
+            }
+        }
+    }
+}
+
 impl claude::BearerSource for Lease {
     fn token<'a>(&'a self, rejected: Option<&'a str>) -> BoxFuture<'a, anyhow::Result<String>> {
-        Box::pin(async move {
-            let account = &self.0.account;
-            let token = match rejected {
-                Some(token) => refresh_token(account, token).await,
-                None => access_token(account).await,
-            }?;
-            let mut state = self.state();
-            state.token = Some(token.clone());
-            state.last_request = Some(Instant::now());
-            Ok(token)
-        })
+        Box::pin(self.bearer_token(rejected))
     }
 }
 
@@ -602,55 +752,7 @@ impl claude::LeaseSource for Lease {
         &'a self,
         rejected: Option<&'a str>,
     ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-        Box::pin(async move {
-            let (game, client_session_id, generation) = {
-                let mut state = self.state();
-                if rejected.is_some() && state.id.as_deref() == rejected {
-                    state.id = None;
-                }
-                let Some(game) = state.game.clone() else {
-                    return Ok(None);
-                };
-                if let Some(id) = &state.id {
-                    return Ok(Some(id.clone()));
-                }
-                if state.retry_at.is_some_and(|at| Instant::now() < at) {
-                    return Ok(None);
-                }
-                state.started += 1;
-                let id = client_session_id(self.0.nonce, state.started, &game.key);
-                (game, id, state.started)
-            };
-
-            match self.start(&game, &client_session_id).await {
-                Ok(id) => {
-                    let mut state = self.state();
-                    let current = state.game.as_ref().is_some_and(|g| g.key == game.key);
-                    if current && state.started == generation && state.id.is_none() {
-                        log::info!(
-                            "Started Cloud session lease {id} for {} ({} minutes)",
-                            game.key,
-                            game.expected_minutes
-                        );
-                        state.id = Some(id.clone());
-                        return Ok(Some(id));
-                    }
-                    // The session changed meanwhile: the lease isn't this one's
-                    drop(state);
-                    self.end_in_background(id);
-                    Ok(None)
-                }
-                Err(e) if no_lease_allowed(&e) => Err(readable_error(e)),
-                Err(e) => {
-                    log::warn!(
-                        "Couldn't start a Cloud session lease, asking without one (it counts \
-                         against the daily ceiling): {e:#}"
-                    );
-                    self.state().retry_at = Some(Instant::now() + LEASE_RETRY);
-                    Ok(None)
-                }
-            }
-        })
+        Box::pin(self.acquire_session_id(rejected))
     }
 }
 
@@ -662,8 +764,9 @@ fn no_lease_allowed(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A conversation's [`Lease`], kept warm while it follows a game session (see
-/// [`Self::set_game`]), and ended once it's let go of.
+/// A hold on the account's shared [`Lease`] (see `Engineer::cloud_lease`) for one conversation:
+/// it keeps the website warm while the conversation follows a game session. Ending the lease is
+/// its owner's (the engineer's), not the hold's.
 pub struct HeldLease {
     lease: Lease,
     /// Keeps the website warm while the engineer follows a game session
@@ -671,10 +774,10 @@ pub struct HeldLease {
 }
 
 impl HeldLease {
-    /// A lease for `account`'s requests (see [`Lease::new`]).
-    pub fn new(account: Account, client: reqwest::Client) -> Self {
+    /// A hold on `lease`, not yet keeping the website warm
+    pub fn new(lease: Lease) -> Self {
         Self {
-            lease: Lease::new(account, client),
+            lease,
             keep_warm: None,
         }
     }
@@ -701,25 +804,27 @@ impl Drop for HeldLease {
         if let Some(keep_warm) = self.keep_warm.take() {
             keep_warm.abort();
         }
-        self.lease.end();
     }
 }
 
-/// A conversation with Bono Cloud, as `account`.
+/// A conversation with Bono Cloud, as its lease's account.
 pub struct Conversation {
     inner: claude::Conversation,
     lease: HeldLease,
 }
 
 impl Conversation {
+    /// A conversation drawing on `lease`, the signed-in account's: whoever holds it ends it.
     pub fn new(
-        account: Option<&Account>,
+        lease: Option<&Lease>,
         system: Arc<str>,
         tools: Tools,
         client: reqwest::Client,
     ) -> anyhow::Result<Self> {
-        let account = signed_in(account)?;
-        let lease = HeldLease::new(account.clone(), client.clone());
+        let lease = (lease.filter(|lease| signed_in(Some(&lease.0.account)).is_ok()))
+            .with_context(|| t!("provider.bono_cloud_sign_in"))?;
+        let lease = HeldLease::new(lease.clone());
+        let account = &lease.lease().0.account;
         // The rest is Claude's defaults: none of it is the pilot's to change
         let mut builder = claude::ConversationBuilder::from_config(&ClaudeConfig::default());
         builder
@@ -760,10 +865,9 @@ impl Model for Conversation {
         })
     }
 
-    /// Also ends the lease: the next request starts another.
+    /// The lease goes on: it's the game session's, not the conversation's.
     fn reset(&mut self) {
         self.inner.reset();
-        self.lease.lease().end();
     }
 
     #[inline]
@@ -777,10 +881,6 @@ impl Model for Conversation {
 
     fn set_game_session(&mut self, game: &GameSession) {
         self.lease.set_game(game);
-    }
-
-    fn lease(&self) -> Option<Lease> {
-        Some(self.lease.lease().clone())
     }
 
     fn set_tool_result_note(&mut self, note: Option<Arc<str>>) {
@@ -997,7 +1097,7 @@ pub(crate) mod tests {
 
     fn conversation(account: &Account, tools: Tools) -> Conversation {
         Conversation::new(
-            Some(account),
+            Some(&Lease::new(account.clone(), reqwest::Client::new())),
             "You are a race engineer.".into(),
             tools,
             reqwest::Client::new(),
@@ -1084,7 +1184,7 @@ pub(crate) mod tests {
         let mut tools = Tools::default();
         tools.insert("gap", None, json!({"type": "object"}), Gap);
         let mut conversation = Conversation::new(
-            Some(&account),
+            Some(&Lease::new(account.clone(), reqwest::Client::new())),
             "x".repeat(66_000).into(),
             tools,
             reqwest::Client::new(),
@@ -1611,6 +1711,104 @@ pub(crate) mod tests {
                 .collect::<std::collections::HashSet<_>>();
             assert_eq!(keys.len(), 3);
         }
+    }
+
+    #[test]
+    fn entitlement_deserializes_with_and_without_analyst_field() {
+        let legacy: Entitlement =
+            serde_json::from_str(r#"{"status":"active","week":null}"#).unwrap();
+        assert!(legacy.analyst.is_none());
+        let v2: Entitlement = serde_json::from_str(
+            r#"{"status":"active","analyst":{"enabled":true,"week":{"used":10,"budget":500000,"reserved":0}}}"#,
+        )
+        .unwrap();
+        let analyst = v2.analyst.unwrap();
+        assert!(analyst.enabled);
+        assert_eq!(analyst.week.unwrap().budget, 500_000);
+    }
+
+    #[test]
+    fn unreadable_analyst_entitlement_is_none_and_leaves_the_rest() {
+        for analyst in [
+            r#"{"enabled":true,"week":{"used":10,"budget":500000}}"#,
+            r#""yes""#,
+            r#"{"week":null}"#,
+        ] {
+            let entitlement: Entitlement = serde_json::from_str(&format!(
+                r#"{{"status":"active","estimatedHoursLeft":3.5,"analyst":{analyst}}}"#
+            ))
+            .unwrap();
+            assert!(entitlement.analyst.is_none(), "{analyst}");
+            assert_eq!(entitlement.status, "active");
+            assert_eq!(entitlement.estimated_hours_left, Some(3.5));
+        }
+    }
+
+    #[tokio::test]
+    async fn analyst_access_is_final_on_403_and_404_but_not_on_other_errors() {
+        for (status, enabled) in [(403, Some(false)), (404, Some(false)), (500, None)] {
+            let (url, _) = mock(vec![cloud_error(status, "error")]).await;
+            let account = signed_in(url, "access-1");
+            let result = analyst_enabled(&account, &reqwest::Client::new()).await;
+            assert_eq!(result.ok(), enabled, "{status}");
+        }
+        let (url, _) = mock(vec![(
+            200,
+            json!({"status": "active", "analyst": {"enabled": true}}).to_string(),
+        )])
+        .await;
+        let account = signed_in(url, "access-1");
+        assert!(
+            analyst_enabled(&account, &reqwest::Client::new())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_lease_starts_no_other_and_background_requests_dont_keep_it_warm() {
+        let (url, requests) = mock(vec![
+            lease_body("only"),
+            (200, json!({"ok": true}).to_string()),
+        ])
+        .await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.set_game(game("track|race|1"));
+        lease.background_token(None).await.unwrap();
+        assert!(lease.state().last_request.is_none());
+        lease.bearer_token(None).await.unwrap();
+        assert!(lease.state().last_request.is_some());
+
+        assert_eq!(
+            lease.acquire_session_id(None).await.unwrap().as_deref(),
+            Some("only")
+        );
+        lease.close_and_wait().await;
+        // A turn still under way on it
+        assert!(lease.acquire_session_id(None).await.is_err());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .0
+                .starts_with("post /api/cloud/v1/sessions/only/end ")
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_sharing_a_lease_start_one() {
+        let (url, requests) = mock(vec![lease_body("only")]).await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.set_game(game("track|race|1"));
+        let (first, second) = tokio::join!(
+            lease.acquire_session_id(None),
+            lease.acquire_session_id(None)
+        );
+        assert_eq!(first.unwrap().as_deref(), Some("only"));
+        assert_eq!(second.unwrap().as_deref(), Some("only"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
     }
 
     #[test]

@@ -109,11 +109,6 @@ pub trait Model: Send {
     /// for it (see [`bono_cloud::Lease`]); the others don't need to know.
     fn set_game_session(&mut self, _game: &bono_cloud::GameSession) {}
 
-    /// Bono Cloud's lease, to end it without the conversation (which may be answering).
-    fn lease(&self) -> Option<bono_cloud::Lease> {
-        None
-    }
-
     /// A note added after the tool results of the next questions' turns, e.g. which language to
     /// answer in: it's then the last thing the model reads before answering, after telemetry in
     /// another language. `None`: no note. Claude's conversations add it as a text block after the results; the others don't.
@@ -163,18 +158,18 @@ pub fn steer_text(questions: &[String]) -> String {
 }
 
 /// A conversation with the model `config` picks, with the `system` prompt and `tools`. Bono
-/// Cloud's is as `account`.
+/// Cloud's draws on `lease`, the signed-in account's.
 pub fn conversation(
     config: &ModelConfig,
-    account: Option<&Account>,
+    lease: Option<&bono_cloud::Lease>,
     system: Arc<str>,
     tools: Tools,
     client: reqwest::Client,
 ) -> anyhow::Result<Box<dyn Model>> {
     Ok(match config.provider() {
-        ModelProvider::BonoCloud => Box::new(bono_cloud::Conversation::new(
-            account, system, tools, client,
-        )?),
+        ModelProvider::BonoCloud => {
+            Box::new(bono_cloud::Conversation::new(lease, system, tools, client)?)
+        }
         ModelProvider::Claude => Box::new(claude::Conversation::new(
             &config.claude,
             system,

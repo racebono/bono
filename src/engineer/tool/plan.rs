@@ -1,11 +1,14 @@
 //! Hard's `score_custom_plan` (`answer::prompt::score_custom_plan_tool_def`): the tool's input read
 //! into the strategy engine's `CustomPlan`, scored against its current race search, and answered
-//! in words. The input is the analyst's `score_custom_plan`'s, but for naming the rival by vehicle
-//! id, as Hard's snapshot does.
+//! in words. The input is the analyst's `score_custom_plan`'s (`analyst::plan`), its `service` read
+//! the same way, but for naming the rival by vehicle id, as Hard's snapshot does.
 
 use super::{Engineer, derived::custom_plan_text};
 use crate::{
-    engineer::strategy::{Compound, FuelTarget, Move, PitServiceChoice, search::CustomPlan},
+    engineer::{
+        analyst::plan::{ServiceArgs, parse_service},
+        strategy::{Move, search::CustomPlan},
+    },
     provider::ToolHandler,
 };
 use anyhow::anyhow;
@@ -72,23 +75,6 @@ enum PlanKind {
     StopOnLap,
 }
 
-#[derive(Deserialize)]
-struct ServiceArgs {
-    compound: String,
-    change_tyres: bool,
-    fuel: FuelArg,
-    short_fill_laps: Option<f64>,
-    repair_bodywork: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum FuelArg {
-    ToFlag,
-    Full,
-    ShortFill,
-}
-
 /// The plan in `input`, or why it isn't one. The tool's schema can't say which fields a plan
 /// needs, so they're checked here
 fn parse(input: &Value) -> Result<CustomPlan, String> {
@@ -118,33 +104,11 @@ fn parse(input: &Value) -> Result<CustomPlan, String> {
     })
 }
 
-/// The stop a plan boxes for, or why it's missing
-fn parse_service(service: Option<ServiceArgs>) -> Result<PitServiceChoice, String> {
-    let service = service.ok_or("every plan but stay_out needs service")?;
-    if service.compound.trim().is_empty() {
-        return Err("service needs a compound".into());
-    }
-    let fuel = match service.fuel {
-        FuelArg::ToFlag => FuelTarget::ToFlag,
-        FuelArg::Full => FuelTarget::Full,
-        FuelArg::ShortFill => match service.short_fill_laps {
-            Some(laps) if laps >= 1.0 => FuelTarget::ShortFillLaps(laps),
-            _ => return Err("short_fill needs short_fill_laps, 1 or more".into()),
-        },
-    };
-    Ok(PitServiceChoice {
-        compound: Compound::from_name(&service.compound),
-        change_tyres: service.change_tyres,
-        fuel,
-        repair_bodywork: service.repair_bodywork,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engineer::strategy::{
-        LeadDelta,
+        Compound, FuelTarget, LeadDelta, PitServiceChoice,
         search::{CustomPlanResult, Expected},
     };
     use serde_json::json;

@@ -1442,7 +1442,7 @@ fn lead_text(lead: &LeadDelta) -> String {
     )
 }
 
-/// `score_custom_plan`'s answer, with the figures of a `plan` row of `strategy_now` and its race
+/// `score_custom_plan`'s answer, the analyst's and Hard's, with the figures of a `plan` row of `strategy_now` and its race
 /// time: "stay out to lap 30, then box: new Wet, full tank: P3.2 (P2–P5) in class, 41.0 laps,
 /// 3712.4 s (3700.1–3725.0 s) at the flag; ahead of the leading move (stay out) by -0.20 places
 /// (±0.10) and -2.1 s (±0.9), over 256 races"
@@ -1489,42 +1489,62 @@ fn stop_text(who: &str, stop: &StopForecast) -> String {
 /// A move in words: "stay out", "box now: new Medium, fuel to the flag", "box opposite vehicle 4
 /// (if it stays out): ..."
 fn move_text(m: &Move) -> String {
+    move_with(m, service_text)
+}
+
+/// A move's call, as the engine counts how long one leads (`held_for`, `search::same_call`): its
+/// kind, target, compound (in any case), tyres and repair, whatever the fuel: "box now: new
+/// medium, repair"
+pub(crate) fn call_text(m: &Move) -> String {
+    let service =
+        |service: &PitServiceChoice| format!("{}{}", tyres_text(service), repair_text(service));
+    move_with(m, service).to_lowercase()
+}
+
+/// A move in words, its stop as `service` words it
+fn move_with(m: &Move, service: impl Fn(&PitServiceChoice) -> String) -> String {
     match m {
         Move::StayOut => "stay out".into(),
-        Move::BoxNow(service) => format!("box now: {}", service_text(service)),
+        Move::BoxNow(stop) => format!("box now: {}", service(stop)),
         Move::BoxOpposite {
             target_vehicle_id,
-            service,
+            service: stop,
         } => format!(
             "box opposite vehicle {target_vehicle_id} (if it stays out): {}",
-            service_text(service)
+            service(stop)
         ),
         Move::Mirror {
             target_vehicle_id,
-            service,
+            service: stop,
         } => format!(
             "mirror vehicle {target_vehicle_id} (if it pits): {}",
-            service_text(service)
+            service(stop)
         ),
     }
 }
 
 fn service_text(service: &PitServiceChoice) -> String {
-    let tyres = match service.change_tyres {
-        true => format!("new {}", service.compound.name),
-        false => format!("keep the {}", service.compound.name),
-    };
     let fuel = match &service.fuel {
         FuelTarget::ToFlag => "fuel to the flag".to_owned(),
         FuelTarget::Full => "full tank".to_owned(),
         FuelTarget::ShortFillLaps(laps) => format!("fuel for {laps:.0} laps"),
     };
-    let repair = if service.repair_bodywork {
+    format!("{}, {fuel}{}", tyres_text(service), repair_text(service))
+}
+
+fn tyres_text(service: &PitServiceChoice) -> String {
+    match service.change_tyres {
+        true => format!("new {}", service.compound.name),
+        false => format!("keep the {}", service.compound.name),
+    }
+}
+
+fn repair_text(service: &PitServiceChoice) -> &'static str {
+    if service.repair_bodywork {
         ", repair"
     } else {
         ""
-    };
-    format!("{tyres}, {fuel}{repair}")
+    }
 }
 
 fn wake_text(wake: &WakeEvent) -> String {
@@ -1593,6 +1613,99 @@ mod tests {
         (states.iter())
             .map(|(vehicle, state)| (*vehicle, (*state).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn a_custom_plan_reads_as_a_strategy_now_plan() {
+        let service = PitServiceChoice {
+            compound: Compound::from_name("Wet"),
+            change_tyres: true,
+            fuel: FuelTarget::Full,
+            repair_bodywork: true,
+        };
+        let expected = Expected {
+            races: 256,
+            pos_mean: 3.24,
+            pos_p10: 2.0,
+            pos_p90: 5.0,
+            laps_mean: 41.0,
+            time_s_mean: 3712.44,
+            time_s_p10: 3700.1,
+            time_s_p90: 3725.0,
+            p_dry: 0.015,
+        };
+        let lead = LeadDelta {
+            pos_mean: -0.2,
+            pos_se: 0.1,
+            time_s_mean: -2.14,
+            time_s_se: 0.9,
+        };
+        let mut result = CustomPlanResult {
+            plan: CustomPlan::StopOnLap {
+                lap: 30,
+                service: service.clone(),
+            },
+            expected: expected.clone(),
+            vs_leader: Some((Move::StayOut, lead)),
+        };
+        assert_eq!(
+            custom_plan_text(&result),
+            "stay out to lap 30, then box: new Wet, full tank, repair: P3.2 (P2–P5) in class, \
+             41.0 laps, runs dry in 1.5% of races, 3712.4 s (3700.1–3725.0 s) at the flag; \
+             ahead of the leading move (stay out) by -0.20 places (±0.10) and -2.1 s (±0.9), \
+             over 256 races"
+        );
+
+        // A move names its rival by vehicle id, as the plan rows do
+        result.plan = CustomPlan::Move(Move::Mirror {
+            target_vehicle_id: 12,
+            service,
+        });
+        result.vs_leader = None;
+        let text = custom_plan_text(&result);
+        assert!(
+            text.starts_with("mirror vehicle 12 (if it pits): new Wet, full tank, repair: P3.2"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("; no leading move to compare with, over 256 races"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_call_is_its_move_whatever_the_fuel() {
+        let stop = |compound: &str, fuel, change_tyres| PitServiceChoice {
+            compound: Compound::from_name(compound),
+            change_tyres,
+            fuel,
+            repair_bodywork: true,
+        };
+        let call = |service| call_text(&Move::BoxNow(service));
+        let short = call(stop("Medium", FuelTarget::ShortFillLaps(12.0), true));
+        assert_eq!(short, "box now: new medium, repair");
+        // As `same_call` counts them: the fuel and the compound's case don't change the call
+        for same in [
+            stop("Medium", FuelTarget::ShortFillLaps(11.0), true),
+            stop("MEDIUM", FuelTarget::ToFlag, true),
+        ] {
+            assert_eq!(call(same), short);
+        }
+        // The tyres, the compound and the target do
+        assert_ne!(call(stop("Medium", FuelTarget::ToFlag, false)), short);
+        assert_ne!(call(stop("Hard", FuelTarget::ToFlag, true)), short);
+        let service = stop("Medium", FuelTarget::Full, true);
+        assert_ne!(
+            call_text(&Move::Mirror {
+                target_vehicle_id: 4,
+                service: service.clone()
+            }),
+            call_text(&Move::Mirror {
+                target_vehicle_id: 5,
+                service
+            })
+        );
+        assert_eq!(call_text(&Move::StayOut), "stay out");
     }
 
     #[test]
