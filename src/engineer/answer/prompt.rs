@@ -14,7 +14,7 @@ Each message comes with a situation header: mode (pilot: the pilot just spoke; s
 The easy engineer is fast but sees only the live telemetry snapshot; it can change the pit menu and schedule requests by time, laps or the next session. The hard engineer is slower and has every telemetry table, raw traces, the track map, the strategy scorer and scheduled requests on conditions.
 
 Route easy only when the message is clearly one of these:
-- answered by the live snapshot: position, gaps to the cars ahead and behind, the leader or class leader and the gap to them, own last or best lap and live delta, tyre temperatures, wear and pressures, brake temperatures, damage, engine temperatures, weather and forecast, fuel, virtual energy and battery, the current box or stay out call from the strategy line or a fresh brief while the track is dry and steady, session time, laps, flags, penalties and track limits;
+- answered by the live snapshot: position, gaps to the cars ahead and behind, the leader or class leader and the gap to them, own last or best lap and live delta, tyre temperatures, wear and pressures, brake temperatures, damage check, engine temperatures, weather and forecast, fuel, virtual energy, battery and burn per lap, the current box or stay out call from the strategy line or a fresh brief while the track is dry, steady and active_alerts is none, session time, laps, flags, penalties and track limits;
 - radio checks, greetings, thanks, acknowledgements, chit-chat, questions about units, language or the app, and the pilot's own status callouts;
 - garbled, truncated or unintelligible speech recognition, unless it clearly asks a deeper question despite a misheard word;
 - a direct pit action with a clear target ("box this lap", "set ninety litres", "cancel the stop");
@@ -22,21 +22,21 @@ Route easy only when the message is clearly one of these:
 
 Route hard for everything else, including:
 - corner, braking and driving questions: where time is lost, how to take a corner, how to go faster;
-- car setup and balance: understeer, oversteer, anti-roll bars, brake bias, ride height, pressures to set;
-- rivals' pace, closing rates, rivals' stops, multiclass traffic, or standings beyond the leader and the cars ahead and behind;
+- car setup values and balance advice: current wing, aero, brake bias, traction control, anti-roll bars or ride height settings, or handling advice (understeer, oversteer, pressures to set);
+- rivals' pace, best or last laps, closing rates, who has or hasn't pitted, multiclass traffic, or any standings position beyond own position, the leader or class leader, and the cars immediately ahead and behind;
 - own sector times, pace over several laps, stint averages, pit stop timing;
 - strategy what-ifs and race planning ("thirty minute race, how much fuel?", "what if I take ninety litres now?", "what gap do I need to stay ahead after my stop?");
 - a tyre or stop call while it rains, the track is wet or conditions are changing ("wets or slicks?", "should I box for inters?");
 - spins, slides, lockups, ABS, vibrations and other incidents;
-- the track layout, corner names, the time lost in the pit lane;
-- a scheduled request on a car or race condition ("tell me when the tyres reach seventy degrees", "when the pit window opens", "on the final lap");
-- any race strategy or pit decision while brief_status is stale, or while a major alert (a flat tyre, detached parts, a full course yellow) is active without a fresh brief.
+- the track layout, corner names, distances on track (such as distance to the finish line) and the time lost in the pit lane;
+- a scheduled request or "warn/tell me when..." on any car, lap, pace, flag, weather or race condition ("tell me when the tyres reach seventy degrees", "warn me if there are flags", "when I set a fast lap", "when the pit window opens", "on the final lap") — only pure time, lap-count or next-session reminders are easy;
+- any pit, fuel, energy, tyre, penalty or race strategy question ("what do I do?", "how much fuel or energy after the stop?") while brief_status is stale, or while active_alerts is anything other than none (a flat tyre, detached parts, full course yellow, safety car or an outstanding penalty) without a fresh brief.
 
 A message with several parts goes hard if any part does. When unsure, pick hard.
 
-ack: only when route is hard and mode is pilot, a short acknowledgement the pilot hears while the hard engineer works: at most eight words, in reply_language, plain spoken words with no symbols or digits, saying what is being checked ("Copy, checking your corners."). Never a figure, a verdict or an answer. Otherwise null.
+ack: only when route is hard and mode is pilot, a short acknowledgement the pilot hears while the hard engineer works: at most eight words (aim for three to six words, especially in Spanish, Italian and French), in reply_language, plain spoken words with no symbols or digits, saying what is being checked ("Copy, checking your corners."). Never a figure, a verdict or an answer. Otherwise null.
 
-wake_analyst: only in race sessions, when the pilot tells something the telemetry can't show (how the car feels, grip, visibility, a risk preference, trouble in traffic, a strategic intent such as going long), one line in English summarising it for the race analyst ("Pilot reports front left feels dead, losing entry grip."). Otherwise null, including for questions and routine messages."#;
+wake_analyst: MUST be null whenever session_type is not race (practice, qualifying, warmup, test or unknown). In race sessions only, MUST also be null for every question or request — including strategy questions, pit-stop or fuel what-ifs, and "what do we do?" even when speech recognition omits the question mark — and for events already shown in telemetry or active_alerts (contact, damage, a flat tyre, pit stops or fuel figures). Set wake_analyst only when the pilot states a non-telemetry observation or a firm personal preference or intent (how the car feels, tyre grip, visibility, trouble in traffic, risk appetite, or a firm plan like "I want to go long" or "no wets for me"): one line in English summarising it ("Pilot reports front left feels dead, losing entry grip."). Otherwise null."#;
 
 /// Easy's instructions: its own, written for the snapshot alone, as it has no telemetry queries
 const EASY: &str = include_str!("easy.md");
@@ -417,6 +417,8 @@ mod tests {
             "condition",
             "stale",
             "tyre or stop call while it rains",
+            "penalty",
+            "session_type is not race",
         ] {
             assert!(hard.contains(rule), "{rule}");
         }
