@@ -1326,8 +1326,11 @@ impl Engineer {
                 if let Some(outcome) = self.scheduler.drop_proactive() {
                     self.report(outcome);
                 }
+                self.drop_waiting_calls(|_, _| true);
             }
             AnalystEvent::Call(call) => {
+                // One call waits at a time: the newer one replaces any not yet started
+                self.drop_waiting_calls(|_, _| true);
                 let asked = (ArrayStr::from_str(&call.candidate.lang))
                     .unwrap_or_else(|| self.language(config));
                 // It can't be said aloud
@@ -1346,6 +1349,16 @@ impl Engineer {
                 self.synthesizing.push((Parked::Call(id), speech));
             }
         }
+    }
+
+    /// The proactive calls in the line, or on their way to it, that haven't started and `which`
+    /// picks (given each one's call and when it reached the scheduler) leave it: each is reported
+    /// dropped (see `left`)
+    fn drop_waiting_calls(&mut self, which: impl Fn(&QueuedCall, Instant) -> bool) {
+        self.drop_answers(|playback| {
+            let call = playback.proactive.as_ref();
+            !playback.started && call.is_some_and(|(call, enqueued)| which(call, *enqueued))
+        });
     }
 
     /// What became of a proactive call, for the race analyst
@@ -1435,22 +1448,39 @@ impl Engineer {
     /// joins the line. `spotter_busy`: the spotter is saying a call or has one waiting.
     fn release_parked(&mut self, spotter_busy: bool) {
         let track = self.track_now();
-        let top = (self.scheduler.follows_strategy())
-            .then(|| self.strategy_top_move())
-            .flatten();
+        let follows = |playback: &Playback| {
+            (playback.proactive.as_ref()).is_some_and(|(call, _)| call.strategy_move_id.is_some())
+        };
+        let top = (self.scheduler.follows_strategy()
+            || self.line.iter().chain(&self.incoming).any(follows))
+        .then(|| self.strategy_top_move())
+        .flatten();
         let race_over = (self.progress.as_ref())
             .and_then(|progress| progress.race.as_ref())
             .is_some_and(|race| race.phase.as_deref() == Some("over"));
+        let now = self.now();
+        let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
+        // A call already let go is checked until it starts, as one parked is
+        self.drop_waiting_calls(|call, enqueued| {
+            let track = track.as_ref();
+            is_proactive_stale(call, enqueued, track, top.as_deref(), now, epoch_crossed, race_over)
+        });
+        // A gap once the answer at the front has waited long enough for `fill_gap` to move what
+        // joins the line ahead of it, not a pause between its sentences (on `fill_gap`'s clock)
+        let gap = |front: &Playback| {
+            front.waiting_on_its_turn()
+                && (front.waiting_since).is_some_and(|since| since.elapsed() >= GAP_AFTER)
+        };
         let ctx = SchedulerContext {
-            now_wall: self.now(),
+            now_wall: now,
             track: track.as_ref(),
             strategy_top_move: top.as_deref(),
             spotter_busy,
             held: self.held(),
             line_busy: !self.line.is_empty() || !self.incoming.is_empty(),
-            can_fill_gap: self.line.front().is_some_and(Playback::waiting_on_its_turn),
+            can_fill_gap: self.line.front().is_some_and(gap),
             turn_active: self.turn.is_some(),
-            epoch_crossed: std::mem::take(&mut self.epoch_crossed),
+            epoch_crossed,
             race_over,
         };
         let (schedule, progress) = (&self.schedule, &self.progress);
@@ -2313,10 +2343,11 @@ impl Engineer {
         }
 
         // The game stopped: its race's proactive call isn't said
-        if sim.is_none()
-            && let Some(outcome) = self.scheduler.drop_proactive()
-        {
-            self.report(outcome);
+        if sim.is_none() {
+            if let Some(outcome) = self.scheduler.drop_proactive() {
+                self.report(outcome);
+            }
+            self.drop_waiting_calls(|_, _| true);
         }
 
         // Before a turn's changes are applied, at the newest progress
@@ -6921,6 +6952,12 @@ mod tests {
                 duration_s: 5.0,
             };
             assert!(engineer.scheduler.set_proactive_ready(1, audio));
+            // Only just waiting: a pause between its sentences, not yet a gap
+            engineer.fill_gap(Instant::now());
+            engineer.release_parked(false);
+            assert!(engineer.incoming.is_empty());
+            // Waiting long enough to be a gap
+            engineer.line[0].waiting_since = Some(Instant::now() - GAP_AFTER);
             engineer.release_parked(false);
             engineer.admit(1.0);
             if priority == Normal {
@@ -6928,12 +6965,64 @@ mod tests {
                 assert_eq!(engineer.line.len(), 1);
                 continue;
             }
-            // An urgent call joins the line, and goes in the pilot answer's gap
+            // An urgent call joins the line, and goes in the pilot answer's gap at once
             assert_eq!(engineer.line.len(), 2);
-            let at = Instant::now();
-            engineer.fill_gap(at);
-            engineer.fill_gap(at + GAP_AFTER);
+            engineer.fill_gap(Instant::now());
             assert_eq!(engineer.line[0].proactive.as_ref().unwrap().0.id, 1);
+        }
+    }
+
+    /// The pilot's answer thought about at the front of the line, and call 1 waiting behind it
+    fn call_behind_an_answer(engineer: &mut Engineer) {
+        let (send, thinking) = being_written();
+        std::mem::forget(send);
+        engineer.line.push_back(thinking);
+        let mut playback = Playback::new(SpeechOutput::ready(piece()), true);
+        let call = proactive_call(1, proactive::CallPriority::Urgent);
+        playback.proactive = Some((call, engineer.now()));
+        engineer.line.push_back(playback);
+    }
+
+    #[test]
+    fn a_call_waiting_in_the_line_goes_when_its_no_longer_worth_saying() {
+        // Another session since: out of date
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(TrackNow { epoch: 2, ..straight() });
+        call_behind_an_answer(&mut engineer);
+        engineer.release_parked(false);
+        assert_eq!(engineer.line.len(), 1);
+        assert_eq!(engineer.outcomes, [dropped(1)]);
+        // Still worth saying: it waits
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(straight());
+        call_behind_an_answer(&mut engineer);
+        engineer.release_parked(false);
+        assert_eq!(engineer.line.len(), 2);
+        assert!(engineer.outcomes.is_empty());
+
+        // A newer brief, a newer call, the game stopping: only one call is ever waiting
+        for how in ["brief", "call", "game stopped"] {
+            let mut scripted = Scripted::recorded_with(VOICES);
+            scripted.engineer.track = Some(straight());
+            call_behind_an_answer(&mut scripted.engineer);
+            match how {
+                "brief" => scripted.analyst_says(AnalystEvent::BriefChanged {
+                    call: "stay out".into(),
+                }),
+                "call" => {
+                    let call = proactive_call(2, proactive::CallPriority::Normal);
+                    scripted.analyst_says(AnalystEvent::Call(call));
+                }
+                _ => {
+                    let _entered = scripted.runtime.enter();
+                    let (config, synth) = (&scripted.config, &mut scripted.synth);
+                    let rt = scripted.runtime.handle();
+                    scripted.engineer.update(rt, None, config, synth, None, false);
+                }
+            }
+            let waiting = (scripted.engineer.line.iter()).any(|p| p.proactive.is_some());
+            assert!(!waiting, "{how}");
+            assert_eq!(scripted.engineer.outcomes, [dropped(1)], "{how}");
         }
     }
 

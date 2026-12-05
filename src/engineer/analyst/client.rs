@@ -249,11 +249,21 @@ enum WireResponse {
     },
     Final {
         brief: Brief,
+        /// Read on its own (see `read_proactive_call`): a malformed call doesn't lose the brief
         #[serde(default)]
-        proactive_call: Option<ProactiveCallCandidate>,
+        proactive_call: Option<serde_json::Value>,
         #[serde(default)]
         usage: AnalystUsage,
     },
+}
+
+/// The final answer's proactive call, if it has a well-formed one: a malformed call is logged and
+/// dropped on its own, and the brief that came with it still published (spec §2)
+fn read_proactive_call(value: Option<serde_json::Value>) -> Option<ProactiveCallCandidate> {
+    let value = value.filter(|value| !value.is_null())?;
+    serde_json::from_value(value)
+        .inspect_err(|e| log::warn!("Dropped the analyst's malformed proactive call: {e}"))
+        .ok()
 }
 
 /// Reads a successful turn's answer.
@@ -285,7 +295,7 @@ async fn read_turn(resp: reqwest::Response) -> Result<AnalystTurnResponse, Analy
         } => AnalystTurnResponse::Final {
             output: AnalystOutput {
                 brief,
-                proactive_call,
+                proactive_call: read_proactive_call(proactive_call),
             },
             usage,
         },
@@ -396,6 +406,27 @@ mod tests {
                 "turn_state": null
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_proactive_call_is_dropped_and_the_brief_kept() {
+        for (deadline, kept) in [("end_of_lap", true), ("end_of_stint", false)] {
+            let mut body = final_body("fcy_ends");
+            body["proactive_call"] = json!({
+                "text": "Box this lap for wets.",
+                "lang": "en",
+                "priority": "urgent",
+                "deadline": deadline,
+                "invalidate_when": []
+            });
+            let (url, _requests) = mock_headers(vec![(200, body.to_string())], "").await;
+            let response = client(url, "access-1").turn(request(None, Vec::new())).await;
+            let Ok(AnalystTurnResponse::Final { output, .. }) = response else {
+                panic!("{deadline}: not a final brief: {response:?}");
+            };
+            assert_eq!(output.brief.posture, Posture::OverrideEngine, "{deadline}");
+            assert_eq!(output.proactive_call.is_some(), kept, "{deadline}");
+        }
     }
 
     #[tokio::test]

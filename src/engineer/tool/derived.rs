@@ -3721,6 +3721,10 @@ struct EpochTrack {
     pit_entry_m: Option<f64>,
 }
 
+/// How far the player can move between two telemetry rows driving (m): ~10 rows a second at
+/// most ~90 m/s, with room for a dropped row or two
+const PIT_ENTRY_STEP_M: f64 = 50.0;
+
 /// The player's quiet windows on a track in a car, and where they entered the pit lane there
 #[derive(Default)]
 struct TrackMemory {
@@ -3790,7 +3794,13 @@ impl Stream {
     /// Keeps the player's newest row, and where they were first seen entering the pit lane
     fn follow_player(&mut self, samples: &[Sample]) {
         for sample in samples.iter().filter(|sample| sample.is_player) {
-            let entered = sample.in_pit && self.player_row.is_some_and(|before| !before.in_pit);
+            // Driven in: a jump is a teleport (escape to the garage), not where the lane starts
+            let entered = sample.in_pit
+                && self.player_row.is_some_and(|before| {
+                    let jump = (before.lap_distance.zip(sample.lap_distance))
+                        .map(|(before, now)| (now - before).abs());
+                    !before.in_pit && jump.is_some_and(|jump| jump <= PIT_ENTRY_STEP_M)
+                });
             if entered
                 && let (Some(memory), Some(d)) = (&mut self.track_memory, sample.lap_distance)
             {
@@ -9742,6 +9752,40 @@ mod tests {
             .into(),
         );
         assert_eq!(reset.since_at(501.0, 710.0, 650.0, 1000.0), None);
+    }
+
+    #[test]
+    fn pit_entry_is_where_the_player_drove_into_the_pit_lane() {
+        let row = |d: f64, in_pit: bool| Sample {
+            id: 0,
+            vehicle: 1,
+            is_player: true,
+            session_time: None,
+            lap: Some(3),
+            lap_start: None,
+            lap_distance: Some(d),
+            in_pit,
+            invalid: false,
+            speed: None,
+            brake: None,
+            throttle: None,
+            gear: None,
+            fuel: None,
+            energy: None,
+            gap_ahead: None,
+            gap_behind: None,
+        };
+        let mut stream = Stream {
+            track_memory: Some(TrackMemory::default()),
+            ..Stream::default()
+        };
+        // Back to the garage from out on track (escape): not where the pit lane starts
+        stream.follow_player(&[row(2500.0, false), row(40.0, true)]);
+        let entry = |stream: &Stream| stream.track_memory.as_ref().unwrap().observed_pit_entry_m;
+        assert_eq!(entry(&stream), None);
+        // Driven into it
+        stream.follow_player(&[row(4000.0, false), row(4008.0, false), row(4016.0, true)]);
+        assert_eq!(entry(&stream), Some(4016.0));
     }
 
     #[test]
