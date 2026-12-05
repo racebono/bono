@@ -302,6 +302,11 @@ impl Spotter {
         }
     }
 
+    /// Whether a call is being said or waits to be: the engineer's unprompted speech waits for it
+    pub fn is_busy(&self) -> bool {
+        self.saying.is_some() || !self.queue.is_empty()
+    }
+
     /// Called every frame: follows the running simulator's database while the spotter is on, and
     /// says its calls, holding the engineer while it does.
     pub fn update(
@@ -2942,6 +2947,26 @@ mod tests {
             number: None,
             session_time: 1.0,
         }
+    }
+
+    #[test]
+    fn is_busy_is_true_while_queued_or_saying() {
+        let mut spotter = Spotter::new();
+        assert!(!spotter.is_busy());
+        // Waiting for the engineer to finish, not yet said
+        spotter.queue.push_back((call("car left", false), Instant::now()));
+        assert!(spotter.is_busy());
+        spotter.queue.clear();
+        let (_send, recv) = oneshot::channel();
+        spotter.saying = Some(Saying::Synthesizing {
+            key: english_key("car left"),
+            recv,
+            call: call("car left", false),
+            at: Instant::now(),
+        });
+        assert!(spotter.is_busy());
+        spotter.saying = None;
+        assert!(!spotter.is_busy());
     }
 
     #[test]

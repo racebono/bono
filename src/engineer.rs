@@ -37,7 +37,7 @@ use std::{
 use acknowledgement::Acknowledgement;
 use analyst::{
     digest::PilotRemark,
-    session::{Race, RaceAnalyst},
+    session::{AnalystEvent, Race, RaceAnalyst},
 };
 use answer::{
     client::{
@@ -47,6 +47,8 @@ use answer::{
     transcript::{ANSWER_EXCHANGES, SpokenTranscript},
 };
 use futures::future::BoxFuture;
+use proactive::{CallOutcome, CallStatus, QueuedCall};
+use scheduler::{Release, SchedulerContext, SpeechScheduler, TrackNow, is_proactive_stale};
 use timeline::Timeline;
 use tokio::{
     runtime::Handle,
@@ -60,6 +62,8 @@ pub(crate) mod acknowledgement;
 pub(crate) mod analyst;
 pub(crate) mod answer;
 mod pit;
+pub(crate) mod proactive;
+pub(crate) mod scheduler;
 mod schedule;
 pub(crate) mod strategy;
 mod timeline;
@@ -196,6 +200,20 @@ pub struct Engineer {
     learning: Option<Learning>,
     /// The race analyst, for LMU races
     analyst: RaceAnalyst,
+    /// The engineer's unprompted speech, synthesized in one piece and waiting for the radio: the
+    /// race analyst's proactive call, and the scheduled turns' answers (each with whether it was
+    /// cut off). Let go once the spotter and the pilot are quiet and, but for an urgent call, once
+    /// it fits before the next braking zone
+    scheduler: SpeechScheduler<(ScheduledAnswer, bool), Speech>,
+    /// Their speech being synthesized
+    synthesizing: Vec<(Parked, SpeechOutput)>,
+    /// Counts the scheduled answers parked
+    next_parked: u64,
+    /// The recording crossed into another epoch since the scheduler last stepped
+    epoch_crossed: bool,
+    /// Proactive calls that played before the pilot's first question opened a cloud session,
+    /// drained into the first [`SpokenTranscript`] so follow-ups like "Why box now?" see them
+    played_before_session: VecDeque<String>,
     /// Bono Cloud's session lease for the signed-in account (its user id), which the
     /// conversation and the race analyst share: ended here, once the game's over, neither uses
     /// it, the account changes, or the app quits
@@ -216,6 +234,20 @@ pub struct Engineer {
     /// Makes the conversations started, when a test stands in for the model's provider
     #[cfg(test)]
     conversations: Option<Conversations>,
+    /// What became of the proactive calls, for a test to look at
+    #[cfg(test)]
+    outcomes: Vec<CallOutcome>,
+    /// The track now, when a test sets it in place of the tool's
+    #[cfg(test)]
+    track: Option<TrackNow>,
+}
+
+/// What speech being synthesized for the scheduler is for
+enum Parked {
+    /// The proactive call with this id
+    Call(u64),
+    /// The scheduled answer parked as this
+    Answer(u64),
 }
 
 /// Makes a conversation with the tools given, standing in for the model's provider in a test.
@@ -448,6 +480,9 @@ pub struct Playback {
     scheduled: Option<ScheduledAnswer>,
     /// Some of it went on a stream: from then on it's never dropped as stale
     started: bool,
+    /// The proactive call it says, if it's one, and when it reached the scheduler: reported
+    /// played once it starts, and dropped if it leaves the line before
+    proactive: Option<(QueuedCall, Instant)>,
 }
 
 /// How long the answer at the front waits on its turn, with nothing to play, before another
@@ -579,6 +614,7 @@ impl Playback {
             waiting_since: None,
             scheduled: None,
             started: false,
+            proactive: None,
         }
     }
 
@@ -810,6 +846,11 @@ impl Engineer {
     pub fn new(client: reqwest::Client, account: Option<Account>) -> Self {
         Self {
             analyst: RaceAnalyst::new(client.clone()),
+            scheduler: SpeechScheduler::new(),
+            synthesizing: Vec::new(),
+            next_parked: 0,
+            epoch_crossed: false,
+            played_before_session: VecDeque::new(),
             cloud_lease: None,
             client,
             account,
@@ -844,6 +885,10 @@ impl Engineer {
             synthesis: None,
             #[cfg(test)]
             conversations: None,
+            #[cfg(test)]
+            outcomes: Vec::new(),
+            #[cfg(test)]
+            track: None,
         }
     }
 
@@ -881,10 +926,16 @@ impl Engineer {
     /// A proactive call the pilot heard on the radio (only one actually played, never one that
     /// expired unplayed): Bono Cloud's next turns are told it as said. A model's conversation
     /// isn't. Never waits for a turn running.
-    #[cfg_attr(not(test), allow(dead_code))] // proactive calls aren't built yet
     pub fn record_proactive_call_played(&mut self, text: String) {
-        if let Some(transcript) = self.session.as_ref().and_then(|s| s.transcript.as_ref()) {
-            lock(transcript).push_proactive_call(text);
+        if let Some(session) = &self.session {
+            if let Some(transcript) = &session.transcript {
+                lock(transcript).push_proactive_call(text);
+            }
+            return;
+        }
+        self.played_before_session.push_back(text);
+        while self.played_before_session.len() > ANSWER_EXCHANGES {
+            self.played_before_session.pop_front();
         }
     }
 
@@ -923,10 +974,11 @@ impl Engineer {
     }
 
     /// Speaks a scheduled turn's `answer`, written in `lang` (the pilot's reply language when the
-    /// turn started, which it was told to answer in): synthesized in one piece, it joins the back
-    /// of the line once that's ready. Not streamed: the synthesizer streams one answer at a time
-    /// per language, so it would wait behind a pilot answer still being written. Without any
-    /// voice, its requests are resolved at once: the chat has it, and that's all.
+    /// turn started, which it was told to answer in): synthesized in one piece, it waits in the
+    /// scheduler for the radio and a straight, then joins the line. Not streamed: the synthesizer
+    /// streams one answer at a time per language, so it would wait behind a pilot answer still
+    /// being written. Without any voice, its requests are resolved at once: the chat has it, and
+    /// that's all.
     fn speak_scheduled(
         &mut self,
         rt: &Handle,
@@ -941,7 +993,23 @@ impl Engineer {
             self.sync_conditions();
             return;
         };
-        let text = answer.text.clone();
+        let speech = self.synthesize_once(rt, config, synth, lang, answer.text.clone());
+        let id = self.next_parked;
+        self.next_parked += 1;
+        self.scheduler.enqueue_scheduled(id, (answer, incomplete));
+        self.synthesizing.push((Parked::Answer(id), speech));
+    }
+
+    /// `text` in `lang`, synthesized in one piece on the synthesizer's worker (nothing here waits
+    /// for it), or by the test standing in for it
+    fn synthesize_once(
+        &mut self,
+        rt: &Handle,
+        config: &Config,
+        synth: &mut Synthesizer,
+        lang: ArrayStr<2>,
+        text: String,
+    ) -> SpeechOutput {
         #[cfg(test)]
         if let Some(synthesis) = &mut self.synthesis {
             let (send, speech) = SpeechOutput::channel();
@@ -950,13 +1018,10 @@ impl Engineer {
                 text,
                 speech: Some(send),
             });
-            self.queue_scheduled(speech, answer, incomplete);
-            return;
+            return speech;
         }
-        // On the synthesizer's worker: nothing here waits for it
         let effects = config.get().synth_effects();
-        let speech = synth.synthesize_output(rt, lang, text, effects);
-        self.queue_scheduled(speech, answer, incomplete);
+        synth.synthesize_output(rt, lang, text, effects)
     }
 
     /// Adds a scheduled answer, its `speech` made in one piece, to the line. `incomplete`: it was
@@ -982,11 +1047,25 @@ impl Engineer {
                 && let Some(transcript) = &session.transcript
                 && (answer.conversation.as_ref()).is_some_and(|c| c.is(session))
             {
-                lock(transcript).push_proactive_call(answer.text);
+                lock(transcript).push_proactive_call(answer.text.clone());
             }
-            self.schedule.resolved(&answer.fired);
-            self.sync_conditions();
+            self.answer_left(&answer);
         }
+        // Never heard: nothing of it played
+        if let Some((call, _)) = playback.proactive
+            && !playback.started
+        {
+            self.report(CallOutcome {
+                id: call.id,
+                status: CallStatus::Dropped,
+            });
+        }
+    }
+
+    /// A scheduled `answer` was said or dropped: its requests are resolved
+    fn answer_left(&mut self, answer: &ScheduledAnswer) {
+        self.schedule.resolved(&answer.fired);
+        self.sync_conditions();
     }
 
     /// The answer at the front of the line [leaves](Self::left) it.
@@ -1042,6 +1121,10 @@ impl Engineer {
     /// their requests are being cleared. One that has started plays out.
     fn drop_waiting_answers(&mut self) {
         self.drop_answers(|playback| playback.scheduled.is_some() && !playback.started);
+        for (answer, _) in self.scheduler.drop_scheduled_where(|_| true) {
+            self.answer_left(&answer);
+        }
+        (self.synthesizing).retain(|(parked, _)| !matches!(parked, Parked::Answer(_)));
     }
 
     /// Drops the scheduled answer at the front of the line if it's out of date, before it starts
@@ -1071,36 +1154,43 @@ impl Engineer {
             if !stale {
                 return;
             }
-            let why = match self.schedule.is_gone(&answer.fired) {
-                true => Unsaid::Gone,
-                false => Unsaid::Stale,
-            };
-            let playback = self.line.pop_front().expect("just looked");
-            let answer = playback.scheduled.as_ref().expect("just looked");
-            // Told by its conversation's next turn (see `Note::conversation`); not even noted
-            // once that's over
-            let current = (answer.conversation.as_ref())
-                .zip(self.session.as_ref())
-                .is_some_and(|(conversation, session)| conversation.is(session));
-            if current {
-                self.unheard.push(Note {
-                    text: unheard_note(&answer.text, why),
-                    conversation: answer.conversation.clone(),
-                });
-            }
-            if let Some(entry) = answer.entry.and_then(|entry| self.chat.get_mut(entry)) {
-                let not_said = match why {
-                    Unsaid::Stale => t!("engineer.detail_not_said_stale"),
-                    Unsaid::Gone => t!("engineer.detail_not_said_gone"),
-                };
-                entry.detail = Some(match &entry.detail {
-                    Some(detail) => format!("{detail} | {not_said}"),
-                    None => not_said.to_owned(),
-                });
-            }
-            log::info!("Dropped a scheduled answer ({why:?}): {}", answer.text);
+            let mut playback = self.line.pop_front().expect("just looked");
+            let answer = playback.scheduled.take().expect("just looked");
+            self.unsaid(answer);
             self.left(playback);
         }
+    }
+
+    /// A scheduled `answer` out of date is dropped before it started: resolved, and the model
+    /// told the pilot didn't hear it, if its conversation is still the one it gave the answer in
+    fn unsaid(&mut self, answer: ScheduledAnswer) {
+        let why = match self.schedule.is_gone(&answer.fired) {
+            true => Unsaid::Gone,
+            false => Unsaid::Stale,
+        };
+        // Told by its conversation's next turn (see `Note::conversation`); not even noted once
+        // that's over
+        let current = (answer.conversation.as_ref())
+            .zip(self.session.as_ref())
+            .is_some_and(|(conversation, session)| conversation.is(session));
+        if current {
+            self.unheard.push(Note {
+                text: unheard_note(&answer.text, why),
+                conversation: answer.conversation.clone(),
+            });
+        }
+        if let Some(entry) = answer.entry.and_then(|entry| self.chat.get_mut(entry)) {
+            let not_said = match why {
+                Unsaid::Stale => t!("engineer.detail_not_said_stale"),
+                Unsaid::Gone => t!("engineer.detail_not_said_gone"),
+            };
+            entry.detail = Some(match &entry.detail {
+                Some(detail) => format!("{detail} | {not_said}"),
+                None => not_said.to_owned(),
+            });
+        }
+        log::info!("Dropped a scheduled answer ({why:?}): {}", answer.text);
+        self.answer_left(&answer);
     }
 
     /// The configured input language, or the language the pilot last asked in.
@@ -1137,8 +1227,29 @@ impl Engineer {
     /// spotter speaks; releasing it resumes `RESUME_BEHIND` before where it stopped, or from the
     /// sentence's start if that sentence began since then.
     pub fn hold(&mut self, held: bool) {
+        // Back from the spotter: a proactive call it cut into carries on only if it still holds
+        if self.spotter_held && !held {
+            self.drop_stale_proactive_front();
+        }
         self.spotter_held = held;
         self.hold_front();
+    }
+
+    /// Drops the proactive call at the front of the line if it's no longer worth saying (see
+    /// [`is_proactive_stale`]), the rest of it unsaid
+    fn drop_stale_proactive_front(&mut self) {
+        let Some((call, enqueued)) = self.line.front().and_then(|p| p.proactive.as_ref()) else {
+            return;
+        };
+        let track = self.track_now();
+        let top = (call.strategy_move_id.is_some())
+            .then(|| self.strategy_top_move())
+            .flatten();
+        let now = self.now();
+        if is_proactive_stale(call, *enqueued, track.as_ref(), top.as_deref(), now, false, false) {
+            log::info!("Dropped proactive call {} as stale after the spotter", call.id);
+            self.drop_front();
+        }
     }
 
     /// Pauses the answer at the front of the line (and holds one about to start) while the
@@ -1223,6 +1334,7 @@ impl Engineer {
     pub fn new_session(&mut self) {
         self.stop();
         self.new_session = true;
+        self.played_before_session.clear();
         self.clear_requests();
         // About the conversation that's over
         self.unheard.clear();
@@ -1290,6 +1402,11 @@ impl Engineer {
             return;
         };
         let advance = self.schedule.advance(&progress, self.now());
+        // A session's proactive call isn't said in another
+        if !progress.new_epochs.is_empty() {
+            self.epoch_crossed = true;
+            self.played_before_session.clear();
+        }
         self.progress = Some(progress);
         if advance.skipped_stale > 0 {
             log::debug!(
@@ -1320,7 +1437,7 @@ impl Engineer {
     /// Has the race analyst follow the race: it starts and stops its worker, and tells it about
     /// the race at each new progress snapshot. Nothing here waits: what it reads is in memory,
     /// and what it asks of the website or the recording runs on the runtime.
-    fn follow_race(&mut self, rt: &Handle, sim: Option<&Sim>, config: &Config) {
+    fn follow_race(&mut self, rt: &Handle, sim: Option<&Sim>, config: &Config) -> Vec<AnalystEvent> {
         let lang = self.language(config);
         let lease = self.cloud_lease();
         let config_now = config.get();
@@ -1333,7 +1450,202 @@ impl Engineer {
             lease: lease.as_ref(),
             lang,
         };
-        self.analyst.update(rt, race);
+        self.analyst.update(rt, race)
+    }
+
+    /// Takes in what the race analyst published: a proactive call goes to be synthesized and
+    /// waits in the scheduler, replacing any waiting; a newer brief with another call drops it
+    fn analyst_event(
+        &mut self,
+        rt: &Handle,
+        config: &Config,
+        synth: &mut Synthesizer,
+        event: AnalystEvent,
+    ) {
+        match event {
+            AnalystEvent::BriefChanged { .. } => {
+                if let Some(outcome) = self.scheduler.drop_proactive() {
+                    self.report(outcome);
+                }
+                self.drop_waiting_calls(|_, _| true);
+            }
+            AnalystEvent::Call(call) => {
+                // One call waits at a time: the newer one replaces any not yet started
+                self.drop_waiting_calls(|_, _| true);
+                let asked = (ArrayStr::from_str(&call.candidate.lang))
+                    .unwrap_or_else(|| self.language(config));
+                // It can't be said aloud
+                let Some(lang) = self.voice(config, asked) else {
+                    self.report(CallOutcome {
+                        id: call.id,
+                        status: CallStatus::Dropped,
+                    });
+                    return;
+                };
+                let speech = self.synthesize_once(rt, config, synth, lang, call.candidate.text.clone());
+                let id = call.id;
+                if let Some(outcome) = self.scheduler.enqueue_proactive(call, self.now()) {
+                    self.report(outcome);
+                }
+                self.synthesizing.push((Parked::Call(id), speech));
+            }
+        }
+    }
+
+    /// The proactive calls in the line, or on their way to it, that haven't started and `which`
+    /// picks (given each one's call and when it reached the scheduler) leave it: each is reported
+    /// dropped (see `left`)
+    fn drop_waiting_calls(&mut self, which: impl Fn(&QueuedCall, Instant) -> bool) {
+        self.drop_answers(|playback| {
+            let call = playback.proactive.as_ref();
+            !playback.started && call.is_some_and(|(call, enqueued)| which(call, *enqueued))
+        });
+    }
+
+    /// What became of a proactive call, for the race analyst
+    fn report(&mut self, outcome: CallOutcome) {
+        log::info!("Proactive call {}: {}", outcome.id, outcome.status.as_str());
+        #[cfg(test)]
+        self.outcomes.push(outcome.clone());
+        self.analyst.report_call_outcome(outcome);
+    }
+
+    /// A proactive call started playing: the analyst hears it was, and the transcript and chat
+    /// have it
+    fn proactive_played(&mut self, id: u64, text: String) {
+        self.report(CallOutcome {
+            id,
+            status: CallStatus::Played,
+        });
+        self.record_proactive_call_played(text.clone());
+        self.reply(text, None);
+    }
+
+    /// The track now, as the data thread last published it
+    fn track_now(&self) -> Option<TrackNow> {
+        #[cfg(test)]
+        if self.track.is_some() {
+            return self.track.clone();
+        }
+        self.tool.as_ref()?.track_now()
+    }
+
+    /// The strategy engine's leading call (see `call_text`), if it has plans
+    fn strategy_top_move(&self) -> Option<String> {
+        let strategy = self.tool.as_ref()?.strategy()?;
+        Some(tool::call_text(&strategy.plans.first()?.r#move))
+    }
+
+    /// Takes in the scheduler's speech that's done synthesizing: ready to wait for the radio, or
+    /// dropped if it failed
+    fn collect_synthesis(&mut self) {
+        let mut i = 0;
+        while i < self.synthesizing.len() {
+            let result = match self.synthesizing[i].1.try_next() {
+                Poll::Pending => {
+                    i += 1;
+                    continue;
+                }
+                Poll::Ready(result) => result,
+            };
+            let (parked, _) = self.synthesizing.remove(i);
+            let ready = |speech: Speech| scheduler::ReadyAudio {
+                duration_s: speech.samples.len() as f64 / f64::from(speech.sample_rate.max(1)),
+                payload: speech,
+            };
+            match (parked, result) {
+                (Parked::Call(id), Some(Ok(speech))) => {
+                    self.scheduler.set_proactive_ready(id, ready(speech));
+                }
+                (Parked::Call(id), _) => {
+                    if let Some(outcome) = self.scheduler.fail_proactive(id) {
+                        self.report(outcome);
+                    }
+                }
+                (Parked::Answer(id), Some(Ok(speech))) => {
+                    self.scheduler.set_scheduled_ready(id, ready(speech));
+                }
+                (Parked::Answer(id), failed) => {
+                    if let Some((answer, _)) = self.scheduler.fail_scheduled(id) {
+                        self.answer_left(&answer);
+                    }
+                    if let Some(Err(e)) = failed {
+                        self.notice(t!("engineer.error_synthesizing", error = format!("{e:#}")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Steps the scheduler: what's no longer worth saying is dropped, and what can be said now
+    /// joins the line. `spotter_busy`: the spotter is saying a call or has one waiting.
+    fn release_parked(&mut self, spotter_busy: bool) {
+        let track = self.track_now();
+        let follows = |playback: &Playback| {
+            (playback.proactive.as_ref()).is_some_and(|(call, _)| call.strategy_move_id.is_some())
+        };
+        let top = (self.scheduler.follows_strategy()
+            || self.line.iter().chain(&self.incoming).any(follows))
+        .then(|| self.strategy_top_move())
+        .flatten();
+        let race_over = (self.progress.as_ref())
+            .and_then(|progress| progress.race.as_ref())
+            .is_some_and(|race| race.phase.as_deref() == Some("over"));
+        let now = self.now();
+        let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
+        // A call already let go is checked until it starts, as one parked is
+        self.drop_waiting_calls(|call, enqueued| {
+            let track = track.as_ref();
+            is_proactive_stale(call, enqueued, track, top.as_deref(), now, epoch_crossed, race_over)
+        });
+        // A gap once the answer at the front has waited long enough for `fill_gap` to move what
+        // joins the line ahead of it, not a pause between its sentences (on `fill_gap`'s clock)
+        let gap = |front: &Playback| {
+            front.waiting_on_its_turn()
+                && (front.waiting_since).is_some_and(|since| since.elapsed() >= GAP_AFTER)
+        };
+        let ctx = SchedulerContext {
+            now_wall: now,
+            track: track.as_ref(),
+            strategy_top_move: top.as_deref(),
+            spotter_busy,
+            held: self.held(),
+            line_busy: !self.line.is_empty() || !self.incoming.is_empty(),
+            can_fill_gap: self.line.front().is_some_and(gap),
+            turn_active: self.turn.is_some(),
+            epoch_crossed,
+            race_over,
+        };
+        let (schedule, progress) = (&self.schedule, &self.progress);
+        let out = self.scheduler.step(&ctx, |(answer, _)| {
+            // Without progress, nothing moves on: it isn't out of date
+            progress.as_ref().is_some_and(|progress| schedule.is_stale(&answer.fired, progress))
+        });
+        for outcome in out.proactive_dropped {
+            self.report(outcome);
+        }
+        for (answer, _) in out.scheduled_dropped {
+            self.unsaid(answer);
+        }
+        match out.release {
+            Some(Release::Proactive {
+                call,
+                enqueued,
+                audio,
+                urgent_gap,
+            }) => {
+                let gap = if urgent_gap { " in a pilot turn's gap" } else { "" };
+                log::info!("Saying proactive call {}{gap}: {}", call.id, call.candidate.text);
+                let mut playback = Playback::new(SpeechOutput::ready(audio), true);
+                playback.proactive = Some((call, enqueued));
+                self.queue(playback);
+            }
+            Some(Release::Scheduled {
+                answer: (answer, incomplete),
+                audio,
+            }) => self.queue_scheduled(SpeechOutput::ready(audio), answer, incomplete),
+            None => {}
+        }
     }
 
     /// Bono Cloud's lease for the signed-in account, made the first time it's asked for. Another
@@ -1607,6 +1919,7 @@ impl Engineer {
     /// stopping, a sign-out, the recording switched) goes through here. A conversation may hold the
     /// last pool reference once its recording stops being followed.
     fn drop_session(&mut self, rt: &Handle) {
+        self.played_before_session.clear();
         // Its turn goes with it: it runs again on the next conversation
         self.drop_scheduled();
         let aborted = std::mem::take(&mut self.aborted);
@@ -2192,6 +2505,7 @@ impl Engineer {
         config: &Config,
         synth: &mut Synthesizer,
         speaker: Option<&AudioDevice>,
+        spotter_busy: bool,
     ) {
         self.languages.update(rt, config.get().voices());
         // The game stopped: the conversation lets go of the database, so the plugin can delete it
@@ -2223,9 +2537,35 @@ impl Engineer {
             lease.end();
         }
 
+        // The game stopped: its race's proactive call isn't said
+        if sim.is_none() {
+            if let Some(outcome) = self.scheduler.drop_proactive() {
+                self.report(outcome);
+            }
+            self.drop_waiting_calls(|_, _| true);
+        }
+
         // Before a turn's changes are applied, at the newest progress
         self.follow_progress();
-        self.follow_race(rt, sim.as_deref(), config);
+        let analyst_was_running = self.analyst.is_running();
+        for event in self.follow_race(rt, sim.as_deref(), config) {
+            self.analyst_event(rt, config, synth, event);
+        }
+        // The race analyst was turned off, the account signed out, or its worker stopped: any
+        // proactive call still waiting doesn't play later
+        let signed_out = self
+            .account
+            .as_ref()
+            .is_some_and(|account| matches!(account.status(), Status::SignedOut));
+        if !*config.get().race_analyst()
+            || signed_out
+            || (analyst_was_running && !self.analyst.is_running())
+        {
+            if let Some(outcome) = self.scheduler.drop_proactive() {
+                self.report(outcome);
+            }
+            self.drop_waiting_calls(|_, _| true);
+        }
 
         if let Some(turn) = &mut self.turn {
             turn.write_into(&mut self.chat);
@@ -2306,6 +2646,8 @@ impl Engineer {
         }
         self.run_scheduled(rt, sim, config);
 
+        self.collect_synthesis();
+        self.release_parked(spotter_busy);
         self.play(config, speaker);
     }
 
@@ -2552,6 +2894,8 @@ impl Engineer {
             }
         }
 
+        // The proactive call whose audio this frame starts
+        let mut first_audio = None;
         if let Some(speech) = playback.sentences.pending() {
             let skip = playback.sentences.skip();
             let played = match (&playback.stream, speaker) {
@@ -2578,7 +2922,11 @@ impl Engineer {
                 return;
             }
             playback.sentences.submitted();
-            playback.started = true;
+            if !std::mem::replace(&mut playback.started, true)
+                && let Some((call, _)) = &playback.proactive
+            {
+                first_audio = Some((call.id, call.candidate.text.clone()));
+            }
             playback.flushed = false;
             playback.waiting_since = None;
             if let Some(timeline) = &playback.timeline {
@@ -2592,6 +2940,10 @@ impl Engineer {
                 }
             }
         }
+        if let Some((id, text)) = first_audio {
+            self.proactive_played(id, text);
+        }
+        let playback = self.line.front_mut().expect("still at the front");
 
         // Once SDL has played all of it, the stream can go. A speaker that stops taking audio
         // without SDL saying it was removed doesn't keep it forever, holding up the spotter's calls
@@ -2702,8 +3054,18 @@ impl Engineer {
     /// pit service rules when the session `has_pit` and calling corners by name when
     /// `corner_names`. Its tool calls run on `tools`, and Hard's `score_custom_plan` on `tool`'s
     /// strategy engine, when it has one.
+    /// A new [`SpokenTranscript`], seeded with any proactive calls the pilot already heard before
+    /// the first question opened a cloud session
+    fn take_spoken_transcript(&mut self) -> SpokenTranscript {
+        let mut transcript = SpokenTranscript::new(ANSWER_EXCHANGES);
+        for text in self.played_before_session.drain(..) {
+            transcript.push_proactive_call(text);
+        }
+        transcript
+    }
+
     fn cloud(
-        &self,
+        &mut self,
         lease: &Lease,
         sim: &'static str,
         has_pit: bool,
@@ -2715,13 +3077,12 @@ impl Engineer {
         let prompts = build_prompts(Some(sim), has_pit, corner_names);
         let tool_defs = answer_tools(tool, has_pit, &mut tools);
         let client = AnswerClient::new(lease.lease().clone(), prompts, tool_defs);
+        let transcript = self.take_spoken_transcript();
         Cloud {
             client: Box::new(client),
             tools,
             lease: Some(lease),
-            transcript: Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
-                ANSWER_EXCHANGES,
-            ))),
+            transcript: Arc::new(std::sync::Mutex::new(transcript)),
         }
     }
 
@@ -2756,6 +3117,7 @@ impl Engineer {
                 (Some(user), Answerer::Cloud(cloud))
             }
             ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
+                self.played_before_session.clear();
                 let model = self.conversation(&model, None, sim, has_pit, corner_names, tools)?;
                 (None, Answerer::Model(model))
             }
@@ -4160,7 +4522,7 @@ mod tests {
         while engineer.is_thinking() {
             assert!(Instant::now() < deadline, "the turn never ended");
             std::thread::sleep(Duration::from_millis(1));
-            engineer.update(rt, None, &config, &mut synth, None);
+            engineer.update(rt, None, &config, &mut synth, None, false);
         }
         assert_eq!(engineer.line.len(), 1);
         assert!(!engineer.line[0].writing);
@@ -4521,7 +4883,7 @@ mod tests {
                     start.elapsed() < std::time::Duration::from_secs(120),
                     "stuck on {question:?}"
                 );
-                engineer.update(rt, Some(&mut *sim), &config, &mut synth, None);
+                engineer.update(rt, Some(&mut *sim), &config, &mut synth, None, false);
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }
             println!("{question:?} answered in {:.1?}", start.elapsed());
@@ -5283,7 +5645,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "never {what}");
                 std::thread::sleep(Duration::from_millis(1));
                 let (sim, config, synth) = (Some(&mut *self.sim), &self.config, &mut self.synth);
-                (self.engineer).update(self.runtime.handle(), sim, config, synth, None);
+                (self.engineer).update(self.runtime.handle(), sim, config, synth, None, false);
             }
         }
 
@@ -5449,19 +5811,31 @@ mod tests {
             self.until("answered", |s| s.engineer.scheduled.is_none());
         }
 
-        /// The scheduled answers on their way: being synthesized, or in the line.
-        fn answers_waiting(&self) -> Vec<&Playback> {
-            (self.engineer.incoming.iter().chain(&self.engineer.line))
-                .filter(|playback| playback.scheduled.is_some())
-                .collect()
+        /// The scheduled answers on their way: being synthesized or waiting in the scheduler, or
+        /// in the line. Each with whether the incomplete tone follows it.
+        fn answers_waiting(&self) -> Vec<(&ScheduledAnswer, bool)> {
+            let parked = (self.engineer.scheduler.scheduled_waiting())
+                .map(|((answer, incomplete), _)| (answer, *incomplete));
+            let queued = (self.engineer.incoming.iter().chain(&self.engineer.line))
+                .filter_map(|p| Some((p.scheduled.as_ref()?, p.tone_after_drain)));
+            parked.chain(queued).collect()
         }
 
         /// Synthesizes the last scheduled answer given to the synthesizer, as `speech` in one
-        /// piece, and runs frames until it's in the line.
+        /// piece, and runs frames until it's taken in.
         fn synthesize(&mut self, speech: Speech) {
             let synthesis = self.engineer.synthesis.as_mut().unwrap();
             let output = synthesis.last_mut().unwrap().speech.take().unwrap();
             output.send(Ok(speech)).unwrap();
+            self.until("synthesized", |s| s.engineer.synthesizing.is_empty());
+        }
+
+        /// Lets the scheduled answer waiting in the scheduler while the pilot holds the talk
+        /// button into the line, as if they'd let go for a moment
+        fn release_answer(&mut self) {
+            self.engineer.talking = false;
+            self.engineer.release_parked(false);
+            self.engineer.talking = true;
             self.until("in the line", |s| {
                 (s.engineer.line.iter()).any(|playback| playback.scheduled.is_some())
             });
@@ -5480,6 +5854,10 @@ mod tests {
             self.finish_scheduled(Act::Say(text.into()));
             self.engineer.talk(true);
             self.synthesize(piece());
+            // Held in the scheduler while the pilot talks
+            assert!(self.engineer.line.is_empty());
+            assert_eq!(self.answers_waiting().len(), 1);
+            self.release_answer();
             assert!(self.engineer.line[0].scheduled.is_some());
             assert_eq!(self.engineer.schedule().waiting(RequestId(1)), 1);
         }
@@ -5521,7 +5899,7 @@ mod tests {
         fn frame(&mut self) {
             let _entered = self.runtime.enter();
             let (sim, config, synth) = (Some(&mut *self.sim), &self.config, &mut self.synth);
-            (self.engineer).update(self.runtime.handle(), sim, config, synth, None);
+            (self.engineer).update(self.runtime.handle(), sim, config, synth, None, false);
         }
 
         /// Has the tool publish a progress snapshot now, and runs frames until the engineer has
@@ -5844,7 +6222,7 @@ mod tests {
         scripted.add("Fuel every lap, please.", fuel_every_lap());
         let _entered = scripted.runtime.enter();
         let (config, synth) = (&scripted.config, &mut scripted.synth);
-        (scripted.engineer).update(scripted.runtime.handle(), None, config, synth, None);
+        (scripted.engineer).update(scripted.runtime.handle(), None, config, synth, None, false);
         assert!(scripted.pending().is_empty());
     }
 
@@ -6519,9 +6897,9 @@ mod tests {
         assert_eq!(scripted.engineer.schedule().waiting(RequestId(1)), 1);
         let ready = scripted.answers_waiting();
         assert_eq!(ready.len(), 1);
-        let answer = ready[0].scheduled.as_ref().unwrap();
+        let answer = ready[0].0;
         assert_eq!(answer.text, "Copy.");
-        assert!(!ready[0].tone_after_drain);
+        assert!(!ready[0].1);
         assert_eq!(answer.fired.len(), 1);
         assert_eq!(answer.fired[0].id, RequestId(1));
         let synthesis = scripted.engineer.synthesis.as_ref().unwrap();
@@ -6594,12 +6972,9 @@ mod tests {
         scripted.finish_scheduled(Act::End(StopReason::MaxTokens, "Marker's set, and"));
         let ready = scripted.answers_waiting();
         assert_eq!(ready.len(), 1);
-        assert_eq!(
-            ready[0].scheduled.as_ref().unwrap().text,
-            "Marker's set, and"
-        );
+        assert_eq!(ready[0].0.text, "Marker's set, and");
         // The incomplete tone follows it
-        assert!(ready[0].tone_after_drain);
+        assert!(ready[0].1);
         assert!(scripted.noticed(&t!("engineer.scheduled", what = marker_fired())));
         assert!(scripted.pending().is_empty());
     }
@@ -6619,7 +6994,7 @@ mod tests {
         assert_eq!(ready.len(), 1);
         let progress = scripted.engineer.progress.clone().unwrap();
         let schedule = scripted.engineer.schedule();
-        let fired = &ready[0].scheduled.as_ref().unwrap().fired;
+        let fired = &ready[0].0.fired;
         assert!(!schedule.is_stale(fired, &progress));
     }
 
@@ -6871,6 +7246,394 @@ mod tests {
         (engineer.chat.iter())
             .filter(|e| e.speaker == Speaker::Notice && e.text == t!("engineer.no_speaker"))
             .count()
+    }
+
+    /// On a straight, 10 s from the next braking point (epoch 1, lap 5)
+    fn straight() -> TrackNow {
+        TrackNow {
+            epoch: 1,
+            session_time_s: 100.0,
+            lap: 5,
+            lap_distance_m: 1000.0,
+            track_length_m: 5000.0,
+            braking: false,
+            stopped: false,
+            in_pit_lane: false,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step: 0,
+            rain_level: 0,
+            has_windows: true,
+            time_to_next_brake_s: Some(10.0),
+            max_quiet_window_s: 20.0,
+            at_longest_window_entry: false,
+            pit_entry_m: Some(4500.0),
+        }
+    }
+
+    /// Braking into a corner, on the same lap
+    fn braking() -> TrackNow {
+        TrackNow {
+            braking: true,
+            time_to_next_brake_s: None,
+            ..straight()
+        }
+    }
+
+    /// A proactive call `id` written on [`straight`]'s lap, to say by its end
+    fn proactive_call(id: u64, priority: proactive::CallPriority) -> QueuedCall {
+        use proactive::{CallDeadline, ProactiveCallCandidate};
+        QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: "Box this lap for wets.".into(),
+                lang: "en".into(),
+                priority,
+                deadline: CallDeadline::EndOfLap,
+                invalidate_when: Vec::new(),
+            },
+            baseline: straight().check_state(),
+            baseline_session_time_s: 100.0,
+            strategy_move_id: None,
+            epoch: 1,
+        }
+    }
+
+    fn dropped(id: u64) -> CallOutcome {
+        CallOutcome {
+            id,
+            status: CallStatus::Dropped,
+        }
+    }
+
+    impl Scripted {
+        /// The race analyst publishes `event`
+        fn analyst_says(&mut self, event: AnalystEvent) {
+            let _entered = self.runtime.enter();
+            let (config, synth) = (&self.config, &mut self.synth);
+            (self.engineer).analyst_event(self.runtime.handle(), config, synth, event);
+        }
+
+        /// Runs one of the app's frames, the spotter `busy` saying a call or not
+        fn frame_spotting(&mut self, busy: bool) {
+            let _entered = self.runtime.enter();
+            let (sim, config, synth) = (Some(&mut *self.sim), &self.config, &mut self.synth);
+            (self.engineer).update(self.runtime.handle(), sim, config, synth, None, busy);
+        }
+
+        /// Synthesizes the last speech given to the synthesizer as `speech`
+        fn synthesized(&mut self, speech: anyhow::Result<Speech>) {
+            let synthesis = self.engineer.synthesis.as_mut().unwrap();
+            let output = synthesis.last_mut().unwrap().speech.take().unwrap();
+            output.send(speech).unwrap();
+        }
+
+        /// Nothing on its way to the radio, or on it
+        fn line_empty(&self) -> bool {
+            self.engineer.line.is_empty() && self.engineer.incoming.is_empty()
+        }
+    }
+
+    #[test]
+    fn proactive_call_waits_for_the_spotter_and_a_straight() {
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(braking());
+        let call = proactive_call(1, proactive::CallPriority::Normal);
+        scripted.analyst_says(AnalystEvent::Call(call));
+        // Synthesized in the pilot's language, in one piece
+        let synthesis = scripted.engineer.synthesis.as_ref().unwrap();
+        let last = synthesis.last().unwrap();
+        assert_eq!(
+            (last.lang, last.text.as_str()),
+            (arrstr!("en"), "Box this lap for wets.")
+        );
+        scripted.synthesized(Ok(piece()));
+
+        // Ready while the spotter speaks: it waits, even on a straight
+        scripted.engineer.track = Some(straight());
+        for _ in 0..3 {
+            scripted.frame_spotting(true);
+        }
+        assert!(scripted.engineer.synthesizing.is_empty());
+        assert!(scripted.line_empty());
+        // Braking: it waits for a straight
+        scripted.engineer.track = Some(braking());
+        scripted.frame_spotting(false);
+        assert!(scripted.line_empty());
+        assert!(scripted.engineer.outcomes.is_empty());
+
+        // On a straight it plays: no speaker to play on, so it's dropped unheard, and the chat
+        // doesn't have it
+        let played = no_speaker(&scripted.engineer);
+        scripted.engineer.track = Some(straight());
+        scripted.frame_spotting(false);
+        assert_eq!(no_speaker(&scripted.engineer), played + 1);
+        assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
+        let said = (scripted.engineer.chat.iter()).any(|e| e.text == "Box this lap for wets.");
+        assert!(!said);
+    }
+
+    #[test]
+    fn proactive_call_that_cant_be_spoken_is_dropped() {
+        // No voice
+        let mut scripted = Scripted::recorded();
+        let call = proactive_call(1, proactive::CallPriority::Normal);
+        scripted.analyst_says(AnalystEvent::Call(call.clone()));
+        assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
+        assert!(scripted.engineer.synthesizing.is_empty());
+
+        // Its synthesis failed
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(straight());
+        scripted.analyst_says(AnalystEvent::Call(call));
+        scripted.synthesized(Err(anyhow::anyhow!("no voice model")));
+        scripted.until("taken in", |s| s.engineer.synthesizing.is_empty());
+        assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
+        assert!(scripted.line_empty());
+    }
+
+    #[test]
+    fn a_newer_call_or_brief_drops_the_waiting_call() {
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(braking());
+        let normal = proactive::CallPriority::Normal;
+        scripted.analyst_says(AnalystEvent::Call(proactive_call(1, normal)));
+        scripted.analyst_says(AnalystEvent::Call(proactive_call(2, normal)));
+        assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
+        let call = "box now".to_owned();
+        scripted.analyst_says(AnalystEvent::BriefChanged { call });
+        assert_eq!(scripted.engineer.outcomes, [dropped(1), dropped(2)]);
+    }
+
+    #[test]
+    fn stopping_the_game_or_a_new_session_drops_the_waiting_call() {
+        for how in ["game stopped", "new session"] {
+            // Waiting for a straight, or still being synthesized
+            for synthesized in [true, false] {
+                let mut scripted = Scripted::recorded_with(VOICES);
+                scripted.engineer.track = Some(braking());
+                let call = proactive_call(1, proactive::CallPriority::Normal);
+                scripted.analyst_says(AnalystEvent::Call(call));
+                if synthesized {
+                    scripted.synthesized(Ok(piece()));
+                }
+                scripted.frame();
+                assert!(scripted.engineer.outcomes.is_empty());
+                match how {
+                    "game stopped" => {
+                        let _entered = scripted.runtime.enter();
+                        let (config, synth) = (&scripted.config, &mut scripted.synth);
+                        let rt = scripted.runtime.handle();
+                        scripted.engineer.update(rt, None, config, synth, None, false);
+                    }
+                    _ => scripted.new_game_session(),
+                }
+                let outcomes = &scripted.engineer.outcomes;
+                assert_eq!(*outcomes, [dropped(1)], "{how}, {synthesized}");
+            }
+        }
+    }
+
+    #[test]
+    fn urgent_call_goes_into_a_pilot_answers_gap() {
+        use proactive::CallPriority::{Normal, Urgent};
+        for priority in [Normal, Urgent] {
+            let mut engineer = Engineer::new(reqwest::Client::new(), None);
+            // Braking, and the pilot's answer thought about
+            engineer.track = Some(braking());
+            let (_send, thinking) = being_written();
+            engineer.line.push_back(thinking);
+            let now = engineer.now();
+            engineer.scheduler.enqueue_proactive(proactive_call(1, priority), now);
+            let audio = scheduler::ReadyAudio {
+                payload: piece(),
+                duration_s: 5.0,
+            };
+            assert!(engineer.scheduler.set_proactive_ready(1, audio));
+            // Only just waiting: a pause between its sentences, not yet a gap
+            engineer.fill_gap(Instant::now());
+            engineer.release_parked(false);
+            assert!(engineer.incoming.is_empty());
+            // Waiting long enough to be a gap
+            engineer.line[0].waiting_since = Some(Instant::now() - GAP_AFTER);
+            engineer.release_parked(false);
+            engineer.admit(1.0);
+            if priority == Normal {
+                // It waits for the line and a straight
+                assert_eq!(engineer.line.len(), 1);
+                continue;
+            }
+            // An urgent call joins the line, and goes in the pilot answer's gap at once
+            assert_eq!(engineer.line.len(), 2);
+            engineer.fill_gap(Instant::now());
+            assert_eq!(engineer.line[0].proactive.as_ref().unwrap().0.id, 1);
+        }
+    }
+
+    /// The pilot's answer thought about at the front of the line, and call 1 waiting behind it
+    fn call_behind_an_answer(engineer: &mut Engineer) {
+        let (send, thinking) = being_written();
+        std::mem::forget(send);
+        engineer.line.push_back(thinking);
+        let mut playback = Playback::new(SpeechOutput::ready(piece()), true);
+        let call = proactive_call(1, proactive::CallPriority::Urgent);
+        playback.proactive = Some((call, engineer.now()));
+        engineer.line.push_back(playback);
+    }
+
+    #[test]
+    fn a_call_waiting_in_the_line_goes_when_its_no_longer_worth_saying() {
+        // Another session since: out of date
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(TrackNow { epoch: 2, ..straight() });
+        call_behind_an_answer(&mut engineer);
+        engineer.release_parked(false);
+        assert_eq!(engineer.line.len(), 1);
+        assert_eq!(engineer.outcomes, [dropped(1)]);
+        // Still worth saying: it waits
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(straight());
+        call_behind_an_answer(&mut engineer);
+        engineer.release_parked(false);
+        assert_eq!(engineer.line.len(), 2);
+        assert!(engineer.outcomes.is_empty());
+
+        // A newer brief, a newer call, the game stopping: only one call is ever waiting
+        for how in ["brief", "call", "game stopped"] {
+            let mut scripted = Scripted::recorded_with(VOICES);
+            scripted.engineer.track = Some(straight());
+            call_behind_an_answer(&mut scripted.engineer);
+            match how {
+                "brief" => scripted.analyst_says(AnalystEvent::BriefChanged {
+                    call: "stay out".into(),
+                }),
+                "call" => {
+                    let call = proactive_call(2, proactive::CallPriority::Normal);
+                    scripted.analyst_says(AnalystEvent::Call(call));
+                }
+                _ => {
+                    let _entered = scripted.runtime.enter();
+                    let (config, synth) = (&scripted.config, &mut scripted.synth);
+                    let rt = scripted.runtime.handle();
+                    scripted.engineer.update(rt, None, config, synth, None, false);
+                }
+            }
+            let waiting = (scripted.engineer.line.iter()).any(|p| p.proactive.is_some());
+            assert!(!waiting, "{how}");
+            assert_eq!(scripted.engineer.outcomes, [dropped(1)], "{how}");
+        }
+    }
+
+    #[test]
+    fn a_call_the_spotter_cut_into_carries_on_only_while_it_holds() {
+        // Still the session it was written in, or another since
+        for (epoch, kept) in [(1, true), (2, false)] {
+            let mut engineer = Engineer::new(reqwest::Client::new(), None);
+            engineer.track = Some(TrackNow { epoch, ..straight() });
+            let mut playback = Playback::new(SpeechOutput::ready(piece()), true);
+            let call = proactive_call(1, proactive::CallPriority::Normal);
+            playback.proactive = Some((call, engineer.now()));
+            playback.started = true;
+            engineer.line.push_back(playback);
+            engineer.hold(true);
+            assert_eq!(engineer.line.len(), 1, "{epoch}");
+            engineer.hold(false);
+            assert_eq!(engineer.line.len(), usize::from(kept), "{epoch}");
+            // Heard in part: it was reported played when it started, never dropped
+            assert!(engineer.outcomes.is_empty(), "{epoch}");
+        }
+    }
+
+    #[test]
+    fn a_call_starting_to_play_is_reported_and_told() {
+        use answer::transcript::{Role, TranscriptEntry};
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.proactive_played(3, "Box this lap for wets.".into());
+        let played = CallOutcome {
+            id: 3,
+            status: CallStatus::Played,
+        };
+        assert_eq!(engineer.outcomes, [played]);
+        let entry = engineer.chat.last().unwrap();
+        assert_eq!(
+            (entry.speaker, entry.text.as_str()),
+            (Speaker::Engineer, "Box this lap for wets.")
+        );
+        // Buffered until a cloud session opens, then drained into its SpokenTranscript
+        let transcript = engineer.take_spoken_transcript();
+        assert_eq!(
+            transcript.for_answer(),
+            [TranscriptEntry {
+                role: Role::Assistant,
+                text: "[Proactive call] Box this lap for wets.".into(),
+            }]
+        );
+        assert!(engineer.take_spoken_transcript().for_answer().is_empty());
+
+        // Cleared if a new session starts before any question is asked
+        engineer.proactive_played(4, "Stay out.".into());
+        engineer.new_session();
+        assert!(engineer.take_spoken_transcript().for_answer().is_empty());
+    }
+
+    #[test]
+    fn proactive_call_played_appears_in_active_cloud_session_transcript() {
+        use answer::transcript::{Role, TranscriptEntry};
+        let mut scripted = Scripted::cloud();
+        scripted
+            .engineer
+            .proactive_played(9, "Box this lap under FCY.".into());
+        scripted.message("Why box now?");
+        assert_eq!(
+            scripted.requests()[0].transcript,
+            [TranscriptEntry {
+                role: Role::Assistant,
+                text: "[Proactive call] Box this lap under FCY.".into(),
+            }]
+        );
+        scripted.finish(Act::Say("Cheap stop under caution.".into()));
+    }
+
+    #[test]
+    fn disabling_race_analyst_drops_parked_proactive_call() {
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(braking());
+        scripted.analyst_says(AnalystEvent::Call(proactive_call(
+            11,
+            proactive::CallPriority::Normal,
+        )));
+        scripted.synthesized(Ok(piece()));
+        scripted.frame();
+        assert!(scripted.engineer.outcomes.is_empty());
+
+        // Turning off the race analyst drops the parked call instead of playing it on a straight
+        let played = no_speaker(&scripted.engineer);
+        (scripted.config).update(|raw| raw.race_analyst.set(false));
+        scripted.engineer.track = Some(straight());
+        scripted.frame();
+        assert_eq!(no_speaker(&scripted.engineer), played);
+        assert_eq!(scripted.engineer.outcomes, [dropped(11)]);
+    }
+
+    #[test]
+    fn scheduled_answer_waits_for_a_straight() {
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(braking());
+        scripted.scheduled_running();
+        scripted.finish_scheduled(Act::Say("Marker: it's set.".into()));
+        scripted.synthesize(piece());
+        for _ in 0..3 {
+            scripted.frame();
+        }
+        assert_eq!(scripted.answers_waiting().len(), 1);
+        assert!(scripted.line_empty());
+        // On a straight it plays (and finds no speaker to play on), its request resolved
+        let played = no_speaker(&scripted.engineer);
+        scripted.engineer.track = Some(straight());
+        scripted.frame();
+        assert_eq!(no_speaker(&scripted.engineer), played + 1);
+        assert!(scripted.answers_waiting().is_empty());
+        assert!(scripted.pending().is_empty());
     }
 
     #[test]
@@ -7163,14 +7926,17 @@ mod tests {
         use bono_sim::sql::{EpochReason, begin_epoch};
 
         for how in ["new session", "new weekend", "simulator stopped"] {
-            // Being synthesized, or synthesized and waiting in the line
-            for in_line in [false, true] {
+            // Being synthesized, synthesized and waiting in the scheduler, or in the line
+            for in_line in ["synthesizing", "parked", "in line"] {
                 let mut scripted = Scripted::recorded_with(VOICES);
                 scripted.scheduled_running();
                 scripted.finish_scheduled(Act::Say("Marker: it's set.".into()));
-                if in_line {
+                if in_line != "synthesizing" {
                     scripted.engineer.talk(true);
                     scripted.synthesize(piece());
+                }
+                if in_line == "in line" {
+                    scripted.release_answer();
                 }
                 assert_eq!(scripted.answers_waiting().len(), 1);
                 match how {
@@ -7183,7 +7949,7 @@ mod tests {
                         let _entered = scripted.runtime.enter();
                         let (config, synth) = (&scripted.config, &mut scripted.synth);
                         let rt = scripted.runtime.handle();
-                        scripted.engineer.update(rt, None, config, synth, None);
+                        scripted.engineer.update(rt, None, config, synth, None, false);
                     }
                 }
                 assert!(scripted.answers_waiting().is_empty(), "{how}, {in_line}");
@@ -7309,7 +8075,7 @@ mod tests {
                 let synth = &mut scripted.synth;
                 scripted
                     .engineer
-                    .update(rt, sim, config, synth, Some(&device));
+                    .update(rt, sim, config, synth, Some(&device), false);
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -7802,7 +8568,7 @@ mod tests {
         |s| {
             let _entered = s.runtime.enter();
             let (config, synth) = (&s.config, &mut s.synth);
-            (s.engineer).update(s.runtime.handle(), None, config, synth, None);
+            (s.engineer).update(s.runtime.handle(), None, config, synth, None, false);
         },
         // The account signed out
         |s| {

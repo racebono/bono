@@ -8,7 +8,6 @@
 //! the strategy engine's latest plans).
 
 use super::{
-    brief::ProactiveCallCandidate,
     client::BonoCloudAnalystClient,
     digest::{DigestInput, SpotterNote},
     gate::GateInput,
@@ -18,13 +17,15 @@ use super::{
         RemarkSender, StrategyScorer, WorkerDeps, spawn_analyst_worker,
     },
 };
+pub use super::worker::AnalystEvent;
 use crate::{
     account::{Account, Status},
     config::ArrayStr,
     engineer::{
         game_session, pit,
+        proactive::CallOutcome,
         strategy::{Move, search::StrategySnapshot},
-        tool::{BriefRow, Engineer as EngineerTool, Progress, call_text, custom_plan_text},
+        tool::{BriefRow, Engineer as EngineerTool, Progress, custom_plan_text},
         weather::{scenario::WeatherState, surprise::Surprise},
     },
     provider::bono_cloud::{self, Lease},
@@ -82,7 +83,8 @@ struct Running {
     key: (String, i64),
     handle: AnalystWorkerHandle,
     deps: Arc<ToolDeps>,
-    calls: mpsc::UnboundedReceiver<ProactiveCallCandidate>,
+    /// Proactive calls, and briefs that make older ones out of date
+    events: mpsc::UnboundedReceiver<AnalystEvent>,
     /// Told once the worker let go of the recording's tool
     released: oneshot::Receiver<()>,
     /// The progress snapshot it was last told about
@@ -119,8 +121,9 @@ impl RaceAnalyst {
     }
 
     /// Called every frame: asks whether the account may use the analyst, starts and stops the
-    /// worker, and tells it about the race once per progress snapshot.
-    pub fn update(&mut self, rt: &Handle, race: Race) {
+    /// worker, and tells it about the race once per progress snapshot. What the worker sent for
+    /// the speech scheduler since the last frame.
+    pub fn update(&mut self, rt: &Handle, race: Race) -> Vec<AnalystEvent> {
         // For the tasks it starts
         let _entered = rt.enter();
         let user = race.account.and_then(|account| match account.status() {
@@ -154,7 +157,7 @@ impl RaceAnalyst {
             self.running = Some(Running::start(key, tool, race.pit, lease, race.lang));
         }
         let Some(running) = &mut self.running else {
-            return;
+            return Vec::new();
         };
         *lock(&running.deps.lang) = race.lang;
         // Not until the weather's known: a brief's baseline would read it as dry
@@ -165,18 +168,19 @@ impl RaceAnalyst {
                 progress,
                 &weather.state,
                 weather.surprise.as_ref(),
-                running.deps.tool().strategy().as_ref(),
+                running.deps.tool().strategy(),
+                running.key.1,
             )
         {
             running.handle.push_state(tick);
         }
-        while let Ok(call) = running.calls.try_recv() {
-            // TODO(Engineer v2: proactive calls and speech scheduler): hand the call to the speech
-            // scheduler once it takes them
-            log::debug!(
-                "The race analyst's proactive call isn't said yet: {:?}",
-                call.text
-            );
+        std::iter::from_fn(|| running.events.try_recv().ok()).collect()
+    }
+
+    /// What became of a proactive call the worker sent
+    pub fn report_call_outcome(&self, outcome: CallOutcome) {
+        if let Some(running) = &self.running {
+            running.handle.report_call_outcome(outcome);
         }
     }
 
@@ -253,6 +257,11 @@ impl RaceAnalyst {
         }
     }
 
+    /// Whether the worker is currently running
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Whether the worker runs and may still wake, drawing on the lease: once Bono Cloud refused
     /// it (halted), it won't ask again this race
     pub fn draws_on_lease(&self) -> bool {
@@ -324,7 +333,7 @@ impl Running {
             lang: Mutex::new(lang),
             released: Some(released_tx),
         });
-        let (call_tx, calls) = mpsc::unbounded_channel();
+        let (call_tx, events) = mpsc::unbounded_channel();
         let handle = spawn_analyst_worker(
             WorkerDeps {
                 client: Arc::new(BonoCloudAnalystClient::new(lease.clone())),
@@ -342,7 +351,7 @@ impl Running {
             key,
             handle,
             deps,
-            calls,
+            events,
             released,
             ticked: None,
             stops_told: BTreeSet::new(),
@@ -365,22 +374,24 @@ fn lease_game(tool: &EngineerTool, lease: &Lease) {
     });
 }
 
-/// The race at `progress`, with the strategy engine's latest plans, for the worker, once per
-/// snapshot: none for the snapshot `ticked` last, or without the player's race in it.
-/// `stops_told` keeps the rivals whose stop's chance was told, so each stop is told once.
+/// The race at `progress` in race session `epoch`, with the strategy engine's latest plans, for
+/// the worker, once per snapshot: none for the snapshot `ticked` last, or without the player's
+/// race in it. `stops_told` keeps the rivals whose stop's chance was told, so each stop is told
+/// once.
 fn next_tick(
     (ticked, stops_told): (&mut Option<u64>, &mut BTreeSet<i64>),
     progress: &Progress,
     weather: &WeatherState,
     surprise: Option<&Surprise>,
-    strategy: Option<&StrategySnapshot>,
+    strategy: Option<StrategySnapshot>,
+    epoch: i64,
 ) -> Option<AnalystTick> {
     if *ticked == Some(progress.seq) {
         return None;
     }
     *ticked = Some(progress.seq);
     let race = progress.race.as_ref()?;
-    let top = strategy.and_then(|strategy| strategy.plans.first());
+    let top = strategy.as_ref().and_then(|strategy| strategy.plans.first());
     Some(AnalystTick {
         race: GateInput {
             is_race: progress.session_type.as_deref() == Some("race"),
@@ -396,10 +407,9 @@ fn next_tick(
             track_limit_points_left: race.track_limit_points_left,
             // The engine publishes once a search has run enough races
             strategy_settled: strategy.is_some(),
-            // The call as `held_for` counts it, whatever the fuel: a short fill that shrinks lap by
-            // lap is no flip
-            top_move_id: top.map(|plan| call_text(&plan.r#move)),
-            top_move_held_for: top.map_or(0, |plan| plan.held_for),
+            // The worker's to set, from the plans
+            strategy_flip: false,
+            immediate_strategy_flip: false,
             // Our next stop while the engine would stay out, if most of its races make it; a box
             // move is a stop this lap
             projected_stop_lap: top
@@ -419,7 +429,7 @@ fn next_tick(
             pilot_remark: None,
         },
         weather_surprise: surprise.cloned(),
-        rival_stop_chances: strategy.map_or_else(Vec::new, |strategy| {
+        rival_stop_chances: strategy.as_ref().map_or_else(Vec::new, |strategy| {
             let mut chances = Vec::new();
             for rival in &strategy.rivals {
                 match rival.last_actual_stop_prob {
@@ -433,7 +443,8 @@ fn next_tick(
             }
             chances
         }),
-        strategy_root_s: strategy.map(|strategy| strategy.at_s),
+        strategy,
+        epoch,
     })
 }
 
@@ -572,10 +583,7 @@ mod tests {
     use crate::{
         arrstr,
         engineer::{
-            analyst::{
-                digest::PilotRemark,
-                gate::{WakeConfig, WakeDecision, WakeGate, WakeReason},
-            },
+            analyst::digest::PilotRemark,
             strategy::{
                 Compound, FuelTarget, PitServiceChoice, WakeEvent,
                 search::{Expected, PlanSummary, RivalStopSummary, StopForecast},
@@ -760,7 +768,7 @@ mod tests {
         let weather = weather();
         let (mut ticked, mut told) = (None, BTreeSet::new());
         let mut next = |progress: &Progress| {
-            next_tick((&mut ticked, &mut told), progress, &weather, None, None)
+            next_tick((&mut ticked, &mut told), progress, &weather, None, None, 7)
         };
         let tick = next(&progress(1, "race")).unwrap();
         assert!(tick.race.is_race);
@@ -816,6 +824,7 @@ mod tests {
             rank,
             expected: expected.clone(),
             lead_over_next: None,
+            lead_over_distinct_call: None,
             held_for,
             hinges_on: vec![],
             follows: Some(stop.clone()),
@@ -847,7 +856,8 @@ mod tests {
                 &progress,
                 &weather,
                 None,
-                strategy,
+                strategy.cloned(),
+                7,
             )
             .unwrap()
         };
@@ -855,18 +865,16 @@ mod tests {
         // Before the engine's first plans: nothing settled, nothing to wait for
         let tick = next(None);
         assert!(!tick.race.strategy_settled);
-        assert_eq!(tick.race.top_move_id, None);
-        assert_eq!(tick.race.top_move_held_for, 0);
         assert_eq!(tick.race.projected_stop_lap, None);
-        assert_eq!(tick.strategy_root_s, None);
+        assert_eq!(tick.strategy, None);
+        assert_eq!(tick.epoch, 7);
 
         // Staying out leads: our next stop is the one projected
-        let tick = next(Some(&strategy(250.0, Move::StayOut, 4, None)));
+        let plans = strategy(250.0, Move::StayOut, 4, None);
+        let tick = next(Some(&plans));
         assert!(tick.race.strategy_settled);
-        assert_eq!(tick.race.top_move_id.as_deref(), Some("stay out"));
-        assert_eq!(tick.race.top_move_held_for, 4);
         assert_eq!(tick.race.projected_stop_lap, Some(30));
-        assert_eq!(tick.strategy_root_s, Some(250.0));
+        assert_eq!(tick.strategy, Some(plans));
         assert!(tick.rival_stop_chances.is_empty());
         // A stop few of its races make isn't one to approach
         let mut unlikely = strategy(255.0, Move::StayOut, 4, None);
@@ -881,7 +889,6 @@ mod tests {
             repair_bodywork: false,
         };
         let tick = next(Some(&strategy(260.0, Move::BoxNow(service), 1, None)));
-        assert_eq!(tick.race.top_move_id.as_deref(), Some("box now: new wet"));
         assert_eq!(tick.race.projected_stop_lap, None);
 
         // A rival's stop is told once, however many snapshots carry it, and again for its next
@@ -895,58 +902,5 @@ mod tests {
         );
         let again = strategy(290.0, Move::StayOut, 7, Some(0.4));
         assert_eq!(next(Some(&again)).rival_stop_chances, vec![0.4]);
-    }
-
-    /// The engine's `held_for` counts a call whatever its fuel, so a short fill shrinking lap by
-    /// lap while one box call leads wakes the analyst for no flip; a new compound does
-    #[test]
-    fn only_a_new_call_is_a_strategy_flip() {
-        let weather = weather();
-        let (mut ticked, mut told) = (None, BTreeSet::new());
-        let mut gate = WakeGate::new(WakeConfig::default());
-        let mut woken = Vec::new();
-        let calls = [
-            ("Medium", FuelTarget::ShortFillLaps(12.0)),
-            ("Medium", FuelTarget::ShortFillLaps(11.0)),
-            ("Medium", FuelTarget::ShortFillLaps(10.0)),
-            ("Hard", FuelTarget::ShortFillLaps(10.0)),
-        ];
-        for (n, (compound, fuel)) in (1..).zip(calls) {
-            let service = PitServiceChoice {
-                compound: Compound::from_name(compound),
-                change_tyres: true,
-                fuel,
-                repair_bodywork: false,
-            };
-            // A new call has led for 2 restarts, the same one for one more each lap
-            let held_for = if compound == "Hard" { 2 } else { n + 1 };
-            let plans = strategy(0.0, Move::BoxNow(service), held_for, None);
-            // A lap and well past the cooldown apart
-            let progress = Progress {
-                race: Some(RaceNow {
-                    session_time_s: 200.0 * f64::from(n),
-                    lap: 2 + n,
-                    phase: Some("green".into()),
-                    ..RaceNow::default()
-                }),
-                ..progress(u64::from(n), "race")
-            };
-            let tick = next_tick(
-                (&mut ticked, &mut told),
-                &progress,
-                &weather,
-                None,
-                Some(&plans),
-            )
-            .unwrap();
-            if let WakeDecision::Start { reasons, .. } = gate.evaluate(&tick.race, None) {
-                woken.extend(reasons);
-                gate.mark_finished(tick.race.top_move_id.clone());
-            }
-        }
-        assert_eq!(
-            woken,
-            [WakeReason::InitialBaseline, WakeReason::StrategyFlipHeld]
-        );
     }
 }

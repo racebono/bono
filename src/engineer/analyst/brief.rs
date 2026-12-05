@@ -5,6 +5,7 @@
 //! The brief holds standing judgment, not live figures: the answer path reads those from
 //! `strategy_now`, `weather_now` and telemetry alongside it.
 
+pub use crate::engineer::proactive::ProactiveCallCandidate;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Write},
@@ -14,10 +15,6 @@ use std::{
 /// Most words the brief's text fields may take together, so the answer path's prompt stays fast
 /// and cheap
 const MAX_BRIEF_WORDS: usize = 250;
-
-/// Characters a proactive call may not contain besides control characters: it's spoken as is,
-/// so no markdown or symbols
-const UNSPOKEN: [char; 4] = ['*', '#', '`', '/'];
 
 /// How the brief stands towards the strategy engine's ranking
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +71,7 @@ impl InvalidateTag {
     /// Whether the race differs this way between `baseline` and `now`. A change that reverts
     /// (FCY ends, then a new one starts) stops showing here, so `BriefStore` keeps staleness once
     /// seen.
-    fn fired(self, baseline: &BriefCheckState, now: &BriefCheckState) -> bool {
+    pub(crate) fn fired(self, baseline: &BriefCheckState, now: &BriefCheckState) -> bool {
         match self {
             Self::FcyEnds => baseline.under_fcy && !now.under_fcy,
             Self::FcyStarts => !baseline.under_fcy && now.under_fcy,
@@ -131,18 +128,6 @@ pub struct Brief {
     pub invalidate_note: Option<String>,
 }
 
-/// A call the analyst proposes to say on the radio unprompted (provisional until the proactive
-/// calls design settles its schema)
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ProactiveCallCandidate {
-    /// Plain spoken text in the pilot's language
-    pub text: String,
-    pub lang: String,
-    pub urgency: String,
-    /// When the call is no longer worth saying (e.g. `pit_entry_this_lap`)
-    pub expires: String,
-}
-
 /// What the analyst returns from a wake: always a brief, and a call only when one is earned
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnalystOutput {
@@ -185,6 +170,8 @@ pub enum BriefValidationError {
     EmptyProactiveCall,
     /// The proactive call contains this character, which can't be spoken
     UnspokenCharacter(char),
+    /// The proactive call takes this many words, more than `proactive::MAX_CALL_WORDS`
+    ProactiveCallTooLong(usize),
 }
 
 impl fmt::Display for BriefValidationError {
@@ -204,6 +191,11 @@ impl fmt::Display for BriefValidationError {
                     "the proactive call contains {c:?}, which can't be spoken"
                 )
             }
+            Self::ProactiveCallTooLong(words) => write!(
+                f,
+                "the proactive call takes {words} words, more than {}",
+                crate::engineer::proactive::MAX_CALL_WORDS
+            ),
         }
     }
 }
@@ -225,20 +217,6 @@ impl Brief {
             .sum();
         if words > MAX_BRIEF_WORDS {
             return Err(BriefValidationError::TooLong(words));
-        }
-        Ok(())
-    }
-}
-
-impl ProactiveCallCandidate {
-    /// Checks the call can be spoken as is. A bad call is dropped on its own: the brief that came
-    /// with it can still be published.
-    pub fn validate(&self) -> Result<(), BriefValidationError> {
-        if self.text.trim().is_empty() {
-            return Err(BriefValidationError::EmptyProactiveCall);
-        }
-        if let Some(c) = (self.text.chars()).find(|c| c.is_control() || UNSPOKEN.contains(c)) {
-            return Err(BriefValidationError::UnspokenCharacter(c));
         }
         Ok(())
     }
@@ -343,6 +321,7 @@ impl BriefStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engineer::proactive::{CallDeadline, CallPriority};
 
     fn sample_brief(invalidate_when: Vec<InvalidateTag>) -> Brief {
         Brief {
@@ -371,8 +350,9 @@ mod tests {
             proactive_call: Some(ProactiveCallCandidate {
                 text: "Full course yellow, box this lap for mediums.".into(),
                 lang: "en".into(),
-                urgency: "immediate".into(),
-                expires: "pit_entry_this_lap".into(),
+                priority: CallPriority::Urgent,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: vec![InvalidateTag::FcyEnds],
             }),
         }
     }
@@ -468,6 +448,29 @@ mod tests {
         let output = valid_output();
         assert!(output.brief.validate().is_ok());
         assert!(output.proactive_call.unwrap().validate().is_ok());
+    }
+
+    #[test]
+    fn analyst_output_reads_the_settled_proactive_call() {
+        let json = r#"{
+            "brief": {"posture": "override_engine", "call": "Box under the FCY.",
+                "why": "Cheap stop.", "contingencies": [], "invalidate_when": ["fcy_ends"]},
+            "proactive_call": {"text": "Box this lap for mediums.", "lang": "en",
+                "priority": "urgent", "deadline": "pit_entry_this_lap",
+                "invalidate_when": ["fcy_ends", "our_pit_stop"]}
+        }"#;
+        let output: AnalystOutput = serde_json::from_str(json).unwrap();
+        let call = output.proactive_call.unwrap();
+        assert_eq!(call.priority, CallPriority::Urgent);
+        assert_eq!(call.deadline, CallDeadline::PitEntryThisLap);
+        assert_eq!(
+            call.invalidate_when,
+            [InvalidateTag::FcyEnds, InvalidateTag::OurPitStop]
+        );
+        // The old fields aren't the schema any more
+        let old = r#"{"text": "Box.", "lang": "en", "urgency": "immediate",
+            "expires": "end_of_lap"}"#;
+        assert!(serde_json::from_str::<ProactiveCallCandidate>(old).is_err());
     }
 
     #[test]

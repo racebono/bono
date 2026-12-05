@@ -399,8 +399,9 @@ INVALIDATE_WHEN: fcy_ends, our_pit_stop, wetness_step_change | note: if rain rea
 PROACTIVE_CALL:            # or "none"
 - text: "Full course yellow, cheap stop window is open. Box this lap for mediums and fuel to the flag."
 - lang: en
-- urgency: immediate       # provisional until Proactive Calls settles call-candidate schema
-- expires: pit_entry_this_lap
+- priority: urgent         # urgent | normal (settled in ENGINEER_V2_PROACTIVE.md)
+- deadline: pit_entry_this_lap
+- invalidate_when: fcy_ends, our_pit_stop
 ```
 
 #### Rules on brief fields & publication
@@ -428,11 +429,11 @@ PROACTIVE_CALL:            # or "none"
   gate names (`WakeReason::as_str`, e.g. `fcy_change`), joined by commas. Once a read finds the
   brief stale, it stays stale until the next brief is published, even if the change reverts (FCY
   ends, then a new one starts).
-- **Proactive call handoff (provisional):** emitted over a channel to Proactive Calls & Speech
-  Scheduler using a provisional struct (`text`, `lang`, `urgency`, `expires`; no `reason` field
-  yet). Its exact
-  field names will match whatever [Engineer v2: proactive calls and speech scheduler](t3-thread://v2/b7076ab4-717e-47e3-9f0c-b4d620022524/mcp:launch:bcf2138fb79291643f30c985fdfff800efcd9ecc5027305b205ca87930840e31)
-  settles in `ENGINEER_V2.md`.
+- **Proactive call handoff:** emitted over a channel to Proactive Calls & Speech Scheduler
+  (`ENGINEER_V2_PROACTIVE.md`) using `ProactiveCallCandidate` (`text`, `lang`, `priority`,
+  `deadline`, `invalidate_when`), wrapped in `QueuedCall` with the wake's `baseline`, `epoch`, and
+  optional `strategy_move_id`. The scheduler reports `CallOutcome` (`pending` | `played` |
+  `dropped`) back to update `LAST_PROACTIVE_CALL` and pushes played calls to `SpokenTranscript`.
 
 ---
 
@@ -495,8 +496,9 @@ Non-streaming JSON endpoint under `bono-web`'s existing `authenticated(...)` wra
   "proactive_call": {
     "text": "...",
     "lang": "en",
-    "urgency": "immediate",
-    "expires": "pit_entry_this_lap"
+    "priority": "urgent",
+    "deadline": "pit_entry_this_lap",
+    "invalidate_when": ["fcy_ends", "our_pit_stop"]
   },
   "usage": { "input_tokens": 4100, "cached_input_tokens": 3600, "output_tokens": 950 }
 }
@@ -647,7 +649,8 @@ benchmark the shortlisted models against this exact contract.
     `INVALIDATE_WHEN` evaluation.
   - `digest.rs` — pure formatter assembling the Race Digest from `strategy_now`, `weather_now`,
     `cmd_quick`/derived reads, previous brief, radio remarks, and recent spotter calls.
-  - `brief.rs` — brief & provisional call-candidate types, validation, `brief_now` table mirroring.
+  - `brief.rs` — brief types, validation, and `brief_now` table mirroring (proactive call candidate
+    types live in `src/engineer/proactive.rs`; see `ENGINEER_V2_PROACTIVE.md`).
   - `client.rs` — non-streaming HTTP client for `POST /api/cloud/v1/analyst` reusing
     `bono_cloud.rs` bearer auth, `/v1/entitlement` analyst check, and shared session `Lease`.
   - `worker.rs` — single background async task gated on the desktop settings toggle + entitlement,

@@ -99,6 +99,10 @@ pub struct PlanSummary {
     /// Its paired lead over the move ranked next, after the simplicity guard's reorder, so it
     /// can be negative when a conditional move was dropped below this one; `None` for the last
     pub lead_over_next: Option<LeadDelta>,
+    /// On the leading plan only: its paired lead over the best plain move (staying out or a box
+    /// now) that's a different call (see `same_call`), skipping fuel-only siblings and conditional
+    /// moves held below it; `None` when no other call can be made, and on the other plans
+    pub lead_over_distinct_call: Option<LeadDelta>,
     /// Restarts in a row this move has led, this one included; 0 when it doesn't lead
     pub held_for: u32,
     /// Where its lead over the move ranked next (as for `lead_over_next`) comes from
@@ -612,6 +616,10 @@ impl SearchSession {
                     rank: at + 1,
                     expected: Expected::of(rows[m]),
                     lead_over_next: next.map(|next| lead(rows[m], next, |_| true)),
+                    lead_over_distinct_call: match at {
+                        0 => distinct_call_lead(&self.moves, &order, &rows),
+                        _ => None,
+                    },
                     held_for: if at == 0 { held_for(m) } else { 0 },
                     hinges_on: next.map_or_else(Vec::new, |next| self.hinges(rows[m], next)),
                     follows: self.records[m].next_stop.forecast(self.our_laps),
@@ -1097,6 +1105,18 @@ fn common_lap_times(outcomes: &[RaceOutcome]) -> Vec<f64> {
             if time.is_finite() { time } else { 0.0 }
         })
         .collect()
+}
+
+/// The leading move's (`order[0]`) paired lead over the best-ranked plain move that's a
+/// different call: `None` when there's none
+fn distinct_call_lead(moves: &[Move], order: &[usize], rows: &[&[RaceRow]]) -> Option<LeadDelta> {
+    let (&top, rest) = order.split_first()?;
+    let plain = |m: &Move| matches!(m, Move::StayOut | Move::BoxNow(_));
+    let alt = rest
+        .iter()
+        .copied()
+        .find(|&m| plain(&moves[m]) && !same_call(&moves[top], &moves[m]))?;
+    Some(lead(rows[top], rows[alt], |_| true))
 }
 
 /// The same call for `held_for`: the same kind of move, target, compound, tyres and repair,
@@ -1861,5 +1881,80 @@ mod tests {
             (&snap.plans[0].r#move, snap.plans[0].held_for),
             (&Move::StayOut, 5)
         );
+    }
+
+    /// Rows `time_s` seconds off a shared race time, with the same noise on every move
+    fn timed(time_s: f64) -> Vec<RaceRow> {
+        (0..200)
+            .map(|i| row(3.0, 3000.0 + time_s + noise(i), false))
+            .collect()
+    }
+
+    #[test]
+    fn distinct_call_lead_skips_same_call_fuel_variants() {
+        let fuel = |fuel: FuelTarget| {
+            Move::BoxNow(PitServiceChoice {
+                fuel,
+                ..new_set(medium())
+            })
+        };
+        let moves = [
+            fuel(FuelTarget::Full),
+            fuel(FuelTarget::ShortFillLaps(10.0)),
+            Move::StayOut,
+        ];
+        let rows = [timed(0.0), timed(0.2), timed(8.0)];
+        let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let lead = distinct_call_lead(&moves, &[0, 1, 2], &rows).unwrap();
+        assert!((lead.time_s_mean - 8.0).abs() < 1e-9, "{lead:?}");
+    }
+
+    #[test]
+    fn distinct_call_lead_skips_demoted_conditional_moves() {
+        let moves = [
+            Move::StayOut,
+            Move::BoxOpposite {
+                target_vehicle_id: 7,
+                service: new_set(medium()),
+            },
+            Move::BoxNow(new_set(medium())),
+        ];
+        // The conditional move, held below staying out, is faster: the lead over it is negative
+        let rows = [timed(0.0), timed(-3.0), timed(5.0)];
+        let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let lead = distinct_call_lead(&moves, &[0, 1, 2], &rows).unwrap();
+        assert!((lead.time_s_mean - 5.0).abs() < 1e-9, "{lead:?}");
+    }
+
+    #[test]
+    fn distinct_call_lead_is_none_for_forced_single_move() {
+        // We must stop, and only one compound fits
+        let moves = [Move::BoxNow(new_set(medium()))];
+        let rows = [timed(0.0)];
+        let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(distinct_call_lead(&moves, &[0], &rows), None);
+        // Fuel siblings of the one call aren't a choice either
+        let moves = [
+            Move::BoxNow(new_set(medium())),
+            Move::BoxNow(PitServiceChoice {
+                fuel: FuelTarget::ToFlag,
+                ..new_set(medium())
+            }),
+        ];
+        let rows = [timed(0.0), timed(1.0)];
+        let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(distinct_call_lead(&moves, &[0, 1], &rows), None);
+    }
+
+    #[test]
+    fn distinct_call_lead_is_published_on_the_leading_plan_only() {
+        let mut fine = alone(30, 12);
+        fine.cars[0].fuel = fuel_for_laps(30, 2.5);
+        let mut fine = session(fine, calibration(1.0), dry_forecast());
+        fine.run_batch(8);
+        let snap = fine.snapshot(WakeEvent::LapFinished, 0.0);
+        assert!(snap.plans.len() > 1);
+        assert!(snap.plans[0].lead_over_distinct_call.is_some());
+        assert!(snap.plans[1..].iter().all(|p| p.lead_over_distinct_call.is_none()));
     }
 }
