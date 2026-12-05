@@ -615,11 +615,28 @@ fn lap_row(
     let is_player = vehicle == now.us;
     let compound = |key| named(l.text(key)).map(Compound::from_name);
     let end = l.f("start_s").zip(l.f("time_s")).map(|(s, t)| s + t);
-    // Heavy damage persists until a stop repairs it: at the lap's start or its end
+    // Heavy damage carried into the lap or taken during it (including damage repaired in the pit
+    // box before the start/finish line on tracks like Imola)
     let mut heavy_damage = None;
-    for id in [l.i("first_id"), l.i("last_id")].into_iter().flatten() {
-        if let Some(state) = car_state(conn, vehicle, id)? {
+    let first = l.i("first_id");
+    let last = l.i("last_id");
+    if let Some(id) = first.or(last)
+        && let Some(state) = car_state(conn, vehicle, id)?
+    {
+        heavy_damage = Some(heavy(&state));
+    }
+    if heavy_damage != Some(true)
+        && let (Some(from), Some(to)) = (first, last)
+    {
+        for state in rows(
+            conn,
+            "SELECT * FROM car_state WHERE vehicle_id = ? AND telemetry_id BETWEEN ? AND ?",
+            params![vehicle, from, to],
+        )? {
             heavy_damage = Some(heavy_damage.unwrap_or(false) || heavy(&state));
+            if heavy_damage == Some(true) {
+                break;
+            }
         }
     }
     let wear_pct = match is_player {
@@ -1448,6 +1465,9 @@ fn wake_text(wake: &WakeEvent) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod replay;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1643,6 +1663,18 @@ mod tests {
         // A lap under way, and a car no longer in the session
         assert!(lap_row(&conn, &now, 1, 3).unwrap().is_none());
         assert!(lap_row(&conn, &now, 3, 2).unwrap().is_none());
+
+        // Mid-lap heavy damage repaired in the pit box before the line still counts on the in lap
+        conn.execute_batch(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, \
+                 complete, green, pit, front_compound, rear_compound) VALUES \
+                 (1, 4, 30, 40, 300, 140, 1, 1, 1, 'Medium', 'Medium');
+             INSERT INTO car_state (telemetry_id, vehicle_id, body_damage_front) VALUES \
+                 (29, 1, 0), (35, 1, 2), (39, 1, 0);",
+        )
+        .unwrap();
+        let repaired_in_lap = lap_row(&conn, &now, 1, 4).unwrap().unwrap();
+        assert_eq!(repaired_in_lap.heavy_damage, Some(true));
     }
 
     #[test]

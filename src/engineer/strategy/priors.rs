@@ -4,9 +4,10 @@
 //! beat slicks on a wet track, and they give way as laps come in (`ENGINEER_V2_STRATEGY.md`, 1.3
 //! and 2.3).
 //!
-//! The numbers are hand-seeded from the online Imola race until the offline fit over
-//! `D:\LMUData` exists. The file's `source` list says where each came from and which are guesses;
-//! nothing reads it, and serde ignores fields a struct doesn't name.
+//! The numbers are fitted from the LMU recordings in `D:\LMUData` by the ignored test
+//! `strategy::offline::writes_shipped_priors`, which rewrites the file; knots the recordings don't
+//! reach keep their hand-seeded values. The file's `source` list says where each came from and
+//! which are guesses; nothing reads it, and serde ignores fields a struct doesn't name.
 
 use super::Compound;
 use serde::Deserialize;
@@ -20,7 +21,7 @@ static SHIPPED: LazyLock<ShippedPriors> = LazyLock::new(|| {
         .expect("the shipped strategy priors read")
 });
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ShippedPriors {
     /// For a class with no entry of its own
     pub generic: ClassPriors,
@@ -34,7 +35,7 @@ pub struct ShippedPriors {
 
 /// One class's curves. The spreads are independent per knot, so they're kept tight enough that
 /// draws keep slicks faster on a dry track and Wets faster from 0.4 wetness up
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ClassPriors {
     /// Log lap-time offset from a dry slick on a dry track. Relative, so it transfers across
     /// classes
@@ -48,21 +49,21 @@ pub struct ClassPriors {
 
 /// Every non-wet compound (Soft, Medium, Hard, or a name we don't know) shares the dry-slick
 /// curve; its spread covers the difference between them
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CompoundCurves {
     pub dry_slick: WetnessPriorCurve,
     pub wet: WetnessPriorCurve,
 }
 
 /// A prior mean and spread at each of `weather::STEPS`, linear between them
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WetnessPriorCurve {
     pub mean: [f64; 6],
     pub sd: [f64; 6],
 }
 
 /// Lap time per unit of load, as a log lap-time coefficient
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct LoadCoeffPrior {
     pub per_litre: f64,
     pub per_energy_pct: f64,
@@ -72,7 +73,7 @@ pub struct LoadCoeffPrior {
 
 /// What a stop costs before any of this track's or class's stops are seen. The spreads weigh an
 /// observed stop against the prior
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PitCostPrior {
     /// Pit entry to exit, minus the time the lap would have taken there, minus time stationary
     pub lane_loss_s: f64,
@@ -80,18 +81,22 @@ pub struct PitCostPrior {
     pub refuel_rate_l_per_s: f64,
     pub refuel_rate_sd_l_per_s: f64,
     pub energy_rate_pct_per_s: f64,
-    /// All four tyres
+    /// All four tyres, at a fuel car's stop
     pub tyre_change_s: f64,
     pub tyre_change_sd_s: f64,
     /// Tyres fitted once refuelling ends, else during it
     pub tyres_after_fuel: bool,
+    /// The same at an energy car's stop, which LMU services differently
+    pub energy_tyre_change_s: f64,
+    pub energy_tyre_change_sd_s: f64,
+    pub energy_tyres_after_fill: bool,
     /// Per damage level summed over the body damage zones
     pub repair_s_per_severity: f64,
 }
 
 /// `P(pass this lap) = sigmoid(intercept + per_pace_delta_s × pace delta)` for a car close behind,
 /// the pace delta in seconds per lap in its favour
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PassingPrior {
     pub intercept: f64,
     pub intercept_sd: f64,
@@ -105,7 +110,7 @@ pub struct PassingPrior {
 
 /// One draw of the rival stop model: `P(pits) = sigmoid(λ·Δ + φ·ln(laps of fuel left) +
 /// κ·cover + δ·damage + b)` (`ENGINEER_V2_STRATEGY.md`, 2.2.3)
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct StopModelParams {
     pub lambda: f64,
     pub phi: f64,
@@ -117,10 +122,10 @@ pub struct StopModelParams {
     pub use_fuel_only_timing: bool,
 }
 
-/// The stop model's prior. Placeholder defaults with wide spreads until the offline fit exists.
-/// The parameters are drawn independently, and the race seed clamps `lambda`, `kappa` and
-/// `delta` at 0 or more: a rival never avoids the better stop, an undercut or a repair
-#[derive(Debug, Deserialize)]
+/// The stop model's prior, fitted offline (the `source` list says how). The parameters are
+/// drawn independently, and the race seed clamps `lambda`, `kappa` and `delta` at 0 or more: a
+/// rival never avoids the better stop, an undercut or a repair
+#[derive(Clone, Debug, Deserialize)]
 pub struct StopModelPrior {
     pub mean: StopModelParams,
     /// For `lambda`, `phi`, `kappa`, `delta` and `bias`, in that order
@@ -233,14 +238,29 @@ mod tests {
     }
 
     #[test]
+    fn wear_draws_stay_physical() {
+        // The 99th percentile of every knot's log-normal wear draw stays a believable % per lap
+        let p = ShippedPriors::shipped();
+        for (name, class) in all_classes(p) {
+            for curve in [&class.wear.dry_slick, &class.wear.wet] {
+                for (m, sd) in curve.mean.iter().zip(&curve.sd) {
+                    let p99 = (m + 2.3263 * sd).exp();
+                    assert!(p99 < 25.0, "{name}: p99 {p99:.1} %/lap in {curve:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn class_names_match_by_prefix_and_fall_back_to_generic() {
         let p = ShippedPriors::shipped();
         let dry = Compound::from_name("Medium");
         let lmp2 = &p.classes["LMP2"].pace.dry_slick;
         // LMU's Imola class name
         assert!(std::ptr::eq(p.pace_curve("LMP2_ELMS", &dry), lmp2));
+        // A class the file doesn't name
         assert!(std::ptr::eq(
-            p.pace_curve("GT3", &dry),
+            p.pace_curve("LMP3", &dry),
             &p.generic.pace.dry_slick
         ));
     }
@@ -263,6 +283,8 @@ mod tests {
             pit.energy_rate_pct_per_s,
             pit.tyre_change_s,
             pit.tyre_change_sd_s,
+            pit.energy_tyre_change_s,
+            pit.energy_tyre_change_sd_s,
         ] {
             assert!(v.is_finite() && v > 0.0, "{pit:?}");
         }
