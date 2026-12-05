@@ -84,8 +84,9 @@ pub struct Progress {
     /// The pilot's fuel and virtual energy outlook, for `quick`, with the car it's of (see
     /// `derived::strategy_line`)
     pub strategy: Option<(i64, String)>,
-    /// The strategy search's outlook, for `quick`'s `STRATEGY_NOW` in place of `strategy`, with
-    /// the car it's of; none until the search has settled one
+    /// The strategy search's outlook, for `quick`'s `STRATEGY_NOW` in place of `strategy` (whose
+    /// text it ends with), with the car it's of; none outside races and until the search has
+    /// published one (see `feed::strategy_now_line`)
     pub strategy_now: Option<(i64, String)>,
     /// The analyst's latest brief, for `quick`'s `BRIEF_NOW`; none: there is none
     pub brief: Option<BriefSnapshot>,

@@ -47,9 +47,10 @@ const V2_LINES: &str = "## Strategy, brief and weather lines
 
 - `STRATEGY_NOW` (in races, once the strategy search has settled) replaces `STRATEGY`: the \
      search's current options, stay out and the best box now service among them, with their \
-     expected results, chance of running dry and what each hinges on, plus calibrated pace, fuel \
-     and tyre life and rivals' likely stops. Take box or stay out calls and their figures from \
-     it. Without it, `STRATEGY` is the fuel and energy projection described above.
+     expected results, chance of running dry, what each hinges on and the stop that follows; \
+     the rivals stopping soonest; and last, as `stint now`, `STRATEGY`'s fuel and energy \
+     outlook. Its `vehicle N` is the other lines' `car N`. Take box or stay out calls and their \
+     figures from it. Without it, `STRATEGY` is the fuel and energy projection described above.
 - `BRIEF_NOW` is the race analyst's latest call. FRESH: its call stands; give it, unless the \
      question or newer data changes it, then say why. STALE: something it relied on has changed \
      since; set its call aside and answer from `STRATEGY_NOW` and the live lines. This STALE \
@@ -80,7 +81,7 @@ Race strategy figures come only from `STRATEGY_NOW` and `score_custom_plan`: to 
      `STRATEGY_NOW` doesn't list, score it with `score_custom_plan` when you have that tool. Never \
      work out a plan's finishing position, time at the flag, chance of running dry or lead over \
      another plan by hand. Fuel and energy amounts still follow the `STRATEGY` and `stints` rules \
-     above.
+     above, reading `STRATEGY` in `STRATEGY_NOW`'s `stint now`.
 
 Check the pilot's premise in the data before building on it, and say plainly when it doesn't \
      hold: a problem seen once is a one-off, not a pattern; a tyre wearing faster but with plenty \
@@ -217,33 +218,78 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
     AnswerTools { easy, hard }
 }
 
-/// Hard's tool for scoring a stop plan `strategy_now` doesn't list, against the strategy search's
-/// current race simulations.
+/// Hard's tool for scoring a stop plan `STRATEGY_NOW` doesn't list against the strategy search's
+/// current races: the strategy engine's `CustomPlan` (`ENGINEER_V2_STRATEGY.md`, "Outputs &
+/// connections"), read by [`crate::engineer::tool::ScorePlanTool`].
 ///
-/// Provisional: drawn from the strategy search's draft design, which isn't on this branch:
-/// `score_custom_plan` in `ENGINEER_V2_STRATEGY.md` on `t3/explore-mcts-full-race-strategy`, and
-/// the analyst's tools in `ENGINEER_V2_ANALYST.md` on `t3/engineer-v2-analyst-brief`. A merged
-/// estimator and search design is replacing it; kept minimal until that settles what a plan can
-/// say.
+/// The analyst's `score_custom_plan` (`ENGINEER_V2_ANALYST.md`) takes the same input but for
+/// naming the rival: the analyst's digest gives car numbers, while Hard's snapshot and
+/// `strategy_now` give vehicle ids (`car N`, `vehicle N`), and LMU's recordings have no car numbers.
 pub fn score_custom_plan_tool_def() -> ToolDef {
     ToolDef {
         name: "score_custom_plan".into(),
-        description: "Scores a stop plan against the strategy search's current race simulations: \
-             stay out, box now, or stay out until a lap and box then, with the service given; the \
-             search's own policy after that. Returns the figures STRATEGY_NOW gives its moves: \
-             expected class position and time at the flag with their range, chance of running \
-             dry, lead over the current best move with its error, and what typically follows."
+        description: "Scores one plan against the strategy engine's current simulated races and \
+             returns the same figures as a STRATEGY_NOW move: expected class position and laps, \
+             time at the flag (p10-p90), chance of running dry, and its lead over the leading \
+             move with its error. After the plan's stop, the engine's default policy runs. No \
+             conditions or fuel-saving targets."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "plan": {"type": "string", "enum": ["stay_out", "box_now", "box_on_lap"]},
-                "lap": {"type": "integer", "description": "box_on_lap: the lap to box on, staying out until then."},
-                "compound": {"type": "string", "description": "box_now, box_on_lap: the tyres to fit, as PIT OPTIONS names them; left out keeps the tyres on."},
-                "fuel_add_l": {"type": "number", "description": "box_now, box_on_lap: litres to add; left out, the search picks."},
-                "repair": {"type": "boolean", "description": "box_now, box_on_lap: whether to repair damage."}
+                "plan": {
+                    "type": "string",
+                    "enum": ["stay_out", "box_now", "box_opposite", "mirror", "stop_on_lap"],
+                    "description": "stay_out or box_now at the end of this lap; box_opposite: box \
+                        if the target stays out this lap, else stay out; mirror: box if the target \
+                        pits this lap, else stay out; stop_on_lap: stay out, then box at the end of \
+                        lap, our own lap count. Every plan but stay_out needs service."
+                },
+                "target_vehicle_id": {
+                    "type": "integer",
+                    "description": "For box_opposite and mirror: the class rival's vehicle id, the \
+                        N of car N in the snapshot and vehicle N in STRATEGY_NOW"
+                },
+                "lap": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "For stop_on_lap: the lap at whose end we box, our own lap count"
+                },
+                "service": {
+                    "type": "object",
+                    "description": "What the stop does",
+                    "properties": {
+                        "compound": {
+                            "type": "string",
+                            "description": "The compound fitted, as the pit menu names it, or the \
+                                one kept when change_tyres is false"
+                        },
+                        "change_tyres": {
+                            "type": "boolean",
+                            "description": "All four tyres changed, else all four kept"
+                        },
+                        "fuel": {
+                            "type": "string",
+                            "enum": ["to_flag", "full", "short_fill"],
+                            "description": "Fuel or virtual energy added: enough for the flag, a \
+                                full tank, or enough for short_fill_laps"
+                        },
+                        "short_fill_laps": {
+                            "type": "number",
+                            "minimum": 1,
+                            "description": "For short_fill: the laps to fuel for, short of the flag"
+                        },
+                        "repair_bodywork": {
+                            "type": "boolean",
+                            "description": "Whether to repair the bodywork"
+                        }
+                    },
+                    "required": ["compound", "change_tyres", "fuel", "repair_bodywork"],
+                    "additionalProperties": false
+                }
             },
-            "required": ["plan"]
+            "required": ["plan"],
+            "additionalProperties": false
         }),
     }
 }

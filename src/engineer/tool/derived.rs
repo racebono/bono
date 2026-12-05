@@ -28,6 +28,7 @@ use std::{
 };
 
 mod feed;
+pub(super) use feed::custom_plan_text;
 #[cfg(test)]
 pub(crate) use feed::replay;
 
@@ -786,8 +787,8 @@ impl Data {
         Ok(())
     }
 
-    /// A new snapshot, measured afresh: its `strategy_now` and `brief` are none every time,
-    /// whatever the last one had (nothing sets them yet)
+    /// A new snapshot, measured afresh: its `brief` is none every time, whatever the last one had
+    /// (nothing sets it yet)
     fn measure(
         &mut self,
         shared: &Shared,
@@ -822,7 +823,25 @@ impl Data {
             "SELECT laps_completed FROM cars_now WHERE is_player = 1",
             [],
         )?;
-        let strategy = strategy_line(conn, session_type.as_deref() == Some("race"))?;
+        let race = session_type.as_deref() == Some("race");
+        let strategy = strategy_line(conn, race)?;
+        // The strategy search's outlook in races, once it has one, with the stint's for the levels
+        // a stop leaves with. Its snapshot is copied behind the worker's short lock
+        let searched = (shared.strategy.as_ref())
+            .filter(|_| race)
+            .and_then(|handle| handle.strategy());
+        let strategy_now = match searched {
+            Some(searched) => scalar::<i64>(
+                conn,
+                "SELECT vehicle_id FROM cars_now WHERE is_player = 1",
+                [],
+            )?
+            .map(|vehicle| {
+                let stint = strategy.as_ref().map(|(_, line)| line.as_str());
+                (vehicle, feed::strategy_now_line(&searched, stint))
+            }),
+            None => None,
+        };
         let changing_conditions = conditions_line(conn, stream.epoch.session_from)?;
         let sessions = sessions_line(conn)?;
         // For `quick`, which can't read these tables
@@ -911,9 +930,9 @@ impl Data {
             new_epochs,
             session_type,
             strategy,
-            // None with every snapshot: the strategy search and the analyst, still to be built,
-            // will need to set them here, or have them carried over from the last snapshot
-            strategy_now: None,
+            strategy_now,
+            // None with every snapshot: the analyst, still to be built, will need to set it here,
+            // or have it carried over from the last snapshot
             brief: None,
             last_lap,
             leader_gaps,
@@ -10431,10 +10450,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_strategy_engine_follows_the_race_into_strategy_now() {
-        use crate::engineer::strategy::{
-            Move, WakeEvent,
-            search::{CustomPlan, SearchConfig},
-            worker,
+        use crate::{
+            engineer::strategy::{
+                Move, WakeEvent,
+                search::{CustomPlan, SearchConfig},
+                worker,
+            },
+            provider::ToolHandler,
         };
         let (dir, engineer) = race();
         drop(engineer);
@@ -10461,6 +10483,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scored.plan, CustomPlan::Move(Move::StayOut));
+        // And Hard's, as its tool says it
+        let answer = crate::engineer::tool::ScorePlanTool::new(engineer.clone())
+            .handle(serde_json::json!({"plan": "stay_out"}))
+            .await
+            .unwrap();
+        assert!(answer.starts_with("stay out: P"), "{answer}");
+        assert!(answer.contains(" races"), "{answer}");
+
+        // `quick` gives its plans in `STRATEGY`'s place, ending with the stint's outlook
+        engineer.publish_progress().await.unwrap();
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        let line = (out.lines())
+            .find(|line| line.starts_with("STRATEGY_NOW "))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(line.starts_with("STRATEGY_NOW #1 "), "{line}");
+        assert!(line.contains(" | stint now: fuel "), "{line}");
+        assert!(
+            !out.lines().any(|line| line.starts_with("STRATEGY ")),
+            "{out}"
+        );
+        assert!(situation.strategy_now_present);
 
         // A flat on our newest row wakes it, and staying out is no longer a move
         edit_recording(

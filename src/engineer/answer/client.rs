@@ -703,6 +703,38 @@ mod tests {
         }
     }
 
+    /// `score_custom_plan` runs Hard's calls on its handler once offered (with the strategy
+    /// engine); never Easy's, nor Hard's when it isn't offered
+    #[tokio::test]
+    async fn score_custom_plan_runs_only_on_hard_when_offered() {
+        let scorer = Recorder::default();
+        let mut tools = Tools::default();
+        tools.insert(
+            "score_custom_plan",
+            None,
+            json!({"type": "object"}),
+            scorer.clone(),
+        );
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "score_custom_plan".into(),
+            input: json!({"plan": "stay_out"}),
+        };
+        let (mut client, _lease) = client(Url::parse("http://127.0.0.1:9/").unwrap());
+        for route in [Route::Easy, Route::Hard] {
+            let error = client.run(&tools, route, &call).await.unwrap_err();
+            assert!(error.to_string().contains("no tool named"), "{error}");
+        }
+        client.tools = build_tools(true, true);
+        let error = client.run(&tools, Route::Easy, &call).await.unwrap_err();
+        assert!(error.to_string().contains("no tool named"), "{error}");
+        assert_eq!(client.run(&tools, Route::Hard, &call).await.unwrap(), "ok");
+        assert_eq!(
+            *scorer.inputs.lock().unwrap(),
+            [json!({"plan": "stay_out"})]
+        );
+    }
+
     /// A response streaming `events`, each a name and its data
     fn sse(events: &[(&str, Value)]) -> (u16, String) {
         let body = events

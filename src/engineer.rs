@@ -39,7 +39,7 @@ use answer::{
     client::{
         AnswerClient, AnswerEvent, AnswerMode, AnswerReply, AnswerRequest, ReplyLanguage, Route,
     },
-    prompt::{build_prompts, build_tools},
+    prompt::{AnswerTools, build_prompts, build_tools, score_custom_plan_tool_def},
     transcript::{ANSWER_EXCHANGES, SpokenTranscript},
 };
 use futures::future::BoxFuture;
@@ -49,7 +49,7 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use pit::PitTool;
-use tool::{ConditionId, Engineer as EngineerTool, Progress, row, session_end};
+use tool::{ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool, row, session_end};
 use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
@@ -694,8 +694,8 @@ enum Answerer {
 /// Bono Cloud's answer path, for one conversation.
 struct Cloud {
     client: Box<dyn Answers>,
-    /// What its tool calls run on: the `engineer` tool's, the `schedule` tool's and the `pit`
-    /// tool's
+    /// What its tool calls run on: the `engineer` tool's, the `schedule` tool's, the `pit`
+    /// tool's and, with the strategy engine, `score_custom_plan`
     tools: Tools,
     /// Its requests' lease. `None` in tests
     lease: Option<HeldLease>,
@@ -2648,19 +2648,20 @@ impl Engineer {
 
     /// Bono Cloud's answer path, as `account` (signed in), for `sim`, with the pit service rules
     /// when the session `has_pit` and calling corners by name when `corner_names`. Its tool calls
-    /// run on `tools`.
+    /// run on `tools`, and Hard's `score_custom_plan` on `tool`'s strategy engine, when it has one.
     fn cloud(
         &self,
         account: &Account,
         sim: &'static str,
         has_pit: bool,
         corner_names: bool,
-        tools: Tools,
+        tool: &EngineerTool,
+        mut tools: Tools,
     ) -> Cloud {
         let lease = HeldLease::new(account.clone(), self.client.clone());
         let prompts = build_prompts(Some(sim), has_pit, corner_names);
-        // The strategy search isn't built yet: no `score_custom_plan`
-        let client = AnswerClient::new(lease.lease().clone(), prompts, build_tools(has_pit, false));
+        let tool_defs = answer_tools(tool, has_pit, &mut tools);
+        let client = AnswerClient::new(lease.lease().clone(), prompts, tool_defs);
         Cloud {
             client: Box::new(client),
             tools,
@@ -2694,7 +2695,7 @@ impl Engineer {
                 else {
                     anyhow::bail!(t!("provider.bono_cloud_sign_in"));
                 };
-                let cloud = self.cloud(account, sim, has_pit, corner_names, tools);
+                let cloud = self.cloud(account, sim, has_pit, corner_names, &tool, tools);
                 (Some(user.id), Answerer::Cloud(cloud))
             }
             ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
@@ -3078,6 +3079,22 @@ impl SessionState {
         }
         started_over
     }
+}
+
+/// The tools Bono Cloud's Easy and Hard are offered (see [`build_tools`]): Hard's
+/// `score_custom_plan` only with `tool`'s strategy engine (LMU's), its handler added to `tools`
+fn answer_tools(tool: &EngineerTool, has_pit: bool, tools: &mut Tools) -> AnswerTools {
+    let has_strategy_engine = tool.has_strategy_engine();
+    if has_strategy_engine {
+        let def = score_custom_plan_tool_def();
+        tools.insert(
+            ScorePlanTool::NAME,
+            Some(def.description),
+            def.input_schema,
+            ScorePlanTool::new(tool.clone()),
+        );
+    }
+    build_tools(has_pit, has_strategy_engine)
 }
 
 /// A conversation's tools: the engineer's, the schedule's, and the pit menu's in a game the
@@ -4567,6 +4584,45 @@ mod tests {
             names(Some(&pit)),
             [EngineerTool::NAME, ScheduleTool::NAME, PitTool::NAME]
         );
+    }
+
+    /// LMU's tool runs the strategy engine: its Hard (never its Easy) is offered
+    /// `score_custom_plan`, which runs on it. Other sims' have none
+    #[tokio::test(flavor = "multi_thread")]
+    async fn v2_score_custom_plan_offered_to_hard_only_with_the_strategy_engine() {
+        let rt = tokio::runtime::Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("a.db"))),
+            one,
+            one,
+        );
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        for (sim, offered) in [("lmu", true), ("iracing", false), ("rrre", false)] {
+            let tool = engineer.tool_for(&rt, sim, &pool, None);
+            assert_eq!(tool.has_strategy_engine(), offered, "{sim}");
+            let mut tools = Tools::default();
+            let answer = answer_tools(&tool, false, &mut tools);
+            let offers = |defs: &[answer::prompt::ToolDef]| {
+                defs.iter().any(|def| def.name == ScorePlanTool::NAME)
+            };
+            assert!(!offers(&answer.easy), "{sim}");
+            assert_eq!(offers(&answer.hard), offered, "{sim}");
+            let runs = tools.definitions().any(|d| d.name == ScorePlanTool::NAME);
+            assert_eq!(runs, offered, "{sim}");
+            if offered {
+                // Before a race search, it says so rather than failing
+                let error = tools
+                    .handle(
+                        ScorePlanTool::NAME,
+                        &serde_json::json!({"plan": "stay_out"}),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("no race search yet"), "{error}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
