@@ -663,7 +663,7 @@ fn hidden_fuel(
                 .sum::<f64>();
         for f in grid(0.0, cap, FUEL_STEPS) {
             let start_weight = if from_start {
-                log_normal(f, start)
+                start_log_weight(f, cap, start)
             } else {
                 0.0
             };
@@ -736,6 +736,25 @@ fn hidden_fuel(
         p_changed,
         from_unknown,
     }
+}
+
+/// A start-fuel grid point's prior weight (log, less a constant shared by every point): the
+/// prior's density over the point's share of the grid. A car can't start with more than its tank
+/// holds, so the prior's mass above the tank is a full tank: it all goes to the top point. Cut off
+/// at the tank instead, a prior centred on a full tank would read every car's start well short of
+/// full
+fn start_log_weight(f: f64, cap: f64, start: Estimate) -> f64 {
+    let step = cap / (FUEL_STEPS - 1) as f64;
+    let density = log_normal(f, start);
+    if f < cap {
+        return density + step.ln();
+    }
+    // The top point's half cell, and everything above it, in the same units as the density
+    let sd = start.sd.max(f64::MIN_POSITIVE);
+    let above = log_phi((start.mean - cap) / sd) + (sd * (2.0 * std::f64::consts::PI).sqrt()).ln();
+    let half_cell = density + (step / 2.0).ln();
+    let top = half_cell.max(above);
+    top + ((half_cell - top).exp() + (above - top).exp()).ln()
 }
 
 /// Reads a fuel car's stop, given the fuel it came in with (`before`) and whether it changed
@@ -3170,6 +3189,25 @@ mod tests {
 
         let p4 = state(&states, 4).tyres.p_changed;
         assert!(p4 < 0.05, "p4 {p4}");
+    }
+
+    #[test]
+    fn a_full_tank_start_reads_full_not_cut_off_short() {
+        // We started full (75 L); a rival hasn't stopped after 3 laps. Its start's prior is ours,
+        // and the part of it above the tank is a full tank, not lost: the read stays near
+        // 75 - 3 × 2.5. Cut off at the tank instead, it read about 52 L
+        let mut pool = LapPool::new();
+        pool.push_lap(LapRow {
+            is_player: true,
+            fuel_start_l: Some(75.0),
+            fuel_used_l: Some(2.5),
+            ..lap(0, 1)
+        });
+        push_laps(&mut pool, 1, 1..=3);
+        let cars = [car(1, 3), CarNow { laps_completed: 1, ..us() }];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.5), &shipped_costs(), &cars);
+        let fuel = state(&states, 1).fuel.now;
+        assert!(fuel.mean > 58.0 && fuel.mean <= 67.5, "fuel {fuel:?}");
     }
 
     #[test]
