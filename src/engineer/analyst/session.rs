@@ -773,6 +773,7 @@ mod tests {
             rank,
             expected: expected.clone(),
             lead_over_next: None,
+            lead_over_distinct_call: None,
             held_for,
             hinges_on: vec![],
             follows: Some(stop.clone()),
