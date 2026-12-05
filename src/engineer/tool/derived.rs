@@ -6549,6 +6549,30 @@ fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64,
                     ", {stops} stop{plural} needed at today's pace and use"
                 ));
             }
+            // With one stop left, the level to leave the box with when stopping at the end of
+            // this lap: what reaching the flag takes, less the rest of this lap
+            if let (Some(1), Some(done)) = (s.i("stops_needed"), s.f("lap_fraction")) {
+                let rest = 1.0 - done.clamp(0.0, 1.0);
+                let mut exit = Vec::new();
+                if let (Some(need), Some(per_lap)) = (s.f("fuel_to_finish_l"), s.f("fuel_per_lap_l"))
+                {
+                    let tank = s.f("tank_capacity_l").filter(|tank| *tank > 0.0);
+                    let leave = (need - rest * per_lap).clamp(0.0, tank.unwrap_or(f64::INFINITY));
+                    exit.push(format!("{leave:.1} L"));
+                }
+                if let (Some(need), Some(per_lap)) =
+                    (s.f("energy_to_finish_pct"), s.f("energy_per_lap_pct"))
+                {
+                    let leave = (need - rest * per_lap).clamp(0.0, 100.0);
+                    exit.push(format!("{leave:.1}% VE"));
+                }
+                if !exit.is_empty() {
+                    finish.push_str(&format!(
+                        ", boxing at the end of this lap leave with {}",
+                        exit.join(", ")
+                    ));
+                }
+            }
             // More than this isn't driven
             if let Some(save) = s.f("save_pct_needed").filter(|save| *save < 10.0) {
                 finish.push_str(&format!(", or {save:.1}% less use a lap"));
@@ -16572,6 +16596,52 @@ mod tests {
         conn.execute("UPDATE stints SET avg_lap_s = NULL", []).unwrap();
         let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
         assert!(!line.contains("full refill"), "{line}");
+    }
+
+    #[test]
+    fn strategy_line_gives_the_exit_level_for_boxing_this_lap() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        // 55.3% to the flag at 4% a lap, 16% into lap 11: 55.3 - 0.84 * 4 = 51.94% on leaving
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, lap) \
+             VALUES (1, 1, 1, 11);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, fuel_per_lap_l, \
+                 fuel_laps_left, fuel_runs_out_lap, energy_per_lap_pct, energy_laps_left, \
+                 energy_runs_out_lap, tank_capacity_l, lap_fraction, laps_needed, margin_laps, \
+                 stops_needed, fuel_to_finish_l, energy_to_finish_pct) \
+             VALUES (1, 1, 1, 2.5, 20.0, 31.0, 4.0, 5.0, 16.0, 30.0, 0.16, 13.8, -8.8, 1, \
+                 34.5, 55.3);",
+        )
+        .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        // 34.5 - 0.84 * 2.5 = 32.4 L, more than the tank holds
+        assert!(
+            line.ends_with(", boxing at the end of this lap leave with 30.0 L, 51.9% VE"),
+            "{line}"
+        );
+        // Fuel only
+        conn.execute(
+            "UPDATE stints SET energy_per_lap_pct = NULL, energy_to_finish_pct = NULL, \
+             tank_capacity_l = 90.0",
+            [],
+        )
+        .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(line.ends_with("leave with 32.4 L"), "{line}");
+        // At the line: the whole lap is still to come
+        conn.execute("UPDATE stints SET lap_fraction = 0.0", [])
+            .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(line.ends_with("leave with 32.0 L"), "{line}");
+        // Not with more than one stop left, nor without the lap's progress
+        conn.execute("UPDATE stints SET stops_needed = 2", []).unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(!line.contains("leave with"), "{line}");
+        conn.execute("UPDATE stints SET stops_needed = 1, lap_fraction = NULL", [])
+            .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(!line.contains("leave with"), "{line}");
     }
 
     /// The derived tables `now` seconds into a session, with the recording's session rows from
