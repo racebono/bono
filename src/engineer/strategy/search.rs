@@ -174,11 +174,9 @@ pub struct RivalStopSummary {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CustomPlan {
     /// A move for the end of this lap, then the default policy
-    #[cfg_attr(not(test), allow(dead_code))] // asked by the analyst, still to be built
     Move(Move),
     /// Stay out until the end of lap `lap` (our own count), box there with `service`, then the
     /// default policy. A lap already run boxes at the end of this one
-    #[cfg_attr(not(test), allow(dead_code))] // asked by the analyst, still to be built
     StopOnLap { lap: u32, service: PitServiceChoice },
 }
 

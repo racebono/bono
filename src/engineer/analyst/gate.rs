@@ -1,0 +1,890 @@
+//! When the analyst wakes (`ENGINEER_V2_ANALYST.md`, "Wake Gate & Session Lifecycle"): in races
+//! only, on the race's inflection points, never every lap.
+//!
+//! Urgent changes start a wake at once, superseding one in flight. Standard ones wait for the wake
+//! in flight and the cooldown, and batch into one wake. One wake runs at a time.
+//!
+//! A pure state machine: the worker passes the race in, with the time, tick after tick.
+
+use super::brief::{BriefCheckState, BriefSnapshot};
+use std::{mem, time::Duration};
+
+/// The gate's thresholds
+#[derive(Clone, Debug, PartialEq)]
+pub struct WakeConfig {
+    /// Least time between the starts of two wakes before a standard reason may start another, so
+    /// clustered events batch into one wake
+    pub standard_cooldown: Duration,
+    /// Re-roots the strategy engine's new top move must stay ahead for to wake the analyst
+    pub held_for_threshold: u32,
+    /// A rival's stop wakes the analyst when the strategy engine gave it less than this chance
+    /// (0-1)
+    pub rival_surprise_max_prob: f64,
+    /// How much the most damaged part (0-1) must worsen to wake the analyst
+    pub damage_delta_threshold: f64,
+    /// How many laps before the projected stop to wake the analyst, once a stint
+    pub pit_approach_laps: u32,
+}
+
+impl Default for WakeConfig {
+    fn default() -> Self {
+        Self {
+            standard_cooldown: Duration::from_secs(90),
+            held_for_threshold: 2,
+            rival_surprise_max_prob: 0.15,
+            damage_delta_threshold: 0.10,
+            pit_approach_laps: 3,
+        }
+    }
+}
+
+/// Why the analyst wakes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Read by name (`as_str`) from the benchmark's cases (`bench.rs`)
+#[cfg_attr(test, derive(serde::Deserialize), serde(rename_all = "snake_case"))]
+pub enum WakeReason {
+    // Urgent: start at once, superseding a wake in flight
+    /// A full course yellow started or ended
+    FcyChange,
+    /// The session's phase changed
+    PhaseChange,
+    /// The most damaged part worsened by `damage_delta_threshold`
+    Damage,
+    /// A tyre went flat, or a wheel or parts came off
+    FlatOrDetached,
+    Overheating,
+    /// We got a new penalty
+    Penalty,
+    /// One more track-limits point brings a penalty
+    TrackLimitWarning,
+    /// The answer path flagged the pilot's remark as bearing on strategy
+    PilotRadio,
+
+    // Standard: wait for the wake in flight and the cooldown
+    /// The race's first brief, once the strategy engine settles
+    InitialBaseline,
+    /// The strategy engine's top move changed and held, and the brief doesn't cover it
+    StrategyFlipHeld,
+    /// A weather change surprised both the forecast and the plan
+    WeatherSurprise,
+    /// A rival pitted when the strategy engine didn't expect it
+    RivalSurpriseStop,
+    /// We entered the mandatory pit window
+    PitWindowEntered,
+    /// Our projected stop is a few laps away
+    ApproachingStop,
+    OurPitStopFinished,
+    /// One of the current brief's `INVALIDATE_WHEN` tags fired
+    BriefInvalidated,
+}
+
+impl WakeReason {
+    /// The reason's name, for the analyst's digest and the brief's trigger
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FcyChange => "fcy_change",
+            Self::PhaseChange => "phase_change",
+            Self::Damage => "damage",
+            Self::FlatOrDetached => "flat_or_detached",
+            Self::Overheating => "overheating",
+            Self::Penalty => "penalty",
+            Self::TrackLimitWarning => "track_limit_warning",
+            Self::PilotRadio => "pilot_radio",
+            Self::InitialBaseline => "initial_baseline",
+            Self::StrategyFlipHeld => "strategy_flip_held",
+            Self::WeatherSurprise => "weather_surprise",
+            Self::RivalSurpriseStop => "rival_surprise_stop",
+            Self::PitWindowEntered => "pit_window_entered",
+            Self::ApproachingStop => "approaching_stop",
+            Self::OurPitStopFinished => "our_pit_stop_finished",
+            Self::BriefInvalidated => "brief_invalidated",
+        }
+    }
+}
+
+/// The race at one tick of the worker. The gate compares it with the previous ticks itself, except
+/// for `unexpected_rival_stop` and `pilot_remark`: events the worker sets for one tick only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateInput {
+    pub is_race: bool,
+    /// Session time
+    pub now_s: f64,
+    /// Our car's lap
+    pub lap: u32,
+    pub under_fcy: bool,
+    /// The session's phase (`green`, `full_course_yellow`, `stopped`, ...), if the simulator
+    /// reports it. Only the race starting and a red flag starting or ending wake the analyst.
+    pub phase: Option<String>,
+    /// Our most damaged mechanical part (0-1)
+    pub max_damage: f64,
+    pub parts_detached: bool,
+    /// A tyre flat or a wheel detached
+    pub tire_flat_or_detached: bool,
+    pub engine_overheating: bool,
+    /// Our outstanding penalties
+    pub penalties: u32,
+    pub track_limit_points_left: Option<u32>,
+    /// Whether the strategy engine has published plans this race (its first settled batch)
+    pub strategy_settled: bool,
+    /// The strategy engine's top move
+    pub top_move_id: Option<String>,
+    /// For how many re-roots the top move has stayed ahead
+    pub top_move_held_for: u32,
+    pub projected_stop_lap: Option<u32>,
+    pub in_pit_window: bool,
+    /// Our car's completed pit stops
+    pub our_pit_stops: u32,
+    /// When the latest weather change happened (`weather::surprise::Surprise::at`), if there was
+    /// one. It wakes the analyst once, if it surprised both the forecast and the plan.
+    pub weather_change_at: Option<f64>,
+    /// The latest weather change surprised the forecast
+    pub weather_forecast_surprising: bool,
+    /// The latest weather change surprised the lap-start scenarios
+    pub weather_plan_surprising: bool,
+    /// Class rivals pitted this tick: the lowest chance (0-1) the strategy engine gave one of
+    /// those stops. Set for one tick only.
+    pub unexpected_rival_stop: Option<f64>,
+    /// LMU's wetness step (an index into `weather::STEPS`)
+    pub wetness_step: u8,
+    /// The plugin's rain level (an index into `weather::LEVELS`)
+    pub rain_level: u8,
+    /// The pilot's remark the answer path flagged as bearing on strategy. Set for one tick only.
+    pub pilot_remark: Option<String>,
+}
+
+impl GateInput {
+    /// The parts of the race a brief's invalidation tags are checked against
+    pub fn check_state(&self) -> BriefCheckState {
+        BriefCheckState {
+            lap: self.lap,
+            under_fcy: self.under_fcy,
+            pit_stops: self.our_pit_stops,
+            wetness_step: self.wetness_step,
+            rain_level: self.rain_level,
+        }
+    }
+}
+
+/// The session phases that matter to the analyst
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RacePhase {
+    BeforeGreen,
+    /// Green or under a full course yellow, which wakes the analyst as `FcyChange`
+    Racing,
+    /// Red flag
+    Stopped,
+}
+
+impl RacePhase {
+    /// The simulator's `phase` as the analyst sees it, or `None` for one that changes nothing:
+    /// LMU's pause (which can be on the grid), the session's end, and unknown ones
+    fn of(phase: Option<&str>) -> Option<Self> {
+        match phase? {
+            "before_start" | "reconnaissance" | "grid_walk" | "formation_lap" | "countdown" => {
+                Some(Self::BeforeGreen)
+            }
+            "green" | "full_course_yellow" => Some(Self::Racing),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+}
+
+/// What the worker should do after a tick
+#[derive(Clone, Debug, PartialEq)]
+pub enum WakeDecision {
+    None,
+    /// Standard reasons are waiting for the wake in flight or the cooldown
+    DeferCooldown,
+    Start {
+        urgent: bool,
+        reasons: Vec<WakeReason>,
+    },
+    /// Cancel the wake in flight, dropping its result, and start one for these reasons (which
+    /// include the cancelled wake's)
+    Supersede {
+        reasons: Vec<WakeReason>,
+    },
+}
+
+/// Decides when the analyst wakes, from the race tick by tick. A tick outside a race, or with the
+/// session time or our lap going back (a restart), starts it over.
+pub struct WakeGate {
+    config: WakeConfig,
+    /// The previous tick, to see what changed: `None` before the race's first
+    prev: Option<GateInput>,
+    /// The latest phase that matters, kept through the ones that don't
+    phase: Option<RacePhase>,
+    /// The damage last woken for (or the race's first), lowered when the car is repaired
+    damage_seen: f64,
+    baseline_done: bool,
+    /// The top move the brief covers, or a wake was started for
+    move_seen: Option<String>,
+    /// Our completed pit stops when the approaching stop woke the analyst, so it wakes once a stint
+    approach_woken_at_stops: Option<u32>,
+    /// The session time of the brief whose invalidation woke the analyst, so it wakes once a brief
+    invalidated_brief_s: Option<f64>,
+    /// The weather change (`weather_change_at`) that woke the analyst
+    weather_woken_at: Option<f64>,
+    /// The reasons of the wake in flight
+    in_flight: Option<Vec<WakeReason>>,
+    /// When the last wake started
+    last_wake_s: Option<f64>,
+    /// Standard reasons waiting for a wake
+    pending: Vec<WakeReason>,
+}
+
+impl WakeGate {
+    pub fn new(config: WakeConfig) -> Self {
+        Self {
+            config,
+            prev: None,
+            phase: None,
+            damage_seen: 0.0,
+            baseline_done: false,
+            move_seen: None,
+            approach_woken_at_stops: None,
+            invalidated_brief_s: None,
+            weather_woken_at: None,
+            in_flight: None,
+            last_wake_s: None,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Whether the analyst should wake at this tick. `current_brief` is the latest published
+    /// brief, to check its invalidation tags.
+    pub fn evaluate(
+        &mut self,
+        input: &GateInput,
+        current_brief: Option<&BriefSnapshot>,
+    ) -> WakeDecision {
+        let restarted = (self.prev.as_ref())
+            .is_some_and(|prev| input.now_s < prev.now_s || input.lap < prev.lap);
+        if !input.is_race || restarted {
+            // A wake in flight still ends with `mark_finished`, or is superseded
+            let in_flight = self.in_flight.take();
+            *self = Self::new(self.config.clone());
+            self.in_flight = in_flight;
+        }
+        if !input.is_race {
+            return WakeDecision::None;
+        }
+        let urgent = self.urgent_reasons(input);
+        for reason in self.standard_reasons(input, current_brief) {
+            if !self.pending.contains(&reason) {
+                self.pending.push(reason);
+            }
+        }
+        self.prev = Some(input.clone());
+
+        if !urgent.is_empty() {
+            let mut reasons = urgent;
+            let in_flight = self.in_flight.take();
+            let superseding = in_flight.is_some();
+            for reason in mem::take(&mut self.pending)
+                .into_iter()
+                .chain(in_flight.into_iter().flatten())
+            {
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
+            self.start(input.now_s, &reasons);
+            return match superseding {
+                true => WakeDecision::Supersede { reasons },
+                false => WakeDecision::Start {
+                    urgent: true,
+                    reasons,
+                },
+            };
+        }
+        if self.pending.is_empty() {
+            return WakeDecision::None;
+        }
+        if self.in_flight.is_some() || !self.cooled_down(input.now_s) {
+            return WakeDecision::DeferCooldown;
+        }
+        let reasons = mem::take(&mut self.pending);
+        self.start(input.now_s, &reasons);
+        WakeDecision::Start {
+            urgent: false,
+            reasons,
+        }
+    }
+
+    /// The wake in flight ended, having published a brief written for the strategy engine's
+    /// `committed_move_id`, or nothing (`None`). The worker must call it on every way a wake that
+    /// wasn't superseded ends, errors included, or standard reasons wait for it forever. Reasons
+    /// that waited for the wake start at a later `evaluate`, once the cooldown has passed.
+    pub fn mark_finished(&mut self, committed_move_id: Option<String>) {
+        self.in_flight = None;
+        if committed_move_id.is_some() {
+            self.move_seen = committed_move_id;
+        }
+    }
+
+    fn start(&mut self, now_s: f64, reasons: &[WakeReason]) {
+        self.in_flight = Some(reasons.to_vec());
+        self.last_wake_s = Some(now_s);
+    }
+
+    fn cooled_down(&self, now_s: f64) -> bool {
+        (self.last_wake_s)
+            .is_none_or(|last| now_s - last >= self.config.standard_cooldown.as_secs_f64())
+    }
+
+    fn urgent_reasons(&mut self, now: &GateInput) -> Vec<WakeReason> {
+        let mut reasons = Vec::new();
+        if let Some(phase) = RacePhase::of(now.phase.as_deref()) {
+            if self.phase.is_some_and(|seen| seen != phase) {
+                reasons.push(WakeReason::PhaseChange);
+            }
+            self.phase = Some(phase);
+        }
+        match &self.prev {
+            None => self.damage_seen = now.max_damage,
+            Some(prev) => {
+                if now.under_fcy != prev.under_fcy {
+                    reasons.push(WakeReason::FcyChange);
+                }
+                self.damage_seen = self.damage_seen.min(now.max_damage);
+                if now.max_damage >= self.damage_seen + self.config.damage_delta_threshold {
+                    self.damage_seen = now.max_damage;
+                    reasons.push(WakeReason::Damage);
+                }
+                if (now.tire_flat_or_detached && !prev.tire_flat_or_detached)
+                    || (now.parts_detached && !prev.parts_detached)
+                {
+                    reasons.push(WakeReason::FlatOrDetached);
+                }
+                if now.engine_overheating && !prev.engine_overheating {
+                    reasons.push(WakeReason::Overheating);
+                }
+                if now.penalties > prev.penalties {
+                    reasons.push(WakeReason::Penalty);
+                }
+                if now.track_limit_points_left == Some(1)
+                    && prev.track_limit_points_left.is_some_and(|left| left > 1)
+                {
+                    reasons.push(WakeReason::TrackLimitWarning);
+                }
+            }
+        }
+        if now.pilot_remark.is_some() {
+            reasons.push(WakeReason::PilotRadio);
+        }
+        reasons
+    }
+
+    fn standard_reasons(
+        &mut self,
+        now: &GateInput,
+        current_brief: Option<&BriefSnapshot>,
+    ) -> Vec<WakeReason> {
+        let mut reasons = Vec::new();
+        // The race's first brief waits for the green flag
+        if now.strategy_settled && self.phase != Some(RacePhase::BeforeGreen) {
+            if !self.baseline_done {
+                self.baseline_done = true;
+                self.move_seen = now.top_move_id.clone();
+                reasons.push(WakeReason::InitialBaseline);
+            } else if now.top_move_id.is_some()
+                && now.top_move_id != self.move_seen
+                && now.top_move_held_for >= self.config.held_for_threshold
+            {
+                self.move_seen = now.top_move_id.clone();
+                reasons.push(WakeReason::StrategyFlipHeld);
+            }
+        }
+        if now.weather_change_at.is_some()
+            && now.weather_change_at != self.weather_woken_at
+            && now.weather_forecast_surprising
+            && now.weather_plan_surprising
+        {
+            self.weather_woken_at = now.weather_change_at;
+            reasons.push(WakeReason::WeatherSurprise);
+        }
+        if (now.unexpected_rival_stop).is_some_and(|p| p < self.config.rival_surprise_max_prob) {
+            reasons.push(WakeReason::RivalSurpriseStop);
+        }
+        if let Some(prev) = &self.prev {
+            if now.in_pit_window && !prev.in_pit_window {
+                reasons.push(WakeReason::PitWindowEntered);
+            }
+            if now.our_pit_stops > prev.our_pit_stops {
+                reasons.push(WakeReason::OurPitStopFinished);
+            }
+        }
+        if let Some(stop) = now.projected_stop_lap
+            && now.lap < stop
+            && stop - now.lap <= self.config.pit_approach_laps
+            && self.approach_woken_at_stops != Some(now.our_pit_stops)
+        {
+            self.approach_woken_at_stops = Some(now.our_pit_stops);
+            reasons.push(WakeReason::ApproachingStop);
+        }
+        if let Some(brief) = current_brief
+            && self.invalidated_brief_s != Some(brief.as_of_session_time_s)
+            && brief.is_stale(&now.check_state())
+        {
+            self.invalidated_brief_s = Some(brief.as_of_session_time_s);
+            reasons.push(WakeReason::BriefInvalidated);
+        }
+        reasons
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engineer::analyst::brief::{Brief, InvalidateTag, Posture};
+
+    fn dry_lap(lap: u32) -> GateInput {
+        GateInput {
+            is_race: true,
+            now_s: lap as f64 * 100.0,
+            lap,
+            under_fcy: false,
+            phase: Some("green".into()),
+            max_damage: 0.0,
+            parts_detached: false,
+            tire_flat_or_detached: false,
+            engine_overheating: false,
+            penalties: 0,
+            track_limit_points_left: Some(3),
+            strategy_settled: true,
+            top_move_id: Some("stay_out".into()),
+            top_move_held_for: 5,
+            projected_stop_lap: Some(30),
+            in_pit_window: false,
+            our_pit_stops: 0,
+            weather_change_at: None,
+            weather_forecast_surprising: false,
+            weather_plan_surprising: false,
+            unexpected_rival_stop: None,
+            wetness_step: 0,
+            rain_level: 0,
+            pilot_remark: None,
+        }
+    }
+
+    /// A gate whose baseline wake started on lap 1 and finished
+    fn baseline_done_gate() -> WakeGate {
+        let mut gate = WakeGate::new(WakeConfig::default());
+        assert_eq!(
+            gate.evaluate(&dry_lap(1), None),
+            WakeDecision::Start {
+                urgent: false,
+                reasons: vec![WakeReason::InitialBaseline]
+            }
+        );
+        gate.mark_finished(Some("stay_out".into()));
+        gate
+    }
+
+    fn standard(reasons: Vec<WakeReason>) -> WakeDecision {
+        WakeDecision::Start {
+            urgent: false,
+            reasons,
+        }
+    }
+
+    #[test]
+    fn silent_in_practice_and_qualifying_even_on_urgent_events() {
+        let mut gate = WakeGate::new(WakeConfig::default());
+        let input = GateInput {
+            is_race: false,
+            under_fcy: true,
+            tire_flat_or_detached: true,
+            ..dry_lap(5)
+        };
+        assert_eq!(gate.evaluate(&input, None), WakeDecision::None);
+    }
+
+    #[test]
+    fn weather_surprise_requires_both_forecast_and_plan_scores() {
+        let mut gate = baseline_done_gate();
+        let change = |lap, at, forecast, plan| GateInput {
+            weather_change_at: Some(at),
+            weather_forecast_surprising: forecast,
+            weather_plan_surprising: plan,
+            ..dry_lap(lap)
+        };
+        assert_eq!(
+            gate.evaluate(&change(10, 950.0, true, false), None),
+            WakeDecision::None
+        );
+        assert_eq!(
+            gate.evaluate(&change(11, 1050.0, false, true), None),
+            WakeDecision::None
+        );
+        assert_eq!(
+            gate.evaluate(&change(12, 1150.0, true, true), None),
+            standard(vec![WakeReason::WeatherSurprise])
+        );
+        gate.mark_finished(None);
+        // The same change, still the latest on later ticks, wakes once
+        assert_eq!(
+            gate.evaluate(&change(15, 1150.0, true, true), None),
+            WakeDecision::None
+        );
+        assert_eq!(
+            gate.evaluate(&change(16, 1550.0, true, true), None),
+            standard(vec![WakeReason::WeatherSurprise])
+        );
+    }
+
+    #[test]
+    fn clustered_rival_stops_coalesce_within_cooldown_and_urgent_supersedes_in_flight() {
+        let mut gate = baseline_done_gate();
+        let rival_stop = |now_s, prob| GateInput {
+            now_s,
+            unexpected_rival_stop: Some(prob),
+            ..dry_lap(12)
+        };
+        // Rival 1's unexpected stop starts a standard wake
+        assert_eq!(
+            gate.evaluate(&rival_stop(600.0, 0.05), None),
+            standard(vec![WakeReason::RivalSurpriseStop])
+        );
+        // Rivals 2..5 pit within 30 s while it's in flight: coalesced
+        for dt in [5.0, 12.0, 20.0, 28.0] {
+            assert_eq!(
+                gate.evaluate(&rival_stop(600.0 + dt, 0.04), None),
+                WakeDecision::DeferCooldown
+            );
+        }
+        // An urgent FCY supersedes the wake in flight at once, keeping the reasons it carried
+        let fcy = GateInput {
+            now_s: 630.0,
+            under_fcy: true,
+            ..dry_lap(12)
+        };
+        assert_eq!(
+            gate.evaluate(&fcy, None),
+            WakeDecision::Supersede {
+                reasons: vec![WakeReason::FcyChange, WakeReason::RivalSurpriseStop]
+            }
+        );
+        // An expected stop doesn't wake
+        assert_eq!(
+            gate.evaluate(
+                &GateInput {
+                    under_fcy: true,
+                    ..rival_stop(640.0, 0.5)
+                },
+                None
+            ),
+            WakeDecision::None
+        );
+    }
+
+    #[test]
+    fn quiet_green_laps_after_baseline_never_wake() {
+        let mut gate = baseline_done_gate();
+        for lap in 2..=15 {
+            assert_eq!(gate.evaluate(&dry_lap(lap), None), WakeDecision::None);
+        }
+    }
+
+    #[test]
+    fn pending_reasons_start_once_the_wake_finishes_and_the_cooldown_clears() {
+        let mut gate = baseline_done_gate();
+        let rival_stop = |now_s| GateInput {
+            now_s,
+            unexpected_rival_stop: Some(0.05),
+            ..dry_lap(12)
+        };
+        let quiet = |now_s| GateInput {
+            now_s,
+            ..dry_lap(12)
+        };
+        assert_eq!(
+            gate.evaluate(&rival_stop(600.0), None),
+            standard(vec![WakeReason::RivalSurpriseStop])
+        );
+        assert_eq!(
+            gate.evaluate(&rival_stop(610.0), None),
+            WakeDecision::DeferCooldown
+        );
+        // Finished inside the cooldown: the follow-up waits for it
+        gate.mark_finished(None);
+        assert_eq!(
+            gate.evaluate(&quiet(650.0), None),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(
+            gate.evaluate(&quiet(690.0), None),
+            standard(vec![WakeReason::RivalSurpriseStop])
+        );
+        // Finished past the cooldown: the follow-up starts at the next tick
+        assert_eq!(
+            gate.evaluate(&rival_stop(700.0), None),
+            WakeDecision::DeferCooldown
+        );
+        gate.mark_finished(None);
+        assert_eq!(
+            gate.evaluate(&quiet(800.0), None),
+            standard(vec![WakeReason::RivalSurpriseStop])
+        );
+        gate.mark_finished(None);
+        assert_eq!(gate.evaluate(&quiet(900.0), None), WakeDecision::None);
+    }
+
+    #[test]
+    fn strategy_flip_wakes_once_it_holds_and_differs_from_the_brief() {
+        let mut gate = baseline_done_gate();
+        let top = |lap, held_for| GateInput {
+            top_move_id: Some("box_next_lap".into()),
+            top_move_held_for: held_for,
+            ..dry_lap(lap)
+        };
+        assert_eq!(gate.evaluate(&top(5, 1), None), WakeDecision::None);
+        assert_eq!(
+            gate.evaluate(&top(6, 2), None),
+            standard(vec![WakeReason::StrategyFlipHeld])
+        );
+        gate.mark_finished(Some("box_next_lap".into()));
+        assert_eq!(gate.evaluate(&top(7, 3), None), WakeDecision::None);
+        // Back to the move the brief no longer covers
+        assert_eq!(
+            gate.evaluate(&dry_lap(8), None),
+            standard(vec![WakeReason::StrategyFlipHeld])
+        );
+    }
+
+    #[test]
+    fn our_stop_and_the_brief_it_invalidates_wake_once() {
+        let mut gate = baseline_done_gate();
+        let brief = BriefSnapshot {
+            as_of_session_time_s: 150.0,
+            trigger: "initial_baseline".into(),
+            baseline: dry_lap(1).check_state(),
+            brief: Brief {
+                posture: Posture::TrustEngine,
+                call: "Stay out to lap 30.".into(),
+                why: "Tyres hold.".into(),
+                pilot_context: None,
+                contingencies: vec![],
+                invalidate_when: vec![InvalidateTag::OurPitStop],
+                invalidate_note: None,
+            },
+        };
+        assert_eq!(gate.evaluate(&dry_lap(9), Some(&brief)), WakeDecision::None);
+        let stopped = |lap| GateInput {
+            our_pit_stops: 1,
+            ..dry_lap(lap)
+        };
+        assert_eq!(
+            gate.evaluate(&stopped(10), Some(&brief)),
+            standard(vec![
+                WakeReason::OurPitStopFinished,
+                WakeReason::BriefInvalidated
+            ])
+        );
+        gate.mark_finished(None);
+        assert_eq!(
+            gate.evaluate(&stopped(11), Some(&brief)),
+            WakeDecision::None
+        );
+    }
+
+    #[test]
+    fn pit_cycle_milestones_wake_once_a_stint() {
+        let mut gate = baseline_done_gate();
+        let mut tick = |input: GateInput, expected| {
+            assert_eq!(gate.evaluate(&input, None), expected);
+            if expected != WakeDecision::None {
+                gate.mark_finished(None);
+            }
+        };
+        tick(dry_lap(26), WakeDecision::None);
+        tick(dry_lap(27), standard(vec![WakeReason::ApproachingStop]));
+        tick(dry_lap(28), WakeDecision::None);
+        let in_window = |lap| GateInput {
+            in_pit_window: true,
+            ..dry_lap(lap)
+        };
+        tick(in_window(29), standard(vec![WakeReason::PitWindowEntered]));
+        // The projection still reads this lap's stop just after it: not the next stint's approach
+        tick(
+            GateInput {
+                our_pit_stops: 1,
+                ..in_window(30)
+            },
+            standard(vec![WakeReason::OurPitStopFinished]),
+        );
+        let next_stint = |lap| GateInput {
+            our_pit_stops: 1,
+            projected_stop_lap: Some(55),
+            ..in_window(lap)
+        };
+        tick(next_stint(31), WakeDecision::None);
+        tick(next_stint(51), WakeDecision::None);
+        tick(next_stint(52), standard(vec![WakeReason::ApproachingStop]));
+        tick(next_stint(53), WakeDecision::None);
+    }
+
+    #[test]
+    fn urgent_changes_wake_on_the_change_only() {
+        let mut gate = baseline_done_gate();
+        let urgent = |reasons| WakeDecision::Start {
+            urgent: true,
+            reasons,
+        };
+        let mut lap = 2;
+        let mut check = |gate: &mut WakeGate, input: GateInput, expected| {
+            lap += 1;
+            let input = GateInput {
+                lap,
+                now_s: lap as f64 * 100.0,
+                ..input
+            };
+            assert_eq!(gate.evaluate(&input, None), expected);
+            if expected != WakeDecision::None {
+                gate.mark_finished(None);
+            }
+        };
+        let base = dry_lap(0);
+        // Damage wakes once it worsens by the threshold since it last woke
+        let damaged = |max_damage| GateInput {
+            max_damage,
+            ..base.clone()
+        };
+        check(&mut gate, damaged(0.05), WakeDecision::None);
+        check(&mut gate, damaged(0.12), urgent(vec![WakeReason::Damage]));
+        check(&mut gate, damaged(0.2), WakeDecision::None);
+        check(&mut gate, damaged(0.25), urgent(vec![WakeReason::Damage]));
+        // Repaired, then damaged again
+        check(&mut gate, damaged(0.0), WakeDecision::None);
+        check(&mut gate, damaged(0.1), urgent(vec![WakeReason::Damage]));
+        let base = damaged(0.1);
+        check(
+            &mut gate,
+            GateInput {
+                parts_detached: true,
+                engine_overheating: true,
+                ..base.clone()
+            },
+            urgent(vec![WakeReason::FlatOrDetached, WakeReason::Overheating]),
+        );
+        check(
+            &mut gate,
+            GateInput {
+                parts_detached: true,
+                tire_flat_or_detached: true,
+                ..base.clone()
+            },
+            urgent(vec![WakeReason::FlatOrDetached]),
+        );
+        check(
+            &mut gate,
+            GateInput {
+                penalties: 1,
+                ..base.clone()
+            },
+            urgent(vec![WakeReason::Penalty]),
+        );
+        check(
+            &mut gate,
+            GateInput {
+                penalties: 1,
+                ..base.clone()
+            },
+            WakeDecision::None,
+        );
+        check(
+            &mut gate,
+            GateInput {
+                track_limit_points_left: Some(2),
+                ..base.clone()
+            },
+            WakeDecision::None,
+        );
+        check(
+            &mut gate,
+            GateInput {
+                track_limit_points_left: Some(1),
+                ..base.clone()
+            },
+            urgent(vec![WakeReason::TrackLimitWarning]),
+        );
+        check(
+            &mut gate,
+            GateInput {
+                pilot_remark: Some("front left feels dead".into()),
+                ..base.clone()
+            },
+            urgent(vec![WakeReason::PilotRadio]),
+        );
+        check(
+            &mut gate,
+            GateInput {
+                phase: Some("stopped".into()),
+                ..base.clone()
+            },
+            urgent(vec![WakeReason::PhaseChange]),
+        );
+    }
+
+    #[test]
+    fn only_the_race_start_and_a_red_flag_change_the_phase() {
+        let mut gate = WakeGate::new(WakeConfig::default());
+        let mut now_s = 0.0;
+        let mut tick = |phase: &str, under_fcy, expected| {
+            now_s += 10.0;
+            let input = GateInput {
+                now_s,
+                phase: Some(phase.into()),
+                under_fcy,
+                ..dry_lap(0)
+            };
+            assert_eq!(gate.evaluate(&input, None), expected, "{phase}");
+            if expected != WakeDecision::None {
+                gate.mark_finished(None);
+            }
+        };
+        let urgent = |reasons| WakeDecision::Start {
+            urgent: true,
+            reasons,
+        };
+        // The strategy engine has settled on the grid, but the first brief waits for the green flag
+        for phase in [
+            "before_start",
+            "reconnaissance",
+            "grid_walk",
+            "formation_lap",
+            "paused",
+            "countdown",
+        ] {
+            tick(phase, false, WakeDecision::None);
+        }
+        tick(
+            "green",
+            false,
+            urgent(vec![WakeReason::PhaseChange, WakeReason::InitialBaseline]),
+        );
+        tick(
+            "full_course_yellow",
+            true,
+            urgent(vec![WakeReason::FcyChange]),
+        );
+        tick("paused", true, WakeDecision::None);
+        tick("green", false, urgent(vec![WakeReason::FcyChange]));
+        tick("stopped", false, urgent(vec![WakeReason::PhaseChange]));
+        tick("green", false, urgent(vec![WakeReason::PhaseChange]));
+        tick("over", false, WakeDecision::None);
+    }
+
+    #[test]
+    fn a_restart_starts_the_gate_over() {
+        let mut gate = baseline_done_gate();
+        assert_eq!(gate.evaluate(&dry_lap(30), None), WakeDecision::None);
+        // Session time and lap go back: a new baseline at once, with no cooldown or old state
+        assert_eq!(
+            gate.evaluate(&dry_lap(1), None),
+            standard(vec![WakeReason::InitialBaseline])
+        );
+    }
+}

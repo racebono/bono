@@ -8,6 +8,7 @@ use crate::{
         },
     },
     config::{Config, RawConfig, Setting},
+    engineer::Engineer,
     sim::{ActiveSimulator, PitKeyStatus, Sim, key_name},
     synthesizer::Synthesizer,
 };
@@ -83,6 +84,7 @@ impl Topbar {
         config: &mut Config,
         synth: &mut Synthesizer,
         simulators: &mut ActiveSimulator,
+        engineer: &Engineer,
         account: Option<&crate::account::Account>,
     ) -> bool {
         self.audio.poll(rt, config, synth);
@@ -130,7 +132,9 @@ impl Topbar {
                     .config(
                         MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
                     )
-                    .ui(ui, |ui| self.engineer.update(ui, config));
+                    .ui(ui, |ui| {
+                        (self.engineer).update(ui, config, engineer.analyst_entitled())
+                    });
 
                 MenuButton::new(t!("spotter"))
                     .config(

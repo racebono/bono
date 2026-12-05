@@ -980,7 +980,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    pub(super) async fn read(resp: reqwest::Response) -> Self {
+    pub(crate) async fn read(resp: reqwest::Response) -> Self {
         const REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 
         #[derive(Deserialize)]
@@ -2128,7 +2128,7 @@ fn backoff(attempt: u32) -> Duration {
         .mul_f64(rand::random_range(0.5..1.5))
 }
 
-pub(super) fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {
+pub(crate) fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {
     let value = value.to_str().ok()?.trim();
 
     if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
