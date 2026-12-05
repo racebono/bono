@@ -39,6 +39,12 @@ const LEASE_RETRY: Duration = Duration::from_secs(60);
 /// How long the website may take to answer anything but a conversation's request
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a streamed answer may take, start to end: as long as a conversation's request
+const STREAM_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// How often a failed request is retried, when retrying can help: as often as a conversation's
+const MAX_RETRIES: u32 = 2;
+
 /// How long an engineer session's connection may sit idle before it's pinged: short enough to
 /// keep it, and the website's worker and its database connection, from going cold between turns.
 /// Each wait is up to a fifth longer, at random, so clients don't ping in step.
@@ -149,6 +155,17 @@ pub async fn entitlement(
 #[inline]
 pub fn turns() -> u64 {
     TURNS.load(Ordering::Relaxed)
+}
+
+/// Counts a turn had with Bono Cloud, answered or not (see [`turns`]).
+pub(crate) fn count_turn() {
+    TURNS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A new request's tries: retried as often as a conversation's, each inference with its own
+/// `request_id` (see [`Lease::post`]).
+pub(crate) fn attempts() -> claude::Attempts {
+    claude::Attempts::new(MAX_RETRIES, true)
 }
 
 /// Sends the request `send` makes with the account's token, and once more with a new one if the
@@ -288,7 +305,9 @@ struct LeaseBody {
 }
 
 impl Lease {
-    fn new(account: Account, client: reqwest::Client) -> Self {
+    /// A lease for `account`'s requests, started by the first one with a game session to draw
+    /// on (see [`Self::set_game`]).
+    pub(crate) fn new(account: Account, client: reqwest::Client) -> Self {
         Self(Arc::new(LeaseKeeper {
             base_url: base_url(&account),
             account,
@@ -304,7 +323,7 @@ impl Lease {
 
     /// The game session the requests are for now: another one ends the lease, and the next
     /// request starts one for it.
-    fn set_game(&self, game: GameSession) {
+    pub(crate) fn set_game(&self, game: GameSession) {
         let ended = {
             let mut state = self.state();
             let same = state.game.as_ref().is_some_and(|g| g.key == game.key);
@@ -471,6 +490,51 @@ impl Lease {
         }
     }
 
+    /// Posts `body` to `path` (under the API's, e.g. `/v1/answer`) as the account, with the
+    /// lease's `session_id` (if there's one) and a `request_id` for each inference added, and
+    /// returns the response once the website takes it, its body unread. A rejected token, an
+    /// invalid lease and failures are handled as for a conversation's requests (see
+    /// [`claude::send`]), counting against `attempts` (see [`attempts`]), which a response that
+    /// breaks off may retry too; errors are readable.
+    pub(crate) async fn post<T: Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        attempts: &mut claude::Attempts,
+    ) -> anyhow::Result<reqwest::Response> {
+        #[derive(Serialize)]
+        struct Leased<'a, T> {
+            #[serde(flatten)]
+            body: &'a T,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            session_id: Option<&'a str>,
+            request_id: Option<&'a str>,
+        }
+
+        let keeper = &self.0;
+        let url = format!("{}{path}", keeper.base_url);
+        let (resp, mut timing) = claude::send(
+            attempts,
+            Some(self as &dyn claude::BearerSource),
+            Some(self as &dyn claude::LeaseSource),
+            |bearer, session_id, request_id| {
+                let request = keeper.client.post(&url).timeout(STREAM_TIMEOUT).json(&Leased {
+                    body,
+                    session_id,
+                    request_id,
+                });
+                match bearer {
+                    Some(bearer) => request.bearer_auth(bearer),
+                    None => request,
+                }
+            },
+        )
+        .await
+        .map_err(readable_error)?;
+        timing.log("streaming");
+        Ok(resp)
+    }
+
     /// Asks the website for a lease for `game`.
     async fn start(&self, game: &GameSession, client_session_id: &str) -> anyhow::Result<String> {
         #[derive(Serialize)]
@@ -598,12 +662,53 @@ fn no_lease_allowed(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A conversation with Bono Cloud, as `account`.
-pub struct Conversation {
-    inner: claude::Conversation,
+/// A conversation's [`Lease`], kept warm while it follows a game session (see
+/// [`Self::set_game`]), and ended once it's let go of.
+pub struct HeldLease {
     lease: Lease,
     /// Keeps the website warm while the engineer follows a game session
     keep_warm: Option<tokio::task::AbortHandle>,
+}
+
+impl HeldLease {
+    /// A lease for `account`'s requests (see [`Lease::new`]).
+    pub fn new(account: Account, client: reqwest::Client) -> Self {
+        Self {
+            lease: Lease::new(account, client),
+            keep_warm: None,
+        }
+    }
+
+    #[inline]
+    pub fn lease(&self) -> &Lease {
+        &self.lease
+    }
+
+    /// The game session the requests are for now (see [`Lease::set_game`]): the website is kept
+    /// warm from the first one on.
+    pub fn set_game(&mut self, game: &GameSession) {
+        self.lease.set_game(game.clone());
+        if self.keep_warm.is_none()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
+        }
+    }
+}
+
+impl Drop for HeldLease {
+    fn drop(&mut self) {
+        if let Some(keep_warm) = self.keep_warm.take() {
+            keep_warm.abort();
+        }
+        self.lease.end();
+    }
+}
+
+/// A conversation with Bono Cloud, as `account`.
+pub struct Conversation {
+    inner: claude::Conversation,
+    lease: HeldLease,
 }
 
 impl Conversation {
@@ -614,7 +719,7 @@ impl Conversation {
         client: reqwest::Client,
     ) -> anyhow::Result<Self> {
         let account = signed_in(account)?;
-        let lease = Lease::new(account.clone(), client.clone());
+        let lease = HeldLease::new(account.clone(), client.clone());
         // The rest is Claude's defaults: none of it is the pilot's to change
         let mut builder = claude::ConversationBuilder::from_config(&ClaudeConfig::default());
         builder
@@ -629,8 +734,8 @@ impl Conversation {
                 target: 0.5,
             })
             .base_url(base_url(account))
-            .bearer_source(Arc::new(lease.clone()))
-            .lease_source(Arc::new(lease.clone()))
+            .bearer_source(Arc::new(lease.lease().clone()))
+            .lease_source(Arc::new(lease.lease().clone()))
             .server_settings()
             .request_ids()
             .system(system)
@@ -638,7 +743,6 @@ impl Conversation {
         Ok(Self {
             inner: builder.build(client)?,
             lease,
-            keep_warm: None,
         })
     }
 }
@@ -651,7 +755,7 @@ impl Model for Conversation {
     ) -> BoxFuture<'a, anyhow::Result<Reply>> {
         Box::pin(async move {
             let reply = self.inner.send_streaming(text, on_event).await;
-            TURNS.fetch_add(1, Ordering::Relaxed);
+            count_turn();
             reply.map_err(readable_error)
         })
     }
@@ -659,7 +763,7 @@ impl Model for Conversation {
     /// Also ends the lease: the next request starts another.
     fn reset(&mut self) {
         self.inner.reset();
-        self.lease.end();
+        self.lease.lease().end();
     }
 
     #[inline]
@@ -672,16 +776,11 @@ impl Model for Conversation {
     }
 
     fn set_game_session(&mut self, game: &GameSession) {
-        self.lease.set_game(game.clone());
-        if self.keep_warm.is_none()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
-        }
+        self.lease.set_game(game);
     }
 
     fn lease(&self) -> Option<Lease> {
-        Some(self.lease.clone())
+        Some(self.lease.lease().clone())
     }
 
     fn set_tool_result_note(&mut self, note: Option<Arc<str>>) {
@@ -690,15 +789,6 @@ impl Model for Conversation {
 
     fn set_steer(&mut self, steer: Option<Steer>) {
         self.inner.set_steer(steer);
-    }
-}
-
-impl Drop for Conversation {
-    fn drop(&mut self) {
-        if let Some(keep_warm) = self.keep_warm.take() {
-            keep_warm.abort();
-        }
-        self.lease.end();
     }
 }
 
@@ -757,7 +847,7 @@ fn base_url(account: &Account) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         account::tests::{expire_access_token, signed_in, tokens},
@@ -778,7 +868,7 @@ mod tests {
         mock_headers(responses, "").await
     }
 
-    async fn mock_headers(
+    pub(crate) async fn mock_headers(
         responses: Vec<(u16, String)>,
         headers: &'static str,
     ) -> (Url, Arc<Mutex<Vec<(String, Value)>>>) {
@@ -1047,19 +1137,19 @@ mod tests {
         }
     }
 
-    fn rejected() -> (u16, String) {
+    pub(crate) fn rejected() -> (u16, String) {
         let error = json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid token"}});
         (401, error.to_string())
     }
 
-    fn lease_body(id: &str) -> (u16, String) {
+    pub(crate) fn lease_body(id: &str) -> (u16, String) {
         (
             200,
             json!({"id": id, "status": "active", "expires_at": "2099-01-01T00:00:00Z"}).to_string(),
         )
     }
 
-    fn cloud_error(status: u16, code: &str) -> (u16, String) {
+    pub(crate) fn cloud_error(status: u16, code: &str) -> (u16, String) {
         (
             status,
             json!({"type": "error", "error": {"type": "api_error", "code": code, "message": code}})
@@ -1067,7 +1157,7 @@ mod tests {
         )
     }
 
-    fn game(key: &str) -> GameSession {
+    pub(crate) fn game(key: &str) -> GameSession {
         GameSession::new(key.into(), "lmu", "race", Some(5400.0))
     }
 

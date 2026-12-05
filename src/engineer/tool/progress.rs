@@ -18,6 +18,56 @@ pub enum ConditionState {
     Failed,
 }
 
+/// Whether the analyst's brief still holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // set by the analyst, still to be built
+pub enum BriefStatus {
+    Fresh,
+    /// Something it was to be dropped on has happened, and a new one is on its way
+    Stale,
+    /// There is none
+    Absent,
+}
+
+/// The analyst's latest brief
+#[derive(Clone, Debug)]
+#[cfg_attr(not(test), allow(dead_code))] // set by the analyst, still to be built
+pub struct BriefSnapshot {
+    pub status: BriefStatus,
+    /// What it says to do now
+    pub call_line: String,
+    pub text: String,
+}
+
+/// A car's last complete lap, as `lap_stats` has it
+#[derive(Clone, Copy, Debug)]
+pub struct LastLap {
+    pub vehicle: i64,
+    pub lap: i64,
+    /// The official time, else the telemetry's
+    pub time_s: Option<f64>,
+    /// Whether it was invalid; none while the line may yet cancel it (see
+    /// `derived::Stream::verdict_pending`)
+    pub invalid: Option<bool>,
+}
+
+/// How far a leading car is ahead of the player in the race, as `cars_now` has it
+/// (`race_gap_to_player_s`, `race_laps_to_player`)
+#[derive(Clone, Copy, Debug)]
+pub struct LeaderGap {
+    pub vehicle: i64,
+    pub seconds: Option<f64>,
+    pub laps: Option<i64>,
+}
+
+/// A tyre's wear, as `wheels_now` has it
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TyreWear {
+    pub life_left_pct: Option<f64>,
+    /// This stint's wear per lap, in percent
+    pub per_lap_pct: Option<f64>,
+}
+
 /// What the data thread has measured, published about once a second for the engineer's schedule
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
@@ -34,6 +84,18 @@ pub struct Progress {
     /// The pilot's fuel and virtual energy outlook, for `quick`, with the car it's of (see
     /// `derived::strategy_line`)
     pub strategy: Option<(i64, String)>,
+    /// The strategy search's outlook, for `quick`'s `STRATEGY_NOW` in place of `strategy`, with
+    /// the car it's of; none until the search has settled one
+    pub strategy_now: Option<(i64, String)>,
+    /// The analyst's latest brief, for `quick`'s `BRIEF_NOW`; none: there is none
+    pub brief: Option<BriefSnapshot>,
+    /// The player's last complete lap, for `quick`'s `LAPS`
+    pub last_lap: Option<LastLap>,
+    /// The race gaps to the player of the cars leading the race or a class, for `quick`'s `LAPS`,
+    /// with the car they're to
+    pub leader_gaps: Option<(i64, Vec<LeaderGap>)>,
+    /// The player's tyres' wear, by wheel, for `quick`'s `TYRES`, with the car they're of
+    pub tyre_wear: Option<(i64, [TyreWear; 4])>,
     /// The evidence for dry or wet tyres while conditions change, for `quick`'s `CONDITIONS`, with
     /// the car it's of (see `derived::conditions_line`)
     pub changing_conditions: Option<(i64, String)>,

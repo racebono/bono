@@ -784,6 +784,8 @@ impl Data {
         Ok(())
     }
 
+    /// A new snapshot, measured afresh: its `strategy_now` and `brief` are none every time,
+    /// whatever the last one had (nothing sets them yet)
     fn measure(
         &mut self,
         shared: &Shared,
@@ -821,6 +823,10 @@ impl Data {
         let strategy = strategy_line(conn, session_type.as_deref() == Some("race"))?;
         let changing_conditions = conditions_line(conn, stream.epoch.session_from)?;
         let sessions = sessions_line(conn)?;
+        // For `quick`, which can't read these tables
+        let last_lap = last_lap(conn, stream)?;
+        let leader_gaps = leader_gaps(conn)?;
+        let tyre_wear = tyre_wear(conn)?;
         let epoch = stream.epoch.id;
         let (weekend, new_epochs) = match epoch {
             // A recording without epochs: no weekend to tell from the next
@@ -903,6 +909,13 @@ impl Data {
             new_epochs,
             session_type,
             strategy,
+            // None with every snapshot: the strategy search and the analyst, still to be built,
+            // will need to set them here, or have them carried over from the last snapshot
+            strategy_now: None,
+            brief: None,
+            last_lap,
+            leader_gaps,
+            tyre_wear,
             changing_conditions,
             sessions,
             clock_s: watch.counters.clock_s(),
@@ -915,6 +928,68 @@ impl Data {
             checked,
         }))
     }
+}
+
+/// The player's last complete lap, its validity none while the line may yet cancel it.
+fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastLap>> {
+    let lap = row(
+        conn,
+        "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid \
+         FROM lap_stats l JOIN cars_now c ON c.vehicle_id = l.vehicle_id AND c.is_player = 1 \
+         WHERE l.complete = 1 ORDER BY l.lap DESC LIMIT 1",
+        [],
+    )?;
+    Ok(lap.and_then(|r| {
+        let vehicle = r.i("vehicle_id")?;
+        Some(LastLap {
+            vehicle,
+            lap: r.i("lap")?,
+            time_s: r.f("time_s"),
+            invalid: (!stream.verdict_pending(vehicle)).then(|| r.b("invalid")),
+        })
+    }))
+}
+
+/// The race gaps to the player of the cars leading the race or a class, with the player's car.
+fn leader_gaps(conn: &Connection) -> rusqlite::Result<Option<(i64, Vec<LeaderGap>)>> {
+    let mut gaps = None::<(i64, Vec<LeaderGap>)>;
+    for r in rows(
+        conn,
+        "SELECT p.vehicle_id AS player, c.vehicle_id, c.race_gap_to_player_s, \
+                c.race_laps_to_player \
+         FROM cars_now c JOIN cars_now p ON p.is_player = 1 \
+         WHERE c.position = 1 OR c.class_position = 1",
+        [],
+    )? {
+        if let (Some(player), Some(vehicle)) = (r.i("player"), r.i("vehicle_id")) {
+            gaps.get_or_insert((player, Vec::new())).1.push(LeaderGap {
+                vehicle,
+                seconds: r.f("race_gap_to_player_s"),
+                laps: r.i("race_laps_to_player"),
+            });
+        }
+    }
+    Ok(gaps)
+}
+
+/// The player's tyres' wear, by wheel, with the player's car.
+fn tyre_wear(conn: &Connection) -> rusqlite::Result<Option<(i64, [TyreWear; 4])>> {
+    let mut wear = None::<(i64, [TyreWear; 4])>;
+    for r in rows(
+        conn,
+        "SELECT w.vehicle_id, w.wheel, w.life_left_pct, w.stint_wear_pct_per_lap \
+         FROM wheels_now w JOIN cars_now c ON c.vehicle_id = w.vehicle_id AND c.is_player = 1",
+        [],
+    )? {
+        let wheel = r.i("wheel").and_then(|w| usize::try_from(w).ok());
+        if let (Some(vehicle), Some(wheel)) = (r.i("vehicle_id"), wheel.filter(|w| *w < 4)) {
+            wear.get_or_insert((vehicle, Default::default())).1[wheel] = TyreWear {
+                life_left_pct: r.f("life_left_pct"),
+                per_lap_pct: r.f("stint_wear_pct_per_lap"),
+            };
+        }
+    }
+    Ok(wear)
 }
 
 /// A model's statement, if it's one that may only read: SELECT, WITH or PRAGMA.
@@ -11327,6 +11402,37 @@ mod tests {
         assert!(stream.cars[&1].finished[0].invalid);
         stream.find_braking_zones(&conn).unwrap();
         assert_eq!(stream.zones_from, Some((1, 1)));
+    }
+
+    #[test]
+    fn quicks_last_lap_has_no_verdict_while_the_line_may_cancel_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player) VALUES (1, 1);
+             INSERT INTO lap_stats (vehicle_id, lap, start_s, time_s, official_time_s, complete,
+                 invalid, pit) VALUES (1, 1, 0, 100.2, 100.0, 1, 0, 0),
+                 (1, 2, 100, 99.0, NULL, 1, 0, 0), (1, 3, 199, 30.0, NULL, 0, 0, 0);",
+        )
+        .unwrap();
+        // The lap's end awaits its official time
+        let stream = Stream {
+            awaiting: HashMap::from([(1, 199.0)]),
+            ..Stream::default()
+        };
+        let lap = last_lap(&conn, &stream).unwrap().unwrap();
+        assert_eq!(
+            (lap.vehicle, lap.lap, lap.time_s, lap.invalid),
+            (1, 2, Some(99.0), None)
+        );
+        // Settled
+        let lap = last_lap(&conn, &Stream::default()).unwrap().unwrap();
+        assert_eq!(lap.invalid, Some(false));
+        conn.execute("UPDATE lap_stats SET invalid = 1 WHERE lap = 2", [])
+            .unwrap();
+        let lap = last_lap(&conn, &Stream::default()).unwrap().unwrap();
+        assert_eq!(lap.invalid, Some(true));
     }
 
     #[test]

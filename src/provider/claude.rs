@@ -212,6 +212,167 @@ pub(super) trait LeaseSource: Send + Sync {
 /// The longest `Retry-After` waited for: past it, the request is given up on.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 
+/// One request's tries so far (see [`send`]), kept across the retries of a response that failed
+/// midway, which count against the same limit.
+pub(crate) struct Attempts {
+    attempt: u32,
+    max_retries: u32,
+    /// The token the server rejected: a new one is asked for in its place, once per request
+    rejected: Option<String>,
+    /// The lease the server said is no longer valid, until a new one is asked for, and whether
+    /// one was (once per request)
+    invalid_lease: Option<String>,
+    released: bool,
+    /// Transport retries keep the identity because the inference may still be running.
+    /// Retrying a server error starts a new inference: Cloud retains failed request IDs.
+    request_id: Option<String>,
+    /// Whether the server already said it has this ID (once per request)
+    duplicate: bool,
+}
+
+impl Attempts {
+    /// Up to `max_retries` retries, each inference with its own ID if `request_ids`.
+    pub(super) fn new(max_retries: u32, request_ids: bool) -> Self {
+        Self {
+            attempt: 0,
+            max_retries,
+            rejected: None,
+            invalid_lease: None,
+            released: false,
+            request_id: request_ids.then(new_request_id),
+            duplicate: false,
+        }
+    }
+
+    /// Whether a retry is left.
+    pub(crate) fn left(&self) -> bool {
+        self.attempt < self.max_retries
+    }
+
+    /// Waits `wait` (a backoff without one) before retrying, as a new inference.
+    pub(crate) async fn retry(&mut self, wait: Option<Duration>) {
+        if self.request_id.is_some() {
+            self.request_id = Some(new_request_id());
+        }
+        tokio::time::sleep(wait.unwrap_or_else(|| backoff(self.attempt))).await;
+        self.attempt += 1;
+    }
+}
+
+/// Sends the request `request` builds (with the bearer token, the lease and the request ID, when
+/// there are) until the server takes it, and returns its response, the body unread. A rejected
+/// token is replaced once, and a lease the server says is no longer valid (`409
+/// invalid_session`); a request whose answer was lost (`409 duplicate_request`) goes once more
+/// under a new ID; and failures are retried when the server says it can help (by default,
+/// overloaded and transient ones), unless it asks for too long a wait. Any other response is an
+/// [`ApiError`].
+pub(super) async fn send(
+    attempts: &mut Attempts,
+    bearer_source: Option<&dyn BearerSource>,
+    lease_source: Option<&dyn LeaseSource>,
+    request: impl Fn(Option<&str>, Option<&str>, Option<&str>) -> RequestBuilder,
+) -> anyhow::Result<(reqwest::Response, RequestTiming)> {
+    const RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
+    const SHOULD_RETRY: HeaderName = HeaderName::from_static("x-should-retry");
+
+    loop {
+        let bearer = match bearer_source {
+            Some(source) => Some(source.token(attempts.rejected.as_deref()).await?),
+            None => None,
+        };
+        let lease = match lease_source {
+            Some(source) => source.lease(attempts.invalid_lease.take().as_deref()).await?,
+            None => None,
+        };
+        let request_id = attempts.request_id.as_deref();
+        let mut timing = RequestTiming::new(request_id);
+        let resp = request(bearer.as_deref(), lease.as_deref(), request_id)
+            .send()
+            .await;
+        if resp.is_err() {
+            timing.log("no response");
+        }
+        let resp = match resp {
+            Ok(resp) => resp,
+            // The request may never have reached the API: worth another try
+            Err(e) if attempts.left() && (e.is_connect() || e.is_timeout() || e.is_request()) => {
+                log::warn!("Claude request failed, retrying: {e}");
+                tokio::time::sleep(backoff(attempts.attempt)).await;
+                attempts.attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e).context("Claude request failed"),
+        };
+
+        timing.response(&resp);
+        let status = resp.status();
+        // The token expired: a new one, once, for the same request
+        if status == StatusCode::UNAUTHORIZED && attempts.rejected.is_none() && bearer.is_some() {
+            timing.log(format_args!("failed with {status}"));
+            attempts.rejected = bearer;
+            continue;
+        }
+
+        if status.is_success() {
+            return Ok((resp, timing));
+        }
+
+        // The API says whether retrying can help; without it, overloaded and transient errors
+        let retryable = match resp.headers().get(SHOULD_RETRY).map(HeaderValue::as_bytes) {
+            Some(b"true") => true,
+            Some(b"false") => false,
+            _ => {
+                status.is_server_error()
+                    || matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT
+                            | StatusCode::CONFLICT
+                            | StatusCode::TOO_MANY_REQUESTS
+                    )
+            }
+        };
+        let retry_after = resp.headers().get(RETRY_AFTER).and_then(parse_retry_after);
+        let error = ApiError::read(resp).await;
+        timing.log(format_args!("failed with {status}"));
+
+        // The lease ended, expired, or its week reset: a new one (or none), once, for the same
+        // request
+        if status == StatusCode::CONFLICT && error.code.as_deref() == Some("invalid_session") {
+            if !attempts.released
+                && let Some(lease) = lease
+            {
+                log::info!("Cloud session lease {lease} is no longer valid: starting another");
+                attempts.invalid_lease = Some(lease);
+                attempts.released = true;
+                continue;
+            }
+            return Err(error.into());
+        }
+
+        // A connection was lost after the server took the request, and it can't replay the
+        // answer: only a new inference gets one, or the pilot's question goes unanswered
+        if status == StatusCode::CONFLICT
+            && attempts.request_id.is_some()
+            && !attempts.duplicate
+            && error.code.as_deref() == Some("duplicate_request")
+        {
+            log::warn!("The answer to a request was lost, asking again: {error}");
+            attempts.duplicate = true;
+            attempts.request_id = Some(new_request_id());
+            continue;
+        }
+
+        // A wait that long would hold the pilot's question up: given up on instead
+        if !retryable || !attempts.left() || retry_after.is_some_and(|wait| wait > MAX_RETRY_WAIT)
+        {
+            return Err(error.into());
+        }
+
+        log::warn!("{error}, retrying");
+        attempts.retry(retry_after).await;
+    }
+}
+
 /// A conversation with Claude.
 pub struct Conversation {
     client: reqwest::Client,
@@ -714,147 +875,36 @@ impl Conversation {
     /// Sends the request and reads the response, streamed (handing its text to `sink` as it
     /// comes) or whole.
     async fn post(&mut self, sink: &mut TextSink<'_>) -> anyhow::Result<ResponseBody> {
-        const RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
-        const SHOULD_RETRY: HeaderName = HeaderName::from_static("x-should-retry");
-
-        let mut attempt = 0;
-        let mut rejected = None::<String>;
-        // The lease the server said is no longer valid, until a new one is asked for, and whether
-        // one was (once per request)
-        let mut invalid_lease = None::<String>;
-        let mut released = false;
-        // Transport retries keep the identity because the inference may still be running.
-        // Retrying a server error starts a new inference: Cloud retains failed request IDs.
-        let mut request_id = self.request_ids.then(new_request_id);
-        // Whether the server already said it has this ID (once per request)
-        let mut duplicate = false;
+        let mut attempts = Attempts::new(self.max_retries, self.request_ids);
         loop {
             sink.start_response();
-            let bearer = match &self.bearer_source {
-                Some(source) => Some(source.token(rejected.as_deref()).await?),
-                None => None,
-            };
-            let lease = match &self.lease_source {
-                Some(source) => source.lease(invalid_lease.take().as_deref()).await?,
-                None => None,
-            };
-            let mut timing = RequestTiming::new(request_id.as_deref());
-            let resp = self
-                .request(bearer.as_deref(), lease.as_deref(), request_id.as_deref())
-                .send()
-                .await;
-            if resp.is_err() {
-                timing.log("no response");
+            let (resp, mut timing) = send(
+                &mut attempts,
+                self.bearer_source.as_deref(),
+                self.lease_source.as_deref(),
+                |bearer, lease, request_id| self.request(bearer, lease, request_id),
+            )
+            .await?;
+            let said = sink.text.len();
+            let body = read_response(resp, sink).await;
+            match &body {
+                Ok(body) => timing.log(format_args!("stopped by {:?}", body.stop_reason)),
+                Err(_) => timing.log("failed midway"),
             }
-            let resp = match resp {
-                Ok(resp) => resp,
-                // The request may never have reached the API: worth another try
+            match body {
+                Ok(body) => return Ok(body),
+                // Failed midway (e.g. overloaded, or the connection dropped): a retry would say
+                // again what's been said, so only before any text
                 Err(e)
-                    if attempt < self.max_retries
-                        && (e.is_connect() || e.is_timeout() || e.is_request()) =>
+                    if attempts.left()
+                        && sink.text.len() == said
+                        && retryable_stream_error(&e) =>
                 {
-                    log::warn!("Claude request failed, retrying: {e}");
-                    tokio::time::sleep(backoff(attempt)).await;
-                    attempt += 1;
-                    continue;
+                    log::warn!("Claude's response failed midway, retrying: {e:#}");
+                    attempts.retry(None).await;
                 }
-                Err(e) => return Err(e).context("Claude request failed"),
-            };
-
-            timing.response(&resp);
-            let status = resp.status();
-            // The token expired: a new one, once, for the same request
-            if status == StatusCode::UNAUTHORIZED && rejected.is_none() && bearer.is_some() {
-                timing.log(format_args!("failed with {status}"));
-                rejected = bearer;
-                continue;
+                Err(e) => return Err(e),
             }
-
-            if status.is_success() {
-                let said = sink.text.len();
-                let body = read_response(resp, sink).await;
-                match &body {
-                    Ok(body) => timing.log(format_args!("stopped by {:?}", body.stop_reason)),
-                    Err(_) => timing.log("failed midway"),
-                }
-                match body {
-                    Ok(body) => return Ok(body),
-                    // Failed midway (e.g. overloaded, or the connection dropped): a retry would
-                    // say again what's been said, so only before any text
-                    Err(e)
-                        if attempt < self.max_retries
-                            && sink.text.len() == said
-                            && retryable_stream_error(&e) =>
-                    {
-                        log::warn!("Claude's response failed midway, retrying: {e:#}");
-                        if request_id.is_some() {
-                            request_id = Some(new_request_id());
-                        }
-                        tokio::time::sleep(backoff(attempt)).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-
-            // The API says whether retrying can help; without it, overloaded and transient errors
-            let retryable = match resp.headers().get(SHOULD_RETRY).map(HeaderValue::as_bytes) {
-                Some(b"true") => true,
-                Some(b"false") => false,
-                _ => {
-                    status.is_server_error()
-                        || matches!(
-                            status,
-                            StatusCode::REQUEST_TIMEOUT
-                                | StatusCode::CONFLICT
-                                | StatusCode::TOO_MANY_REQUESTS
-                        )
-                }
-            };
-            let retry_after = resp.headers().get(RETRY_AFTER).and_then(parse_retry_after);
-            let error = ApiError::read(resp).await;
-            timing.log(format_args!("failed with {status}"));
-
-            // The lease ended, expired, or its week reset: a new one (or none), once, for the
-            // same request
-            if status == StatusCode::CONFLICT && error.code.as_deref() == Some("invalid_session") {
-                if !released && let Some(lease) = lease {
-                    log::info!("Cloud session lease {lease} is no longer valid: starting another");
-                    invalid_lease = Some(lease);
-                    released = true;
-                    continue;
-                }
-                return Err(error.into());
-            }
-
-            // A connection was lost after the server took the request, and it can't replay the
-            // answer: only a new inference gets one, or the pilot's question goes unanswered
-            if status == StatusCode::CONFLICT
-                && request_id.is_some()
-                && !duplicate
-                && error.code.as_deref() == Some("duplicate_request")
-            {
-                log::warn!("The answer to a request was lost, asking again: {error}");
-                duplicate = true;
-                request_id = Some(new_request_id());
-                continue;
-            }
-
-            // A wait that long would hold the pilot's question up: given up on instead
-            if !retryable
-                || attempt >= self.max_retries
-                || retry_after.is_some_and(|wait| wait > MAX_RETRY_WAIT)
-            {
-                return Err(error.into());
-            }
-
-            log::warn!("{error}, retrying");
-            if request_id.is_some() {
-                request_id = Some(new_request_id());
-            }
-            tokio::time::sleep(retry_after.unwrap_or_else(|| backoff(attempt))).await;
-            attempt += 1;
         }
     }
 
@@ -1766,7 +1816,7 @@ fn start_block(sink: &mut TextSink<'_>, block: &serde_json::Value) {
 /// How long a request took, and what the server says it spent the time on: logged next to the
 /// request's ID, which finds it on the server's side too. Dropped before being logged, the request
 /// was cancelled: the pilot moved on while it was running.
-struct RequestTiming {
+pub(super) struct RequestTiming {
     sent: Instant,
     id: Option<String>,
     headers: Option<Duration>,
@@ -1797,7 +1847,7 @@ impl RequestTiming {
     }
 
     /// `outcome`: how the request ended.
-    fn log(&mut self, outcome: impl Display) {
+    pub(super) fn log(&mut self, outcome: impl Display) {
         self.logged = true;
         log::debug!(
             "Request {}: {}, done in {:?}, {outcome}; server: {}",
@@ -1867,8 +1917,9 @@ async fn read_response(
         .context("Claude's response stream failed")?
     {
         events.feed(&chunk, &mut data);
-        for data in data.drain(..) {
-            message.event(&data, sink)?;
+        // Claude's data says what each event is, so their names aren't needed
+        for event in data.drain(..) {
+            message.event(&event.data, sink)?;
         }
         if message.done {
             break;
@@ -1878,17 +1929,28 @@ async fn read_response(
     return message.finish();
 }
 
-/// Splits a server-sent event stream into each event's data.
+/// One server-sent event.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ServerEvent {
+    /// Its `event:` name, empty without one
+    pub name: String,
+    pub data: String,
+}
+
+/// Splits a server-sent event stream into its events, however its bytes are split into chunks.
 #[derive(Default)]
-struct ServerEvents {
+pub(crate) struct ServerEvents {
     /// The start of a line that's still coming
     line: Vec<u8>,
+    /// The name of the event being read
+    name: String,
     /// The data of the event being read
     data: String,
 }
 
 impl ServerEvents {
-    fn feed(&mut self, bytes: &[u8], events: &mut Vec<String>) {
+    /// Adds the stream's next `bytes`, and each event they complete to `events`.
+    pub(crate) fn feed(&mut self, bytes: &[u8], events: &mut Vec<ServerEvent>) {
         self.line.extend_from_slice(bytes);
 
         let mut start = 0;
@@ -1899,20 +1961,24 @@ impl ServerEvents {
 
             // A blank line ends the event
             if line.is_empty() {
+                let name = std::mem::take(&mut self.name);
                 if !self.data.is_empty() {
-                    events.push(std::mem::take(&mut self.data));
+                    let data = std::mem::take(&mut self.data);
+                    events.push(ServerEvent { name, data });
                 }
                 continue;
             }
 
-            // The data says what the event is, so the `event:` lines aren't needed (nor
-            // comments, `id:` or `retry:`)
+            // Comments, `id:` and `retry:` aren't needed
             if let Some(value) = line.strip_prefix(b"data:") {
                 let value = value.strip_prefix(b" ").unwrap_or(value);
                 if !self.data.is_empty() {
                     self.data.push('\n');
                 }
                 self.data.push_str(&String::from_utf8_lossy(value));
+            } else if let Some(value) = line.strip_prefix(b"event:") {
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                self.name = String::from_utf8_lossy(value).into_owned();
             }
         }
 
@@ -4529,5 +4595,35 @@ mod tests {
             requests[1]["messages"][1]["content"][0]["type"],
             "compaction"
         );
+    }
+
+    #[test]
+    fn server_events_keep_their_names_whatever_the_chunks() {
+        let stream = "event: meta\r\ndata: {\"route\":\"hard\"}\r\n\r\n: a comment\n\
+                      data: {\"type\":\"ping\"}\n\n\
+                      event: text_delta\ndata: {\"text\":\"Pi\u{f9}\"}\ndata: more\n\n";
+        let expected = [
+            ServerEvent {
+                name: "meta".into(),
+                data: "{\"route\":\"hard\"}".into(),
+            },
+            ServerEvent {
+                name: String::new(),
+                data: "{\"type\":\"ping\"}".into(),
+            },
+            ServerEvent {
+                name: "text_delta".into(),
+                data: "{\"text\":\"Pi\u{f9}\"}\nmore".into(),
+            },
+        ];
+        // Whole, and a byte at a time (splitting the CRLFs and the two-byte character too)
+        for size in [stream.len(), 1] {
+            let mut parser = ServerEvents::default();
+            let mut events = Vec::new();
+            for chunk in stream.as_bytes().chunks(size) {
+                parser.feed(chunk, &mut events);
+            }
+            assert_eq!(events, expected, "chunks of {size}");
+        }
     }
 }
