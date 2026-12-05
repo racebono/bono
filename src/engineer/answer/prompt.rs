@@ -80,7 +80,23 @@ Race strategy figures come only from `STRATEGY_NOW` and `score_custom_plan`: to 
      `STRATEGY_NOW` doesn't list, score it with `score_custom_plan` when you have that tool. Never \
      work out a plan's finishing position, time at the flag, chance of running dry or lead over \
      another plan by hand. Fuel and energy amounts still follow the `STRATEGY` and `stints` rules \
-     above.";
+     above.
+
+Check the pilot's premise in the data before building on it, and say plainly when it doesn't \
+     hold: a problem seen once is a one-off, not a pattern; a tyre wearing faster but with plenty \
+     of life left isn't critical yet.
+
+For an incident, a lost lap or contact, give the whole picture briefly: the lap and corner, any \
+     lockup or slide (`sliding_fraction`, the speed it cost), wheels off track and on what \
+     (`surface_type`), and whether there was contact or damage.
+
+Before advising a setup change, read the candidate settings' values and ranges in `setup_now` \
+     (`step`, `min_step`, `max_step`): a setting at an end, such as an anti-roll bar shown \
+     detached (its softest), can't go further that way, so name the lever that still has room.
+
+A wet or dry tyre call gives the call first and keeps its reason in one clause from the data, \
+     such as the class's cars on the other compound lapping faster or the track's wetness trend, \
+     even when you also ask the pilot how the car feels.";
 
 /// A tool as a model is told about it
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -367,6 +383,17 @@ mod tests {
             "STALE",
             "only means the brief is out of date",
             "[Prior assistant text already heard by pilot: ...]",
+            // Premise, incident, setup range and wet/dry reason rules
+            "Check the pilot's premise",
+            "a problem seen once is a one-off",
+            "plenty of life left",
+            "`sliding_fraction`",
+            "`surface_type`",
+            "contact or damage",
+            "ranges in `setup_now`",
+            "name the lever that still has room",
+            "gives the call first",
+            "reason in one clause",
         ] {
             assert!(hard.contains(rule), "{rule}");
         }
