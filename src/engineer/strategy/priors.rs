@@ -21,7 +21,7 @@ static SHIPPED: LazyLock<ShippedPriors> = LazyLock::new(|| {
         .expect("the shipped strategy priors read")
 });
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ShippedPriors {
     /// For a class with no entry of its own
     pub generic: ClassPriors,
@@ -35,7 +35,7 @@ pub struct ShippedPriors {
 
 /// One class's curves. The spreads are independent per knot, so they're kept tight enough that
 /// draws keep slicks faster on a dry track and Wets faster from 0.4 wetness up
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ClassPriors {
     /// Log lap-time offset from a dry slick on a dry track. Relative, so it transfers across
     /// classes
@@ -49,21 +49,21 @@ pub struct ClassPriors {
 
 /// Every non-wet compound (Soft, Medium, Hard, or a name we don't know) shares the dry-slick
 /// curve; its spread covers the difference between them
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CompoundCurves {
     pub dry_slick: WetnessPriorCurve,
     pub wet: WetnessPriorCurve,
 }
 
 /// A prior mean and spread at each of `weather::STEPS`, linear between them
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WetnessPriorCurve {
     pub mean: [f64; 6],
     pub sd: [f64; 6],
 }
 
 /// Lap time per unit of load, as a log lap-time coefficient
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct LoadCoeffPrior {
     pub per_litre: f64,
     pub per_energy_pct: f64,
@@ -73,7 +73,7 @@ pub struct LoadCoeffPrior {
 
 /// What a stop costs before any of this track's or class's stops are seen. The spreads weigh an
 /// observed stop against the prior
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PitCostPrior {
     /// Pit entry to exit, minus the time the lap would have taken there, minus time stationary
     pub lane_loss_s: f64,
@@ -92,7 +92,7 @@ pub struct PitCostPrior {
 
 /// `P(pass this lap) = sigmoid(intercept + per_pace_delta_s × pace delta)` for a car close behind,
 /// the pace delta in seconds per lap in its favour
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PassingPrior {
     pub intercept: f64,
     pub intercept_sd: f64,
@@ -106,7 +106,7 @@ pub struct PassingPrior {
 
 /// One draw of the rival stop model: `P(pits) = sigmoid(λ·Δ + φ·ln(laps of fuel left) +
 /// κ·cover + δ·damage + b)` (`ENGINEER_V2_STRATEGY.md`, 2.2.3)
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct StopModelParams {
     pub lambda: f64,
     pub phi: f64,
@@ -121,7 +121,7 @@ pub struct StopModelParams {
 /// The stop model's prior, fitted offline (the `source` list says how). The parameters are
 /// drawn independently, and the race seed clamps `lambda`, `kappa` and `delta` at 0 or more: a
 /// rival never avoids the better stop, an undercut or a repair
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct StopModelPrior {
     pub mean: StopModelParams,
     /// For `lambda`, `phi`, `kappa`, `delta` and `bias`, in that order

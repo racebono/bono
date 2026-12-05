@@ -165,17 +165,28 @@ pub struct Generations {
     pub event: Option<i64>,
 }
 
+/// Whether any attached schema has a table named `name` (older recordings lack `event_*` tables)
+fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM pragma_table_list WHERE name = ?1")?
+        .exists([name])
+}
+
 /// The recording's newest generations (see [`Generations`])
 pub fn generations(conn: &Connection) -> rusqlite::Result<Generations> {
-    let forecast = conn
-        .prepare_cached("SELECT generation FROM forecast ORDER BY id DESC LIMIT 1")?
-        .query_row([], |row| row.get(0))
-        .optional()?
-        .flatten();
-    Ok(Generations {
-        forecast,
-        event: bono_sim::sql::newest_event_generation(conn)?,
-    })
+    let forecast = if table_exists(conn, "forecast")? {
+        conn.prepare_cached("SELECT generation FROM forecast ORDER BY id DESC LIMIT 1")?
+            .query_row([], |row| row.get(0))
+            .optional()?
+            .flatten()
+    } else {
+        None
+    };
+    let event = if table_exists(conn, "event_session")? && table_exists(conn, "event_rule")? {
+        bono_sim::sql::newest_event_generation(conn)?
+    } else {
+        None
+    };
+    Ok(Generations { forecast, event })
 }
 
 /// The `session` column `name` for a SELECT: recordings from before it read it as NULL
@@ -379,6 +390,9 @@ pub fn read_forecast(
     session_type: &str,
     generation: Option<i64>,
 ) -> rusqlite::Result<Vec<ForecastPoint>> {
+    if generation.is_none() || !table_exists(conn, "forecast")? {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn.prepare(
         "SELECT session_fraction, sky, rain_chance, temperature, humidity FROM forecast \
          WHERE session_type = ?1 AND session_fraction IS NOT NULL AND generation = ?2 \
@@ -415,10 +429,7 @@ fn read_rule(
     session_type: Option<&str>,
     generation: Option<i64>,
 ) -> rusqlite::Result<Option<String>> {
-    let exists = conn
-        .prepare_cached("SELECT 1 FROM pragma_table_list WHERE name = 'event_rule'")?
-        .exists([])?;
-    if !exists {
+    if !table_exists(conn, "event_rule")? {
         return Ok(None);
     }
     conn.prepare_cached(
@@ -968,5 +979,29 @@ pub(crate) mod tests {
         assert_eq!(value_at(&series, 9.9), Some(1.0));
         assert_eq!(value_at(&series, 10.0), Some(2.0));
         assert_eq!(value_at::<f64>(&[], 1.0), None);
+    }
+
+    #[test]
+    fn generations_reads_forecast_without_event_tables() {
+        // Older recordings have `forecast` but predate `event_session` / `event_rule`; missing
+        // event tables must not drop the forecast generation.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forecast (id INTEGER PRIMARY KEY, generation INTEGER, session_type TEXT,
+                 session_fraction REAL, sky INTEGER, rain_chance REAL, temperature REAL, humidity REAL);
+             INSERT INTO forecast VALUES (1, 2, 'race', 0.75, 6, 0.8, 20.0, 0.55);",
+        )
+        .unwrap();
+        let upto = generations(&conn).unwrap();
+        assert_eq!(
+            upto,
+            Generations {
+                forecast: Some(2),
+                event: None,
+            }
+        );
+        let points = read_forecast(&conn, "race", upto.forecast).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!((points[0].sky, points[0].rain_chance), (6, 0.8));
     }
 }

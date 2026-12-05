@@ -1962,12 +1962,34 @@ impl Layout {
         x
     }
 
-    /// A lap's log time beyond its car's level under `beta`
+    /// A lap's log time beyond its car's level under `beta`. Ageing tyres and heavier fuel never
+    /// make a car faster, so effective tyre-age and load slopes are clamped at 0 on every draw.
     fn log_offset(&self, beta: &[f64], lap: &LapConditions, ours: bool, close: bool) -> f64 {
-        self.entries(lap, ours, close)
-            .iter()
-            .map(|&(i, x)| beta[i] * x)
-            .sum()
+        let tyre_age = finite_or(Some(lap.tyre_age), 0.0).max(0.0);
+        let load = finite_or(Some(lap.load), 0.0).max(0.0);
+        let track_c = finite_or(Some(lap.track_c), TRACK_REF_C);
+        let c = self.index(lap.compound);
+        let pace: f64 = knot_entries(self.pace(c), lap.wetness)
+            .map(|(i, h)| beta[i] * h)
+            .sum();
+        let age_slope = knot_entries(self.age(c), lap.wetness)
+            .map(|(i, h)| beta[i] * h)
+            .sum::<f64>()
+            + if ours { beta[self.our_age(c)] } else { 0.0 };
+        let mut total = pace
+            + age_slope.max(0.0) * tyre_age
+            + beta[self.load()].max(0.0) * load
+            + beta[self.temp()] * (track_c - TRACK_REF_C);
+        if close {
+            total += beta[self.close()];
+        }
+        if lap.lapped {
+            total += beta[self.lapped()];
+        }
+        if ours {
+            total += beta[self.our_wet()] * knot_wetness(lap.wetness);
+        }
+        total
     }
 }
 
@@ -2222,13 +2244,44 @@ fn fit_laps<'a>(
             });
         }
     }
-    let ridge = fit_ridge(
-        &rows,
-        &layout.prior(&ctx.class, uses_energy, priors),
-        &cars.priors(CAR_OFFSET_SD, CAR_SESSION_SD),
-        LAP_SIGMA_START,
-        LAP_SIGMA_MIN,
-    );
+    let mut prior = layout.prior(&ctx.class, uses_energy, priors);
+    let car_priors = cars.priors(CAR_OFFSET_SD, CAR_SESSION_SD);
+    let mut ridge = fit_ridge(&rows, &prior, &car_priors, LAP_SIGMA_START, LAP_SIGMA_MIN);
+    // Tyre ageing and fuel load cannot make a car faster; on a drying track, track evolution can
+    // pull an unconstrained age slope negative and bias car levels upward. Pin any negative slope
+    // at 0 and refit so car levels and pace offsets stay consistent.
+    let mut pinned = vec![false; layout.len()];
+    for _ in 0..3 {
+        let mut any = false;
+        let mut pin = |i: usize| {
+            if !pinned[i] {
+                pinned[i] = true;
+                prior.pin_zero(i);
+                any = true;
+            }
+        };
+        if ridge.shared[layout.load()] < 0.0 {
+            pin(layout.load());
+        }
+        for c in 0..layout.n() {
+            for k in 0..6 {
+                let i = layout.age(c) + k;
+                if ridge.shared[i] < 0.0 {
+                    pin(i);
+                }
+            }
+            let oi = layout.our_age(c);
+            if ridge.shared[oi] < 0.0
+                && (0..6).any(|k| ridge.shared[layout.age(c) + k].max(0.0) + ridge.shared[oi] < 0.0)
+            {
+                pin(oi);
+            }
+        }
+        if !any {
+            break;
+        }
+        ridge = fit_ridge(&rows, &prior, &car_priors, LAP_SIGMA_START, LAP_SIGMA_MIN);
+    }
     // Every level in the current session includes its shared level. Our estimate is taken at half
     // a tank and the current track temperature, so in each draw the level puts it there
     let now = layout
@@ -2240,7 +2293,7 @@ fn fit_laps<'a>(
     let track_c = finite_or(ctx.track_temp_c, TRACK_REF_C);
     let anchor = |shared: &[f64]| {
         estimate
-            - shared[layout.load()] * full / 2.0
+            - shared[layout.load()].max(0.0) * full / 2.0
             - shared[layout.temp()] * (track_c - TRACK_REF_C)
             - shared[now]
     };
@@ -2502,6 +2555,18 @@ impl Gaussian {
         let n = self.n();
         self.mean[i] = mean;
         self.precision[i * n + i] += sd.powi(-2);
+    }
+
+    /// Pins parameter `i` to 0 independently of its neighbours so the remaining precision matrix
+    /// stays symmetric positive definite and neighbour means are untouched.
+    fn pin_zero(&mut self, i: usize) {
+        let n = self.n();
+        for j in 0..n {
+            self.precision[i * n + j] = 0.0;
+            self.precision[j * n + i] = 0.0;
+        }
+        self.mean[i] = 0.0;
+        self.precision[i * n + i] = 1e12;
     }
 
     /// A curve over the knots from `offset`, each knot centred on the prior's mean with the
@@ -4321,5 +4386,75 @@ mod tests {
         // A car keeps its level within a draw, and at the mean both take the class's
         assert_eq!(cal.lap_time_s(3, 7, &at), cal.lap_time_s(3, 7, &at));
         assert_eq!(mean_lap(&cal, 7, &at), mean_lap(&cal, 8, &at));
+    }
+
+    #[test]
+    fn drying_stint_keeps_tyre_age_slope_non_negative() {
+        // Laps get faster over a damp Wet stint as the track evolves; the fit must not turn
+        // ageing Wets faster than fresh Wets or bias their dry pace below slicks.
+        let mut pool = LapPool::new();
+        let wet = Compound::from_name("Wet");
+        for l in 2..=15 {
+            let fuel = 75.0 - 2.5 * (l - 1) as f64;
+            let time = 104.0 - 0.5 * (l - 2) as f64;
+            for (v, is_player) in [(0, true), (2, false), (3, false)] {
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(wet.clone()),
+                    rear_compound: Some(wet.clone()),
+                    wetness_avg_pct: Some(5.0),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars: vec![
+                CarNow { laps_completed: 15, ..us() },
+                car(2, 15),
+                car(3, 15),
+            ],
+            compounds: vec![Compound::from_name("Medium"), wet.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let terms = cal.fitted_lap_terms(&wet);
+        for (k, slope) in terms.age.iter().enumerate() {
+            assert!(slope.mean >= -1e-5, "wet age knot {k} went negative: {slope:?}");
+        }
+        let fresh = cond(&wet, 0.0, 0.0, 20.0);
+        let aged = cond(&wet, 0.0, 20.0, 20.0);
+        for d in 0..DRAWS {
+            assert!(
+                cal.lap_time_s(d, 0, &aged) >= cal.lap_time_s(d, 0, &fresh) - 1e-9,
+                "draw {d}: aged {} < fresh {}",
+                cal.lap_time_s(d, 0, &aged),
+                cal.lap_time_s(d, 0, &fresh),
+            );
+        }
+    }
+
+    #[test]
+    fn load_effect_stays_non_negative_across_all_draws() {
+        // Even when the load prior sd exceeds its mean, no draw may make heavier fuel faster.
+        let pool = LapPool::new();
+        let mut priors = fixture_priors().clone();
+        priors.load.per_litre = 0.0002;
+        priors.load.sd = 0.0004;
+        let mut rng = KeyedRng::new(7, 0, 0, RngPurpose::ParamDraw);
+        let cal = pool.fit(&fit_ctx(), &priors, &mut rng);
+        let medium = Compound::from_name("Medium");
+        let light = cond(&medium, 0.0, 5.0, 5.0);
+        let heavy = cond(&medium, 0.0, 5.0, 70.0);
+        for d in 0..DRAWS {
+            assert!(
+                cal.lap_time_s(d, 0, &heavy) >= cal.lap_time_s(d, 0, &light) - 1e-9,
+                "draw {d}: heavy {} < light {}",
+                cal.lap_time_s(d, 0, &heavy),
+                cal.lap_time_s(d, 0, &light),
+            );
+        }
     }
 }
