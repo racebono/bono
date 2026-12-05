@@ -701,6 +701,8 @@ macro_rules! say {
 
 mod derived;
 mod progress;
+#[cfg(test)]
+pub(crate) use derived::replay;
 pub use progress::*;
 
 // --------------------------------------------------------------------------- rows

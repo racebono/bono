@@ -6,6 +6,8 @@
 
 pub mod calibration;
 pub mod math;
+#[cfg(test)]
+mod offline;
 pub mod priors;
 pub mod search;
 pub mod simulator;

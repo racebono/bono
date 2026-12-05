@@ -41,6 +41,9 @@ const MIN_LOG_FUEL_LAPS: f64 = 0.1;
 const ENDLESS_LAPS: f64 = 1e6;
 /// Δ's bound (s), so an impossible option stays a number
 const MAX_GAIN_S: f64 = 1e4;
+/// Minimum Δ (s) for `DefaultPolicy` to take an optional early stop, preventing floating-point
+/// ties (e.g. when fuel-weight penalty is 0) from triggering premature stops
+const DEFAULT_POLICY_MIN_GAIN_S: f64 = 0.5;
 /// The most passes of the field one simulated race runs: a guard against a race length that
 /// isn't a number or never ends, past a 24-hour race's laps. A race that reaches it isn't
 /// finished (see [`RaceOutcome::reached_flag`])
@@ -573,6 +576,66 @@ pub fn rival_stop_chance(
     }
 }
 
+/// What a rival's stop at the end of this lap comes down to, as [`rival_stop_chance`] reads it
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StopTerms {
+    /// It can't stop there (the flag, a closed pit window), or the fast skip keeps it out
+    Out,
+    /// A hard limit makes it stop
+    Forced,
+    /// `sigmoid(λ·gain_s + φ·ln_fuel_laps + κ·cover + δ·damage + b)`; `gain_s` is 0 when it
+    /// wasn't worked out (fuel-only timing)
+    Scored {
+        gain_s: f64,
+        ln_fuel_laps: f64,
+        cover: bool,
+        damage: bool,
+    },
+}
+
+impl StopTerms {
+    /// The chance of stopping under `params`
+    pub fn chance(&self, params: &StopModelParams) -> f64 {
+        match *self {
+            StopTerms::Out => 0.0,
+            StopTerms::Forced => 1.0,
+            StopTerms::Scored {
+                gain_s,
+                ln_fuel_laps,
+                cover,
+                damage,
+            } => {
+                let timing = if params.use_fuel_only_timing {
+                    0.0
+                } else {
+                    params.lambda * gain_s
+                };
+                let x = timing
+                    + params.phi * ln_fuel_laps
+                    + params.kappa * f64::from(u8::from(cover))
+                    + params.delta * f64::from(u8::from(damage))
+                    + params.bias;
+                let chance = sigmoid(x);
+                if chance.is_nan() { 0.0 } else { chance }
+            }
+        }
+    }
+}
+
+/// [`rival_stop_chance`]'s terms, and the service a stop takes (`None` when it can't stop), for the
+/// offline fit of the stop model, so it fits the very terms the simulator reads
+#[cfg(test)]
+pub fn rival_stop_terms(
+    car: &CarSimState,
+    ctx: LapContext,
+    cover: bool,
+) -> (StopTerms, Option<PitServiceChoice>) {
+    let options = StopOptions::new(car, ctx);
+    let (terms, fit) = stop_terms(&options, cover, true);
+    let service = (terms != StopTerms::Out).then(|| options.service(fit));
+    (terms, service)
+}
+
 /// [`rival_stop_chance`] without the service: the chance, and the tyres a stop fits. `None` when
 /// the car can't stop
 fn rival_stop(
@@ -580,15 +643,24 @@ fn rival_stop(
     options: &StopOptions,
     cover: bool,
 ) -> Option<(f64, Option<usize>)> {
+    match stop_terms(options, cover, !params.use_fuel_only_timing) {
+        (StopTerms::Out, _) => None,
+        (terms, fit) => Some((terms.chance(params), fit)),
+    }
+}
+
+/// The hard limits, the fast skip, then the logit's terms (`gain_s` only `with_gain`: it's the
+/// costly one), and the tyres a stop fits
+fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> (StopTerms, Option<usize>) {
     let (car, ctx) = (options.car, options.ctx);
     if options.laps == 0 {
-        return None;
+        return (StopTerms::Out, None);
     }
     if (ctx.lap_idx == 0 && car.pit_requested) || options.forced() {
-        return Some((1.0, options.best_now().1));
+        return (StopTerms::Forced, options.best_now().1);
     }
     if !ctx.pit_window_open {
-        return None;
+        return (StopTerms::Out, None);
     }
     let fuel_laps = car.fuel_laps();
     if fuel_laps > options.laps as f64 + SKIP_FUEL_MARGIN_LAPS
@@ -597,21 +669,16 @@ fn rival_stop(
         && !options.owes
         && options.switch_gain_s() < non_neg(ctx.cal.pit_costs.lane_loss_s)
     {
-        return None;
+        return (StopTerms::Out, None);
     }
     let (now_s, fit) = options.best_now();
-    let timing = if params.use_fuel_only_timing {
-        0.0
-    } else {
-        params.lambda * options.gain_s(now_s)
+    let terms = StopTerms::Scored {
+        gain_s: if with_gain { options.gain_s(now_s) } else { 0.0 },
+        ln_fuel_laps: fuel_laps.max(MIN_LOG_FUEL_LAPS).ln(),
+        cover,
+        damage: car.heavy_damage,
     };
-    let x = timing
-        + params.phi * fuel_laps.max(MIN_LOG_FUEL_LAPS).ln()
-        + params.kappa * f64::from(u8::from(cover))
-        + params.delta * f64::from(u8::from(car.heavy_damage))
-        + params.bias;
-    let chance = sigmoid(x);
-    Some((if chance.is_nan() { 0.0 } else { chance }, fit))
+    (terms, fit)
 }
 
 /// Our moves after the root lap (2.2.4): the same hard limits as a rival's, with our tyres' wear
@@ -632,7 +699,7 @@ impl DefaultPolicy {
             return Move::StayOut;
         }
         let (now_s, fit) = options.best_now();
-        if options.gain_s(now_s) > 0.0 {
+        if options.gain_s(now_s) > DEFAULT_POLICY_MIN_GAIN_S {
             Move::BoxNow(options.service(fit))
         } else {
             Move::StayOut
@@ -697,8 +764,8 @@ pub fn stop_time_s(
 ///   the load, plus the car's damage residual until a repair;
 /// - a stop fills to the flag when the tank holds it, else fills up; it repairs when the residual
 ///   over the laps after it outweighs the repair;
-/// - any stops after it come when the fuel runs out, fill to the flag or up, and fit a fresh set
-///   of the same compound;
+/// - any stops after it come when fuel (or, for us, the fresh set's wear floor) runs out, fill to
+///   the flag or up, and fit a fresh set of the same compound;
 /// - the next stop can't wait past the fuel (or, for us, the wear floor), and a kept set of ours
 ///   must last its stint; wear is otherwise not a cost;
 /// - the pit window, if open now, stays open
@@ -715,6 +782,9 @@ struct StopOptions<'a> {
     max_stay: usize,
     /// Laps our set lasts before the wear floor; endless for a rival
     wear_laps: usize,
+    /// Our wear (% per lap at each wetness step) per look-ahead compound; empty when we don't
+    /// track tread (rivals or unknown tread)
+    fresh_wear: Vec<[f64; 6]>,
     /// Laps a full tank lasts
     tank_laps: usize,
     /// A flat or a detached wheel: the set can't be kept
@@ -728,7 +798,33 @@ impl<'a> StopOptions<'a> {
         let look = ctx.lookahead;
         let laps = ctx.remaining_laps.min(look.laps());
         let current = look.index(&car.compound);
-        let wear_laps = our_wear_laps(car, &ctx, laps);
+        let fresh_wear: Vec<[f64; 6]> = if car.is_us && car.wear_left_pct.is_some() {
+            look.compounds
+                .iter()
+                .map(|c| {
+                    std::array::from_fn(|step| {
+                        non_neg(ctx.cal.our_wear_pct_per_lap(ctx.draw_idx, c, STEPS[step]))
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let wear_laps = match car.wear_left_pct {
+            Some(tread) => {
+                let wear = fresh_wear.get(current).copied().unwrap_or_else(|| {
+                    std::array::from_fn(|step| {
+                        non_neg(ctx.cal.our_wear_pct_per_lap(
+                            ctx.draw_idx,
+                            &car.compound,
+                            STEPS[step],
+                        ))
+                    })
+                });
+                laps_to_wear_floor(tread, &wear, look, 0, laps)
+            }
+            None => usize::MAX,
+        };
         let wheel_off = car.tire_flat || car.wheel_detached;
         let max_stay = if wheel_off {
             0
@@ -746,10 +842,20 @@ impl<'a> StopOptions<'a> {
             laps,
             max_stay,
             wear_laps,
+            fresh_wear,
             tank_laps: laps_of(car.tank, car.burn_per_lap),
             wheel_off,
             owes,
         }
+    }
+
+    /// Laps a fresh set of `compound` lasts from lap `from` before hitting [`WEAR_FLOOR_PCT`];
+    /// endless when tread is not tracked
+    fn fresh_wear_laps(&self, compound: usize, from: usize) -> usize {
+        let Some(wear) = self.fresh_wear.get(compound) else {
+            return usize::MAX;
+        };
+        laps_to_wear_floor(100.0, wear, self.ctx.lookahead, from, self.laps)
     }
 
     /// The tyres a stop may fit, as look-ahead compounds; `None` keeps the set. A compound owed
@@ -863,9 +969,13 @@ impl<'a> StopOptions<'a> {
         let (mut from, mut load, mut kept) = (stay, left + fill, fit.is_none());
         loop {
             // At least a lap, so the stints always move on
-            let to = from
-                .saturating_add(laps_of(load, burn).max(1))
-                .min(self.laps);
+            let fuel_laps = laps_of(load, burn).max(1);
+            let stint_laps = if kept {
+                fuel_laps
+            } else {
+                fuel_laps.min(self.fresh_wear_laps(compound, from).max(1))
+            };
+            let to = from.saturating_add(stint_laps).min(self.laps);
             if kept && to > self.wear_laps {
                 return f64::INFINITY;
             }
@@ -873,9 +983,12 @@ impl<'a> StopOptions<'a> {
             if to >= self.laps {
                 return time;
             }
-            // A later stop, when the fuel runs out
-            load = fuel_for_laps(self.laps - to, burn).min(tank);
-            time += stop_time_s(&cal.pit_costs, cal.uses_energy, load, true, 0.0);
+            // A later stop, when fuel or the fresh set's wear runs out
+            let left = (load - burn * (to - from) as f64).max(0.0);
+            let target = fuel_for_laps(self.laps - to, burn).min(tank);
+            let fill = (target - left).max(0.0);
+            load = left.max(target);
+            time += stop_time_s(&cal.pit_costs, cal.uses_energy, fill, true, 0.0);
             (from, age, kept) = (to, 0.0, false);
         }
     }
@@ -926,28 +1039,25 @@ impl<'a> StopOptions<'a> {
     }
 }
 
-/// Laps our current set runs before its tread left would fall to the wear floor, at the draw's
-/// wear (% per lap, the tyre-wear multiplier in it) expected over each lap's wetness; endless for
-/// a rival. Tread that isn't a number is at the floor
-fn our_wear_laps(car: &CarSimState, ctx: &LapContext, laps: usize) -> usize {
-    let Some(tread) = car.wear_left_pct else {
-        return usize::MAX;
-    };
-    let wear: [f64; 6] = std::array::from_fn(|step| {
-        non_neg(
-            ctx.cal
-                .our_wear_pct_per_lap(ctx.draw_idx, &car.compound, STEPS[step]),
-        )
-    });
+/// Laps a set starting at `tread` runs from lap `from` (up to `to`) before its tread falls to
+/// [`WEAR_FLOOR_PCT`], at `wear` (% per lap at each wetness step). Tread that isn't a number is
+/// already at the floor
+fn laps_to_wear_floor(
+    tread: f64,
+    wear: &[f64; 6],
+    look: &SharedLookahead,
+    from: usize,
+    to: usize,
+) -> usize {
     let mut above_floor = tread - WEAR_FLOOR_PCT;
-    for k in 0..laps {
-        let chances = ctx.lookahead.steps_on(k);
+    for k in from..to {
+        let chances = look.steps_on(k);
         above_floor -= (0..6).map(|step| chances[step] * wear[step]).sum::<f64>();
         if above_floor.is_nan() || above_floor <= 0.0 {
-            return k;
+            return k - from;
         }
     }
-    laps
+    to.saturating_sub(from)
 }
 
 /// Whole laps `load` (fuel or energy) lasts at `burn` a lap with [`FUEL_MARGIN_LAPS`] still in
@@ -2328,6 +2438,125 @@ pub(super) mod tests {
             matches!(chosen, Move::BoxNow(ref s) if s.change_tyres && !s.compound.wet),
             "{chosen:?}"
         );
+    }
+
+    #[test]
+    fn default_policy_accounts_for_fresh_set_wear_floor_on_dry_track() {
+        // Wets wear rapidly on a dry track (multiplier 5 -> ~10%/lap, ~8 laps to floor) while
+        // Mediums last all 25 laps. Even if Wets had slightly faster pace on step 0, a fresh Wet
+        // set requires multiple wear stops over 25 laps, so DefaultPolicy switches to Mediums
+        // instead of chaining fresh Wet stops.
+        let mut priors = ShippedPriors::shipped().clone();
+        priors.classes.clear();
+        priors.generic.pace.wet.mean[0] = -0.02;
+        priors.generic.pace.wet.sd[0] = 1e-4;
+        priors.generic.wear.wet.mean[0] = 2.0_f64.ln();
+        priors.generic.wear.wet.sd[0] = 1e-4;
+        priors.generic.wear.dry_slick.mean[0] = 0.2_f64.ln();
+        priors.generic.wear.dry_slick.sd[0] = 1e-4;
+        let ctx_fit = FitContext {
+            session: SessionId {
+                session_type: "race".into(),
+                number: 1,
+            },
+            track: "Imola".into(),
+            class: "LMP2".into(),
+            game_build: None,
+            cars: vec![CarNow {
+                vehicle_id: US,
+                is_player: true,
+                class: "LMP2".into(),
+                car_model: Some("Oreca 07".into()),
+                laps_completed: 10,
+                tank_capacity_l: Some(75.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            }],
+            compounds: vec![medium(), wet()],
+            estimated_lap_time_s: Some(LAP_S),
+            track_temp_c: Some(25.0),
+            game_use_per_lap: Some(2.5),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(5.0),
+            min_stop_s: None,
+            live_damage: None,
+        };
+        let mut rng = KeyedRng::new(1, 0, 0, RngPurpose::ParamDraw);
+        let cal = LapPool::new().fit(&ctx_fit, &priors, &mut rng);
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 25);
+        // 1) At 90% tread (~7 laps left on the faster Wets): DefaultPolicy must NOT chain a fresh
+        //    Wet stop now; staying out until the wear floor and then taking Mediums is faster.
+        let car = CarSimState {
+            fuel: 70.0,
+            tyre_age_laps: 1.0,
+            wear_left_pct: Some(90.0),
+            ..us(wet())
+        };
+        assert_eq!(
+            DefaultPolicy::choose(&car, ctx(&cal, &look, 25, 4)),
+            Move::StayOut,
+            "must not chain a fresh Wet stop on a dry track"
+        );
+        // 2) At the wear floor (forced stop now, 25 laps left): fresh Wets would require multiple
+        //    wear stops, so DefaultPolicy switches to Mediums even though Wets are 2% faster.
+        let at_floor = CarSimState {
+            wear_left_pct: Some(WEAR_FLOOR_PCT),
+            ..car
+        };
+        let chosen = DefaultPolicy::choose(&at_floor, ctx(&cal, &look, 25, 4));
+        assert!(
+            matches!(chosen, Move::BoxNow(ref s) if s.change_tyres && !s.compound.wet),
+            "expected switch to Medium at wear floor, got {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn default_policy_does_not_pit_early_on_zero_gain_tie() {
+        // With zero fuel-weight penalty and plenty of fuel (20 laps for 25 remaining), a fuel-only
+        // stop now has the same total time as waiting until fuel runs out; DefaultPolicy must stay
+        // out rather than pitting early on a floating-point tie.
+        let mut priors = ShippedPriors::shipped().clone();
+        priors.load.per_litre = 0.0;
+        priors.load.sd = 1e-6;
+        let ctx_fit = FitContext {
+            session: SessionId {
+                session_type: "race".into(),
+                number: 1,
+            },
+            track: "Imola".into(),
+            class: "LMP2".into(),
+            game_build: None,
+            cars: vec![CarNow {
+                vehicle_id: US,
+                is_player: true,
+                class: "LMP2".into(),
+                car_model: Some("Oreca 07".into()),
+                laps_completed: 10,
+                tank_capacity_l: Some(75.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            }],
+            compounds: vec![medium()],
+            estimated_lap_time_s: Some(LAP_S),
+            track_temp_c: Some(25.0),
+            game_use_per_lap: Some(2.5),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            min_stop_s: None,
+            live_damage: None,
+        };
+        let mut rng = KeyedRng::new(1, 0, 0, RngPurpose::ParamDraw);
+        let cal = LapPool::new().fit(&ctx_fit, &priors, &mut rng);
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 25);
+        let car = CarSimState {
+            fuel: 52.0,
+            tyre_age_laps: 1.0,
+            wear_left_pct: Some(98.0),
+            ..us(medium())
+        };
+        assert_eq!(DefaultPolicy::choose(&car, ctx(&cal, &look, 25, 4)), Move::StayOut);
     }
 
     #[test]
