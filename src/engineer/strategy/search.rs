@@ -1,0 +1,1867 @@
+//! Stage 2's search (`ENGINEER_V2_STRATEGY.md`, 2.1 and 2.2.6): our legal moves for the end of
+//! this lap, each run on the same simulated races, ranked by the run-dry gate, then class
+//! position, then race time, and summarised for the analyst with what each hinges on, what
+//! follows it and when each rival stops under the leading move.
+//!
+//! Plain CPU work: the worker thread calls it between messages, never the UI thread.
+
+use std::sync::Arc;
+
+use super::{
+    Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, WakeEvent,
+    calibration::{DRAWS, FittedCalibration, LapConditions, WEAR_FLOOR_PCT},
+    priors::{ShippedPriors, StopModelPrior},
+    simulator::{
+        DecisionHook, KeepDefault, RaceOutcome, RaceSeedBundle, RaceState, Simulator,
+        car_ahead_of_us, fuel_for_laps, laps_of, race_gap_s, same_name,
+    },
+};
+use crate::engineer::weather::{Fitted as WeatherFitted, Forecast, STEPS};
+
+/// A race we run dry in counts this many places below last in class
+const DNF_PENALTY_PLACES: usize = 10;
+/// ...and this long (s) behind the slowest move that didn't, at their common lap
+const DRY_PENALTY_S: f64 = 600.0;
+/// Two moves' paired positions differ only by more than this many places on average
+const MIN_POS_DIFF: f64 = 0.05;
+/// A trigger splits the races only when it happens in at least this share of them, and fails to
+/// in as many: for a hinge, and for the target of a conditional move to stop on its root lap
+/// before the move may be promoted. Below 10% a conditional move is rarely more than its plain
+/// twin, and its gain comes from a handful of races
+const MIN_SPLIT_SHARE: f64 = 0.1;
+/// The most races an analyst's query replays: the first of the races run, so an answer takes
+/// about 2 × this many races' simulation however long the search has run. About 1 s in release,
+/// estimated from 2 × 1024 races measured at about 4 s, while the worker's search waits for it
+const MAX_QUERY_RACES: usize = 256;
+/// A forecast point with this rain chance or more counts as rain, for the short fill to the
+/// forecast's next change
+const RAINY_CHANCE: f64 = 0.5;
+
+/// The search's knobs (the spec's "left to the builder")
+#[derive(Clone, Debug)]
+pub struct SearchConfig {
+    /// Races a batch runs every move on. The worker runs one between messages, so it stays short:
+    /// with 20 to 36 moves a race takes about 18 to 31 ms in release (measured), so 16 races keep
+    /// a batch under about 0.5 s, and a wake-up or query waits no longer
+    pub batch_size: usize,
+    /// The most races a root runs, after which the search waits for the next wake-up
+    pub max_races: usize,
+    /// A move that runs dry in more of its races than this is disqualified while another isn't
+    pub max_run_dry_prob: f64,
+    /// Two moves' paired class positions differ when the mean is more than this many standard
+    /// errors (and [`MIN_POS_DIFF`]); otherwise race time decides
+    pub pos_tie_z: f64,
+    /// A conditional move is promoted ahead of staying out and the best `box now` only on a
+    /// paired gain over both of more than this (s), and a standard error, or on position
+    pub conditional_min_time_s: f64,
+    /// The class car directly ahead is a `box opposite` / `mirror` target within this gap (s)
+    pub reaction_gap_s: f64,
+    /// The most races an analyst's query replays (see [`SearchSession::score_custom_plan`])
+    pub max_query_races: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            batch_size: 16,
+            max_races: 16_384,
+            max_run_dry_prob: 0.015,
+            pos_tie_z: 1.0,
+            conditional_min_time_s: 0.5,
+            reaction_gap_s: 5.0,
+            max_query_races: MAX_QUERY_RACES,
+        }
+    }
+}
+
+/// The search's output for the analyst and `strategy_now` ("Outputs & connections", 1 and 2)
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrategySnapshot {
+    /// Session time it was taken at (s)
+    pub at_s: f64,
+    /// What re-rooted the search
+    pub wake_event: WakeEvent,
+    pub races_simulated: usize,
+    pub moves_evaluated: usize,
+    /// The top 3 moves, staying out (when legal) and the best `box now`, best first
+    pub plans: Vec<PlanSummary>,
+    /// Each class rival's next stop under the leading move
+    pub rivals: Vec<RivalStopSummary>,
+}
+
+/// One move's results over the races simulated
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanSummary {
+    pub r#move: Move,
+    /// Its place in the ranking of every move, from 1
+    pub rank: usize,
+    pub expected: Expected,
+    /// Its paired lead over the move ranked next, after the simplicity guard's reorder, so it
+    /// can be negative when a conditional move was dropped below this one; `None` for the last
+    pub lead_over_next: Option<LeadDelta>,
+    /// Restarts in a row this move has led, this one included; 0 when it doesn't lead
+    pub held_for: u32,
+    /// Where its lead over the move ranked next (as for `lead_over_next`) comes from
+    pub hinges_on: Vec<Hinge>,
+    /// Our next stop after it, as the default policy makes it
+    pub follows: Option<StopForecast>,
+}
+
+/// What one plan does over the races simulated
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expected {
+    pub races: usize,
+    /// Class position, from 1, last when we ran dry
+    pub pos_mean: f64,
+    pub pos_p10: f64,
+    pub pos_p90: f64,
+    /// Our laps at the flag
+    pub laps_mean: f64,
+    /// Our race time at the flag (s), over the races we didn't run dry in; 0 when we ran dry in
+    /// every one
+    pub time_s_mean: f64,
+    pub time_s_p10: f64,
+    pub time_s_p90: f64,
+    /// The share of races we ran dry in
+    pub p_dry: f64,
+}
+
+/// A pilot-visible trigger a plan's lead hinges on: its lead over the next move in the races
+/// where it happened, and in the rest
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hinge {
+    pub trigger: Trigger,
+    /// The share of races where it happened
+    pub share: f64,
+    pub lead_if: LeadDelta,
+    pub lead_otherwise: LeadDelta,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trigger {
+    /// The rain reached level 2, typically by the end of this lap of ours
+    RainLevel2 { median_lap: u32 },
+    /// The class car ahead of us at the root stopped at the end of its root lap
+    RivalAheadStops { vehicle_id: i64 },
+}
+
+/// When a car's next stop comes, over the simulated races that reached the flag
+#[derive(Clone, Debug, PartialEq)]
+pub struct StopForecast {
+    /// The share of those races it stops in
+    pub share: f64,
+    /// The lap it stops at the end of, by its own count, over the races it stops in
+    pub lap_p10: u32,
+    pub lap_median: u32,
+    pub lap_p90: u32,
+    /// The compound it most often runs from there, and the share of its stops that fit it
+    pub compound: Compound,
+    pub compound_share: f64,
+}
+
+/// A class rival's next stop under our leading move
+#[derive(Clone, Debug, PartialEq)]
+pub struct RivalStopSummary {
+    pub vehicle_id: i64,
+    pub next_stop: Option<StopForecast>,
+    /// The modelled chance it stopped at the end of the lap it just pitted on, from the search
+    /// before that re-root (see [`SearchSession::actual_rival_stop_probability`]); the worker
+    /// fills it
+    pub last_actual_stop_prob: Option<f64>,
+}
+
+/// A plan the analyst asks to score against the races already simulated
+#[derive(Clone, Debug, PartialEq)]
+pub enum CustomPlan {
+    /// A move for the end of this lap, then the default policy
+    #[cfg_attr(not(test), allow(dead_code))] // asked by the analyst, still to be built
+    Move(Move),
+    /// Stay out until the end of lap `lap` (our own count), box there with `service`, then the
+    /// default policy. A lap already run boxes at the end of this one
+    #[cfg_attr(not(test), allow(dead_code))] // asked by the analyst, still to be built
+    StopOnLap { lap: u32, service: PitServiceChoice },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomPlanResult {
+    pub plan: CustomPlan,
+    pub expected: Expected,
+    /// The leading move and the plan's paired lead over it (positive: the plan does better)
+    pub vs_leader: Option<(Move, LeadDelta)>,
+}
+
+/// One simulated race's result for one move
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RaceRow {
+    /// Class position, [`DNF_PENALTY_PLACES`] below last when we ran dry: what the ranking reads
+    pos: f64,
+    /// Our race time at the race's common lap: the most laps every move that didn't run dry
+    /// completed, so moves are timed over the same distance (see [`common_lap_times`]); what the
+    /// ranking reads (s)
+    time_s: f64,
+    dry: bool,
+    /// As reported: last when we ran dry
+    place: f64,
+    laps: u32,
+    total_time_s: f64,
+    /// Our lap (own count) by whose end the rain reached level 2
+    rain_lap: Option<u32>,
+    ahead_stopped: bool,
+}
+
+/// A car's next stops over the races, as counts
+#[derive(Clone, Debug, Default)]
+struct StopTally {
+    /// Races that reached the flag
+    races: u32,
+    /// Its stops in those races by lap since the root (0: its root lap)
+    by_lap: Vec<u32>,
+    by_compound: Vec<(Compound, u32)>,
+    /// Its stops in every race, at the flag or not, by lap since the root
+    all_by_lap: Vec<u32>,
+}
+
+/// What one move's races came to
+#[derive(Clone, Debug, Default)]
+struct MoveRecord {
+    /// Race `i` at index `i`
+    rows: Vec<RaceRow>,
+    /// Our first stop after the root lap
+    next_stop: StopTally,
+    /// Each rival's first stop, in [`SearchSession`]'s `rivals` order
+    rivals: Vec<StopTally>,
+}
+
+/// The depth-1 search from one root: every legal move on the same races, a batch at a time.
+/// Race `i` is seeded by its id alone, so the races a session ran can be replayed exactly
+pub struct SearchSession {
+    root: RaceState,
+    cal: Arc<FittedCalibration>,
+    weather_model: Arc<WeatherFitted>,
+    forecast: Forecast,
+    mountable: Vec<Compound>,
+    /// The last root's leading move and its `held_for`
+    prev_best: Option<(Move, u32)>,
+    config: SearchConfig,
+    stop_model: &'static StopModelPrior,
+    /// Our clear lap at the root (s), averaged over the parameter draws, for the laps to the
+    /// flag, gaps across a lap and the short fill to the forecast's change; 0 when it isn't a
+    /// usable number, reading a timed race as a lap from its flag, gaps on the lap count alone,
+    /// and no such short fill. The ranking never reads it
+    ref_lap_s: f64,
+    /// The class rivals' vehicle ids, and laps, at the root
+    rivals: Vec<(i64, u32)>,
+    /// The class car ahead of us at the root
+    ahead_id: Option<i64>,
+    /// Our laps at the root, counting the lap in progress
+    our_laps: u32,
+    moves: Vec<Move>,
+    /// By move
+    records: Vec<MoveRecord>,
+    races_done: usize,
+}
+
+impl SearchSession {
+    pub fn new(
+        root: RaceState,
+        cal: Arc<FittedCalibration>,
+        weather_model: Arc<WeatherFitted>,
+        forecast: Forecast,
+        mountable_compounds: Vec<Compound>,
+        prev_best: Option<(Move, u32)>,
+        config: SearchConfig,
+    ) -> Self {
+        let us = root.cars.iter().find(|car| car.is_us);
+        let ref_lap_s = us.map_or(0.0, |us| {
+            let lap = LapConditions {
+                compound: &us.compound,
+                wetness: STEPS[usize::from(root.weather.step.min(5))],
+                tyre_age: us.tyre_age_laps.max(0.0) * cal.tyre_wear_multiplier(),
+                load: us.fuel.max(0.0),
+                lapped: false,
+                track_c: root.weather.track_c,
+            };
+            let sum: f64 = (0..DRAWS)
+                .map(|draw| cal.lap_time_s(draw, us.vehicle_id, &lap))
+                .sum();
+            sum / DRAWS as f64
+        });
+        let rivals = root
+            .cars
+            .iter()
+            .filter(|car| !car.is_us)
+            .map(|car| (car.vehicle_id, car.laps))
+            .collect::<Vec<_>>();
+        let mut session = Self {
+            ahead_id: car_ahead_of_us(&root),
+            our_laps: us.map_or(0, |us| us.laps),
+            root,
+            cal,
+            weather_model,
+            forecast,
+            mountable: mountable_compounds,
+            prev_best,
+            config,
+            stop_model: &ShippedPriors::shipped().stop_model,
+            ref_lap_s: if ref_lap_s > 0.0 && ref_lap_s.is_finite() {
+                ref_lap_s
+            } else {
+                0.0
+            },
+            rivals,
+            moves: Vec::new(),
+            records: Vec::new(),
+            races_done: 0,
+        };
+        session.moves = session.generate_root_moves();
+        session.records = vec![
+            MoveRecord {
+                rivals: vec![StopTally::default(); session.rivals.len()],
+                ..MoveRecord::default()
+            };
+            session.moves.len()
+        ];
+        session
+    }
+
+    /// Our legal moves for the end of this lap (2.1), by the default policy's hard limits:
+    /// - staying out, unless the fuel won't last a lap, our tread would wear past the floor on
+    ///   the next lap, a wheel is flat or off, or a compound change the rules want is still owed
+    ///   with one lap to go. Alone on the final lap, or while the pit window is closed and it's
+    ///   legal;
+    /// - boxing now with each matched set we can fit (or our own compound when none is known; not
+    ///   our own while a change is owed), and keeping our set (no flat, not worn out, no change
+    ///   owed) when the stop still serves the fuel or a repair; fuel to the flag when the tank
+    ///   holds it, else full, and with two stops or more to go, short fills of half a tank and to
+    ///   the forecast's next change between rain and dry; with and without a repair when we have
+    ///   bodywork damage;
+    /// - `box opposite` and `mirror` the class car directly ahead within the reaction gap, and any
+    ///   within a pit loss whose stop is requested, each with a fuel stop keeping our set (when
+    ///   that's legal and wanted), a new dry set and a new wet one (our own compound when it's of
+    ///   that kind and may be fitted). Never when staying out isn't legal: either may resolve to
+    ///   it.
+    ///
+    /// Typically 5 to 20 moves; at most `6 × (compounds + 1) + 1 + 6 × targets`, 43 with four
+    /// compounds, damage, two stops or more to go and two targets
+    pub fn generate_root_moves(&self) -> Vec<Move> {
+        let root = &self.root;
+        let Some(us) = root.cars.iter().find(|car| car.is_us) else {
+            return Vec::new();
+        };
+        let laps_left = root.laps_left(us, self.ref_lap_s);
+        let wheel_off = us.tire_flat || us.wheel_detached;
+        // The tread left after another lap at the wetness now, worn as the draws average
+        let wetness = STEPS[usize::from(root.weather.step.min(5))];
+        let worn = us.wear_left_pct.is_some_and(|tread| {
+            let wear: f64 = (0..DRAWS)
+                .map(|draw| self.cal.our_wear_pct_per_lap(draw, &us.compound, wetness))
+                .sum();
+            let left = tread - WEAR_FLOOR_PCT - (wear / DRAWS as f64).max(0.0);
+            left.is_nan() || left <= 0.0
+        });
+        // A new set of another compound clears a change the rules still want
+        let fresh = self.fresh_compounds();
+        let owes = us.must_change_compound && fresh.iter().any(|c| !same_name(c, &us.compound));
+        let fresh = fresh
+            .into_iter()
+            .filter(|c| !(owes && same_name(c, &us.compound)))
+            .collect::<Vec<_>>();
+        let keep_legal = !wheel_off && !worn && !owes;
+        let fuel_laps = laps_of(us.fuel, us.burn_per_lap);
+        let stay_legal =
+            laps_left == 0 || (fuel_laps > 0 && !worn && !wheel_off && !(owes && laps_left <= 1));
+        let mut moves = Vec::new();
+        if stay_legal {
+            moves.push(Move::StayOut);
+            if laps_left == 0 || !root.pit_window_open(us.laps) {
+                return moves;
+            }
+        }
+
+        // Fuel: to the flag or full, and short fills with two stops or more to go
+        let tank_laps = laps_of(us.tank, us.burn_per_lap).max(1);
+        let primary = if fuel_for_laps(laps_left, us.burn_per_lap) <= us.tank {
+            FuelTarget::ToFlag
+        } else {
+            FuelTarget::Full
+        };
+        let stops_left = laps_left.saturating_sub(fuel_laps).div_ceil(tank_laps);
+        let mut fuels = vec![primary.clone()];
+        if stops_left >= 2 {
+            let to_change = forecast_change_s(&self.forecast, root.weather.t)
+                .filter(|_| self.ref_lap_s > 0.0)
+                .map(|s| (s / self.ref_lap_s).ceil() as usize);
+            for laps in [Some(tank_laps / 2), to_change].into_iter().flatten() {
+                let short = FuelTarget::ShortFillLaps(laps as f64);
+                if laps > fuel_laps && laps < laps_left.min(tank_laps) && !fuels.contains(&short) {
+                    fuels.push(short);
+                }
+            }
+        }
+
+        // Tyres: each new set we can fit, then keeping ours
+        let mut sets = Vec::new();
+        for compound in &fresh {
+            sets.push((compound.clone(), true));
+        }
+        if keep_legal {
+            sets.push((us.compound.clone(), false));
+        }
+        let damaged = us.damage_residual_s > 0.0 || us.heavy_damage;
+        let repairs: &[bool] = if damaged { &[false, true] } else { &[false] };
+        for (compound, change_tyres) in &sets {
+            for fuel in &fuels {
+                for &repair_bodywork in repairs {
+                    // A stop that keeps the set must still be wanted for fuel or a repair
+                    if !change_tyres && !repair_bodywork && stops_left == 0 {
+                        continue;
+                    }
+                    moves.push(Move::BoxNow(PitServiceChoice {
+                        compound: compound.clone(),
+                        change_tyres: *change_tyres,
+                        fuel: fuel.clone(),
+                        repair_bodywork,
+                    }));
+                }
+            }
+        }
+
+        // Conditional moves on the car ahead, and on any close car whose stop is requested
+        if !stay_legal {
+            return moves;
+        }
+        let mut targets = Vec::new();
+        if let Some(ahead) = root
+            .cars
+            .iter()
+            .find(|car| Some(car.vehicle_id) == self.ahead_id && !car.is_us)
+            && (0.0..=self.config.reaction_gap_s).contains(&race_gap_s(us, ahead, self.ref_lap_s))
+        {
+            targets.push(ahead.vehicle_id);
+        }
+        let pit_loss_s = self.cal.pit_costs.lane_loss_s;
+        for car in root
+            .cars
+            .iter()
+            .filter(|car| !car.is_us && car.pit_requested)
+        {
+            if race_gap_s(car, us, self.ref_lap_s).abs() <= pit_loss_s
+                && !targets.contains(&car.vehicle_id)
+            {
+                targets.push(car.vehicle_id);
+            }
+        }
+        let repair_bodywork = us.damage_residual_s * laps_left as f64 > us.repair_s;
+        let services = [false, true].into_iter().filter_map(|wet| {
+            let compound =
+                if us.compound.wet == wet && fresh.iter().any(|c| same_name(c, &us.compound)) {
+                    us.compound.clone()
+                } else {
+                    fresh.iter().find(|c| c.wet == wet)?.clone()
+                };
+            Some(PitServiceChoice {
+                compound,
+                change_tyres: true,
+                fuel: primary.clone(),
+                repair_bodywork,
+            })
+        });
+        let mut services = services.collect::<Vec<_>>();
+        // A stop that keeps the set must still be wanted for fuel or a repair
+        if keep_legal && (stops_left > 0 || repair_bodywork) {
+            services.insert(
+                0,
+                PitServiceChoice {
+                    compound: us.compound.clone(),
+                    change_tyres: false,
+                    fuel: primary.clone(),
+                    repair_bodywork,
+                },
+            );
+        }
+        for &target_vehicle_id in &targets {
+            for service in &services {
+                moves.push(Move::BoxOpposite {
+                    target_vehicle_id,
+                    service: service.clone(),
+                });
+                moves.push(Move::Mirror {
+                    target_vehicle_id,
+                    service: service.clone(),
+                });
+            }
+        }
+        moves
+    }
+
+    /// The compounds a new set can be: the mountable ones, or our own when none is known
+    fn fresh_compounds(&self) -> Vec<Compound> {
+        let mut fresh: Vec<Compound> = Vec::new();
+        let ours = self.root.cars.iter().filter(|car| car.is_us);
+        let mut candidates = self.mountable.iter().collect::<Vec<_>>();
+        if candidates.is_empty() {
+            candidates.extend(ours.map(|car| &car.compound));
+        }
+        for compound in candidates {
+            if !fresh.iter().any(|known| same_name(known, compound)) {
+                fresh.push(compound.clone());
+            }
+        }
+        fresh
+    }
+
+    /// Runs every move on the next `batch_size` races, up to the config's `max_races`: all of
+    /// one race's moves before the next, as the simulator keeps one race's weather
+    pub fn run_batch(&mut self, batch_size: usize) {
+        let end = (self.races_done + batch_size).min(self.config.max_races);
+        if end <= self.races_done || self.moves.is_empty() {
+            return;
+        }
+        let mut sim = Simulator::new(
+            &self.cal,
+            &self.weather_model,
+            &self.forecast,
+            &self.root,
+            &self.mountable,
+        );
+        let mut outcomes = Vec::with_capacity(self.moves.len());
+        for race_id in self.races_done..end {
+            let seed = RaceSeedBundle::new(
+                race_id as u64,
+                &self.cal,
+                &self.weather_model,
+                self.stop_model,
+            );
+            outcomes.clear();
+            for root_move in &self.moves {
+                outcomes.push(sim.simulate_from_root(root_move, &seed, &mut KeepDefault));
+            }
+            let times = common_lap_times(&outcomes);
+            for (m, (outcome, time_s)) in outcomes.iter().zip(times).enumerate() {
+                let row = self.row_of(outcome, time_s);
+                self.records[m].add(row, outcome, &self.rivals);
+            }
+        }
+        self.races_done = end;
+    }
+
+    pub fn races_done(&self) -> usize {
+        self.races_done
+    }
+
+    pub fn moves(&self) -> &[Move] {
+        &self.moves
+    }
+
+    /// The moves' indices, best first (see [`rank`])
+    fn ranking(&self) -> Vec<usize> {
+        let shares = (0..self.moves.len())
+            .map(|m| self.target_stop_share(m))
+            .collect::<Vec<_>>();
+        rank(&self.moves, &self.rows(), &shares, &self.config)
+    }
+
+    /// For a conditional move, the share of its races in which its target stopped at the end of
+    /// its root lap; `None` for a plain move
+    fn target_stop_share(&self, m: usize) -> Option<f64> {
+        let (Move::BoxOpposite {
+            target_vehicle_id, ..
+        }
+        | Move::Mirror {
+            target_vehicle_id, ..
+        }) = &self.moves[m]
+        else {
+            return None;
+        };
+        let stops = self
+            .rivals
+            .iter()
+            .position(|(id, _)| id == target_vehicle_id)
+            .map_or(0, |r| self.records[m].rivals[r].stops_on(0));
+        Some(f64::from(stops) / self.races_done.max(1) as f64)
+    }
+
+    fn rows(&self) -> Vec<&[RaceRow]> {
+        self.records.iter().map(|r| r.rows.as_slice()).collect()
+    }
+
+    /// The search so far: the top 3 moves, staying out and the best `box now`, and each rival's
+    /// next stop under the leading move. No plans before a race has run
+    pub fn snapshot(&self, wake_event: WakeEvent, at_s: f64) -> StrategySnapshot {
+        let order = if self.races_done > 0 {
+            self.ranking()
+        } else {
+            Vec::new()
+        };
+        let rows = self.rows();
+        // Places in the ranking
+        let stay = order.iter().position(|&m| self.moves[m] == Move::StayOut);
+        let boxing = order
+            .iter()
+            .position(|&m| matches!(self.moves[m], Move::BoxNow(_)));
+        let picked =
+            (0..order.len()).filter(|&at| at < 3 || Some(at) == stay || Some(at) == boxing);
+        let held_for = |m: usize| match &self.prev_best {
+            Some((best, held)) if same_call(best, &self.moves[m]) => held + 1,
+            _ => 1,
+        };
+        let plans = picked
+            .map(|at| {
+                let m = order[at];
+                let next = order.get(at + 1).map(|&n| rows[n]);
+                PlanSummary {
+                    r#move: self.moves[m].clone(),
+                    rank: at + 1,
+                    expected: Expected::of(rows[m]),
+                    lead_over_next: next.map(|next| lead(rows[m], next, |_| true)),
+                    held_for: if at == 0 { held_for(m) } else { 0 },
+                    hinges_on: next.map_or_else(Vec::new, |next| self.hinges(rows[m], next)),
+                    follows: self.records[m].next_stop.forecast(self.our_laps),
+                }
+            })
+            .collect();
+        let rivals = self
+            .rivals
+            .iter()
+            .enumerate()
+            .map(|(r, &(vehicle_id, laps))| RivalStopSummary {
+                vehicle_id,
+                next_stop: order
+                    .first()
+                    .and_then(|&leader| self.records[leader].rivals[r].forecast(laps)),
+                last_actual_stop_prob: None,
+            })
+            .collect();
+        StrategySnapshot {
+            at_s,
+            wake_event,
+            races_simulated: self.races_done,
+            moves_evaluated: self.moves.len(),
+            plans,
+            rivals,
+        }
+    }
+
+    /// Where `plan`'s lead over `next` comes from: the races split by the rain reaching level 2,
+    /// and by the car ahead stopping at the end of its root lap, where each split has
+    /// [`MIN_SPLIT_SHARE`] of the races on either side
+    fn hinges(&self, plan: &[RaceRow], next: &[RaceRow]) -> Vec<Hinge> {
+        let n = plan.len().max(1) as f64;
+        let mut hinges = Vec::new();
+        let mut split = |trigger: Trigger, happened: &dyn Fn(&RaceRow) -> bool| {
+            let share = plan.iter().filter(|row| happened(row)).count() as f64 / n;
+            if (MIN_SPLIT_SHARE..=1.0 - MIN_SPLIT_SHARE).contains(&share) {
+                hinges.push(Hinge {
+                    trigger,
+                    share,
+                    lead_if: lead(plan, next, happened),
+                    lead_otherwise: lead(plan, next, |row| !happened(row)),
+                });
+            }
+        };
+        let mut rain_laps = plan
+            .iter()
+            .filter_map(|row| row.rain_lap)
+            .collect::<Vec<_>>();
+        rain_laps.sort_unstable();
+        if let Some(&median_lap) = rain_laps.get(rain_laps.len() / 2) {
+            split(Trigger::RainLevel2 { median_lap }, &|row| {
+                row.rain_lap.is_some()
+            });
+        }
+        if let Some(vehicle_id) = self.ahead_id {
+            split(Trigger::RivalAheadStops { vehicle_id }, &|row| {
+                row.ahead_stopped
+            });
+        }
+        hinges
+    }
+
+    /// Scores `plan` on the first of the races run (at most the config's `max_query_races`),
+    /// against the leading move, which it runs again on them: the two are timed at their own
+    /// common lap (see [`common_lap_times`])
+    pub fn score_custom_plan(&self, plan: &CustomPlan) -> CustomPlanResult {
+        struct FixedStop {
+            lap_idx: usize,
+            service: PitServiceChoice,
+        }
+        impl DecisionHook for FixedStop {
+            fn decide(&mut self, _state: &RaceState, lap_idx: usize, default_move: Move) -> Move {
+                match lap_idx.cmp(&self.lap_idx) {
+                    std::cmp::Ordering::Less => Move::StayOut,
+                    std::cmp::Ordering::Equal => Move::BoxNow(self.service.clone()),
+                    std::cmp::Ordering::Greater => default_move,
+                }
+            }
+        }
+        let (root_move, mut hook): (Move, Box<dyn DecisionHook>) = match plan {
+            CustomPlan::Move(root_move) => (root_move.clone(), Box::new(KeepDefault)),
+            CustomPlan::StopOnLap { lap, service } => {
+                let lap_idx = lap.saturating_sub(self.our_laps) as usize;
+                let root_move = if lap_idx == 0 {
+                    Move::BoxNow(service.clone())
+                } else {
+                    Move::StayOut
+                };
+                let hook = FixedStop {
+                    lap_idx,
+                    service: service.clone(),
+                };
+                (root_move, Box::new(hook))
+            }
+        };
+        let mut sim = Simulator::new(
+            &self.cal,
+            &self.weather_model,
+            &self.forecast,
+            &self.root,
+            &self.mountable,
+        );
+        let leader = (self.races_done > 0)
+            .then(|| self.ranking().first().copied())
+            .flatten();
+        let races = self.races_done.min(self.config.max_query_races);
+        let (mut rows, mut leader_rows) = (Vec::with_capacity(races), Vec::with_capacity(races));
+        for race_id in 0..races {
+            let seed = RaceSeedBundle::new(
+                race_id as u64,
+                &self.cal,
+                &self.weather_model,
+                self.stop_model,
+            );
+            let mut outcomes = vec![sim.simulate_from_root(&root_move, &seed, hook.as_mut())];
+            if let Some(leader) = leader {
+                let leader_move = &self.moves[leader];
+                outcomes.push(sim.simulate_from_root(leader_move, &seed, &mut KeepDefault));
+            }
+            let times = common_lap_times(&outcomes);
+            rows.push(self.row_of(&outcomes[0], times[0]));
+            if let Some(outcome) = outcomes.get(1) {
+                leader_rows.push(self.row_of(outcome, times[1]));
+            }
+        }
+        let vs_leader = leader.map(|leader| {
+            let delta = lead(&rows, &leader_rows, |_| true);
+            (self.moves[leader].clone(), delta)
+        });
+        CustomPlanResult {
+            plan: plan.clone(),
+            expected: Expected::of(&rows),
+            vs_leader,
+        }
+    }
+
+    /// What the model gave a stop `vehicle_id` then made at the end of its lap in progress, its
+    /// laps now being `laps_now` (counting that lap, as [`CarSimState::laps`] does): over the
+    /// races so far under the leading move, the share of those that hadn't stopped it before that
+    /// lap which stopped it there. A car behind us can be a lap on from its root lap by now.
+    /// `None` before a race has run, for a car that isn't a class rival, for a lap before its root
+    /// lap, or when every race had already stopped it
+    ///
+    /// [`CarSimState::laps`]: super::simulator::CarSimState::laps
+    pub fn actual_rival_stop_probability(&self, vehicle_id: i64, laps_now: u32) -> Option<f64> {
+        let r = self.rivals.iter().position(|&(id, _)| id == vehicle_id)?;
+        let lap_idx = laps_now.checked_sub(self.rivals[r].1)? as usize;
+        if self.races_done == 0 {
+            return None;
+        }
+        let leader = *self.ranking().first()?;
+        let tally = &self.records[leader].rivals[r];
+        let earlier: u32 = (0..lap_idx).map(|k| tally.stops_on(k)).sum();
+        let open = self.races_done as u32 - earlier;
+        (open > 0).then(|| f64::from(tally.stops_on(lap_idx)) / f64::from(open))
+    }
+
+    /// `outcome`'s row, timed `time_s` at its race's common lap
+    fn row_of(&self, outcome: &RaceOutcome, time_s: f64) -> RaceRow {
+        let dry = outcome.ran_dry;
+        let pos = if dry {
+            outcome.class_size + DNF_PENALTY_PLACES
+        } else {
+            outcome.class_position
+        };
+        RaceRow {
+            pos: pos as f64,
+            time_s,
+            dry,
+            place: outcome.class_position as f64,
+            laps: outcome.laps_completed,
+            total_time_s: outcome.total_time_s,
+            rain_lap: outcome
+                .rain_reached_level2_by_lap
+                .map(|lap| self.our_laps + lap as u32),
+            ahead_stopped: outcome.rival_ahead_pitted_lap1,
+        }
+    }
+}
+
+impl MoveRecord {
+    fn add(&mut self, row: RaceRow, outcome: &RaceOutcome, rivals: &[(i64, u32)]) {
+        self.rows.push(row);
+        let reached = outcome.reached_flag;
+        let ours = outcome.our_later_stops.first();
+        self.next_stop.add(
+            reached,
+            ours.map(|stop| (stop.lap_idx, &stop.service.compound)),
+        );
+        for (tally, &(id, _)) in self.rivals.iter_mut().zip(rivals) {
+            let stop = outcome
+                .rival_first_stops
+                .iter()
+                .find(|stop| stop.vehicle_id == id);
+            tally.add(reached, stop.map(|stop| (stop.lap_idx, &stop.compound)));
+        }
+    }
+}
+
+impl StopTally {
+    /// Counts one race's first stop (lap since the root, compound), if any
+    fn add(&mut self, reached_flag: bool, stop: Option<(usize, &Compound)>) {
+        if let Some((lap_idx, _)) = stop {
+            if self.all_by_lap.len() <= lap_idx {
+                self.all_by_lap.resize(lap_idx + 1, 0);
+            }
+            self.all_by_lap[lap_idx] += 1;
+        }
+        if !reached_flag {
+            return;
+        }
+        self.races += 1;
+        let Some((lap_idx, compound)) = stop else {
+            return;
+        };
+        if self.by_lap.len() <= lap_idx {
+            self.by_lap.resize(lap_idx + 1, 0);
+        }
+        self.by_lap[lap_idx] += 1;
+        match self
+            .by_compound
+            .iter_mut()
+            .find(|(known, _)| same_name(known, compound))
+        {
+            Some((_, count)) => *count += 1,
+            None => self.by_compound.push((compound.clone(), 1)),
+        }
+    }
+
+    /// Races, at the flag or not, in which its first stop came at the end of lap `lap_idx` since
+    /// the root
+    fn stops_on(&self, lap_idx: usize) -> u32 {
+        self.all_by_lap.get(lap_idx).copied().unwrap_or(0)
+    }
+
+    /// The stop's laps by the car's own count, its laps at the root being `root_laps`; `None`
+    /// when it stopped in none of the races at the flag
+    fn forecast(&self, root_laps: u32) -> Option<StopForecast> {
+        let stopped: u32 = self.by_lap.iter().sum();
+        if stopped == 0 {
+            return None;
+        }
+        // The lap below which a share `q` of the stops came
+        let lap_at = |q: f64| {
+            let wanted = (q * f64::from(stopped)).ceil().max(1.0) as u32;
+            let mut seen = 0;
+            let lap_idx = self
+                .by_lap
+                .iter()
+                .position(|&count| {
+                    seen += count;
+                    seen >= wanted
+                })
+                .unwrap_or(0);
+            root_laps + lap_idx as u32
+        };
+        let (compound, count) = self.by_compound.iter().fold(
+            None,
+            |best: Option<&(Compound, u32)>, entry| match best {
+                Some(best) if best.1 >= entry.1 => Some(best),
+                _ => Some(entry),
+            },
+        )?;
+        Some(StopForecast {
+            share: f64::from(stopped) / f64::from(self.races.max(1)),
+            lap_p10: lap_at(0.1),
+            lap_median: lap_at(0.5),
+            lap_p90: lap_at(0.9),
+            compound: compound.clone(),
+            compound_share: f64::from(*count) / f64::from(stopped),
+        })
+    }
+}
+
+impl Expected {
+    fn of(rows: &[RaceRow]) -> Self {
+        let pos = spread(rows.iter().map(|row| row.place));
+        let time = spread(
+            rows.iter()
+                .filter(|row| !row.dry)
+                .map(|row| row.total_time_s),
+        );
+        Self {
+            races: rows.len(),
+            pos_mean: pos.0,
+            pos_p10: pos.1,
+            pos_p90: pos.2,
+            laps_mean: mean(rows.iter().map(|row| f64::from(row.laps))),
+            time_s_mean: time.0,
+            time_s_p10: time.1,
+            time_s_p90: time.2,
+            p_dry: p_dry(rows),
+        }
+    }
+}
+
+/// Mean, 10th and 90th percentile; 0 for none
+fn spread(values: impl Iterator<Item = f64>) -> (f64, f64, f64) {
+    let mut values = values.collect::<Vec<_>>();
+    if values.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    let at = |q: f64| values[((values.len() - 1) as f64 * q).round() as usize];
+    (mean(values.iter().copied()), at(0.1), at(0.9))
+}
+
+fn mean(values: impl Iterator<Item = f64>) -> f64 {
+    let (sum, n) = values.fold((0.0, 0), |(sum, n), x| (sum + x, n + 1));
+    if n == 0 { 0.0 } else { sum / n as f64 }
+}
+
+/// The share of races run dry; 0 for none
+fn p_dry(rows: &[RaceRow]) -> f64 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    rows.iter().filter(|row| row.dry).count() as f64 / rows.len() as f64
+}
+
+/// `a`'s paired lead over `b` (positive: `a` does better) over the races `keep` picks by `a`'s
+/// row: the mean of the per-race differences and its standard error, infinite under two races
+fn lead(a: &[RaceRow], b: &[RaceRow], keep: impl Fn(&RaceRow) -> bool) -> LeadDelta {
+    let pairs = a.iter().zip(b).filter(|(x, _)| keep(x));
+    let diffs = pairs
+        .map(|(x, y)| (y.pos - x.pos, y.time_s - x.time_s))
+        .collect::<Vec<_>>();
+    let n = diffs.len() as f64;
+    let stats = |pick: fn(&(f64, f64)) -> f64| {
+        if diffs.is_empty() {
+            return (0.0, f64::INFINITY);
+        }
+        let mean = diffs.iter().map(pick).sum::<f64>() / n;
+        if diffs.len() < 2 {
+            return (mean, f64::INFINITY);
+        }
+        let var = diffs.iter().map(|d| (pick(d) - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        (mean, (var / n).sqrt())
+    };
+    let (pos_mean, pos_se) = stats(|d| d.0);
+    let (time_s_mean, time_s_se) = stats(|d| d.1);
+    LeadDelta {
+        pos_mean,
+        pos_se,
+        time_s_mean,
+        time_s_se,
+    }
+}
+
+/// The run-dry gate between `a` and `b`, when it decides: within the cap beats over it, and two
+/// over it go by the lower chance
+fn gate(a: &[RaceRow], b: &[RaceRow], config: &SearchConfig) -> Option<bool> {
+    let (dry_a, dry_b) = (p_dry(a), p_dry(b));
+    let cap = config.max_run_dry_prob;
+    if (dry_a <= cap) != (dry_b <= cap) {
+        Some(dry_a <= cap)
+    } else if dry_a > cap && dry_a != dry_b {
+        Some(dry_a < dry_b)
+    } else {
+        None
+    }
+}
+
+/// Paired positions differ beyond the noise
+fn positions_differ(lead: &LeadDelta, config: &SearchConfig) -> bool {
+    lead.pos_mean.abs() > (config.pos_tie_z * lead.pos_se).max(MIN_POS_DIFF)
+}
+
+/// `a` ranks above `b` (2.2.6): the run-dry gate, then paired class position, then paired race
+/// time when the positions tie within the noise
+fn beats(a: &[RaceRow], b: &[RaceRow], config: &SearchConfig) -> bool {
+    if let Some(a_wins) = gate(a, b, config) {
+        return a_wins;
+    }
+    let lead = lead(a, b, |_| true);
+    if positions_differ(&lead, config) {
+        lead.pos_mean > 0.0
+    } else {
+        lead.time_s_mean > 0.0
+    }
+}
+
+/// The simplicity guard: conditional move `c` may rank above unconditional `u` only when it does
+/// meaningfully better: the run-dry gate, a position gain beyond the noise, or a time gain of
+/// more than the config's margin and a standard error with positions tied
+fn clearly_beats(c: &[RaceRow], u: &[RaceRow], config: &SearchConfig) -> bool {
+    if let Some(c_wins) = gate(c, u, config) {
+        return c_wins;
+    }
+    let lead = lead(c, u, |_| true);
+    if positions_differ(&lead, config) {
+        lead.pos_mean > 0.0
+    } else {
+        lead.time_s_mean > config.conditional_min_time_s.max(lead.time_s_se)
+    }
+}
+
+/// The moves' indices, best first. Each place goes to the winner of a knockout over the moves
+/// left, in move order: each challenges the one standing and takes its place if it [`beats`] it.
+/// That's the move no other beats when the comparison is transitive; in a cycle the pick depends
+/// on move order. Then the simplicity guard: a conditional move above staying out or the best
+/// `box now` drops to just below the lower of them unless it clearly beats both and its target
+/// stopped on its root lap (`target_shares`, by move) in [`MIN_SPLIT_SHARE`] to
+/// `1 − MIN_SPLIT_SHARE` of its races
+fn rank(
+    moves: &[Move],
+    rows: &[&[RaceRow]],
+    target_shares: &[Option<f64>],
+    config: &SearchConfig,
+) -> Vec<usize> {
+    let mut left = (0..moves.len()).collect::<Vec<_>>();
+    let mut order = Vec::with_capacity(moves.len());
+    while !left.is_empty() {
+        let mut best = 0;
+        for k in 1..left.len() {
+            if beats(rows[left[k]], rows[left[best]], config) {
+                best = k;
+            }
+        }
+        order.push(left.remove(best));
+    }
+
+    let first = |f: fn(&Move) -> bool| order.iter().copied().find(|&m| f(&moves[m]));
+    let anchors = [
+        first(|m| *m == Move::StayOut),
+        first(|m| matches!(m, Move::BoxNow(_))),
+    ];
+    let anchors = anchors.into_iter().flatten().collect::<Vec<_>>();
+    let Some(last_anchor) = order.iter().rposition(|m| anchors.contains(m)) else {
+        return order;
+    };
+    let conditional = |m: usize| matches!(moves[m], Move::BoxOpposite { .. } | Move::Mirror { .. });
+    let (mut ranked, mut held) = (Vec::with_capacity(order.len()), Vec::new());
+    for (at, &m) in order.iter().enumerate() {
+        let splits = target_shares[m]
+            .is_none_or(|share| (MIN_SPLIT_SHARE..=1.0 - MIN_SPLIT_SHARE).contains(&share));
+        if at < last_anchor
+            && conditional(m)
+            && !(splits
+                && anchors
+                    .iter()
+                    .all(|&u| clearly_beats(rows[m], rows[u], config)))
+        {
+            held.push(m);
+            continue;
+        }
+        ranked.push(m);
+        if at == last_anchor {
+            ranked.append(&mut held);
+        }
+    }
+    ranked
+}
+
+/// Each outcome's race time (s) at the race's common lap: the most crossings of the line every
+/// outcome that didn't run dry made (every outcome's, when all ran dry). So two moves that
+/// finish a lap apart in a timed race are timed over the same distance. One that ran dry counts
+/// [`DRY_PENALTY_S`] behind the slowest that didn't there, or behind its own time there if later
+fn common_lap_times(outcomes: &[RaceOutcome]) -> Vec<f64> {
+    let crossings = |o: &RaceOutcome| o.our_crossings_s.len();
+    let finished = outcomes.iter().filter(|o| !o.ran_dry);
+    let common = (finished.clone().map(crossings).min())
+        .or_else(|| outcomes.iter().map(crossings).min())
+        .unwrap_or(0);
+    let at = |o: &RaceOutcome| {
+        common
+            .checked_sub(1)
+            .and_then(|k| o.our_crossings_s.get(k))
+            .copied()
+    };
+    let slowest = finished.filter_map(at).fold(f64::NEG_INFINITY, f64::max);
+    outcomes
+        .iter()
+        .map(|o| {
+            let own = at(o).unwrap_or(f64::NEG_INFINITY);
+            let time = if o.ran_dry {
+                own.max(slowest) + DRY_PENALTY_S
+            } else {
+                own
+            };
+            // Without a car of ours there's no crossing to time
+            if time.is_finite() { time } else { 0.0 }
+        })
+        .collect()
+}
+
+/// The same call for `held_for`: the same kind of move, target, compound, tyres and repair,
+/// whatever the fuel, as a short fill shrinks or a full tank becomes one to the flag
+fn same_call(a: &Move, b: &Move) -> bool {
+    let same = |a: &PitServiceChoice, b: &PitServiceChoice| {
+        same_name(&a.compound, &b.compound)
+            && a.change_tyres == b.change_tyres
+            && a.repair_bodywork == b.repair_bodywork
+    };
+    match (a, b) {
+        (Move::StayOut, Move::StayOut) => true,
+        (Move::BoxNow(a), Move::BoxNow(b)) => same(a, b),
+        (
+            Move::BoxOpposite {
+                target_vehicle_id: x,
+                service: a,
+            },
+            Move::BoxOpposite {
+                target_vehicle_id: y,
+                service: b,
+            },
+        )
+        | (
+            Move::Mirror {
+                target_vehicle_id: x,
+                service: a,
+            },
+            Move::Mirror {
+                target_vehicle_id: y,
+                service: b,
+            },
+        ) => x == y && same(a, b),
+        _ => false,
+    }
+}
+
+/// Seconds from forecast time `t` to the forecast's next change between rain and dry, where two
+/// points' stretches meet
+fn forecast_change_s(forecast: &Forecast, t: f64) -> Option<f64> {
+    let rainy = |chance: f64| chance >= RAINY_CHANCE;
+    forecast.points.windows(2).find_map(|pair| {
+        let at = (pair[0].fraction + pair[1].fraction) / 2.0 * forecast.length_s;
+        let changes = rainy(pair[0].rain_chance) != rainy(pair[1].rain_chance);
+        (changes && at > t).then_some(at - t)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engineer::{
+        strategy::{
+            calibration::{CarAhead, LapPool, LapRow},
+            priors::StopModelParams,
+            simulator::{
+                CarSimState, RaceLength,
+                tests::{
+                    US, calibration, calibration_from, dry, dry_forecast, medium, new_set,
+                    pool_lap, race, rain_forecast, rival, us, wet,
+                },
+            },
+        },
+        weather::{ForecastPoint, test_model::fitted},
+    };
+
+    fn session(root: RaceState, cal: FittedCalibration, forecast: Forecast) -> SearchSession {
+        session_on(root, cal, forecast, vec![medium(), wet()])
+    }
+
+    fn session_on(
+        root: RaceState,
+        cal: FittedCalibration,
+        forecast: Forecast,
+        mountable: Vec<Compound>,
+    ) -> SearchSession {
+        SearchSession::new(
+            root,
+            Arc::new(cal),
+            Arc::new(fitted()),
+            forecast,
+            mountable,
+            None,
+            SearchConfig::default(),
+        )
+    }
+
+    /// A race's row for the ranking: class position `pos` (penalised when `dry`), and `time_s`
+    fn row(pos: f64, time_s: f64, dry: bool) -> RaceRow {
+        RaceRow {
+            pos: if dry {
+                6.0 + DNF_PENALTY_PLACES as f64
+            } else {
+                pos
+            },
+            time_s,
+            dry,
+            place: if dry { 6.0 } else { pos },
+            total_time_s: time_s,
+            ..RaceRow::default()
+        }
+    }
+
+    /// Paired race noise, the same for every move on race `i`
+    fn noise(i: usize) -> f64 {
+        ((i * 7919) % 101) as f64 / 10.0
+    }
+
+    #[test]
+    fn run_dry_safety_gate_rejects_40pct_gamble_on_six_car_grid() {
+        let config = SearchConfig::default();
+        let short_fill = Move::BoxNow(PitServiceChoice {
+            fuel: FuelTarget::ShortFillLaps(3.0),
+            ..new_set(medium())
+        });
+        let moves = [short_fill, Move::StayOut];
+        // 6-car class: the gamble runs dry in 40% of races and is P2 otherwise (raw E[pos] 3.6);
+        // the safe move never runs dry and is P4 (E[pos] 4.0)
+        let gamble = (0..500)
+            .map(|i| row(2.0, 3000.0 + noise(i), i % 5 < 2))
+            .collect::<Vec<_>>();
+        let safe = (0..500)
+            .map(|i| row(4.0, 3010.0 + noise(i), false))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rank(&moves, &[&gamble, &safe], &[None, None], &config),
+            [1, 0]
+        );
+        let risky = Expected::of(&gamble);
+        assert!(risky.p_dry > 0.30 && (risky.pos_mean - 3.6).abs() < 1e-9);
+
+        // Under the cap the gamble's places count (1 dry race in 125, 0.8%)...
+        let rare = (0..500)
+            .map(|i| row(2.0, 3000.0 + noise(i), i % 125 == 0))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rank(&moves, &[&rare, &safe], &[None, None], &config),
+            [0, 1]
+        );
+        // ...and with every move over it, the lower chance leads
+        let less = (0..500)
+            .map(|i| row(5.0, 3000.0 + noise(i), i % 5 == 0))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rank(&moves, &[&gamble, &less], &[None, None], &config),
+            [1, 0]
+        );
+    }
+
+    #[test]
+    fn clean_air_tied_positions_fall_back_to_race_time_and_report_both_units() {
+        let config = SearchConfig::default();
+        let moves = [Move::StayOut, Move::BoxNow(new_set(medium()))];
+        // Both P3 in every race; the stop is 4.2 s faster, give or take 0.3 s a race
+        let stay = (0..400)
+            .map(|i| row(3.0, 3000.0 + noise(i), false))
+            .collect::<Vec<_>>();
+        let boxed = (0..400)
+            .map(|i| {
+                row(
+                    3.0,
+                    3000.0 + noise(i) - 4.2 + 0.3 * (i % 3) as f64 - 0.3,
+                    false,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rank(&moves, &[&stay, &boxed], &[None, None], &config),
+            [1, 0]
+        );
+        let lead = lead(&boxed, &stay, |_| true);
+        assert_eq!((lead.pos_mean, lead.pos_se), (0.0, 0.0));
+        assert!(lead.time_s_mean > 3.5 && lead.time_s_mean < 4.5, "{lead:?}");
+        assert!(lead.time_s_se < 0.05, "{lead:?}");
+
+        // A place gained beyond the noise outranks 10 s lost
+        let place = (0..400)
+            .map(|i| row(if i % 3 == 0 { 2.0 } else { 3.0 }, 3010.0 + noise(i), false))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rank(&moves, &[&place, &boxed], &[None, None], &config),
+            [0, 1]
+        );
+        // One race in 400 isn't beyond it
+        let fluke = (0..400)
+            .map(|i| row(if i == 0 { 2.0 } else { 3.0 }, 3010.0 + noise(i), false))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rank(&moves, &[&fluke, &boxed], &[None, None], &config),
+            [1, 0]
+        );
+    }
+
+    /// The car ahead in [`blocked_session`]
+    const SLOW: i64 = 50;
+
+    /// We run 0.8 s behind car [`SLOW`] on a track where passing hardly ever works, it about 1.5 s
+    /// a lap slower, on lap 10 of `total`. Fuel for 8 laps: we stop whatever we do. It has as
+    /// much, so a stop of its takes as long as ours, and stops at the end of each lap with
+    /// `stop_chance` until it must
+    fn blocked_session(stop_chance: f64, total: u32) -> SearchSession {
+        // Laps of ours and the slow car's pin each one's pace in every parameter draw
+        let mut pool = LapPool::new();
+        for lap in 1..=60 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                fuel_used_l: Some(2.5),
+                ..pool_lap(US, lap, 92.5, None)
+            });
+            pool.push_lap(pool_lap(SLOW, lap, 94.0, None));
+            let ahead = CarAhead {
+                vehicle_id: SLOW,
+                gap_s: 0.5,
+                passed: false,
+            };
+            pool.push_lap(pool_lap(51, lap, 92.5, Some(ahead)));
+        }
+        let cal = calibration_from(&pool, 1.0, &[medium(), wet()]);
+        let ours = CarSimState {
+            fuel: fuel_for_laps(8, 2.5),
+            race_time_s: 1000.0,
+            ..us(medium())
+        };
+        let slow = CarSimState {
+            vehicle_id: SLOW,
+            is_us: false,
+            wear_left_pct: None,
+            race_time_s: 999.2,
+            ..ours.clone()
+        };
+        let at = |draw: usize, car: &CarSimState| {
+            let lap = LapConditions {
+                compound: &car.compound,
+                wetness: 0.0,
+                tyre_age: car.tyre_age_laps,
+                load: car.fuel,
+                lapped: false,
+                track_c: 25.0,
+            };
+            cal.lap_time_s(draw, car.vehicle_id, &lap)
+        };
+        let slower_s = (0..DRAWS).map(|draw| at(draw, &slow) - at(draw, &ours));
+        let slower_s = slower_s.collect::<Vec<_>>();
+        assert!(
+            slower_s.iter().all(|s| (1.0..2.5).contains(s)),
+            "{slower_s:?}"
+        );
+        let root = race(RaceLength::Laps { total }, dry(), vec![ours, slow]);
+        let mut session = session(root, cal, dry_forecast());
+        session.stop_model = Box::leak(Box::new(StopModelPrior {
+            mean: StopModelParams {
+                lambda: 0.0,
+                phi: 0.0,
+                kappa: 0.0,
+                delta: 0.0,
+                bias: (stop_chance / (1.0 - stop_chance)).ln(),
+                use_fuel_only_timing: false,
+            },
+            sd: [0.0; 5],
+        }));
+        session
+    }
+
+    #[test]
+    fn box_opposite_promotes_when_rival_ahead_splits_50_50_and_suppresses_at_2pct() {
+        let conditional = |m: &Move| matches!(m, Move::BoxOpposite { .. } | Move::Mirror { .. });
+        // A car that hardly ever stops keeps the plain moves ahead, over a long race too. At 7%
+        // (under `MIN_SPLIT_SHARE`) the rare shared stop costs enough to clear the margin on its
+        // own, so it's the target's stop share that keeps them ahead
+        for (stop_chance, total, promoted) in [
+            (0.5, 24, true),
+            (0.02, 24, false),
+            (0.02, 40, false),
+            (0.07, 24, false),
+        ] {
+            let mut session = blocked_session(stop_chance, total);
+            let moves = session.moves().to_vec();
+            assert_eq!(moves.len(), 10, "{moves:?}");
+            assert_eq!(moves.iter().filter(|m| conditional(m)).count(), 6);
+            session.run_batch(256);
+            let modelled = session.actual_rival_stop_probability(SLOW, 10).unwrap();
+            assert!((modelled - stop_chance).abs() < 0.1, "{modelled}");
+            // A lap on, it's the chance of the races that hadn't stopped it yet: the same
+            let next = session.actual_rival_stop_probability(SLOW, 11).unwrap();
+            assert!((next - stop_chance).abs() < 0.15, "{next}");
+            assert_eq!(session.actual_rival_stop_probability(SLOW, 9), None);
+            let snap = session.snapshot(WakeEvent::LapFinished, 0.0);
+            let leader = &snap.plans[0];
+            assert_eq!(leader.held_for, 1);
+            let rows = session.rows();
+            let at = |m: &Move| moves.iter().position(|x| x == m).unwrap();
+            let summary = |m: &Move| {
+                let lead = |other: &Move| lead(rows[at(m)], rows[at(other)], |_| true);
+                let others = moves.iter().map(|o| (o, lead(o).time_s_mean));
+                format!("{m:?}: {:?}", others.collect::<Vec<_>>())
+            };
+            if promoted {
+                // 1) Box when the car ahead stays out, stay out when it stops: clear air either way
+                let Move::BoxOpposite {
+                    target_vehicle_id: SLOW,
+                    service,
+                } = &leader.r#move
+                else {
+                    panic!("{}", summary(&leader.r#move));
+                };
+                assert!(!service.compound.wet);
+                for u in [Move::StayOut, Move::BoxNow(service.clone())] {
+                    let gain = lead(rows[at(&leader.r#move)], rows[at(&u)], |_| true);
+                    assert!(
+                        gain.time_s_mean > 0.5 && gain.time_s_mean > gain.time_s_se,
+                        "{u:?}: {gain:?}"
+                    );
+                }
+                // Its lead hinges on that car's stop
+                assert!(
+                    leader
+                        .hinges_on
+                        .iter()
+                        .any(|h| h.trigger == Trigger::RivalAheadStops { vehicle_id: SLOW }),
+                    "{:?}",
+                    leader.hinges_on
+                );
+            } else {
+                // 2) The car ahead hardly ever stops now: the plain moves lead
+                assert!(modelled < MIN_SPLIT_SHARE);
+                assert!(!conditional(&leader.r#move), "{}", summary(&leader.r#move));
+                if stop_chance > 0.05 {
+                    let config = SearchConfig::default();
+                    let kept = PitServiceChoice {
+                        change_tyres: false,
+                        ..new_set(medium())
+                    };
+                    let opposite = Move::BoxOpposite {
+                        target_vehicle_id: SLOW,
+                        service: kept.clone(),
+                    };
+                    let c = rows[at(&opposite)];
+                    for u in [Move::StayOut, Move::BoxNow(kept)] {
+                        let margin = clearly_beats(c, rows[at(&u)], &config);
+                        assert!(margin, "{}", summary(&opposite));
+                    }
+                }
+            }
+            // Staying out and the best box now are always published
+            assert!(snap.plans.iter().any(|p| p.r#move == Move::StayOut));
+            assert!(
+                snap.plans
+                    .iter()
+                    .any(|p| matches!(p.r#move, Move::BoxNow(_)))
+            );
+        }
+
+        // The guard on its own: a conditional move a hair ahead of both plain ones drops below
+        // them, one well ahead stays
+        let config = SearchConfig::default();
+        let service = new_set(medium());
+        let moves = [
+            Move::StayOut,
+            Move::BoxNow(service.clone()),
+            Move::BoxOpposite {
+                target_vehicle_id: 2,
+                service,
+            },
+        ];
+        let at = |gain: f64| {
+            (0..300)
+                .map(|i| row(3.0, 3000.0 + noise(i) - gain, false))
+                .collect::<Vec<_>>()
+        };
+        let (stay, boxed) = (at(0.0), at(0.1));
+        let split = [None, None, Some(0.5)];
+        assert_eq!(
+            rank(&moves, &[&stay, &boxed, &at(0.3)], &split, &config),
+            [1, 0, 2]
+        );
+        assert_eq!(
+            rank(&moves, &[&stay, &boxed, &at(1.0)], &split, &config),
+            [2, 1, 0]
+        );
+        // Nor one well ahead whose target hardly ever stops (or always does)
+        for share in [0.05, 0.95] {
+            let shares = [None, None, Some(share)];
+            let order = rank(&moves, &[&stay, &boxed, &at(1.0)], &shares, &config);
+            assert_eq!(order, [1, 0, 2]);
+        }
+
+        // 3) A car behind us is no target until its stop is requested, and then only within a
+        // pit loss; nor is the car ahead beyond the reaction gap
+        let cal = calibration(1.0);
+        let lane_loss_s = cal.pit_costs.lane_loss_s;
+        let ours = CarSimState {
+            race_time_s: 1000.0,
+            ..us(medium())
+        };
+        let car = |id: i64, race_time_s: f64, pit_requested: bool| CarSimState {
+            vehicle_id: id,
+            race_time_s,
+            pit_requested,
+            ..rival(medium())
+        };
+        let targets = |cars: Vec<CarSimState>| {
+            let mut all = vec![ours.clone()];
+            all.extend(cars);
+            let root = race(RaceLength::Laps { total: 30 }, dry(), all);
+            let session = session(root, calibration(1.0), dry_forecast());
+            let mut ids = session
+                .moves()
+                .iter()
+                .filter_map(|m| match m {
+                    Move::BoxOpposite {
+                        target_vehicle_id, ..
+                    }
+                    | Move::Mirror {
+                        target_vehicle_id, ..
+                    } => Some(*target_vehicle_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            ids.dedup();
+            ids
+        };
+        assert!(targets(vec![car(3, 1001.0, false)]).is_empty());
+        assert_eq!(targets(vec![car(3, 1001.0, true)]), [3]);
+        assert!(targets(vec![car(3, 1000.0 + lane_loss_s + 5.0, true)]).is_empty());
+        assert!(targets(vec![car(2, 1000.0 - 6.0, false)]).is_empty());
+        assert_eq!(
+            targets(vec![car(2, 999.0, false), car(3, 1001.0, true)]),
+            [2, 3]
+        );
+    }
+
+    /// Us alone with fuel for `fuel_laps`, `laps_left` to the flag after this lap
+    fn alone(fuel_laps: usize, laps_left: u32) -> RaceState {
+        let ours = CarSimState {
+            fuel: fuel_for_laps(fuel_laps, 2.5),
+            race_time_s: 1000.0,
+            ..us(medium())
+        };
+        let total = ours.laps + laps_left;
+        race(RaceLength::Laps { total }, dry(), vec![ours])
+    }
+
+    fn fuels(moves: &[Move]) -> Vec<FuelTarget> {
+        let mut fuels = Vec::new();
+        for m in moves {
+            if let Move::BoxNow(service) = m
+                && !fuels.contains(&service.fuel)
+            {
+                fuels.push(service.fuel.clone());
+            }
+        }
+        fuels
+    }
+
+    #[test]
+    fn short_fill_root_moves_appear_only_when_two_plus_stops_remain_and_tire_flat_disqualifies_stay_out()
+     {
+        // 1) One stop to go: a fill to the flag, or full when the tank won't hold it
+        let one = session(alone(20, 25), calibration(1.0), dry_forecast());
+        assert_eq!(fuels(one.moves()), [FuelTarget::ToFlag]);
+        let one = session(alone(20, 40), calibration(1.0), dry_forecast());
+        assert_eq!(fuels(one.moves()), [FuelTarget::Full]);
+        // With fuel to the flag, keeping the set stops for nothing
+        let none = session(alone(30, 25), calibration(1.0), dry_forecast());
+        assert_eq!(none.moves().len(), 3, "{:?}", none.moves());
+
+        // 2) Three stops to go: full, half a tank, and to the forecast's rain at 2700 s
+        let mut rain_at_half = dry_forecast();
+        for point in &mut rain_at_half.points[2..] {
+            *point = ForecastPoint {
+                rain_chance: 1.0,
+                sky: 10,
+                ..point.clone()
+            };
+        }
+        let three = session(alone(5, 70), calibration(1.0), rain_at_half.clone());
+        let fills = fuels(three.moves());
+        let half = (laps_of(75.0, 2.5) / 2) as f64;
+        assert_eq!(
+            fills[..2],
+            [FuelTarget::Full, FuelTarget::ShortFillLaps(half)]
+        );
+        let FuelTarget::ShortFillLaps(to_rain) = fills[2] else {
+            panic!("{fills:?}");
+        };
+        let laps = (2700.0 - 600.0) / three.ref_lap_s;
+        assert_eq!(to_rain, laps.ceil(), "{fills:?}");
+        // Four compounds and a car ahead: still about 20 moves
+        let mut cars = alone(5, 70).cars;
+        cars.push(CarSimState {
+            vehicle_id: 2,
+            race_time_s: 998.0,
+            ..rival(medium())
+        });
+        let root = race(RaceLength::Laps { total: 80 }, dry(), cars);
+        let compounds = ["Soft", "Medium", "Hard", "Wet"].map(Compound::from_name);
+        let many = session_on(root, calibration(1.0), rain_at_half, compounds.to_vec());
+        assert_eq!(many.moves().len(), 1 + 5 * 3 + 6, "{:?}", many.moves());
+
+        // 3) A flat: no staying out, nor keeping the set, nor a move that may stay out
+        let mut flat = alone(10, 12);
+        flat.cars[0].tire_flat = true;
+        let mut flat = session(flat, calibration(1.0), dry_forecast());
+        assert!(
+            flat.moves()
+                .iter()
+                .all(|m| matches!(m, Move::BoxNow(service) if service.change_tyres)),
+            "{:?}",
+            flat.moves()
+        );
+        flat.run_batch(8);
+        let snap = flat.snapshot(WakeEvent::Damage, 12.5);
+        assert_eq!((snap.races_simulated, snap.at_s), (8, 12.5));
+        assert!(!snap.plans.is_empty());
+        assert!(snap.plans.iter().all(|p| p.r#move != Move::StayOut));
+        // Without one, staying out leads a race it has the fuel to finish, the best box now
+        // still published
+        let mut fine = session(alone(30, 12), calibration(1.0), dry_forecast());
+        fine.run_batch(8);
+        let snap = fine.snapshot(WakeEvent::LapFinished, 0.0);
+        assert_eq!(snap.plans[0].r#move, Move::StayOut);
+        assert!(
+            snap.plans
+                .iter()
+                .any(|p| matches!(p.r#move, Move::BoxNow(_)))
+        );
+    }
+
+    #[test]
+    fn custom_plan_scores_against_exact_current_batch_seeds() {
+        // Rain on the way, two rivals close by with a few laps of fuel
+        let mut cars = vec![us(medium())];
+        for (id, gap) in [(2, -2.0), (3, 3.0)] {
+            cars.push(CarSimState {
+                vehicle_id: id,
+                fuel: fuel_for_laps(4, 2.5),
+                race_time_s: 1200.0 + gap,
+                ..rival(medium())
+            });
+        }
+        let root = race(RaceLength::Laps { total: 22 }, dry(), cars);
+        let mut session = session(root, calibration(1.0), rain_forecast());
+        session.run_batch(12);
+        session.run_batch(12);
+        assert_eq!(session.races_done(), 24);
+
+        // Stay out 2 laps, then box for Wets
+        let wets = new_set(wet());
+        let later = CustomPlan::StopOnLap {
+            lap: session.our_laps + 2,
+            service: wets.clone(),
+        };
+        let scored = session.score_custom_plan(&later);
+        assert_eq!(scored, session.score_custom_plan(&later));
+        assert_eq!(scored.expected.races, 24);
+        let (leader, delta) = scored.vs_leader.clone().unwrap();
+        assert!(delta.time_s_mean.is_finite() && delta.time_s_se.is_finite());
+        // The leading move replays its own races exactly...
+        let replay = session.score_custom_plan(&CustomPlan::Move(leader.clone()));
+        let (_, same) = replay.vs_leader.unwrap();
+        assert_eq!((same.pos_mean, same.pos_se), (0.0, 0.0));
+        assert_eq!((same.time_s_mean, same.time_s_se), (0.0, 0.0));
+        // ...and boxing on this lap is the `box now` move's races
+        let now = session.score_custom_plan(&CustomPlan::StopOnLap {
+            lap: session.our_laps,
+            service: wets.clone(),
+        });
+        let m = session
+            .moves()
+            .iter()
+            .position(|m| *m == Move::BoxNow(wets.clone()))
+            .unwrap();
+        assert_eq!(now.expected, Expected::of(&session.records[m].rows));
+
+        // Every rival's next stop under the leading move is published
+        let snap = session.snapshot(WakeEvent::LapFinished, 0.0);
+        assert_eq!(snap.plans[0].r#move, leader);
+        let ids = snap.rivals.iter().map(|r| r.vehicle_id).collect::<Vec<_>>();
+        assert_eq!(ids, [2, 3]);
+        for rival in &snap.rivals {
+            let stop = rival.next_stop.as_ref().unwrap();
+            assert!(stop.lap_p10 <= stop.lap_median && stop.lap_median <= stop.lap_p90);
+            assert!(stop.lap_median >= 10 && stop.lap_median <= 14, "{stop:?}");
+        }
+
+        // A query replays at most the config's cap of races, the first ones, the leader
+        // alongside on the same races
+        session.config.max_query_races = 8;
+        let capped = session.score_custom_plan(&later);
+        assert_eq!(capped.expected.races, 8);
+        let replay = session.score_custom_plan(&CustomPlan::Move(leader.clone()));
+        assert_eq!(replay.expected.races, 8);
+        let (_, same) = replay.vs_leader.unwrap();
+        assert_eq!((same.pos_mean, same.time_s_mean), (0.0, 0.0));
+        let first = Expected::of(&session.records[m].rows[..8]);
+        let now = session.score_custom_plan(&CustomPlan::StopOnLap {
+            lap: session.our_laps,
+            service: wets,
+        });
+        assert_eq!(now.expected, first);
+    }
+
+    /// Our outcome crossing the line at `crossings_s`, the first the root lap's end
+    fn outcome(crossings_s: &[f64], ran_dry: bool) -> RaceOutcome {
+        RaceOutcome {
+            class_position: 1,
+            class_size: 2,
+            laps_completed: crossings_s.len() as u32,
+            total_time_s: *crossings_s.last().unwrap(),
+            our_crossings_s: crossings_s.to_vec(),
+            ran_dry,
+            reached_flag: !ran_dry,
+            rival_first_stops: Vec::new(),
+            our_later_stops: Vec::new(),
+            rain_reached_level2_by_lap: None,
+            rival_ahead_pitted_lap1: false,
+        }
+    }
+
+    #[test]
+    fn moves_are_timed_at_their_common_lap_whatever_the_reference_lap() {
+        // Review: in a timed race A crosses the line 0.6 s before B and so runs a lap more; B
+        // finishes a lap fewer. Crediting each lap a reference lap made B win whenever our real
+        // lap ran 0.6 s or more over it (a reference taken on a wet lap of a drying track, say)
+        let a = outcome(&[1000.0, 1100.0, 1199.7, 1299.0], false);
+        let b = outcome(&[1000.0, 1100.0, 1200.3], false);
+        // One that runs dry counts the penalty behind the slowest that didn't, short of the
+        // common lap or fast up to it
+        let short = outcome(&[1000.0, 1095.0], true);
+        let fast = outcome(&[1000.0, 1090.0, 1180.0], true);
+        let times = common_lap_times(&[a, b, short, fast]);
+        assert_eq!(times[..2], [1199.7, 1200.3]);
+        assert_eq!(times[2..], [1200.3 + DRY_PENALTY_S, 1200.3 + DRY_PENALTY_S]);
+        // Every one dry: each at the common lap, the penalty on all
+        let times = common_lap_times(&[
+            outcome(&[1000.0, 1100.0, 1210.0], true),
+            outcome(&[1000.0, 1105.0], true),
+        ]);
+        assert_eq!(times, [1100.0 + DRY_PENALTY_S, 1105.0 + DRY_PENALTY_S]);
+
+        let config = SearchConfig::default();
+        let moves = [Move::StayOut, Move::BoxNow(new_set(medium()))];
+        let rows = |time_s: f64| {
+            (0..100)
+                .map(|i| row(3.0, time_s + noise(i), false))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = (rows(1199.7), rows(1200.3));
+        assert_eq!(rank(&moves, &[&b, &a], &[None, None], &config), [1, 0]);
+    }
+
+    #[test]
+    fn an_owed_compound_change_is_never_dodged_at_the_root() {
+        // Review: with the change owed and a lap to go, staying out led and finished without it,
+        // and a new set of the same compound was offered as the change
+        let mut last = alone(30, 1);
+        last.cars[0].must_change_compound = true;
+        let last = session(last, calibration(1.0), dry_forecast());
+        assert_eq!(
+            last.moves(),
+            [Move::BoxNow(PitServiceChoice {
+                fuel: FuelTarget::ToFlag,
+                ..new_set(wet())
+            })]
+        );
+        // With laps to go, staying out (and the moves that may) stay legal, but neither keeping
+        // the set nor a new one of the same compound counts as the change
+        let mut ahead = alone(10, 20).cars;
+        ahead[0].must_change_compound = true;
+        ahead.push(CarSimState {
+            vehicle_id: 2,
+            race_time_s: 998.0,
+            ..rival(medium())
+        });
+        let early = session(
+            race(RaceLength::Laps { total: 30 }, dry(), ahead),
+            calibration(1.0),
+            dry_forecast(),
+        );
+        assert!(early.moves().contains(&Move::StayOut));
+        let services = early.moves().iter().filter_map(|m| match m {
+            Move::BoxNow(service)
+            | Move::BoxOpposite { service, .. }
+            | Move::Mirror { service, .. } => Some(service),
+            Move::StayOut => None,
+        });
+        let services = services.collect::<Vec<_>>();
+        assert!(!services.is_empty());
+        assert!(
+            services
+                .iter()
+                .all(|s| s.change_tyres && s.compound == wet()),
+            "{services:?}"
+        );
+        // Not owed when the only other compound can't be fitted
+        let mut stuck = alone(30, 1);
+        stuck.cars[0].must_change_compound = true;
+        let stuck = session_on(stuck, calibration(1.0), dry_forecast(), vec![medium()]);
+        assert!(stuck.moves().contains(&Move::StayOut));
+    }
+
+    #[test]
+    fn held_for_follows_the_call_not_its_fuel() {
+        let call = |fuel: FuelTarget| {
+            Move::BoxNow(PitServiceChoice {
+                fuel,
+                ..new_set(medium())
+            })
+        };
+        assert!(same_call(
+            &call(FuelTarget::Full),
+            &call(FuelTarget::ToFlag)
+        ));
+        assert!(same_call(
+            &call(FuelTarget::ShortFillLaps(9.0)),
+            &call(FuelTarget::ShortFillLaps(8.0))
+        ));
+        assert!(!same_call(
+            &call(FuelTarget::Full),
+            &Move::BoxNow(new_set(wet()))
+        ));
+        let kept = PitServiceChoice {
+            change_tyres: false,
+            ..new_set(medium())
+        };
+        assert!(!same_call(&call(FuelTarget::ToFlag), &Move::BoxNow(kept)));
+        let opposite = |target_vehicle_id: i64, fuel: FuelTarget| Move::BoxOpposite {
+            target_vehicle_id,
+            service: PitServiceChoice {
+                fuel,
+                ..new_set(medium())
+            },
+        };
+        assert!(same_call(
+            &opposite(2, FuelTarget::Full),
+            &opposite(2, FuelTarget::ToFlag)
+        ));
+        assert!(!same_call(
+            &opposite(2, FuelTarget::Full),
+            &opposite(3, FuelTarget::Full)
+        ));
+        assert!(!same_call(
+            &opposite(2, FuelTarget::Full),
+            &call(FuelTarget::Full)
+        ));
+
+        // A session led by the call the last root led with carries its count on
+        let mut fine = alone(30, 12);
+        fine.cars[0].fuel = fuel_for_laps(30, 2.5);
+        let mut fine = SearchSession::new(
+            fine,
+            Arc::new(calibration(1.0)),
+            Arc::new(fitted()),
+            dry_forecast(),
+            vec![medium(), wet()],
+            Some((Move::StayOut, 4)),
+            SearchConfig::default(),
+        );
+        fine.run_batch(8);
+        let snap = fine.snapshot(WakeEvent::LapFinished, 0.0);
+        assert_eq!(
+            (&snap.plans[0].r#move, snap.plans[0].held_for),
+            (&Move::StayOut, 5)
+        );
+    }
+}

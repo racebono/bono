@@ -1,0 +1,4263 @@
+//! Stage 1 (`ENGINEER_V2_STRATEGY.md`, 1.1 to 1.3): one pool of every car's laps and stops, this
+//! weekend's and Bono Cloud's, what a stop costs, each class rival's hidden state (its fuel or
+//! energy, its burn, and whether its last stop changed tyres), and the fits the simulator runs
+//! on: lap time, fuel or energy use, our tyre wear and the passing chance.
+//!
+//! An energy car's energy is read: LMU sends rivals' virtual energy online. A fuel car's fuel
+//! isn't (it's stuck at half the tank), so it's inferred from its stops on a small grid over its
+//! burn and its fuel where that was last unknown (see [`hidden_fuel`]): no particle filter, as the
+//! hidden part is one number per stop.
+//!
+//! The lap-time fit is one robust ridge regression on log lap time, centred on the shipped priors
+//! (see [`Layout`] and [`fit_ridge`]). Each simulated race picks one of its [`DRAWS`] posterior
+//! draws, so how fast Wets really are stays the same for every car and lap of that race.
+//!
+//! Plain Rust over the rows passed in; the derived thread feeds them.
+
+use super::{
+    Compound,
+    math::{
+        Cholesky, KeyedRng, RngPurpose, cholesky_decompose, cholesky_sample_draws, cholesky_solve,
+        huber_weight, sigmoid,
+    },
+    priors::{ShippedPriors, WetnessPriorCurve},
+};
+use crate::engineer::weather::{STEPS, history::step_of, scenario::normal};
+use rand::RngExt;
+use std::collections::BTreeMap;
+
+/// A fuel car's grid: burns across its prior's ±`BURN_SPAN_SD`, never under `MIN_BURN_SHARE`
+/// of its mean, by fuels from empty to full. 41 × 26 points, times 2 for each ambiguous stop
+const BURN_STEPS: usize = 41;
+const BURN_SPAN_SD: f64 = 4.0;
+const MIN_BURN_SHARE: f64 = 0.1;
+const FUEL_STEPS: usize = 26;
+/// The stops replayed in full, so the grid's tyre cases stay at most 2⁴
+const MAX_FOLLOWED_STOPS: usize = 4;
+/// How softly "didn't run dry" cuts off, in laps of fuel: a stint's laps don't burn exactly its
+/// average
+const DRY_SOFTNESS_LAPS: f64 = 0.25;
+/// A rival's burn spread around ours, relative: "a few percent" in the same car, wider in another
+/// car of the class
+const SAME_CAR_BURN_SD: f64 = 0.04;
+const OTHER_CAR_BURN_SD: f64 = 0.12;
+/// Without a use of ours: a tank lasting this many laps, with this relative spread. Guesses
+const GUESSED_LAPS_PER_TANK: f64 = 25.0;
+const GUESSED_BURN_SD: f64 = 0.3;
+/// Start fuel's spread around ours, or a full tank, as a share of the tank
+const START_FUEL_SD: f64 = 0.25;
+/// When LMU sends no tank for a car or for us. A guess: it sent rivals' at Spa
+pub(crate) const UNKNOWN_TANK_L: f64 = 100.0;
+/// Virtual energy's reading step: 1/255 (measured at Spa)
+const ENERGY_STEP_PCT: f64 = 100.0 / 255.0;
+/// The least spread of the fuel a stop adds (L), so a stop of no stationary time still weighs
+const MIN_FILL_SD_L: f64 = 1.0;
+/// Shorter refuels don't give a rate
+const MIN_FILL_TIME_S: f64 = 1.0;
+/// A stop's pace reference: the car's clean laps within this many laps of it
+const LANE_LOSS_REFERENCE_LAPS: i64 = 5;
+/// A stop losing more than the prior plus this many of its spreads is taken as a bad reading
+/// (a caution, a spin on the out lap), not as the pit lane's cost
+const LANE_LOSS_MOST_SDS: f64 = 4.0;
+/// A stop this close to the rules' minimum time is taken as held to it: the minimum, not the
+/// fill, set its length
+const MIN_STOP_TOLERANCE_S: f64 = 1.0;
+
+/// A session of a recording, as `race_state` names it
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId {
+    /// `race_state.session_type`: test, practice, qualifying, warmup or race
+    pub session_type: String,
+    /// `race_state.session_number`
+    pub number: i64,
+}
+
+/// One lap of one car. Each field names the column it comes from; the derived thread fills them
+/// as `lap_stats` gains rows
+#[derive(Clone, Debug, PartialEq)]
+pub struct LapRow {
+    pub session: SessionId,
+    /// `race_state.track`
+    pub track: String,
+    /// `lap_stats.vehicle_id`
+    pub vehicle_id: i64,
+    /// `lap_stats.lap`
+    pub lap: i64,
+    /// `cars_now.is_player`
+    pub is_player: bool,
+    /// `cars_now.vehicle`
+    pub car_model: String,
+    /// `cars_now.vehicle_class`
+    pub class: String,
+    /// `lap_stats.time_s`
+    pub time_s: Option<f64>,
+    /// `lap_stats.complete`, `green`, `invalid`, `pit`, `refuelled` and `contact`
+    pub complete: bool,
+    pub green: bool,
+    pub invalid: bool,
+    pub pit: bool,
+    pub refuelled: bool,
+    pub contact: bool,
+    /// `lap_stats.front_compound` and `rear_compound`. v1 fits matched sets, so the front stands
+    /// for both
+    pub front_compound: Option<Compound>,
+    pub rear_compound: Option<Compound>,
+    /// `lap_stats.wetness_avg_pct`
+    pub wetness_avg_pct: Option<f64>,
+    /// `race_state.track_c` (`session.track_temperature`) as the lap ends
+    pub track_temp_c: Option<f64>,
+    /// `lap_stats.fuel_start_l` and `fuel_used_l`. Only ours is read: online, a rival's is stuck
+    /// at half its tank
+    pub fuel_start_l: Option<f64>,
+    pub fuel_used_l: Option<f64>,
+    /// `lap_stats.energy_start_pct` and `energy_used_pct`. A car without virtual energy reads 0
+    pub energy_start_pct: Option<f64>,
+    pub energy_used_pct: Option<f64>,
+    /// `lap_stats.gap_ahead_end_s`. The gap at the lap's start is the car's previous lap's
+    pub gap_ahead_end_s: Option<f64>,
+    /// `cars_now.in_garage` as the row is written. A car in the garage reads its start energy
+    pub in_garage: bool,
+    /// `rules_now`'s `fuel_use_multiplier` and `tire_wear_multiplier` (`event_rule`)
+    pub fuel_use_multiplier: Option<f64>,
+    pub tyre_wear_multiplier: Option<f64>,
+    /// `session.game_build`
+    pub game_build: Option<i64>,
+    /// Heavy damage at any time since the car's last stop: a `car_state.body_damage_*` zone at 2
+    /// or `parts_detached`. Not a column yet; `None` when not read
+    pub heavy_damage: Option<bool>,
+    /// A car of a faster class passed this one during the lap, by the standings' track order.
+    /// Not a column yet; `None` when not read
+    pub lapped_by_faster_class: Option<bool>,
+    /// The same-class car directly ahead on track as the lap began (the standings' track order
+    /// and `gap_ahead`), for the passing chance. Not a column yet; `None` when not read or when
+    /// there's no such car
+    pub class_car_ahead: Option<CarAhead>,
+    /// Our most-worn tyre's wear over the lap (%): the largest `life_start_pct − life_end_pct`
+    /// of the car's four `lap_wheel_stats` rows. Ours only: a rival's wear is hidden
+    pub wear_pct: Option<f64>,
+}
+
+/// The same-class car directly ahead of a car as a lap began
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarAhead {
+    pub vehicle_id: i64,
+    /// How far behind it the car was on track
+    pub gap_s: f64,
+    /// Whether the car was ahead of it by the lap's end
+    pub passed: bool,
+}
+
+/// One pit stop of one car
+#[derive(Clone, Debug, PartialEq)]
+pub struct PitStopRecord {
+    pub session: SessionId,
+    /// `race_state.track`
+    pub track: String,
+    /// `cars_now.vehicle_class`
+    pub class: String,
+    /// `lap_stats.vehicle_id`
+    pub vehicle_id: i64,
+    /// `cars_now.is_player`
+    pub is_player: bool,
+    /// The lap it came in on, so the laps it ran before the stop: the `stints.start_lap` of the
+    /// stint it began, less one
+    pub lap: i64,
+    /// Time stationary: from the car's first telemetry row in the pit lane below 1 m/s to its
+    /// last. The span, not the time summed under the threshold, which the speed's jitter on the
+    /// jacks cuts short. LMU records no pit speed limit, so the lane's drive-through can't be
+    /// taken off the pit-lane time instead. `None` when the car's rows don't show it stopped
+    pub stationary_s: Option<f64>,
+    /// Fuel added: the out lap's `lap_stats.fuel_start_l` less the in lap's `fuel_end_l`. Ours
+    /// only: a rival's fuel is hidden
+    pub fuel_added_l: Option<f64>,
+    /// Energy added, the same way from `energy_start_pct` and `energy_end_pct`, for any energy car
+    pub energy_added_pct: Option<f64>,
+    /// The compound before the stop: `lap_stats.front_compound` of the lap before the in lap.
+    /// Not the in lap's own, which is the compound at the lap's end: the standings can name the
+    /// new compound as soon as the stop begins (measured at Imola), and a stop before the line
+    /// falls within the in lap, so a real change would read as none
+    pub compound_before: Option<Compound>,
+    /// The compound after it: `lap_stats.front_compound` of the out lap
+    pub compound_after: Option<Compound>,
+    /// Whether the tyres were changed, where that's known: ours, from `lap_wheel_stats`'s
+    /// `life_start_pct` rising across the stop. `None` for rivals, whose wear is stuck at 1
+    pub tyres_changed: Option<bool>,
+    /// Whether the stop repaired bodywork: the body damage zones (`car_state.body_damage_*`)
+    /// damaged at pit entry and at 0 by the out lap's end
+    pub repaired: Option<bool>,
+}
+
+/// Laps and stops from one saved recording in Bono Cloud, fetched off the UI thread
+#[derive(Clone, Debug, PartialEq)]
+pub struct LapDigest {
+    /// The recording it came from: a digest ingested again replaces the one before
+    pub source: String,
+    pub laps: Vec<LapRow>,
+    pub stops: Vec<PitStopRecord>,
+}
+
+/// A car as it is now, from `cars_now`
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarNow {
+    pub vehicle_id: i64,
+    pub is_player: bool,
+    /// `cars_now.vehicle_class`
+    pub class: String,
+    /// `cars_now.vehicle`
+    pub car_model: Option<String>,
+    /// `cars_now.laps_completed`
+    pub laps_completed: i64,
+    /// `stints.tank_capacity_l` (`car_state.fuel_capacity`, sent for rivals)
+    pub tank_capacity_l: Option<f64>,
+    /// `cars_now.energy_left_pct`; 0 for a car without virtual energy
+    pub energy_left_pct: Option<f64>,
+    /// `cars_now.in_garage`
+    pub in_garage: bool,
+    /// `cars_now.finish_status`: none while racing
+    pub finish_status: Option<String>,
+}
+
+/// A value's mean and spread
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Estimate {
+    pub mean: f64,
+    pub sd: f64,
+}
+
+/// A rival's fuel (L) or energy (%) at the start of its lap in progress, and its use per lap
+#[derive(Clone, Debug, PartialEq)]
+pub struct RivalFuelEstimate {
+    pub now: Estimate,
+    pub burn_per_lap: Estimate,
+    /// When its last stop may or may not have changed tyres, its fuel now in each case: the
+    /// fuel a stop adds depends on how much of its time went on tyres. `None` otherwise, and for
+    /// energy cars, whose energy is read
+    pub now_if_tyres_kept: Option<Estimate>,
+    pub now_if_tyres_changed: Option<Estimate>,
+}
+
+/// How old a rival's tyres are. Its wear is hidden, so this goes by its stops
+#[derive(Clone, Debug, PartialEq)]
+pub struct RivalTyreAgeEstimate {
+    /// Laps since its last stop, or since the session's start with no stop seen
+    pub laps_if_changed: i64,
+    /// Laps since the stop before, or the session's start, for when the last stop kept them
+    pub laps_if_kept: i64,
+    /// The chance the last stop changed them: 1 after a compound change, or with no stop seen
+    pub p_changed: f64,
+}
+
+/// A class rival's state for the simulator to start from
+#[derive(Clone, Debug, PartialEq)]
+pub struct RivalStartingState {
+    pub vehicle_id: i64,
+    /// Its fuel is virtual energy (%), read directly, else litres, inferred
+    pub uses_energy: bool,
+    pub fuel: RivalFuelEstimate,
+    pub tyres: RivalTyreAgeEstimate,
+    /// Part of its state was never seen: Bono joined after its start, a stop's fill couldn't be
+    /// read, or there's no burn to start from
+    pub low_confidence: bool,
+}
+
+/// What a stop costs on this track in this class
+#[derive(Clone, Debug, PartialEq)]
+pub struct PitCosts {
+    /// Pit-lane time beyond what the lap would have taken, less the time stationary, cold-tyre
+    /// out lap included
+    pub lane_loss_s: f64,
+    /// Its spread: the shipped prior's, narrowed by this track's stops as `lane_loss_s` weighs
+    /// them
+    pub lane_loss_sd_s: f64,
+    pub refuel_rate_l_per_s: f64,
+    /// One stop's spread of it
+    pub refuel_rate_sd_l_per_s: f64,
+    pub energy_rate_pct_per_s: f64,
+    /// All four tyres, and one stop's spread of it
+    pub tyre_change_s: f64,
+    pub tyre_change_sd_s: f64,
+    /// Tyres fitted once refuelling ends, else during it
+    pub tyres_after_fuel: bool,
+    pub repair_s_per_severity: f64,
+    /// The rules' shortest stop (`pit_min_duration_*`), when the session has one
+    pub min_stop_s: Option<f64>,
+}
+
+type RowKey = (SessionId, i64, i64);
+
+/// One source's laps and stops, by session, car and lap, so a row written again replaces the old
+#[derive(Default)]
+struct Batch {
+    laps: BTreeMap<RowKey, LapRow>,
+    stops: BTreeMap<RowKey, PitStopRecord>,
+}
+
+/// Every lap and stop Stage 1 learns from: this weekend's, streamed from the derived thread, and
+/// Bono Cloud's digests
+#[derive(Default)]
+pub struct LapPool {
+    weekend: Batch,
+    /// By source
+    history: BTreeMap<String, Batch>,
+}
+
+impl LapPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_lap(&mut self, row: LapRow) {
+        let key = (row.session.clone(), row.vehicle_id, row.lap);
+        self.weekend.laps.insert(key, row);
+    }
+
+    pub fn push_stop(&mut self, stop: PitStopRecord) {
+        let key = (stop.session.clone(), stop.vehicle_id, stop.lap);
+        self.weekend.stops.insert(key, stop);
+    }
+
+    pub fn ingest_digest(&mut self, digest: LapDigest) {
+        let mut batch = Batch::default();
+        for row in digest.laps {
+            batch
+                .laps
+                .insert((row.session.clone(), row.vehicle_id, row.lap), row);
+        }
+        for stop in digest.stops {
+            batch
+                .stops
+                .insert((stop.session.clone(), stop.vehicle_id, stop.lap), stop);
+        }
+        self.history.insert(digest.source, batch);
+    }
+
+    /// The shipped pit costs, moved by every stop in the pool, history included: the pit-lane
+    /// loss by this track's stops, and the refuel and recharge rates and the tyre time by this
+    /// class's. Each is the normal posterior mean, with one stop weighed as much as the prior, so
+    /// the prior counts as one more stop. (The shipped refuel and tyre spreads come from one stop;
+    /// the lane loss's is wider than one stop's, but a single bad reading shouldn't outweigh the
+    /// prior.) Whether tyres go on after refuelling, and the repair time, stay the prior's
+    pub fn estimate_pit_costs(
+        &self,
+        track: &str,
+        class: &str,
+        min_stop_s: Option<f64>,
+        priors: &ShippedPriors,
+    ) -> PitCosts {
+        let p = &priors.pit;
+        // No spread is shipped for the recharge rate: it's taken as the refuel rate's, relative
+        let energy_sd = p.energy_rate_pct_per_s * p.refuel_rate_sd_l_per_s / p.refuel_rate_l_per_s;
+        let stops = || {
+            self.batches()
+                .flat_map(|batch| batch.stops.values().map(move |stop| (batch, stop)))
+        };
+        // A stop losing more than this is taken as a bad reading, not a slow pit lane
+        let most_lane_loss = p.lane_loss_s + LANE_LOSS_MOST_SDS * p.lane_loss_sd_s;
+        let lane: Vec<f64> = stops()
+            .filter(|(_, stop)| stop.track == track)
+            .filter_map(|(batch, stop)| batch.lane_loss(stop))
+            .filter(|loss| *loss <= most_lane_loss)
+            .collect();
+
+        // Stops of this class that say how long the car stood and whether it changed tyres. A
+        // repair's time can't be told apart from the rest, and a stop held to the rules' minimum
+        // time says nothing of how long its fill took
+        let min_stop_s = min_stop_s.filter(|s| s.is_finite() && *s > 0.0);
+        let read: Vec<(&PitStopRecord, f64, bool)> = stops()
+            .map(|(_, stop)| stop)
+            .filter(|stop| stop.class == class && stop.repaired != Some(true))
+            .filter_map(|stop| Some((stop, stationary(stop)?, tyre_case(stop)?)))
+            .filter(|&(_, stationary, _)| !at_minimum(stationary, min_stop_s))
+            .collect();
+        // The rates come from stops that kept their tyres, so all their time went on the fill
+        let rate_of = |added: fn(&PitStopRecord) -> Option<f64>| -> Vec<f64> {
+            read.iter()
+                .filter(|&&(_, stationary, changed)| !changed && stationary >= MIN_FILL_TIME_S)
+                .filter_map(|&(stop, stationary, _)| Some(added(stop)? / stationary))
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .collect()
+        };
+        let refuel_rate = shrink(
+            p.refuel_rate_l_per_s,
+            p.refuel_rate_sd_l_per_s,
+            &rate_of(|stop| stop.fuel_added_l),
+            p.refuel_rate_sd_l_per_s,
+        );
+        let energy_rate = shrink(
+            p.energy_rate_pct_per_s,
+            energy_sd,
+            &rate_of(|stop| stop.energy_added_pct),
+            energy_sd,
+        );
+        // When tyres go on after refuelling, a stop that changed them took its fill's time and
+        // then the tyres'. A stop that added nothing was all tyres
+        let tyres: Vec<f64> = read
+            .iter()
+            .filter(|&&(_, _, changed)| changed && p.tyres_after_fuel)
+            .filter_map(|&(stop, stationary, _)| {
+                let fill_time = match (stop.energy_added_pct, stop.fuel_added_l) {
+                    (Some(energy), _) if energy > 0.0 => energy / energy_rate,
+                    (_, Some(litres)) if litres >= 0.0 => litres / refuel_rate,
+                    (Some(energy), None) if energy >= 0.0 => 0.0,
+                    _ => return None,
+                };
+                Some(stationary - fill_time).filter(|t| *t > 0.0)
+            })
+            .collect();
+
+        PitCosts {
+            // One stop's spread is taken as the prior's, so it takes a few stops to move it far
+            lane_loss_s: shrink(p.lane_loss_s, p.lane_loss_sd_s, &lane, p.lane_loss_sd_s),
+            // The normal posterior's: the prior and each stop at the prior's spread
+            lane_loss_sd_s: p.lane_loss_sd_s / ((1 + lane.len()) as f64).sqrt(),
+            refuel_rate_l_per_s: refuel_rate,
+            refuel_rate_sd_l_per_s: p.refuel_rate_sd_l_per_s,
+            energy_rate_pct_per_s: energy_rate,
+            tyre_change_s: shrink(
+                p.tyre_change_s,
+                p.tyre_change_sd_s,
+                &tyres,
+                p.tyre_change_sd_s,
+            ),
+            tyre_change_sd_s: p.tyre_change_sd_s,
+            tyres_after_fuel: p.tyres_after_fuel,
+            repair_s_per_severity: p.repair_s_per_severity,
+            min_stop_s,
+        }
+    }
+
+    /// The state of each of our class rivals in `cars` that's still racing, from this weekend's
+    /// laps and stops in `session`. `our_use_per_lap` is our fuel (L) or energy (%) per lap; when
+    /// `None`, it's taken from our clean laps in the session
+    pub fn infer_rival_states(
+        &self,
+        session: &SessionId,
+        class: &str,
+        our_use_per_lap: Option<f64>,
+        costs: &PitCosts,
+        cars: &[CarNow],
+    ) -> Vec<RivalStartingState> {
+        let ours: Vec<&LapRow> = self
+            .weekend
+            .laps
+            .values()
+            .filter(|row| row.session == *session && row.is_player)
+            .collect();
+        let us = cars.iter().find(|car| car.is_player);
+        let our_model = us
+            .and_then(|car| car.car_model.clone())
+            .or_else(|| ours.last().map(|row| row.car_model.clone()));
+        let our_use = our_use_per_lap
+            .filter(|u| u.is_finite() && *u > 0.0)
+            .or_else(|| our_clean_use(&ours));
+        let our_tank = us.and_then(|car| tank(car.tank_capacity_l));
+        // Our own start, the best guess at the class's
+        let our_start = ours
+            .iter()
+            .find(|row| row.lap == 1)
+            .and_then(|row| row.fuel_start_l)
+            .filter(|f| f.is_finite());
+
+        cars.iter()
+            .filter(|car| !car.is_player && car.class == class && car.racing())
+            .map(|car| {
+                let laps: Vec<&LapRow> = of_car(&self.weekend.laps, session, car.vehicle_id)
+                    .into_iter()
+                    .filter(|row| !row.in_garage)
+                    .collect();
+                let stops = of_car(&self.weekend.stops, session, car.vehicle_id);
+                let now = car.laps_completed.max(0);
+                let first_seen = laps.first().map(|row| row.lap);
+                let joined_late = first_seen.map_or(now > 0, |lap| lap > 1);
+                let same_car = our_model.is_some() && car.car_model == our_model;
+                let uses_energy = car.energy_left_pct.is_some_and(|e| e > 0.0)
+                    || laps
+                        .iter()
+                        .any(|row| row.energy_start_pct.is_some_and(|e| e > 0.0));
+
+                let (fuel, p_changed, unsure) = if uses_energy {
+                    let (burn, guessed) = burn_prior(our_use, same_car, 100.0);
+                    let (fuel, unsure) = energy(car, &laps, burn, guessed);
+                    (fuel, energy_p_changed(&stops, costs), unsure)
+                } else {
+                    let car_tank = tank(car.tank_capacity_l).or(our_tank);
+                    let cap = car_tank.unwrap_or(UNKNOWN_TANK_L);
+                    let (burn, guessed) = burn_prior(our_use, same_car, cap);
+                    let start = Estimate {
+                        mean: our_start.map_or(cap, |f| f.clamp(0.0, cap)),
+                        sd: START_FUEL_SD * cap,
+                    };
+                    let seen_from = if joined_late {
+                        first_seen.map_or(now, |lap| lap - 1)
+                    } else {
+                        0
+                    };
+                    let hidden = hidden_fuel(&stops, seen_from, now, cap, start, burn, costs);
+                    let unsure = hidden.from_unknown || guessed || car_tank.is_none();
+                    (hidden.fuel, hidden.p_changed, unsure)
+                };
+                RivalStartingState {
+                    vehicle_id: car.vehicle_id,
+                    uses_energy,
+                    fuel,
+                    tyres: tyre_ages(&stops, now, p_changed),
+                    low_confidence: unsure || joined_late,
+                }
+            })
+            .collect()
+    }
+
+    fn batches(&self) -> impl Iterator<Item = &Batch> {
+        std::iter::once(&self.weekend).chain(self.history.values())
+    }
+}
+
+impl Batch {
+    /// A stop's pit-lane loss from its in and out laps: how much longer they took than two of the
+    /// car's clean laps around the stop, less the time it stood still. The slow out lap on cold
+    /// tyres counts as part of the stop's cost.
+    ///
+    /// Read only from an ordinary stop: one or both laps in the garage or with contact, or a stop
+    /// on the lap before or after, would add time that isn't the pit lane's. A pit lap never
+    /// counts as green (`lap_stats`), so a caution is told from the laps either side: the lap
+    /// before the in lap and the one after the out lap must both be clean and green
+    fn lane_loss(&self, stop: &PitStopRecord) -> Option<f64> {
+        let stationary = stationary(stop)?;
+        let row = |lap| self.laps.get(&(stop.session.clone(), stop.vehicle_id, lap));
+        let stop_on = |lap| {
+            self.stops
+                .contains_key(&(stop.session.clone(), stop.vehicle_id, lap))
+        };
+        if stop_on(stop.lap - 1) || stop_on(stop.lap + 1) {
+            return None;
+        }
+        let ordinary = |lap| row(lap).filter(|r| r.complete && !r.in_garage && !r.contact);
+        let (in_lap, out_lap) = (ordinary(stop.lap)?.time_s?, ordinary(stop.lap + 1)?.time_s?);
+        if !row(stop.lap - 1).is_some_and(clean_pace) || !row(stop.lap + 2).is_some_and(clean_pace)
+        {
+            return None;
+        }
+        let mut clean: Vec<f64> = of_car(&self.laps, &stop.session, stop.vehicle_id)
+            .into_iter()
+            .filter(|row| {
+                row.lap != stop.lap
+                    && row.lap != stop.lap + 1
+                    && (row.lap - stop.lap).abs() <= LANE_LOSS_REFERENCE_LAPS
+                    && clean_pace(row)
+            })
+            .filter_map(|row| row.time_s)
+            .collect();
+        let reference = median(&mut clean)?;
+        Some(in_lap + out_lap - 2.0 * reference - stationary).filter(|loss| *loss > 0.0)
+    }
+}
+
+impl CarNow {
+    /// Neither retired nor finished: a car retiring to the garage resets its energy
+    fn racing(&self) -> bool {
+        !self.in_garage && self.finish_status.as_deref().is_none_or(|s| s == "none")
+    }
+}
+
+/// A fuel car's hidden fuel, and the chance its last stop changed tyres
+struct HiddenFuel {
+    fuel: RivalFuelEstimate,
+    p_changed: f64,
+    /// Its fuel wasn't seen where the grid starts: Bono joined after the session's start, or a
+    /// stop's fill couldn't be read
+    from_unknown: bool,
+}
+
+/// One grid point and tyre case of a fuel car's history
+struct Cell {
+    log_weight: f64,
+    burn: f64,
+    /// At the start of its lap in progress
+    fuel: f64,
+    /// The variance of the fuel the last replayed stop added, as the refuel rate isn't exact. A
+    /// full tank is full whatever the rate, so it's 0 there
+    fill_var: f64,
+    /// Whether its last replayed stop changed tyres
+    changed: bool,
+}
+
+/// What a fuel car's stop added, as `fill` reads it
+struct Fill {
+    added: f64,
+    /// Of its stationary time, given the fuel it came in with and its tyre case
+    log_likelihood: f64,
+    /// The variance of `added` from the refuel rate's spread, no wider than the room it left in
+    /// the tank: 0 for a full tank
+    var: f64,
+}
+
+/// Infers a fuel car's fuel and burn on a grid: `BURN_STEPS` burns around `burn`, by
+/// `FUEL_STEPS` fuels from empty to `cap` at the grid's origin. The origin is where the car's fuel
+/// was last unknown: the session's start (`seen_from` = 0), the lap before Bono first saw it, or a
+/// later stop whose fill can't be read (`fill_unknown`). From the session's start the fuel has the
+/// prior `start`; from anywhere else it's uniform.
+///
+/// Each grid point replays the stops since the origin. A stop that kept its compound is replayed
+/// both ways, tyres changed or not. A point is weighed by how well it fits what was seen:
+/// - the car can't have run out of fuel before any stop, nor before now (a soft limit, within
+///   `DRY_SOFTNESS_LAPS` of a lap's fuel);
+/// - each stop's stationary time fits its tyre case and the fuel it added (see `fill`).
+///
+/// A grid rather than closed-form bounds, because each stop's fill depends on both the burn and
+/// the fuel the car came in with. To keep it small, only the last `MAX_FOLLOWED_STOPS` stops are
+/// replayed; the origin moves past older ones. Stints before the origin still cap the burn, as
+/// none can have lasted longer than a full tank
+fn hidden_fuel(
+    stops: &[&PitStopRecord],
+    seen_from: i64,
+    now: i64,
+    cap: f64,
+    start: Estimate,
+    burn: Estimate,
+    costs: &PitCosts,
+) -> HiddenFuel {
+    // The origin moves to each stop that can't be read, and past stops too old to replay
+    let followed_from = stops.len().saturating_sub(MAX_FOLLOWED_STOPS);
+    let mut origin = seen_from;
+    let mut origin_unread = false;
+    for (i, stop) in stops.iter().enumerate() {
+        if stop.lap <= origin {
+            continue;
+        }
+        let unread = fill_unknown(stop, costs.min_stop_s);
+        if i < followed_from || unread {
+            origin = stop.lap;
+            origin_unread = unread;
+        }
+    }
+    // Only the session's start has a fuel to go by. Elsewhere the fuel starts uniform, but it's
+    // only a lack of data when Bono joined late or the origin's stop couldn't be read: moving
+    // past old stops just keeps the grid small
+    let from_start = origin == 0;
+    let from_unknown = seen_from > 0 || origin_unread;
+    let mut capped = Vec::new();
+    let mut stint_start = seen_from;
+    for stop in stops
+        .iter()
+        .filter(|s| s.lap > seen_from && s.lap <= origin)
+    {
+        capped.push((stop.lap - stint_start) as f64);
+        stint_start = stop.lap;
+    }
+    let followed: Vec<(&PitStopRecord, Option<bool>)> = stops
+        .iter()
+        .filter(|stop| stop.lap > origin)
+        .map(|stop| (*stop, tyre_case(stop)))
+        .collect();
+    let ambiguous = followed.iter().filter(|(_, case)| case.is_none()).count();
+
+    let low = (burn.mean - BURN_SPAN_SD * burn.sd).max(MIN_BURN_SHARE * burn.mean);
+    let high = burn.mean + BURN_SPAN_SD * burn.sd;
+    let mut cells = Vec::new();
+    for b in grid(low, high, BURN_STEPS) {
+        let soft = DRY_SOFTNESS_LAPS * b;
+        let burn_weight = log_normal(b, burn)
+            + capped
+                .iter()
+                .map(|laps| log_sigmoid((cap - b * laps) / soft))
+                .sum::<f64>();
+        for f in grid(0.0, cap, FUEL_STEPS) {
+            let start_weight = if from_start {
+                start_log_weight(f, cap, start)
+            } else {
+                0.0
+            };
+            // A stop that kept its compound may have changed tyres or not: each combination of
+            // those cases is one bit pattern of `cases`, all taken as equally likely before the fit
+            for cases in 0..1u32 << ambiguous {
+                let (mut log_weight, mut fuel, mut at) = (burn_weight + start_weight, f, origin);
+                let (mut next_case, mut changed, mut fill_var) = (0, false, 0.0);
+                for &(stop, case) in &followed {
+                    let before = fuel - b * (stop.lap - at) as f64;
+                    log_weight += log_sigmoid(before / soft);
+                    changed = case.unwrap_or_else(|| {
+                        next_case += 1;
+                        (cases >> (next_case - 1)) & 1 == 1
+                    });
+                    let before = before.max(0.0);
+                    let stop_fill =
+                        fill(stationary(stop).unwrap_or(0.0), before, cap, changed, costs);
+                    log_weight += stop_fill.log_likelihood;
+                    fuel = (before + stop_fill.added).min(cap);
+                    fill_var = stop_fill.var;
+                    at = stop.lap;
+                }
+                let left = fuel - b * (now - at).max(0) as f64;
+                log_weight += log_sigmoid(left / soft);
+                cells.push(Cell {
+                    log_weight,
+                    burn: b,
+                    fuel: left.clamp(0.0, cap),
+                    fill_var,
+                    changed,
+                });
+            }
+        }
+    }
+
+    let top = cells
+        .iter()
+        .map(|c| c.log_weight)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = cells.iter().map(|c| (c.log_weight - top).exp()).collect();
+    let fuel_where = |keep: bool| -> Option<Estimate> {
+        over_cells(&cells, &weights, |c| {
+            (c.changed == keep).then_some((c.fuel, c.fill_var))
+        })
+    };
+    let now_fuel = over_cells(&cells, &weights, |c| Some((c.fuel, c.fill_var))).unwrap_or(start);
+    let burn_per_lap = over_cells(&cells, &weights, |c| Some((c.burn, 0.0))).unwrap_or(burn);
+    let last_ambiguous = followed.last().is_some_and(|(_, case)| case.is_none());
+    let (kept, changed) = if last_ambiguous {
+        (fuel_where(false), fuel_where(true))
+    } else {
+        (None, None)
+    };
+    let p_changed = match (followed.last(), stops.last()) {
+        (Some((_, Some(known))), _) => f64::from(*known),
+        (Some((_, None)), _) => over_cells(&cells, &weights, |c| Some((f64::from(c.changed), 0.0)))
+            .map_or(0.5, |e| e.mean),
+        // The last stop set the origin: its fill, and so its tyres, couldn't be read
+        (None, Some(stop)) => tyre_case(stop).map_or(0.5, f64::from),
+        (None, None) => 1.0,
+    };
+    HiddenFuel {
+        fuel: RivalFuelEstimate {
+            now: now_fuel,
+            burn_per_lap,
+            now_if_tyres_kept: kept.filter(|_| changed.is_some()),
+            now_if_tyres_changed: changed.filter(|_| kept.is_some()),
+        },
+        p_changed,
+        from_unknown,
+    }
+}
+
+/// A start-fuel grid point's prior weight (log, less a constant shared by every point): the
+/// prior's density over the point's share of the grid. A car can't start with more than its tank
+/// holds, so the prior's mass above the tank is a full tank: it all goes to the top point. Cut off
+/// at the tank instead, a prior centred on a full tank would read every car's start well short of
+/// full
+fn start_log_weight(f: f64, cap: f64, start: Estimate) -> f64 {
+    let step = cap / (FUEL_STEPS - 1) as f64;
+    let density = log_normal(f, start);
+    if f < cap {
+        return density + step.ln();
+    }
+    // The top point's half cell, and everything above it, in the same units as the density
+    let sd = start.sd.max(f64::MIN_POSITIVE);
+    let above = log_phi((start.mean - cap) / sd) + (sd * (2.0 * std::f64::consts::PI).sqrt()).ln();
+    let half_cell = density + (step / 2.0).ln();
+    let top = half_cell.max(above);
+    top + ((half_cell - top).exp() + (above - top).exp()).ln()
+}
+
+/// Reads a fuel car's stop, given the fuel it came in with (`before`) and whether it changed
+/// tyres. The time left after the tyres (when they go on after refuelling) went on fuel at the
+/// refuel rate, up to the tank. Its stationary time is likely when changing tyres took about
+/// `tyre_change_s`, and when the fill fits the room in its tank: a car doesn't stand there longer
+/// than its tank takes to fill. With tyres fitted during refuelling, the fill takes the whole stop
+fn fill(stationary: f64, before: f64, cap: f64, changed: bool, costs: &PitCosts) -> Fill {
+    let mut log_likelihood = 0.0;
+    let mut fuel_time = stationary;
+    if changed {
+        log_likelihood += log_phi((stationary - costs.tyre_change_s) / costs.tyre_change_sd_s);
+        if costs.tyres_after_fuel {
+            fuel_time -= costs.tyre_change_s;
+        }
+    }
+    let fuel_time = fuel_time.max(0.0);
+    let added = fuel_time * costs.refuel_rate_l_per_s;
+    let sd = fuel_time * costs.refuel_rate_sd_l_per_s;
+    let room = cap - before;
+    log_likelihood += log_phi((room - added) / sd.max(MIN_FILL_SD_L));
+    // A tank can't overfill, so a fill just short of full can't spread further than that
+    let spread = sd.min(room - added).max(0.0);
+    Fill {
+        added: added.min(room).max(0.0),
+        log_likelihood,
+        var: spread * spread,
+    }
+}
+
+/// An energy car's energy, read directly: at the end of its last completed lap when that lap's
+/// row is in, else the live reading. Its use per lap is the mean of its clean laps', else
+/// `prior`. Also whether the estimate is unsure: there's no reading at all, or no clean lap and
+/// the prior is a guess
+fn energy(
+    car: &CarNow,
+    laps: &[&LapRow],
+    prior: Estimate,
+    guessed: bool,
+) -> (RivalFuelEstimate, bool) {
+    let used: Vec<f64> = laps
+        .iter()
+        .filter(|row| clean_use(row))
+        .filter_map(|row| row.energy_used_pct)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .collect();
+    let burn_per_lap = match estimate(used.iter().map(|&u| (1.0, u, 0.0))) {
+        Some(e) => {
+            let n = used.len() as f64;
+            Estimate {
+                mean: e.mean,
+                // A reading's step spreads over the laps
+                sd: (e.sd / n.sqrt()).max(ENERGY_STEP_PCT / n),
+            }
+        }
+        None => prior,
+    };
+    // An older row would be laps out of date
+    let last_lap = laps
+        .iter()
+        .find(|row| row.lap == car.laps_completed)
+        .and_then(|row| Some(row.energy_start_pct? - row.energy_used_pct?))
+        .filter(|e| e.is_finite());
+    let reading = last_lap.or(car.energy_left_pct.filter(|e| e.is_finite()));
+    let fuel = RivalFuelEstimate {
+        now: Estimate {
+            mean: reading.unwrap_or(100.0).clamp(0.0, 100.0),
+            sd: if reading.is_some() {
+                ENERGY_STEP_PCT
+            } else {
+                START_FUEL_SD * 100.0
+            },
+        },
+        burn_per_lap,
+        now_if_tyres_kept: None,
+        now_if_tyres_changed: None,
+    };
+    (fuel, reading.is_none() || used.is_empty() && guessed)
+}
+
+/// The chance an energy car's last stop changed tyres. The energy it added is read, so its fill
+/// time is known, and whatever time is left over went on tyres. Each case's expected stationary
+/// time is compared with the measured one, within one stop's tyre spread. A repair or the rules'
+/// minimum stop time also take up time, so such a stop says nothing either way
+fn energy_p_changed(stops: &[&PitStopRecord], costs: &PitCosts) -> f64 {
+    let Some(stop) = stops.last() else {
+        return 1.0;
+    };
+    if let Some(known) = tyre_case(stop) {
+        return f64::from(known);
+    }
+    if fill_unknown(stop, costs.min_stop_s) {
+        return 0.5;
+    }
+    let (Some(stationary), Some(added)) = (stationary(stop), stop.energy_added_pct) else {
+        return 0.5;
+    };
+    let fill_time = added.max(0.0) / costs.energy_rate_pct_per_s;
+    let with_tyres = if costs.tyres_after_fuel {
+        fill_time + costs.tyre_change_s
+    } else {
+        fill_time.max(costs.tyre_change_s)
+    };
+    let log_density =
+        |expected: f64| -0.5 * ((stationary - expected) / costs.tyre_change_sd_s).powi(2);
+    sigmoid(log_density(with_tyres) - log_density(fill_time))
+}
+
+fn tyre_ages(stops: &[&PitStopRecord], now: i64, p_changed: f64) -> RivalTyreAgeEstimate {
+    let mut laps = stops.iter().rev().map(|stop| stop.lap);
+    let (last, before) = (laps.next(), laps.next());
+    RivalTyreAgeEstimate {
+        laps_if_changed: (now - last.unwrap_or(0)).max(0),
+        laps_if_kept: (now - before.unwrap_or(0)).max(0),
+        p_changed,
+    }
+}
+
+/// Whether a stop changed tyres, where that's known: told, or the compound changed
+fn tyre_case(stop: &PitStopRecord) -> Option<bool> {
+    stop.tyres_changed
+        .or(match (&stop.compound_before, &stop.compound_after) {
+            (Some(before), Some(after)) if before.name != after.name => Some(true),
+            _ => None,
+        })
+}
+
+fn stationary(stop: &PitStopRecord) -> Option<f64> {
+    stop.stationary_s
+        .filter(|s| s.is_finite())
+        .map(|s| s.max(0.0))
+}
+
+/// A stop whose fill can't be read from its stationary time: there's none, a repair took part
+/// of it, or the car was held for the rules' minimum stop time, however little it took on
+fn fill_unknown(stop: &PitStopRecord, min_stop_s: Option<f64>) -> bool {
+    stationary(stop).is_none_or(|s| at_minimum(s, min_stop_s)) || stop.repaired == Some(true)
+}
+
+/// Whether a stop's stationary time is the rules' minimum, within `MIN_STOP_TOLERANCE_S`
+fn at_minimum(stationary: f64, min_stop_s: Option<f64>) -> bool {
+    min_stop_s.is_some_and(|min| stationary <= min + MIN_STOP_TOLERANCE_S)
+}
+
+/// A rival's burn prior: ours, a few percent either way in the same car and wider in another.
+/// Without ours, a guess from the tank (`full`), and whether it's that guess
+fn burn_prior(our_use: Option<f64>, same_car: bool, full: f64) -> (Estimate, bool) {
+    match our_use {
+        Some(mean) => {
+            let share = if same_car {
+                SAME_CAR_BURN_SD
+            } else {
+                OTHER_CAR_BURN_SD
+            };
+            (
+                Estimate {
+                    mean,
+                    sd: share * mean,
+                },
+                false,
+            )
+        }
+        None => {
+            let mean = full / GUESSED_LAPS_PER_TANK;
+            (
+                Estimate {
+                    mean,
+                    sd: GUESSED_BURN_SD * mean,
+                },
+                true,
+            )
+        }
+    }
+}
+
+/// Our use per lap from our clean laps: energy (%) on an energy car, else fuel (L)
+fn our_clean_use(ours: &[&LapRow]) -> Option<f64> {
+    let energy_car = ours
+        .iter()
+        .any(|row| row.energy_start_pct.is_some_and(|e| e > 0.0));
+    let mut used: Vec<f64> = ours
+        .iter()
+        .filter(|row| clean_use(row))
+        .filter_map(|row| {
+            if energy_car {
+                row.energy_used_pct
+            } else {
+                row.fuel_used_l
+            }
+        })
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .collect();
+    median(&mut used)
+}
+
+fn tank(capacity: Option<f64>) -> Option<f64> {
+    capacity.filter(|c| c.is_finite() && *c > 0.0)
+}
+
+/// A lap whose fuel or energy use is the car's own: complete, out of the pits and garage
+fn clean_use(row: &LapRow) -> bool {
+    row.complete && !row.pit && !row.refuelled && !row.in_garage
+}
+
+/// A lap whose time is the car's pace
+fn clean_pace(row: &LapRow) -> bool {
+    clean_use(row) && row.green && !row.invalid && row.time_s.is_some()
+}
+
+/// One car's rows of a session, by lap
+fn of_car<'a, T>(map: &'a BTreeMap<RowKey, T>, session: &SessionId, vehicle: i64) -> Vec<&'a T> {
+    let key = |lap| (session.clone(), vehicle, lap);
+    map.range(key(i64::MIN)..=key(i64::MAX))
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// The normal posterior mean of a prior and observations with one spread each; the prior where
+/// there are none
+fn shrink(prior: f64, prior_sd: f64, observed: &[f64], observed_sd: f64) -> f64 {
+    let observed: Vec<f64> = observed.iter().copied().filter(|x| x.is_finite()).collect();
+    if observed.is_empty() {
+        return prior;
+    }
+    let (wp, wo) = (prior_sd.powi(-2), observed_sd.powi(-2));
+    (wp * prior + wo * observed.iter().sum::<f64>()) / (wp + wo * observed.len() as f64)
+}
+
+/// The weighted mean and spread of `(weight, value, variance)` points, where each point's value
+/// itself has a spread: the total variance is the values' spread about the mean plus the mean of
+/// their own variances. `None` without weight
+fn estimate(points: impl Iterator<Item = (f64, f64, f64)>) -> Option<Estimate> {
+    let (mut sw, mut sx, mut sxx, mut sv) = (0.0, 0.0, 0.0, 0.0);
+    for (w, x, var) in points {
+        sw += w;
+        sx += w * x;
+        sxx += w * x * x;
+        sv += w * var;
+    }
+    (sw > 0.0).then(|| {
+        let mean = sx / sw;
+        Estimate {
+            mean,
+            sd: ((sxx / sw - mean * mean).max(0.0) + sv / sw).sqrt(),
+        }
+    })
+}
+
+/// The estimate of a value over the grid's cells, each weighed by its likelihood. `value` gives a
+/// cell's value and its own variance, or `None` to leave the cell out
+fn over_cells(
+    cells: &[Cell],
+    weights: &[f64],
+    value: impl Fn(&Cell) -> Option<(f64, f64)>,
+) -> Option<Estimate> {
+    estimate(
+        cells
+            .iter()
+            .zip(weights)
+            .filter_map(|(cell, &w)| value(cell).map(|(x, var)| (w, x, var))),
+    )
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    })
+}
+
+/// `n` evenly spaced points from `low` to `high`
+fn grid(low: f64, high: f64, n: usize) -> impl Iterator<Item = f64> {
+    (0..n).map(move |i| low + (high - low) * i as f64 / (n - 1) as f64)
+}
+
+/// A normal log density, less its constant
+fn log_normal(x: f64, e: Estimate) -> f64 {
+    -0.5 * ((x - e.mean) / e.sd.max(f64::MIN_POSITIVE)).powi(2)
+}
+
+/// `ln(sigmoid(x))`, without underflow far out
+fn log_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        -(-x).exp().ln_1p()
+    } else {
+        x - x.exp().ln_1p()
+    }
+}
+
+/// `ln Φ(z)`, the normal CDF taken as the logistic `sigmoid(1.702 z)` (off by under 0.01)
+fn log_phi(z: f64) -> f64 {
+    log_sigmoid(1.702 * z)
+}
+
+// Stage 1.3: the fits
+
+/// Draws of the fitted parameters; each simulated race picks one and keeps it for every car and
+/// lap
+pub const DRAWS: usize = 32;
+/// Our tyres are changed before the most-worn one's tread left (`life_left_pct`) falls to this.
+/// A guess until it's tuned
+pub const WEAR_FLOOR_PCT: f64 = 10.0;
+
+/// What the fit needs besides the pool
+#[derive(Clone, Debug)]
+pub struct FitContext {
+    /// The session predicted for: each car's pace is its level in it
+    pub session: SessionId,
+    /// `race_state.track`: other tracks' laps weigh less
+    pub track: String,
+    /// Our class (`cars_now.vehicle_class`): only its laps are fitted
+    pub class: String,
+    /// `session.game_build`: other builds' laps weigh less
+    pub game_build: Option<i64>,
+    /// `cars_now`: who we are, our tank, and our class rivals' hidden state
+    pub cars: Vec<CarNow>,
+    /// The compounds we can fit (`LmuPit::read()`), fitted whether the pool has laps on them or not
+    pub compounds: Vec<Compound>,
+    /// Our `mEstimatedLapTime`: the dry base pace while our class has no laps on this track. Taken
+    /// (our assumption) as a clear lap on fresh tyres at half a tank and the current track
+    /// temperature
+    pub estimated_lap_time_s: Option<f64>,
+    /// `race_state.track_c` now
+    pub track_temp_c: Option<f64>,
+    /// `stints.game_fuel_per_lap_l`, or `game_energy_per_lap_pct` in an energy class: our use while
+    /// there are no laps to read it from
+    pub game_use_per_lap: Option<f64>,
+    /// `rules_now`'s multipliers this session
+    pub fuel_use_multiplier: Option<f64>,
+    pub tyre_wear_multiplier: Option<f64>,
+    /// The rules' shortest stop (`pit_min_duration_*`)
+    pub min_stop_s: Option<f64>,
+    pub live_damage: Option<LiveDamageInput>,
+}
+
+/// Our damage as the derived thread sees it now
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveDamageInput {
+    /// `parts_detached`, or aero, suspension, engine or transmission damage
+    pub has_bodywork_damage: bool,
+    /// The lap it happened on. Later complete laps are damaged laps; this one is only partly
+    pub since_lap: i64,
+    /// Our clean time in each sector of the lap (`sectors_now.best_s`)
+    pub clean_sector_s: Vec<f64>,
+    /// This lap's sectors completed so far (`standing_sector.current_lap`)
+    pub current_sector_s: Vec<f64>,
+    /// How far into this lap the impact came (s), negative when before it:
+    /// `cars_now.lap_elapsed_s − last_impact_ago_s`. Only the sectors started after it are read
+    pub impact_into_lap_s: Option<f64>,
+}
+
+/// What a lap's time depends on besides its car. A negative or non-finite load or tyre age is
+/// read as 0, and a non-finite track temperature as [`TRACK_REF_C`]
+#[derive(Clone, Debug)]
+pub struct LapConditions<'a> {
+    pub compound: &'a Compound,
+    /// The track's wetness, 0 to 1 (`weather::STEPS`' scale)
+    pub wetness: f64,
+    /// Laps on the set at the lap's start × the tyre-wear multiplier
+    pub tyre_age: f64,
+    /// Fuel (L), or energy (%) in an energy class, at the lap's start
+    pub load: f64,
+    /// Lapped by a faster class during the lap
+    pub lapped: bool,
+    pub track_c: f64,
+}
+
+/// `P(pass this lap) = sigmoid(intercept + per_pace_delta_s × pace delta)` on this track, for a
+/// car close behind a same-class car, the pace delta in seconds per lap in its favour
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassingModel {
+    pub intercept: f64,
+    /// Never negative: a faster car is never less likely to pass
+    pub per_pace_delta_s: f64,
+    /// Lost by both cars when a pass succeeds
+    pub duel_loss_s: f64,
+    /// How close a car is held behind when a pass fails
+    pub min_blocked_gap_s: f64,
+    /// The close-gap laps on this track it was fitted on
+    pub battles: usize,
+}
+
+/// Where our pace on a compound at a wetness comes from
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaceSource {
+    /// Our class's laps this weekend on it at about this wetness
+    Weekend,
+    /// Only Bono Cloud's
+    History,
+    /// No laps: the shipped prior
+    Prior,
+}
+
+/// Our pace on one compound at the current wetness
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompoundPace {
+    pub compound: Compound,
+    /// Clear-road lap time on fresh tyres at our last lap's load and track temperature; the
+    /// spread is over the parameter draws
+    pub lap_s: Estimate,
+    /// Our own laps on it at this wetness step, other tracks' and builds' counted at their weight
+    pub own_laps: f64,
+    pub source: PaceSource,
+    /// Laps a fresh set lasts to [`WEAR_FLOOR_PCT`] at this wetness
+    pub fresh_laps_to_floor: f64,
+}
+
+/// Calibration's reads for the analyst and `strategy_now`, in every session
+/// (`ENGINEER_V2_STRATEGY.md`, "Outputs & connections", 2)
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationSnapshot {
+    /// By compound we can fit or have laps on
+    pub pace: Vec<CompoundPace>,
+    /// Our fuel (L), or energy (%) when `uses_energy`, per lap at the current wetness
+    pub use_per_lap: Estimate,
+    pub uses_energy: bool,
+    /// Laps until our current set reaches [`WEAR_FLOOR_PCT`] at the current wetness; `None`
+    /// without a lap of ours to tell the compound
+    pub tyre_laps_to_floor: Option<f64>,
+    /// Our recent laps' error against the fit (positive: slower), weighed towards the latest
+    pub recent_residual_s: Option<f64>,
+    /// Our bodywork damage's pace loss per lap, from the live sectors until a damaged lap completes
+    pub damage_residual_s: f64,
+    /// One lap's own spread, on our clear-road pace
+    pub lap_noise_sd_s: f64,
+    pub pit_costs: PitCosts,
+    /// Our pace isn't from our own laps this weekend
+    pub low_confidence: bool,
+}
+
+/// One draw of every fitted parameter, for one simulated race
+#[derive(Clone, Debug)]
+pub struct ParamDraw {
+    /// Lap time: the shared parameters as [`Layout`] lays them out, and each car's log level
+    lap: LevelDraw,
+    /// Fuel or energy use: the shared log curves (see [`USE_CURVES`]), and each car's log level
+    fuel: LevelDraw,
+    /// Our log wear (% per lap at multiplier 1) at the knots, six per compound of [`Layout`]
+    wear: Vec<f64>,
+    /// The passing logistic's `[intercept, slope]`, the slope never negative
+    passing: [f64; 2],
+}
+
+/// A fit's shared parameters, and each current car's level given them
+#[derive(Clone, Debug)]
+struct LevelDraw {
+    shared: Vec<f64>,
+    /// By vehicle: its offset for this weekend plus its deviation in the current session
+    levels: BTreeMap<i64, f64>,
+    /// A car without laps of its own is drawn around this by `default_sd`, keyed by its id and
+    /// `seed`, so each such car has its own level, the same on every lap. 0 at the posterior mean
+    default_level: f64,
+    default_sd: f64,
+    seed: u64,
+}
+
+impl LevelDraw {
+    /// `None` is a car whose id isn't known, drawn as id -1
+    fn level(&self, vehicle: Option<i64>) -> f64 {
+        if let Some(level) = vehicle.and_then(|v| self.levels.get(&v)) {
+            return *level;
+        }
+        let mut rng = KeyedRng::new(self.seed, vehicle.unwrap_or(-1), 0, RngPurpose::ParamDraw);
+        self.default_level + self.default_sd * normal(&mut rng)
+    }
+
+    /// Every level moved by `by`
+    fn shift(&mut self, by: f64) {
+        self.default_level += by;
+        for level in self.levels.values_mut() {
+            *level += by;
+        }
+    }
+}
+
+/// Stage 1.3's fits, read by the simulator and published as a [`CalibrationSnapshot`]
+#[derive(Clone, Debug)]
+pub struct FittedCalibration {
+    layout: Layout,
+    /// At the posterior mean
+    mean: ParamDraw,
+    /// [`DRAWS`] of them
+    draws: Vec<ParamDraw>,
+    our_vehicle_id: Option<i64>,
+    pub uses_energy: bool,
+    fuel_use_multiplier: f64,
+    tyre_wear_multiplier: f64,
+    /// One lap's own spread, on log lap time: a clear-road time is multiplied by `exp(σ·z)`
+    pub lap_noise_sd: f64,
+    /// At the posterior mode; each draw has its own intercept and slope
+    pub passing: PassingModel,
+    pub pit_costs: PitCosts,
+    /// Our class rivals' hidden state, as [`LapPool::infer_rival_states`] reads it
+    pub rivals: Vec<RivalStartingState>,
+    /// By vehicle, seconds
+    recent_residual_s: BTreeMap<i64, f64>,
+    /// Our bodywork damage's pace loss per lap (s), never trimmed as an outlier. The simulator
+    /// adds it to our clear-road time until a repair
+    pub damage_residual_s: f64,
+    /// Our pace isn't from our own laps this weekend
+    pub low_confidence: bool,
+    /// Our last lap this session, for the snapshot's conditions
+    our_last: OurLastLap,
+    /// The fitted laps, for the snapshot's lap counts and sources
+    seen: Vec<SeenLap>,
+}
+
+#[derive(Clone, Debug)]
+struct OurLastLap {
+    compound: Option<Compound>,
+    load: f64,
+    track_c: f64,
+}
+
+#[derive(Clone, Debug)]
+struct SeenLap {
+    /// In `layout`
+    compound: usize,
+    step: u8,
+    weekend: bool,
+    ours: bool,
+    weight: f64,
+}
+
+impl FittedCalibration {
+    /// A car's clear-road lap time (s) under draw `draw_idx`: without traffic close ahead (the
+    /// simulator blocks by track order), lap noise or damage. A car without laps draws its own
+    /// level around the class's (see [`fit_laps`])
+    pub fn lap_time_s(&self, draw_idx: usize, vehicle_id: i64, lap: &LapConditions) -> f64 {
+        self.lap_time_with(self.draw(draw_idx), Some(vehicle_id), lap)
+    }
+
+    /// A class car's clear-road lap time (s) under draw `draw_idx`, at the class's mean level and
+    /// without our own deviations (tyre age, wetness): the simulator reads rivals' stops at it
+    pub fn class_lap_time_s(&self, draw_idx: usize, lap: &LapConditions) -> f64 {
+        let p = self.draw(draw_idx);
+        (p.lap.default_level + self.layout.log_offset(&p.lap.shared, lap, false, false)).exp()
+    }
+
+    /// A car's fuel (L), or energy (%) when `uses_energy`, per lap under draw `draw_idx`, at the
+    /// current fuel-use multiplier. A car without its own readings (a rival whose fuel is hidden)
+    /// draws its own around the class's: the simulator takes such a rival's burn from its
+    /// [`RivalStartingState`]
+    pub fn use_per_lap(
+        &self,
+        draw_idx: usize,
+        vehicle_id: i64,
+        compound: &Compound,
+        wetness: f64,
+    ) -> f64 {
+        self.use_with(self.draw(draw_idx), Some(vehicle_id), compound.wet, wetness)
+    }
+
+    /// Our fuel (L), or energy (%) when `uses_energy`, per lap on `compound` at `wetness` (0–1), at
+    /// the posterior mean and the current fuel-use multiplier: the burn the search's root starts
+    /// from, as the races draw around it
+    pub fn our_mean_use_per_lap(&self, compound: &Compound, wetness: f64) -> f64 {
+        self.use_with(&self.mean, None, compound.wet, wetness)
+    }
+
+    /// Our most-worn tyre's wear (% per lap) under draw `draw_idx`, at the current tyre-wear
+    /// multiplier: that draw's value, log-normal over the draws. Positive: it's fitted in log
+    /// space. A compound the fit has no laps on takes its wet or dry prior
+    pub fn our_wear_pct_per_lap(&self, draw_idx: usize, compound: &Compound, wetness: f64) -> f64 {
+        self.wear_with(self.draw(draw_idx), compound, wetness)
+    }
+
+    /// The chance a car close behind a same-class car passes it this lap, `pace_delta_s` per lap
+    /// faster, under draw `draw_idx`
+    pub fn passing_chance(&self, draw_idx: usize, pace_delta_s: f64) -> f64 {
+        self.passing_with(self.draw(draw_idx), pace_delta_s)
+    }
+
+    /// The tyre-wear multiplier the wear is scaled by
+    pub fn tyre_wear_multiplier(&self) -> f64 {
+        self.tyre_wear_multiplier
+    }
+
+    /// A car's recent laps' error against the fit this session (s, positive: slower), weighed
+    /// towards the latest. Each lap's is clipped at the fit's outlier threshold. Not part of
+    /// [`Self::lap_time_s`]
+    pub fn recent_residual_s(&self, vehicle_id: i64) -> Option<f64> {
+        self.recent_residual_s.get(&vehicle_id).copied()
+    }
+
+    /// The reads for the analyst at the current wetness (0 to 1), with our current set's tread
+    /// left (%). The wear and the laps it lasts are at the posterior mean of the log wear (its
+    /// median)
+    pub fn snapshot(&self, current_wetness: f64, our_wear_left_pct: f64) -> CalibrationSnapshot {
+        let step = step_of(current_wetness);
+        let now = |compound| LapConditions {
+            compound,
+            wetness: current_wetness,
+            tyre_age: 0.0,
+            load: self.our_last.load,
+            lapped: false,
+            track_c: self.our_last.track_c,
+        };
+        let pace = self
+            .layout
+            .compounds
+            .iter()
+            .enumerate()
+            .filter(|(_, compound)| !compound.name.is_empty())
+            .map(|(c, compound)| {
+                let lap = now(compound);
+                let seen: Vec<&SeenLap> = self
+                    .seen
+                    .iter()
+                    .filter(|s| s.compound == c && s.step == step)
+                    .collect();
+                let source = if seen.iter().any(|s| s.weekend) {
+                    PaceSource::Weekend
+                } else if seen.is_empty() {
+                    PaceSource::Prior
+                } else {
+                    PaceSource::History
+                };
+                CompoundPace {
+                    compound: compound.clone(),
+                    lap_s: self.over_draws(|p| self.lap_time_with(p, None, &lap)),
+                    own_laps: seen.iter().filter(|s| s.ours).map(|s| s.weight).sum(),
+                    source,
+                    fresh_laps_to_floor: (100.0 - WEAR_FLOOR_PCT)
+                        / self.wear_with(&self.mean, compound, current_wetness),
+                }
+            })
+            .collect();
+        let ours = self
+            .our_last
+            .compound
+            .clone()
+            .unwrap_or_else(|| generic(false));
+        let wear_left = Some(our_wear_left_pct).filter(|w| w.is_finite());
+        CalibrationSnapshot {
+            pace,
+            use_per_lap: self.over_draws(|p| self.use_with(p, None, ours.wet, current_wetness)),
+            uses_energy: self.uses_energy,
+            tyre_laps_to_floor: self.our_last.compound.as_ref().zip(wear_left).map(
+                |(compound, left)| {
+                    let rate = self.wear_with(&self.mean, compound, current_wetness);
+                    ((left - WEAR_FLOOR_PCT) / rate).max(0.0)
+                },
+            ),
+            recent_residual_s: self.our_vehicle_id.and_then(|v| self.recent_residual_s(v)),
+            damage_residual_s: self.damage_residual_s,
+            lap_noise_sd_s: self.lap_noise_sd * self.lap_time_with(&self.mean, None, &now(&ours)),
+            pit_costs: self.pit_costs.clone(),
+            low_confidence: self.low_confidence,
+        }
+    }
+
+    /// A value at the posterior mean, with its spread over the draws
+    fn over_draws(&self, value: impl Fn(&ParamDraw) -> f64) -> Estimate {
+        let values: Vec<f64> = self.draws.iter().map(&value).collect();
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        Estimate {
+            mean: value(&self.mean),
+            sd: (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt(),
+        }
+    }
+
+    fn draw(&self, idx: usize) -> &ParamDraw {
+        &self.draws[idx % self.draws.len()]
+    }
+
+    /// `vehicle` `None` is us
+    fn lap_time_with(&self, p: &ParamDraw, vehicle: Option<i64>, lap: &LapConditions) -> f64 {
+        let vehicle = vehicle.or(self.our_vehicle_id);
+        let ours = vehicle == self.our_vehicle_id;
+        (p.lap.level(vehicle) + self.layout.log_offset(&p.lap.shared, lap, ours, false)).exp()
+    }
+
+    fn use_with(&self, p: &ParamDraw, vehicle: Option<i64>, wet: bool, wetness: f64) -> f64 {
+        let vehicle = vehicle.or(self.our_vehicle_id);
+        let curve: [f64; 6] =
+            std::array::from_fn(|k| p.fuel.shared[USE_CURVES * usize::from(wet) + k]);
+        (p.fuel.level(vehicle) + at(&curve, wetness)).exp() * self.fuel_use_multiplier
+    }
+
+    fn wear_with(&self, p: &ParamDraw, compound: &Compound, wetness: f64) -> f64 {
+        let c = self.layout.index(compound);
+        let curve: [f64; 6] = std::array::from_fn(|k| p.wear[6 * c + k]);
+        at(&curve, wetness).exp() * self.tyre_wear_multiplier
+    }
+
+    fn passing_with(&self, p: &ParamDraw, pace_delta_s: f64) -> f64 {
+        let delta = if pace_delta_s.is_finite() {
+            pace_delta_s
+        } else {
+            0.0
+        };
+        sigmoid(p.passing[0] + p.passing[1] * delta)
+    }
+}
+
+impl LapPool {
+    /// Stage 1.3's fits for `ctx`'s session over every lap of our class in the pool: lap time,
+    /// fuel or energy use, our tyre wear and the passing chance, with the pit costs and our
+    /// rivals' hidden state from Stage 1.2. Each fit is a ridge regression centred on the shipped
+    /// priors, so an empty pool gives the priors (and our `mEstimatedLapTime`), flagged as low
+    /// confidence
+    pub fn fit(
+        &self,
+        ctx: &FitContext,
+        priors: &ShippedPriors,
+        rng: &mut impl rand::Rng,
+    ) -> FittedCalibration {
+        let pit_costs = self.estimate_pit_costs(&ctx.track, &ctx.class, ctx.min_stop_s, priors);
+        let uses_energy = self
+            .batches()
+            .flat_map(|batch| batch.laps.values())
+            .any(|row| row.class == ctx.class && row.energy_start_pct.is_some_and(|e| e > 0.0));
+        let us = ctx.cars.iter().find(|car| car.is_player);
+        let our_vehicle_id = us.map(|car| car.vehicle_id).or_else(|| {
+            self.weekend
+                .laps
+                .values()
+                .find(|row| row.session == ctx.session && row.is_player)
+                .map(|row| row.vehicle_id)
+        });
+        let full = if uses_energy {
+            100.0
+        } else {
+            us.and_then(|car| tank(car.tank_capacity_l))
+                .unwrap_or(UNKNOWN_TANK_L)
+        };
+        let fuel_use_multiplier = multiplier(ctx.fuel_use_multiplier);
+
+        let (use_mean, use_draws) = self.fit_use(ctx, uses_energy, full, rng);
+        // Ours, dry, for our rivals' burn prior and their hidden load. Read from our laps or the
+        // game, else a guess that Stage 1.2 makes itself
+        let our_use =
+            (use_mean.level(our_vehicle_id) + use_mean.shared[0]).exp() * fuel_use_multiplier;
+        let our_use_read = our_vehicle_id.is_some_and(|v| use_mean.levels.contains_key(&v))
+            || valid(ctx.game_use_per_lap).is_some();
+        let rivals = self.infer_rival_states(
+            &ctx.session,
+            &ctx.class,
+            our_use_read.then_some(our_use),
+            &pit_costs,
+            &ctx.cars,
+        );
+
+        let facts = self.lap_facts(ctx, uses_energy, our_use, full, &rivals);
+        let laps = fit_laps(&facts, ctx, uses_energy, full, priors, rng);
+        let (wear_mean, wear_draws) = self.fit_wear(ctx, &laps.layout, priors, rng);
+        let (passing, passing_draws) = fit_passing(&facts, &laps, ctx, priors, rng);
+        let recent_residual_s = recent_residuals(&facts, &laps, ctx);
+        let damage_residual_s = damage_residual(&facts, &laps, ctx);
+
+        let current_ours =
+            |f: &&LapFacts| f.source.is_none() && f.row.session == ctx.session && f.row.is_player;
+        let our_last = facts.iter().rev().find(current_ours).map_or(
+            // The reference conditions our `mEstimatedLapTime` is taken at
+            OurLastLap {
+                compound: None,
+                load: full / 2.0,
+                track_c: finite_or(ctx.track_temp_c, TRACK_REF_C),
+            },
+            |f| OurLastLap {
+                compound: Some(f.compound.clone()),
+                load: f.load,
+                track_c: f.track_c,
+            },
+        );
+        let seen = facts
+            .iter()
+            .filter(|f| f.in_fit)
+            .map(|f| SeenLap {
+                compound: laps.layout.index(f.compound),
+                step: step_of(f.wetness),
+                weekend: f.source.is_none(),
+                ours: f.row.is_player,
+                weight: f.weight,
+            })
+            .collect();
+        let low_confidence = our_vehicle_id.is_none_or(|v| !laps.mean.levels.contains_key(&v));
+
+        FittedCalibration {
+            mean: ParamDraw {
+                lap: laps.mean,
+                fuel: use_mean,
+                wear: wear_mean,
+                passing: [passing.intercept, passing.per_pace_delta_s],
+            },
+            draws: laps
+                .draws
+                .into_iter()
+                .zip(use_draws)
+                .zip(wear_draws)
+                .zip(passing_draws)
+                .map(|(((lap, fuel), wear), passing)| ParamDraw {
+                    lap,
+                    fuel,
+                    wear,
+                    passing,
+                })
+                .collect(),
+            layout: laps.layout,
+            our_vehicle_id,
+            uses_energy,
+            fuel_use_multiplier,
+            tyre_wear_multiplier: multiplier(ctx.tyre_wear_multiplier),
+            lap_noise_sd: laps.ridge.sigma,
+            passing,
+            pit_costs,
+            rivals,
+            recent_residual_s,
+            damage_residual_s,
+            low_confidence,
+            our_last,
+            seen,
+        }
+    }
+
+    /// Every lap of our class the lap-time fit can place: with a time, a compound and a wetness
+    fn lap_facts<'a>(
+        &'a self,
+        ctx: &FitContext,
+        uses_energy: bool,
+        our_use: f64,
+        full: f64,
+        rivals: &[RivalStartingState],
+    ) -> Vec<LapFacts<'a>> {
+        let damaged_from = ctx
+            .live_damage
+            .as_ref()
+            .filter(|d| d.has_bodywork_damage)
+            .map(|d| d.since_lap);
+        let close = |row: &LapRow| {
+            row.gap_ahead_end_s
+                .is_some_and(|g| g.is_finite() && g < TRAFFIC_CLOSE_S)
+        };
+        let rival_of: BTreeMap<i64, &RivalStartingState> =
+            rivals.iter().map(|r| (r.vehicle_id, r)).collect();
+        let completed: BTreeMap<i64, i64> = ctx
+            .cars
+            .iter()
+            .map(|car| (car.vehicle_id, car.laps_completed))
+            .collect();
+        let mut facts = Vec::new();
+        for (source, batch) in self.sources() {
+            let temps = session_track_temps(batch);
+            for row in batch.laps.values().filter(|row| row.class == ctx.class) {
+                let (Some(time), Some(compound), Some(wetness)) = (
+                    row.time_s.filter(|t| t.is_finite() && *t > 0.0),
+                    row.front_compound.as_ref(),
+                    row.wetness_avg_pct.filter(|w| w.is_finite()),
+                ) else {
+                    continue;
+                };
+                let current = source.is_none() && row.session == ctx.session;
+                // A rival this session, as Stage 1.2 reads it
+                let rival = rival_of
+                    .get(&row.vehicle_id)
+                    .filter(|_| current && !row.is_player);
+                let stops = of_car(&batch.stops, &row.session, row.vehicle_id);
+                let last_stop = stops.last().map_or(0, |stop| stop.lap);
+                // Ambiguous only for a rival: Stage 1.2 weighs its last stop this session
+                let p_changed = |stop: &PitStopRecord| {
+                    tyre_case(stop).map_or_else(
+                        || {
+                            rival
+                                .filter(|_| stop.lap == last_stop)
+                                .map_or(UNREAD_TYRE_P, |r| r.tyres.p_changed)
+                        },
+                        f64::from,
+                    )
+                };
+                let before: Vec<&PitStopRecord> = stops
+                    .into_iter()
+                    .filter(|stop| stop.lap < row.lap)
+                    .collect();
+                let tyre_multiplier = multiplier(row.tyre_wear_multiplier);
+                let ages = tyre_laps(row.lap, &before, p_changed)
+                    .into_iter()
+                    .map(|(p, laps)| (p, laps * tyre_multiplier))
+                    .collect();
+                // Read where it's sent. Else a rival's in its current stint is back from its fuel
+                // now by its burn (Stage 1.2's), and any other's is as burnt from a full tank at
+                // its last stop: a rival's at its burn, ours at ours
+                let read = if uses_energy {
+                    row.energy_start_pct
+                } else if row.is_player {
+                    row.fuel_start_l
+                } else {
+                    None
+                };
+                let burn = rival
+                    .and_then(|r| valid(Some(r.fuel.burn_per_lap.mean)))
+                    .unwrap_or(our_use);
+                let since_stop = (row.lap - 1 - before.last().map_or(0, |s| s.lap)).max(0);
+                let from_full = (full - burn * since_stop as f64).max(0.0);
+                let back_from_now = rival
+                    .zip(completed.get(&row.vehicle_id))
+                    .filter(|_| row.lap > last_stop)
+                    .map(|(r, &done)| r.fuel.now.mean + burn * (done + 1 - row.lap) as f64)
+                    .filter(|l| l.is_finite())
+                    .map(|l| l.clamp(0.0, full));
+                let load = read
+                    .filter(|l| l.is_finite() && *l >= 0.0)
+                    .or(back_from_now)
+                    .unwrap_or(from_full);
+                let previous = batch
+                    .laps
+                    .get(&(row.session.clone(), row.vehicle_id, row.lap - 1));
+                let damaged =
+                    current && row.is_player && damaged_from.is_some_and(|l| row.lap >= l);
+                facts.push(LapFacts {
+                    row,
+                    source,
+                    y: time.ln(),
+                    weight: similarity(row, ctx),
+                    compound,
+                    wetness: (wetness / 100.0).clamp(0.0, 1.0),
+                    load,
+                    track_c: row
+                        .track_temp_c
+                        .filter(|t| t.is_finite())
+                        .or_else(|| temps.get(&row.session).copied())
+                        .unwrap_or(TRACK_REF_C),
+                    close: close(row) && previous.is_some_and(close),
+                    lapped: row.lapped_by_faster_class == Some(true),
+                    ages,
+                    in_fit: clean_pace(row)
+                        && row.lap > 1
+                        && row.heavy_damage != Some(true)
+                        && !damaged,
+                });
+            }
+        }
+        facts
+    }
+
+    /// Fuel or energy use per lap, in log, by car and by a wet and a dry compound curve over the
+    /// wetness knots, normalised by the fuel-use multiplier. Read from our fuel, or any car's
+    /// energy: a rival's fuel is hidden
+    fn fit_use(
+        &self,
+        ctx: &FitContext,
+        uses_energy: bool,
+        full: f64,
+        rng: &mut impl rand::Rng,
+    ) -> (LevelDraw, Vec<LevelDraw>) {
+        let mut cars = Cars::default();
+        let mut rows = Vec::new();
+        for (source, batch) in self.sources() {
+            for row in batch.laps.values() {
+                let used = if uses_energy {
+                    row.energy_used_pct
+                } else if row.is_player {
+                    row.fuel_used_l
+                } else {
+                    None
+                };
+                let (true, Some(used), Some(compound), Some(wetness)) = (
+                    row.class == ctx.class && clean_use(row),
+                    used.filter(|u| u.is_finite() && *u > 0.0),
+                    row.front_compound.as_ref(),
+                    row.wetness_avg_pct.filter(|w| w.is_finite()),
+                ) else {
+                    continue;
+                };
+                let y = (used / multiplier(row.fuel_use_multiplier)).ln();
+                let (g, j) = cars.slot(source, row, ctx, y);
+                let curve = USE_CURVES * usize::from(compound.wet);
+                rows.push(DesignRow {
+                    y,
+                    weight: similarity(row, ctx),
+                    shared: knot_entries(curve, wetness / 100.0).collect(),
+                    group: Some((g, vec![(0, 1.0), (j, 1.0)])),
+                });
+            }
+        }
+        let flat = WetnessPriorCurve {
+            mean: [0.0; 6],
+            sd: [USE_CURVE_SD; 6],
+        };
+        let mut prior = Gaussian::new(2 * USE_CURVES);
+        prior.curve(0, &flat);
+        prior.curve(USE_CURVES, &flat);
+        let ridge = fit_ridge(
+            &rows,
+            &prior,
+            &cars.priors(CAR_USE_SD, CAR_SESSION_USE_SD),
+            USE_SIGMA_START,
+            USE_SIGMA_MIN,
+        );
+        let fallback = valid(ctx.game_use_per_lap).map_or(full / GUESSED_LAPS_PER_TANK, |u| {
+            u / multiplier(ctx.fuel_use_multiplier)
+        });
+        let current = cars.current(&ctx.session);
+        let base: Vec<(usize, Vec<usize>)> =
+            current.iter().map(|(_, g, e)| (*g, e.clone())).collect();
+        level_draws(&ridge, &current, &base, |_| fallback.ln(), COLD_USE_SD, rng)
+    }
+
+    /// Our most-worn tyre's log wear per lap at the knots, six per compound of `layout`,
+    /// normalised by the tyre-wear multiplier: the posterior mean and [`DRAWS`] draws
+    fn fit_wear(
+        &self,
+        ctx: &FitContext,
+        layout: &Layout,
+        priors: &ShippedPriors,
+        rng: &mut impl rand::Rng,
+    ) -> (Vec<f64>, Vec<Vec<f64>>) {
+        let mut prior = Gaussian::new(6 * layout.n());
+        for (c, compound) in layout.compounds.iter().enumerate() {
+            prior.curve(6 * c, priors.wear_curve(&ctx.class, compound));
+        }
+        let rows: Vec<DesignRow> = self
+            .batches()
+            .flat_map(|batch| batch.laps.values())
+            .filter(|row| row.is_player && row.class == ctx.class && clean_use(row) && row.green)
+            .filter_map(|row| {
+                let c = layout.index(row.front_compound.as_ref()?);
+                let wear = row.wear_pct.filter(|w| w.is_finite() && *w > 0.0)?;
+                let wetness = row.wetness_avg_pct.filter(|w| w.is_finite())? / 100.0;
+                Some(DesignRow {
+                    y: (wear / multiplier(row.tyre_wear_multiplier)).ln(),
+                    weight: similarity(row, ctx),
+                    shared: knot_entries(6 * c, wetness).collect(),
+                    group: None,
+                })
+            })
+            .collect();
+        let ridge = fit_ridge(&rows, &prior, &[], WEAR_SIGMA_START, WEAR_SIGMA_MIN);
+        let draws = cholesky_sample_draws(&ridge.factor, &ridge.shared, DRAWS, rng);
+        (ridge.shared, draws)
+    }
+
+    /// Each batch with its Bono Cloud recording, or `None` for this weekend's
+    fn sources(&self) -> impl Iterator<Item = (Option<&str>, &Batch)> {
+        std::iter::once((None, &self.weekend)).chain(
+            self.history
+                .iter()
+                .map(|(source, batch)| (Some(source.as_str()), batch)),
+        )
+    }
+}
+
+/// Where each shared lap-time parameter sits in the fit's vector, with `n` compounds and `k` a
+/// knot of `weather::STEPS`:
+///
+/// | index         | parameter                                                         |
+/// |---------------|-------------------------------------------------------------------|
+/// | `6c + k`      | compound `c`'s log pace offset at knot `k`                        |
+/// | `6n + 6c + k` | compound `c`'s log lap time per lap of effective tyre age at `k`  |
+/// | `12n + c`     | our own extra tyre-age slope on compound `c`                      |
+/// | `13n`         | load: log lap time per litre, or per % of energy                  |
+/// | `13n + 1`     | close behind a car (fitted, then left out: the simulator blocks)  |
+/// | `13n + 2`     | lapped by a faster class                                          |
+/// | `13n + 3`     | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
+/// | `13n + 4`     | our own extra log pace per unit of wetness                        |
+/// | `13n + 5 + s` | this weekend's session `s`'s log level, shared by every car       |
+///
+/// The last two compounds are a generic dry slick and generic Wets, standing for any compound
+/// the fit has no laps on. Between knots a curve is linear. Each car's level (its offset for its
+/// weekend plus its deviation in each session) isn't here: those are eliminated before the dense
+/// solve (see [`fit_ridge`]). Our own base pace is our car's offset. Bono Cloud's sessions have
+/// no shared level: their shifts stay in each car's deviations
+#[derive(Clone, Debug)]
+struct Layout {
+    compounds: Vec<Compound>,
+    sessions: Vec<SessionId>,
+}
+
+impl Layout {
+    /// `named` with the generic compounds after them
+    fn new(named: Vec<Compound>, sessions: Vec<SessionId>) -> Self {
+        let mut compounds = named;
+        compounds.extend([generic(false), generic(true)]);
+        Self {
+            compounds,
+            sessions,
+        }
+    }
+
+    fn n(&self) -> usize {
+        self.compounds.len()
+    }
+
+    fn pace(&self, c: usize) -> usize {
+        6 * c
+    }
+
+    fn age(&self, c: usize) -> usize {
+        6 * self.n() + 6 * c
+    }
+
+    fn our_age(&self, c: usize) -> usize {
+        12 * self.n() + c
+    }
+
+    fn load(&self) -> usize {
+        13 * self.n()
+    }
+
+    fn close(&self) -> usize {
+        self.load() + 1
+    }
+
+    fn lapped(&self) -> usize {
+        self.load() + 2
+    }
+
+    fn temp(&self) -> usize {
+        self.load() + 3
+    }
+
+    fn our_wet(&self) -> usize {
+        self.load() + 4
+    }
+
+    /// A session of this weekend's level, when it's in the fit
+    fn session(&self, session: &SessionId) -> Option<usize> {
+        let s = self.sessions.iter().position(|s| s == session)?;
+        Some(self.load() + 5 + s)
+    }
+
+    fn len(&self) -> usize {
+        self.load() + 5 + self.sessions.len()
+    }
+
+    /// A compound's place: the fitted one of its name in any case, else the generic one of its
+    /// kind
+    fn index(&self, compound: &Compound) -> usize {
+        self.compounds
+            .iter()
+            .position(|c| !c.name.is_empty() && c.name.eq_ignore_ascii_case(&compound.name))
+            .unwrap_or(self.n() - 2 + usize::from(compound.wet))
+    }
+
+    /// A lap's non-zero entries in the shared parameters, its session's level aside
+    fn entries(&self, lap: &LapConditions, ours: bool, close: bool) -> Vec<(usize, f64)> {
+        let tyre_age = finite_or(Some(lap.tyre_age), 0.0).max(0.0);
+        let load = finite_or(Some(lap.load), 0.0).max(0.0);
+        let track_c = finite_or(Some(lap.track_c), TRACK_REF_C);
+        let c = self.index(lap.compound);
+        let mut x = Vec::with_capacity(12);
+        x.extend(knot_entries(self.pace(c), lap.wetness));
+        x.extend(knot_entries(self.age(c), lap.wetness).map(|(i, h)| (i, h * tyre_age)));
+        if ours {
+            x.push((self.our_age(c), tyre_age));
+        }
+        x.push((self.load(), load));
+        if close {
+            x.push((self.close(), 1.0));
+        }
+        if lap.lapped {
+            x.push((self.lapped(), 1.0));
+        }
+        x.push((self.temp(), track_c - TRACK_REF_C));
+        if ours {
+            x.push((self.our_wet(), knot_wetness(lap.wetness)));
+        }
+        x
+    }
+
+    /// A lap's log time beyond its car's level under `beta`
+    fn log_offset(&self, beta: &[f64], lap: &LapConditions, ours: bool, close: bool) -> f64 {
+        self.entries(lap, ours, close)
+            .iter()
+            .map(|&(i, x)| beta[i] * x)
+            .sum()
+    }
+}
+
+/// A compound standing for its whole wet or dry class, to read the priors with
+fn generic(wet: bool) -> Compound {
+    Compound {
+        name: String::new(),
+        wet,
+    }
+}
+
+/// A wetness as the knots read it: 0 to 1, 0 when it isn't finite
+fn knot_wetness(wetness: f64) -> f64 {
+    if wetness.is_finite() {
+        wetness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The weights of `weather::STEPS`' knots at a wetness: linear between the two around it
+fn hats(wetness: f64) -> [f64; 6] {
+    let w = knot_wetness(wetness);
+    let i = (0..STEPS.len() - 2)
+        .find(|&i| w <= STEPS[i + 1])
+        .unwrap_or(STEPS.len() - 2);
+    let t = (w - STEPS[i]) / (STEPS[i + 1] - STEPS[i]);
+    let mut h = [0.0; 6];
+    h[i] = 1.0 - t;
+    h[i + 1] = t;
+    h
+}
+
+/// A curve over the knots at a wetness
+fn at(curve: &[f64; 6], wetness: f64) -> f64 {
+    hats(wetness).iter().zip(curve).map(|(h, c)| h * c).sum()
+}
+
+/// The non-zero entries of a curve over the knots starting at `offset`, at a wetness
+fn knot_entries(offset: usize, wetness: f64) -> impl Iterator<Item = (usize, f64)> {
+    hats(wetness)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, h)| *h > 0.0)
+        .map(move |(k, h)| (offset + k, h))
+}
+
+/// How many times the lap-time and other fits are solved, reweighing laps by their residual
+/// between solves (`ENGINEER_V2_STRATEGY.md`'s 2–3 passes)
+const PASSES: usize = 3;
+/// Huber's threshold in residual spreads (the usual 1.345, 95% efficient on clean laps)
+const HUBER_K: f64 = 1.345;
+/// A normal spread per median absolute deviation
+const MAD_TO_SD: f64 = 1.4826;
+/// Lap noise on log lap time: the first pass's guess, and the least (so a few identical laps
+/// don't make every other lap an outlier)
+const LAP_SIGMA_START: f64 = 0.005;
+const LAP_SIGMA_MIN: f64 = 0.001;
+/// A car's offset for its weekend: centred on its laps' median, practically flat. Its deviation
+/// in a session, shrunk to 0
+const CAR_OFFSET_SD: f64 = 0.5;
+const CAR_SESSION_SD: f64 = 0.01;
+/// The prior correlation of a curve's adjacent knots' departures from the shipped means (see
+/// [`Gaussian::curve`]): a knot without laps follows a neighbour's within its own shipped spread.
+/// A guess: knots two apart correlate 0.49, three apart 0.34
+const KNOT_CORRELATION: f64 = 0.7;
+/// The traffic and temperature terms, centred on 0. Guesses
+const CLOSE_SD: f64 = 0.01;
+const LAPPED_SD: f64 = 0.01;
+const TEMP_SD: f64 = 0.0005;
+/// A session of this weekend's shared level, centred on 0: how far the whole field may shift
+/// from one session to another (rubber, a time of day). A guess
+const SESSION_LEVEL_SD: f64 = 0.02;
+/// Our own deviations from the class, centred on 0. Guesses
+const OUR_WET_SD: f64 = 0.02;
+const OUR_AGE_SD: f64 = 0.0005;
+/// Closer than this behind a car at both ends of a lap, it was held up
+const TRAFFIC_CLOSE_S: f64 = 1.0;
+/// Track temperature's reference, °C: its term is 0 here
+const TRACK_REF_C: f64 = 25.0;
+/// Similarity weights for another track's and another game build's laps. Guesses until tuned on
+/// held-out history
+const OTHER_TRACK_WEIGHT: f64 = 0.3;
+const OTHER_BUILD_WEIGHT: f64 = 0.5;
+/// The chance a stop that kept its compound changed tyres, when Stage 1.2 hasn't weighed it
+const UNREAD_TYRE_P: f64 = 0.5;
+/// A car without laps: its log level's spread around the class's mean level, or around our
+/// `mEstimatedLapTime`. A guess at the class's spread (~3 s on a 100 s lap)
+const COLD_LEVEL_SD: f64 = 0.03;
+/// Without laps or an estimate. A guess
+const GUESSED_LAP_S: f64 = 100.0;
+/// How fast the recent and damage residuals follow the latest lap
+const RECENT_ALPHA: f64 = 0.3;
+const DAMAGE_ALPHA: f64 = 0.5;
+/// The damage residual's most, as a share of our clean lap: a guess at the worst bodywork damage
+/// that's still driven on. It bounds a residual read from a lap or from the live sectors (a spin
+/// in a sector whose impact time isn't known would otherwise read as damage)
+const DAMAGE_MOST_SHARE: f64 = 0.1;
+/// Where a use curve starts in the use fit's shared parameters: the dry slicks' at 0, the
+/// Wets' at this
+const USE_CURVES: usize = 6;
+/// The use fit: log noise, the curves' spread around no wetness effect, a car's offset and
+/// session deviation, and a car without readings' spread
+const USE_SIGMA_START: f64 = 0.05;
+const USE_SIGMA_MIN: f64 = 0.005;
+const USE_CURVE_SD: f64 = 0.1;
+const CAR_USE_SD: f64 = 0.5;
+const CAR_SESSION_USE_SD: f64 = 0.03;
+const COLD_USE_SD: f64 = 0.15;
+/// The wear fit's log noise
+const WEAR_SIGMA_START: f64 = 0.3;
+const WEAR_SIGMA_MIN: f64 = 0.05;
+/// A battle: this close behind a same-class car as the lap began
+const PASS_GAP_S: f64 = 1.0;
+const NEWTON_STEPS: usize = 8;
+/// A Newton step halved below this share is given up on: the fit has converged
+const MIN_NEWTON_SCALE: f64 = 1e-3;
+
+/// One lap as the lap-time fit reads it
+struct LapFacts<'a> {
+    row: &'a LapRow,
+    /// Its Bono Cloud recording, or `None` for this weekend's
+    source: Option<&'a str>,
+    /// `ln(time_s)`
+    y: f64,
+    /// Another track's or build's lap counts for less
+    weight: f64,
+    compound: &'a Compound,
+    /// 0 to 1
+    wetness: f64,
+    load: f64,
+    track_c: f64,
+    close: bool,
+    lapped: bool,
+    /// Its effective tyre age at the start with each case's chance: one case, or two after a
+    /// stop that may have kept the tyres
+    ages: Vec<(f64, f64)>,
+    /// In the fit: clean, green, past lap 1, without heavy damage, and not one of our damaged
+    /// laps (those are the damage residual's)
+    in_fit: bool,
+}
+
+impl LapFacts<'_> {
+    fn conditions(&self, tyre_age: f64) -> LapConditions<'_> {
+        LapConditions {
+            compound: self.compound,
+            wetness: self.wetness,
+            tyre_age,
+            load: self.load,
+            lapped: self.lapped,
+            track_c: self.track_c,
+        }
+    }
+
+    /// Its log time beyond its car's level under `beta`, over its tyre cases: on a clear road
+    /// when `clear`, else in the traffic it had
+    fn log_offset(&self, layout: &Layout, beta: &[f64], clear: bool) -> f64 {
+        self.ages
+            .iter()
+            .map(|&(p, age)| {
+                let mut lap = self.conditions(age);
+                lap.lapped &= !clear;
+                p * layout.log_offset(beta, &lap, self.row.is_player, self.close && !clear)
+            })
+            .sum()
+    }
+}
+
+/// A car's tyre laps at the start of `lap`, from its stops before it and the chance each changed
+/// tyres, with each case's chance. Only the last stop branches; an earlier one is taken as its
+/// likelier case. With no stop, the set dates from the session's start
+fn tyre_laps(
+    lap: i64,
+    before: &[&PitStopRecord],
+    p_changed: impl Fn(&PitStopRecord) -> f64,
+) -> Vec<(f64, f64)> {
+    let since = |stop_lap: i64| (lap - 1 - stop_lap).max(0) as f64;
+    let Some((last, earlier)) = before.split_last() else {
+        return vec![(1.0, since(0))];
+    };
+    let p = p_changed(last).clamp(0.0, 1.0);
+    let kept_since = earlier
+        .iter()
+        .rev()
+        .find(|stop| p_changed(stop) >= 0.5)
+        .map_or(0, |stop| stop.lap);
+    [(p, since(last.lap)), (1.0 - p, since(kept_since))]
+        .into_iter()
+        .filter(|&(p, _)| p > 0.0)
+        .collect()
+}
+
+/// The lap-time fit
+struct LapFit {
+    layout: Layout,
+    ridge: Ridge,
+    mean: LevelDraw,
+    draws: Vec<LevelDraw>,
+    /// Each fact's car level in its session at the mean, its session's shared level included,
+    /// where its car is in the fit
+    levels: Vec<Option<f64>>,
+}
+
+/// The lap-time fit. A car without laps in the current session draws its level around the mean
+/// level of this weekend's cars; without any, of Bono Cloud's on this track (ours when it's
+/// there, else the class's); without those, our `mEstimatedLapTime` at its reference conditions
+fn fit_laps<'a>(
+    facts: &[LapFacts<'a>],
+    ctx: &'a FitContext,
+    uses_energy: bool,
+    full: f64,
+    priors: &ShippedPriors,
+    rng: &mut impl rand::Rng,
+) -> LapFit {
+    // The fitted laps' compounds and those we can fit, and this weekend's sessions
+    let mut compounds: Vec<Compound> = Vec::new();
+    let fitted = facts.iter().filter(|f| f.in_fit).map(|f| f.compound);
+    for compound in fitted.chain(&ctx.compounds) {
+        let known = compounds
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&compound.name));
+        if !compound.name.is_empty() && !known {
+            compounds.push(compound.clone());
+        }
+    }
+    let mut sessions = vec![ctx.session.clone()];
+    for fact in facts.iter().filter(|f| f.in_fit && f.source.is_none()) {
+        if !sessions.contains(&fact.row.session) {
+            sessions.push(fact.row.session.clone());
+        }
+    }
+    let layout = Layout::new(compounds, sessions);
+    let session_level = |f: &LapFacts| {
+        f.source
+            .is_none()
+            .then(|| layout.session(&f.row.session))
+            .flatten()
+    };
+
+    let mut cars = Cars::default();
+    let mut rows = Vec::new();
+    for fact in facts.iter().filter(|f| f.in_fit) {
+        let (g, j) = cars.slot(fact.source, fact.row, ctx, fact.y);
+        for &(p, age) in &fact.ages {
+            let mut shared = layout.entries(&fact.conditions(age), fact.row.is_player, fact.close);
+            shared.extend(session_level(fact).map(|s| (s, 1.0)));
+            rows.push(DesignRow {
+                y: fact.y,
+                weight: fact.weight * p,
+                shared,
+                group: Some((g, vec![(0, 1.0), (j, 1.0)])),
+            });
+        }
+    }
+    let ridge = fit_ridge(
+        &rows,
+        &layout.prior(&ctx.class, uses_energy, priors),
+        &cars.priors(CAR_OFFSET_SD, CAR_SESSION_SD),
+        LAP_SIGMA_START,
+        LAP_SIGMA_MIN,
+    );
+    // Every level in the current session includes its shared level. Our estimate is taken at half
+    // a tank and the current track temperature, so in each draw the level puts it there
+    let now = layout
+        .session(&ctx.session)
+        .expect("the current session is laid out");
+    let estimate = valid(ctx.estimated_lap_time_s)
+        .unwrap_or(GUESSED_LAP_S)
+        .ln();
+    let track_c = finite_or(ctx.track_temp_c, TRACK_REF_C);
+    let anchor = |shared: &[f64]| {
+        estimate
+            - shared[layout.load()] * full / 2.0
+            - shared[layout.temp()] * (track_c - TRACK_REF_C)
+            - shared[now]
+    };
+    let current = cars.current(&ctx.session);
+    let (mut mean, mut draws) = level_draws(
+        &ridge,
+        &current,
+        &cars.base(&ctx.session),
+        anchor,
+        COLD_LEVEL_SD,
+        rng,
+    );
+    for draw in std::iter::once(&mut mean).chain(&mut draws) {
+        let by = draw.shared[now];
+        draw.shift(by);
+    }
+    let group_means: Vec<Vec<f64>> = ridge.groups.iter().map(|g| g.mean(&ridge.shared)).collect();
+    let levels = facts
+        .iter()
+        .map(|f| {
+            let (g, j) = cars.find(f.source, f.row.vehicle_id, &f.row.session)?;
+            let session = session_level(f).map_or(0.0, |s| ridge.shared[s]);
+            Some(group_means[g][0] + group_means[g][j] + session)
+        })
+        .collect();
+    LapFit {
+        layout,
+        ridge,
+        mean,
+        draws,
+        levels,
+    }
+}
+
+impl Layout {
+    /// The prior: each compound's curves centred on the shipped ones, load on the shipped
+    /// coefficient, the rest on 0
+    fn prior(&self, class: &str, uses_energy: bool, priors: &ShippedPriors) -> Gaussian {
+        let mut prior = Gaussian::new(self.len());
+        for (c, compound) in self.compounds.iter().enumerate() {
+            prior.curve(self.pace(c), priors.pace_curve(class, compound));
+            prior.curve(self.age(c), priors.age_slope_curve(class, compound));
+            prior.single(self.our_age(c), 0.0, OUR_AGE_SD);
+        }
+        let load = if uses_energy {
+            priors.load.per_energy_pct
+        } else {
+            priors.load.per_litre
+        };
+        prior.single(self.load(), load, priors.load.sd);
+        prior.single(self.close(), 0.0, CLOSE_SD);
+        prior.single(self.lapped(), 0.0, LAPPED_SD);
+        prior.single(self.temp(), 0.0, TEMP_SD);
+        prior.single(self.our_wet(), 0.0, OUR_WET_SD);
+        for session in &self.sessions {
+            let s = self.session(session).expect("a laid-out session");
+            prior.single(s, 0.0, SESSION_LEVEL_SD);
+        }
+        prior
+    }
+}
+
+/// The cars of a fit, each a group of the ridge's: its offset for its weekend (entry 0), then a
+/// deviation for each session it has laps in (entries 1 on). A car of this weekend always has one
+/// for the current session, which is the one predicted
+#[derive(Default)]
+struct Cars<'a> {
+    index: BTreeMap<(Option<&'a str>, i64), usize>,
+    sessions: Vec<Vec<&'a SessionId>>,
+    /// Each car's responses, to centre its offset on
+    ys: Vec<Vec<f64>>,
+    /// Each car is ours, and has all its laps on this track
+    ours: Vec<bool>,
+    here: Vec<bool>,
+}
+
+impl<'a> Cars<'a> {
+    /// A row's car's group and its session's entry, made as needed, with one more response
+    fn slot(
+        &mut self,
+        source: Option<&'a str>,
+        row: &'a LapRow,
+        ctx: &'a FitContext,
+        y: f64,
+    ) -> (usize, usize) {
+        let g = *self
+            .index
+            .entry((source, row.vehicle_id))
+            .or_insert_with(|| {
+                self.sessions.push(if source.is_none() {
+                    vec![&ctx.session]
+                } else {
+                    vec![]
+                });
+                self.ys.push(Vec::new());
+                self.ours.push(false);
+                self.here.push(true);
+                self.sessions.len() - 1
+            });
+        self.ys[g].push(y);
+        self.ours[g] |= row.is_player;
+        self.here[g] &= row.track == ctx.track;
+        let sessions = &mut self.sessions[g];
+        let j = sessions
+            .iter()
+            .position(|s| **s == row.session)
+            .unwrap_or_else(|| {
+                sessions.push(&row.session);
+                sessions.len() - 1
+            });
+        (g, 1 + j)
+    }
+
+    fn find(
+        &self,
+        source: Option<&str>,
+        vehicle: i64,
+        session: &SessionId,
+    ) -> Option<(usize, usize)> {
+        let g = *self.index.get(&(source, vehicle))?;
+        let j = self.sessions[g].iter().position(|s| *s == session)?;
+        Some((g, 1 + j))
+    }
+
+    fn priors(&self, offset_sd: f64, session_sd: f64) -> Vec<GroupPrior> {
+        self.ys
+            .iter()
+            .zip(&self.sessions)
+            .map(|(ys, sessions)| {
+                let centre = median(&mut ys.clone()).unwrap_or(0.0);
+                let n = sessions.len();
+                GroupPrior {
+                    mean: std::iter::once(centre).chain(vec![0.0; n]).collect(),
+                    sd: std::iter::once(offset_sd)
+                        .chain(vec![session_sd; n])
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// This weekend's cars, each with its group and the entries whose sum is its level in the
+    /// current session
+    fn current(&self, current: &SessionId) -> Vec<(i64, usize, Vec<usize>)> {
+        self.index
+            .iter()
+            .filter(|((source, _), _)| source.is_none())
+            .filter_map(|(&(_, vehicle), &g)| {
+                let j = self.sessions[g].iter().position(|s| *s == current)?;
+                Some((vehicle, g, vec![0, 1 + j]))
+            })
+            .collect()
+    }
+
+    /// The groups whose mean level a car without laps is drawn around, with their level's
+    /// entries: this weekend's cars in the current session; without any, Bono Cloud's cars with
+    /// every lap on this track, by their offset, ours alone when it's among them
+    fn base(&self, current: &SessionId) -> Vec<(usize, Vec<usize>)> {
+        let now: Vec<(usize, Vec<usize>)> = self
+            .current(current)
+            .into_iter()
+            .map(|(_, g, entries)| (g, entries))
+            .collect();
+        if !now.is_empty() {
+            return now;
+        }
+        let history = |ours_only: bool| -> Vec<(usize, Vec<usize>)> {
+            self.index
+                .iter()
+                .filter(|&(&(source, _), &g)| {
+                    source.is_some() && self.here[g] && (self.ours[g] || !ours_only)
+                })
+                .map(|(_, &g)| (g, vec![0]))
+                .collect()
+        };
+        let ours = history(true);
+        if ours.is_empty() {
+            history(false)
+        } else {
+            ours
+        }
+    }
+}
+
+/// The posterior mean and [`DRAWS`] draws of a fit's shared parameters with each of `cars`'
+/// level: the sum of its group's listed entries. A car without laps draws its own level, by
+/// `spread`, around the mean level of `base`'s groups, or `anchor`'s given the shared parameters
+/// when there are none
+fn level_draws(
+    ridge: &Ridge,
+    cars: &[(i64, usize, Vec<usize>)],
+    base: &[(usize, Vec<usize>)],
+    anchor: impl Fn(&[f64]) -> f64,
+    spread: f64,
+    rng: &mut impl rand::Rng,
+) -> (LevelDraw, Vec<LevelDraw>) {
+    // Every group drawn, once each
+    let mut groups: Vec<usize> = cars.iter().map(|(_, g, _)| *g).collect();
+    for (g, _) in base {
+        if !groups.contains(g) {
+            groups.push(*g);
+        }
+    }
+    let draw = |shared: Vec<f64>, us: &[Vec<f64>], default_sd: f64, seed: u64| {
+        let level = |g: usize, entries: &[usize]| {
+            let u = &us[groups.iter().position(|x| *x == g).expect("a drawn group")];
+            entries.iter().map(|&k| u[k]).sum::<f64>()
+        };
+        let levels: BTreeMap<i64, f64> = cars
+            .iter()
+            .map(|(vehicle, g, entries)| (*vehicle, level(*g, entries)))
+            .collect();
+        let default_level = if base.is_empty() {
+            anchor(&shared)
+        } else {
+            base.iter().map(|(g, e)| level(*g, e)).sum::<f64>() / base.len() as f64
+        };
+        LevelDraw {
+            shared,
+            levels,
+            default_level,
+            default_sd,
+            seed,
+        }
+    };
+    let means: Vec<Vec<f64>> = groups
+        .iter()
+        .map(|&g| ridge.groups[g].mean(&ridge.shared))
+        .collect();
+    let mean = draw(ridge.shared.clone(), &means, 0.0, 0);
+    let draws = ridge
+        .draws(&groups, DRAWS, rng)
+        .into_iter()
+        .map(|(shared, us)| draw(shared, &us, spread, rng.random()))
+        .collect();
+    (mean, draws)
+}
+
+/// A normal prior over a fit's shared parameters, its precision dense
+struct Gaussian {
+    mean: Vec<f64>,
+    /// Row-major
+    precision: Vec<f64>,
+}
+
+impl Gaussian {
+    fn new(n: usize) -> Self {
+        Self {
+            mean: vec![0.0; n],
+            precision: vec![0.0; n * n],
+        }
+    }
+
+    fn n(&self) -> usize {
+        self.mean.len()
+    }
+
+    fn single(&mut self, i: usize, mean: f64, sd: f64) {
+        let n = self.n();
+        self.mean[i] = mean;
+        self.precision[i * n + i] += sd.powi(-2);
+    }
+
+    /// A curve over the knots from `offset`, each knot centred on the prior's mean with the
+    /// prior's spread, adjacent knots' standardised departures correlated by
+    /// [`KNOT_CORRELATION`] `ρ` (an AR(1) over the knots, so knots `k` apart correlate `ρᵏ`). Its
+    /// precision is tridiagonal: `1/(1−ρ²)` on the ends of the diagonal, `(1+ρ²)/(1−ρ²)` inside
+    /// and `−ρ/(1−ρ²)` beside it, each entry divided by its two knots' spreads
+    fn curve(&mut self, offset: usize, prior: &WetnessPriorCurve) {
+        let (n, rho) = (self.n(), KNOT_CORRELATION);
+        let scale = 1.0 / (1.0 - rho * rho);
+        for k in 0..6 {
+            let i = offset + k;
+            self.mean[i] = prior.mean[k];
+            let inside = if k == 0 || k == 5 {
+                1.0
+            } else {
+                1.0 + rho * rho
+            };
+            self.precision[i * n + i] += scale * inside / prior.sd[k].powi(2);
+            if k < 5 {
+                let side = -scale * rho / (prior.sd[k] * prior.sd[k + 1]);
+                self.precision[i * n + i + 1] += side;
+                self.precision[(i + 1) * n + i] += side;
+            }
+        }
+    }
+}
+
+/// A group's prior: independent normals on its entries
+struct GroupPrior {
+    mean: Vec<f64>,
+    sd: Vec<f64>,
+}
+
+/// One row of a ridge fit: its response, its weight before the Huber passes, its entries in
+/// the shared parameters and, when it has one, its group (a car) with its entries there
+struct DesignRow {
+    y: f64,
+    weight: f64,
+    shared: Vec<(usize, f64)>,
+    group: Option<(usize, Vec<(usize, f64)>)>,
+}
+
+/// A group's part of the solved normal equations: its precision `M` (factored), its cross terms
+/// with the shared parameters `C` (shared × group, row-major) and its right-hand side `b`. Given
+/// the shared parameters `β`, the group's posterior is normal with mean `M⁻¹(b − Cᵀβ)` and
+/// precision `M`
+struct Group {
+    factor: Cholesky,
+    cross: Vec<f64>,
+    rhs: Vec<f64>,
+}
+
+impl Group {
+    fn mean(&self, shared: &[f64]) -> Vec<f64> {
+        let m = self.factor.n;
+        let rhs: Vec<f64> = (0..m)
+            .map(|k| {
+                let cross: f64 = shared
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| self.cross[i * m + k] * b)
+                    .sum();
+                self.rhs[k] - cross
+            })
+            .collect();
+        cholesky_solve(&self.factor, &rhs)
+    }
+}
+
+/// A solved ridge fit: the shared parameters' posterior (mean, and its precision factored) after
+/// the groups are eliminated, each group's part, and the residuals' spread and Huber threshold
+struct Ridge {
+    shared: Vec<f64>,
+    factor: Cholesky,
+    groups: Vec<Group>,
+    sigma: f64,
+    delta: f64,
+}
+
+impl Ridge {
+    /// `count` draws of the shared parameters, each with the listed groups drawn from their
+    /// posterior given it: together, draws from the joint posterior
+    fn draws(
+        &self,
+        groups: &[usize],
+        count: usize,
+        rng: &mut impl rand::Rng,
+    ) -> Vec<(Vec<f64>, Vec<Vec<f64>>)> {
+        let mut draws = Vec::with_capacity(count);
+        for shared in cholesky_sample_draws(&self.factor, &self.shared, count, rng) {
+            let mut drawn = Vec::with_capacity(groups.len());
+            for &g in groups {
+                let group = &self.groups[g];
+                let mean = group.mean(&shared);
+                drawn.extend(cholesky_sample_draws(&group.factor, &mean, 1, rng));
+            }
+            draws.push((shared, drawn));
+        }
+        draws
+    }
+}
+
+/// A robust ridge regression centred on `prior`, with each row's group eliminated by its Schur
+/// complement, so the dense solve is only as large as the shared parameters however many cars
+/// and sessions there are. Each row has weight `weight × huber / σ²`; between passes `σ` is
+/// re-estimated from the residuals' median absolute deviation and the rows reweighed by Huber's
+/// weight at [`HUBER_K`] `σ`, so a spin pulls the fit by a bounded amount. The last pass's `σ`
+/// is returned with its solve
+fn fit_ridge(
+    rows: &[DesignRow],
+    prior: &Gaussian,
+    group_priors: &[GroupPrior],
+    sigma_start: f64,
+    sigma_min: f64,
+) -> Ridge {
+    let mut sigma = sigma_start;
+    let mut huber = vec![1.0; rows.len()];
+    let mut pass = 1;
+    loop {
+        let (shared, factor, groups) = solve_ridge(rows, &huber, sigma, prior, group_priors);
+        if pass == PASSES {
+            return Ridge {
+                shared,
+                factor,
+                groups,
+                sigma,
+                delta: HUBER_K * sigma,
+            };
+        }
+        let means: Vec<Vec<f64>> = groups.iter().map(|g| g.mean(&shared)).collect();
+        let residuals: Vec<f64> = rows
+            .iter()
+            .map(|row| row.y - predict(row, &shared, &means))
+            .collect();
+        if !rows.is_empty() {
+            sigma = robust_sd(&residuals, rows).max(sigma_min);
+        }
+        huber = residuals
+            .iter()
+            .map(|r| huber_weight(*r, HUBER_K * sigma))
+            .collect();
+        pass += 1;
+    }
+}
+
+/// One pass: the normal equations `[A Cᵀ; C M][β; u] = [b; b_u]` with the priors' precisions
+/// added, each group's `u` eliminated (`A − C·M⁻¹·Cᵀ`, `b − C·M⁻¹·b_u`, summed over groups, each
+/// of which only touches its own `M`), then solved for `β`
+fn solve_ridge(
+    rows: &[DesignRow],
+    huber: &[f64],
+    sigma: f64,
+    prior: &Gaussian,
+    group_priors: &[GroupPrior],
+) -> (Vec<f64>, Cholesky, Vec<Group>) {
+    let p = prior.n();
+    let mut a = prior.precision.clone();
+    let mut b: Vec<f64> = (0..p)
+        .map(|i| dot(&prior.precision[i * p..(i + 1) * p], &prior.mean))
+        .collect();
+    // Each group's (M, C, b_u)
+    let mut parts: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = group_priors
+        .iter()
+        .map(|g| {
+            let m = g.mean.len();
+            let mut precision = vec![0.0; m * m];
+            for k in 0..m {
+                precision[k * m + k] = g.sd[k].powi(-2);
+            }
+            let rhs = (0..m).map(|k| g.mean[k] * g.sd[k].powi(-2)).collect();
+            (precision, vec![0.0; p * m], rhs)
+        })
+        .collect();
+    for (row, h) in rows.iter().zip(huber) {
+        let w = row.weight * h / (sigma * sigma);
+        for &(i, xi) in &row.shared {
+            b[i] += w * xi * row.y;
+            for &(j, xj) in &row.shared {
+                a[i * p + j] += w * xi * xj;
+            }
+        }
+        if let Some((g, z)) = &row.group {
+            let (precision, cross, rhs) = &mut parts[*g];
+            let m = rhs.len();
+            for &(k, zk) in z {
+                rhs[k] += w * zk * row.y;
+                for &(l, zl) in z {
+                    precision[k * m + l] += w * zk * zl;
+                }
+                for &(i, xi) in &row.shared {
+                    cross[i * m + k] += w * xi * zk;
+                }
+            }
+        }
+    }
+    let groups = parts
+        .into_iter()
+        .map(|(precision, cross, rhs)| {
+            let m = rhs.len();
+            let factor = factor_spd(&precision, m);
+            // Only the shared parameters the group's rows touch
+            let touched: Vec<usize> = (0..p)
+                .filter(|&i| cross[i * m..(i + 1) * m].iter().any(|c| *c != 0.0))
+                .collect();
+            let solved: Vec<Vec<f64>> = touched
+                .iter()
+                .map(|&i| cholesky_solve(&factor, &cross[i * m..(i + 1) * m]))
+                .collect();
+            let solved_rhs = cholesky_solve(&factor, &rhs);
+            for &i in &touched {
+                let row = &cross[i * m..(i + 1) * m];
+                b[i] -= dot(row, &solved_rhs);
+                for (&j, solved_j) in touched.iter().zip(&solved) {
+                    a[i * p + j] -= dot(row, solved_j);
+                }
+            }
+            Group { factor, cross, rhs }
+        })
+        .collect();
+    let factor = factor_spd(&a, p);
+    let shared = cholesky_solve(&factor, &b);
+    (shared, factor, groups)
+}
+
+fn predict(row: &DesignRow, shared: &[f64], group_means: &[Vec<f64>]) -> f64 {
+    let fixed: f64 = row.shared.iter().map(|&(i, x)| shared[i] * x).sum();
+    let group: f64 = row.group.as_ref().map_or(0.0, |(g, z)| {
+        z.iter().map(|&(k, x)| group_means[*g][k] * x).sum()
+    });
+    fixed + group
+}
+
+/// The residuals' spread from their weighted median absolute value, which a few spins don't move
+fn robust_sd(residuals: &[f64], rows: &[DesignRow]) -> f64 {
+    let mut pairs: Vec<(f64, f64)> = residuals
+        .iter()
+        .zip(rows)
+        .map(|(r, row)| (r.abs(), row.weight))
+        .filter(|(r, w)| r.is_finite() && *w > 0.0)
+        .collect();
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let half = pairs.iter().map(|(_, w)| w).sum::<f64>() / 2.0;
+    let mut sum = 0.0;
+    for (r, w) in pairs {
+        sum += w;
+        if sum >= half {
+            return MAD_TO_SD * r;
+        }
+    }
+    0.0
+}
+
+/// Factors a posterior precision. Every parameter has a prior, so it's positive definite in exact
+/// arithmetic; should rounding break that for a near-collinear design, the diagonal is
+/// strengthened, a stronger prior, tenfold each try until it factors, rather than panic
+fn factor_spd(matrix: &[f64], n: usize) -> Cholesky {
+    let scale = (0..n)
+        .map(|i| matrix[i * n + i].abs())
+        .filter(|d| d.is_finite())
+        .fold(1.0, f64::max);
+    let mut strengthened = matrix.to_vec();
+    for attempt in 0..16 {
+        if let Some(factor) = cholesky_decompose(&strengthened, n) {
+            return factor;
+        }
+        let ridge = scale * 1e-12 * 10f64.powi(attempt);
+        strengthened = matrix.to_vec();
+        for i in 0..n {
+            strengthened[i * n + i] += ridge;
+        }
+    }
+    // Only a non-finite entry gets here, which the fits filter out
+    log::warn!("strategy: a ridge fit's precision didn't factor; using its diagonal's scale");
+    let mut identity = vec![0.0; n * n];
+    for i in 0..n {
+        identity[i * n + i] = scale;
+    }
+    cholesky_decompose(&identity, n).expect("a positive diagonal factors")
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// The passing chance on this track: a logistic fit over the battles on other tracks, centred on
+/// the shipped prior, then over this track's, centred on that. A track with few battles keeps
+/// close to every other track's. With [`DRAWS`] draws of `[intercept, slope]` from the normal
+/// (Laplace) approximation at its mode, the slope floored at 0
+fn fit_passing(
+    facts: &[LapFacts],
+    laps: &LapFit,
+    ctx: &FitContext,
+    priors: &ShippedPriors,
+    rng: &mut impl rand::Rng,
+) -> (PassingModel, Vec<[f64; 2]>) {
+    // Each fitted lap's clear-road time, to read pace deltas from
+    let mut clear = BTreeMap::new();
+    for (fact, level) in facts.iter().zip(&laps.levels) {
+        if let (true, Some(level)) = (fact.in_fit, level) {
+            let offset = fact.log_offset(&laps.layout, &laps.mean.shared, true);
+            let key = (
+                fact.source,
+                &fact.row.session,
+                fact.row.vehicle_id,
+                fact.row.lap,
+            );
+            clear.insert(key, (level + offset).exp());
+        }
+    }
+    let (mut here, mut elsewhere) = (Vec::new(), Vec::new());
+    for fact in facts.iter().filter(|f| f.in_fit) {
+        let Some(ahead) = &fact.row.class_car_ahead else {
+            continue;
+        };
+        let session = &fact.row.session;
+        let (Some(own), Some(theirs), true) = (
+            clear.get(&(fact.source, session, fact.row.vehicle_id, fact.row.lap)),
+            clear.get(&(fact.source, session, ahead.vehicle_id, fact.row.lap)),
+            ahead.gap_s.is_finite() && ahead.gap_s <= PASS_GAP_S,
+        ) else {
+            continue;
+        };
+        let battle = (theirs - own, ahead.passed);
+        if fact.row.track == ctx.track {
+            here.push(battle);
+        } else {
+            elsewhere.push(battle);
+        }
+    }
+    let p = &priors.passing;
+    let sd = [p.intercept_sd, p.per_pace_delta_sd];
+    let (all_tracks, _) = map_logistic(&elsewhere, [p.intercept, p.per_pace_delta_s], sd);
+    let (mode, [h00, h01, h11]) = map_logistic(&here, all_tracks, sd);
+    let factor = factor_spd(&[h00, h01, h01, h11], 2);
+    let draws = cholesky_sample_draws(&factor, &mode, DRAWS, rng)
+        .into_iter()
+        .map(|d| [d[0], d[1].max(0.0)])
+        .collect();
+    let model = PassingModel {
+        intercept: mode[0],
+        per_pace_delta_s: mode[1].max(0.0),
+        duel_loss_s: p.duel_loss_s,
+        min_blocked_gap_s: p.min_blocked_gap_s,
+        battles: here.len(),
+    };
+    (model, draws)
+}
+
+/// The most likely `[intercept, slope]` of `P(pass) = sigmoid(intercept + slope × delta)` over
+/// `(delta, passed)` battles and a normal prior on each, by Newton–Raphson, each step halved
+/// until it raises the posterior (a full step from far off overshoots), with the log
+/// posterior's negated Hessian there, `[h00, h01, h11]`: its precision. The prior keeps the
+/// Hessian definite; without battles it's the prior's mean and precision
+fn map_logistic(battles: &[(f64, bool)], mean: [f64; 2], sd: [f64; 2]) -> ([f64; 2], [f64; 3]) {
+    let precision = sd.map(|s| s.powi(-2));
+    let log_posterior = |t: [f64; 2]| {
+        let prior: f64 = (0..2)
+            .map(|i| -0.5 * precision[i] * (t[i] - mean[i]).powi(2))
+            .sum();
+        let fit: f64 = battles
+            .iter()
+            .map(|&(delta, passed)| {
+                let x = t[0] + t[1] * delta;
+                log_sigmoid(if passed { x } else { -x })
+            })
+            .sum();
+        prior + fit
+    };
+    // The log posterior's gradient and its negated Hessian
+    let derivatives = |t: [f64; 2]| {
+        let mut g = [0, 1].map(|i| -precision[i] * (t[i] - mean[i]));
+        let mut h = [precision[0], 0.0, precision[1]];
+        for &(delta, passed) in battles {
+            let p = sigmoid(t[0] + t[1] * delta);
+            let e = f64::from(u8::from(passed)) - p;
+            g[0] += e;
+            g[1] += e * delta;
+            let v = p * (1.0 - p);
+            h[0] += v;
+            h[1] += v * delta;
+            h[2] += v * delta * delta;
+        }
+        (g, h)
+    };
+    let mut theta = mean;
+    for _ in 0..NEWTON_STEPS {
+        let (g, h) = derivatives(theta);
+        let det = h[0] * h[2] - h[1] * h[1];
+        let step = [
+            (h[2] * g[0] - h[1] * g[1]) / det,
+            (h[0] * g[1] - h[1] * g[0]) / det,
+        ];
+        let at = |scale: f64| [theta[0] + scale * step[0], theta[1] + scale * step[1]];
+        let now = log_posterior(theta);
+        let mut scale = 1.0;
+        while scale > MIN_NEWTON_SCALE && log_posterior(at(scale)) < now {
+            scale /= 2.0;
+        }
+        if scale > MIN_NEWTON_SCALE {
+            theta = at(scale);
+        }
+    }
+    (theta, derivatives(theta).1)
+}
+
+/// Each car's recent error this session against the fit (s), on its fitted laps, each clipped at
+/// the Huber threshold so a spin doesn't swamp it, weighed towards the latest
+fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTreeMap<i64, f64> {
+    let mut recent = BTreeMap::new();
+    for (fact, level) in facts.iter().zip(&laps.levels) {
+        let current = fact.in_fit && fact.source.is_none() && fact.row.session == ctx.session;
+        let (true, Some(level)) = (current, level) else {
+            continue;
+        };
+        let predicted = (level + fact.log_offset(&laps.layout, &laps.mean.shared, false)).exp();
+        let most = laps.ridge.delta * predicted;
+        let r = (fact.y.exp() - predicted).clamp(-most, most);
+        recent
+            .entry(fact.row.vehicle_id)
+            .and_modify(|e: &mut f64| *e += RECENT_ALPHA * (r - *e))
+            .or_insert(r);
+    }
+    recent
+}
+
+/// Our bodywork damage's loss per lap, from 0 to [`DAMAGE_MOST_SHARE`] of our clean lap: over the
+/// clean green laps completed since, weighed towards the latest and never trimmed as outliers;
+/// before one completes, the live sectors' loss so far against our clean lap now
+fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
+    let Some(damage) = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage) else {
+        return 0.0;
+    };
+    let mut ours = facts
+        .iter()
+        .zip(&laps.levels)
+        .filter(|(f, _)| f.source.is_none() && f.row.session == ctx.session && f.row.is_player);
+    let predicted = |f: &LapFacts, level: &Option<f64>, clear: bool| {
+        let level = level.unwrap_or(laps.mean.default_level);
+        (level + f.log_offset(&laps.layout, &laps.mean.shared, clear)).exp()
+    };
+    let lost: Vec<f64> = ours
+        .clone()
+        .filter(|(f, _)| f.row.lap > damage.since_lap && clean_pace(f.row))
+        .map(|(f, level)| f.y.exp() - predicted(f, level, false))
+        .collect();
+    // Our clean lap now: at our last lap's conditions, else our best sectors'
+    let clean_lap_s = ours
+        .next_back()
+        .map(|(f, level)| predicted(f, level, true))
+        .filter(|t| t.is_finite())
+        .unwrap_or_else(|| damage.clean_sector_s.iter().sum());
+    let loss = match lost.split_first() {
+        Some((first, rest)) => rest.iter().fold(*first, |e, r| e + DAMAGE_ALPHA * (r - e)),
+        None => sector_loss(damage, clean_lap_s),
+    };
+    let most = DAMAGE_MOST_SHARE * clean_lap_s;
+    if loss.is_finite() && most.is_finite() && most > 0.0 {
+        loss.clamp(0.0, most)
+    } else {
+        0.0
+    }
+}
+
+/// The loss over this lap's completed sectors started after the impact (all of them when its
+/// time isn't known), each against `clean_lap_s` split by our best sectors' shares, scaled up to
+/// the whole lap by their share of it
+fn sector_loss(damage: &LiveDamageInput, clean_lap_s: f64) -> f64 {
+    let best_lap_s: f64 = damage.clean_sector_s.iter().sum();
+    let (mut started, mut lost, mut share) = (0.0, 0.0, 0.0);
+    for (current, best) in damage.current_sector_s.iter().zip(&damage.clean_sector_s) {
+        if damage.impact_into_lap_s.is_none_or(|t| started >= t) {
+            let part = best / best_lap_s;
+            lost += current - clean_lap_s * part;
+            share += part;
+        }
+        started += current;
+    }
+    let scaled = lost / share;
+    if scaled.is_finite() { scaled } else { 0.0 }
+}
+
+/// A finite reading, else `or`
+fn finite_or(x: Option<f64>, or: f64) -> f64 {
+    x.filter(|x| x.is_finite()).unwrap_or(or)
+}
+
+/// A multiplier the rules gave, else 1
+fn multiplier(m: Option<f64>) -> f64 {
+    valid(m).unwrap_or(1.0)
+}
+
+/// A finite, positive reading
+fn valid(x: Option<f64>) -> Option<f64> {
+    x.filter(|x| x.is_finite() && *x > 0.0)
+}
+
+/// Another track's or game build's lap counts for less
+fn similarity(row: &LapRow, ctx: &FitContext) -> f64 {
+    let track = if row.track == ctx.track {
+        1.0
+    } else {
+        OTHER_TRACK_WEIGHT
+    };
+    let build = match (row.game_build, ctx.game_build) {
+        (Some(a), Some(b)) if a != b => OTHER_BUILD_WEIGHT,
+        _ => 1.0,
+    };
+    track * build
+}
+
+/// Each session's mean track temperature, for a lap without a reading
+fn session_track_temps(batch: &Batch) -> BTreeMap<SessionId, f64> {
+    let mut sums: BTreeMap<SessionId, (f64, f64)> = BTreeMap::new();
+    for row in batch.laps.values() {
+        if let Some(t) = row.track_temp_c.filter(|t| t.is_finite()) {
+            let sum = sums.entry(row.session.clone()).or_default();
+            *sum = (sum.0 + t, sum.1 + 1.0);
+        }
+    }
+    sums.into_iter().map(|(s, (t, n))| (s, t / n)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn race() -> SessionId {
+        SessionId {
+            session_type: "race".into(),
+            number: 1,
+        }
+    }
+
+    /// A clean dry lap of an LMP2 rival on Mediums, its fuel and energy read as LMU sends them
+    /// online: stuck at half the tank, and 0
+    fn lap(vehicle: i64, lap: i64) -> LapRow {
+        LapRow {
+            session: race(),
+            track: "Imola".into(),
+            vehicle_id: vehicle,
+            lap,
+            is_player: false,
+            car_model: "Oreca 07".into(),
+            class: "LMP2".into(),
+            time_s: Some(94.0),
+            complete: true,
+            green: true,
+            invalid: false,
+            pit: false,
+            refuelled: false,
+            contact: false,
+            front_compound: Some(Compound::from_name("Medium")),
+            rear_compound: Some(Compound::from_name("Medium")),
+            wetness_avg_pct: Some(0.0),
+            track_temp_c: Some(25.0),
+            fuel_start_l: Some(37.5),
+            fuel_used_l: Some(0.0),
+            energy_start_pct: Some(0.0),
+            energy_used_pct: Some(0.0),
+            gap_ahead_end_s: None,
+            in_garage: false,
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            game_build: None,
+            heavy_damage: None,
+            lapped_by_faster_class: None,
+            class_car_ahead: None,
+            wear_pct: None,
+        }
+    }
+
+    fn push_laps(pool: &mut LapPool, vehicle: i64, laps: std::ops::RangeInclusive<i64>) {
+        for l in laps {
+            pool.push_lap(lap(vehicle, l));
+        }
+    }
+
+    /// A rival's stop: its fuel added is hidden, and so is whether it changed tyres
+    fn stop(vehicle: i64, lap: i64, stationary_s: f64, before: &str, after: &str) -> PitStopRecord {
+        PitStopRecord {
+            session: race(),
+            track: "Imola".into(),
+            class: "LMP2".into(),
+            vehicle_id: vehicle,
+            is_player: false,
+            lap,
+            stationary_s: Some(stationary_s),
+            fuel_added_l: None,
+            energy_added_pct: None,
+            compound_before: Some(Compound::from_name(before)),
+            compound_after: Some(Compound::from_name(after)),
+            tyres_changed: None,
+            repaired: Some(false),
+        }
+    }
+
+    /// An LMP2 rival with a 75 L tank, racing
+    fn car(vehicle: i64, laps_completed: i64) -> CarNow {
+        CarNow {
+            vehicle_id: vehicle,
+            is_player: false,
+            class: "LMP2".into(),
+            car_model: Some("Oreca 07".into()),
+            laps_completed,
+            tank_capacity_l: Some(75.0),
+            energy_left_pct: Some(0.0),
+            in_garage: false,
+            finish_status: Some("none".into()),
+        }
+    }
+
+    /// Us, in the same car
+    fn us() -> CarNow {
+        CarNow {
+            is_player: true,
+            ..car(0, 0)
+        }
+    }
+
+    /// A Hypercar rival's lap: its energy is sent
+    fn hyper(vehicle: i64, lap_no: i64, start: f64, used: f64, in_garage: bool) -> LapRow {
+        LapRow {
+            class: "Hypercar".into(),
+            energy_start_pct: Some(start),
+            energy_used_pct: Some(used),
+            in_garage,
+            ..lap(vehicle, lap_no)
+        }
+    }
+
+    /// A Hypercar rival reading 87% live
+    fn hypercar(vehicle: i64, laps_completed: i64) -> CarNow {
+        CarNow {
+            class: "Hypercar".into(),
+            energy_left_pct: Some(87.0),
+            ..car(vehicle, laps_completed)
+        }
+    }
+
+    /// Our clean 94 s laps from 5 before a stop at `lap_no` to 6 after, and the stop, which loses
+    /// `loss` in the lane beyond its stationary time
+    fn our_stop_laps(pool: &mut LapPool, lap_no: i64, stationary_s: f64, loss: f64) {
+        for l in lap_no - 5..=lap_no + 6 {
+            let mut row = LapRow {
+                is_player: true,
+                ..lap(1, l)
+            };
+            if l == lap_no {
+                row.time_s = Some(94.0 + loss);
+            } else if l == lap_no + 1 {
+                row.time_s = Some(94.0 + stationary_s);
+            }
+            pool.push_lap(row);
+        }
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            ..stop(1, lap_no, stationary_s, "Medium", "Medium")
+        });
+    }
+
+    fn shipped_costs() -> PitCosts {
+        LapPool::new().estimate_pit_costs("Imola", "LMP2", None, ShippedPriors::shipped())
+    }
+
+    fn state(states: &[RivalStartingState], vehicle: i64) -> &RivalStartingState {
+        states
+            .iter()
+            .find(|s| s.vehicle_id == vehicle)
+            .unwrap_or_else(|| panic!("no state for car {vehicle}"))
+    }
+
+    #[test]
+    fn hidden_fuel_rival_narrows_burn_rate_when_stint_exceeds_our_burn() {
+        // 75 L tank and our burn 2.51 L/lap, which runs dry at lap 29.9. Car 1 ran 31 laps
+        // before its stop for Wets (55 s: a full tank and tyres), so it can't burn more than
+        // 75 / 31 = 2.42 L/lap. Car 2 stopped at lap 25, which 2.51 L/lap reaches
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 1, 1..=35);
+        pool.push_stop(stop(1, 31, 55.0, "Medium", "Wet"));
+        push_laps(&mut pool, 2, 1..=35);
+        pool.push_stop(stop(2, 25, 55.0, "Medium", "Wet"));
+
+        let cars = [us(), car(1, 35), car(2, 35)];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        let (r1, r2) = (state(&states, 1), state(&states, 2));
+
+        assert!(!r1.uses_energy && !r1.low_confidence);
+        let burn = r1.fuel.burn_per_lap.mean;
+        assert!(burn <= 75.0 / 31.0 + 0.02 && burn > 2.2, "burn {burn}");
+        assert!((r2.fuel.burn_per_lap.mean - 2.51).abs() < 0.05);
+        // Filled to the tank at lap 31, four laps burnt since
+        let fuel = r1.fuel.now.mean;
+        assert!(fuel > 50.0 && fuel <= 75.0, "fuel {fuel}");
+        // The compound changed, so its tyres did
+        assert_eq!(r1.tyres.p_changed, 1.0);
+        assert_eq!(r1.tyres.laps_if_changed, 4);
+    }
+
+    #[test]
+    fn ambiguous_short_stop_carries_both_tyre_change_and_fuel_only_branches() {
+        // Car 3 came in nearly empty after 30 laps and stood 41 s on the same compound: about a
+        // full tank (41 s × 1.85 L/s), or 26 s of fuel and 15 s of tyres. Four laps on, either
+        // still fits. Car 4 made the same stop but has run 28 laps since, which only a full
+        // tank reaches
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 3, 1..=34);
+        pool.push_stop(stop(3, 30, 41.0, "Medium", "Medium"));
+        push_laps(&mut pool, 4, 1..=58);
+        pool.push_stop(stop(4, 30, 41.0, "Medium", "Medium"));
+
+        let cars = [us(), car(3, 34), car(4, 58)];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.45), &shipped_costs(), &cars);
+        let r = state(&states, 3);
+
+        let p = r.tyres.p_changed;
+        assert!(p > 0.05 && p < 0.95, "p {p}");
+        let kept = r.fuel.now_if_tyres_kept.expect("fuel-only branch");
+        let changed = r.fuel.now_if_tyres_changed.expect("tyre branch");
+        // 15 s of tyres at 1.85 L/s is ~28 L less fuel
+        let gap = kept.mean - changed.mean;
+        assert!((gap - 27.75).abs() < 5.0, "gap {gap}");
+        assert!(r.fuel.now.mean > changed.mean && r.fuel.now.mean < kept.mean);
+        assert_eq!((r.tyres.laps_if_changed, r.tyres.laps_if_kept), (4, 34));
+
+        let p4 = state(&states, 4).tyres.p_changed;
+        assert!(p4 < 0.05, "p4 {p4}");
+    }
+
+    #[test]
+    fn a_full_tank_start_reads_full_not_cut_off_short() {
+        // We started full (75 L); a rival hasn't stopped after 3 laps. Its start's prior is ours,
+        // and the part of it above the tank is a full tank, not lost: the read stays near
+        // 75 - 3 × 2.5. Cut off at the tank instead, it read about 52 L
+        let mut pool = LapPool::new();
+        pool.push_lap(LapRow {
+            is_player: true,
+            fuel_start_l: Some(75.0),
+            fuel_used_l: Some(2.5),
+            ..lap(0, 1)
+        });
+        push_laps(&mut pool, 1, 1..=3);
+        let cars = [car(1, 3), CarNow { laps_completed: 1, ..us() }];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.5), &shipped_costs(), &cars);
+        let fuel = state(&states, 1).fuel.now;
+        assert!(fuel.mean > 58.0 && fuel.mean <= 67.5, "fuel {fuel:?}");
+    }
+
+    #[test]
+    fn mid_race_join_partial_history_widens_fuel_spread_without_panicking() {
+        // Review Focus #1: Bono joined at lap 18, so car 5's laps 1-17 and any stop before are
+        // missing. A full tank at lap 18 would leave 75 - 8 × 2.51 = 54.9 L now; the fuel then
+        // isn't known, so the estimate stays wide
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 5, 18..=25);
+        // Car 6 seen from the start, car 7 never seen at all, car 8 in another class
+        push_laps(&mut pool, 6, 1..=8);
+        let mut gt3 = car(8, 25);
+        gt3.class = "GT3".into();
+        // Car 9 served a drive-through (a stop of no stationary time) at lap 5, then made a
+        // stop at lap 12 whose stationary time wasn't measured
+        push_laps(&mut pool, 9, 1..=20);
+        pool.push_stop(stop(9, 5, 0.0, "Medium", "Medium"));
+        pool.push_stop(PitStopRecord {
+            stationary_s: None,
+            ..stop(9, 12, 0.0, "Medium", "Medium")
+        });
+        // Car 10 served only the drive-through, at lap 5
+        push_laps(&mut pool, 10, 1..=10);
+        pool.push_stop(stop(10, 5, 0.0, "Medium", "Medium"));
+
+        let cars = [
+            us(),
+            car(5, 25),
+            car(6, 8),
+            car(7, 25),
+            gt3,
+            car(9, 20),
+            car(10, 10),
+        ];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        assert_eq!(states.len(), 5);
+        let r = state(&states, 5);
+
+        let fuel = r.fuel.now;
+        assert!(fuel.mean >= 0.0 && fuel.mean <= 75.0);
+        assert!(fuel.mean < 45.0, "mean {}", fuel.mean);
+        assert!(fuel.sd >= 10.0, "sd {}", fuel.sd);
+        assert!(r.low_confidence);
+        // Its burn still comes from ours
+        assert!((r.fuel.burn_per_lap.mean - 2.51).abs() < 0.1);
+
+        assert!(!state(&states, 6).low_confidence);
+        let unseen = state(&states, 7);
+        assert!(unseen.low_confidence);
+        assert!(unseen.fuel.now.mean.is_finite() && unseen.fuel.now.sd.is_finite());
+
+        // The unmeasured stop's fill is unknown, so the fuel restarts wide from it
+        let r9 = state(&states, 9);
+        assert!(r9.low_confidence);
+        assert!(r9.fuel.now.mean.is_finite() && r9.fuel.now.sd >= 10.0);
+        assert_eq!(r9.tyres.laps_if_changed, 8);
+        // No time to fit tyres or add fuel: 10 laps burnt from the start
+        let r10 = state(&states, 10);
+        assert!(!r10.low_confidence && r10.tyres.p_changed < 0.05);
+        assert!(r10.fuel.now.mean < 75.0 - 10.0 * 2.51 + 1.0);
+    }
+
+    #[test]
+    fn empty_pool_and_garage_retired_energy_rival_handle_gracefully() {
+        // Review Focus #2: an empty pool gives the shipped pit costs and no rivals
+        let pool = LapPool::new();
+        let priors = ShippedPriors::shipped();
+        let costs = pool.estimate_pit_costs("Unknown", "LMP2", Some(25.0), priors);
+        assert!(costs.lane_loss_s > 0.0 && costs.refuel_rate_l_per_s > 0.0);
+        assert_eq!(costs.lane_loss_s, priors.pit.lane_loss_s);
+        assert_eq!(costs.refuel_rate_l_per_s, priors.pit.refuel_rate_l_per_s);
+        assert_eq!(costs.min_stop_s, Some(25.0));
+        assert!(
+            pool.infer_rival_states(&race(), "LMP2", None, &costs, &[])
+                .is_empty()
+        );
+        // Zero rivals: only us
+        assert!(
+            pool.infer_rival_states(&race(), "LMP2", None, &costs, &[us()])
+                .is_empty()
+        );
+        // Cold start: the grid at lap 0, no laps and no burn of ours
+        let states = pool.infer_rival_states(&race(), "LMP2", None, &costs, &[us(), car(2, 0)]);
+        let cold = state(&states, 2);
+        assert!(cold.low_confidence);
+        assert!(cold.fuel.now.mean > 0.0 && cold.fuel.now.mean <= 75.0);
+        assert!(cold.fuel.now.sd.is_finite() && cold.fuel.burn_per_lap.mean > 0.0);
+
+        // Hypercars use 4% a lap. Car 10 went to the garage on lap 7, where its energy read its
+        // start value (100%) and barely moved, then ran on from 100%. Car 11 retired to the garage
+        let mut pool = LapPool::new();
+        for l in 1..=6 {
+            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
+        }
+        pool.push_lap(hyper(10, 7, 100.0, 0.3, true));
+        for l in 8..=10 {
+            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 8) as f64, 4.0, false));
+        }
+        for l in 1..=5 {
+            pool.push_lap(hyper(11, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
+        }
+        pool.push_lap(hyper(11, 6, 100.0, 0.0, true));
+        let retired = CarNow {
+            in_garage: true,
+            finish_status: Some("dnf".into()),
+            ..hypercar(11, 6)
+        };
+        let states = pool.infer_rival_states(
+            &race(),
+            "Hypercar",
+            None,
+            &costs,
+            &[hypercar(10, 10), retired],
+        );
+        assert_eq!(states.len(), 1);
+        let r = state(&states, 10);
+        // Read, not inferred: no use of ours is needed
+        assert!(r.uses_energy && !r.low_confidence);
+        let burn = r.fuel.burn_per_lap.mean;
+        assert!((burn - 4.0).abs() < 0.05, "burn {burn}");
+        // Lap 10 began at 92% and used 4
+        assert!(
+            (r.fuel.now.mean - 88.0).abs() < 0.5,
+            "energy {}",
+            r.fuel.now.mean
+        );
+        assert!(r.fuel.now_if_tyres_kept.is_none());
+    }
+
+    #[test]
+    fn our_stops_move_pit_costs_from_the_prior_by_their_weight() {
+        // Two fuel-only stops of ours at Imola: 75 L in 37.5 s (2.0 L/s), each losing 20 s in the
+        // lane beyond its stationary time. Then one with tyres: 52 s for 75 L
+        let priors = ShippedPriors::shipped();
+        let mut pool = LapPool::new();
+        let ours = |lap_no| LapRow {
+            is_player: true,
+            ..lap(1, lap_no)
+        };
+        let mut our_stop = |lap_no: i64, stationary_s: f64, tyres: bool, track: &str| {
+            for l in lap_no - 5..=lap_no + 6 {
+                let mut row = ours(l);
+                row.track = track.into();
+                if l == lap_no {
+                    row.time_s = Some(if track == "Spa" { 185.0 } else { 125.0 });
+                } else if l == lap_no + 1 {
+                    row.time_s = Some(83.0 + stationary_s);
+                }
+                pool.push_lap(row);
+            }
+            pool.push_stop(PitStopRecord {
+                track: track.into(),
+                is_player: true,
+                fuel_added_l: Some(75.0),
+                tyres_changed: Some(tyres),
+                ..stop(1, lap_no, stationary_s, "Medium", "Medium")
+            });
+        };
+        our_stop(10, 37.5, false, "Imola");
+        our_stop(30, 37.5, false, "Imola");
+        our_stop(50, 52.0, true, "Imola");
+        // A stop at Spa refuels the same, as the rate goes by class, but loses 80 s in another
+        // pit lane. A rival's hidden fill says nothing
+        our_stop(70, 37.5, false, "Spa");
+        pool.push_stop(stop(2, 30, 30.0, "Medium", "Medium"));
+
+        let costs = pool.estimate_pit_costs("Imola", "LMP2", None, priors);
+        // The prior's spread is one stop's, so it counts as one: (1.85 + 3 × 2.0) / 4
+        assert!((costs.refuel_rate_l_per_s - 1.9625).abs() < 1e-9);
+        // 125 + 83 + stationary - 2 × 94 - stationary = 20 s at all three Imola stops, each
+        // weighed like the 30 s prior: (30 + 3 × 20) / 4
+        assert!((costs.lane_loss_s - 22.5).abs() < 1e-9);
+        // 52 s less 75 L at 1.9625 L/s is 13.8 s of tyres, against the 15 s prior
+        assert!(costs.tyre_change_s > 13.8 && costs.tyre_change_s < 15.0);
+
+        // A tyre-only stop (no fuel added) was all tyres: 12 s
+        let mut pool = LapPool::new();
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(0.0),
+            tyres_changed: Some(true),
+            ..stop(1, 10, 12.0, "Medium", "Medium")
+        });
+        let tyres = pool
+            .estimate_pit_costs("Imola", "LMP2", None, priors)
+            .tyre_change_s;
+        assert!((tyres - 13.5).abs() < 1e-9, "tyres {tyres}");
+    }
+
+    #[test]
+    fn lane_loss_ignores_cautions_contact_back_to_back_and_implausible_stops() {
+        let priors = ShippedPriors::shipped();
+        let prior = priors.pit.lane_loss_s;
+        let lane = |pool: &LapPool| {
+            pool.estimate_pit_costs("Imola", "LMP2", None, priors)
+                .lane_loss_s
+        };
+
+        // One ordinary stop losing 20 s, weighed like the prior, moves it halfway
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 20.0);
+        assert!((lane(&pool) - (prior + 20.0) / 2.0).abs() < 1e-9);
+
+        // Under a full-course yellow the laps either side of the stop aren't green, so its 62 s
+        // says nothing of the pit lane
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 62.0);
+        for l in [9, 12] {
+            pool.push_lap(LapRow {
+                is_player: true,
+                green: false,
+                ..lap(1, l)
+            });
+        }
+        assert_eq!(lane(&pool), prior);
+
+        // Contact on the out lap
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 62.0);
+        pool.push_lap(LapRow {
+            is_player: true,
+            contact: true,
+            time_s: Some(134.0),
+            ..lap(1, 11)
+        });
+        assert_eq!(lane(&pool), prior);
+
+        // Back-to-back stops: each one's in or out lap holds part of the other
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 62.0);
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            ..stop(1, 11, 10.0, "Medium", "Medium")
+        });
+        assert_eq!(lane(&pool), prior);
+
+        // A green stop losing 200 s, past the prior plus four of its spreads, is a bad reading
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 200.0);
+        assert_eq!(lane(&pool), prior);
+    }
+
+    #[test]
+    fn stops_held_to_the_minimum_time_say_nothing_of_their_fill() {
+        // The rules hold every stop 40 s. Car 3 came in nearly empty after 29 laps and stood the
+        // 40 s on the same compound: the minimum set that, not its fill, so it may have taken a
+        // little fuel and kept its tyres, or anything up to 40 s of either
+        let priors = ShippedPriors::shipped();
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 3, 1..=33);
+        pool.push_stop(stop(3, 29, 40.0, "Medium", "Medium"));
+        let cars = [us(), car(3, 33)];
+        let held = LapPool::new().estimate_pit_costs("Imola", "LMP2", Some(40.0), priors);
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &held, &cars);
+        let r = state(&states, 3);
+        assert_eq!(r.tyres.p_changed, 0.5);
+        assert!(r.low_confidence && r.fuel.now.sd >= 10.0, "{r:?}");
+        // Without the minimum, the same stop is read as a fill
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        assert!(!state(&states, 3).low_confidence);
+
+        // Our 25 L in a stop held to 40 s doesn't make the refuel rate 0.625 L/s
+        let mut pool = LapPool::new();
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(25.0),
+            tyres_changed: Some(false),
+            ..stop(1, 10, 40.0, "Medium", "Medium")
+        });
+        let rate = |min| {
+            pool.estimate_pit_costs("Imola", "LMP2", min, priors)
+                .refuel_rate_l_per_s
+        };
+        assert_eq!(rate(Some(40.0)), priors.pit.refuel_rate_l_per_s);
+        assert!(rate(None) < priors.pit.refuel_rate_l_per_s);
+    }
+
+    #[test]
+    fn stops_past_the_replayed_four_keep_full_confidence() {
+        // Car 2 stopped every 12 laps for new tyres and the 30 L it had used (31.2 s: 16.2 s of
+        // fuel at 1.85 L/s, then 15 s of tyres), five times. Only the last four are replayed;
+        // leaving the first behind keeps the grid small, but nothing went unseen
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 2, 1..=64);
+        for (i, lap_no) in [12, 24, 36, 48, 60].into_iter().enumerate() {
+            let (before, after) = if i % 2 == 0 {
+                ("Medium", "Wet")
+            } else {
+                ("Wet", "Medium")
+            };
+            pool.push_stop(stop(2, lap_no, 31.2, before, after));
+        }
+        let cars = [us(), car(2, 64)];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        let r = state(&states, 2);
+        assert!(!r.low_confidence);
+        assert_eq!((r.tyres.p_changed, r.tyres.laps_if_changed), (1.0, 4));
+        // Each stop put back what the stint burnt, so the level it kept dates from before the
+        // replayed stops: its spread stays wide rather than a confident guess
+        let fuel = r.fuel.now;
+        assert!(
+            fuel.mean > 0.0 && fuel.mean < 75.0 && fuel.sd >= 10.0,
+            "{fuel:?}"
+        );
+    }
+
+    #[test]
+    fn an_energy_cars_repair_stop_says_nothing_of_its_tyres() {
+        // Car 10 stood 90 s on the same compound for 50% of energy (20 s at 2.5%/s): far longer
+        // than either tyre case, as it was repaired. The same stop without a repair reads as tyres
+        let mut pool = LapPool::new();
+        for l in 1..=12 {
+            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
+        }
+        let repair = PitStopRecord {
+            class: "Hypercar".into(),
+            energy_added_pct: Some(50.0),
+            repaired: Some(true),
+            ..stop(10, 10, 90.0, "Medium", "Medium")
+        };
+        let p_changed = |pool: &LapPool| {
+            let states = pool.infer_rival_states(
+                &race(),
+                "Hypercar",
+                None,
+                &shipped_costs(),
+                &[hypercar(10, 12)],
+            );
+            state(&states, 10).tyres.p_changed
+        };
+        pool.push_stop(repair.clone());
+        assert_eq!(p_changed(&pool), 0.5);
+        pool.push_stop(PitStopRecord {
+            repaired: Some(false),
+            ..repair
+        });
+        assert!(p_changed(&pool) > 0.99);
+    }
+
+    #[test]
+    fn non_finite_inputs_keep_every_estimate_finite() {
+        // Our lap 1 reads NaN fuel and time; car 2's stop, tank and live energy read NaN. Car 3
+        // hasn't stopped, so its fuel rests on our NaN start
+        let mut pool = LapPool::new();
+        pool.push_lap(LapRow {
+            is_player: true,
+            fuel_start_l: Some(f64::NAN),
+            fuel_used_l: Some(f64::NAN),
+            time_s: Some(f64::NAN),
+            ..lap(0, 1)
+        });
+        push_laps(&mut pool, 2, 1..=20);
+        push_laps(&mut pool, 3, 1..=20);
+        pool.push_stop(PitStopRecord {
+            stationary_s: Some(f64::NAN),
+            fuel_added_l: Some(f64::NAN),
+            ..stop(2, 10, 0.0, "Medium", "Medium")
+        });
+        let rival = CarNow {
+            tank_capacity_l: Some(f64::NAN),
+            energy_left_pct: Some(f64::NAN),
+            ..car(2, 20)
+        };
+        let us = CarNow {
+            tank_capacity_l: Some(f64::INFINITY),
+            ..us()
+        };
+        let priors = ShippedPriors::shipped();
+        let costs = pool.estimate_pit_costs("Imola", "LMP2", Some(f64::NAN), priors);
+        assert!(costs.lane_loss_s.is_finite() && costs.refuel_rate_l_per_s.is_finite());
+        assert!(costs.tyre_change_s.is_finite() && costs.min_stop_s.is_none());
+
+        let finite = |e: Estimate| e.mean.is_finite() && e.sd.is_finite();
+        for our_use in [None, Some(f64::NAN)] {
+            let cars = [us.clone(), rival.clone(), car(3, 20)];
+            let states = pool.infer_rival_states(&race(), "LMP2", our_use, &costs, &cars);
+            let r = state(&states, 2);
+            assert!(finite(r.fuel.now) && finite(r.fuel.burn_per_lap), "{r:?}");
+            assert!(r.tyres.p_changed.is_finite() && r.low_confidence);
+            let r = state(&states, 3);
+            assert!(finite(r.fuel.now) && finite(r.fuel.burn_per_lap), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_partial_fill_carries_the_refuel_rates_spread_into_the_fuel() {
+        // Car 3 came in nearly empty after 29 laps and took 20 s of fuel (37 L at 1.85 L/s)
+        // before its Wets. One stop's rate spread (0.3 L/s) makes that fill ±6 L. Car 4's 55 s
+        // stop filled its tank, which is full whatever the rate
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 3, 1..=31);
+        pool.push_stop(stop(3, 29, 35.0, "Medium", "Wet"));
+        push_laps(&mut pool, 4, 1..=31);
+        pool.push_stop(stop(4, 29, 55.0, "Medium", "Wet"));
+        let cars = [us(), car(3, 31), car(4, 31)];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
+        let (partial, full) = (state(&states, 3).fuel.now, state(&states, 4).fuel.now);
+        assert!(partial.sd > 5.5, "{partial:?}");
+        assert!(full.sd < 3.0, "{full:?}");
+    }
+
+    #[test]
+    fn an_energy_reading_laps_out_of_date_gives_way_to_the_live_one() {
+        // Car 10's rows stop at lap 8 (the derived thread is behind), but it has done 10 laps and
+        // reads 52% live
+        let mut pool = LapPool::new();
+        for l in 1..=8 {
+            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
+        }
+        let live = CarNow {
+            energy_left_pct: Some(52.0),
+            ..hypercar(10, 10)
+        };
+        let states = pool.infer_rival_states(&race(), "Hypercar", None, &shipped_costs(), &[live]);
+        assert_eq!(state(&states, 10).fuel.now.mean, 52.0);
+    }
+
+    // Stage 1.3
+
+    use crate::engineer::strategy::math::{KeyedRng, RngPurpose};
+
+    /// Racing at Imola in LMP2 on Mediums or Wets, the multipliers at 1
+    fn fit_ctx() -> FitContext {
+        FitContext {
+            session: race(),
+            track: "Imola".into(),
+            class: "LMP2".into(),
+            game_build: None,
+            cars: Vec::new(),
+            compounds: vec![Compound::from_name("Medium"), Compound::from_name("Wet")],
+            estimated_lap_time_s: None,
+            track_temp_c: None,
+            game_use_per_lap: None,
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            min_stop_s: None,
+            live_damage: None,
+        }
+    }
+
+    fn fit(pool: &LapPool, ctx: &FitContext) -> FittedCalibration {
+        let mut rng = KeyedRng::new(1, 0, 0, RngPurpose::ParamDraw);
+        pool.fit(ctx, ShippedPriors::shipped(), &mut rng)
+    }
+
+    /// A clear lap at 25 °C
+    fn cond(compound: &Compound, wetness: f64, tyre_age: f64, load: f64) -> LapConditions<'_> {
+        LapConditions {
+            compound,
+            wetness,
+            tyre_age,
+            load,
+            lapped: false,
+            track_c: 25.0,
+        }
+    }
+
+    /// A car's lap time at the posterior mean
+    fn mean_lap(cal: &FittedCalibration, vehicle: i64, lap: &LapConditions) -> f64 {
+        cal.lap_time_with(&cal.mean, Some(vehicle), lap)
+    }
+
+    /// The passing chance at the posterior mode
+    fn mode_pass(cal: &FittedCalibration, pace_delta_s: f64) -> f64 {
+        cal.passing_with(&cal.mean, pace_delta_s)
+    }
+
+    /// The spread of a car's lap time over the draws
+    fn spread_s(cal: &FittedCalibration, vehicle: i64, lap: &LapConditions) -> f64 {
+        let times: Vec<f64> = (0..DRAWS)
+            .map(|i| cal.lap_time_s(i, vehicle, lap))
+            .collect();
+        let mean = times.iter().sum::<f64>() / DRAWS as f64;
+        (times.iter().map(|t| (t - mean).powi(2)).sum::<f64>() / DRAWS as f64).sqrt()
+    }
+
+    #[test]
+    fn ridge_fit_decouples_fuel_and_tyre_age_and_extrapolates_unseen_wetness_from_priors() {
+        // The truth, on log lap time: +0.0013 per lap of tyre age (~0.12 s/lap) and +0.00055 per
+        // litre (~0.05 s/L), away from the shipped priors so they can't pass for a fit. Within a
+        // stint both move with the lap, so a rival's stint can't tell them apart. Our fuel-only
+        // stop at lap 20 refills the tank on old tyres, and our stop at lap 40 fits new tyres,
+        // which does. Every lap is dry
+        const AGE: f64 = 0.0013;
+        const FUEL: f64 = 0.00055;
+        let truth = |offset: f64, age: f64, fuel: f64| {
+            (94f64.ln() + offset + AGE * age + FUEL * fuel).exp()
+        };
+        let mut noise = KeyedRng::new(7, 0, 0, RngPurpose::LapNoise);
+        let mut noisy = |t: f64| t * (0.002 * normal(&mut noise)).exp();
+
+        let mut pool = LapPool::new();
+        for l in 2..=60 {
+            let stint_from = if l > 40 {
+                41
+            } else if l > 20 {
+                21
+            } else {
+                1
+            };
+            let tyres_from = if l > 40 { 41 } else { 1 };
+            let fuel = 75.0 - 2.5 * (l - stint_from) as f64;
+            let age = (l - tyres_from) as f64;
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(noisy(truth(0.0, age, fuel))),
+                fuel_start_l: Some(fuel),
+                fuel_used_l: Some(2.5),
+                pit: matches!(l, 20 | 21 | 40 | 41),
+                ..lap(1, l)
+            });
+        }
+        for (lap_no, tyres) in [(20, false), (40, true)] {
+            pool.push_stop(PitStopRecord {
+                is_player: true,
+                fuel_added_l: Some(47.5),
+                tyres_changed: Some(tyres),
+                ..stop(1, lap_no, 25.0, "Medium", "Medium")
+            });
+        }
+        // Five rivals a few tenths apart run one stint each from a full tank, their fuel hidden
+        for (vehicle, offset) in [(2, -0.004), (3, -0.002), (4, 0.0), (5, 0.002), (6, 0.004)] {
+            for l in 2..=30 {
+                let age = (l - 1) as f64;
+                pool.push_lap(LapRow {
+                    time_s: Some(noisy(truth(offset, age, 75.0 - 2.5 * age))),
+                    ..lap(vehicle, l)
+                });
+            }
+        }
+        let mut cars = vec![CarNow {
+            is_player: true,
+            ..car(1, 60)
+        }];
+        cars.extend((2..=6).map(|v| car(v, 30)));
+        let cal = fit(&pool, &FitContext { cars, ..fit_ctx() });
+
+        let (medium, wet) = (Compound::from_name("Medium"), Compound::from_name("Wet"));
+        let ours = |c, w, age, load| mean_lap(&cal, 1, &cond(c, w, age, load));
+        let slope = (ours(&medium, 0.0, 20.0, 40.0) - ours(&medium, 0.0, 0.0, 40.0)) / 20.0;
+        let true_slope = (truth(0.0, 20.0, 40.0) - truth(0.0, 0.0, 40.0)) / 20.0;
+        assert!(
+            (slope - true_slope).abs() < 0.015,
+            "{slope} s/lap, true {true_slope}"
+        );
+        let per_litre = (ours(&medium, 0.0, 10.0, 70.0) - ours(&medium, 0.0, 10.0, 10.0)) / 60.0;
+        let true_per_litre = (truth(0.0, 10.0, 70.0) - truth(0.0, 10.0, 10.0)) / 60.0;
+        assert!(
+            (per_litre - true_per_litre).abs() < 0.01,
+            "{per_litre} s/L, true {true_per_litre}"
+        );
+        // A rival's level is its own
+        let rival = mean_lap(&cal, 6, &cond(&medium, 0.0, 0.0, 40.0));
+        assert!(
+            (rival - truth(0.004, 0.0, 40.0)).abs() < 0.2,
+            "rival {rival}"
+        );
+
+        // No wet laps: the priors put Wets ahead of slicks at 0.4, and spread it wider than the
+        // dry pace the laps pin down
+        assert!(ours(&wet, 0.4, 0.0, 40.0) < ours(&medium, 0.4, 0.0, 40.0));
+        let wet_sd = spread_s(&cal, 1, &cond(&wet, 0.4, 0.0, 40.0));
+        let dry_sd = spread_s(&cal, 1, &cond(&medium, 0.0, 0.0, 40.0));
+        assert!(wet_sd > 1.5 * dry_sd, "wet {wet_sd} dry {dry_sd}");
+        assert!(!cal.low_confidence);
+
+        let snap = cal.snapshot(0.0, 60.0);
+        let pace = |c: &Compound| snap.pace.iter().find(|p| p.compound == *c).unwrap();
+        assert_eq!(pace(&medium).source, PaceSource::Weekend);
+        assert!(pace(&medium).own_laps > 40.0);
+        assert_eq!(pace(&wet).source, PaceSource::Prior);
+        assert_eq!(pace(&wet).own_laps, 0.0);
+        assert!(
+            (snap.use_per_lap.mean - 2.5).abs() < 0.05,
+            "{:?}",
+            snap.use_per_lap
+        );
+        assert!(
+            snap.tyre_laps_to_floor
+                .is_some_and(|l| l.is_finite() && l > 0.0)
+        );
+    }
+
+    #[test]
+    fn huber_irls_resists_right_skewed_spin_outliers_while_damage_residual_keeps_them() {
+        // Our clean laps alternate 93.9 and 94.1 s; laps 10 and 20 are 109 s spins, still green
+        let mut pool = LapPool::new();
+        for l in 2..=31 {
+            let time = match l {
+                10 | 20 => 109.0,
+                _ if l % 2 == 0 => 93.9,
+                _ => 94.1,
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                ..lap(1, l)
+            });
+        }
+        let medium = Compound::from_name("Medium");
+        let clean = |cal: &FittedCalibration| mean_lap(cal, 1, &cond(&medium, 0.0, 15.0, 37.5));
+        // Bodywork damage on lap 32, whose first sector of three came in 1.8 s down
+        let damage = LiveDamageInput {
+            has_bodywork_damage: true,
+            since_lap: 32,
+            clean_sector_s: vec![31.3, 31.4, 31.3],
+            current_sector_s: vec![33.1],
+            impact_into_lap_s: None,
+        };
+        let damaged = FitContext {
+            live_damage: Some(damage),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &damaged);
+        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
+        let noise_s = cal.lap_noise_sd * 94.0;
+        assert!(noise_s < 1.2, "noise {noise_s}");
+        let recent = cal.recent_residual_s(1).unwrap();
+        assert!(recent.abs() < 0.5, "recent {recent}");
+        // Before a damaged lap completes, the sector seeds the loss: 1.8 s over a third of it
+        assert!(cal.damage_residual_s > 3.0, "{}", cal.damage_residual_s);
+
+        // The incident lap, then two damaged laps 4 s down (past the outlier threshold): they
+        // count in full, and leave the clean pace alone
+        pool.push_lap(LapRow {
+            is_player: true,
+            time_s: Some(96.0),
+            ..lap(1, 32)
+        });
+        for l in [33, 34] {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(98.0),
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &damaged);
+        assert!(
+            (cal.damage_residual_s - 4.0).abs() < 0.5,
+            "{}",
+            cal.damage_residual_s
+        );
+        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
+        // Undamaged, they're slow laps, not a damage loss
+        assert_eq!(fit(&pool, &fit_ctx()).damage_residual_s, 0.0);
+    }
+
+    #[test]
+    fn zero_lap_cold_start_uses_estimated_lap_time_plus_shipped_wetness_priors() {
+        // Review Focus #2: no laps at all, our mEstimatedLapTime 93.75 s, taken at half our 75 L
+        // tank and the current track temperature
+        let pool = LapPool::new();
+        let ctx = FitContext {
+            estimated_lap_time_s: Some(93.75),
+            track_temp_c: Some(31.0),
+            cars: vec![us()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let (medium, wet) = (Compound::from_name("Medium"), Compound::from_name("Wet"));
+        let at = |c, w| {
+            mean_lap(
+                &cal,
+                0,
+                &LapConditions {
+                    track_c: 31.0,
+                    ..cond(c, w, 0.0, 37.5)
+                },
+            )
+        };
+        assert!(
+            (at(&medium, 0.0) - 93.75).abs() < 0.01,
+            "{}",
+            at(&medium, 0.0)
+        );
+        assert!(at(&medium, 0.4) > 93.75 + 10.0, "{}", at(&medium, 0.4));
+        assert!(at(&wet, 0.4) < at(&medium, 0.4));
+        assert!(cal.low_confidence);
+        // A full tank is slower by the shipped load coefficient
+        let full = mean_lap(&cal, 0, &cond(&medium, 0.0, 0.0, 75.0));
+        assert!(full > 93.75 + 0.5 && full < 93.75 + 1.5, "{full}");
+        // Unknown pace spreads wide
+        assert!(spread_s(&cal, 0, &cond(&medium, 0.0, 0.0, 0.0)) > 1.0);
+        // A compound the fit never heard of takes its class's prior
+        let soft = Compound::from_name("Soft");
+        assert!((at(&soft, 0.0) - 93.75).abs() < 0.01);
+
+        let snap = cal.snapshot(0.0, 80.0);
+        let medium_now = snap.pace.iter().find(|p| p.compound == medium).unwrap();
+        assert!(
+            (medium_now.lap_s.mean - 93.75).abs() < 0.01,
+            "{medium_now:?}"
+        );
+        assert_eq!(snap.pace.len(), 2, "the generic compounds aren't listed");
+        let snap = cal.snapshot(0.4, 80.0);
+        assert!(snap.low_confidence && snap.tyre_laps_to_floor.is_none());
+        assert!(
+            snap.pace
+                .iter()
+                .all(|p| p.source == PaceSource::Prior && p.own_laps == 0.0)
+        );
+
+        // Without the estimate either, everything stays finite
+        for cal in [
+            cal,
+            fit(
+                &pool,
+                &FitContext {
+                    estimated_lap_time_s: None,
+                    ..fit_ctx()
+                },
+            ),
+        ] {
+            for i in 0..DRAWS {
+                for (c, w) in [(&medium, 0.0), (&wet, 0.4), (&soft, 1.0)] {
+                    let t = cal.lap_time_s(i, 0, &cond(c, w, 10.0, 50.0));
+                    assert!(t.is_finite() && t > 0.0, "{t}");
+                    let u = cal.use_per_lap(i, 0, c, w);
+                    assert!(u.is_finite() && u > 0.0, "{u}");
+                    let wear = cal.our_wear_pct_per_lap(i, c, w);
+                    assert!(wear.is_finite() && wear > 0.0, "{wear}");
+                    let p = cal.passing_chance(i, 0.5);
+                    assert!(p > 0.0 && p < 1.0, "{p}");
+                }
+            }
+            // Wear and passing are uncertain draw to draw
+            let wears: Vec<f64> = (0..DRAWS)
+                .map(|i| cal.our_wear_pct_per_lap(i, &medium, 0.0))
+                .collect();
+            assert!(
+                wears.iter().any(|w| (w - wears[0]).abs() > 0.01),
+                "{wears:?}"
+            );
+            let passes: Vec<f64> = (0..DRAWS).map(|i| cal.passing_chance(i, 0.5)).collect();
+            assert!(
+                passes.iter().any(|p| (p - passes[0]).abs() > 0.01),
+                "{passes:?}"
+            );
+            let snap = cal.snapshot(0.0, 80.0);
+            assert!(snap.lap_noise_sd_s.is_finite() && snap.use_per_lap.sd.is_finite());
+            for pace in &snap.pace {
+                assert!(pace.lap_s.mean.is_finite() && pace.lap_s.sd.is_finite());
+                assert!(pace.fresh_laps_to_floor.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn passing_chance_shrinks_toward_all_tracks_prior_when_track_has_no_battles() {
+        let prior = &ShippedPriors::shipped().passing;
+        let shipped = |delta: f64| sigmoid(prior.intercept + prior.per_pace_delta_s * delta);
+        // Car 2 runs half a second behind car 3, as fast, for 40 laps, passing it on `passes`
+        let battles = |track: &str, passes: i64| -> Vec<LapRow> {
+            (2..=41)
+                .flat_map(|l| {
+                    let follower = LapRow {
+                        track: track.into(),
+                        class_car_ahead: Some(CarAhead {
+                            vehicle_id: 3,
+                            gap_s: 0.5,
+                            passed: l - 2 < passes,
+                        }),
+                        ..lap(2, l)
+                    };
+                    let leader = LapRow {
+                        track: track.into(),
+                        ..lap(3, l)
+                    };
+                    [follower, leader]
+                })
+                .collect()
+        };
+        let smooth = |cal: &FittedCalibration| {
+            let p: Vec<f64> = (-20..=20)
+                .map(|i| mode_pass(cal, f64::from(i) * 0.1))
+                .collect();
+            p.iter().all(|p| *p > 0.0 && *p < 1.0) && p.windows(2).all(|w| w[1] > w[0])
+        };
+
+        // No battles anywhere: the shipped prior
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 2, 1..=20);
+        let cal = fit(&pool, &fit_ctx());
+        assert!(smooth(&cal));
+        assert!((mode_pass(&cal, 0.5) - shipped(0.5)).abs() < 1e-9);
+
+        // Passes at Spa on 30 laps of 40: Imola, with no battles of its own, follows Spa
+        pool.ingest_digest(LapDigest {
+            source: "spa".into(),
+            laps: battles("Spa", 30),
+            stops: Vec::new(),
+        });
+        let cal = fit(&pool, &fit_ctx());
+        assert!(smooth(&cal));
+        assert_eq!(cal.passing.battles, 0);
+        assert!(mode_pass(&cal, 0.0) > 0.3, "{}", mode_pass(&cal, 0.0));
+
+        // Imola's own 40 battles without a pass pull its chance below the prior
+        let mut pool = LapPool::new();
+        for row in battles("Imola", 0) {
+            pool.push_lap(row);
+        }
+        let cal = fit(&pool, &fit_ctx());
+        assert_eq!(cal.passing.battles, 40);
+        assert!(smooth(&cal));
+        assert!(mode_pass(&cal, 0.0) < shipped(0.0) / 2.0);
+    }
+
+    #[test]
+    fn knot_priors_keep_the_shipped_marginal_spreads_with_correlated_neighbours() {
+        // The lap-time prior alone, sampled: each knot keeps its shipped spread however many
+        // neighbours it has, and adjacent knots move together
+        let priors = ShippedPriors::shipped();
+        let medium = Compound::from_name("Medium");
+        let layout = Layout::new(vec![medium.clone()], vec![race()]);
+        let prior = layout.prior("LMP2", false, priors);
+        let factor = factor_spd(&prior.precision, prior.n());
+        let mut rng = KeyedRng::new(3, 0, 0, RngPurpose::ParamDraw);
+        let draws = cholesky_sample_draws(&factor, &prior.mean, 4000, &mut rng);
+        let n = draws.len() as f64;
+        let mean = |i: usize| draws.iter().map(|d| d[i]).sum::<f64>() / n;
+        let cov = |i: usize, j: usize| {
+            let (mi, mj) = (mean(i), mean(j));
+            draws.iter().map(|d| (d[i] - mi) * (d[j] - mj)).sum::<f64>() / n
+        };
+        let generic_wet = layout.index(&generic(true));
+        for (offset, curve) in [
+            (layout.pace(0), priors.pace_curve("LMP2", &medium)),
+            (layout.age(0), priors.age_slope_curve("LMP2", &medium)),
+            (
+                layout.pace(generic_wet),
+                priors.pace_curve("LMP2", &generic(true)),
+            ),
+        ] {
+            for k in 0..6 {
+                let sd = cov(offset + k, offset + k).sqrt();
+                assert!(
+                    (sd / curve.sd[k] - 1.0).abs() < 0.1,
+                    "knot {k} at {offset}: {sd}, shipped {}",
+                    curve.sd[k]
+                );
+                assert!((mean(offset + k) - curve.mean[k]).abs() < 0.1 * curve.sd[k]);
+            }
+            for k in 0..5 {
+                let (i, j) = (offset + k, offset + k + 1);
+                let corr = cov(i, j) / (cov(i, i) * cov(j, j)).sqrt();
+                assert!((corr - KNOT_CORRELATION).abs() < 0.05, "{k}: {corr}");
+            }
+        }
+    }
+
+    #[test]
+    fn damage_residual_reads_green_laps_and_sectors_after_the_impact_and_is_capped() {
+        // Our clean dry laps alternate 93.9 and 94.1 s; bodywork damage on lap 32
+        let mut pool = LapPool::new();
+        for l in 2..=31 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(if l % 2 == 0 { 93.9 } else { 94.1 }),
+                ..lap(1, l)
+            });
+        }
+        let damaged = |current_sector_s: Vec<f64>, impact_into_lap_s: Option<f64>| FitContext {
+            live_damage: Some(LiveDamageInput {
+                has_bodywork_damage: true,
+                since_lap: 32,
+                clean_sector_s: vec![31.3, 31.4, 31.3],
+                current_sector_s,
+                impact_into_lap_s,
+            }),
+            ..fit_ctx()
+        };
+        // A spin 10 s into the lap costs 14 s in sector 1; sector 2, after it, is 0.9 s down
+        let spun = vec![45.3, 32.3];
+        let cal = fit(&pool, &damaged(spun.clone(), Some(10.0)));
+        let after = (32.3 - 31.4) * 94.0 / 31.4;
+        assert!(
+            (cal.damage_residual_s - after).abs() < 0.4,
+            "{} against {after}",
+            cal.damage_residual_s
+        );
+        // Without the impact's time the spin counts, up to the cap
+        let cal = fit(&pool, &damaged(spun, None));
+        let most = DAMAGE_MOST_SHARE * 94.0;
+        assert!(
+            (cal.damage_residual_s - most).abs() < 0.2,
+            "{}",
+            cal.damage_residual_s
+        );
+        // No sector has started since the impact yet: nothing to read
+        let cal = fit(&pool, &damaged(vec![45.3], Some(10.0)));
+        assert_eq!(cal.damage_residual_s, 0.0);
+
+        // The incident lap, a safety-car lap at 140 s, then a green lap 4 s down: only that
+        pool.push_lap(LapRow {
+            is_player: true,
+            time_s: Some(96.0),
+            ..lap(1, 32)
+        });
+        pool.push_lap(LapRow {
+            is_player: true,
+            time_s: Some(140.0),
+            green: false,
+            ..lap(1, 33)
+        });
+        pool.push_lap(LapRow {
+            is_player: true,
+            time_s: Some(98.0),
+            ..lap(1, 34)
+        });
+        let cal = fit(&pool, &damaged(Vec::new(), None));
+        assert!(
+            (cal.damage_residual_s - 4.0).abs() < 0.5,
+            "{}",
+            cal.damage_residual_s
+        );
+
+        // Our last lap was at 40% wetness, 114 s: the live sector is read against the wet lap,
+        // not the dry best sectors
+        let mut pool = LapPool::new();
+        for l in 2..=31 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(if l == 31 { 114.0 } else { 94.0 }),
+                wetness_avg_pct: Some(if l == 31 { 40.0 } else { 0.0 }),
+                ..lap(1, l)
+            });
+        }
+        let sector = 114.0 * 31.3 / 94.0 + 1.8;
+        let cal = fit(&pool, &damaged(vec![sector], None));
+        assert!(
+            cal.damage_residual_s > 3.5 && cal.damage_residual_s < 7.5,
+            "{}",
+            cal.damage_residual_s
+        );
+    }
+
+    #[test]
+    fn a_compound_without_laps_or_named_in_another_case_reads_a_fitted_block() {
+        // Our laps on Mediums only; Softs and "medium" never seen by that name
+        let mut pool = LapPool::new();
+        for l in 2..=30 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            compounds: vec![Compound::from_name("Medium")],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let (medium, lower) = (Compound::from_name("Medium"), Compound::from_name("medium"));
+        let (soft, rain) = (Compound::from_name("Soft"), Compound::from_name("Rain"));
+        let at = |c| cond(c, 0.0, 0.0, 37.5);
+        for i in 0..DRAWS {
+            assert_eq!(
+                cal.lap_time_s(i, 1, &at(&lower)),
+                cal.lap_time_s(i, 1, &at(&medium))
+            );
+        }
+        // An unknown compound keeps its prior's spread: it's not pinned by the Mediums' laps
+        let (soft_sd, medium_sd) = (
+            spread_s(&cal, 1, &at(&soft)),
+            spread_s(&cal, 1, &at(&medium)),
+        );
+        assert!(
+            soft_sd > 0.5 && soft_sd > 3.0 * medium_sd,
+            "soft {soft_sd} medium {medium_sd}"
+        );
+        assert!((mean_lap(&cal, 1, &at(&soft)) - mean_lap(&cal, 1, &at(&medium))).abs() < 0.2);
+        // A wet one unknown by name is a Wet: faster than slicks at 40%
+        let wet_at = |c| cond(c, 0.4, 0.0, 37.5);
+        assert!(mean_lap(&cal, 1, &wet_at(&rain)) < mean_lap(&cal, 1, &wet_at(&medium)));
+        assert!(spread_s(&cal, 1, &wet_at(&rain)) > 0.5);
+        let wears: Vec<f64> = (0..DRAWS)
+            .map(|i| cal.our_wear_pct_per_lap(i, &soft, 0.0))
+            .collect();
+        assert!(
+            wears.iter().any(|w| (w - wears[0]).abs() > 0.01),
+            "{wears:?}"
+        );
+        let snap = cal.snapshot(0.0, 80.0);
+        assert_eq!(snap.pace.len(), 1);
+    }
+
+    #[test]
+    fn history_on_this_track_sets_base_pace_before_the_estimate() {
+        // No laps this weekend; our mEstimatedLapTime says 90 s
+        let ctx = FitContext {
+            estimated_lap_time_s: Some(90.0),
+            cars: vec![us()],
+            ..fit_ctx()
+        };
+        let medium = Compound::from_name("Medium");
+        let at = cond(&medium, 0.0, 0.0, 37.5);
+        let practice = SessionId {
+            session_type: "practice".into(),
+            number: 1,
+        };
+        let digest =
+            |source: &str, track: &str, vehicle: i64, is_player: bool, time: f64| LapDigest {
+                source: source.into(),
+                laps: (2..=20)
+                    .map(|l| LapRow {
+                        session: practice.clone(),
+                        track: track.into(),
+                        is_player,
+                        time_s: Some(time),
+                        ..lap(vehicle, l)
+                    })
+                    .collect(),
+                stops: Vec::new(),
+            };
+        // Our laps at Spa say nothing of Imola's pace; a rival's at Imola is the class's
+        let mut pool = LapPool::new();
+        pool.ingest_digest(digest("spa", "Spa", 0, true, 130.0));
+        pool.ingest_digest(digest("imola-rival", "Imola", 5, false, 97.0));
+        let cal = fit(&pool, &ctx);
+        let ours = mean_lap(&cal, 0, &at);
+        assert!((ours - 97.0).abs() < 1.5, "{ours}");
+        // Our own at Imola come first
+        pool.ingest_digest(digest("imola-ours", "Imola", 0, true, 100.0));
+        let cal = fit(&pool, &ctx);
+        let ours = mean_lap(&cal, 0, &at);
+        assert!((ours - 100.0).abs() < 1.5, "{ours}");
+        assert!(cal.low_confidence);
+    }
+
+    #[test]
+    fn each_car_without_laps_draws_its_own_level() {
+        // A rival with laps; cars 7 and 8 have none
+        let mut pool = LapPool::new();
+        push_laps(&mut pool, 2, 2..=20);
+        let ctx = FitContext {
+            cars: vec![us(), car(2, 20), car(7, 0), car(8, 0)],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let medium = Compound::from_name("Medium");
+        let at = cond(&medium, 0.0, 0.0, 37.5);
+        let gaps: Vec<f64> = (0..DRAWS)
+            .map(|i| cal.lap_time_s(i, 7, &at) - cal.lap_time_s(i, 8, &at))
+            .collect();
+        assert!(gaps.iter().all(|g| g.abs() > 1e-9), "{gaps:?}");
+        // Each spread by the class's: their gap's spread is √2 of it (~4 s here)
+        let sd = (gaps.iter().map(|g| g * g).sum::<f64>() / DRAWS as f64).sqrt();
+        assert!(sd > 2.0 && sd < 8.0, "{sd}");
+        // A car keeps its level within a draw, and at the mean both take the class's
+        assert_eq!(cal.lap_time_s(3, 7, &at), cal.lap_time_s(3, 7, &at));
+        assert_eq!(mean_lap(&cal, 7, &at), mean_lap(&cal, 8, &at));
+    }
+}
