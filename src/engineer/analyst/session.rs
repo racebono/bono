@@ -257,6 +257,11 @@ impl RaceAnalyst {
         }
     }
 
+    /// Whether the worker is currently running
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Whether the worker runs and may still wake, drawing on the lease: once Bono Cloud refused
     /// it (halted), it won't ask again this race
     pub fn draws_on_lease(&self) -> bool {
@@ -404,6 +409,7 @@ fn next_tick(
             strategy_settled: strategy.is_some(),
             // The worker's to set, from the plans
             strategy_flip: false,
+            immediate_strategy_flip: false,
             // Our next stop while the engine would stay out, if most of its races make it; a box
             // move is a stop this lap
             projected_stop_lap: top

@@ -60,7 +60,8 @@ pub enum WakeReason {
     // Standard: wait for the wake in flight and the cooldown
     /// The race's first brief, once the strategy engine settles
     InitialBaseline,
-    /// The strategy engine's top move changed and held, and the brief doesn't cover it
+    /// The strategy engine's top move changed and held, and the brief doesn't cover it (a
+    /// different call this lap wakes urgently; a near-term `follows` shift waits for the cooldown)
     StrategyFlipHeld,
     /// A weather change surprised both the forecast and the plan
     WeatherSurprise,
@@ -123,9 +124,13 @@ pub struct GateInput {
     pub track_limit_points_left: Option<u32>,
     /// Whether the strategy engine has published plans this race (its first settled batch)
     pub strategy_settled: bool,
-    /// The strategy engine's preferred plan changed and held (see
-    /// `proactive::StrategyFlipTracker`). Set for one tick only.
+    /// The strategy engine's preferred plan changed and held (Track 2 `follows` shift: standard
+    /// cooldown; see `proactive::StrategyFlipTracker`). Set for one tick only.
     pub strategy_flip: bool,
+    /// The strategy engine's leading call this lap changed and held (Track 1
+    /// `FlipKind::ImmediateMove`): wakes urgently so a late box-now / cancellation flip isn't
+    /// trapped behind the standard cooldown. Set for one tick only.
+    pub immediate_strategy_flip: bool,
     pub projected_stop_lap: Option<u32>,
     pub in_pit_window: bool,
     /// Our car's completed pit stops
@@ -360,6 +365,13 @@ impl WakeGate {
                 }
             }
         }
+        if now.strategy_settled
+            && self.phase != Some(RacePhase::BeforeGreen)
+            && self.baseline_done
+            && now.immediate_strategy_flip
+        {
+            reasons.push(WakeReason::StrategyFlipHeld);
+        }
         if now.pilot_remark.is_some() {
             reasons.push(WakeReason::PilotRadio);
         }
@@ -377,7 +389,7 @@ impl WakeGate {
             if !self.baseline_done {
                 self.baseline_done = true;
                 reasons.push(WakeReason::InitialBaseline);
-            } else if now.strategy_flip {
+            } else if now.strategy_flip && !now.immediate_strategy_flip {
                 reasons.push(WakeReason::StrategyFlipHeld);
             }
         }
@@ -441,6 +453,7 @@ mod tests {
             track_limit_points_left: Some(3),
             strategy_settled: true,
             strategy_flip: false,
+            immediate_strategy_flip: false,
             projected_stop_lap: Some(30),
             in_pit_window: false,
             our_pit_stops: 0,
@@ -636,6 +649,40 @@ mod tests {
         assert_eq!(
             fresh.evaluate(&flip(1), None),
             standard(vec![WakeReason::InitialBaseline])
+        );
+
+        // Within the 90 s cooldown: Track-2 follows shifts defer, Track-1 this-lap flips wake
+        // urgently (and supersede an in-flight wake)
+        let mut gate = baseline_done_gate();
+        let shift_soon = GateInput {
+            now_s: 140.0,
+            strategy_flip: true,
+            ..dry_lap(2)
+        };
+        assert_eq!(gate.evaluate(&shift_soon, None), WakeDecision::DeferCooldown);
+        let immediate_soon = GateInput {
+            now_s: 150.0,
+            immediate_strategy_flip: true,
+            ..dry_lap(2)
+        };
+        assert_eq!(
+            gate.evaluate(&immediate_soon, None),
+            WakeDecision::Start {
+                urgent: true,
+                reasons: vec![WakeReason::StrategyFlipHeld],
+            }
+        );
+        // Supersedes while that wake is still in flight
+        let immediate_again = GateInput {
+            now_s: 160.0,
+            immediate_strategy_flip: true,
+            ..dry_lap(2)
+        };
+        assert_eq!(
+            gate.evaluate(&immediate_again, None),
+            WakeDecision::Supersede {
+                reasons: vec![WakeReason::StrategyFlipHeld],
+            }
         );
     }
 

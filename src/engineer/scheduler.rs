@@ -10,6 +10,8 @@ use std::time::Instant;
 
 /// Seconds kept clear before each braking point: the pilot's headspace before the board
 pub const BRAKE_BUFFER_S: f64 = 1.5;
+/// Speed below which the car counts as stopped (m/s), free to talk to even inside a braking zone
+pub const STOPPED_SPEED_MPS: f64 = 1.0;
 /// Brake pedal that counts as braking
 const BRAKE_ON: f64 = 0.10;
 /// Throttle that counts as back on after a corner
@@ -210,6 +212,7 @@ pub struct TrackNow {
     pub lap_distance_m: f64,
     pub track_length_m: f64,
     pub braking: bool,
+    pub stopped: bool,
     pub in_pit_lane: bool,
     pub under_fcy: bool,
     pub pit_stops: u32,
@@ -354,10 +357,11 @@ fn fits(track: Option<&TrackNow>, duration_s: f64) -> bool {
     let Some(track) = track else {
         return true;
     };
-    // No racing braking zones under caution or in the pit lane; before any lap's windows, only
-    // braking itself is known
+    // No racing braking zones under caution, in the pit lane, or while stopped; before any lap's
+    // windows, only braking itself is known
     track.under_fcy
         || track.in_pit_lane
+        || track.stopped
         || (!track.has_windows && !track.braking)
         || track.time_to_next_brake_s.is_some_and(|left| left >= duration_s)
         // Longer than every stretch of the lap: at the start of the longest
@@ -751,6 +755,7 @@ mod tests {
             lap_distance_m: 1200.0,
             track_length_m: 5000.0,
             braking: false,
+            stopped: false,
             in_pit_lane: false,
             under_fcy: true,
             pit_stops: 1,
@@ -819,6 +824,7 @@ mod tests {
             lap_distance_m: 1000.0,
             track_length_m: 5000.0,
             braking: false,
+            stopped: false,
             in_pit_lane: false,
             under_fcy: false,
             pit_stops: 0,
@@ -931,6 +937,11 @@ mod tests {
         })));
         assert!(releases(Some(TrackNow {
             in_pit_lane: true,
+            ..left(None)
+        })));
+        assert!(releases(Some(TrackNow {
+            stopped: true,
+            braking: true,
             ..left(None)
         })));
         assert!(releases(None));

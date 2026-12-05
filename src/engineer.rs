@@ -211,8 +211,9 @@ pub struct Engineer {
     next_parked: u64,
     /// The recording crossed into another epoch since the scheduler last stepped
     epoch_crossed: bool,
-    /// Told each proactive call's text as it starts playing (the answer path's transcript)
-    on_proactive_played: Option<Box<dyn FnMut(&str) + Send>>,
+    /// Proactive calls that played before the pilot's first question opened a cloud session,
+    /// drained into the first [`SpokenTranscript`] so follow-ups like "Why box now?" see them
+    played_before_session: VecDeque<String>,
     /// Bono Cloud's session lease for the signed-in account (its user id), which the
     /// conversation and the race analyst share: ended here, once the game's over, neither uses
     /// it, the account changes, or the app quits
@@ -849,7 +850,7 @@ impl Engineer {
             synthesizing: Vec::new(),
             next_parked: 0,
             epoch_crossed: false,
-            on_proactive_played: None,
+            played_before_session: VecDeque::new(),
             cloud_lease: None,
             client,
             account,
@@ -925,10 +926,16 @@ impl Engineer {
     /// A proactive call the pilot heard on the radio (only one actually played, never one that
     /// expired unplayed): Bono Cloud's next turns are told it as said. A model's conversation
     /// isn't. Never waits for a turn running.
-    #[cfg_attr(not(test), allow(dead_code))] // proactive calls aren't built yet
     pub fn record_proactive_call_played(&mut self, text: String) {
-        if let Some(transcript) = self.session.as_ref().and_then(|s| s.transcript.as_ref()) {
-            lock(transcript).push_proactive_call(text);
+        if let Some(session) = &self.session {
+            if let Some(transcript) = &session.transcript {
+                lock(transcript).push_proactive_call(text);
+            }
+            return;
+        }
+        self.played_before_session.push_back(text);
+        while self.played_before_session.len() > ANSWER_EXCHANGES {
+            self.played_before_session.pop_front();
         }
     }
 
@@ -1327,6 +1334,7 @@ impl Engineer {
     pub fn new_session(&mut self) {
         self.stop();
         self.new_session = true;
+        self.played_before_session.clear();
         self.clear_requests();
         // About the conversation that's over
         self.unheard.clear();
@@ -1395,7 +1403,10 @@ impl Engineer {
         };
         let advance = self.schedule.advance(&progress, self.now());
         // A session's proactive call isn't said in another
-        self.epoch_crossed |= !progress.new_epochs.is_empty();
+        if !progress.new_epochs.is_empty() {
+            self.epoch_crossed = true;
+            self.played_before_session.clear();
+        }
         self.progress = Some(progress);
         if advance.skipped_stale > 0 {
             log::debug!(
@@ -1499,22 +1510,14 @@ impl Engineer {
         self.analyst.report_call_outcome(outcome);
     }
 
-    /// Tells `hook` each proactive call's text as it starts playing, and only those that do
-    #[allow(dead_code)] // the answer path's spoken transcript, still to be wired
-    pub fn set_on_proactive_played(&mut self, hook: Box<dyn FnMut(&str) + Send>) {
-        self.on_proactive_played = Some(hook);
-    }
-
-    /// A proactive call started playing: the analyst hears it was, and the chat and the hook have
-    /// it
+    /// A proactive call started playing: the analyst hears it was, and the transcript and chat
+    /// have it
     fn proactive_played(&mut self, id: u64, text: String) {
         self.report(CallOutcome {
             id,
             status: CallStatus::Played,
         });
-        if let Some(hook) = &mut self.on_proactive_played {
-            hook(&text);
-        }
+        self.record_proactive_call_played(text.clone());
         self.reply(text, None);
     }
 
@@ -1916,6 +1919,7 @@ impl Engineer {
     /// stopping, a sign-out, the recording switched) goes through here. A conversation may hold the
     /// last pool reference once its recording stops being followed.
     fn drop_session(&mut self, rt: &Handle) {
+        self.played_before_session.clear();
         // Its turn goes with it: it runs again on the next conversation
         self.drop_scheduled();
         let aborted = std::mem::take(&mut self.aborted);
@@ -2543,8 +2547,24 @@ impl Engineer {
 
         // Before a turn's changes are applied, at the newest progress
         self.follow_progress();
+        let analyst_was_running = self.analyst.is_running();
         for event in self.follow_race(rt, sim.as_deref(), config) {
             self.analyst_event(rt, config, synth, event);
+        }
+        // The race analyst was turned off, the account signed out, or its worker stopped: any
+        // proactive call still waiting doesn't play later
+        let signed_out = self
+            .account
+            .as_ref()
+            .is_some_and(|account| matches!(account.status(), Status::SignedOut));
+        if !*config.get().race_analyst()
+            || signed_out
+            || (analyst_was_running && !self.analyst.is_running())
+        {
+            if let Some(outcome) = self.scheduler.drop_proactive() {
+                self.report(outcome);
+            }
+            self.drop_waiting_calls(|_, _| true);
         }
 
         if let Some(turn) = &mut self.turn {
@@ -3034,8 +3054,18 @@ impl Engineer {
     /// pit service rules when the session `has_pit` and calling corners by name when
     /// `corner_names`. Its tool calls run on `tools`, and Hard's `score_custom_plan` on `tool`'s
     /// strategy engine, when it has one.
+    /// A new [`SpokenTranscript`], seeded with any proactive calls the pilot already heard before
+    /// the first question opened a cloud session
+    fn take_spoken_transcript(&mut self) -> SpokenTranscript {
+        let mut transcript = SpokenTranscript::new(ANSWER_EXCHANGES);
+        for text in self.played_before_session.drain(..) {
+            transcript.push_proactive_call(text);
+        }
+        transcript
+    }
+
     fn cloud(
-        &self,
+        &mut self,
         lease: &Lease,
         sim: &'static str,
         has_pit: bool,
@@ -3047,13 +3077,12 @@ impl Engineer {
         let prompts = build_prompts(Some(sim), has_pit, corner_names);
         let tool_defs = answer_tools(tool, has_pit, &mut tools);
         let client = AnswerClient::new(lease.lease().clone(), prompts, tool_defs);
+        let transcript = self.take_spoken_transcript();
         Cloud {
             client: Box::new(client),
             tools,
             lease: Some(lease),
-            transcript: Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
-                ANSWER_EXCHANGES,
-            ))),
+            transcript: Arc::new(std::sync::Mutex::new(transcript)),
         }
     }
 
@@ -3088,6 +3117,7 @@ impl Engineer {
                 (Some(user), Answerer::Cloud(cloud))
             }
             ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
+                self.played_before_session.clear();
                 let model = self.conversation(&model, None, sim, has_pit, corner_names, tools)?;
                 (None, Answerer::Model(model))
             }
@@ -7227,6 +7257,7 @@ mod tests {
             lap_distance_m: 1000.0,
             track_length_m: 5000.0,
             braking: false,
+            stopped: false,
             in_pit_lane: false,
             under_fcy: false,
             pit_stops: 0,
@@ -7515,24 +7546,73 @@ mod tests {
 
     #[test]
     fn a_call_starting_to_play_is_reported_and_told() {
+        use answer::transcript::{Role, TranscriptEntry};
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let hook = heard.clone();
-        engineer.set_on_proactive_played(Box::new(move |text| {
-            hook.lock().unwrap().push(text.to_owned());
-        }));
         engineer.proactive_played(3, "Box this lap for wets.".into());
         let played = CallOutcome {
             id: 3,
             status: CallStatus::Played,
         };
         assert_eq!(engineer.outcomes, [played]);
-        assert_eq!(*heard.lock().unwrap(), ["Box this lap for wets."]);
         let entry = engineer.chat.last().unwrap();
         assert_eq!(
             (entry.speaker, entry.text.as_str()),
             (Speaker::Engineer, "Box this lap for wets.")
         );
+        // Buffered until a cloud session opens, then drained into its SpokenTranscript
+        let transcript = engineer.take_spoken_transcript();
+        assert_eq!(
+            transcript.for_answer(),
+            [TranscriptEntry {
+                role: Role::Assistant,
+                text: "[Proactive call] Box this lap for wets.".into(),
+            }]
+        );
+        assert!(engineer.take_spoken_transcript().for_answer().is_empty());
+
+        // Cleared if a new session starts before any question is asked
+        engineer.proactive_played(4, "Stay out.".into());
+        engineer.new_session();
+        assert!(engineer.take_spoken_transcript().for_answer().is_empty());
+    }
+
+    #[test]
+    fn proactive_call_played_appears_in_active_cloud_session_transcript() {
+        use answer::transcript::{Role, TranscriptEntry};
+        let mut scripted = Scripted::cloud();
+        scripted
+            .engineer
+            .proactive_played(9, "Box this lap under FCY.".into());
+        scripted.message("Why box now?");
+        assert_eq!(
+            scripted.requests()[0].transcript,
+            [TranscriptEntry {
+                role: Role::Assistant,
+                text: "[Proactive call] Box this lap under FCY.".into(),
+            }]
+        );
+        scripted.finish(Act::Say("Cheap stop under caution.".into()));
+    }
+
+    #[test]
+    fn disabling_race_analyst_drops_parked_proactive_call() {
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(braking());
+        scripted.analyst_says(AnalystEvent::Call(proactive_call(
+            11,
+            proactive::CallPriority::Normal,
+        )));
+        scripted.synthesized(Ok(piece()));
+        scripted.frame();
+        assert!(scripted.engineer.outcomes.is_empty());
+
+        // Turning off the race analyst drops the parked call instead of playing it on a straight
+        let played = no_speaker(&scripted.engineer);
+        (scripted.config).update(|raw| raw.race_analyst.set(false));
+        scripted.engineer.track = Some(straight());
+        scripted.frame();
+        assert_eq!(no_speaker(&scripted.engineer), played);
+        assert_eq!(scripted.engineer.outcomes, [dropped(11)]);
     }
 
     #[test]

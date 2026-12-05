@@ -3865,6 +3865,9 @@ impl Stream {
             lap_distance_m,
             track_length_m: length.unwrap_or(0.0),
             braking: row.brake.is_some_and(|brake| brake >= BRAKE_ON),
+            stopped: row
+                .speed
+                .is_some_and(|speed| speed < scheduler::STOPPED_SPEED_MPS),
             in_pit_lane: row.in_pit,
             under_fcy,
             pit_stops,

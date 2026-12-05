@@ -38,7 +38,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -224,6 +224,9 @@ impl RemarkSender {
     }
 }
 
+/// Process-wide call ids so a restarted worker never reuses an id whose late outcome is in flight
+static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Starts the analyst worker, on the current Tokio runtime (it panics outside one). Once Bono
 /// Cloud refuses the analyst it stops waking for good, so start one for each race session. Valid
 /// proactive calls, and briefs that make older ones out of date, go out on `call_tx`.
@@ -257,7 +260,6 @@ pub fn spawn_analyst_worker(
         remarks: VecDeque::new(),
         spotter_calls: VecDeque::new(),
         last_call: None,
-        next_call_id: 1,
         halted: halted.clone(),
     };
     tokio::spawn(worker.run(rx));
@@ -342,7 +344,6 @@ struct Worker {
     spotter_calls: VecDeque<(Instant, SpotterNote)>,
     /// The last proactive call sent, and its id
     last_call: Option<(u64, LastProactiveCall)>,
-    next_call_id: u64,
     /// Bono Cloud refused the analyst (not entitled, or no allowance left): no more wakes. Shared
     /// with the handle.
     halted: Arc<AtomicBool>,
@@ -429,8 +430,10 @@ impl Worker {
             (surprise.and_then(|s| s.plan)).is_some_and(|plan| plan >= t.weather_plan_min);
         if let Some(flip) = (tick.strategy.as_ref()).and_then(|snap| self.flips.observe(input.lap, snap))
         {
-            self.immediate_flip = matches!(flip, FlipKind::ImmediateMove(_));
-            input.strategy_flip = true;
+            let immediate = matches!(flip, FlipKind::ImmediateMove(_));
+            self.immediate_flip = immediate;
+            input.immediate_strategy_flip = immediate;
+            input.strategy_flip = !immediate;
         }
         let strategy_root_s = tick.strategy.as_ref().map(|snap| snap.at_s);
         self.strategy = tick.strategy;
@@ -628,8 +631,7 @@ impl Worker {
             }
             return true;
         };
-        let id = self.next_call_id;
-        self.next_call_id += 1;
+        let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
         self.last_call = Some((
             id,
             LastProactiveCall {
@@ -1010,6 +1012,7 @@ mod tests {
             track_limit_points_left: Some(3),
             strategy_settled: true,
             strategy_flip: false,
+            immediate_strategy_flip: false,
             projected_stop_lap: Some(30),
             in_pit_window: false,
             our_pit_stops: 0,
@@ -2049,5 +2052,72 @@ mod tests {
         let requests = fakes.client.requests();
         assert_eq!(requests.len(), 2);
         assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn immediate_strategy_flip_bypasses_standard_cooldown_while_follows_shift_defers() {
+        let replies = || vec![final_reply("Stay out."), final_reply("Box for wets.")];
+
+        // Track 1 (this-lap Move flip) fires 30 s after baseline, inside the 90 s cooldown
+        let fakes = Fakes::new(replies());
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        for n in 1..=2 {
+            let converging = plans(120.0, 256 * n, wets(), 1, CLEAR, None);
+            worker.push_state(planned(race(2, 125.0 + n as f64), converging));
+        }
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
+
+        // Track 2 (follows shift while StayOut still leads) defers inside the 90 s cooldown
+        let fakes = Fakes::new(replies());
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        let shifted = |at_s| {
+            let follows = Some(stop(5, "Wet", 0.85));
+            plans(at_s, 256, Move::StayOut, 6, CLEAR, follows)
+        };
+        worker.push_state(planned(race(2, 120.0), shifted(115.0)));
+        settle().await;
+        worker.push_state(planned(race(2, 130.0), shifted(125.0)));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 1);
+        // Once the 90 s cooldown passes, the deferred flip wakes the analyst
+        worker.push_state(planned(race(3, 195.0), shifted(125.0)));
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restarted_workers_emit_distinct_call_ids() {
+        let make_call = || {
+            vec![
+                final_reply("Stay out."),
+                final_with("Box under FCY.", Some("Box this lap under FCY.")),
+            ]
+        };
+        let fakes_a = Fakes::new(make_call());
+        let (worker_a, mut calls_a) = fakes_a.spawn();
+        worker_a.push_state(tick(race(1, 100.0)));
+        settle().await;
+        worker_a.push_state(tick(fcy(2, 200.0)));
+        settle().await;
+        let first = next_call(&mut calls_a).unwrap();
+
+        let fakes_b = Fakes::new(make_call());
+        let (worker_b, mut calls_b) = fakes_b.spawn();
+        worker_b.push_state(tick(race(1, 100.0)));
+        settle().await;
+        worker_b.push_state(tick(fcy(2, 200.0)));
+        settle().await;
+        let second = next_call(&mut calls_b).unwrap();
+
+        assert_ne!(first.id, second.id);
     }
 }
