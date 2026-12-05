@@ -147,7 +147,6 @@ pub enum AnalystEvent {
 
 enum Msg {
     Tick(Box<AnalystTick>),
-    #[cfg_attr(not(test), allow(dead_code))] // sent once the answer path flags remarks
     PilotRemark(PilotRemark),
     SpotterCall(SpotterNote),
     CallOutcome(CallOutcome),
@@ -168,11 +167,9 @@ impl AnalystWorkerHandle {
         let _ = self.tx.send(Msg::Tick(Box::new(tick)));
     }
 
-    /// The answer path flagged this remark of the pilot's as bearing on strategy: it wakes the
-    /// analyst at the next tick
-    #[cfg_attr(not(test), allow(dead_code))] // called by the answer path, still to be built
-    pub fn notify_pilot_remark(&self, remark: PilotRemark) {
-        let _ = self.tx.send(Msg::PilotRemark(remark));
+    /// Where the answer path sends the pilot's remarks to this worker, from any thread
+    pub fn remark_sender(&self) -> RemarkSender {
+        RemarkSender(self.tx.clone())
     }
 
     /// The spotter just made this call (`ago_s` 0, or how long ago it was made)
@@ -200,6 +197,30 @@ impl AnalystWorkerHandle {
     /// won't wake again, so it no longer draws on the lease
     pub fn halted(&self) -> bool {
         self.halted.load(Ordering::Relaxed)
+    }
+}
+
+/// Sends the pilot's remarks to one worker. It never blocks or waits, and once that worker has
+/// ended, a remark is dropped: it was about that worker's race.
+#[derive(Clone)]
+pub struct RemarkSender(UnboundedSender<Msg>);
+
+impl RemarkSender {
+    /// The answer path flagged this remark of the pilot's as bearing on strategy: it wakes the
+    /// analyst at the next tick, urgently (superseding a wake in flight, as the gate decides)
+    pub fn send(&self, remark: PilotRemark) {
+        let _ = self.0.send(Msg::PilotRemark(remark));
+    }
+
+    /// A sender whose remarks come out of the receiver, for tests without a worker
+    #[cfg(test)]
+    pub fn channel() -> (Self, impl FnMut() -> Option<PilotRemark>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let next = move || match rx.try_recv().ok()? {
+            Msg::PilotRemark(remark) => Some(remark),
+            _ => None,
+        };
+        (Self(tx), next)
     }
 }
 
@@ -1506,7 +1527,7 @@ mod tests {
             assert_eq!(fakes.mirror.last(), None);
 
             worker.push_state(tick(race(3, 300.0)));
-            worker.notify_pilot_remark(remark(4, "rear feels loose"));
+            worker.remark_sender().send(remark(4, "rear feels loose"));
             worker.push_state(tick(race(4, 400.0)));
             settle().await;
             assert_eq!(fakes.client.requests().len(), 2);
@@ -1521,7 +1542,9 @@ mod tests {
         worker.push_state(tick(fcy(1, 100.0)));
         settle().await;
         // A remark starts a wake that hangs on its turn
-        worker.notify_pilot_remark(remark(2, "front left feels dead"));
+        worker
+            .remark_sender()
+            .send(remark(2, "front left feels dead"));
         worker.push_state(tick(fcy(2, 200.0)));
         step().await;
         assert_eq!(fakes.client.requests().len(), 2);
@@ -1630,7 +1653,9 @@ mod tests {
             ago_s: 0.0,
             text: "car left".into(),
         });
-        worker.notify_pilot_remark(remark(2, "front left feels dead"));
+        worker
+            .remark_sender()
+            .send(remark(2, "front left feels dead"));
         worker.push_state(tick(fcy(2, 200.0)));
         step().await;
         let requests = fakes.client.requests();
@@ -1702,7 +1727,7 @@ mod tests {
         settle().await;
         assert!(fakes.mirror.last().is_some());
         // A wake in flight when the session ends
-        worker.notify_pilot_remark(remark(2, "box soon?"));
+        worker.remark_sender().send(remark(2, "box soon?"));
         worker.push_state(tick(race(2, 200.0)));
         step().await;
         assert_eq!(fakes.client.requests().len(), 2);
@@ -1755,7 +1780,7 @@ mod tests {
             ago_s: 0.0,
             text: "car right".into(),
         });
-        worker.notify_pilot_remark(remark(11, "rears are gone"));
+        worker.remark_sender().send(remark(11, "rears are gone"));
         worker.push_state(tick(race(11, 1100.0)));
         step().await;
         assert_eq!(fakes.client.requests().len(), 2);
@@ -1794,7 +1819,7 @@ mod tests {
         let store = worker.brief_store();
         worker.push_state(tick(race(1, 100.0)));
         settle().await;
-        worker.notify_pilot_remark(remark(2, "box soon?"));
+        worker.remark_sender().send(remark(2, "box soon?"));
         worker.push_state(tick(race(2, 200.0)));
         step().await;
         assert_eq!(fakes.client.requests().len(), 2);

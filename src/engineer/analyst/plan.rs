@@ -54,8 +54,9 @@ enum PlanKind {
     StopOnLap,
 }
 
+/// A plan's `service`, as the model sends it: the same for Hard's `score_custom_plan`
 #[derive(Deserialize)]
-struct ServiceArgs {
+pub(crate) struct ServiceArgs {
     compound: String,
     change_tyres: bool,
     fuel: FuelArg,
@@ -149,7 +150,7 @@ impl CustomPlan {
 }
 
 /// The stop a plan boxes for, or why it's missing
-fn parse_service(service: Option<ServiceArgs>) -> Result<PitServiceChoice, String> {
+pub(crate) fn parse_service(service: Option<ServiceArgs>) -> Result<PitServiceChoice, String> {
     let service = service.ok_or("every plan but stay_out needs service")?;
     if service.compound.trim().is_empty() {
         return Err("service needs a compound".into());

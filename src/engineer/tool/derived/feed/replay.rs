@@ -64,6 +64,7 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         conditions: Mutex::new(Vec::new()),
         weather: Mutex::new(None),
         track_now: Mutex::new(None),
+        brief: Mutex::new(None),
         // The weather is followed below, row by row, for its state at every lap
         follows_weather: false,
         learning: None,

@@ -306,6 +306,16 @@ impl BriefStore {
         *stale = *stale || snap.is_stale(now);
         Some((snap.clone(), *stale))
     }
+
+    /// The latest brief and whether it was stale at the last [`Self::read_current`], without
+    /// checking it again: for readers that don't know the race as the tags read it. The worker
+    /// checks it at every tick, so this lags the race by a tick at most.
+    pub fn read_last(&self) -> Option<(BriefSnapshot, bool)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[cfg(test)]

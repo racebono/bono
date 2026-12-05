@@ -39,6 +39,12 @@ const LEASE_RETRY: Duration = Duration::from_secs(60);
 /// How long the website may take to answer anything but a conversation's request
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a streamed answer may take, start to end: as long as a conversation's request
+const STREAM_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// How often a failed request is retried, when retrying can help: as often as a conversation's
+const MAX_RETRIES: u32 = 2;
+
 /// How long an engineer session's connection may sit idle before it's pinged: short enough to
 /// keep it, and the website's worker and its database connection, from going cold between turns.
 /// Each wait is up to a fifth longer, at random, so clients don't ping in step.
@@ -191,6 +197,17 @@ pub fn turns() -> u64 {
     TURNS.load(Ordering::Relaxed)
 }
 
+/// Counts a turn had with Bono Cloud, answered or not (see [`turns`]).
+pub(crate) fn count_turn() {
+    TURNS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A new request's tries: retried as often as a conversation's, each inference with its own
+/// `request_id` (see [`Lease::post`]).
+pub(crate) fn attempts() -> claude::Attempts {
+    claude::Attempts::new(MAX_RETRIES, true)
+}
+
 /// Sends the request `send` makes with the account's token, and once more with a new one if the
 /// website rejects it. A response that isn't a success is an error ([`claude::ApiError`]).
 async fn call<F>(account: &Account, send: impl Fn(&str) -> F) -> anyhow::Result<reqwest::Response>
@@ -333,6 +350,8 @@ struct LeaseBody {
 }
 
 impl Lease {
+    /// A lease for `account`'s requests, started by the first one with a game session to draw
+    /// on (see [`Self::set_game`]).
     pub fn new(account: Account, client: reqwest::Client) -> Self {
         Self(Arc::new(LeaseKeeper {
             base_url: base_url(&account),
@@ -535,6 +554,51 @@ impl Lease {
         }
     }
 
+    /// Posts `body` to `path` (under the API's, e.g. `/v1/answer`) as the account, with the
+    /// lease's `session_id` (if there's one) and a `request_id` for each inference added, and
+    /// returns the response once the website takes it, its body unread. A rejected token, an
+    /// invalid lease and failures are handled as for a conversation's requests (see
+    /// [`claude::send`]), counting against `attempts` (see [`attempts`]), which a response that
+    /// breaks off may retry too; errors are readable.
+    pub(crate) async fn post<T: Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        attempts: &mut claude::Attempts,
+    ) -> anyhow::Result<reqwest::Response> {
+        #[derive(Serialize)]
+        struct Leased<'a, T> {
+            #[serde(flatten)]
+            body: &'a T,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            session_id: Option<&'a str>,
+            request_id: Option<&'a str>,
+        }
+
+        let keeper = &self.0;
+        let url = format!("{}{path}", keeper.base_url);
+        let (resp, mut timing) = claude::send(
+            attempts,
+            Some(self as &dyn claude::BearerSource),
+            Some(self as &dyn claude::LeaseSource),
+            |bearer, session_id, request_id| {
+                let request = keeper.client.post(&url).timeout(STREAM_TIMEOUT).json(&Leased {
+                    body,
+                    session_id,
+                    request_id,
+                });
+                match bearer {
+                    Some(bearer) => request.bearer_auth(bearer),
+                    None => request,
+                }
+            },
+        )
+        .await
+        .map_err(readable_error)?;
+        timing.log("streaming");
+        Ok(resp)
+    }
+
     /// Asks the website for a lease for `game`.
     async fn start(&self, game: &GameSession, client_session_id: &str) -> anyhow::Result<String> {
         #[derive(Serialize)]
@@ -700,12 +764,53 @@ fn no_lease_allowed(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A conversation with Bono Cloud, as its lease's account.
-pub struct Conversation {
-    inner: claude::Conversation,
+/// A hold on the account's shared [`Lease`] (see `Engineer::cloud_lease`) for one conversation:
+/// it keeps the website warm while the conversation follows a game session. Ending the lease is
+/// its owner's (the engineer's), not the hold's.
+pub struct HeldLease {
     lease: Lease,
     /// Keeps the website warm while the engineer follows a game session
     keep_warm: Option<tokio::task::AbortHandle>,
+}
+
+impl HeldLease {
+    /// A hold on `lease`, not yet keeping the website warm
+    pub fn new(lease: Lease) -> Self {
+        Self {
+            lease,
+            keep_warm: None,
+        }
+    }
+
+    #[inline]
+    pub fn lease(&self) -> &Lease {
+        &self.lease
+    }
+
+    /// The game session the requests are for now (see [`Lease::set_game`]): the website is kept
+    /// warm from the first one on.
+    pub fn set_game(&mut self, game: &GameSession) {
+        self.lease.set_game(game.clone());
+        if self.keep_warm.is_none()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
+        }
+    }
+}
+
+impl Drop for HeldLease {
+    fn drop(&mut self) {
+        if let Some(keep_warm) = self.keep_warm.take() {
+            keep_warm.abort();
+        }
+    }
+}
+
+/// A conversation with Bono Cloud, as its lease's account.
+pub struct Conversation {
+    inner: claude::Conversation,
+    lease: HeldLease,
 }
 
 impl Conversation {
@@ -717,9 +822,9 @@ impl Conversation {
         client: reqwest::Client,
     ) -> anyhow::Result<Self> {
         let lease = (lease.filter(|lease| signed_in(Some(&lease.0.account)).is_ok()))
-            .with_context(|| t!("provider.bono_cloud_sign_in"))?
-            .clone();
-        let account = &lease.0.account;
+            .with_context(|| t!("provider.bono_cloud_sign_in"))?;
+        let lease = HeldLease::new(lease.clone());
+        let account = &lease.lease().0.account;
         // The rest is Claude's defaults: none of it is the pilot's to change
         let mut builder = claude::ConversationBuilder::from_config(&ClaudeConfig::default());
         builder
@@ -734,8 +839,8 @@ impl Conversation {
                 target: 0.5,
             })
             .base_url(base_url(account))
-            .bearer_source(Arc::new(lease.clone()))
-            .lease_source(Arc::new(lease.clone()))
+            .bearer_source(Arc::new(lease.lease().clone()))
+            .lease_source(Arc::new(lease.lease().clone()))
             .server_settings()
             .request_ids()
             .system(system)
@@ -743,7 +848,6 @@ impl Conversation {
         Ok(Self {
             inner: builder.build(client)?,
             lease,
-            keep_warm: None,
         })
     }
 }
@@ -756,7 +860,7 @@ impl Model for Conversation {
     ) -> BoxFuture<'a, anyhow::Result<Reply>> {
         Box::pin(async move {
             let reply = self.inner.send_streaming(text, on_event).await;
-            TURNS.fetch_add(1, Ordering::Relaxed);
+            count_turn();
             reply.map_err(readable_error)
         })
     }
@@ -776,12 +880,7 @@ impl Model for Conversation {
     }
 
     fn set_game_session(&mut self, game: &GameSession) {
-        self.lease.set_game(game.clone());
-        if self.keep_warm.is_none()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
-        }
+        self.lease.set_game(game);
     }
 
     fn set_tool_result_note(&mut self, note: Option<Arc<str>>) {
@@ -790,14 +889,6 @@ impl Model for Conversation {
 
     fn set_steer(&mut self, steer: Option<Steer>) {
         self.inner.set_steer(steer);
-    }
-}
-
-impl Drop for Conversation {
-    fn drop(&mut self) {
-        if let Some(keep_warm) = self.keep_warm.take() {
-            keep_warm.abort();
-        }
     }
 }
 

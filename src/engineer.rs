@@ -9,7 +9,7 @@ use crate::{
     language::{self, LanguageDetector},
     provider::{
         self, Model, Reply, Steer, StopReason, Streamed, Tools,
-        bono_cloud::{GameSession, Lease},
+        bono_cloud::{GameSession, HeldLease, Lease},
     },
     sim::{
         Sim,
@@ -32,13 +32,21 @@ use std::{
         atomic::{self, AtomicBool, AtomicU32},
     },
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use acknowledgement::Acknowledgement;
 use analyst::{
-    brief::BriefStore,
+    digest::PilotRemark,
     session::{AnalystEvent, Race, RaceAnalyst},
 };
+use answer::{
+    client::{
+        AnswerClient, AnswerEvent, AnswerMode, AnswerReply, AnswerRequest, ReplyLanguage, Route,
+    },
+    prompt::{AnswerTools, build_prompts, build_tools, score_custom_plan_tool_def},
+    transcript::{ANSWER_EXCHANGES, SpokenTranscript},
+};
+use futures::future::BoxFuture;
 use proactive::{CallOutcome, CallStatus, QueuedCall};
 use scheduler::{Release, SchedulerContext, SpeechScheduler, TrackNow, is_proactive_stale};
 use timeline::Timeline;
@@ -47,11 +55,12 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use pit::PitTool;
-use tool::{ConditionId, Engineer as EngineerTool, Progress, row, session_end};
+use tool::{ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool, row, session_end};
 use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
 pub(crate) mod analyst;
+pub(crate) mod answer;
 mod pit;
 pub(crate) mod proactive;
 pub(crate) mod scheduler;
@@ -289,8 +298,11 @@ struct Briefing {
     notes: Vec<Note>,
     /// The conversation the turn runs on
     state: Weak<Mutex<SessionState>>,
-    /// Which language to reply in: told last, and after each tool result
-    note: Option<Arc<str>>,
+    /// Which language to reply in, and whether it's told (see [`Engineer::ask`]): a model's
+    /// conversation is told last, and after each tool result; Bono Cloud by the request's
+    /// `reply_language`, `explicit` if told
+    lang: ArrayStr<2>,
+    told_lang: bool,
     /// The [`Told`] flag, set if the conversation starts over first
     started_over: Arc<AtomicBool>,
 }
@@ -705,10 +717,106 @@ struct Session {
     state: Arc<Mutex<SessionState>>,
     /// [`SessionState::starts`], read without waiting for the conversation
     starts: Arc<AtomicU32>,
+    /// Bono Cloud's spoken transcript ([`Cloud::transcript`]), pushed to without waiting for the
+    /// conversation. `None` for a model's conversation, which keeps its own history
+    transcript: Option<Arc<std::sync::Mutex<SpokenTranscript>>>,
+}
+
+/// What answers a conversation's turns.
+enum Answerer {
+    /// A conversation with the model, which keeps its own history: every provider but Bono
+    /// Cloud's
+    Model(Box<dyn Model>),
+    /// Bono Cloud's answer path, which routes each turn to Easy or Hard (see [`answer`])
+    Cloud(Cloud),
+}
+
+/// Bono Cloud's answer path, for one conversation.
+struct Cloud {
+    client: Box<dyn Answers>,
+    /// What its tool calls run on: the `engineer` tool's, the `schedule` tool's, the `pit`
+    /// tool's and, with the strategy engine, `score_custom_plan`
+    tools: Tools,
+    /// Its requests' lease. `None` in tests
+    lease: Option<HeldLease>,
+    /// What was said on the radio, sent with each turn: locked only to read or push, never
+    /// across a wait
+    transcript: Arc<std::sync::Mutex<SpokenTranscript>>,
+}
+
+/// Bono Cloud's answer path, as a conversation's turns run on it: an [`AnswerClient`], or a test's
+/// stand-in for one.
+trait Answers: Send {
+    /// See [`AnswerClient::send_streaming`].
+    fn answer<'a>(
+        &'a mut self,
+        request: AnswerRequest,
+        tools: &'a Tools,
+        steer: Option<Steer>,
+        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
+    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>>;
+}
+
+impl Answers for AnswerClient {
+    fn answer<'a>(
+        &'a mut self,
+        request: AnswerRequest,
+        tools: &'a Tools,
+        steer: Option<Steer>,
+        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
+    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>> {
+        Box::pin(self.send_streaming(request, tools, steer, on_event))
+    }
+}
+
+impl Answerer {
+    /// Starts the conversation over: forgets what was said. Bono Cloud's lease goes on: it's the
+    /// game session's (see `Engineer::cloud_lease`).
+    fn reset(&mut self) {
+        match self {
+            Answerer::Model(model) => model.reset(),
+            Answerer::Cloud(cloud) => lock(&cloud.transcript).clear(),
+        }
+    }
+
+    /// See [`Model::forgotten`]: Bono Cloud's turns are never shown the setup's names.
+    fn forgotten(&self) -> u64 {
+        match self {
+            Answerer::Model(model) => model.forgotten(),
+            Answerer::Cloud(_) => 0,
+        }
+    }
+
+    /// See [`Model::set_game_session`].
+    fn set_game_session(&mut self, game: &GameSession) {
+        match self {
+            Answerer::Model(model) => model.set_game_session(game),
+            Answerer::Cloud(cloud) => {
+                if let Some(lease) = &mut cloud.lease {
+                    lease.set_game(game);
+                }
+            }
+        }
+    }
+
+}
+
+/// `mutex`, locked: one a panic poisoned is taken as it is.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a model's turn hands out, as Bono Cloud's turns have it.
+fn answer_event(event: Streamed<'_>) -> AnswerEvent<'_> {
+    match event {
+        Streamed::Text(text) => AnswerEvent::Text(text),
+        Streamed::Tools(calls) => AnswerEvent::Tools(calls),
+        Streamed::Unanswered => AnswerEvent::Unanswered,
+    }
 }
 
 struct SessionState {
-    conversation: Box<dyn Model>,
+    answerer: Answerer,
     pool: Pool,
     /// The simulator writing the database, e.g. `lmu`
     sim: &'static str,
@@ -814,6 +922,16 @@ impl Engineer {
         self.unheard.push(Note { text, conversation });
     }
 
+    /// A proactive call the pilot heard on the radio (only one actually played, never one that
+    /// expired unplayed): Bono Cloud's next turns are told it as said. A model's conversation
+    /// isn't. Never waits for a turn running.
+    #[cfg_attr(not(test), allow(dead_code))] // proactive calls aren't built yet
+    pub fn record_proactive_call_played(&mut self, text: String) {
+        if let Some(transcript) = self.session.as_ref().and_then(|s| s.transcript.as_ref()) {
+            lock(transcript).push_proactive_call(text);
+        }
+    }
+
     /// The pilot's requests for later.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn schedule(&self) -> &Schedule {
@@ -910,8 +1028,20 @@ impl Engineer {
 
     /// `playback` left the line (or never joined it), played or not: a scheduled answer's
     /// requests are resolved. Every way out goes through here.
+    ///
+    /// Once some of a scheduled answer was played (an unstarted one may be dropped, never a
+    /// started one), Bono Cloud's next turns are told it as the engineer's own call, if its
+    /// conversation is still the one that gave it: a model's conversation keeps it, and is told
+    /// if the pilot didn't hear it.
     fn left(&mut self, playback: Playback) {
         if let Some(answer) = playback.scheduled {
+            if playback.started
+                && let Some(session) = &self.session
+                && let Some(transcript) = &session.transcript
+                && (answer.conversation.as_ref()).is_some_and(|c| c.is(session))
+            {
+                lock(transcript).push_proactive_call(answer.text.clone());
+            }
             self.answer_left(&answer);
         }
         // Never heard: nothing of it played
@@ -1542,12 +1672,6 @@ impl Engineer {
         self.analyst.entitled()
     }
 
-    /// The race analyst's brief, while it runs, for the answer path
-    #[allow(dead_code)] // read by the answer path, still to be built
-    pub fn brief_store(&self) -> Option<BriefStore> {
-        self.analyst.brief_store()
-    }
-
     /// The spotter just said `text` (in English): the race analyst doesn't repeat it
     pub fn notify_spotter_call(&self, text: String) {
         self.analyst.spotter_called(text);
@@ -1984,9 +2108,14 @@ impl Engineer {
     }
 
     /// What a turn's message carries after its snapshot, and the notes it tells, taken now:
-    /// the pending requests, and what the model doesn't know happened. `note`: which language
-    /// to reply in, if it's told.
-    fn briefing(&mut self, config: &Config, note: Option<Arc<str>>) -> (Briefing, Told) {
+    /// the pending requests, and what the model doesn't know happened. `lang`: which language to
+    /// reply in, told if `told_lang`.
+    fn briefing(
+        &mut self,
+        config: &Config,
+        lang: ArrayStr<2>,
+        told_lang: bool,
+    ) -> (Briefing, Told) {
         let told = Told {
             notes: std::mem::take(&mut self.unheard),
             started_over: Arc::default(),
@@ -2001,7 +2130,8 @@ impl Engineer {
             pending_weekend: self.schedule.weekend(),
             notes: told.notes.clone(),
             state,
-            note,
+            lang,
+            told_lang,
             started_over: told.started_over.clone(),
         };
         (briefing, told)
@@ -2025,18 +2155,28 @@ impl Engineer {
             return;
         };
         let state = session.state.clone();
+        // Bono Cloud's, told what the pilot heard of the turn
+        let transcript = session.transcript.clone();
+        let asked = question.clone();
 
         // What the model writes goes straight to the synthesizer, and to the chat
         let speech = self.speak(rt, config, synth, lang, Some(timeline.clone()));
         let lang = speech.as_ref().map_or(lang, |(lang, _)| *lang);
         let speech = speech.map(|(_, speech)| speech);
+        let phrase = acknowledgement::phrase(&lang);
         // Pushed a little early, to be heard on time once it's synthesized
-        let acknowledge = acknowledgement::phrase(&lang).zip(self.acknowledge_delay());
-        // Told last, after the question (and its snapshot) and after each tool result: by the
-        // answer, the skill, the telemetry and often earlier answers are all in English
-        let note: Option<Arc<str>> = known.then(|| language::reply_note(lang).into());
-        // Questions steering the turn join it, so the notes are told once
-        let (briefing, told) = self.briefing(config, note);
+        let acknowledge = phrase.zip(self.acknowledge_delay());
+        // What the pilot tells that the telemetry can't show (Bono Cloud's `wake_analyst`, in
+        // races) goes to the race analyst running now, if any, as of the race when they asked
+        let analyst_wake = self.analyst.remark_sender().map(|tx| {
+            let race = self.progress.as_ref().and_then(|p| p.race.as_ref());
+            let (lap, session_time_s) = race.map_or((0, 0.0), |r| (r.lap, r.session_time_s));
+            (tx, lap, session_time_s)
+        });
+        // Questions steering the turn join it, so the notes are told once. The language is told
+        // last, after the question (and its snapshot) and after each tool result: by the answer,
+        // the skill, the telemetry and often earlier answers are all in English
+        let (briefing, told) = self.briefing(config, lang, known);
         let (chat, text) = mpsc::unbounded_channel();
         let steer = Steer::default();
         let slot = steer.clone();
@@ -2052,17 +2192,25 @@ impl Engineer {
                 }
                 let _ = chat.send(text);
             };
-            let mut on_event = |event: Streamed<'_>| {
+            let mut on_event = |event: AnswerEvent<'_>| {
                 let text = {
                     let mut acknowledgement = acknowledgement.lock().unwrap();
+                    // Said as the app's own acknowledgement, the timer's then saying nothing
+                    let mut server_ack = |phrase: &str| {
+                        let text = acknowledgement.server_ack(phrase);
+                        if text.is_some() {
+                            timeline.acknowledged();
+                        }
+                        text
+                    };
                     match event {
-                        Streamed::Text(text) => {
+                        AnswerEvent::Text(text) => {
                             timeline.first_text();
                             acknowledgement.text(text)
                         }
                         // Not a query: a `schedule` call or a `pit` change is confirmed once
                         // made, and needs no acknowledgement first (see the skill)
-                        Streamed::Tools(calls) => {
+                        AnswerEvent::Tools(calls) => {
                             let queried = calls.iter().any(|&(name, input)| match name {
                                 ScheduleTool::NAME => false,
                                 PitTool::NAME => PitTool::reads(input),
@@ -2070,7 +2218,31 @@ impl Engineer {
                             });
                             acknowledgement.tools(queried)
                         }
-                        Streamed::Unanswered => acknowledgement.tools(true),
+                        AnswerEvent::Unanswered => acknowledgement.tools(true),
+                        // Bono Cloud's: Hard's acknowledgement, written for the question
+                        AnswerEvent::Ack(phrase) => server_ack(phrase),
+                        AnswerEvent::Meta {
+                            escalated,
+                            wake_analyst,
+                            ..
+                        } => {
+                            // Never waits: the analyst's worker takes it in its own time
+                            if let Some(text) = wake_analyst
+                                && let Some((wake, lap, session_time_s)) = &analyst_wake
+                            {
+                                wake.send(PilotRemark {
+                                    lap: *lap,
+                                    session_time_s: *session_time_s,
+                                    text: text.to_owned(),
+                                });
+                            }
+                            // Easy handed the turn to Hard without a word: acknowledged now, as
+                            // Hard takes a while (unless something was said already)
+                            match escalated {
+                                true => phrase.and_then(server_ack),
+                                false => None,
+                            }
+                        }
                     }
                 };
                 say(text);
@@ -2078,15 +2250,19 @@ impl Engineer {
             let turn = async {
                 let mut state = state.lock().await;
                 // Once per turn, steers included: its changes apply together, or not at all
-                let question = state.brief(question, briefing).await;
-                state.conversation.set_steer(Some(slot));
-                let reply = state.conversation.send_streaming(question, &mut on_event).await;
+                let sent = (state)
+                    .send(question, briefing, AnswerMode::Pilot, Some(slot), &mut on_event)
+                    .await;
+                let (reply, steered) = match sent {
+                    Ok((reply, steered)) => (Ok(reply), steered),
+                    Err(e) => (Err(e), Vec::new()),
+                };
                 if reply.is_ok() {
                     timeline.answered();
                 }
                 state.keep(&reply);
                 let changes = state.schedule_tool.take();
-                reply.map(|reply| (reply, changes))
+                reply.map(|reply| (reply, changes, steered))
             };
             // From when the question is asked (the conversation's wait and the briefing included),
             // not from the talk button's release: slow transcription mustn't spend the delay
@@ -2111,7 +2287,19 @@ impl Engineer {
             };
             let mut acknowledgement = acknowledgement.into_inner().unwrap();
             say(acknowledgement.end());
-            result.map(|(reply, changes)| (reply, changes, acknowledgement))
+            // Bono Cloud's next turns are told what the pilot heard, as a model's conversation
+            // keeps the exchange: not one that failed or was refused. The questions Hard took
+            // as it worked were asked with the first, and answered together
+            if let Some(transcript) = &transcript
+                && let Ok((reply, _, steered)) = &result
+                && reply.stop != StopReason::Refusal
+            {
+                let asked = std::iter::once(&asked).chain(steered);
+                let asked = asked.map(String::as_str).collect::<Vec<_>>().join("\n");
+                let heard = acknowledgement.heard().unwrap_or(&reply.text).to_owned();
+                lock(transcript).push_exchange(asked, heard);
+            }
+            result.map(|(reply, changes, _)| (reply, changes, acknowledgement))
             // The speech's text ends here, with the turn
         });
 
@@ -2170,13 +2358,16 @@ impl Engineer {
         let lang = spoken.unwrap_or_else(|| self.last_lang(config));
         let lang = self.voice(config, lang).unwrap_or(lang);
         let message = scheduled_message(&batch);
-        let (briefing, told) = self.briefing(config, Some(language::reply_note(lang).into()));
+        let (briefing, told) = self.briefing(config, lang, true);
         let task = Task::spawn(async move {
             let mut state = state.lock().await;
-            let message = state.brief(message, briefing).await;
-            // Not the pilot's turn: a question asked meanwhile drops it rather than steering it
-            state.conversation.set_steer(None);
-            let reply = state.conversation.send(message).await;
+            // Not the pilot's turn: a question asked meanwhile drops it rather than steering it.
+            // Nothing's said as it comes (no acknowledgement either): the reply is had once done
+            let ignore = &mut |_: AnswerEvent<'_>| {};
+            let reply = (state)
+                .send(message, briefing, AnswerMode::Scheduled, None, ignore)
+                .await
+                .map(|(reply, _)| reply);
             state.keep(&reply);
             let changes = state.schedule_tool.take();
             reply.map(|reply| (reply, changes))
@@ -2839,6 +3030,33 @@ impl Engineer {
         )
     }
 
+    /// Bono Cloud's answer path, drawing on `lease` (the signed-in account's), for `sim`, with the
+    /// pit service rules when the session `has_pit` and calling corners by name when
+    /// `corner_names`. Its tool calls run on `tools`, and Hard's `score_custom_plan` on `tool`'s
+    /// strategy engine, when it has one.
+    fn cloud(
+        &self,
+        lease: &Lease,
+        sim: &'static str,
+        has_pit: bool,
+        corner_names: bool,
+        tool: &EngineerTool,
+        mut tools: Tools,
+    ) -> Cloud {
+        let lease = HeldLease::new(lease.clone());
+        let prompts = build_prompts(Some(sim), has_pit, corner_names);
+        let tool_defs = answer_tools(tool, has_pit, &mut tools);
+        let client = AnswerClient::new(lease.lease().clone(), prompts, tool_defs);
+        Cloud {
+            client: Box::new(client),
+            tools,
+            lease: Some(lease),
+            transcript: Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                ANSWER_EXCHANGES,
+            ))),
+        }
+    }
+
     fn start(
         &mut self,
         config: &Config,
@@ -2855,16 +3073,25 @@ impl Engineer {
         let model = config.get().model.clone();
         let corner_names = *config.get().corner_names();
         // Taken before the conversation: if the account signs out meanwhile, it ends next frame
-        let user = match model.provider() {
-            ModelProvider::BonoCloud => match self.account.as_ref().map(Account::status) {
-                Some(Status::SignedIn(user)) => Some(user.id),
-                Some(Status::SignedOut) | None => anyhow::bail!(t!("provider.bono_cloud_sign_in")),
-            },
-            ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => None,
+        let (user, answerer) = match model.provider() {
+            ModelProvider::BonoCloud => {
+                let user = match self.account.as_ref().map(Account::status) {
+                    Some(Status::SignedIn(user)) => user.id,
+                    Some(Status::SignedOut) | None => {
+                        anyhow::bail!(t!("provider.bono_cloud_sign_in"))
+                    }
+                };
+                let Some(lease) = self.cloud_lease() else {
+                    anyhow::bail!(t!("provider.bono_cloud_sign_in"));
+                };
+                let cloud = self.cloud(&lease, sim, has_pit, corner_names, &tool, tools);
+                (Some(user), Answerer::Cloud(cloud))
+            }
+            ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
+                let model = self.conversation(&model, None, sim, has_pit, corner_names, tools)?;
+                (None, Answerer::Model(model))
+            }
         };
-        let lease = user.as_ref().and_then(|_| self.cloud_lease());
-        let conversation =
-            self.conversation(&model, lease.as_ref(), sim, has_pit, corner_names, tools)?;
 
         let db = pool.database().path().to_owned();
         log::info!("Engineer session started on {}", db.display());
@@ -2876,8 +3103,12 @@ impl Engineer {
             has_pit,
             corner_names,
             user,
+            transcript: match &answerer {
+                Answerer::Cloud(cloud) => Some(cloud.transcript.clone()),
+                Answerer::Model(_) => None,
+            },
             state: Arc::new(Mutex::new(SessionState {
-                conversation,
+                answerer,
                 tool,
                 schedule_tool,
                 pit_tool,
@@ -3071,11 +3302,27 @@ fn system_prompt(sim: Option<&str>, has_pit: bool, corner_names: bool) -> Arc<st
 }
 
 impl SessionState {
-    /// Readies the conversation for a turn, and writes its `message` out with `briefing`'s notes,
-    /// then the time it was asked, the setup outline (when shown), the telemetry snapshot, the
-    /// pending requests and the reply-language note. Once per turn: the `schedule` tool stages its
-    /// changes from here.
-    async fn brief(&mut self, message: String, briefing: Briefing) -> String {
+    /// Readies the conversation for a turn, and has its `message` answered (handing out what
+    /// happens to `on_event` as it comes), with `briefing`'s notes after it. Once per turn: the
+    /// `schedule` tool stages its changes from here. `steer`: where the pilot's questions asked
+    /// meanwhile wait, if the turn takes them.
+    ///
+    /// A model is sent it with the time it was asked, the setup outline (when shown), the
+    /// telemetry snapshot, the pending requests and the reply-language note. Bono Cloud is sent
+    /// it as the question in `mode`, with the time it was asked, the telemetry snapshot and the
+    /// pending requests, the situation, the reply language and what was said on the radio before.
+    ///
+    /// With the reply come the questions Bono Cloud took from `steer`, for its transcript: a
+    /// model's conversation keeps those it takes itself.
+    async fn send(
+        &mut self,
+        message: String,
+        briefing: Briefing,
+        mode: AnswerMode,
+        steer: Option<Steer>,
+        on_event: &mut (dyn FnMut(AnswerEvent<'_>) + Send),
+    ) -> anyhow::Result<(Reply, Vec<String>)> {
+        let (lang, told_lang) = (briefing.lang, briefing.told_lang);
         let started_over = self.follow_game_session(briefing.auto_session).await;
         if started_over {
             // Its notes are about the conversation that's over
@@ -3109,27 +3356,79 @@ impl SessionState {
                 notes.push_str(&format!("\n\n{}", lost_pit_note(&lost)));
             }
         }
-        // The setup's names, unless this conversation still has them
         self.notice_forgotten();
-        let mut shown = self.setup_outline;
         let pit: Option<PitMenu> = match &self.pit_tool {
             Some(pit_tool) => pit_tool.menu().await,
             None => None,
         };
         // The notes are said once, so they go with the question, before what's sent every turn
-        let message = (self.tool)
-            .question_with_snapshot(message + &notes, &mut shown, pit.as_ref())
-            .await;
-        self.outline_offered = shown;
-        let message = briefed(message, &pending_text, briefing.note.as_deref());
-        self.conversation.set_tool_result_note(briefing.note);
-        message
+        let message = message + &notes;
+        let cloud = match &mut self.answerer {
+            Answerer::Model(model) => {
+                // The setup's names, unless this conversation still has them
+                let mut shown = self.setup_outline;
+                let message = (self.tool)
+                    .question_with_snapshot(message, &mut shown, pit.as_ref())
+                    .await;
+                self.outline_offered = shown;
+                let note: Option<Arc<str>> = told_lang.then(|| language::reply_note(lang).into());
+                let message = briefed(message, &pending_text, note.as_deref());
+                model.set_tool_result_note(note);
+                model.set_steer(steer);
+                let on_event = &mut |event: Streamed<'_>| on_event(answer_event(event));
+                let reply = model.send_streaming(message, on_event).await?;
+                return Ok((reply, Vec::new()));
+            }
+            Answerer::Cloud(cloud) => cloud,
+        };
+
+        let asked = tool::asked_at(SystemTime::now());
+        let (snapshot, situation) = self.tool.answer_snapshot(pit.as_ref()).await;
+        // Only the analyst of a race in Le Mans Ultimate is woken
+        let wakes = self.sim == "lmu" && situation.session_type == "race";
+        let request = AnswerRequest {
+            turn_id: format!("turn-{:032x}", rand::random::<u128>()),
+            mode,
+            reply_language: ReplyLanguage {
+                code: lang.to_string(),
+                name: language::name(lang).unwrap_or_else(|| lang.to_string()),
+                explicit: told_lang,
+            },
+            situation,
+            transcript: lock(&cloud.transcript).for_answer(),
+            // With the time it was asked, as a model's is
+            question: format!("{message}\n\n{asked}"),
+            snapshot: format!("{snapshot}\n\n{pending_text}"),
+        };
+        let on_event = &mut |event: AnswerEvent<'_>| match event {
+            AnswerEvent::Meta {
+                route, escalated, ..
+            } if !wakes => on_event(AnswerEvent::Meta {
+                route,
+                escalated,
+                wake_analyst: None,
+            }),
+            event => on_event(event),
+        };
+        let reply = cloud.client.answer(request, &cloud.tools, steer, on_event).await?;
+        let model = match reply.route {
+            Some(Route::Easy) => "Bono Cloud (easy)",
+            Some(Route::Hard) => "Bono Cloud (hard)",
+            None => "Bono Cloud",
+        };
+        let answered = Reply {
+            text: reply.text,
+            stop: reply.stop,
+            usage: reply.usage,
+            model: model.into(),
+        };
+        Ok((answered, reply.steered))
     }
 
     /// The setup's names were shown in messages the conversation may have forgotten on its own
     /// since (see [`Model::forgotten`]): they're shown again.
     fn notice_forgotten(&mut self) {
-        let forgotten = self.conversation.forgotten();
+        let forgotten = self.answerer.forgotten();
         if forgotten != self.forgotten {
             self.forgotten = forgotten;
             self.setup_outline = None;
@@ -3170,7 +3469,7 @@ impl SessionState {
         if let Some(weekend) = weekend {
             if auto_session && self.weekend.is_some_and(|known| known != weekend) {
                 log::info!("New weekend: the engineer starts over");
-                self.conversation.reset();
+                self.answerer.reset();
                 self.setup_outline = None;
                 self.starts.fetch_add(1, atomic::Ordering::Relaxed);
                 started_over = true;
@@ -3178,10 +3477,26 @@ impl SessionState {
             self.weekend = Some(weekend);
         }
         if let Some(current) = current {
-            self.conversation.set_game_session(&current);
+            self.answerer.set_game_session(&current);
         }
         started_over
     }
+}
+
+/// The tools Bono Cloud's Easy and Hard are offered (see [`build_tools`]): Hard's
+/// `score_custom_plan` only with `tool`'s strategy engine (LMU's), its handler added to `tools`
+fn answer_tools(tool: &EngineerTool, has_pit: bool, tools: &mut Tools) -> AnswerTools {
+    let has_strategy_engine = tool.has_strategy_engine();
+    if has_strategy_engine {
+        let def = score_custom_plan_tool_def();
+        tools.insert(
+            ScorePlanTool::NAME,
+            Some(def.description),
+            def.input_schema,
+            ScorePlanTool::new(tool.clone()),
+        );
+    }
+    build_tools(has_pit, has_strategy_engine)
 }
 
 /// A conversation's tools: the engineer's, the schedule's, and the pit menu's in a game the
@@ -4673,6 +4988,45 @@ mod tests {
         );
     }
 
+    /// LMU's tool runs the strategy engine: its Hard (never its Easy) is offered
+    /// `score_custom_plan`, which runs on it. Other sims' have none
+    #[tokio::test(flavor = "multi_thread")]
+    async fn v2_score_custom_plan_offered_to_hard_only_with_the_strategy_engine() {
+        let rt = tokio::runtime::Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("a.db"))),
+            one,
+            one,
+        );
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        for (sim, offered) in [("lmu", true), ("iracing", false), ("rrre", false)] {
+            let tool = engineer.tool_for(&rt, sim, &pool, None);
+            assert_eq!(tool.has_strategy_engine(), offered, "{sim}");
+            let mut tools = Tools::default();
+            let answer = answer_tools(&tool, false, &mut tools);
+            let offers = |defs: &[answer::prompt::ToolDef]| {
+                defs.iter().any(|def| def.name == ScorePlanTool::NAME)
+            };
+            assert!(!offers(&answer.easy), "{sim}");
+            assert_eq!(offers(&answer.hard), offered, "{sim}");
+            let runs = tools.definitions().any(|d| d.name == ScorePlanTool::NAME);
+            assert_eq!(runs, offered, "{sim}");
+            if offered {
+                // Before a race search, it says so rather than failing
+                let error = tools
+                    .handle(
+                        ScorePlanTool::NAME,
+                        &serde_json::json!({"plan": "stay_out"}),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("no race search yet"), "{error}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn follow_session_restarts_when_sim_or_pit_availability_changes() {
         struct NoMenu;
@@ -4778,9 +5132,10 @@ mod tests {
                 has_pit: false,
                 corner_names: false,
                 user: None,
+                transcript: None,
                 state: Arc::new(Mutex::new(SessionState {
-                    conversation: Box::new(RecordingModel(Arc::new(std::sync::Mutex::new(
-                        Recorded::default(),
+                    answerer: Answerer::Model(Box::new(RecordingModel(Arc::new(
+                        std::sync::Mutex::new(Recorded::default()),
                     )))),
                     pool: original,
                     tool: first.clone(),
@@ -4834,7 +5189,7 @@ mod tests {
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
         let tool = engineer.tool_for(&rt, "lmu", &pool, None);
         let state = Arc::new(Mutex::new(SessionState {
-            conversation: Box::new(RecordingModel(Arc::default())),
+            answerer: Answerer::Model(Box::new(RecordingModel(Arc::default()))),
             pool: pool.clone(),
             tool: tool.clone(),
             schedule_tool: ScheduleTool::new(tool),
@@ -4859,6 +5214,7 @@ mod tests {
             has_pit: false,
             corner_names: false,
             user: None,
+            transcript: None,
             state,
             starts: Arc::default(),
         });
@@ -4918,9 +5274,13 @@ mod tests {
         /// It replies with the conversation full
         Full,
         Fail,
+        /// Bono Cloud says which engineer answers (a model ignores it)
+        Meta(Route, bool, Option<&'static str>),
+        /// Bono Cloud acknowledges with this phrase (a model ignores it)
+        Ack(&'static str),
     }
 
-    /// What a [`ScriptedModel`] was asked.
+    /// What a [`ScriptedModel`] or a [`ScriptedCloud`] was asked.
     #[derive(Default)]
     struct Asked {
         /// Each turn's question, in order
@@ -4929,6 +5289,106 @@ mod tests {
         steered: Vec<Vec<String>>,
         /// What each [`Act::Schedule`] call returned
         calls: Vec<Result<String, String>>,
+        /// Each of a [`ScriptedCloud`]'s turns, in order
+        requests: Vec<AnswerRequest>,
+    }
+
+    /// Plays a scripted turn's acts as the test sends them, handing out what they say to
+    /// `on_event`, until one ends it: returns why, and the reply's text.
+    async fn play(
+        acts: &mut mpsc::UnboundedReceiver<Act>,
+        asked: &std::sync::Mutex<Asked>,
+        steer: Option<&Steer>,
+        tools: &Tools,
+        on_event: &mut (dyn FnMut(AnswerEvent<'_>) + Send),
+    ) -> anyhow::Result<(StopReason, String)> {
+        Ok(loop {
+            match acts.recv().await {
+                Some(Act::Steered) => {
+                    let taken = steer.map(Steer::take).unwrap_or_default();
+                    asked.lock().unwrap().steered.push(taken);
+                    break (StopReason::EndTurn, "Copy.".into());
+                }
+                Some(Act::TakeSteer) => {
+                    let taken = steer.map(Steer::take).unwrap_or_default();
+                    if !taken.is_empty() {
+                        on_event(AnswerEvent::Unanswered);
+                    }
+                    asked.lock().unwrap().steered.push(taken);
+                }
+                Some(Act::Schedule(input)) => {
+                    let result = tools.handle(ScheduleTool::NAME, &input).await;
+                    let result = result.map_err(|e| format!("{e:#}"));
+                    asked.lock().unwrap().calls.push(result);
+                }
+                Some(Act::Write(text)) => on_event(AnswerEvent::Text(text)),
+                Some(Act::Tools(names)) => {
+                    let input = serde_json::json!({});
+                    let calls = names.iter().map(|&name| (name, &input)).collect::<Vec<_>>();
+                    on_event(AnswerEvent::Tools(&calls));
+                }
+                Some(Act::Pit(action)) => {
+                    let input = serde_json::json!({"action": action});
+                    on_event(AnswerEvent::Tools(&[(PitTool::NAME, &input)]));
+                }
+                Some(Act::Unanswered) => on_event(AnswerEvent::Unanswered),
+                Some(Act::Meta(route, escalated, wake_analyst)) => on_event(AnswerEvent::Meta {
+                    route,
+                    escalated,
+                    wake_analyst,
+                }),
+                Some(Act::Ack(phrase)) => on_event(AnswerEvent::Ack(phrase)),
+                Some(Act::Reply) => break (StopReason::EndTurn, "Copy.".into()),
+                Some(Act::Say(text)) => break (StopReason::EndTurn, text),
+                Some(Act::End(stop, text)) => break (stop, text.into()),
+                Some(Act::Refuse) => break (StopReason::Refusal, "Copy.".into()),
+                Some(Act::Full) => break (StopReason::ContextWindowExceeded, "Copy.".into()),
+                Some(Act::Fail) | None => anyhow::bail!("scripted failure"),
+            }
+        })
+    }
+
+    /// The tokens each of a [`ScriptedCloud`]'s turns says it took
+    const CLOUD_USAGE: provider::Usage = provider::Usage {
+        input_tokens: 1200,
+        cache_write_tokens: 30,
+        cache_read_tokens: 4000,
+        output_tokens: 45,
+    };
+
+    /// Bono Cloud's answer path, each turn waiting for [`Act`]s from the test.
+    struct ScriptedCloud {
+        asked: Arc<std::sync::Mutex<Asked>>,
+        acts: mpsc::UnboundedReceiver<Act>,
+    }
+
+    impl Answers for ScriptedCloud {
+        fn answer<'a>(
+            &'a mut self,
+            request: AnswerRequest,
+            tools: &'a Tools,
+            steer: Option<Steer>,
+            on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<AnswerReply>> {
+            {
+                let mut asked = self.asked.lock().unwrap();
+                asked.questions.push(request.question.clone());
+                asked.requests.push(request);
+            }
+            Box::pin(async move {
+                let before = self.asked.lock().unwrap().steered.len();
+                let steer = steer.as_ref();
+                let (stop, text) = play(&mut self.acts, &self.asked, steer, tools, on_event).await?;
+                let steered = self.asked.lock().unwrap().steered[before..].concat();
+                Ok(AnswerReply {
+                    text,
+                    stop,
+                    route: None,
+                    steered,
+                    usage: CLOUD_USAGE,
+                })
+            })
+        }
     }
 
     /// A conversation whose turns each wait for an [`Act`] from the test.
@@ -4948,47 +5408,16 @@ mod tests {
         ) -> futures::future::BoxFuture<'a, anyhow::Result<Reply>> {
             self.asked.lock().unwrap().questions.push(text);
             Box::pin(async move {
-                let (stop, text): (_, String) = loop {
-                    match self.acts.recv().await {
-                        Some(Act::Steered) => {
-                            let taken = self.steer.as_ref().map(Steer::take).unwrap_or_default();
-                            self.asked.lock().unwrap().steered.push(taken);
-                            break (StopReason::EndTurn, "Copy.".into());
-                        }
-                        Some(Act::TakeSteer) => {
-                            let taken = self.steer.as_ref().map(Steer::take).unwrap_or_default();
-                            if !taken.is_empty() {
-                                on_event(Streamed::Unanswered);
-                            }
-                            self.asked.lock().unwrap().steered.push(taken);
-                        }
-                        Some(Act::Schedule(input)) => {
-                            let result = self.tools.handle(ScheduleTool::NAME, &input).await;
-                            let result = result.map_err(|e| format!("{e:#}"));
-                            self.asked.lock().unwrap().calls.push(result);
-                        }
-                        Some(Act::Write(text)) => on_event(Streamed::Text(text)),
-                        Some(Act::Tools(names)) => {
-                            let input = serde_json::json!({});
-                            let calls =
-                                names.iter().map(|&name| (name, &input)).collect::<Vec<_>>();
-                            on_event(Streamed::Tools(&calls));
-                        }
-                        Some(Act::Pit(action)) => {
-                            let input = serde_json::json!({"action": action});
-                            on_event(Streamed::Tools(&[(PitTool::NAME, &input)]));
-                        }
-                        Some(Act::Unanswered) => on_event(Streamed::Unanswered),
-                        Some(Act::Reply) => break (StopReason::EndTurn, "Copy.".into()),
-                        Some(Act::Say(text)) => break (StopReason::EndTurn, text),
-                        Some(Act::End(stop, text)) => break (stop, text.into()),
-                        Some(Act::Refuse) => break (StopReason::Refusal, "Copy.".into()),
-                        Some(Act::Full) => {
-                            break (StopReason::ContextWindowExceeded, "Copy.".into());
-                        }
-                        Some(Act::Fail) | None => anyhow::bail!("scripted failure"),
-                    }
+                // A model hears nothing of Bono Cloud's events
+                let mut streamed = |event: AnswerEvent<'_>| match event {
+                    AnswerEvent::Text(text) => on_event(Streamed::Text(text)),
+                    AnswerEvent::Tools(calls) => on_event(Streamed::Tools(calls)),
+                    AnswerEvent::Unanswered => on_event(Streamed::Unanswered),
+                    AnswerEvent::Meta { .. } | AnswerEvent::Ack(_) => {}
                 };
+                let steer = self.steer.as_ref();
+                let (stop, text) =
+                    play(&mut self.acts, &self.asked, steer, &self.tools, &mut streamed).await?;
                 Ok(Reply {
                     text,
                     stop,
@@ -5030,21 +5459,32 @@ mod tests {
 
         /// With the config `raw`.
         fn with_config(raw: &str) -> Self {
-            Self::build(raw, false)
+            Self::build(raw, false, false)
         }
 
         /// On a recorded race (see [`record_race`]), once the tool has its first progress, so
         /// requests can be made.
         fn recorded() -> Self {
-            Self::build("{}", true)
+            Self::build("{}", true, false)
         }
 
         /// On a recorded race, as [`Self::recorded`], with the config `raw`.
         fn recorded_with(raw: &str) -> Self {
-            Self::build(raw, true)
+            Self::build(raw, true, false)
         }
 
-        fn build(raw: &str, recorded: bool) -> Self {
+        /// On a recorded race, as [`Self::recorded`], answered by Bono Cloud's answer path (a
+        /// [`ScriptedCloud`]).
+        fn cloud() -> Self {
+            Self::build("{}", true, true)
+        }
+
+        /// Answered by Bono Cloud's answer path, as [`Self::cloud`], with nothing recorded.
+        fn cloud_unrecorded() -> Self {
+            Self::build("{}", false, true)
+        }
+
+        fn build(raw: &str, recorded: bool, cloud: bool) -> Self {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             let rt = runtime.handle();
@@ -5083,6 +5523,32 @@ mod tests {
                 ScheduleTool::input_schema(),
                 schedule_tool.clone(),
             );
+            let (answerer, transcript) = match cloud {
+                true => {
+                    let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                        ANSWER_EXCHANGES,
+                    )));
+                    let cloud = Cloud {
+                        client: Box::new(ScriptedCloud {
+                            asked: asked.clone(),
+                            acts: script,
+                        }),
+                        tools,
+                        lease: None,
+                        transcript: transcript.clone(),
+                    };
+                    (Answerer::Cloud(cloud), Some(transcript))
+                }
+                false => {
+                    let model = ScriptedModel {
+                        asked: asked.clone(),
+                        acts: script,
+                        steer: None,
+                        tools,
+                    };
+                    (Answerer::Model(Box::new(model)), None)
+                }
+            };
             // As `ask` would start it, so it keeps it
             let starts = Arc::<AtomicU32>::default();
             engineer.session = Some(Session {
@@ -5092,13 +5558,9 @@ mod tests {
                 has_pit: false,
                 corner_names: *config.get().corner_names(),
                 user: None,
+                transcript,
                 state: Arc::new(Mutex::new(SessionState {
-                    conversation: Box::new(ScriptedModel {
-                        asked: asked.clone(),
-                        acts: script,
-                        steer: None,
-                        tools,
-                    }),
+                    answerer,
                     tool: tool.clone(),
                     schedule_tool,
                     pit_tool: None,
@@ -5159,6 +5621,11 @@ mod tests {
 
         fn questions(&self) -> Vec<String> {
             self.asked.lock().unwrap().questions.clone()
+        }
+
+        /// What Bono Cloud was sent for each turn (see [`Self::cloud`])
+        fn requests(&self) -> Vec<AnswerRequest> {
+            self.asked.lock().unwrap().requests.clone()
         }
 
         /// The engineer's latest entry in the chat
@@ -7270,7 +7737,7 @@ mod tests {
         let other = scripted.runtime.block_on(async {
             let state = state.lock().await;
             SessionState {
-                conversation: Box::new(RecordingModel(Arc::default())),
+                answerer: Answerer::Model(Box::new(RecordingModel(Arc::default()))),
                 pool: state.pool.clone(),
                 sim: state.sim,
                 tool: state.tool.clone(),
@@ -8343,6 +8810,298 @@ mod tests {
         assert!(!scripted.engineer.is_thinking());
     }
 
+    /// A Bono Cloud engineer whose acknowledgement fires after the real delay.
+    fn cloud_acknowledging() -> Scripted {
+        let mut scripted = Scripted::cloud();
+        scripted.engineer.acknowledge_after =
+            Some(ACKNOWLEDGE_AFTER.saturating_sub(ACKNOWLEDGE_LEAD));
+        scripted
+    }
+
+    /// `question` as Bono Cloud was sent it, without the time it was asked, which it ends with
+    fn untimed(question: &str) -> &str {
+        let (asked, time) = (question.rsplit_once("\n\n[Asked at "))
+            .unwrap_or_else(|| panic!("no time: {question}"));
+        assert!(time.ends_with("Z]") && !time.contains('\n'), "{question}");
+        asked
+    }
+
+    /// What Bono Cloud's next turn would be told was said on the radio
+    fn said(scripted: &Scripted) -> Vec<String> {
+        let session = scripted.engineer.session.as_ref().unwrap();
+        let transcript = lock(session.transcript.as_ref().unwrap()).for_answer();
+        transcript.into_iter().map(|entry| entry.text).collect()
+    }
+
+    #[test]
+    fn v2_hard_server_ack_suppresses_2s_timer_and_plays_answer() {
+        const ACK: &str = "Copiado, miro tus curvas.";
+        const ANSWER: &str = "Pierdes en la curva cinco.";
+        let mut scripted = cloud_acknowledging();
+        let asked = Instant::now();
+        scripted.hear_ago("¿Dónde pierdo tiempo?", Duration::ZERO);
+        scripted.acts.send(Act::Meta(Route::Hard, false, None)).unwrap();
+        scripted.acts.send(Act::Ack(ACK)).unwrap();
+        scripted.until("acknowledged", |s| {
+            s.answer().is_some_and(|e| e.text == format!("{ACK}\n"))
+        });
+        // Hard's one-line answer comes after the app's own acknowledgement would have
+        scripted.until("past the timer", |_| {
+            asked.elapsed() > ACKNOWLEDGE_AFTER + Duration::from_millis(200)
+        });
+        scripted.acts.send(Act::Write(ANSWER)).unwrap();
+        scripted.finish(Act::End(StopReason::EndTurn, ANSWER));
+        // Heard once each, the app's own never
+        let heard = format!("{ACK}\n{ANSWER}");
+        assert_eq!(scripted.answer().unwrap().text, heard);
+        // With the tokens the website counted
+        let reply = Reply {
+            text: ANSWER.into(),
+            stop: StopReason::EndTurn,
+            usage: CLOUD_USAGE,
+            model: "Bono Cloud".into(),
+        };
+        let detail = scripted.answer().unwrap().detail.clone().unwrap();
+        assert_eq!(detail, tokens_detail(&reply));
+        let timer = acknowledgement::phrase("es").unwrap();
+        assert!(!(scripted.engineer.chat.iter()).any(|e| e.text.contains(timer)));
+        // The next turn is told what the pilot heard
+        scripted.ask("¿Y los frenos?");
+        scripted.until("asked", |s| s.questions().len() == 2);
+        let transcript = &scripted.requests()[1].transcript;
+        assert_eq!(transcript[1].text, heard);
+        scripted.finish(Act::Reply);
+    }
+
+    #[test]
+    fn v2_clean_escalate_speaks_desktop_localized_ack() {
+        const ANSWER: &str = "Perdi tempo in curva cinque.";
+        let phrase = acknowledgement::phrase("it").unwrap();
+        let mut scripted = cloud_acknowledging();
+        let asked = Instant::now();
+        scripted.hear(Heard::Question {
+            text: "Dove perdo tempo?".into(),
+            lang: Some(arrstr!("it")),
+            released: Instant::now(),
+        });
+        // Easy handed the turn to Hard before writing anything
+        scripted.acts.send(Act::Meta(Route::Easy, false, None)).unwrap();
+        scripted.acts.send(Act::Meta(Route::Hard, true, None)).unwrap();
+        scripted.until("acknowledged", |s| {
+            s.answer().is_some_and(|e| e.text == format!("{phrase}\n"))
+        });
+        // At once, not by the timer
+        assert!(asked.elapsed() < ACKNOWLEDGE_AFTER.saturating_sub(ACKNOWLEDGE_LEAD));
+        scripted.until("past the timer", |_| {
+            asked.elapsed() > ACKNOWLEDGE_AFTER + Duration::from_millis(200)
+        });
+        scripted.acts.send(Act::Write(ANSWER)).unwrap();
+        scripted.finish(Act::End(StopReason::EndTurn, ANSWER));
+        assert_eq!(scripted.answer().unwrap().text, format!("{phrase}\n{ANSWER}"));
+        let reply_language = &scripted.requests()[0].reply_language;
+        assert_eq!(
+            (reply_language.code.as_str(), reply_language.name.as_str()),
+            ("it", "Italian")
+        );
+        assert!(reply_language.explicit);
+    }
+
+    #[test]
+    fn v2_wake_analyst_forwards_remark_nonblocking() {
+        const REMARK: &str = "Pilot reports front left feels dead.";
+        // Only a race in Le Mans Ultimate wakes it
+        for (race, sim) in [(true, "lmu"), (true, "test"), (false, "lmu")] {
+            let mut scripted = match race {
+                true => Scripted::cloud(),
+                false => Scripted::cloud_unrecorded(),
+            };
+            let session = scripted.engineer.session.as_ref().unwrap();
+            session.state.try_lock().unwrap().sim = sim;
+            let (wake, mut woken) = analyst::worker::RemarkSender::channel();
+            scripted.engineer.analyst.listen_for_remarks(wake);
+            scripted.ask("The front left feels dead.");
+            scripted.acts.send(Act::Meta(Route::Easy, false, Some(REMARK))).unwrap();
+            scripted.acts.send(Act::Write("Copy, I'll watch it.")).unwrap();
+            scripted.until("said", |s| s.answer().is_some());
+            // Woken while the answer is still being said, only in a race
+            assert!(scripted.engineer.is_thinking());
+            match race && sim == "lmu" {
+                true => assert_eq!(woken().unwrap().text, REMARK),
+                false => assert!(woken().is_none(), "race: {race}, {sim}"),
+            }
+            scripted.finish(Act::Reply);
+            assert!(woken().is_none(), "race: {race}, {sim}");
+            if !race {
+                // Nothing recorded to read: the engineer is told it has no telemetry
+                let request = &scripted.requests()[0];
+                let snapshot = format!(
+                    "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{}\n[END UNTRUSTED TELEMETRY \
+                     SNAPSHOT]\n\n{NO_REQUESTS}",
+                    tool::SNAPSHOT_UNAVAILABLE
+                );
+                assert_eq!(request.snapshot, snapshot);
+                assert_eq!(request.situation, tool::SituationHeader::unknown());
+            }
+        }
+    }
+
+    #[test]
+    fn v2_scheduled_turn_uses_scheduled_mode_no_ack_and_honors_silence() {
+        let mut scripted = Scripted::cloud();
+        scripted.falls_due();
+        assert_eq!(scripted.requests()[0].mode, AnswerMode::Pilot);
+        let answers = scripted.answers();
+        let turns = scripted.questions().len();
+        scripted.wait(schedule::GATHER);
+        scripted.scheduled_asked(turns);
+        let request = scripted.requests()[turns].clone();
+        assert_eq!(request.mode, AnswerMode::Scheduled);
+        assert!(request.question.contains(MARKER), "{}", request.question);
+        assert!(request.reply_language.explicit);
+        // An acknowledgement sent anyway isn't said
+        scripted.acts.send(Act::Ack("Copy, checking.")).unwrap();
+        scripted.finish_scheduled(Act::Say("Copy, checking.\n[SILENCE]".into()));
+        assert!(scripted.answers_waiting().is_empty());
+        assert!(!scripted.engineer.is_speaking());
+        assert_eq!(scripted.answers(), answers);
+        let nothing = t!("engineer.nothing_to_report", what = marker_fired());
+        assert!(scripted.noticed(&nothing));
+        assert!(scripted.pending().is_empty());
+    }
+
+    #[test]
+    fn v2_played_proactive_call_appears_in_next_turns_transcript() {
+        use answer::transcript::{Role, TranscriptEntry};
+        let entry = |role, text: &str| TranscriptEntry {
+            role,
+            text: text.into(),
+        };
+        let mut scripted = Scripted::cloud();
+        // Only what was asked: no notes to tell
+        assert_eq!(untimed(&scripted.message("Gap behind?")), "Gap behind?");
+        assert!(scripted.requests()[0].transcript.is_empty());
+        scripted.finish(Act::Say("Ruiz is 1.4 seconds behind.".into()));
+        scripted.engineer.record_proactive_call_played("Box this lap under FCY.".into());
+
+        assert_eq!(untimed(&scripted.message("Why box now?")), "Why box now?");
+        let request = &scripted.requests()[1];
+        assert_eq!(
+            request.transcript,
+            [
+                entry(Role::User, "Gap behind?"),
+                entry(Role::Assistant, "Ruiz is 1.4 seconds behind."),
+                entry(Role::Assistant, "[Proactive call] Box this lap under FCY."),
+            ]
+        );
+        // The telemetry and the pending requests go with it, not in the question
+        assert!(request.snapshot.starts_with("[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n"));
+        assert!(request.snapshot.ends_with(NO_REQUESTS), "{}", request.snapshot);
+        assert_eq!(request.situation.session_type, "race");
+        scripted.finish(Act::Say("The safety car saves you time.".into()));
+
+        // A new weekend starts the conversation over
+        scripted.new_weekend();
+        scripted.message("Anything else?");
+        assert!(scripted.requests()[2].transcript.is_empty());
+        scripted.finish(Act::Reply);
+    }
+
+    #[test]
+    fn v2_steer_during_easy_runs_as_next_turn_and_keeps_schedule_changes() {
+        let mut scripted = Scripted::cloud();
+        scripted.message("Fuel every lap, please.");
+        scripted.acts.send(Act::Meta(Route::Easy, false, None)).unwrap();
+        scripted.schedule(fuel_every_lap()).unwrap();
+        scripted.ask("And the gap behind?");
+        // Easy takes no steer: the turn ends with its answer, and its change applies
+        scripted.acts.send(Act::Write("Fuel every lap, set.")).unwrap();
+        scripted.acts.send(Act::Say("Fuel every lap, set.".into())).unwrap();
+        scripted.until("asked again", |s| s.questions().len() == 2);
+        assert_eq!(scripted.pending(), [RequestId(1)]);
+        // The question runs as the next turn, which has the request
+        let next = &scripted.requests()[1];
+        assert_eq!(untimed(&next.question), "And the gap behind?");
+        assert!(next.snapshot.contains("#1"), "{}", next.snapshot);
+        assert!(scripted.engineer.is_thinking());
+        scripted.finish(Act::Reply);
+        assert_eq!(scripted.pending(), [RequestId(1)]);
+    }
+
+    #[test]
+    fn v2_dropped_turn_pit_changes_carry_into_next_turn_briefing_notes() {
+        let note = lost_pit_note(&["requested a pit stop".to_owned()]);
+        for lost in [Act::Fail, Act::Refuse] {
+            let mut scripted = Scripted::cloud();
+            let pit_tool = scripted.with_pit_tool();
+            // Only the snapshots asked for from here on
+            scripted.tick();
+            assert!(!scripted.message("Box this lap.").contains(&note));
+            scripted.request_stop(&pit_tool);
+            scripted.finish(lost);
+            // Told with the next question until a turn keeps it
+            assert!(scripted.message("Did you?").contains(&note));
+            scripted.finish(Act::Fail);
+            assert!(scripted.message("Did you?").contains(&note));
+            scripted.finish(Act::Reply);
+            assert!(!scripted.message("Box this lap.").contains(&note));
+            scripted.finish(Act::Reply);
+        }
+    }
+
+    #[test]
+    fn v2_questions_hard_took_join_the_transcript_with_the_first() {
+        let mut scripted = Scripted::cloud();
+        scripted.message("How are the fronts?");
+        scripted.acts.send(Act::Meta(Route::Hard, false, None)).unwrap();
+        scripted.ask("And the rears?");
+        scripted.acts.send(Act::TakeSteer).unwrap();
+        scripted.until("steered", |s| s.asked.lock().unwrap().steered.len() == 1);
+        scripted.finish(Act::Say("All four are fine.".into()));
+        // One turn for both, answered together
+        assert_eq!(scripted.questions().len(), 1);
+        assert_eq!(
+            said(&scripted),
+            ["How are the fronts?\nAnd the rears?", "All four are fine."]
+        );
+    }
+
+    #[test]
+    fn v2_scheduled_answer_joins_the_transcript_once_played() {
+        const CALL: &str = "Marker: it's set.";
+        let call = format!("[Proactive call] {CALL}");
+        let mut scripted = Scripted::build(VOICES, true, true);
+        scripted.answer_waiting(CALL);
+        // Not once its turn ends, nor while it waits
+        assert!(!said(&scripted).contains(&call));
+        // As if it had played all it had (see `played_answer_resolves_its_requests`)
+        let front = &mut scripted.engineer.line[0];
+        front.sentences = SentenceQueue::default();
+        front.started = true;
+        drop(
+            scripted.engineer.synthesis.as_mut().unwrap()[0]
+                .speech
+                .take(),
+        );
+        scripted.engineer.talk(false);
+        scripted.frame();
+        assert!(scripted.answers_waiting().is_empty());
+        assert_eq!(said(&scripted).last(), Some(&call));
+
+        // Dropped before it played, out of date or with the requests cleared: never told
+        for cleared in [false, true] {
+            let mut scripted = Scripted::build(VOICES, true, true);
+            scripted.answer_waiting(CALL);
+            match cleared {
+                true => scripted.engineer.clear_requests(),
+                false => scripted.new_game_session(),
+            }
+            scripted.engineer.talk(false);
+            scripted.frame();
+            assert!(scripted.answers_waiting().is_empty(), "cleared: {cleared}");
+            assert!(!said(&scripted).contains(&call), "cleared: {cleared}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn quitting_releases_the_persistent_tool_in_the_shutdown_task() {
         let rt = tokio::runtime::Handle::current();
@@ -8403,7 +9162,7 @@ mod tests {
             let recorded = Arc::new(std::sync::Mutex::new(Recorded::default()));
             let tool = EngineerTool::new(pool.clone());
             let mut state = SessionState {
-                conversation: Box::new(RecordingModel(recorded.clone())),
+                answerer: Answerer::Model(Box::new(RecordingModel(recorded.clone()))),
                 schedule_tool: ScheduleTool::new(tool.clone()),
                 pit_tool: None,
                 tool,

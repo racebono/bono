@@ -27,8 +27,8 @@ use crate::engineer::{
         },
         priors::ShippedPriors,
         search::{
-            CustomPlan, CustomPlanResult, Expected, PlanSummary, StopForecast, StrategySnapshot,
-            Trigger,
+            CustomPlan, CustomPlanResult, Expected, PlanSummary, RivalStopSummary, StopForecast,
+            StrategySnapshot, Trigger,
         },
         simulator::{CarSimState, RaceLength, RaceState},
         worker::{Handle, LiveState, WorkerMsg},
@@ -1274,22 +1274,11 @@ fn write_strategy(conn: &Connection, strategy: &StrategySnapshot) -> rusqlite::R
         write_plan(conn, plan)?;
     }
     for rival in &strategy.rivals {
-        let mut summary = format!("vehicle {}: ", rival.vehicle_id);
-        match &rival.next_stop {
-            Some(stop) => summary.push_str(&stop_text("stops", stop)),
-            None => summary.push_str("no stop seen in the races"),
-        }
-        if let Some(p) = rival.last_actual_stop_prob {
-            summary.push_str(&format!(
-                "; the stop it just made had a {:.0}% chance",
-                p * 100.0
-            ));
-        }
         let stop = rival.next_stop.as_ref();
         strategy_row(
             conn,
             "rival",
-            summary,
+            rival_text(rival),
             vec![
                 (
                     "subject",
@@ -1316,37 +1305,7 @@ fn write_strategy(conn: &Connection, strategy: &StrategySnapshot) -> rusqlite::R
 
 fn write_plan(conn: &Connection, plan: &PlanSummary) -> rusqlite::Result<()> {
     let e = &plan.expected;
-    let mut summary = format!(
-        "#{} {}: {}",
-        plan.rank,
-        move_text(&plan.r#move),
-        expected_text(e)
-    );
-    if let Some(lead) = &plan.lead_over_next {
-        summary.push_str(&format!("; ahead of the next by {}", lead_text(lead)));
-    }
-    if plan.held_for > 0 {
-        summary.push_str(&format!("; has led {} restarts in a row", plan.held_for));
-    }
-    for hinge in &plan.hinges_on {
-        let trigger = match &hinge.trigger {
-            Trigger::RainLevel2 { median_lap } => {
-                format!("rain reaching level 2 (by our lap {median_lap})")
-            }
-            Trigger::RivalAheadStops { vehicle_id } => {
-                format!("vehicle {vehicle_id} ahead stopping this lap")
-            }
-        };
-        summary.push_str(&format!(
-            "; hinges on {trigger} ({:.0}% of races): {:+.1} s if so, {:+.1} s if not",
-            hinge.share * 100.0,
-            hinge.lead_if.time_s_mean,
-            hinge.lead_otherwise.time_s_mean,
-        ));
-    }
-    if let Some(follows) = &plan.follows {
-        summary.push_str(&format!("; then {}", stop_text("we stop", follows)));
-    }
+    let summary = plan_text(plan);
     let lead = plan.lead_over_next.as_ref();
     let target = match &plan.r#move {
         Move::BoxOpposite {
@@ -1383,6 +1342,83 @@ fn write_plan(conn: &Connection, plan: &PlanSummary) -> rusqlite::Result<()> {
     )
 }
 
+/// A plan in words, as its `plan` row's summary and `STRATEGY_NOW` give it: "#1 stay out: P3.2
+/// (P2–P5) in class, 41.0 laps; ahead of the next by ..."
+fn plan_text(plan: &PlanSummary) -> String {
+    let mut summary = format!(
+        "#{} {}: {}",
+        plan.rank,
+        move_text(&plan.r#move),
+        expected_text(&plan.expected)
+    );
+    if let Some(lead) = &plan.lead_over_next {
+        summary.push_str(&format!("; ahead of the next by {}", lead_text(lead)));
+    }
+    if plan.held_for > 0 {
+        summary.push_str(&format!("; has led {} restarts in a row", plan.held_for));
+    }
+    for hinge in &plan.hinges_on {
+        let trigger = match &hinge.trigger {
+            Trigger::RainLevel2 { median_lap } => {
+                format!("rain reaching level 2 (by our lap {median_lap})")
+            }
+            Trigger::RivalAheadStops { vehicle_id } => {
+                format!("vehicle {vehicle_id} ahead stopping this lap")
+            }
+        };
+        summary.push_str(&format!(
+            "; hinges on {trigger} ({:.0}% of races): {:+.1} s if so, {:+.1} s if not",
+            hinge.share * 100.0,
+            hinge.lead_if.time_s_mean,
+            hinge.lead_otherwise.time_s_mean,
+        ));
+    }
+    if let Some(follows) = &plan.follows {
+        summary.push_str(&format!("; then {}", stop_text("we stop", follows)));
+    }
+    summary
+}
+
+/// A rival's next stop in words, as its `rival` row's summary gives it
+fn rival_text(rival: &RivalStopSummary) -> String {
+    let mut summary = format!("vehicle {}: ", rival.vehicle_id);
+    match &rival.next_stop {
+        Some(stop) => summary.push_str(&stop_text("stops", stop)),
+        None => summary.push_str("no stop seen in the races"),
+    }
+    if let Some(p) = rival.last_actual_stop_prob {
+        summary.push_str(&format!(
+            "; the stop it just made had a {:.0}% chance",
+            p * 100.0
+        ));
+    }
+    summary
+}
+
+/// The most rivals `STRATEGY_NOW` names: the ones stopping soonest
+const STRATEGY_NOW_RIVALS: usize = 3;
+
+/// `quick`'s `STRATEGY_NOW`, on one line: the search's plans, best first; the rivals stopping
+/// soonest; and `stint`, the stint's fuel and energy outlook (`STRATEGY`'s), for the levels a stop
+/// leaves with, which the search doesn't give
+pub(super) fn strategy_now_line(strategy: &StrategySnapshot, stint: Option<&str>) -> String {
+    let mut parts = strategy.plans.iter().map(plan_text).collect::<Vec<_>>();
+    let mut stopping = (strategy.rivals.iter())
+        .filter_map(|rival| Some((rival.next_stop.as_ref()?.lap_median, rival)))
+        .collect::<Vec<_>>();
+    stopping.sort_by_key(|(lap, rival)| (*lap, rival.vehicle_id));
+    if !stopping.is_empty() {
+        let rivals = (stopping.iter().take(STRATEGY_NOW_RIVALS))
+            .map(|(_, rival)| rival_text(rival))
+            .collect::<Vec<_>>();
+        parts.push(format!("next rival stops: {}", rivals.join("; ")));
+    }
+    if let Some(stint) = stint {
+        parts.push(format!("stint now: {stint}"));
+    }
+    parts.join(" | ")
+}
+
 /// A plan's figures, as a `plan` row's summary gives them: "P3.2 (P2–P5) in class, 41.0 laps,
 /// runs dry in 1.5% of races"
 fn expected_text(e: &Expected) -> String {
@@ -1404,10 +1440,10 @@ fn lead_text(lead: &LeadDelta) -> String {
     )
 }
 
-/// The analyst's `score_custom_plan` answer, with the figures of a `plan` row of `strategy_now`
-/// and its race time: "stay out to lap 30, then box: new Wet, full tank: P3.2 (P2–P5) in class,
-/// 41.0 laps, 3712.4 s (3700.1–3725.0 s) at the flag; ahead of the leading move (stay out) by
-/// -0.20 places (±0.10) and -2.1 s (±0.9), over 256 races"
+/// `score_custom_plan`'s answer, the analyst's and Hard's, with the figures of a `plan` row of `strategy_now` and its race
+/// time: "stay out to lap 30, then box: new Wet, full tank: P3.2 (P2–P5) in class, 41.0 laps,
+/// 3712.4 s (3700.1–3725.0 s) at the flag; ahead of the leading move (stay out) by -0.20 places
+/// (±0.10) and -2.1 s (±0.9), over 256 races"
 pub(crate) fn custom_plan_text(result: &CustomPlanResult) -> String {
     let e = &result.expected;
     let plan = match &result.plan {
@@ -2003,5 +2039,106 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(race.length, RaceLength::Laps { total: 10 });
+    }
+
+    /// `STRATEGY_NOW`: every plan as its `plan` row says it, the rivals stopping soonest (three
+    /// at most, any not seen stopping left out), and last the stint's outlook, whose levels to
+    /// leave a stop with the search doesn't give
+    #[test]
+    fn strategy_now_line_gives_the_plans_the_next_rival_stops_and_the_stint() {
+        let medium = Compound::from_name("Medium");
+        let expected = |pos_mean: f64, p_dry: f64| Expected {
+            races: 64,
+            pos_mean,
+            pos_p10: pos_mean.floor(),
+            pos_p90: pos_mean.floor() + 2.0,
+            laps_mean: 41.0,
+            time_s_mean: 3712.4,
+            time_s_p10: 3700.1,
+            time_s_p90: 3725.0,
+            p_dry,
+        };
+        let stop = |lap_median: u32| StopForecast {
+            share: 0.8,
+            lap_p10: lap_median - 2,
+            lap_median,
+            lap_p90: lap_median + 2,
+            compound: medium.clone(),
+            compound_share: 0.7,
+        };
+        let rival = |vehicle_id: i64, next_stop: Option<StopForecast>| RivalStopSummary {
+            vehicle_id,
+            next_stop,
+            last_actual_stop_prob: None,
+        };
+        let strategy = StrategySnapshot {
+            at_s: 1200.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 64,
+            moves_evaluated: 3,
+            plans: vec![
+                PlanSummary {
+                    r#move: Move::StayOut,
+                    rank: 1,
+                    expected: expected(3.2, 0.0),
+                    lead_over_next: Some(LeadDelta {
+                        pos_mean: 0.4,
+                        pos_se: 0.1,
+                        time_s_mean: 3.2,
+                        time_s_se: 1.1,
+                    }),
+                    lead_over_distinct_call: None,
+                    held_for: 2,
+                    hinges_on: Vec::new(),
+                    follows: Some(stop(31)),
+                },
+                PlanSummary {
+                    r#move: Move::BoxNow(PitServiceChoice {
+                        compound: medium.clone(),
+                        change_tyres: true,
+                        fuel: FuelTarget::ToFlag,
+                        repair_bodywork: false,
+                    }),
+                    rank: 2,
+                    expected: expected(3.6, 0.015),
+                    lead_over_next: None,
+                    lead_over_distinct_call: None,
+                    held_for: 0,
+                    hinges_on: Vec::new(),
+                    follows: None,
+                },
+            ],
+            rivals: vec![
+                rival(5, Some(stop(33))),
+                rival(4, None),
+                rival(7, Some(stop(29))),
+                rival(9, Some(stop(35))),
+                rival(2, Some(stop(29))),
+            ],
+        };
+        let stint = "fuel 2.50 L/lap, 20.0 laps left, out during lap 31 | to the flag 13.8 laps, \
+                     34.5 L: 8.8 laps short on fuel, boxing at the end of this lap leave with 30.0 L";
+        assert_eq!(
+            strategy_now_line(&strategy, Some(stint)),
+            format!(
+                "#1 stay out: P3.2 (P3–P5) in class, 41.0 laps; ahead of the next by +0.40 places \
+                 (±0.10) and +3.2 s (±1.1); has led 2 restarts in a row; then we stop ~L31 \
+                 (L29–L33) in 80% of races, Medium 70% \
+                 | #2 box now: new Medium, fuel to the flag: P3.6 (P3–P5) in class, 41.0 laps, \
+                 runs dry in 1.5% of races \
+                 | next rival stops: vehicle 2: stops ~L29 (L27–L31) in 80% of races, Medium 70%; \
+                 vehicle 7: stops ~L29 (L27–L31) in 80% of races, Medium 70%; vehicle 5: stops \
+                 ~L33 (L31–L35) in 80% of races, Medium 70% \
+                 | stint now: {stint}"
+            )
+        );
+        // Without the stint's outlook (no use per lap known yet), nor rivals stopping
+        let strategy = StrategySnapshot {
+            rivals: vec![rival(4, None)],
+            ..strategy
+        };
+        let line = strategy_now_line(&strategy, None);
+        assert!(line.ends_with("runs dry in 1.5% of races"), "{line}");
+        assert!(!line.contains("rival") && !line.contains("stint"), "{line}");
     }
 }
