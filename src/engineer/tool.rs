@@ -238,29 +238,26 @@ impl Engineer {
         }
     }
 
-    /// The live weather, for proactive calls (the strategy engine reads it on the data thread):
-    /// none until the water is followed
-    #[cfg_attr(not(test), allow(dead_code))] // read by proactive calls, still to be built
+    /// The live weather, for the analyst and proactive calls (the strategy engine reads it on
+    /// the data thread): none until the water is followed
     pub fn weather(&self) -> Option<WeatherNow> {
         lock(&self.inner.shared.weather).clone()
     }
 
     /// The strategy engine's latest calibration: none without the engine, or before its first fit
-    #[cfg_attr(not(test), allow(dead_code))] // read by the analyst, still to be built
+    #[cfg_attr(not(test), allow(dead_code))] // the analyst reads it in `strategy_now` instead
     pub fn calibration(&self) -> Option<CalibrationSnapshot> {
         self.inner.shared.strategy.as_ref()?.calibration()
     }
 
     /// The strategy engine's latest plans: none without the engine, outside races, or before its
     /// first search has run enough races
-    #[cfg_attr(not(test), allow(dead_code))] // read by the analyst, still to be built
     pub fn strategy(&self) -> Option<StrategySnapshot> {
         self.inner.shared.strategy.as_ref()?.strategy()
     }
 
     /// Scores `plan` against the strategy engine's current race search, waiting without holding a
     /// thread (see [`worker::Handle::score_custom_plan`]). `None` without a race search
-    #[cfg_attr(not(test), allow(dead_code))] // asked by the analyst, still to be built
     pub async fn score_custom_plan(&self, plan: CustomPlan) -> Option<CustomPlanResult> {
         self.inner
             .shared
@@ -284,6 +281,11 @@ impl Engineer {
     /// The recording it reads.
     pub fn path(&self) -> &Path {
         &self.inner.shared.path
+    }
+
+    /// The recording's pool, which it reads with.
+    pub fn pool(&self) -> &Pool {
+        &self.inner.db
     }
 
     /// Whether it's the same tool, not just one for the same recording.
@@ -478,6 +480,33 @@ impl Engineer {
             .map_err(busy_retry)
     }
 
+    /// Mirrors the analyst's brief into the derived table `brief_now`, or empties it (`None`)
+    pub async fn set_brief(&self, row: Option<BriefRow>) -> anyhow::Result<()> {
+        self.ask(derived::Job::SetBrief(row)).await.map(|_| ())
+    }
+
+    /// The analyst's `sql`: one query that only reads the derived tables, none of the recording's,
+    /// under `sql`'s time, row (`limit`, at most 200) and size limits
+    pub async fn analyst_sql(&self, query: String, limit: usize) -> anyhow::Result<String> {
+        self.ask(derived::Job::AnalystSql { query, limit })
+            .await
+            .and_then(derived::Answer::text)
+            .map_err(busy_retry)
+    }
+
+    /// The race for the analyst's digest, from the derived tables of how things are now
+    pub async fn analyst_race(&self) -> anyhow::Result<AnalystRace> {
+        self.ask(derived::Job::AnalystRace)
+            .await
+            .and_then(derived::Answer::analyst_race)
+            .map_err(busy_retry)
+    }
+
+    /// `quick`'s text, as the model's tool gives it
+    pub async fn quick_text(&self) -> anyhow::Result<String> {
+        self.run(EngineerInput::command(Command::Quick)).await
+    }
+
     async fn run(&self, input: EngineerInput) -> anyhow::Result<String> {
         match input.command {
             Command::Quick => self.quick().await,
@@ -668,6 +697,8 @@ macro_rules! say {
 
 mod derived;
 mod progress;
+pub use derived::{AnalystRace, BriefRow};
+pub(crate) use derived::{call_text, custom_plan_text};
 pub use progress::*;
 
 // --------------------------------------------------------------------------- rows

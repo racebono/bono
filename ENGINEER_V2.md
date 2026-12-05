@@ -117,13 +117,22 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
      races, with a paired lead and error. It re-roots at each lap and on events.
    - Rival stop projections, and how surprising a rival's stop was, come from the same
      simulations.
-3. **Analyst and brief.** A slow, high-effort model on Bono Cloud's server, woken by laps and
-   events.
-   - It reads the search's plans and a digest of the race.
-   - It judges what the search doesn't model: damage, safety cars, how the pilot says the car
-     feels.
-   - It writes the brief: the chosen plan, why, what would change it, and its contingencies.
-   - It writes the words of proactive calls.
+3. **Analyst and brief.** Designed in [ENGINEER_V2_ANALYST.md](ENGINEER_V2_ANALYST.md). A slow,
+   high-judgment (above-Haiku) background strategist on Bono Cloud, active in Race sessions only
+   and woken only at inflection points (FCY/phase changes, damage/overheating, penalties, held
+   strategy flips, weather/rival surprises, pit milestones, brief invalidation, or strategy-relevant
+   pilot radio remarks) rather than every lap.
+   - Desktop runs a single-flight tool loop against a provider-neutral `POST /api/cloud/v1/analyst`
+     endpoint in `bono-web`, with `score_custom_plan` and read-only derived-table `sql` (max 4 calls
+     per wake).
+   - It judges what the strategy engine doesn't model: safety cars / FCY, pilot radio feel and
+     intent, reliability/overheating risks, deferred v1 limits, multi-step fixed schedules via
+     `score_custom_plan`, and unlisted wrenches. Live non-strategy comparisons (corners, top speed)
+     stay in the Answer Path.
+   - It keeps a staleness-resistant living brief (`brief_now` lock + derived table): posture,
+     chosen call or override, why, pilot context, contingencies, and machine-checkable
+     `INVALIDATE_WHEN` tags — never volatile live figures.
+   - It writes the words of proactive calls in the pilot's language without repeating the spotter.
 4. **Answer path.** A pilot's question goes to one of two routes:
    - **Compiled analysis:** Jev picks the analysis and its references (which car, which
      window). Code computes it, and a fast model phrases the result with the brief in view.
@@ -216,9 +225,9 @@ Each one is owned by one thread and read by the others.
 | Connection | Owner | Read by |
 |---|---|---|
 | Events that wake the search and the analyst (contact, flat, damage, flag change, rain onset, rival stop, …) and how they are detected | Strategy engine | Analyst, proactive calls |
-| **Settled and built** ([ENGINEER_V2_STRATEGY.md](ENGINEER_V2_STRATEGY.md#outputs--connections-owned-here-to-replace-two-rows-in-engineer_v2md); the analyst's wiring to it and the history digests from Bono Cloud aren't built yet). Plans, in races: the top 3 moves, plus `stay out` and the best `box now` always, each with the expected class position and laps or time at the flag (p10–p90), the chance of running dry, the paired lead over the next move ± error in positions and in seconds, how many restarts it has led, what it hinges on and what typically follows. `score_custom_plan` scores a lap-1 move or a fixed stop schedule for the analyst on the same simulated races. Reads, in every session: our pace by compound at the current wetness (with spread and source), fuel or energy per lap, tyre life, the recent pace residual and pit costs. Per class rival, in races and from the same simulations: the next stop lap (median, p10–p90), the likely compound, and the modelled stop chance on the lap a rival actually pitted. Behind one short lock, mirrored into the `strategy_now` derived table | Strategy engine | Analyst, answer path, proactive calls |
+| **Settled and built** ([ENGINEER_V2_STRATEGY.md](ENGINEER_V2_STRATEGY.md#outputs--connections-owned-here-to-replace-two-rows-in-engineer_v2md); the history digests from Bono Cloud aren't built yet). Plans, in races: the top 3 moves, plus `stay out` and the best `box now` always, each with the expected class position and laps or time at the flag (p10–p90), the chance of running dry, the paired lead over the next move ± error in positions and in seconds, how many restarts it has led, what it hinges on and what typically follows. `score_custom_plan` scores a lap-1 move or a fixed stop schedule for the analyst on the same simulated races. Reads, in every session: our pace by compound at the current wetness (with spread and source), fuel or energy per lap, tyre life, the recent pace residual and pit costs. Per class rival, in races and from the same simulations: the next stop lap (median, p10–p90), the likely compound, and the modelled stop chance on the lap a rival actually pitted. Behind one short lock, mirrored into the `strategy_now` derived table | Strategy engine | Analyst, answer path, proactive calls |
 | **Settled and built** ([ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md#connections-owned-here-mirrored-in-engineer_v2md)). Weather scenarios: the engineer tool's `weather()` gives a `WeatherNow`, holding the live `WeatherState`, the `Forecast` and the fitted numbers. The search's rollouts call `scenario::advance` on them, after `start_scenario`, with their own random source. The state and the outlook are on the forecast's clock (session time minus the green flag's in races, else session time); `at`, the state's time, is a session time. Surprise: in the same `WeatherNow`, a forecast score, a plan score (none when the change isn't judged: no scenarios drawn before it, or past their horizon), a short label and the change's session time, scored at each rain change that holds 10 s and each wetness step change, against scenarios drawn at each of the player's lap starts. LMU only. The `weather_now` derived table for the analyst and the answer path. Learning: each LMU session's log is read with `history::extract(conn, epoch, upto)`, `upto` being the forecast and rules generations seen while the session ran | Weather model | Strategy engine, proactive calls, analyst, answer path |
-| The race digest sent to the server, and the brief's format | Analyst and brief | Answer path, proactive calls |
+| **Settled** ([ENGINEER_V2_ANALYST.md](ENGINEER_V2_ANALYST.md)). Race digest sent per stateless wake (untrusted-telemetry framed): header/wake triggers + since-last-wake diff, `strategy_now`, `weather_now`, live car/rules/pit-menu state (`cmd_quick` + `LmuPit::read()` + static `tires_in_garage`), previous brief, recent pilot remarks, recent spotter calls, and last emitted proactive call. Brief published behind a short lock and mirrored into 1-row derived table `brief_now` (`posture`: `trust_engine` \| `override_engine` \| `wait_and_see`, `call`, `why`, `pilot_context`, `contingencies`, machine-checkable `invalidate_when` tags + note; no volatile live figures). Expects a lightweight `wake_analyst` flag + 1-line remark summary from Answer Path when the pilot reports car feel, intent, or constraints | Analyst and brief | Answer path, proactive calls |
 | The analysis catalogue, Jev's options and the fallback's tools | Answer path | Evaluation |
 | A call candidate: text, priority, deadline, expiry | Proactive calls | Analyst |
 | Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Strategy engine |

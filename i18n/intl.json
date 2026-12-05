@@ -114,6 +114,16 @@
         "es": "El ingeniero llama a las curvas por su nombre (Tertre Rouge) en vez de por su número (curva 5), cuando el circuito los tiene. A partir de la siguiente pregunta",
         "ca": "L'enginyer anomena els revolts pel seu nom (Tertre Rouge) en comptes del seu número (revolt 5), quan el circuit en té. A partir de la següent pregunta"
     },
+    "engineer.race_analyst": {
+        "en": "Race analyst",
+        "es": "Analista de carrera",
+        "ca": "Analista de cursa"
+    },
+    "engineer.race_analyst_hover": {
+        "en": "In Le Mans Ultimate races, the race analyst follows the race in the background on Bono Cloud and keeps the engineer's strategy up to date. It uses your plan's race analyst allowance",
+        "es": "En las carreras de Le Mans Ultimate, el analista de carrera sigue la carrera en segundo plano en Bono Cloud y mantiene al día la estrategia del ingeniero. Usa la asignación de analista de carrera de tu plan",
+        "ca": "A les curses de Le Mans Ultimate, l'analista de cursa segueix la cursa en segon pla a Bono Cloud i manté al dia l'estratègia de l'enginyer. Fa servir l'assignació d'analista de cursa del teu pla"
+    },
     "spotter": {
         "en": "Spotter",
         "es": "Spotter",

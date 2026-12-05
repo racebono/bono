@@ -514,7 +514,7 @@ impl Gui {
     ) -> Option<String> {
         if self
             .topbar
-            .update(rt, ss, ui, config, synth, simulators, account)
+            .update(rt, ss, ui, config, synth, simulators, engineer, account)
         {
             self.onboarding.open();
         }
