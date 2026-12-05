@@ -6990,16 +6990,18 @@ mod evals {
     ///   `scheduled`), `reply_note`, the `situation` header, and the `prompts` and `tools` for the
     ///   sim, with the pit menu when the eval has `pit`. No setup outline, unlike the app.
     /// - `{"op": "tool", "name": ..., "input": {...}}` runs a call: `sql`, `track` and `schema` as
-    ///   the `engineer` tool's commands, and `schedule` as the app stages it; `pit` is only
-    ///   checked against the tool's input and recorded, changing no game. Answers `ok` and
-    ///   `output`.
+    ///   the `engineer` tool's commands, and `schedule` as the app stages it; `pit` is checked
+    ///   against the tool's input and recorded, changing no game, and answered as the real tool
+    ///   words it from the eval's `pit` (see `skill/evals/pit-service.md`): `read` gives its
+    ///   `menu`, a `change` counts for the stop its `position` and `game` give, and lists its
+    ///   fields as not taken when `takes` is false. Answers `ok` and `output`.
     /// - `{"op": "end"}` answers the case's staged `schedule` changes and recorded `pit` calls.
     #[test]
     #[ignore]
     fn answer_tools_stdio() {
         use crate::engineer::{
             answer::prompt::{build_prompts, build_tools},
-            pit::PitInput,
+            pit::{PitInput, applied_for},
         };
         use std::io::BufRead;
 
@@ -7008,6 +7010,39 @@ mod evals {
             input: serde_json::Value,
         ) -> anyhow::Result<String> {
             tool.handle(serde_json::from_value(input)?).await
+        }
+
+        /// The `pit` tool's answer to `input`, worded as the real tool's, for the eval's `pit`
+        fn fake_pit(pit: &serde_json::Value, parsed: &PitInput, input: &serde_json::Value) -> String {
+            use crate::sim::pit::{Position, timing};
+            let position = match pit["position"].as_str().unwrap_or_default() {
+                "on track" => Position::OnTrack,
+                "on track, stop requested" => Position::StopRequested,
+                "in the pit lane" => Position::Entering,
+                "stopped in its box" => Position::Stopped,
+                "leaving the pits" => Position::Exiting,
+                _ => Position::Unknown,
+            };
+            let when = timing(position, pit["game"].as_str() == Some("iracing"));
+            match parsed {
+                PitInput::Read => pit["menu"].as_str().unwrap_or_default().to_owned(),
+                PitInput::Change(_) => {
+                    let fields = (input.as_object().into_iter().flatten())
+                        .filter(|(key, _)| *key != "action")
+                        .map(|(key, value)| format!("{key} {value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let applied = applied_for(when);
+                    match pit["takes"].as_bool().unwrap_or(true) {
+                        true => format!("Set: {fields}
+Applied for: {applied}"),
+                        false => format!("Applied for: {applied}
+Not taken: {fields}"),
+                    }
+                }
+                PitInput::RequestStop => "Pit stop requested.".to_owned(),
+                PitInput::CancelStop => "Pit stop request cancelled.".to_owned(),
+            }
         }
 
         /// JSON with every non-ASCII character escaped, so no console code page can change it
@@ -7042,6 +7077,8 @@ mod evals {
             let progress = tool.peek_progress().expect("no progress for the schedule");
             let schedule_tool = ScheduleTool::new(tool.clone());
             let mut pit_calls = Vec::new();
+            // The running case's `pit`, for what the fake `pit` tool answers
+            let mut pit = serde_json::Value::Null;
 
             for line in std::io::stdin().lock().lines() {
                 let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -7068,6 +7105,7 @@ mod evals {
                             .collect::<Vec<_>>();
                         schedule_tool.begin(setup.schedule.pending_ids(), setup.schedule.next_id());
                         pit_calls.clear();
+                        pit = eval["pit"].clone();
                         serde_json::json!({
                             "messages": messages,
                             "mode": if setup.batch.is_some() { "scheduled" } else { "pilot" },
@@ -7094,9 +7132,9 @@ mod evals {
                             }
                             "schedule" => call(&schedule_tool, input).await,
                             "pit" => serde_json::from_value::<PitInput>(input.clone())
-                                .map(|_| {
-                                    pit_calls.push(input);
-                                    "Done (a benchmark: no game's pit menu changed).".to_owned()
+                                .map(|parsed| {
+                                    pit_calls.push(input.clone());
+                                    fake_pit(&pit, &parsed, &input)
                                 })
                                 .map_err(Into::into),
                             name => Err(anyhow::anyhow!("no tool named {name:?}")),
