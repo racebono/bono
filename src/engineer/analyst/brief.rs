@@ -71,7 +71,7 @@ impl InvalidateTag {
     /// Whether the race differs this way between `baseline` and `now`. A change that reverts
     /// (FCY ends, then a new one starts) stops showing here, so `BriefStore` keeps staleness once
     /// seen.
-    fn fired(self, baseline: &BriefCheckState, now: &BriefCheckState) -> bool {
+    pub(crate) fn fired(self, baseline: &BriefCheckState, now: &BriefCheckState) -> bool {
         match self {
             Self::FcyEnds => baseline.under_fcy && !now.under_fcy,
             Self::FcyStarts => !baseline.under_fcy && now.under_fcy,

@@ -2,7 +2,11 @@
 //! track, read from their latest clean lap, and the track now, published by the data thread every
 //! 100 ms for the engineer to time its calls by.
 
-use crate::engineer::analyst::brief::BriefCheckState;
+use crate::engineer::{
+    analyst::brief::BriefCheckState,
+    proactive::{CallDeadline, CallOutcome, CallPriority, CallStatus, MAX_CALL_AGE_S, QueuedCall},
+};
+use std::time::Instant;
 
 /// Seconds kept clear before each braking point: the pilot's headspace before the board
 pub const BRAKE_BUFFER_S: f64 = 1.5;
@@ -238,6 +242,320 @@ impl TrackNow {
     }
 }
 
+// --------------------------------------------------------------------------- the speech scheduler
+
+/// Speech synthesized and ready to play, and how long it speaks for
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadyAudio<P> {
+    pub payload: P,
+    pub duration_s: f64,
+}
+
+/// What the engineer knows this frame, for the scheduler
+#[derive(Clone, Copy, Debug)]
+pub struct SchedulerContext<'a> {
+    pub now_wall: Instant,
+    /// None off track (garage, menus) or without live telemetry: nothing to wait for
+    pub track: Option<&'a TrackNow>,
+    /// The strategy engine's leading call (`call_text`), if it has one
+    pub strategy_top_move: Option<&'a str>,
+    /// The spotter is speaking or has a call queued
+    pub spotter_busy: bool,
+    /// The pilot is talking, or the talk beep is playing
+    pub held: bool,
+    /// The engineer has speech on the line or coming in
+    pub line_busy: bool,
+    /// What's on the line is a pilot turn waiting silently on its answer: a complete call can
+    /// slide in ahead of it (`Engineer::fill_gap`)
+    pub can_fill_gap: bool,
+    /// A pilot turn is being answered
+    pub turn_active: bool,
+    /// The recording crossed into another epoch (a session, the clock going back, a replay)
+    pub epoch_crossed: bool,
+    pub race_over: bool,
+}
+
+/// Speech the scheduler lets go onto the line
+#[derive(Debug, PartialEq)]
+pub enum Release<S, P> {
+    /// `enqueued`: when the call reached the scheduler, for its wall-clock age. `urgent_gap`: an
+    /// urgent call going into a pilot turn's silent gap.
+    Proactive {
+        call: QueuedCall,
+        enqueued: Instant,
+        audio: P,
+        urgent_gap: bool,
+    },
+    Scheduled {
+        answer: S,
+        audio: P,
+    },
+}
+
+/// What a step let go and what it dropped
+#[derive(Debug, PartialEq)]
+pub struct StepOutput<S, P> {
+    pub release: Option<Release<S, P>>,
+    pub proactive_dropped: Vec<CallOutcome>,
+    pub scheduled_dropped: Vec<S>,
+}
+
+/// Whether `call`, waiting since `enqueued_wall`, is no longer worth saying: past its deadline,
+/// a tag of it fired, the strategy engine no longer leads with the move it follows, too old, or
+/// the session it was for is over. Without `track`, only what doesn't need it is checked.
+pub fn is_proactive_stale(
+    call: &QueuedCall,
+    enqueued_wall: Instant,
+    track: Option<&TrackNow>,
+    strategy_top_move: Option<&str>,
+    now_wall: Instant,
+    epoch_crossed: bool,
+    race_over: bool,
+) -> bool {
+    // Wall-clock too, for a sim paused with its clock frozen
+    let too_old = now_wall
+        .saturating_duration_since(enqueued_wall)
+        .as_secs_f64()
+        >= MAX_CALL_AGE_S;
+    let flipped_back = call
+        .strategy_move_id
+        .as_deref()
+        .zip(strategy_top_move)
+        .is_some_and(|(followed, top)| followed != top);
+    if epoch_crossed || race_over || too_old || flipped_back {
+        return true;
+    }
+    let Some(now) = track else {
+        return false;
+    };
+    let base = &call.baseline;
+    let past_deadline = match call.candidate.deadline {
+        CallDeadline::PitEntryThisLap => {
+            now.lap > base.lap
+                || now.in_pit_lane
+                || (now.lap == base.lap
+                    && now
+                        .pit_entry_m
+                        .is_some_and(|entry| now.lap_distance_m >= entry))
+        }
+        CallDeadline::EndOfLap => now.lap > base.lap,
+        CallDeadline::AfterLaps(laps) => now.lap >= base.lap + laps,
+        CallDeadline::AfterSeconds(s) => now.session_time_s >= call.baseline_session_time_s + s,
+    };
+    let state = now.check_state();
+    now.epoch != call.epoch
+        || past_deadline
+        || now.session_time_s >= call.baseline_session_time_s + MAX_CALL_AGE_S
+        || (call.candidate.invalidate_when.iter()).any(|tag| tag.fired(base, &state))
+}
+
+/// Whether speech of `duration_s` can start now without running into a braking zone
+fn fits(track: Option<&TrackNow>, duration_s: f64) -> bool {
+    let Some(track) = track else {
+        return true;
+    };
+    // No racing braking zones under caution or in the pit lane; before any lap's windows, only
+    // braking itself is known
+    track.under_fcy
+        || track.in_pit_lane
+        || (!track.has_windows && !track.braking)
+        || track.time_to_next_brake_s.is_some_and(|left| left >= duration_s)
+        // Longer than every stretch of the lap: at the start of the longest
+        || (track.has_windows
+            && duration_s > track.max_quiet_window_s
+            && track.at_longest_window_entry)
+}
+
+/// The proactive call waiting
+struct ParkedCall<P> {
+    call: QueuedCall,
+    enqueued: Instant,
+    audio: Option<ReadyAudio<P>>,
+}
+
+/// A pilot's scheduled turn waiting
+struct ParkedAnswer<S, P> {
+    id: u64,
+    answer: S,
+    audio: Option<ReadyAudio<P>>,
+}
+
+/// Holds the engineer's unprompted speech (a proactive call, the pilot's scheduled turns) until
+/// it can be said: after the spotter and the pilot, and for all but urgent calls on a straight
+/// long enough for it. Pure: the engineer synthesizes, plays and reports.
+pub struct SpeechScheduler<S, P> {
+    /// One at a time: a newer call replaces it
+    proactive: Option<ParkedCall<P>>,
+    /// Oldest first
+    scheduled: Vec<ParkedAnswer<S, P>>,
+}
+
+impl<S, P> Default for SpeechScheduler<S, P> {
+    fn default() -> Self {
+        Self {
+            proactive: None,
+            scheduled: Vec::new(),
+        }
+    }
+}
+
+impl<S, P> SpeechScheduler<S, P> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parks `call` until its audio is ready and it can be said, replacing the call waiting: that
+    /// one's dropped
+    pub fn enqueue_proactive(
+        &mut self,
+        call: QueuedCall,
+        now_wall: Instant,
+    ) -> Option<CallOutcome> {
+        let replaced = self.drop_proactive();
+        self.proactive = Some(ParkedCall {
+            call,
+            enqueued: now_wall,
+            audio: None,
+        });
+        replaced
+    }
+
+    /// The waiting call `id`'s audio: false if it's no longer waiting
+    pub fn set_proactive_ready(&mut self, id: u64, audio: ReadyAudio<P>) -> bool {
+        match &mut self.proactive {
+            Some(parked) if parked.call.id == id => {
+                parked.audio = Some(audio);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The waiting call `id` couldn't be synthesized: dropped
+    pub fn fail_proactive(&mut self, id: u64) -> Option<CallOutcome> {
+        match &self.proactive {
+            Some(parked) if parked.call.id == id => self.drop_proactive(),
+            _ => None,
+        }
+    }
+
+    /// A newer brief replaced the one the waiting call came with: dropped
+    pub fn on_brief_changed(&mut self) -> Option<CallOutcome> {
+        self.drop_proactive()
+    }
+
+    pub fn enqueue_scheduled(&mut self, id: u64, answer: S) {
+        self.scheduled.push(ParkedAnswer {
+            id,
+            answer,
+            audio: None,
+        });
+    }
+
+    /// The scheduled turn `id`'s audio: false if it's no longer waiting
+    pub fn set_scheduled_ready(&mut self, id: u64, audio: ReadyAudio<P>) -> bool {
+        match self.scheduled.iter_mut().find(|parked| parked.id == id) {
+            Some(parked) => {
+                parked.audio = Some(audio);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The scheduled turn `id` couldn't be synthesized: dropped
+    pub fn fail_scheduled(&mut self, id: u64) -> Option<S> {
+        let i = self.scheduled.iter().position(|parked| parked.id == id)?;
+        Some(self.scheduled.remove(i).answer)
+    }
+
+    /// Drops everything waiting
+    pub fn clear_all(&mut self) -> (Option<CallOutcome>, Vec<S>) {
+        let answers = self.scheduled.drain(..).map(|parked| parked.answer).collect();
+        (self.drop_proactive(), answers)
+    }
+
+    /// Drops the scheduled turns `pred` picks
+    pub fn drop_scheduled_where(&mut self, pred: impl Fn(&S) -> bool) -> Vec<S> {
+        let (dropped, kept) = std::mem::take(&mut self.scheduled)
+            .into_iter()
+            .partition::<Vec<_>, _>(|parked| pred(&parked.answer));
+        self.scheduled = kept;
+        dropped.into_iter().map(|parked| parked.answer).collect()
+    }
+
+    fn drop_proactive(&mut self) -> Option<CallOutcome> {
+        self.proactive.take().map(|parked| CallOutcome {
+            id: parked.call.id,
+            status: CallStatus::Dropped,
+        })
+    }
+
+    /// Drops what's no longer worth saying, then lets go at most one thing that can be said now:
+    /// an urgent call anywhere on track (into a pilot turn's silent gap if need be), else, with
+    /// the line quiet, a normal call, then the oldest scheduled turn, if it fits before the next
+    /// braking zone
+    pub fn step(
+        &mut self,
+        ctx: &SchedulerContext<'_>,
+        is_scheduled_stale: impl Fn(&S) -> bool,
+    ) -> StepOutput<S, P> {
+        // Dropped first, even while something else is speaking
+        let stale = self.proactive.as_ref().is_some_and(|parked| {
+            is_proactive_stale(
+                &parked.call,
+                parked.enqueued,
+                ctx.track,
+                ctx.strategy_top_move,
+                ctx.now_wall,
+                ctx.epoch_crossed,
+                ctx.race_over,
+            )
+        });
+        let mut out = StepOutput {
+            release: None,
+            proactive_dropped: match stale {
+                true => self.drop_proactive().into_iter().collect(),
+                false => Vec::new(),
+            },
+            scheduled_dropped: self.drop_scheduled_where(&is_scheduled_stale),
+        };
+        if ctx.spotter_busy || ctx.held {
+            return out;
+        }
+
+        let quiet = !ctx.line_busy && !ctx.turn_active;
+        let call = (self.proactive.as_ref())
+            .and_then(|parked| Some((parked.call.candidate.priority, parked.audio.as_ref()?)));
+        let proactive = match call {
+            Some((CallPriority::Urgent, _)) => !ctx.line_busy || ctx.can_fill_gap,
+            Some((CallPriority::Normal, audio)) => quiet && fits(ctx.track, audio.duration_s),
+            None => false,
+        };
+        if proactive && let Some(parked) = self.proactive.take() {
+            out.release = Some(Release::Proactive {
+                call: parked.call,
+                enqueued: parked.enqueued,
+                audio: parked.audio.unwrap().payload,
+                urgent_gap: ctx.line_busy,
+            });
+            return out;
+        }
+        let scheduled = self
+            .scheduled
+            .first()
+            .and_then(|parked| parked.audio.as_ref());
+        if quiet && scheduled.is_some_and(|audio| fits(ctx.track, audio.duration_s)) {
+            let parked = self.scheduled.remove(0);
+            out.release = Some(Release::Scheduled {
+                answer: parked.answer,
+                audio: parked.audio.unwrap().payload,
+            });
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +770,442 @@ mod tests {
                 rain_level: 1,
             }
         );
+    }
+
+    // ----------------------------------------------------------------------- the speech scheduler
+
+    use crate::engineer::{
+        analyst::brief::InvalidateTag,
+        proactive::{CallDeadline, CallPriority, ProactiveCallCandidate},
+    };
+    use std::time::Duration;
+
+    /// Lap 5, 100 s into session 1, green and dry
+    fn baseline() -> BriefCheckState {
+        BriefCheckState {
+            lap: 5,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step: 0,
+            rain_level: 0,
+        }
+    }
+
+    fn call(id: u64, priority: CallPriority, deadline: CallDeadline) -> QueuedCall {
+        QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: "Box this lap for wets.".into(),
+                lang: "en".into(),
+                priority,
+                deadline,
+                invalidate_when: Vec::new(),
+            },
+            baseline: baseline(),
+            baseline_session_time_s: 100.0,
+            strategy_move_id: None,
+            epoch: 1,
+        }
+    }
+
+    /// The baseline's lap at 1000 m of 5000, 10 s from the next braking point
+    fn track() -> TrackNow {
+        TrackNow {
+            epoch: 1,
+            session_time_s: 100.0,
+            lap: 5,
+            lap_distance_m: 1000.0,
+            track_length_m: 5000.0,
+            braking: false,
+            in_pit_lane: false,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step: 0,
+            rain_level: 0,
+            has_windows: true,
+            time_to_next_brake_s: Some(10.0),
+            max_quiet_window_s: 20.0,
+            at_longest_window_entry: false,
+            pit_entry_m: Some(4500.0),
+        }
+    }
+
+    /// Nothing else speaking, on `track`
+    fn ctx(now_wall: Instant, track: Option<&TrackNow>) -> SchedulerContext<'_> {
+        SchedulerContext {
+            now_wall,
+            track,
+            strategy_top_move: None,
+            spotter_busy: false,
+            held: false,
+            line_busy: false,
+            can_fill_gap: false,
+            turn_active: false,
+            epoch_crossed: false,
+            race_over: false,
+        }
+    }
+
+    fn audio(duration_s: f64) -> ReadyAudio<()> {
+        ReadyAudio {
+            payload: (),
+            duration_s,
+        }
+    }
+
+    /// A scheduler with call 1, `priority`, ready and `duration_s` long
+    fn parked(
+        priority: CallPriority,
+        duration_s: f64,
+        now: Instant,
+    ) -> SpeechScheduler<&'static str, ()> {
+        let mut scheduler = SpeechScheduler::new();
+        assert_eq!(
+            scheduler.enqueue_proactive(call(1, priority, CallDeadline::EndOfLap), now),
+            None
+        );
+        assert!(scheduler.set_proactive_ready(1, audio(duration_s)));
+        scheduler
+    }
+
+    /// What `step` let go of the proactive call: none, or whether it went into a gap
+    fn released(out: &StepOutput<&'static str, ()>) -> Option<bool> {
+        match &out.release {
+            Some(Release::Proactive { urgent_gap, .. }) => Some(*urgent_gap),
+            _ => None,
+        }
+    }
+
+    fn never(_: &&'static str) -> bool {
+        false
+    }
+
+    #[test]
+    fn urgent_proactive_plays_immediately_anywhere_on_track() {
+        let now = Instant::now();
+        let braking = TrackNow {
+            braking: true,
+            time_to_next_brake_s: None,
+            ..track()
+        };
+        let mut scheduler = parked(CallPriority::Urgent, 6.0, now);
+        assert_eq!(
+            released(&scheduler.step(&ctx(now, Some(&braking)), never)),
+            Some(false)
+        );
+
+        // The pilot's turn is on the line: only into its silent gap
+        let mut scheduler = parked(CallPriority::Urgent, 6.0, now);
+        let busy = SchedulerContext {
+            line_busy: true,
+            turn_active: true,
+            ..ctx(now, Some(&braking))
+        };
+        assert_eq!(released(&scheduler.step(&busy, never)), None);
+        let gap = SchedulerContext {
+            can_fill_gap: true,
+            ..busy
+        };
+        assert_eq!(released(&scheduler.step(&gap, never)), Some(true));
+    }
+
+    #[test]
+    fn normal_proactive_waits_for_fitting_straight_and_respects_fcy_pit_and_lap1() {
+        let now = Instant::now();
+        let releases = |track: Option<TrackNow>| {
+            let mut scheduler = parked(CallPriority::Normal, 4.5, now);
+            released(&scheduler.step(&ctx(now, track.as_ref()), never)).is_some()
+        };
+        let left = |left| TrackNow {
+            time_to_next_brake_s: left,
+            ..track()
+        };
+        assert!(!releases(Some(left(Some(3.0)))));
+        assert!(releases(Some(left(Some(4.5)))));
+        // No braking zones to mind
+        assert!(releases(Some(TrackNow {
+            under_fcy: true,
+            ..left(None)
+        })));
+        assert!(releases(Some(TrackNow {
+            in_pit_lane: true,
+            ..left(None)
+        })));
+        assert!(releases(None));
+        // Before any lap's windows: anywhere but braking
+        let lap1 = |braking| TrackNow {
+            has_windows: false,
+            braking,
+            max_quiet_window_s: 0.0,
+            ..left(None)
+        };
+        assert!(releases(Some(lap1(false))));
+        assert!(!releases(Some(lap1(true))));
+
+        // Waiting doesn't drop it
+        let mut scheduler = parked(CallPriority::Normal, 4.5, now);
+        let short = left(Some(3.0));
+        let out = scheduler.step(&ctx(now, Some(&short)), never);
+        assert_eq!((released(&out), out.proactive_dropped), (None, vec![]));
+        let long = left(Some(9.0));
+        assert_eq!(
+            released(&scheduler.step(&ctx(now, Some(&long)), never)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn long_normal_call_falls_back_to_longest_window_entry() {
+        let now = Instant::now();
+        let mut scheduler = parked(CallPriority::Normal, 8.0, now);
+        let tight = |at_longest_window_entry| TrackNow {
+            time_to_next_brake_s: Some(5.5),
+            max_quiet_window_s: 5.5,
+            at_longest_window_entry,
+            ..track()
+        };
+        assert_eq!(
+            released(&scheduler.step(&ctx(now, Some(&tight(false))), never)),
+            None
+        );
+        assert_eq!(
+            released(&scheduler.step(&ctx(now, Some(&tight(true))), never)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn spotter_busy_or_held_or_active_turn_blocks_release() {
+        let now = Instant::now();
+        let track = track();
+        for priority in [CallPriority::Urgent, CallPriority::Normal] {
+            let mut scheduler = parked(priority, 2.0, now);
+            let spotter = SchedulerContext {
+                spotter_busy: true,
+                ..ctx(now, Some(&track))
+            };
+            assert_eq!(released(&scheduler.step(&spotter, never)), None);
+            let held = SchedulerContext {
+                held: true,
+                ..ctx(now, Some(&track))
+            };
+            assert_eq!(released(&scheduler.step(&held, never)), None);
+        }
+
+        // A pilot turn under way: a normal call and a scheduled turn wait, neither dropped
+        let mut scheduler = parked(CallPriority::Normal, 2.0, now);
+        scheduler.enqueue_scheduled(7, "gap behind");
+        assert!(scheduler.set_scheduled_ready(7, audio(2.0)));
+        let turn = SchedulerContext {
+            turn_active: true,
+            ..ctx(now, Some(&track))
+        };
+        let out = scheduler.step(&turn, never);
+        assert_eq!(
+            out,
+            StepOutput {
+                release: None,
+                proactive_dropped: vec![],
+                scheduled_dropped: vec![],
+            }
+        );
+        assert_eq!(
+            released(&scheduler.step(&ctx(now, Some(&track)), never)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn proactive_drops_on_deadlines_invalidation_strategy_flip_and_supersede() {
+        let now = Instant::now();
+        let stale = |call: &QueuedCall, track: TrackNow, top: Option<&str>| {
+            is_proactive_stale(call, now, Some(&track), top, now, false, false)
+        };
+        let at = |lap, lap_distance_m| TrackNow {
+            lap,
+            lap_distance_m,
+            ..track()
+        };
+
+        let pit = call(1, CallPriority::Urgent, CallDeadline::PitEntryThisLap);
+        assert!(!stale(&pit, at(5, 4400.0), None));
+        assert!(stale(&pit, at(5, 4500.0), None));
+        assert!(stale(&pit, at(6, 100.0), None));
+        assert!(stale(
+            &pit,
+            TrackNow {
+                in_pit_lane: true,
+                ..at(5, 4400.0)
+            },
+            None
+        ));
+
+        let end = call(1, CallPriority::Normal, CallDeadline::EndOfLap);
+        assert!(!stale(&end, at(5, 4900.0), None));
+        assert!(stale(&end, at(6, 10.0), None));
+
+        let laps = call(1, CallPriority::Normal, CallDeadline::AfterLaps(2));
+        assert!(!stale(&laps, at(6, 10.0), None));
+        assert!(stale(&laps, at(7, 10.0), None));
+
+        let seconds = call(1, CallPriority::Normal, CallDeadline::AfterSeconds(30.0));
+        let after = |session_time_s| TrackNow {
+            session_time_s,
+            ..track()
+        };
+        assert!(!stale(&seconds, after(129.0), None));
+        assert!(stale(&seconds, after(130.0), None));
+        // Every call, whatever its deadline: three minutes of session time
+        let late = call(1, CallPriority::Normal, CallDeadline::AfterLaps(9));
+        assert!(stale(&late, after(280.0), None));
+
+        // Written under a full course yellow, to be stale once it ends
+        let mut fcy = call(1, CallPriority::Normal, CallDeadline::AfterLaps(3));
+        fcy.baseline.under_fcy = true;
+        fcy.candidate.invalidate_when = vec![InvalidateTag::FcyEnds];
+        assert!(!stale(
+            &fcy,
+            TrackNow {
+                under_fcy: true,
+                ..track()
+            },
+            None
+        ));
+        assert!(stale(&fcy, track(), None));
+
+        // Following the strategy engine's flip: stale once it leads with another call
+        let mut follows = call(1, CallPriority::Normal, CallDeadline::EndOfLap);
+        follows.strategy_move_id = Some("box now".into());
+        assert!(!stale(&follows, track(), Some("box now")));
+        assert!(stale(&follows, track(), Some("stay out")));
+        // The analyst's own call (an FCY box the green-flag engine doesn't rank first): kept
+        assert!(!stale(&end, track(), Some("stay out")));
+
+        // Another epoch's track
+        assert!(stale(
+            &end,
+            TrackNow {
+                epoch: 2,
+                ..track()
+            },
+            None
+        ));
+
+        // A newer call replaces the waiting one; a newer brief drops it
+        let mut scheduler = SpeechScheduler::<&str, ()>::new();
+        assert_eq!(scheduler.enqueue_proactive(end.clone(), now), None);
+        let dropped = |id| {
+            Some(CallOutcome {
+                id,
+                status: CallStatus::Dropped,
+            })
+        };
+        assert_eq!(
+            scheduler.enqueue_proactive(call(2, CallPriority::Normal, CallDeadline::EndOfLap), now),
+            dropped(1)
+        );
+        assert!(!scheduler.set_proactive_ready(1, audio(2.0)));
+        assert_eq!(scheduler.on_brief_changed(), dropped(2));
+        assert_eq!(scheduler.on_brief_changed(), None);
+
+        // Dropped by the step once stale
+        let mut scheduler = parked(CallPriority::Normal, 2.0, now);
+        let next_lap = at(6, 10.0);
+        let out = scheduler.step(&ctx(now, Some(&next_lap)), never);
+        assert_eq!(
+            (released(&out), out.proactive_dropped),
+            (None, vec![dropped(1).unwrap()])
+        );
+    }
+
+    #[test]
+    fn wall_clock_cap_and_epoch_boundary_drop_parked_and_synthesizing_calls() {
+        let now = Instant::now();
+        let paused = track();
+        let later = now + Duration::from_secs(181);
+        let dropped = vec![CallOutcome {
+            id: 1,
+            status: CallStatus::Dropped,
+        }];
+        // Parked behind the spotter, the sim's clock frozen
+        let mut scheduler = parked(CallPriority::Normal, 2.0, now);
+        let spotter = SchedulerContext {
+            spotter_busy: true,
+            ..ctx(now + Duration::from_secs(179), Some(&paused))
+        };
+        assert_eq!(scheduler.step(&spotter, never).proactive_dropped, vec![]);
+        let spotter = SchedulerContext {
+            now_wall: later,
+            ..spotter
+        };
+        assert_eq!(scheduler.step(&spotter, never).proactive_dropped, dropped);
+
+        // Still being synthesized
+        let mut scheduler = SpeechScheduler::<&str, ()>::new();
+        scheduler.enqueue_proactive(call(1, CallPriority::Urgent, CallDeadline::EndOfLap), now);
+        assert_eq!(
+            scheduler
+                .step(&ctx(later, Some(&paused)), never)
+                .proactive_dropped,
+            dropped
+        );
+        assert!(!scheduler.set_proactive_ready(1, audio(2.0)));
+
+        // Another epoch, or the race over: at once
+        for boundary in [
+            SchedulerContext {
+                epoch_crossed: true,
+                ..ctx(now, None)
+            },
+            SchedulerContext {
+                race_over: true,
+                ..ctx(now, None)
+            },
+        ] {
+            let mut scheduler = parked(CallPriority::Urgent, 2.0, now);
+            let out = scheduler.step(&boundary, never);
+            assert_eq!(
+                (released(&out), out.proactive_dropped),
+                (None, dropped.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn normal_proactive_has_priority_over_scheduled_and_stale_scheduled_drops() {
+        let now = Instant::now();
+        let track = track();
+        let mut scheduler = parked(CallPriority::Normal, 3.0, now);
+        scheduler.enqueue_scheduled(7, "gap behind");
+        scheduler.enqueue_scheduled(8, "old");
+        assert!(scheduler.set_scheduled_ready(7, audio(3.0)));
+        assert!(scheduler.set_scheduled_ready(8, audio(3.0)));
+        let stale = |answer: &&'static str| *answer == "old";
+
+        let out = scheduler.step(&ctx(now, Some(&track)), stale);
+        assert_eq!(released(&out), Some(false));
+        assert_eq!(out.scheduled_dropped, vec!["old"]);
+        let out = scheduler.step(&ctx(now, Some(&track)), stale);
+        assert_eq!(
+            out.release,
+            Some(Release::Scheduled {
+                answer: "gap behind",
+                audio: (),
+            })
+        );
+        assert_eq!(scheduler.step(&ctx(now, Some(&track)), stale).release, None);
+
+        // A scheduled turn too long for here waits; one that failed or is picked goes
+        scheduler.enqueue_scheduled(9, "long");
+        scheduler.enqueue_scheduled(10, "failed");
+        scheduler.enqueue_scheduled(11, "picked");
+        assert!(scheduler.set_scheduled_ready(9, audio(30.0)));
+        assert_eq!(scheduler.step(&ctx(now, Some(&track)), never).release, None);
+        assert_eq!(scheduler.fail_scheduled(10), Some("failed"));
+        assert_eq!(
+            scheduler.drop_scheduled_where(|answer| *answer == "picked"),
+            vec!["picked"]
+        );
+        assert_eq!(scheduler.clear_all(), (None, vec!["long"]));
     }
 }
