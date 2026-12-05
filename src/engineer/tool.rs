@@ -7,6 +7,7 @@
 use crate::{
     engineer::{
         pit,
+        scheduler::TrackNow,
         strategy::{
             calibration::CalibrationSnapshot,
             search::{CustomPlan, CustomPlanResult, SearchConfig, StrategySnapshot},
@@ -172,6 +173,9 @@ struct Shared {
     /// The live weather the data thread follows, none until it follows the water. Locked only to
     /// copy it or put a new one in.
     weather: Mutex<Option<WeatherNow>>,
+    /// The track now, for timing the engineer's calls: written every tick once the player's car
+    /// has a row. Locked only to copy it or put a new one in.
+    track_now: Mutex<Option<TrackNow>>,
     /// Whether the data thread follows the weather: LMU's only, as the model is LMU's
     follows_weather: bool,
     /// Where the weather model learns from the recording's finished sessions, and the numbers it
@@ -233,6 +237,7 @@ impl Engineer {
             read: AtomicU64::new(0),
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
+            track_now: Mutex::new(None),
             follows_weather,
             learning,
             strategy,
@@ -253,6 +258,12 @@ impl Engineer {
     /// the data thread): none until the water is followed
     pub fn weather(&self) -> Option<WeatherNow> {
         lock(&self.inner.shared.weather).clone()
+    }
+
+    /// The track now, for timing the engineer's calls (see [`TrackNow`]): none before the
+    /// player's car has a row
+    pub fn track_now(&self) -> Option<TrackNow> {
+        lock(&self.inner.shared.track_now).clone()
     }
 
     /// The strategy engine's latest calibration: none without the engine, or before its first fit

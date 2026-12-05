@@ -12,6 +12,7 @@
 use super::*;
 use crate::engineer::{
     analyst::{brief::BriefSnapshot, digest::RivalDigestLine},
+    scheduler::{self, TrackWindows},
     weather::{
         LEVELS, STEPS, history,
         live::{LiveWeather, SessionRow},
@@ -3701,6 +3702,35 @@ pub(super) struct Stream {
     runs: u64,
     /// The epoch's weather, from its session rows
     weather: Option<LiveWeather>,
+    /// The player's newest row of the epoch
+    player_row: Option<Sample>,
+    /// The epoch's track length and the track description's pit entry, once the player's car is
+    /// in the standings
+    epoch_track: Option<EpochTrack>,
+    /// What's known of the track and car the player last drove this weekend, kept across its
+    /// epochs: a race starts with practice's quiet windows
+    track_memory: Option<TrackMemory>,
+    /// The player's car and laps when quiet windows were last looked for
+    windows_from: Option<(i64, usize)>,
+}
+
+/// The epoch's track, for the track now
+struct EpochTrack {
+    length: Option<f64>,
+    /// The track description's pit entry (m), lined up with the laps
+    pit_entry_m: Option<f64>,
+}
+
+/// The player's quiet windows on a track in a car, and where they entered the pit lane there
+#[derive(Default)]
+struct TrackMemory {
+    track: Option<String>,
+    car: Option<String>,
+    windows: Option<TrackWindows>,
+    /// The windows are from a lap that isn't clean: replaced by the first clean one's
+    fallback: bool,
+    /// Where the player was first seen in the pit lane (m)
+    observed_pit_entry_m: Option<f64>,
 }
 
 impl Stream {
@@ -3708,9 +3738,165 @@ impl Stream {
         let result = self.advance(conn, shared);
         self.failed = result.is_err();
         let weather = self.weather.as_ref().and_then(LiveWeather::now);
+        let track_now = self.track_now(shared, weather.as_ref());
+        *lock(&shared.track_now) = track_now;
         let replaced = std::mem::replace(&mut *lock(&shared.weather), weather);
         drop(replaced);
         result
+    }
+
+    /// The track now, from the player's newest row: none before it
+    fn track_now(&self, shared: &Shared, weather: Option<&WeatherNow>) -> Option<TrackNow> {
+        let row = self.player_row?;
+        let session_time_s = row.session_time?;
+        let lap = u32::try_from(row.lap?).ok()?;
+        let lap_distance_m = row.lap_distance.unwrap_or(0.0);
+        // The flags and stops as the race analyst was last told them, once a snapshot
+        let (under_fcy, pit_stops) = lock(&shared.progress)
+            .as_ref()
+            .filter(|progress| progress.epoch == self.epoch.id)
+            .and_then(|progress| progress.race.as_ref())
+            .map_or((false, 0), |race| (race.under_fcy, race.pit_stops));
+        let track = self.epoch_track.as_ref();
+        let length = track.and_then(|track| track.length);
+        // Only once the epoch's track and car are known to be the memory's
+        let memory = self.track_memory.as_ref().filter(|_| track.is_some());
+        let windows = memory.and_then(|memory| memory.windows.as_ref());
+        let sample = windows.map(|windows| windows.query(lap_distance_m));
+        let known_pit_entry = (track.and_then(|track| track.pit_entry_m))
+            .or(memory.and_then(|memory| memory.observed_pit_entry_m));
+        Some(TrackNow {
+            epoch: self.epoch.id.unwrap_or(0),
+            session_time_s,
+            lap,
+            lap_distance_m,
+            track_length_m: length.unwrap_or(0.0),
+            braking: row.brake.is_some_and(|brake| brake >= BRAKE_ON),
+            in_pit_lane: row.in_pit,
+            under_fcy,
+            pit_stops,
+            wetness_step: weather.map_or(0, |weather| weather.state.step),
+            rain_level: weather.map_or(0, |weather| weather.state.level),
+            has_windows: windows.is_some(),
+            time_to_next_brake_s: sample.and_then(|sample| sample.time_to_next_brake_s),
+            max_quiet_window_s: sample.map_or(0.0, |sample| sample.max_quiet_window_s),
+            at_longest_window_entry: sample.is_some_and(|sample| sample.at_longest_window_entry),
+            pit_entry_m: length
+                .map(|length| scheduler::pit_entry_m(length, known_pit_entry))
+                .or(known_pit_entry),
+        })
+    }
+
+    /// Keeps the player's newest row, and where they were first seen entering the pit lane
+    fn follow_player(&mut self, samples: &[Sample]) {
+        for sample in samples.iter().filter(|sample| sample.is_player) {
+            let entered = sample.in_pit && self.player_row.is_some_and(|before| !before.in_pit);
+            if entered
+                && let (Some(memory), Some(d)) = (&mut self.track_memory, sample.lap_distance)
+            {
+                memory.observed_pit_entry_m.get_or_insert(d);
+            }
+            self.player_row = Some(*sample);
+        }
+    }
+
+    /// Builds the player's quiet windows from their newest clean lap (not a session's first, from
+    /// the grid or the pits), or from any lap while there's no clean one, once the epoch's track
+    /// and car are known
+    fn refresh_windows(&mut self, conn: &Connection, shared: &Shared) -> rusqlite::Result<()> {
+        let Some(vehicle) = self.player else {
+            return Ok(());
+        };
+        if self.epoch_track.is_none() {
+            // The car as the standings name it: looked for again until they have the player's row
+            let Some(car) = row(
+                conn,
+                "SELECT vehicle FROM standings WHERE id >= ? AND vehicle_id = ? \
+                 ORDER BY id DESC LIMIT 1",
+                params![self.epoch.standings_from, vehicle],
+            )?
+            else {
+                return Ok(());
+            };
+            let car = car.text("vehicle").map(str::to_owned);
+            let session = row(
+                conn,
+                "SELECT track, track_length FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
+                [self.epoch.session_from],
+            )?;
+            let track = (session.as_ref())
+                .and_then(|session| session.text("track"))
+                .map(str::to_owned);
+            let length = (session.as_ref())
+                .and_then(|session| session.f("track_length"))
+                .filter(|length| *length > 0.0);
+            // Moved with the description, as its turns are (see `check_layout`)
+            let pit_entry_m = read_track(&shared.path, track.as_deref()).and_then(|mut found| {
+                let length = track_length(&found, length).filter(|length| *length > 0.0)?;
+                if let Some(applied) = applied_shift(shared, &found) {
+                    shift_track(&mut found, applied / length);
+                }
+                Some(num(&found, "pitentry")?.rem_euclid(1.0) * length)
+            });
+            if (self.track_memory.as_ref())
+                .is_none_or(|memory| (&memory.track, &memory.car) != (&track, &car))
+            {
+                self.track_memory = Some(TrackMemory {
+                    track,
+                    car,
+                    ..TrackMemory::default()
+                });
+            }
+            self.epoch_track = Some(EpochTrack {
+                length,
+                pit_entry_m,
+            });
+        }
+
+        let Some(length) = self.epoch_track.as_ref().and_then(|track| track.length) else {
+            return Ok(());
+        };
+        if self.verdict_pending(vehicle) {
+            return Ok(());
+        }
+        let (Some(car), Some(memory)) = (self.cars.get(&vehicle), &mut self.track_memory) else {
+            return Ok(());
+        };
+        let tried = (vehicle, car.finished.len());
+        if self.windows_from == Some(tried) {
+            return Ok(());
+        }
+        self.windows_from = Some(tried);
+        let whole = |lap: &&Lap| lap.complete && !lap.pit && !lap.refuelled && lap.time.is_some();
+        let clean = (car.finished.iter().rev().filter(whole))
+            .find(|lap| !lap.invalid && lap.green && lap.lap > 1);
+        let (lap, fallback) = match clean {
+            Some(lap) => (lap, false),
+            None if memory.windows.is_none() || memory.fallback => {
+                match car.finished.iter().rev().find(whole) {
+                    Some(lap) => (lap, true),
+                    None => return Ok(()),
+                }
+            }
+            None => return Ok(()),
+        };
+        let trace = Trace::read(conn, vehicle, lap, length)?;
+        if !trace.ok {
+            return Ok(());
+        }
+        let zones = trace.braking_zones();
+        let (d, t, brake, throttle, v) = (
+            &trace.d,
+            &trace.t,
+            &trace.brake,
+            &trace.throttle,
+            &trace.v,
+        );
+        if let Some(windows) = TrackWindows::from_trace(length, d, t, brake, throttle, v, &zones) {
+            memory.windows = Some(windows);
+            memory.fallback = fallback;
+        }
+        Ok(())
     }
 
     fn advance(&mut self, conn: &Connection, shared: &Shared) -> anyhow::Result<()> {
@@ -3800,6 +3986,7 @@ impl Stream {
             self.rewind(conn)?;
             return Err(e.into());
         }
+        self.follow_player(&samples);
         self.follow_weather(conn, shared);
 
         // Lined up with clean laps only: not one that may yet be lost at the line
@@ -3811,6 +3998,7 @@ impl Stream {
             self.calibrate(conn, shared)?;
         }
         self.find_braking_zones(conn)?;
+        self.refresh_windows(conn, shared)?;
         Ok(())
     }
 
@@ -3911,7 +4099,11 @@ impl Stream {
                 }
                 self.earlier.extend(laps);
             }
-            None => self.earlier.clear(),
+            None => {
+                self.earlier.clear();
+                // Another weekend's windows and pit entry: maybe another layout
+                self.track_memory = None;
+            }
         }
         // Past the reads that, failing, have all this tried again next tick. Not for a recreated
         // file: its rows are another recording's
@@ -3940,6 +4132,10 @@ impl Stream {
         // timing lines again
         self.checked_layout = None;
         self.timing = None;
+        // The track and car the epoch's rows say, and the windows looked for with its laps
+        self.player_row = None;
+        self.epoch_track = None;
+        self.windows_from = None;
         self.start_session(conn, start)
     }
 
@@ -15970,6 +16166,7 @@ mod tests {
             read: Default::default(),
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
+            track_now: Mutex::new(None),
             follows_weather: false,
             learning: None,
             strategy: None,
@@ -16438,6 +16635,116 @@ mod tests {
             .await,
             0.0
         );
+    }
+
+    /// The player's race laps `laps` at `speed` m/s, braking at 300-350 m and back on the power
+    /// at 400 m, then the next lap's first row: in one transaction, carrying on from the row at 0 m
+    /// of the first lap.
+    fn race_laps(dir: &tempfile::TempDir, laps: std::ops::RangeInclusive<i64>, speed: f64) {
+        let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let tx = conn.transaction().unwrap();
+        let lap_time = 1000.0 / speed;
+        let start = |lap: i64| 10.0 + (lap - 1) as f64 * lap_time;
+        let row = |lap: i64, d: f64| {
+            let brake = if (300.0..350.0).contains(&d) { 1.0 } else { 0.0 };
+            let throttle = if (300.0..400.0).contains(&d) { 0.0 } else { 1.0 };
+            tx.execute(
+                "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, \
+                 lap_start_time, lap_distance, speed, brake, throttle) \
+                 VALUES (1, 1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![start(lap) + d / speed, lap, start(lap), d, speed, brake, throttle],
+            )
+            .unwrap();
+        };
+        for lap in laps.clone() {
+            let mut d = match lap == *laps.start() {
+                true => speed / 2.0,
+                false => 0.0,
+            };
+            while d < 1000.0 {
+                row(lap, d);
+                d += speed / 2.0;
+            }
+        }
+        let next = laps.end() + 1;
+        row(next, 0.0);
+        tx.execute(
+            "INSERT INTO standings (vehicle_id, is_player, session_time, laps_completed, driver, \
+             vehicle) VALUES (1, 1, ?1, ?2, 'Ana Lopes', 'Oreca 07')",
+            params![start(next), laps.end()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn derived_publishes_track_now_and_carries_windows_across_weekend_sessions() {
+        // Practice on the Test Ring in the Oreca: braking at 400-450 m, back on the power at 500 m,
+        // 10 m/s; the player's newest row on lap 4 at 100 m
+        let (dir, engineer) = race();
+        drop(engineer);
+        edit_recording(&dir, PRACTICE);
+        let engineer = reopen(&dir);
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        let practice = engineer.track_now().unwrap();
+        assert!(practice.has_windows, "{practice:?}");
+        assert_eq!((practice.lap, practice.lap_distance_m), (4, 100.0));
+        // 300 m to the braking point at 10 m/s, less the buffer
+        let left = practice.time_to_next_brake_s.unwrap();
+        assert!((left - 28.5).abs() < 0.2, "{practice:?}");
+        // No description of the track: pit entry at the end of the lap
+        assert_eq!(practice.pit_entry_m, Some(900.0));
+
+        // The race, in the same car on the same track: its first row, 10 s in on the line
+        {
+            let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            let tx = conn.transaction().unwrap();
+            bono_sim::sql::begin_epoch(&tx, i64::MAX, bono_sim::sql::EpochReason::Session)
+                .unwrap();
+            tx.execute(
+                "INSERT INTO session (session_time, session_type, session_number, track, \
+                 track_length, phase) VALUES (10.0, 'race', 1, 'Test Ring', 1000.0, 'green')",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, \
+                 lap_start_time, lap_distance, speed) VALUES (1, 1, 10.0, 1, 10.0, 0.0, 8.0)",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO standings (vehicle_id, is_player, session_time, laps_completed, \
+                 driver, vehicle) VALUES (1, 1, 10.0, 0, 'Ana Lopes', 'Oreca 07')",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(complete_laps(&engineer).await, 0.0);
+        let first = engineer.track_now().unwrap();
+        assert_eq!((first.epoch, first.lap), (i64::MAX, 1));
+        // Practice's windows, before a race lap is done: 400 m to its braking point at its 10 m/s
+        assert!(first.has_windows, "{first:?}");
+        let left = first.time_to_next_brake_s.unwrap();
+        assert!((left - 38.5).abs() < 0.2, "{first:?}");
+
+        // A slower wet lap braking earlier, 8 m/s, from the grid: not a lap to time calls by
+        race_laps(&dir, 1..=1, 8.0);
+        assert_eq!(complete_laps(&engineer).await, 1.0);
+        let opening = engineer.track_now().unwrap();
+        assert_eq!((opening.lap, opening.lap_distance_m), (2, 0.0));
+        // 400 m to practice's braking point at its 10 m/s, less the buffer
+        let left = opening.time_to_next_brake_s.unwrap();
+        assert!((left - 38.5).abs() < 0.2, "{opening:?}");
+        // Another: the windows are the newest clean lap's
+        race_laps(&dir, 2..=2, 8.0);
+        assert_eq!(complete_laps(&engineer).await, 2.0);
+        let wet = engineer.track_now().unwrap();
+        assert_eq!((wet.lap, wet.lap_distance_m), (3, 0.0));
+        // 300 m to the braking point at 8 m/s, less the buffer
+        let left = wet.time_to_next_brake_s.unwrap();
+        assert!((left - 36.0).abs() < 0.2, "{wet:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -52,6 +52,7 @@ pub(crate) mod acknowledgement;
 pub(crate) mod analyst;
 mod pit;
 pub(crate) mod proactive;
+pub(crate) mod scheduler;
 mod schedule;
 pub(crate) mod strategy;
 mod timeline;
