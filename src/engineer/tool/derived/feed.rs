@@ -38,14 +38,17 @@ const DAMAGE_STEP: f64 = 0.1;
 /// scores: the pilot's rule for a weather call (`ENGINEER_V2_WEATHER.md`, "Surprise"). A guess
 /// until the proactive calls settle theirs
 const SURPRISE_SCORE: f64 = 0.9;
-/// A tyre's life rising by more than this (%) from one lap to the next is a new set
+/// A tyre's life rising by more than this (%) over two laps is a new set
 const NEW_SET_PCT: f64 = 1.0;
 /// A car in the pit lane below this speed (m/s) is stopped in its box. Its first and last rows
 /// below it bound the stop: in LMU recordings the stop's span moves by under a second between 0.3
 /// and 3 m/s, while the speed jitters up to about 0.6 m/s on the jacks
 const STOPPED_MS: f64 = 1.0;
-/// Each car's laps a new tyre set started on, by its tyres' life rising across the line: the
-/// rows a query adds its own conditions to, `?1` the car and `?2` [`NEW_SET_PCT`]
+/// Each car's pairs of laps `i`, `o` (`o` the later) over which its tyres' life rose by more than
+/// `?2` ([`NEW_SET_PCT`]) from the start of `i` to the end of `o`: a new set fitted at a stop on
+/// `i`'s end. The box sits before the line on some tracks (Imola) and after it on others, so the
+/// set goes on during the in lap or the out lap; from the in lap's start to the out lap's end it
+/// shows either way. The rows a query adds its own conditions to, `?1` the car
 const NEW_SET: &str = "FROM lap_wheel_stats o JOIN lap_wheel_stats i \
      ON i.vehicle_id = o.vehicle_id AND i.wheel = o.wheel AND i.lap = o.lap - 1 \
      WHERE o.vehicle_id = ?1";
@@ -716,19 +719,13 @@ fn stop_record(
     let before = lap(out_lap - 2)?;
     let is_player = vehicle == now.us;
     let compound = |l: Option<&Row>| named(l?.text("front_compound")).map(Compound::from_name);
-    let added = |start: &str, end: &str| {
-        out.f(start)
-            .zip(inl.f(end))
-            .filter(|(start, end)| *start > 0.0 || *end > 0.0)
-            .map(|(start, end)| start - end)
-    };
     let (Some(from), Some(to)) = (inl.i("first_id"), out.i("last_id")) else {
         return Ok(None);
     };
     let tyres_changed = match is_player {
         true => scalar::<i64>(
             conn,
-            &format!("SELECT MAX(o.life_start_pct > i.life_end_pct + ?2) {NEW_SET} AND o.lap = ?3"),
+            &format!("SELECT MAX(o.life_end_pct > i.life_start_pct + ?2) {NEW_SET} AND o.lap = ?3"),
             params![vehicle, NEW_SET_PCT, out_lap],
         )?
         .map(|changed| changed != 0),
@@ -754,8 +751,8 @@ fn stop_record(
         is_player,
         lap: out_lap - 1,
         stationary_s: lane.stationary_s,
-        fuel_added_l: added("fuel_start_l", "fuel_end_l").filter(|_| is_player),
-        energy_added_pct: added("energy_start_pct", "energy_end_pct"),
+        fuel_added_l: lane.fuel_added_l.filter(|_| is_player),
+        energy_added_pct: lane.energy_added_pct,
         compound_before: compound(before.as_ref()),
         compound_after: compound(Some(&out)),
         tyres_changed,
@@ -770,19 +767,35 @@ struct PitLane {
     /// The time from its first row stopped in the lane to its last (see [`STOPPED_MS`]); `None`
     /// when it never stopped there
     stationary_s: Option<f64>,
+    /// Fuel (L) and energy (%) from its first row in the lane to its last: the refill happens in
+    /// the box, before or after the line depending on the track, so the laps' readings at the line
+    /// can't see it. `None` for a car that reads none (0 at both ends)
+    fuel_added_l: Option<f64>,
+    energy_added_pct: Option<f64>,
 }
 
 fn pit_lane(conn: &Connection, vehicle: i64, from: i64, to: i64) -> rusqlite::Result<PitLane> {
     let lane = row(
         conn,
-        "SELECT MIN(id) AS entry_id,          MAX(CASE WHEN speed < ?4 THEN session_time END)          - MIN(CASE WHEN speed < ?4 THEN session_time END) AS stationary_s          FROM telemetry WHERE vehicle_id = ?1 AND id BETWEEN ?2 AND ?3 AND in_pit_lane = 1",
+        "SELECT l.entry_id, l.stationary_s, i.fuel AS fuel_in, o.fuel AS fuel_out,          i.virtual_energy AS energy_in, o.virtual_energy AS energy_out          FROM (SELECT MIN(id) AS entry_id, MAX(id) AS exit_id,          MAX(CASE WHEN speed < ?4 THEN session_time END)          - MIN(CASE WHEN speed < ?4 THEN session_time END) AS stationary_s          FROM telemetry WHERE vehicle_id = ?1 AND id BETWEEN ?2 AND ?3 AND in_pit_lane = 1) l          LEFT JOIN telemetry i ON i.id = l.entry_id LEFT JOIN telemetry o ON o.id = l.exit_id",
         params![vehicle, from, to, STOPPED_MS],
     )?;
+    let added = |before: Option<f64>, after: Option<f64>| {
+        before
+            .zip(after)
+            .filter(|(before, after)| *before > 0.0 || *after > 0.0)
+            .map(|(before, after)| after - before)
+    };
+    let lane = lane.as_ref();
+    let f = |key: &str| lane.and_then(|l| l.f(key));
     Ok(PitLane {
-        entry_id: lane.as_ref().and_then(|l| l.i("entry_id")),
-        stationary_s: (lane.as_ref())
-            .and_then(|l| l.f("stationary_s"))
-            .filter(|s| s.is_finite() && *s >= 0.0),
+        entry_id: lane.and_then(|l| l.i("entry_id")),
+        stationary_s: f("stationary_s").filter(|s| s.is_finite() && *s >= 0.0),
+        fuel_added_l: added(f("fuel_in"), f("fuel_out")),
+        energy_added_pct: added(
+            energy_percent(f("energy_in")),
+            energy_percent(f("energy_out")),
+        ),
     })
 }
 
@@ -955,7 +968,7 @@ fn race_root(
         .or(estimated);
     let our_changed = scalar::<i64>(
         conn,
-        &format!("SELECT MAX(o.lap) {NEW_SET} AND o.life_start_pct > i.life_end_pct + ?2"),
+        &format!("SELECT MAX(o.lap) {NEW_SET} AND o.life_end_pct > i.life_start_pct + ?2"),
         params![now.us, NEW_SET_PCT],
     )?;
     let compound_of = |car: &Row| -> rusqlite::Result<Option<String>> {
@@ -1449,7 +1462,8 @@ mod tests {
             "CREATE TABLE session (id INTEGER PRIMARY KEY, session_time REAL, phase TEXT, \
                  full_course_yellow TEXT, track_temperature REAL);
              CREATE TABLE telemetry (id INTEGER PRIMARY KEY, vehicle_id INTEGER, \
-                 session_time REAL, lap_distance REAL, in_pit_lane INTEGER, speed REAL);
+                 session_time REAL, lap_distance REAL, in_pit_lane INTEGER, speed REAL, fuel REAL, \
+                 virtual_energy REAL);
              CREATE TABLE car_state (id INTEGER PRIMARY KEY, telemetry_id INTEGER, \
                  vehicle_id INTEGER, body_damage_front INTEGER, parts_detached INTEGER);
              INSERT INTO race_state (session_type, session_number, track, track_length_m, \
@@ -1673,22 +1687,25 @@ mod tests {
     fn a_stop_is_read_once_its_out_lap_is_done() {
         let conn = tables();
         // In on lap 3, damaged on the way in after the lap began; out on lap 4 on new softs,
-        // refuelled and mended. Stopped in its box from 335 s to 360 s, the speed jittering
+        // refuelled and mended. Stopped in its box from 335 s to 360 s, the speed jittering. The box
+        // is before the line, as at Imola: lap 3 already ends refilled, so only the lane's own
+        // rows show what went in
         conn.execute_batch(
             "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, complete, fuel_end_l, \
                  fuel_start_l, energy_end_pct, energy_start_pct, front_compound) VALUES \
                  (1, 2, 10, 29, 1, 10, 12, 10, 20, 'Medium'), \
-                 (1, 3, 30, 49, 1, 5, 10, 8, 10, 'Medium'), \
+                 (1, 3, 30, 49, 1, 60, 10, 100, 10, 'Medium'), \
                  (1, 4, 50, NULL, 0, 50, 60, 90, 100, 'Soft');
              INSERT INTO lap_wheel_stats (vehicle_id, lap, wheel, life_start_pct, life_end_pct) \
-                 VALUES (1, 3, 0, 45, 40), (1, 4, 0, 100, 98);
+                 VALUES (1, 3, 0, 45, 99.9), (1, 4, 0, 99.9, 98);
              INSERT INTO car_state (telemetry_id, vehicle_id, body_damage_front) \
                  VALUES (25, 1, 0), (33, 1, 1), (55, 1, 0);
              INSERT INTO telemetry (id, vehicle_id, session_time, lap_distance, in_pit_lane, \
-                 speed) VALUES \
-                 (32, 1, 320, 850, 0, 50), (35, 1, 330, 900, 1, 16), (40, 1, 335, 950, 1, 0.5), \
-                 (42, 1, 340, 950, 1, 0), (45, 1, 345, 950, 1, 0.6), (48, 1, 360, 950, 1, 0.2), \
-                 (52, 1, 362, 980, 1, 16), (58, 1, 365, 200, 0, 50);
+                 speed, fuel, virtual_energy) VALUES \
+                 (32, 1, 320, 850, 0, 50, 5.2, 0.081), (35, 1, 330, 900, 1, 16, 5, 0.08), \
+                 (40, 1, 335, 950, 1, 0.5, 5, 0.08), (42, 1, 340, 950, 1, 0, 30, 0.5), \
+                 (45, 1, 345, 950, 1, 0.6, 50, 0.8), (48, 1, 360, 950, 1, 0.2, 60, 1.0), \
+                 (52, 1, 362, 980, 1, 16, 60, 1.0), (58, 1, 365, 200, 0, 50, 60, 1.0);
              INSERT INTO stints (stint_id, vehicle_id, stint_number, start_reason, start_lap) \
                  VALUES (3, 1, 2, 'pit stop', 4);",
         )
