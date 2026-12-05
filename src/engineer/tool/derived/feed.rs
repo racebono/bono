@@ -1448,6 +1448,9 @@ fn wake_text(wake: &WakeEvent) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod replay;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

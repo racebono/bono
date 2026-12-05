@@ -1458,6 +1458,46 @@ impl FittedCalibration {
     }
 }
 
+/// The lap-time fit's terms for one compound, for the offline fit of the shipped priors
+/// (`strategy::offline`)
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct FittedLapTerms {
+    /// Log pace offset and log lap time per lap of tyre age at each of `weather::STEPS`: the
+    /// posterior mean, and the spread over the draws
+    pub pace: [Estimate; 6],
+    pub age: [Estimate; 6],
+    /// Log lap time per litre, or per % of energy
+    pub load: Estimate,
+    /// The fitted laps on it at each wetness step, weighed
+    pub laps: [f64; 6],
+    /// The passing logistic's intercept and slope, at the mode and over the draws
+    pub passing: [Estimate; 2],
+}
+
+#[cfg(test)]
+impl FittedCalibration {
+    pub(crate) fn fitted_lap_terms(&self, compound: &Compound) -> FittedLapTerms {
+        let c = self.layout.index(compound);
+        let shared = |i: usize| self.over_draws(|p| p.lap.shared[i]);
+        let mut laps = [0.0; 6];
+        for seen in self.seen.iter().filter(|s| s.compound == c) {
+            laps[usize::from(seen.step.min(5))] += seen.weight;
+        }
+        let passing = |i: usize| Estimate {
+            mean: self.mean.passing[i],
+            sd: self.over_draws(|p| p.passing[i]).sd,
+        };
+        FittedLapTerms {
+            pace: std::array::from_fn(|k| shared(self.layout.pace(c) + k)),
+            age: std::array::from_fn(|k| shared(self.layout.age(c) + k)),
+            load: shared(self.layout.load()),
+            laps,
+            passing: [passing(0), passing(1)],
+        }
+    }
+}
+
 impl LapPool {
     /// Stage 1.3's fits for `ctx`'s session over every lap of our class in the pool: lap time,
     /// fuel or energy use, our tyre wear and the passing chance, with the pit costs and our

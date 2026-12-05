@@ -28,6 +28,8 @@ use std::{
 };
 
 mod feed;
+#[cfg(test)]
+pub(crate) use feed::replay;
 
 /// How often the thread looks for new rows
 const TICK: Duration = Duration::from_millis(100);

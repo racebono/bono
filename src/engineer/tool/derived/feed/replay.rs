@@ -1,0 +1,224 @@
+//! Replays a saved recording through the derived tables into what the feed sends the strategy
+//! engine, for the offline fits and back-test (`strategy::offline`): every car's laps and stops as
+//! the feed builds them (a rival's fuel hidden, as online), the fit's context at the race's end, the
+//! weather as the live tracker followed it, and what the recording shows of every car that the feed
+//! hides (its fuel and tyre wear), to measure the hidden-state inference against.
+//!
+//! Reads the recording read-only, like the derived thread. Slow on a full race (millions of
+//! telemetry rows), so only the ignored tests call it.
+
+use super::*;
+use crate::engineer::weather::{
+    history::{self as weather_history, shipped_fitted},
+    live::{LiveWeather, SessionRow, WeatherNow},
+};
+
+/// What the recording shows of a car's lap besides what the feed sends
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LapTruth {
+    /// When the lap started and ended (session time)
+    pub start_s: Option<f64>,
+    pub end_s: Option<f64>,
+    /// `lap_stats`' fuel, for every car: the feed hides a rival's
+    pub fuel_start_l: Option<f64>,
+    pub fuel_used_l: Option<f64>,
+    /// The most-worn tyre's wear over the lap (%), for every car
+    pub wear_pct: Option<f64>,
+    /// The most-worn tyre's life left (%) as the lap started
+    pub life_start_pct: Option<f64>,
+    /// A new set went on at the stop ending the lap before (or, with the box before the line, at
+    /// the one ending this lap): a tyre's life rose from the previous lap's start to this one's end
+    pub new_set: bool,
+}
+
+/// One race as the strategy engine would have been fed it, at its end
+pub(crate) struct Replay {
+    /// As the feed builds it at the race's end (cars, multipliers, our `mEstimatedLapTime`)
+    pub fit: FitContext,
+    pub us: i64,
+    /// Every complete lap of every car in `cars_now`, as the feed sends them
+    pub laps: Vec<LapRow>,
+    /// Every stop with a complete out lap, as the feed sends them
+    pub stops: Vec<PitStopRecord>,
+    /// The fuel each stop added (L), by (car, in lap), for every car: the feed hides a rival's
+    pub stop_fuel_l: BTreeMap<(i64, i64), f64>,
+    /// By (car, lap)
+    pub truth: BTreeMap<(i64, i64), LapTruth>,
+    /// The live weather after each of the race's session rows, in order
+    pub weather: Vec<WeatherNow>,
+    /// The race's green flag and the session time its clock runs out (a timed race)
+    pub green_s: Option<f64>,
+    pub clock_ends_s: Option<f64>,
+    pub max_laps: Option<i64>,
+    pub extra_lap: bool,
+}
+
+/// The recording at `path`, replayed to its end. Its active epoch is the race
+pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
+    let shared = Shared {
+        path: path.to_owned(),
+        calibration: Mutex::new(None),
+        progress: Mutex::new(None),
+        read: Default::default(),
+        conditions: Mutex::new(Vec::new()),
+        weather: Mutex::new(None),
+        // The weather is followed below, row by row, for its state at every lap
+        follows_weather: false,
+        learning: None,
+        strategy: None,
+    };
+    let conn = open(path)?;
+    let mut stream = Stream::default();
+    loop {
+        stream.tick(&conn, &shared)?;
+        if !stream.behind {
+            break;
+        }
+    }
+    stream.refresh_now(&conn, &shared)?;
+    let mut followed = Followed::start(&conn, stream.epoch)?;
+    let now = Now::read(&conn, &followed)?.context("the recording has no race state")?;
+    let repair = ShippedPriors::shipped().pit.repair_s_per_severity;
+    let fit = followed.live_state(&conn, &now, &shared, repair)?.fit;
+
+    let mut laps = Vec::new();
+    let keys = rows(
+        &conn,
+        "SELECT vehicle_id, lap FROM lap_stats WHERE complete = 1 ORDER BY vehicle_id, lap",
+        [],
+    )?;
+    for key in keys {
+        if let (Some(vehicle), Some(lap)) = (key.i("vehicle_id"), key.i("lap"))
+            && let Some(row) = lap_row(&conn, &now, vehicle, lap)?
+        {
+            laps.push(row);
+        }
+    }
+    let stops = followed.new_stops(&conn, &now)?;
+    let mut stop_fuel_l = BTreeMap::new();
+    for stop in &stops {
+        let ids = row(
+            &conn,
+            "SELECT i.first_id AS from_id, o.last_id AS to_id FROM lap_stats i JOIN lap_stats o              ON o.vehicle_id = i.vehicle_id AND o.lap = i.lap + 1              WHERE i.vehicle_id = ? AND i.lap = ?",
+            params![stop.vehicle_id, stop.lap],
+        )?;
+        if let Some((from, to)) = ids.and_then(|r| r.i("from_id").zip(r.i("to_id")))
+            && let Some(added) = pit_lane(&conn, stop.vehicle_id, from, to)?.fuel_added_l
+        {
+            stop_fuel_l.insert((stop.vehicle_id, stop.lap), added);
+        }
+    }
+
+    let mut truth = BTreeMap::new();
+    for r in rows(
+        &conn,
+        "SELECT l.vehicle_id, l.lap, l.start_s, l.time_s, l.fuel_start_l, \
+         l.fuel_used_l, (SELECT MAX(w.life_start_pct - w.life_end_pct) FROM lap_wheel_stats w \
+         WHERE w.vehicle_id = l.vehicle_id AND w.lap = l.lap) AS wear_pct, \
+         (SELECT MIN(w.life_start_pct) FROM lap_wheel_stats w \
+         WHERE w.vehicle_id = l.vehicle_id AND w.lap = l.lap) AS life_start_pct \
+         FROM lap_stats l",
+        [],
+    )? {
+        let (Some(vehicle), Some(lap)) = (r.i("vehicle_id"), r.i("lap")) else {
+            continue;
+        };
+        let end_s = r.f("start_s").zip(r.f("time_s")).map(|(s, t)| s + t);
+        truth.insert(
+            (vehicle, lap),
+            LapTruth {
+                start_s: r.f("start_s"),
+                end_s,
+                fuel_start_l: r.f("fuel_start_l"),
+                fuel_used_l: r.f("fuel_used_l"),
+                wear_pct: r.f("wear_pct"),
+                life_start_pct: r.f("life_start_pct"),
+                new_set: false,
+            },
+        );
+    }
+    for r in rows(
+        &conn,
+        // `NEW_SET` for every car: `o` is the out lap when the set went on at `i`'s end (and the
+        // in lap too when it went on before the line, as at Imola)
+        "SELECT DISTINCT o.vehicle_id, o.lap FROM lap_wheel_stats o JOIN lap_wheel_stats i \
+         ON i.vehicle_id = o.vehicle_id AND i.wheel = o.wheel AND i.lap = o.lap - 1 \
+         WHERE o.life_end_pct > i.life_start_pct + ?1",
+        [NEW_SET_PCT],
+    )? {
+        if let (Some(vehicle), Some(lap)) = (r.i("vehicle_id"), r.i("lap"))
+            && let Some(t) = truth.get_mut(&(vehicle, lap))
+        {
+            t.new_set = true;
+        }
+    }
+
+    let green = row(
+        &conn,
+        "SELECT session_time, time_remaining FROM session WHERE id >= ? AND phase = 'green' \
+         ORDER BY id LIMIT 1",
+        [stream.epoch.session_from],
+    )?;
+    let clock_ends_s = green
+        .as_ref()
+        .and_then(|g| Some(g.f("session_time")? + g.f("time_remaining")?))
+        .filter(|t| t.is_finite() && *t > 0.0 && *t < MAX_RACE_TIME_LEFT);
+    let weather = follow_weather(&conn, stream.epoch.session_from)?;
+    Ok(Replay {
+        fit,
+        us: now.us,
+        laps,
+        stops,
+        stop_fuel_l,
+        truth,
+        weather,
+        green_s: followed.green_s,
+        clock_ends_s,
+        max_laps: now.max_laps,
+        extra_lap: now.extra_lap,
+    })
+}
+
+/// The live weather after each of the session's rows from `session_from`, as the derived thread
+/// follows it (`Stream::read_cautions`), with the shipped weather model
+fn follow_weather(conn: &Connection, session_from: i64) -> anyhow::Result<Vec<WeatherNow>> {
+    let mut weather = LiveWeather::new(shipped_fitted());
+    weather.rows_advanced(conn);
+    let sql = format!(
+        "SELECT session_time, vehicle_count, session_type, phase, time_remaining, rain, {}, \
+         track_wetness_average, track_temperature, time_of_day \
+         FROM session WHERE id >= ? AND session_time IS NOT NULL ORDER BY id",
+        weather_history::session_column(conn, "raining")?,
+    );
+    let mut out: Vec<WeatherNow> = Vec::new();
+    let mut last_t: Option<f64> = None;
+    for r in rows(conn, &sql, [session_from])? {
+        let Some(t) = r.f("session_time") else {
+            continue;
+        };
+        let t = last_t.map_or(t, |before| t.max(before));
+        last_t = Some(t);
+        weather.row(
+            conn,
+            &SessionRow {
+                t,
+                cars: r.i("vehicle_count"),
+                session_type: r.text("session_type").map(str::to_owned),
+                phase: r.text("phase").map(str::to_owned),
+                remaining: r.f("time_remaining"),
+                rain: r.f("rain"),
+                raining: r.f("raining"),
+                wetness: r.f("track_wetness_average"),
+                track_c: r.f("track_temperature"),
+                time_of_day: r.f("time_of_day"),
+            },
+        );
+        if let Some(w) = weather.now() {
+            // One a second is plenty: laps are 90 s or more
+            if out.last().is_none_or(|last| w.at >= last.at + 1.0) {
+                out.push(w);
+            }
+        }
+    }
+    Ok(out)
+}

@@ -573,6 +573,66 @@ pub fn rival_stop_chance(
     }
 }
 
+/// What a rival's stop at the end of this lap comes down to, as [`rival_stop_chance`] reads it
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StopTerms {
+    /// It can't stop there (the flag, a closed pit window), or the fast skip keeps it out
+    Out,
+    /// A hard limit makes it stop
+    Forced,
+    /// `sigmoid(λ·gain_s + φ·ln_fuel_laps + κ·cover + δ·damage + b)`; `gain_s` is 0 when it
+    /// wasn't worked out (fuel-only timing)
+    Scored {
+        gain_s: f64,
+        ln_fuel_laps: f64,
+        cover: bool,
+        damage: bool,
+    },
+}
+
+impl StopTerms {
+    /// The chance of stopping under `params`
+    pub fn chance(&self, params: &StopModelParams) -> f64 {
+        match *self {
+            StopTerms::Out => 0.0,
+            StopTerms::Forced => 1.0,
+            StopTerms::Scored {
+                gain_s,
+                ln_fuel_laps,
+                cover,
+                damage,
+            } => {
+                let timing = if params.use_fuel_only_timing {
+                    0.0
+                } else {
+                    params.lambda * gain_s
+                };
+                let x = timing
+                    + params.phi * ln_fuel_laps
+                    + params.kappa * f64::from(u8::from(cover))
+                    + params.delta * f64::from(u8::from(damage))
+                    + params.bias;
+                let chance = sigmoid(x);
+                if chance.is_nan() { 0.0 } else { chance }
+            }
+        }
+    }
+}
+
+/// [`rival_stop_chance`]'s terms, and the service a stop takes (`None` when it can't stop), for the
+/// offline fit of the stop model, so it fits the very terms the simulator reads
+#[cfg(test)]
+pub fn rival_stop_terms(
+    car: &CarSimState,
+    ctx: LapContext,
+    cover: bool,
+) -> (StopTerms, Option<PitServiceChoice>) {
+    let options = StopOptions::new(car, ctx);
+    let (terms, fit) = stop_terms(&options, cover, true);
+    let service = (terms != StopTerms::Out).then(|| options.service(fit));
+    (terms, service)
+}
+
 /// [`rival_stop_chance`] without the service: the chance, and the tyres a stop fits. `None` when
 /// the car can't stop
 fn rival_stop(
@@ -580,15 +640,24 @@ fn rival_stop(
     options: &StopOptions,
     cover: bool,
 ) -> Option<(f64, Option<usize>)> {
+    match stop_terms(options, cover, !params.use_fuel_only_timing) {
+        (StopTerms::Out, _) => None,
+        (terms, fit) => Some((terms.chance(params), fit)),
+    }
+}
+
+/// The hard limits, the fast skip, then the logit's terms (`gain_s` only `with_gain`: it's the
+/// costly one), and the tyres a stop fits
+fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> (StopTerms, Option<usize>) {
     let (car, ctx) = (options.car, options.ctx);
     if options.laps == 0 {
-        return None;
+        return (StopTerms::Out, None);
     }
     if (ctx.lap_idx == 0 && car.pit_requested) || options.forced() {
-        return Some((1.0, options.best_now().1));
+        return (StopTerms::Forced, options.best_now().1);
     }
     if !ctx.pit_window_open {
-        return None;
+        return (StopTerms::Out, None);
     }
     let fuel_laps = car.fuel_laps();
     if fuel_laps > options.laps as f64 + SKIP_FUEL_MARGIN_LAPS
@@ -597,21 +666,16 @@ fn rival_stop(
         && !options.owes
         && options.switch_gain_s() < non_neg(ctx.cal.pit_costs.lane_loss_s)
     {
-        return None;
+        return (StopTerms::Out, None);
     }
     let (now_s, fit) = options.best_now();
-    let timing = if params.use_fuel_only_timing {
-        0.0
-    } else {
-        params.lambda * options.gain_s(now_s)
+    let terms = StopTerms::Scored {
+        gain_s: if with_gain { options.gain_s(now_s) } else { 0.0 },
+        ln_fuel_laps: fuel_laps.max(MIN_LOG_FUEL_LAPS).ln(),
+        cover,
+        damage: car.heavy_damage,
     };
-    let x = timing
-        + params.phi * fuel_laps.max(MIN_LOG_FUEL_LAPS).ln()
-        + params.kappa * f64::from(u8::from(cover))
-        + params.delta * f64::from(u8::from(car.heavy_damage))
-        + params.bias;
-    let chance = sigmoid(x);
-    Some((if chance.is_nan() { 0.0 } else { chance }, fit))
+    (terms, fit)
 }
 
 /// Our moves after the root lap (2.2.4): the same hard limits as a rival's, with our tyres' wear
