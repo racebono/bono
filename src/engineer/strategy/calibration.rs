@@ -3163,8 +3163,30 @@ mod tests {
         });
     }
 
+    /// The priors these tests' numbers were worked out on: the shipped ones with the pit costs and
+    /// passing chance first hand-seeded (1.85 L/s and 15 s of tyres after the fuel, a 30 s lane;
+    /// passing -3 + 2 per second of pace), so refitting the shipped file doesn't move them
+    fn fixture_priors() -> &'static ShippedPriors {
+        static PRIORS: std::sync::OnceLock<ShippedPriors> = std::sync::OnceLock::new();
+        PRIORS.get_or_init(|| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("shipped_priors.json")).unwrap();
+            v["pit"] = serde_json::json!({
+                "lane_loss_s": 30.0, "lane_loss_sd_s": 10.0,
+                "refuel_rate_l_per_s": 1.85, "refuel_rate_sd_l_per_s": 0.3,
+                "energy_rate_pct_per_s": 2.5, "tyre_change_s": 15.0, "tyre_change_sd_s": 5.0,
+                "tyres_after_fuel": true, "repair_s_per_severity": 5.0,
+            });
+            v["passing"] = serde_json::json!({
+                "intercept": -3.0, "intercept_sd": 1.5, "per_pace_delta_s": 2.0,
+                "per_pace_delta_sd": 1.0, "duel_loss_s": 0.4, "min_blocked_gap_s": 0.35,
+            });
+            serde_json::from_value(v).unwrap()
+        })
+    }
+
     fn shipped_costs() -> PitCosts {
-        LapPool::new().estimate_pit_costs("Imola", "LMP2", None, ShippedPriors::shipped())
+        LapPool::new().estimate_pit_costs("Imola", "LMP2", None, fixture_priors())
     }
 
     fn state(states: &[RivalStartingState], vehicle: i64) -> &RivalStartingState {
@@ -3172,6 +3194,25 @@ mod tests {
             .iter()
             .find(|s| s.vehicle_id == vehicle)
             .unwrap_or_else(|| panic!("no state for car {vehicle}"))
+    }
+
+    #[test]
+    fn a_full_tank_start_reads_full_not_cut_off_short() {
+        // We started full (75 L); a rival hasn't stopped after 3 laps. Its start's prior is ours,
+        // and the part of it above the tank is a full tank, not lost: the read stays near
+        // 75 - 3 × 2.5. Cut off at the tank instead, it read about 52 L
+        let mut pool = LapPool::new();
+        pool.push_lap(LapRow {
+            is_player: true,
+            fuel_start_l: Some(75.0),
+            fuel_used_l: Some(2.5),
+            ..lap(0, 1)
+        });
+        push_laps(&mut pool, 1, 1..=3);
+        let cars = [car(1, 3), CarNow { laps_completed: 1, ..us() }];
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.5), &shipped_costs(), &cars);
+        let fuel = state(&states, 1).fuel.now;
+        assert!(fuel.mean > 58.0 && fuel.mean <= 67.5, "fuel {fuel:?}");
     }
 
     #[test]
@@ -3229,25 +3270,6 @@ mod tests {
 
         let p4 = state(&states, 4).tyres.p_changed;
         assert!(p4 < 0.05, "p4 {p4}");
-    }
-
-    #[test]
-    fn a_full_tank_start_reads_full_not_cut_off_short() {
-        // We started full (75 L); a rival hasn't stopped after 3 laps. Its start's prior is ours,
-        // and the part of it above the tank is a full tank, not lost: the read stays near
-        // 75 - 3 × 2.5. Cut off at the tank instead, it read about 52 L
-        let mut pool = LapPool::new();
-        pool.push_lap(LapRow {
-            is_player: true,
-            fuel_start_l: Some(75.0),
-            fuel_used_l: Some(2.5),
-            ..lap(0, 1)
-        });
-        push_laps(&mut pool, 1, 1..=3);
-        let cars = [car(1, 3), CarNow { laps_completed: 1, ..us() }];
-        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.5), &shipped_costs(), &cars);
-        let fuel = state(&states, 1).fuel.now;
-        assert!(fuel.mean > 58.0 && fuel.mean <= 67.5, "fuel {fuel:?}");
     }
 
     #[test]
@@ -3381,7 +3403,7 @@ mod tests {
     fn our_stops_move_pit_costs_from_the_prior_by_their_weight() {
         // Two fuel-only stops of ours at Imola: 75 L in 37.5 s (2.0 L/s), each losing 20 s in the
         // lane beyond its stationary time. Then one with tyres: 52 s for 75 L
-        let priors = ShippedPriors::shipped();
+        let priors = fixture_priors();
         let mut pool = LapPool::new();
         let ours = |lap_no| LapRow {
             is_player: true,
@@ -3439,7 +3461,7 @@ mod tests {
 
     #[test]
     fn lane_loss_ignores_cautions_contact_back_to_back_and_implausible_stops() {
-        let priors = ShippedPriors::shipped();
+        let priors = fixture_priors();
         let prior = priors.pit.lane_loss_s;
         let lane = |pool: &LapPool| {
             pool.estimate_pit_costs("Imola", "LMP2", None, priors)
@@ -3495,7 +3517,7 @@ mod tests {
         // The rules hold every stop 40 s. Car 3 came in nearly empty after 29 laps and stood the
         // 40 s on the same compound: the minimum set that, not its fill, so it may have taken a
         // little fuel and kept its tyres, or anything up to 40 s of either
-        let priors = ShippedPriors::shipped();
+        let priors = fixture_priors();
         let mut pool = LapPool::new();
         push_laps(&mut pool, 3, 1..=33);
         pool.push_stop(stop(3, 29, 40.0, "Medium", "Medium"));
@@ -3690,7 +3712,7 @@ mod tests {
 
     fn fit(pool: &LapPool, ctx: &FitContext) -> FittedCalibration {
         let mut rng = KeyedRng::new(1, 0, 0, RngPurpose::ParamDraw);
-        pool.fit(ctx, ShippedPriors::shipped(), &mut rng)
+        pool.fit(ctx, fixture_priors(), &mut rng)
     }
 
     /// A clear lap at 25 °C
@@ -3997,7 +4019,7 @@ mod tests {
 
     #[test]
     fn passing_chance_shrinks_toward_all_tracks_prior_when_track_has_no_battles() {
-        let prior = &ShippedPriors::shipped().passing;
+        let prior = &fixture_priors().passing;
         let shipped = |delta: f64| sigmoid(prior.intercept + prior.per_pace_delta_s * delta);
         // Car 2 runs half a second behind car 3, as fast, for 40 laps, passing it on `passes`
         let battles = |track: &str, passes: i64| -> Vec<LapRow> {

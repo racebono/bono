@@ -643,10 +643,63 @@ analyst digest and fallback model can read it in words without extra tools):
 
 Where the build departs from, or pins down, the design above.
 
-- **Priors:** `shipped_priors.json` is hand-seeded from measurements of the online Imola race; its
-  `source` list says where each number came from and which are guesses. The offline fitting
-  harness over `D:\LMUData` (priors, rival stop model `λ, φ, κ, δ, b`, passing chance, repair
-  durations) and the ignored Imola back-test are deferred.
+- **Priors:** `shipped_priors.json` is fitted from the LMU recordings in `D:\LMUData` by the
+  ignored test `strategy::offline::writes_shipped_priors`, which rewrites the file (run it with
+  `just test --release strategy::offline::writes_shipped_priors -- --ignored --nocapture`, about
+  6 minutes). Its `source` list says where each number came from; knots the recordings don't reach
+  keep their hand-seeded values, and those still marked as guesses (`repair_s_per_severity`, the
+  lane loss's spread for other tracks) are guesses. The harness (`strategy/offline.rs`) replays
+  each recording through the derived tables into the laps and stops the feed sends the engine
+  (`tool/derived/feed/replay.rs`), and fits with the engine's own code where it can:
+  - pace knots with `LapPool::fit`, the load and tyre-age slopes pinned at a true-fuel least
+    squares within each AI car (`fit_slopes`), because on hidden rival fuel the engine's fit can't
+    part load from tyre age (fuel falls one burn a lap as the tyres age one lap). A negative age
+    slope is read as the track changing over a stint and not shipped. Hypercar energy load isn't
+    identified by the one Hypercar race and keeps its earlier value;
+  - wear as the median log wear per knot, skipping knots where every AI car wears at one rate
+    (the AI's scripted wear, which says nothing about ours);
+  - stop costs as a grid fit of the stops' stationary time to the engine's own cost: LMP2 refuels
+    and then changes tyres (3.45 L/s, then 28.5 s); the energy cars' tyres fit better as going on
+    during the fill (2.23 %/s, 14.5 s during it), but the pit prior has one tyre time and order
+    for every class, so it ships LMP2's;
+  - the passing chance with the engine's passing fit over close laps, the car directly ahead taken
+    from the line crossings (offline only; see **Passing chance**);
+  - the rival stop model by maximum posterior on `rival_stop_terms`, the simulator's own terms.
+    `κ` is held at its prior: the AI stops in waves set by fuel and weather, so a stop next to one
+    that just stopped isn't evidence of covering (left free it fits about 3). `δ` fits negative:
+    cars with the simulator's heavy-damage flag ran on far more often than they stopped, and no
+    recorded stop repaired damage; the race seed clamps it at 0, so damage adds nothing.
+- **Held-out bar (2.3):** leaving one race out at a time, score-and-react scores −579.5 in
+  stop-timing log-likelihood over the nine races against −535.4 for the fuel-only logistic (worse
+  on 02, 04 and 03r, where the AI stops in waves; level or slightly better elsewhere), so
+  `use_fuel_only_timing` is on and `φ, δ, b` ship from the fuel-only fit. In the dry races every
+  AI stop is forced by fuel, so the timing terms are fitted on the wet and online races. The
+  look-ahead picks the compound of 53 of the 98 stops in the wet races, against 34 for keeping the
+  compound.
+- **Hidden rival fuel:** traced against the AI's true fuel in the LMP2 races, the inferred fuel is
+  off by 6.6 / 8.8 / 10.4 L on average in 02 / 03 / 04 (9–14% of the tank), 96–98% of laps within
+  two posterior spreads, and reads low (bias −2.6 / −8.8 / −8.7 L), mostly after the first stop
+  in 03 and 04, where the fill reads short. Its start prior now counts the mass above the tank as a
+  full tank; cut off at the tank, it read every full-tank start about 15 L short from lap 1.
+- **Stops across the line:** at Imola the pit box is before the start/finish line, so the refill
+  and tyre change land inside the in lap, and any comparison of the in lap's end with the out
+  lap's start reads nothing. The feed reads the fuel and energy added from the first to the last
+  pit-lane telemetry row, and a new set as tyre life rising from the in lap's start to the out
+  lap's end. Tyre changes never depend on `pit_service_*`, which is NULL even for us. Hypercar
+  fuel and energy agree: LMU's fuel ratio ties the fuel's laps to the energy's laps exactly, after
+  every refill, so modelling energy alone is exact.
+- **Back-test:** `strategy::offline::back_test_recordings` (ignored; run it like the fit, about
+  5 minutes) checks the hidden fuel (fails above 15% of the tank), the stop compound, and the
+  search's call at key moments: a dry fuel stop (02), rain arriving (03), a wet start drying (04)
+  and the online race going dry to wet. A stay-out call counts when the plan it leads with takes
+  the right compound within 3 laps. It fails on two moments, left as findings rather than tuned
+  around: in 04 at lap 15 (the AI switched to slicks on lap 16, wetness 5%) the plan stays on Wets
+  until lap 23, and boxing for slicks now reads 70 s worse, although the calibration then (no slick
+  laps of its own yet, so the prior) has slicks about 15% faster than Wets at 5% wetness: the cost
+  isn't in the pace knots, and wasn't traced further. Online at lap 28 (rain level 1, wetness
+  4.8%, on slicks; we went to Wets on lap 29) it leads with a short fill on slicks, which the
+  priors support at that wetness (Wets about 15% slower at the 0.05 knot, with no wet laps yet to
+  say otherwise); whether the weather look-ahead saw the track getting wetter wasn't traced.
 - **Search sizes:** batches of 16 races, a snapshot published every 64 races, at most 16,384 races
   per root; an analyst query replays at most the first 256 races.
 - **Weather in the simulator:** each race's weather is drawn on a fixed time grid (the root's
@@ -686,4 +739,5 @@ Where the build departs from, or pins down, the design above.
 - **Bono Cloud digests:** not produced yet; history comes only from the local recordings.
 - **Passing chance:** `class_car_ahead` isn't derived from live data yet (it needs the class's track
   order at each lap's line, which the sparse standings don't give reliably), so live laps don't
-  update the passing-chance fit and it stays on its prior.
+  update the passing-chance fit and it stays on its prior. The offline fit gets the car ahead
+  from the recordings' line crossings instead.

@@ -4,9 +4,10 @@
 //! beat slicks on a wet track, and they give way as laps come in (`ENGINEER_V2_STRATEGY.md`, 1.3
 //! and 2.3).
 //!
-//! The numbers are hand-seeded from the online Imola race until the offline fit over
-//! `D:\LMUData` exists. The file's `source` list says where each came from and which are guesses;
-//! nothing reads it, and serde ignores fields a struct doesn't name.
+//! The numbers are fitted from the LMU recordings in `D:\LMUData` by the ignored test
+//! `strategy::offline::writes_shipped_priors`, which rewrites the file; knots the recordings don't
+//! reach keep their hand-seeded values. The file's `source` list says where each came from and
+//! which are guesses; nothing reads it, and serde ignores fields a struct doesn't name.
 
 use super::Compound;
 use serde::Deserialize;
@@ -117,9 +118,9 @@ pub struct StopModelParams {
     pub use_fuel_only_timing: bool,
 }
 
-/// The stop model's prior. Placeholder defaults with wide spreads until the offline fit exists.
-/// The parameters are drawn independently, and the race seed clamps `lambda`, `kappa` and
-/// `delta` at 0 or more: a rival never avoids the better stop, an undercut or a repair
+/// The stop model's prior, fitted offline (the `source` list says how). The parameters are
+/// drawn independently, and the race seed clamps `lambda`, `kappa` and `delta` at 0 or more: a
+/// rival never avoids the better stop, an undercut or a repair
 #[derive(Debug, Deserialize)]
 pub struct StopModelPrior {
     pub mean: StopModelParams,
@@ -239,8 +240,9 @@ mod tests {
         let lmp2 = &p.classes["LMP2"].pace.dry_slick;
         // LMU's Imola class name
         assert!(std::ptr::eq(p.pace_curve("LMP2_ELMS", &dry), lmp2));
+        // A class the file doesn't name
         assert!(std::ptr::eq(
-            p.pace_curve("GT3", &dry),
+            p.pace_curve("LMP3", &dry),
             &p.generic.pace.dry_slick
         ));
     }
