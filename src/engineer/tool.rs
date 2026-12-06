@@ -52,6 +52,9 @@ const SIM_RRRE: &str = include_str!("../../skill/sim-rrre.md");
 const PIT_SERVICE: &str = include_str!("../../skill/pit-service.md");
 /// The compact raw recording table schema (`skill/raw-schema.md`), served on demand by `schema`.
 pub const RAW_SCHEMA: &str = include_str!("../../skill/raw-schema.md");
+/// Compact derived-table schemas (`skill/derived-schema.md`), served on demand by `schema` when a
+/// specific cold derived table is requested.
+pub const DERIVED_SCHEMA: &str = include_str!("../../skill/derived-schema.md");
 const WHEELS: [&str; 4] = ["FL", "FR", "RL", "RR"];
 /// Max cars LMU maps (104) plus slack
 const FRAME_WINDOW: i64 = 110;
@@ -102,21 +105,24 @@ pub fn instructions(skill: String) -> String {
     }
 }
 
+/// Simulator-specific caveats for `sim` (all three when `sim` is `None` or unrecognized).
+pub fn sim_notes(sim: Option<&str>) -> String {
+    match sim {
+        Some("lmu") => SIM_LMU.trim().to_owned(),
+        Some("iracing") => SIM_IRACING.trim().to_owned(),
+        Some("rrre") => SIM_RRRE.trim().to_owned(),
+        _ => [SIM_LMU.trim(), SIM_IRACING.trim(), SIM_RRRE.trim()].join("\n\n"),
+    }
+}
+
 /// Assembles the race engineer's system instructions for `sim` and pit-tool availability: core
 /// [`SKILL`] (without front matter), the matching simulator caveats (or all three when `sim` is
 /// `None` or unrecognized), and `skill/pit-service.md` when `has_pit` is true.
 pub fn assemble_skill(sim: Option<&str>, has_pit: bool) -> String {
-    let mut parts = vec![instructions(SKILL.to_owned()).trim_end().to_owned()];
-    match sim {
-        Some("lmu") => parts.push(SIM_LMU.trim().to_owned()),
-        Some("iracing") => parts.push(SIM_IRACING.trim().to_owned()),
-        Some("rrre") => parts.push(SIM_RRRE.trim().to_owned()),
-        _ => {
-            parts.push(SIM_LMU.trim().to_owned());
-            parts.push(SIM_IRACING.trim().to_owned());
-            parts.push(SIM_RRRE.trim().to_owned());
-        }
-    }
+    let mut parts = vec![
+        instructions(SKILL.to_owned()).trim_end().to_owned(),
+        sim_notes(sim),
+    ];
     if has_pit {
         parts.push(PIT_SERVICE.trim().to_owned());
     }
@@ -372,8 +378,13 @@ impl Engineer {
                 },
                 "table": {
                     "type": "string",
-                    "enum": ["telemetry", "telemetry_wheel", "car_state", "scoring"],
-                    "description": "schema: return only this raw table section instead of all raw tables."
+                    "enum": [
+                        "telemetry", "telemetry_wheel", "car_state", "scoring",
+                        "stints", "strategy_now", "weather_now", "forecast_now",
+                        "sessions_now", "rules_now", "earlier_laps", "sectors_now",
+                        "lap_sector_stats"
+                    ],
+                    "description": "schema: return one raw or derived table section (omit for all raw tables)."
                 }
             },
             "required": ["command"]
@@ -677,6 +688,15 @@ pub enum SchemaTable {
     TelemetryWheel,
     CarState,
     Scoring,
+    Stints,
+    StrategyNow,
+    WeatherNow,
+    ForecastNow,
+    SessionsNow,
+    RulesNow,
+    EarlierLaps,
+    SectorsNow,
+    LapSectorStats,
 }
 
 impl SchemaTable {
@@ -686,13 +706,34 @@ impl SchemaTable {
             Self::TelemetryWheel => "telemetry_wheel",
             Self::CarState => "car_state",
             Self::Scoring => "scoring",
+            Self::Stints => "stints",
+            Self::StrategyNow => "strategy_now",
+            Self::WeatherNow => "weather_now",
+            Self::ForecastNow => "forecast_now",
+            Self::SessionsNow => "sessions_now",
+            Self::RulesNow => "rules_now",
+            Self::EarlierLaps => "earlier_laps",
+            Self::SectorsNow => "sectors_now",
+            Self::LapSectorStats => "lap_sector_stats",
         }
+    }
+
+    fn is_derived(self) -> bool {
+        !matches!(
+            self,
+            Self::Telemetry | Self::TelemetryWheel | Self::CarState | Self::Scoring
+        )
     }
 }
 
-/// Renders the compact raw-table catalog from [`RAW_SCHEMA`], scoped to `sim` (all sims when
-/// `None` or unrecognized) and optionally filtered to one [`SchemaTable`] section.
+/// Renders the compact schema catalog scoped to `sim` (all sims when `None` or unrecognized):
+/// when `table` names a derived table, returns that section from [`DERIVED_SCHEMA`]; otherwise
+/// renders [`RAW_SCHEMA`] (optionally filtered to one raw [`SchemaTable`] section).
 pub fn render_raw_schema(sim: Option<&str>, table: Option<SchemaTable>) -> String {
+    let source = match table {
+        Some(t) if t.is_derived() => DERIVED_SCHEMA,
+        _ => RAW_SCHEMA,
+    };
     const TAGS: [(&str, &str); 3] = [
         ("lmu", "[lmu] "),
         ("iracing", "[iracing] "),
@@ -704,7 +745,7 @@ pub fn render_raw_schema(sim: Option<&str>, table: Option<SchemaTable>) -> Strin
     let mut out = String::new();
     let mut keep = false;
 
-    for line in RAW_SCHEMA.lines() {
+    for line in source.lines() {
         if let Some(header) = line.strip_prefix("## ") {
             let section = header.trim();
             keep = section == "intro" || wanted.is_none() || wanted == Some(section);
@@ -6202,7 +6243,21 @@ mod tests {
         );
         assert_eq!(
             schema["properties"]["table"]["enum"],
-            serde_json::json!(["telemetry", "telemetry_wheel", "car_state", "scoring"])
+            serde_json::json!([
+                "telemetry",
+                "telemetry_wheel",
+                "car_state",
+                "scoring",
+                "stints",
+                "strategy_now",
+                "weather_now",
+                "forecast_now",
+                "sessions_now",
+                "rules_now",
+                "earlier_laps",
+                "sectors_now",
+                "lap_sector_stats"
+            ])
         );
     }
 
@@ -6287,9 +6342,56 @@ mod tests {
                 && any_full.len() >= rrre_full.len()
         );
 
-        // Schema documents every column of telemetry, telemetry_wheel, and car_state
+        // Derived cold tables return only their own section from DERIVED_SCHEMA
+        let derived_tables = [
+            "stints",
+            "strategy_now",
+            "weather_now",
+            "forecast_now",
+            "sessions_now",
+            "rules_now",
+            "earlier_laps",
+            "sectors_now",
+            "lap_sector_stats",
+        ];
+        for table in derived_tables {
+            let one_table = run(
+                &lmu,
+                serde_json::json!({"command": "schema", "table": table}),
+            )
+            .await;
+            assert!(
+                one_table.contains(&format!("## {table}\n")),
+                "{table} missing heading: {one_table}"
+            );
+            assert!(
+                !one_table.contains("## telemetry\n"),
+                "{table} leaked raw schema"
+            );
+            for excluded in derived_tables.into_iter().filter(|t| *t != table) {
+                assert!(
+                    !one_table.contains(&format!("## {excluded}\n")),
+                    "{table} leaked {excluded}"
+                );
+            }
+        }
+
+        // Schema documents every column of telemetry, telemetry_wheel, car_state, and cold derived tables
         let (_race_dir, race_tool) = race();
-        for table in ["telemetry", "telemetry_wheel", "car_state"] {
+        for (table, doc) in [
+            ("telemetry", RAW_SCHEMA),
+            ("telemetry_wheel", RAW_SCHEMA),
+            ("car_state", RAW_SCHEMA),
+            ("stints", DERIVED_SCHEMA),
+            ("strategy_now", DERIVED_SCHEMA),
+            ("weather_now", DERIVED_SCHEMA),
+            ("forecast_now", DERIVED_SCHEMA),
+            ("sessions_now", DERIVED_SCHEMA),
+            ("rules_now", DERIVED_SCHEMA),
+            ("earlier_laps", DERIVED_SCHEMA),
+            ("sectors_now", DERIVED_SCHEMA),
+            ("lap_sector_stats", DERIVED_SCHEMA),
+        ] {
             let out = run(
                 &race_tool,
                 serde_json::json!({
@@ -6303,7 +6405,7 @@ mod tests {
             for line in out.lines().skip(2) {
                 assert!(!line.starts_with("..."), "{table} truncated: {out}");
                 let name = line.split(" | ").nth(1).unwrap().trim_matches('"');
-                assert!(RAW_SCHEMA.contains(&format!("`{name}`")), "{table}.{name}");
+                assert!(doc.contains(&format!("`{name}`")), "{table}.{name}");
                 cols += 1;
             }
             assert!(cols > 0, "{table} returned no columns");
