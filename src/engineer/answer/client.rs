@@ -19,6 +19,7 @@ use crate::{
     },
 };
 use anyhow::{Context, bail};
+use bono_i18n::t;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -144,6 +145,10 @@ impl AnswerClient {
     /// offering no tools; calls made in it anyway don't run, and the turn ends with what was
     /// written.
     ///
+    /// A turn the website ends at `plan_limit` or `hard_limit` (the question needs Hard, which
+    /// the account's plan doesn't include or whose weekly share is used up) ends with a radio line
+    /// in the reply language telling the pilot so, handed out as text.
+    ///
     /// A response that breaks off before handing out anything but a plain `meta` is asked for
     /// again, as a conversation's is (its `meta` then comes again; a `wake_analyst` is handed out
     /// once per turn). Once it's handed out an acknowledgement, text or tool calls, or said
@@ -221,7 +226,18 @@ impl AnswerClient {
                 }
             };
             let calls = match round {
-                Round::Done(stop) => return Ok(turn.reply(stop)),
+                Round::Done(stop) => {
+                    // The website ended the turn rather than escalate it: the pilot hears why
+                    if let Some(decline) = decline(stop, &request.reply_language.code) {
+                        // After what was said, in a paragraph of its own
+                        let said = !turn.text.trim().is_empty();
+                        if said && !turn.text.ends_with(char::is_whitespace) {
+                            turn.say("\n\n", on_event);
+                        }
+                        turn.say(decline, on_event);
+                    }
+                    return Ok(turn.reply(stop));
+                }
                 Round::Calls(calls) => calls,
             };
             if last {
@@ -455,8 +471,20 @@ fn stop_reason(reason: &str) -> anyhow::Result<StopReason> {
         "end_turn" => StopReason::EndTurn,
         "max_tokens" => StopReason::MaxTokens,
         "refusal" => StopReason::Refusal,
+        "plan_limit" => StopReason::PlanLimit,
+        "hard_limit" => StopReason::HardLimit,
         other => bail!("Unexpected stop reason from Bono Cloud: {other:?}"),
     })
+}
+
+/// What the pilot hears, in `lang`, when the turn ended at `stop` without an answer because it
+/// needs deep analysis the account can't have: none for any other end.
+fn decline(stop: StopReason, lang: &str) -> Option<&'static str> {
+    match stop {
+        StopReason::PlanLimit => Some(t!("radio.plan_limit": lang)),
+        StopReason::HardLimit => Some(t!("radio.hard_limit": lang)),
+        _ => None,
+    }
 }
 
 /// An event's data, read as `T`
@@ -834,6 +862,42 @@ mod tests {
                 "active_alerts": "none",
             })
         );
+    }
+
+    /// A turn the website ends at `plan_limit` or `hard_limit` ends there, the pilot told why in
+    /// the reply language after anything said before, and isn't asked again
+    #[tokio::test]
+    async fn plan_and_hard_limits_end_the_turn_with_the_reply_languages_decline() {
+        // The request's reply language is Italian
+        let plan = t!("radio.plan_limit": "it");
+        let hard = t!("radio.hard_limit": "it");
+        assert_ne!(plan, t!("radio.plan_limit": "en"));
+        assert_ne!(hard, t!("radio.hard_limit": "en"));
+        for (reason, stop, decline, said, text) in [
+            ("plan_limit", StopReason::PlanLimit, plan, None, ""),
+            ("hard_limit", StopReason::HardLimit, hard, None, ""),
+            ("hard_limit", StopReason::HardLimit, hard, Some("Vediamo."), "Vediamo.\n\n"),
+        ] {
+            let mut events = vec![meta("easy", false, None)];
+            events.extend(said.map(self::text));
+            events.push(("done", json!({"stop_reason": reason, "usage": {"output_tokens": 3}})));
+            let (url, requests) = mock_headers(vec![sse(&events)], "").await;
+            let (client, _) = client(url);
+            let recorder = Recorder::default();
+            let tools = tools(&recorder, &recorder, &recorder);
+
+            let (reply, events) = run(&client, &tools, None).await;
+            let reply = reply.unwrap();
+            assert_eq!(reply.stop, stop);
+            assert_eq!(reply.text, format!("{text}{decline}"));
+            assert_eq!(reply.usage.output_tokens, 3);
+            assert_eq!(events.last().unwrap(), &format!("Text({decline:?})"));
+            assert_eq!(requests.lock().unwrap().len(), 1, "{reason}");
+            assert!(recorder.inputs.lock().unwrap().is_empty());
+        }
+        // Any other end says nothing more
+        assert_eq!(decline(StopReason::EndTurn, "it"), None);
+        assert_eq!(decline(StopReason::Refusal, "it"), None);
     }
 
     #[tokio::test]

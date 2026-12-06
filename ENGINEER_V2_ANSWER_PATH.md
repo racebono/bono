@@ -539,13 +539,26 @@ Normalized provider-neutral SSE events:
 - `event: ack` — `{ "text": "Copio, controllo le curve." }` (only on `hard`, `mode: "pilot"`)
 - `event: text_delta` — `{ "text": "..." }` (streamed directly to `Acknowledgement` -> TTS)
 - `event: tool_calls` — `{ "calls": [{ "id": "...", "name": "...", "input": { ... } }], "turn_state": "<hmac-signed opaque blob>" }`
-- `event: done` — `{ "stop_reason": "end_turn" | "max_tokens" | "refusal", "usage": { "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0 } }`
+- `event: done` — `{ "stop_reason": "end_turn" | "max_tokens" | "refusal" | "plan_limit" | "hard_limit", "usage": { "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0 } }`
 - `event: error` — `{ "code": "...", "message": "..." }`
 
 `usage` counts the tokens of every inference this response ran (Orchestrator, Easy, Hard):
 `input_tokens` excludes cache reads and writes. A missing field counts as `0`. A response ending in
 `tool_calls` may also end with `done` (its `stop_reason` is ignored) to report its usage; desktop
 adds up every response's usage for the turn's chat detail and log.
+
+`plan_limit` and `hard_limit` end a turn whose `escalate` the server intercepted because the account
+can't have Hard: `plan_limit` when its plan doesn't include it (Base), `hard_limit` when this week's
+Hard share is used up (Plus, Pro, trial). The server says nothing for them (`escalate.reason` is
+never spoken); desktop ends the turn with its own radio line in `reply_language.code`
+(`radio.plan_limit` / `radio.hard_limit`), handed out as text after anything said before. The turn
+is answered with it: spoken, kept in the transcript, its `schedule` changes kept, never asked again.
+
+The entitlement (`GET /v1/entitlement`) may carry the Hard share as `hard: { "used": n, "budget": n,
+"exhausted": bool }` (`exhausted` optional; `used` / `budget` in the server's own units). Missing,
+`null` or unreadable, it's ignored; Base sends none. The topbar keeps showing the one allowance, and
+adds a line only from 80% of `budget` used ("running low") and once `exhausted` or `used >= budget`
+("limit reached").
 
 #### Server obligations (what desktop's client relies on)
 - **`escalate` is intercepted on every round**, continuations included: Easy's refused tool calls

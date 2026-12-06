@@ -219,6 +219,12 @@ pub enum StopReason {
     /// The model (and every fallback model) declined. The exchange isn't kept in the
     /// conversation, as if it never happened.
     Refusal,
+    /// Bono Cloud's answer path: the question needs deep analysis (Hard), which the account's
+    /// plan doesn't include. `text` ends with the radio line telling the pilot so.
+    PlanLimit,
+    /// Bono Cloud's answer path: the question needs deep analysis (Hard), and the account used
+    /// this week's. `text` ends with the radio line telling the pilot so.
+    HardLimit,
 }
 
 /// Tokens, by kind. Models without a prompt cache count all their input as `input_tokens`.
