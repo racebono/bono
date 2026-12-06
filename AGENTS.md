@@ -128,6 +128,18 @@ model answers, or pass/fail outcomes from real or test runs. Describe the
 behavior to follow and the scenarios to evaluate in general terms; record
 specific results in commit messages, pull requests, or issues instead.
 
+## Keep the Bono website's internals confidential
+
+Nothing this project publishes may contain sensitive or confidential
+information about the Bono website or how it works internally. This covers
+files, code comments, commit messages, issues, pull requests, reviews, and any
+other comment or attachment. Examples include credentials and keys, internal
+endpoints and infrastructure, server-side logic, prompts, model and provider
+settings, business rules, and data about its users. Describe the website only
+through the behavior the app depends on at its public interface. If a change
+cannot be explained without such details, leave them out and ask the user
+where they belong.
+
 ## Pull Requests
 
 - Conventional commit titles, plain language: `fix(web): new threads no longer spike CPU`.
