@@ -436,7 +436,7 @@ impl WakeGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engineer::analyst::brief::{Brief, InvalidateTag, Posture};
+    use crate::engineer::analyst::brief::{Brief, InvalidateTag, MIN_BRIEF_AFTER_LAPS, Posture};
 
     fn dry_lap(lap: u32) -> GateInput {
         GateInput {
@@ -719,6 +719,52 @@ mod tests {
         assert_eq!(
             gate.evaluate(&stopped(11), Some(&brief)),
             WakeDecision::None
+        );
+    }
+
+    #[test]
+    fn published_after_laps_never_polls_every_few_laps() {
+        use crate::engineer::analyst::brief::BriefStore;
+
+        let store = BriefStore::default();
+        let publish = |posture| {
+            store.publish(BriefSnapshot {
+                as_of_session_time_s: 100.0,
+                trigger: "initial_baseline".into(),
+                baseline: dry_lap(1).check_state(),
+                brief: Brief {
+                    posture,
+                    call: "Stay out to lap 30.".into(),
+                    why: "Tyres hold.".into(),
+                    pilot_context: None,
+                    contingencies: vec![],
+                    invalidate_when: vec![InvalidateTag::AfterLaps(2)],
+                    invalidate_note: None,
+                },
+            })
+        };
+        // The gate reads the brief as published
+        let evaluate = |gate: &mut WakeGate, lap| {
+            let brief = store.read_last().map(|(snap, _)| snap);
+            gate.evaluate(&dry_lap(lap), brief.as_ref())
+        };
+
+        // A trust_engine brief's timer is dropped: no wake however many laps pass
+        publish(Posture::TrustEngine);
+        let mut gate = baseline_done_gate();
+        for lap in 2..=25 {
+            assert_eq!(evaluate(&mut gate, lap), WakeDecision::None, "lap {lap}");
+        }
+
+        // A wait_and_see brief's after_laps:2 waits the floor's laps instead
+        publish(Posture::WaitAndSee);
+        let mut gate = baseline_done_gate();
+        for lap in 2..1 + MIN_BRIEF_AFTER_LAPS {
+            assert_eq!(evaluate(&mut gate, lap), WakeDecision::None, "lap {lap}");
+        }
+        assert_eq!(
+            evaluate(&mut gate, 1 + MIN_BRIEF_AFTER_LAPS),
+            standard(vec![WakeReason::BriefInvalidated])
         );
     }
 
