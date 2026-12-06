@@ -96,8 +96,12 @@ brief, always:
 - pilot_context: what the pilot said that bears on the call, or null.
 - contingencies: lines of the form \"If this happens: do that\".
 - invalidate_when: the tags that would make the call wrong, spelled exactly fcy_ends, fcy_starts, \
-our_pit_stop, wetness_step_change, rain_level_change or after_laps:N, N a whole number of laps, 1 \
-or more.
+our_pit_stop, wetness_step_change, rain_level_change or after_laps:N, N a whole number of laps, 5 \
+or more. You're woken on race events anyway (FCY, damage, penalties, pit milestones, strategy \
+flips, weather and rival surprises, pilot radio), so don't set a lap timer just to check in: a \
+trust_engine brief takes no after_laps (it's ignored there). Use after_laps only when the call \
+waits on something the other tags can't see, a wait_and_see or an override_engine call to \
+review, with N the laps until you'd decide.
 - invalidate_note: anything else that would make the brief stale, in a few words, or null.
 Aim for about 200 words of brief text in all; 250 words is the hard limit. It holds standing judgment, thresholds and \
 triggers, never live figures that go stale within laps (fuel left, gaps, laps left): the answer \
@@ -293,6 +297,9 @@ mod tests {
             "wetness_step_change",
             "rain_level_change",
             "after_laps:N",
+            "N a whole number of laps, 5 or more",
+            "don't set a lap timer just to check in",
+            "a trust_engine brief takes no after_laps",
             "250 words",
             "pilot_lang",
             "sql",

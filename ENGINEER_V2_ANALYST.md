@@ -419,7 +419,12 @@ PROACTIVE_CALL:            # or "none"
 - **Machine-checkable `INVALIDATE_WHEN` tags *(my call)*:** a small fixed enum checked by the
   desktop wake gate and Answer Path: `fcy_ends`, `fcy_starts`, `our_pit_stop`,
   `wetness_step_change`, `rain_level_change`, `after_laps:<N>` — plus optional short free-text
-  notes for the Answer Path model.
+  notes for the Answer Path model. The gate already wakes on race events, so `after_laps:<N>` is
+  not a polling timer: the prompt asks for it only on `wait_and_see` or `override_engine` calls that
+  wait on something the other tags can't see, and the desktop enforces this when it publishes a
+  brief (`BriefStore::publish`): it drops `after_laps` from a `trust_engine` brief and raises a
+  shorter one to 5 laps otherwise (`MIN_BRIEF_AFTER_LAPS`). Parsing still accepts any `N >= 1`, so
+  a short timer never fails the wake's output. Proactive calls' own tags are checked as written.
 - **Brief size budget *(my call)*:** keep the rendered brief compact (~150–250 words max) so the
   Answer Path's `low`-effort prompt stays fast and cheap.
 - **Publication:** stored behind one short `Mutex` in the desktop app **and** mirrored into a

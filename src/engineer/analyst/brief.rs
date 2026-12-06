@@ -16,6 +16,11 @@ use std::{
 /// and cheap
 const MAX_BRIEF_WORDS: usize = 250;
 
+/// Fewest laps a published brief's `after_laps:N` tag waits. The wake gate already wakes the
+/// analyst on the race's events, so a shorter timer only has it re-check a quiet race every lap or
+/// two.
+pub const MIN_BRIEF_AFTER_LAPS: u32 = 5;
+
 /// How the brief stands towards the strategy engine's ranking
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,7 +50,8 @@ pub enum InvalidateTag {
     OurPitStop,
     WetnessStepChange,
     RainLevelChange,
-    /// This many laps after the brief's (at least 1)
+    /// This many laps after the brief's (at least 1; a published brief's are limited by
+    /// [`Brief::limit_after_laps`])
     AfterLaps(u32),
 }
 
@@ -220,6 +226,21 @@ impl Brief {
         }
         Ok(())
     }
+
+    /// Limits the brief's `after_laps:N` tags, so they can't have the analyst poll the race:
+    /// dropped from a `trust_engine` brief, which the gate's events and the strategy engine keep
+    /// current, and raised to [`MIN_BRIEF_AFTER_LAPS`] otherwise. The other tags are kept.
+    pub fn limit_after_laps(&mut self) {
+        if self.posture == Posture::TrustEngine {
+            (self.invalidate_when).retain(|tag| !matches!(tag, InvalidateTag::AfterLaps(_)));
+            return;
+        }
+        for tag in &mut self.invalidate_when {
+            if let InvalidateTag::AfterLaps(laps) = tag {
+                *laps = (*laps).max(MIN_BRIEF_AFTER_LAPS);
+            }
+        }
+    }
 }
 
 impl BriefSnapshot {
@@ -289,8 +310,10 @@ fn one_line(text: &str) -> String {
 pub struct BriefStore(Arc<Mutex<Option<(BriefSnapshot, bool)>>>);
 
 impl BriefStore {
-    /// Replaces the brief
-    pub fn publish(&self, snap: BriefSnapshot) {
+    /// Replaces the brief, with its `after_laps:N` tags limited ([`Brief::limit_after_laps`]) so
+    /// every reader (the wake gate, the stale mark, the rendered brief) checks the same tags
+    pub fn publish(&self, mut snap: BriefSnapshot) {
+        snap.brief.limit_after_laps();
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((snap, false));
     }
 
@@ -385,6 +408,11 @@ mod tests {
             InvalidateTag::parse("after_laps:3"),
             Some(InvalidateTag::AfterLaps(3))
         );
+        // A short timer still parses: the store limits it, so a wake isn't wasted on it
+        assert_eq!(
+            serde_json::from_str::<InvalidateTag>(r#""after_laps:1""#).unwrap(),
+            InvalidateTag::AfterLaps(1)
+        );
         assert_eq!(InvalidateTag::parse("after_laps:0"), None);
         assert_eq!(InvalidateTag::parse("unknown_tag"), None);
         assert_eq!(
@@ -430,6 +458,49 @@ mod tests {
             lap: 27,
             ..baseline
         }));
+    }
+
+    #[test]
+    fn publish_drops_after_laps_on_trust_engine_and_raises_it_otherwise() {
+        let baseline = BriefCheckState {
+            lap: 10,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step: 0,
+            rain_level: 0,
+        };
+        let at_lap = |lap| BriefCheckState { lap, ..baseline };
+        let store = BriefStore::default();
+        let tags = vec![InvalidateTag::FcyStarts, InvalidateTag::AfterLaps(2)];
+
+        let mut trust = sample_snapshot(baseline, tags.clone());
+        trust.brief.posture = Posture::TrustEngine;
+        store.publish(trust);
+        let (snap, stale) = store.read_current(&at_lap(40)).unwrap();
+        assert_eq!(snap.brief.invalidate_when, [InvalidateTag::FcyStarts]);
+        assert!(!stale);
+        let text = snap.render_text(false);
+        assert!(text.contains("INVALIDATE_WHEN: fcy_starts |"));
+
+        for posture in [Posture::WaitAndSee, Posture::OverrideEngine] {
+            let mut snap = sample_snapshot(baseline, tags.clone());
+            snap.brief.posture = posture;
+            store.publish(snap);
+            assert!(!store.read_current(&at_lap(14)).unwrap().1);
+            let (snap, stale) = store.read_current(&at_lap(15)).unwrap();
+            assert!(stale);
+            assert_eq!(
+                snap.brief.invalidate_when,
+                [InvalidateTag::FcyStarts, InvalidateTag::AfterLaps(5)]
+            );
+        }
+
+        // A longer timer is kept as written
+        let mut long = sample_snapshot(baseline, vec![InvalidateTag::AfterLaps(8)]);
+        long.brief.posture = Posture::WaitAndSee;
+        store.publish(long);
+        assert!(!store.read_current(&at_lap(17)).unwrap().1);
+        assert!(store.read_current(&at_lap(18)).unwrap().1);
     }
 
     #[test]
