@@ -139,11 +139,6 @@ pub struct Entitlement {
     /// read is none (no access), and leaves the rest readable.
     #[serde(default, deserialize_with = "or_none")]
     pub analyst: Option<AnalystEntitlement>,
-    /// The week's share of the allowance for deep analysis (the answer path's Hard), from
-    /// websites with plans that cap it. Without it (or one that can't be read), it's uncapped or
-    /// not offered: the rest of the allowance says.
-    #[serde(default, deserialize_with = "or_none")]
-    pub hard: Option<HardAllowance>,
 }
 
 /// A field's value, or none if it can't be read.
@@ -203,6 +198,11 @@ pub struct Week {
     /// When the allowance starts over (RFC 3339)
     #[serde(default)]
     pub resets_at: Option<String>,
+    /// The week's share of the allowance for deep analysis (the answer path's Hard), from
+    /// websites with plans that cap it. Without it (`null` on Base, or one that can't be read),
+    /// it's not offered: the rest of the allowance says.
+    #[serde(default, deserialize_with = "or_none")]
+    pub hard: Option<HardAllowance>,
 }
 
 /// What `account` may still use of Bono Cloud.
@@ -1775,23 +1775,36 @@ pub(crate) mod tests {
         }
     }
 
-    /// The deep-analysis share: none from older websites, as `null`, or when it can't be read,
-    /// which leaves the rest readable
+    /// The deep-analysis share, in `week.hard`: none from older websites, as `null` (Base), or
+    /// when it can't be read, which leaves the rest readable
     #[test]
     fn hard_allowance_is_optional_and_never_breaks_the_rest() {
         for hard in ["", r#","hard":null"#, r#","hard":"yes""#, r#","hard":{"used":1}"#] {
             let entitlement: Entitlement = serde_json::from_str(&format!(
-                r#"{{"status":"active","estimatedHoursLeft":3.5{hard}}}"#
+                r#"{{"status":"active","tier":"base","week":{{"used":100000,"budget":550000,"reserved":0,"startedAt":"2026-11-30T00:00:00.000Z","resetsAt":"2026-12-07T00:00:00.000Z"{hard}}},"estimatedHoursLeft":3.5}}"#
             ))
             .unwrap();
-            assert!(entitlement.hard.is_none(), "{hard}");
+            let week = entitlement.week.unwrap();
+            assert!(week.hard.is_none(), "{hard}");
+            assert_eq!(week.budget, 550_000);
             assert_eq!(entitlement.estimated_hours_left, Some(3.5));
         }
 
+        // As the website sends it on Plus
+        let plus: Entitlement = serde_json::from_str(
+            r#"{"status":"active","tier":"plus","week":{"used":100000,"budget":550000,"reserved":0,"startedAt":"2026-11-30T00:00:00.000Z","resetsAt":"2026-12-07T00:00:00.000Z","hard":{"budget":330000,"used":80000,"remaining":250000,"exhausted":false}},"trial":null,"estimatedHoursLeft":3.5,"analyst":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let hard = plus.week.unwrap().hard.unwrap();
+        assert_eq!((hard.used, hard.budget), (80_000.0, 330_000.0));
+        assert!(!hard.is_low() && !hard.is_exhausted());
+
         let hard = |json: &str| {
-            let entitlement: Entitlement =
-                serde_json::from_str(&format!(r#"{{"status":"active","hard":{json}}}"#)).unwrap();
-            let hard = entitlement.hard.unwrap();
+            let entitlement: Entitlement = serde_json::from_str(&format!(
+                r#"{{"status":"active","week":{{"used":0,"budget":1,"reserved":0,"hard":{json}}}}}"#
+            ))
+            .unwrap();
+            let hard = entitlement.week.unwrap().hard.unwrap();
             (hard.is_low(), hard.is_exhausted())
         };
         assert_eq!(hard(r#"{"used":79,"budget":100}"#), (false, false));

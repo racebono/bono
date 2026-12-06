@@ -421,12 +421,12 @@ impl Turn {
                         calls = Some(data::<Calls>(&event)?);
                     }
                     "done" => {
-                        let done = data::<Done>(&event)?;
-                        self.usage += done.usage.into();
+                        let mut done = data::<Done>(&event)?;
+                        self.usage += std::mem::take(&mut done.usage).into();
                         if let Some(calls) = calls.take() {
                             return Ok(Round::Calls(calls));
                         }
-                        return Ok(Round::Done(stop_reason(&done.stop_reason)?));
+                        return Ok(Round::Done(stop_reason(&done)?));
                     }
                     "error" => {
                         let error = data::<Failure>(&event)?;
@@ -466,13 +466,19 @@ impl Turn {
     }
 }
 
-fn stop_reason(reason: &str) -> anyhow::Result<StopReason> {
-    Ok(match reason {
+/// How a response that answered ended: at the `limit` the website ran into, if it's one desktop
+/// knows, or as its `stop_reason` says.
+fn stop_reason(done: &Done) -> anyhow::Result<StopReason> {
+    match done.limit.as_deref() {
+        Some("plan_limit") => return Ok(StopReason::PlanLimit),
+        Some("hard_limit") => return Ok(StopReason::HardLimit),
+        // Limits added later end the turn as its `stop_reason` says, like desktops before limits
+        _ => {}
+    }
+    Ok(match done.stop_reason.as_str() {
         "end_turn" => StopReason::EndTurn,
         "max_tokens" => StopReason::MaxTokens,
         "refusal" => StopReason::Refusal,
-        "plan_limit" => StopReason::PlanLimit,
-        "hard_limit" => StopReason::HardLimit,
         other => bail!("Unexpected stop reason from Bono Cloud: {other:?}"),
     })
 }
@@ -611,6 +617,10 @@ struct ToolCall {
 struct Done {
     #[serde(default)]
     stop_reason: String,
+    /// `plan_limit` or `hard_limit` when the turn needed Hard and the account can't have it
+    /// (`stop_reason` then stays `end_turn`, for desktops from before limits)
+    #[serde(default)]
+    limit: Option<String>,
     #[serde(default)]
     usage: Tokens,
 }
@@ -864,8 +874,9 @@ mod tests {
         );
     }
 
-    /// A turn the website ends at `plan_limit` or `hard_limit` ends there, the pilot told why in
-    /// the reply language after anything said before, and isn't asked again
+    /// A turn the website ends at `limit: plan_limit` or `hard_limit` (its `stop_reason` staying
+    /// `end_turn`) ends there, the pilot told why in the reply language after anything said
+    /// before, and isn't asked again
     #[tokio::test]
     async fn plan_and_hard_limits_end_the_turn_with_the_reply_languages_decline() {
         // The request's reply language is Italian
@@ -873,14 +884,17 @@ mod tests {
         let hard = t!("radio.hard_limit": "it");
         assert_ne!(plan, t!("radio.plan_limit": "en"));
         assert_ne!(hard, t!("radio.hard_limit": "en"));
-        for (reason, stop, decline, said, text) in [
+        for (limit, stop, decline, said, text) in [
             ("plan_limit", StopReason::PlanLimit, plan, None, ""),
             ("hard_limit", StopReason::HardLimit, hard, None, ""),
             ("hard_limit", StopReason::HardLimit, hard, Some("Vediamo."), "Vediamo.\n\n"),
         ] {
             let mut events = vec![meta("easy", false, None)];
             events.extend(said.map(self::text));
-            events.push(("done", json!({"stop_reason": reason, "usage": {"output_tokens": 3}})));
+            events.push((
+                "done",
+                json!({"stop_reason": "end_turn", "limit": limit, "usage": {"output_tokens": 3}}),
+            ));
             let (url, requests) = mock_headers(vec![sse(&events)], "").await;
             let (client, _) = client(url);
             let recorder = Recorder::default();
@@ -892,12 +906,33 @@ mod tests {
             assert_eq!(reply.text, format!("{text}{decline}"));
             assert_eq!(reply.usage.output_tokens, 3);
             assert_eq!(events.last().unwrap(), &format!("Text({decline:?})"));
-            assert_eq!(requests.lock().unwrap().len(), 1, "{reason}");
+            assert_eq!(requests.lock().unwrap().len(), 1, "{limit}");
             assert!(recorder.inputs.lock().unwrap().is_empty());
         }
         // Any other end says nothing more
         assert_eq!(decline(StopReason::EndTurn, "it"), None);
         assert_eq!(decline(StopReason::Refusal, "it"), None);
+    }
+
+    /// A `done` without `limit` (or `null`, or one added later) ends as its `stop_reason` says
+    #[test]
+    fn done_without_a_known_limit_ends_as_its_stop_reason_says() {
+        let stop = |json: &str| stop_reason(&serde_json::from_str(json).unwrap()).unwrap();
+        let usage = r#""usage":{"input_tokens":1,"output_tokens":2}"#;
+        for (json, expected) in [
+            (format!(r#"{{"stop_reason":"end_turn",{usage}}}"#), StopReason::EndTurn),
+            (format!(r#"{{"stop_reason":"end_turn","limit":null,{usage}}}"#), StopReason::EndTurn),
+            (format!(r#"{{"stop_reason":"end_turn","limit":"later",{usage}}}"#), StopReason::EndTurn),
+            (format!(r#"{{"stop_reason":"max_tokens",{usage}}}"#), StopReason::MaxTokens),
+            (format!(r#"{{"stop_reason":"refusal",{usage}}}"#), StopReason::Refusal),
+            (format!(r#"{{"stop_reason":"end_turn","limit":"plan_limit",{usage}}}"#), StopReason::PlanLimit),
+            (format!(r#"{{"stop_reason":"end_turn","limit":"hard_limit",{usage}}}"#), StopReason::HardLimit),
+        ] {
+            assert_eq!(stop(&json), expected, "{json}");
+        }
+        // Limits are only read from `limit`
+        let old: Done = serde_json::from_str(r#"{"stop_reason":"hard_limit"}"#).unwrap();
+        assert!(stop_reason(&old).is_err());
     }
 
     #[tokio::test]
