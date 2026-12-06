@@ -111,29 +111,27 @@ impl PitTool {
     }
 
     pub fn description() -> String {
-        "Reads and changes the car's next pit stop in the game's pit menu, and requests or \
-         cancels a stop where the game allows it. Every question carries the menu as it is now \
-         (PIT MENU NOW) and, when they're new, what each field can take (PIT OPTIONS); `read` \
-         looks again. `change` sets only the fields given; a field the car doesn't have, or a \
-         value it can't take, rejects the whole change and nothing is set. Apply what the pilot \
-         asks for directly. An idea of your own is proposed first, and changed only once the \
-         pilot agrees. The result says what the game set and which stop it counts for: say both \
-         in your reply. `request_stop` and `cancel_stop` only when the pilot asks."
+        "Reads or changes the next pit stop menu, or requests/cancels a stop. `change` sets only \
+         given fields (an invalid/unsupported field rejects the whole change). Apply what the \
+         pilot asks; propose your own ideas first. Confirm what was set and which stop it counts \
+         for."
             .into()
     }
 
     pub fn input_schema() -> serde_json::Value {
-        let number = |description: &str| serde_json::json!({"type": "number", "description": description});
-        let text = |description: &str| serde_json::json!({"type": "string", "description": description});
+        let number =
+            |description: &str| serde_json::json!({"type": "number", "description": description});
+        let text =
+            |description: &str| serde_json::json!({"type": "string", "description": description});
         let tyre = serde_json::json!({
             "anyOf": [
                 {"type": "string", "enum": ["no_change"]},
                 {
                     "type": "object",
                     "properties": {
-                        "compound": {"type": "string", "description": "As PIT OPTIONS names it, e.g. Medium."},
-                        "used": {"type": "boolean", "description": "A used tyre the corner offers; new if left out."},
-                        "tread_pct": {"type": "number", "description": "Picks one of several used tyres by its tread."}
+                        "compound": {"type": "string"},
+                        "used": {"type": "boolean"},
+                        "tread_pct": {"type": "number"}
                     },
                     "required": ["compound"]
                 }
@@ -154,21 +152,24 @@ impl PitTool {
                 "clear": {
                     "type": "string",
                     "enum": ["all", "tyres"],
-                    "description": "change: clears first, then sets the other fields. all: no tyres, no fuel added, no repair, no brakes; the car's adjustments stay, and so does what the car leaves the stop with (set that field to change it)."
+                    "description": "change: clear first; all keeps adjustments and exit fuel/energy."
                 },
-                "fuel_add_l": number("change: litres to add at the stop (cars that add fuel)."),
-                "fuel_leave_l": number("change: litres the car leaves the stop with (cars that set the level)."),
-                "energy_leave_pct": number("change: virtual energy the car leaves the stop with, %."),
-                "fuel_ratio": number("change: the fuel ratio, for cars with virtual energy."),
-                "tyres": corners(tyre, "change: each corner's tyre: \"no_change\", or one PIT OPTIONS lists for that corner."),
-                "pressures_kpa": corners(serde_json::json!({"type": "number"}), "change: each corner's pressure, kPa."),
-                "repair": text("change: one of PIT OPTIONS' repair options, exactly as written."),
-                "replace_brakes": {"type": "boolean", "description": "change"},
-                "rear_wing": text("change: one of its options, exactly as written."),
-                "grille": text("change: one of its options, exactly as written."),
-                "front_brake_duct": text("change: one of its options, exactly as written."),
-                "rear_brake_duct": text("change: one of its options, exactly as written."),
-                "tear_off": {"type": "boolean", "description": "change: a windscreen tear-off."}
+                "fuel_add_l": number("change: litres to add"),
+                "fuel_leave_l": number("change: exit litres"),
+                "energy_leave_pct": number("change: exit virtual energy %"),
+                "fuel_ratio": number("change: virtual-energy fuel ratio"),
+                "tyres": corners(
+                    tyre,
+                    "change: per corner \"no_change\" or {compound (from PIT OPTIONS), used?, tread_pct? (picks among used)}."
+                ),
+                "pressures_kpa": corners(serde_json::json!({"type": "number"}), "change: kPa per corner"),
+                "repair": text("change: PIT OPTIONS repair value"),
+                "replace_brakes": {"type": "boolean"},
+                "rear_wing": text("change: exact option"),
+                "grille": text("change: exact option"),
+                "front_brake_duct": text("change: exact option"),
+                "rear_brake_duct": text("change: exact option"),
+                "tear_off": {"type": "boolean"}
             },
             "required": ["action"]
         })

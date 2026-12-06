@@ -3330,13 +3330,18 @@ fn tokens_detail(reply: &Reply) -> String {
     )
 }
 
+/// How the engineer calls corners: by number unless the pilot asked for their names
+pub(crate) fn corners_rule(corner_names: bool) -> &'static str {
+    match corner_names {
+        true => CORNERS_BY_NAME,
+        false => CORNERS_BY_NUMBER,
+    }
+}
+
 /// The skill's instructions for `sim` and pit-tool availability, with how to call corners.
 fn system_prompt(sim: Option<&str>, has_pit: bool, corner_names: bool) -> Arc<str> {
     let skill = tool::assemble_skill(sim, has_pit);
-    let corners = match corner_names {
-        true => CORNERS_BY_NAME,
-        false => CORNERS_BY_NUMBER,
-    };
+    let corners = corners_rule(corner_names);
     format!("{skill}\n\n## Corners\n\n{corners}\n").into()
 }
 

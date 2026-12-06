@@ -345,13 +345,6 @@ fn input_schema(allow_condition: bool) -> serde_json::Value {
         true => serde_json::json!(["add", "cancel", "replace"]),
         false => serde_json::json!(["add", "cancel"]),
     };
-    let stale_kinds = match allow_condition {
-        true => {
-            "time or laps after it, the next session starting, or while a condition's query \
-             returns a row"
-        }
-        false => "time or laps after it, or the next session starting",
-    };
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -361,21 +354,19 @@ fn input_schema(allow_condition: bool) -> serde_json::Value {
             },
             "id": {
                 "type": "string",
-                "description": "cancel, replace: the request's id, as the pending list gives it (\"#3\")."
+                "description": "cancel/replace: pending id (\"#3\")."
             },
             "instruction": {
                 "type": "string",
-                "description": "add, replace: short self-contained note of what to check or say when it fires, with session context only if it matters."
+                "description": "add/replace: short self-contained check/say note."
             },
             "trigger": trigger_schema(
                 &format!(
-                    "add, replace: when it fires. time and laps count from now (and, when it \
-                     repeats, from its last firing); session fires when the next session \
-                     starts{}.",
+                    "add/replace: when it fires (relative). kind=time: seconds>0 (>={MIN_REPEAT_S} \
+                     if repeating); laps: count>=1; session: optional session_type{}.",
                     condition(
-                        "; condition fires when its query starts returning a row (one already \
-                         true isn't added if it's answered once, and otherwise waits until it \
-                         turns false and true again)"
+                        "; condition: SELECT/WITH query returning a row when true (already-true \
+                         once isn't added; repeating waits for false->true)"
                     )
                 ),
                 allow_condition
@@ -383,17 +374,15 @@ fn input_schema(allow_condition: bool) -> serde_json::Value {
             "repeat": {
                 "type": "string",
                 "enum": ["once", "every"],
-                "description": "add, replace: answered once (the default), or every time it fires. Needed with `until`."
+                "description": "add/replace: once (default) or every firing; required with until."
             },
             "until": trigger_schema(
-                "add, replace: when the request stops (repeating or one-shot expiry), counted \
-                 from when it was made. A firing on the same check still counts.",
+                "add/replace: stop/expiry from creation (same trigger shape).",
                 allow_condition
             ),
             "stale_after": trigger_schema(
                 &format!(
-                    "add, replace: when an answer stops being worth saying, counted from its \
-                     firing: {stale_kinds}. Without it, {}.",
+                    "add/replace: expiry after firing (same trigger shape; default {}).",
                     describe_stale(&DEFAULT_STALE)
                 ),
                 allow_condition
@@ -410,26 +399,16 @@ fn trigger_schema(description: &str, allow_condition: bool) -> serde_json::Value
             "type": "string",
             "enum": ["time", "laps", "session"]
         },
-        "seconds": {
-            "type": "number",
-            "description": format!("time: seconds of game clock, more than 0; at least {MIN_REPEAT_S} for the trigger of a request that repeats.")
-        },
-        "count": {
-            "type": "integer",
-            "description": "laps: laps the pilot completes, 1 or more."
-        },
+        "seconds": {"type": "number"},
+        "count": {"type": "integer"},
         "session_type": {
             "type": "string",
-            "enum": SESSION_TYPES,
-            "description": "session: only a session of this type, as race_state.session_type gives it. Any session if left out."
+            "enum": SESSION_TYPES
         }
     });
     if allow_condition {
         properties["kind"]["enum"] = serde_json::json!(["time", "laps", "session", "condition"]);
-        properties["query"] = serde_json::json!({
-            "type": "string",
-            "description": "condition: one SELECT or WITH statement over the tables `sql` reads, true when it returns a row."
-        });
+        properties["query"] = serde_json::json!({"type": "string"});
     }
     serde_json::json!({
         "type": "object",
