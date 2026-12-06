@@ -137,17 +137,48 @@ pub struct Entitlement {
     pub estimated_hours_left: Option<f64>,
     /// The race analyst's access and allowance, from websites that offer it. One that can't be
     /// read is none (no access), and leaves the rest readable.
-    #[serde(default, deserialize_with = "analyst_or_none")]
+    #[serde(default, deserialize_with = "or_none")]
     pub analyst: Option<AnalystEntitlement>,
+    /// The week's share of the allowance for deep analysis (the answer path's Hard), from
+    /// websites with plans that cap it. Without it (or one that can't be read), it's uncapped or
+    /// not offered: the rest of the allowance says.
+    #[serde(default, deserialize_with = "or_none")]
+    pub hard: Option<HardAllowance>,
 }
 
-/// The analyst's entitlement, or none if it can't be read.
-fn analyst_or_none<'de, D>(deserializer: D) -> Result<Option<AnalystEntitlement>, D::Error>
+/// A field's value, or none if it can't be read.
+fn or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
+}
+
+/// How much of the week's deep analysis (the answer path's Hard) is used, in the website's own
+/// units. Once it's used up, questions that need it end at `hard_limit`, and the rest are still
+/// answered.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardAllowance {
+    pub used: f64,
+    pub budget: f64,
+    /// Used up, as the website says, whatever `used` and `budget` say
+    #[serde(default)]
+    pub exhausted: bool,
+}
+
+impl HardAllowance {
+    /// Whether no more is left this week.
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted || (self.budget > 0.0 && self.used >= self.budget)
+    }
+
+    /// Whether at least 80% of it is used.
+    pub fn is_low(&self) -> bool {
+        self.budget > 0.0 && self.used >= 0.8 * self.budget
+    }
 }
 
 /// Whether an account may use the race analyst (`/v1/analyst`), and its own weekly allowance,
@@ -1742,6 +1773,33 @@ pub(crate) mod tests {
             assert_eq!(entitlement.status, "active");
             assert_eq!(entitlement.estimated_hours_left, Some(3.5));
         }
+    }
+
+    /// The deep-analysis share: none from older websites, as `null`, or when it can't be read,
+    /// which leaves the rest readable
+    #[test]
+    fn hard_allowance_is_optional_and_never_breaks_the_rest() {
+        for hard in ["", r#","hard":null"#, r#","hard":"yes""#, r#","hard":{"used":1}"#] {
+            let entitlement: Entitlement = serde_json::from_str(&format!(
+                r#"{{"status":"active","estimatedHoursLeft":3.5{hard}}}"#
+            ))
+            .unwrap();
+            assert!(entitlement.hard.is_none(), "{hard}");
+            assert_eq!(entitlement.estimated_hours_left, Some(3.5));
+        }
+
+        let hard = |json: &str| {
+            let entitlement: Entitlement =
+                serde_json::from_str(&format!(r#"{{"status":"active","hard":{json}}}"#)).unwrap();
+            let hard = entitlement.hard.unwrap();
+            (hard.is_low(), hard.is_exhausted())
+        };
+        assert_eq!(hard(r#"{"used":79,"budget":100}"#), (false, false));
+        assert_eq!(hard(r#"{"used":80,"budget":100}"#), (true, false));
+        assert_eq!(hard(r#"{"used":100.0,"budget":100}"#), (true, true));
+        assert_eq!(hard(r#"{"used":0,"budget":100,"exhausted":true}"#), (false, true));
+        // A plan without it
+        assert_eq!(hard(r#"{"used":0,"budget":0}"#), (false, false));
     }
 
     #[tokio::test]

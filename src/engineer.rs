@@ -2483,7 +2483,11 @@ impl Engineer {
                 detail = format!("{detail} | {}", t!("engineer.detail_full"));
                 true
             }
-            StopReason::EndTurn | StopReason::StopSequence | StopReason::Refusal => false,
+            StopReason::EndTurn
+            | StopReason::StopSequence
+            | StopReason::Refusal
+            | StopReason::PlanLimit
+            | StopReason::HardLimit => false,
         };
         self.notice(t!("engineer.scheduled", what = what));
         self.reply(reply.text.clone(), Some(detail));
@@ -2700,8 +2704,13 @@ impl Engineer {
                 }
                 shown
             }
-            // Its speech may still fail after this, sounding the tone: it's the one tone then
-            StopReason::EndTurn | StopReason::StopSequence => {
+            // Its speech may still fail after this, sounding the tone: it's the one tone then. Bono
+            // Cloud's limits end with the radio line saying why there's no answer: that's its
+            // answer
+            StopReason::EndTurn
+            | StopReason::StopSequence
+            | StopReason::PlanLimit
+            | StopReason::HardLimit => {
                 // Nothing answered: the model wrote nothing, or nothing after its last query (what
                 // came before acknowledged)
                 let answered = !reply.text.trim().is_empty() && !acknowledgement.unanswered();
@@ -4695,6 +4704,9 @@ mod tests {
             (StopReason::EndTurn, "Copio.\n\nBien.", queried(silent(), "Bien."), false),
             (StopReason::EndTurn, "Complete answer", silent(), false),
             (StopReason::StopSequence, "Complete answer", silent(), false),
+            // Bono Cloud's limits answer with the radio line saying why
+            (StopReason::PlanLimit, t!("radio.plan_limit": "en"), silent(), false),
+            (StopReason::HardLimit, t!("radio.hard_limit": "en"), silent(), false),
         ] {
             engineer.stop();
             let (_, receiver) = mpsc::unbounded_channel();
@@ -9125,6 +9137,67 @@ mod tests {
             scripted.finish(Act::Reply);
             assert!(!scripted.message("Box this lap.").contains(&note));
             scripted.finish(Act::Reply);
+        }
+    }
+
+    /// A turn Bono Cloud ends at its plan or weekly limit is answered with the radio line saying
+    /// why: shown, heard and kept in the transcript, its changes kept, and the questions it
+    /// missed asked next, as any answer's. It's never asked again
+    #[test]
+    fn v2_plan_and_hard_limits_answer_with_their_radio_line() {
+        for (stop, decline) in [
+            (StopReason::PlanLimit, t!("radio.plan_limit": "en")),
+            (StopReason::HardLimit, t!("radio.hard_limit": "en")),
+        ] {
+            let mut scripted = Scripted::cloud();
+            scripted.message("Fuel every lap, and where am I losing time?");
+            scripted.acts.send(Act::Meta(Route::Easy, false, None)).unwrap();
+            scripted.schedule(fuel_every_lap()).unwrap();
+            scripted.ask("And the gap behind?");
+            scripted.acts.send(Act::Write(decline)).unwrap();
+            scripted.acts.send(Act::End(stop, decline)).unwrap();
+            scripted.until("asked again", |s| s.questions().len() == 2);
+            assert_eq!(scripted.pending(), [RequestId(1)], "{stop:?}");
+            let entry = (scripted.engineer.chat.iter())
+                .find(|e| e.speaker == Speaker::Engineer)
+                .unwrap();
+            assert_eq!(entry.text, decline, "{stop:?}");
+            assert_eq!(
+                said(&scripted),
+                ["Fuel every lap, and where am I losing time?", decline],
+                "{stop:?}"
+            );
+            assert!(!scripted.engineer.new_session, "{stop:?}");
+            assert_eq!(untimed(&scripted.requests()[1].question), "And the gap behind?");
+            scripted.finish(Act::Reply);
+            assert_eq!(scripted.questions().len(), 2, "{stop:?}");
+        }
+    }
+
+    /// A scheduled turn Bono Cloud ends at a limit is answered with the radio line, not tried
+    /// again
+    #[test]
+    fn v2_scheduled_turn_at_a_limit_is_answered_with_its_radio_line() {
+        for (stop, decline) in [
+            (StopReason::PlanLimit, t!("radio.plan_limit": "en")),
+            (StopReason::HardLimit, t!("radio.hard_limit": "en")),
+        ] {
+            let mut scripted = Scripted::build(VOICES, true, true);
+            let turns = scripted.scheduled_running();
+            scripted.finish_scheduled(Act::End(stop, decline));
+            let ready = scripted.answers_waiting();
+            assert_eq!(ready.len(), 1, "{stop:?}");
+            assert_eq!(ready[0].0.text, decline);
+            // Not followed by the incomplete tone
+            assert!(!ready[0].1, "{stop:?}");
+            let fired = t!("engineer.scheduled", what = marker_fired());
+            assert!(scripted.noticed(&fired), "{stop:?}");
+            // Never asked again
+            scripted.wait(schedule::RETRY_AFTER * 2);
+            for _ in 0..10 {
+                scripted.frame();
+            }
+            assert_eq!(scripted.questions().len(), turns + 1, "{stop:?}");
         }
     }
 

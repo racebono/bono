@@ -733,7 +733,7 @@ impl ProviderTopbar {
     }
 
     /// What's left of the account's allowance (this week's, or the trial's), warning when it
-    /// runs low.
+    /// runs low; and, only once it runs low, of the week's deep analysis.
     fn show_allowance(&mut self, rt: &Handle, ui: &mut egui::Ui) {
         let Some(entitlement) = self.allowance(rt) else {
             return;
@@ -751,14 +751,14 @@ impl ProviderTopbar {
             self.allowance = None;
             return;
         }
-        let Some((text, warning)) = allowance_text(entitlement) else {
-            return;
-        };
-        if warning {
-            let warn = ui.visuals().warn_fg_color;
-            ui.colored_label(warn, format!("{} {text}", egui_phosphor::bold::WARNING));
-        } else {
-            ui.weak(text);
+        let lines = [allowance_text(entitlement), hard_text(entitlement)];
+        for (text, warning) in lines.into_iter().flatten() {
+            if warning {
+                let warn = ui.visuals().warn_fg_color;
+                ui.colored_label(warn, format!("{} {text}", egui_phosphor::bold::WARNING));
+            } else {
+                ui.weak(text);
+            }
         }
     }
 
@@ -852,6 +852,17 @@ fn allowance_text(entitlement: &Entitlement) -> Option<(String, bool)> {
         )
     };
     Some((text, low))
+}
+
+/// What's said of the week's deep analysis, and whether it's a warning: nothing until 80% of it
+/// is used, a warning once it's used up.
+fn hard_text(entitlement: &Entitlement) -> Option<(String, bool)> {
+    let hard = entitlement.hard.as_ref()?;
+    if hard.is_exhausted() {
+        return Some((t!("provider.bono_cloud_hard_exhausted").into(), true));
+    }
+    hard.is_low()
+        .then(|| (t!("provider.bono_cloud_hard_low").into(), false))
 }
 
 /// How long until `at` (RFC 3339), roughly, as the pilot reads it.
@@ -1115,5 +1126,22 @@ mod tests {
         let left = |hours| t!("provider.bono_cloud_trial_hours_left", hours = hours);
         assert_eq!(trial(2.0), Some((left("2.0"), false)));
         assert_eq!(trial(0.0), Some((left("0.0"), true)));
+    }
+
+    #[test]
+    fn deep_analysis_is_shown_only_from_80_percent_used() {
+        let hard = |hard: serde_json::Value| {
+            hard_text(&serde_json::from_value(json!({"status": "active", "hard": hard})).unwrap())
+        };
+        let low = Some((t!("provider.bono_cloud_hard_low").to_owned(), false));
+        let used_up = Some((t!("provider.bono_cloud_hard_exhausted").to_owned(), true));
+        // From older websites, or uncapped
+        let older: Entitlement = serde_json::from_value(json!({"status": "active"})).unwrap();
+        assert_eq!(hard_text(&older), None);
+        assert_eq!(hard(json!(null)), None);
+        assert_eq!(hard(json!({"used": 79, "budget": 100})), None);
+        assert_eq!(hard(json!({"used": 80, "budget": 100})), low);
+        assert_eq!(hard(json!({"used": 100, "budget": 100})), used_up);
+        assert_eq!(hard(json!({"used": 10, "budget": 100, "exhausted": true})), used_up);
     }
 }
