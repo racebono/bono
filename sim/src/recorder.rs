@@ -21,7 +21,7 @@ use crate::{
     sys::{bono_forecast_point, bono_session_info, bono_standing, bono_telemetry},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -39,10 +39,26 @@ pub const SETTINGS: &str = "settings.json";
 /// Opponents are recorded at every Nth update of each car (the player's car at every update), to keep
 /// the database small. The app writes the pilot's choice to settings.json.
 pub const DEFAULT_OPPONENT_FREQUENCY: u32 = 5;
+/// How often opponents' wheels are recorded, in Hz of session time, with the same aim: four rows an
+/// update, of figures that mostly change slowly (the player's wheels at every update). Set in
+/// settings.json too.
+pub const DEFAULT_OPPONENT_WHEEL_HZ: f64 = 0.25;
+pub const MIN_OPPONENT_WHEEL_HZ: f64 = 0.2;
+pub const MAX_OPPONENT_WHEEL_HZ: f64 = 0.5;
 
 /// Drops updates rather than growing without limit if the writer ever falls behind.
 const MAX_QUEUED_TELEMETRY: usize = 50_000;
 const MAX_QUEUED_SCORING: usize = 100;
+/// The writer takes what's queued at most this often, so updates arriving close together share a
+/// transaction: each commit rewrites the tables' last, part-filled pages into the WAL, however few
+/// rows it adds. Short next to the spotter's poll (33 ms by default) and the calls it makes from
+/// the rows, which wait this much longer at most. Not when stopping or clearing.
+const BATCH_EVERY: Duration = Duration::from_millis(50);
+/// The most telemetry updates in a transaction. A backlog (the disk stalled) is written this many
+/// at a time, about 1.2 MB with their wheels: well within SQLite's default 2 MB page cache and its
+/// checkpoint every 4 MB of WAL, which a single transaction of the whole backlog would hold up.
+/// About 2 s of a full LMU grid, so updates never reach it otherwise.
+const MAX_BATCH_TELEMETRY: usize = 1_000;
 /// How often the web source is read.
 const WEB_CHECK: Duration = Duration::from_secs(30);
 /// How often the writer looks for a new settings.json.
@@ -190,12 +206,15 @@ impl Recorder {
             queue: Mutex::new(queue),
             wake: Condvar::new(),
             opponent_frequency: AtomicU32::new(settings.opponent_frequency),
+            opponent_wheel_rate: AtomicU64::new(settings.opponent_wheel_rate.to_bits()),
             player_id: AtomicI64::new(-1),
             session_time: AtomicU64::new(session_time.to_bits()),
             session: Mutex::new((None, None)),
             failed: AtomicBool::new(false),
             reset_pending: AtomicBool::new(left_over),
             stop: AtomicBool::new(false),
+            #[cfg(test)]
+            transactions: Default::default(),
         });
 
         let thread = std::thread::Builder::new()
@@ -324,7 +343,7 @@ impl Recorder {
             return;
         }
         let epoch = queue.epoch;
-        queue.telemetry.push((epoch, telemetry));
+        queue.telemetry.push_back((epoch, telemetry));
         drop(queue);
         drop(tracking);
         self.shared.wake.notify_one();
@@ -560,6 +579,8 @@ struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
     opponent_frequency: AtomicU32,
+    /// In Hz (an `f64`)
+    opponent_wheel_rate: AtomicU64,
     /// -1 before the first scoring update with the player's car
     player_id: AtomicI64,
     /// The session time of the last scoring update (an `f64`), for when the web source was read
@@ -572,6 +593,9 @@ struct Shared {
     /// still holds. A wake-up sent just before the writer waits is missed: it stops at its next
     /// look at settings.json instead
     stop: AtomicBool,
+    /// Write transactions committed, for tests of the batching
+    #[cfg(test)]
+    transactions: std::sync::atomic::AtomicUsize,
 }
 
 /// What's waiting to be written, each update with the epoch it was queued in.
@@ -581,7 +605,8 @@ struct Queue {
     epoch: i64,
     /// Epochs started since the last write, and why
     boundaries: Vec<(i64, EpochReason)>,
-    telemetry: Vec<(i64, bono_telemetry)>,
+    /// Taken from the front: a backlog a batch at a time
+    telemetry: VecDeque<(i64, bono_telemetry)>,
     scoring: Vec<(i64, bono_session_info, Vec<bono_standing>)>,
     /// The player's setup, the latest pushed: its epoch, and how much telemetry was waiting before it
     setup: Option<(i64, Setup, Pushed, usize)>,
@@ -723,6 +748,7 @@ impl Tracking {
 /// What the app asks of the recorder, in settings.json.
 struct Settings {
     opponent_frequency: u32,
+    opponent_wheel_rate: f64,
     /// The app adds one to this to have the recorded data cleared. `None` if the file can't be read
     clear: Option<i64>,
 }
@@ -738,6 +764,13 @@ impl Settings {
         Self {
             opponent_frequency: field("opponent_frequency")
                 .map_or(DEFAULT_OPPONENT_FREQUENCY, |n| n.clamp(1, 1000) as u32),
+            // A JSON number is always finite
+            opponent_wheel_rate: json
+                .as_ref()
+                .and_then(|json| json.get("opponent_wheel_rate")?.as_f64())
+                .map_or(DEFAULT_OPPONENT_WHEEL_HZ, |hz| {
+                    hz.clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
+                }),
             clear: json.as_ref().map(|_| field("clear").unwrap_or(0)),
         }
     }
@@ -776,8 +809,9 @@ impl Writer {
         let mut setup_writer = SetupWriter::new(&conn)?;
         let mut event_writer = EventWriter::new(&conn)?;
         let mut next_web_read = Instant::now();
+        let mut next_batch = Instant::now();
 
-        let mut telemetry = Vec::new();
+        let mut telemetry = VecDeque::new();
         let mut scoring = Vec::new();
         let mut boundaries = Vec::new();
         // The epoch the rows are being written in, whose row is written: `None` until the first
@@ -789,26 +823,62 @@ impl Writer {
             let (mut clear, mut setup, event) = {
                 let queue = lock(&shared.queue);
                 // Wakes now and then even with nothing to write, to look at settings.json
-                let (mut queue, _) = shared
+                let (queue, _) = shared
                     .wake
                     .wait_timeout_while(queue, SETTINGS_CHECK, |queue| {
                         !shared.stop.load(Ordering::Relaxed) && !queue.clear && queue.is_empty()
                     })
+                    .unwrap_or_else(PoisonError::into_inner);
+                // What comes soon after the last batch waits to go with it (see `BATCH_EVERY`),
+                // unless it's to be cleared, written before stopping, or a full batch already
+                let (mut queue, _) = shared
+                    .wake
+                    .wait_timeout_while(
+                        queue,
+                        next_batch.saturating_duration_since(Instant::now()),
+                        |queue| {
+                            !shared.stop.load(Ordering::Relaxed)
+                                && !queue.clear
+                                && queue.telemetry.len() < MAX_BATCH_TELEMETRY
+                        },
+                    )
                     .unwrap_or_else(PoisonError::into_inner);
 
                 // Stopped, and nothing left to write
                 if shared.stop.load(Ordering::Relaxed) && queue.is_empty() {
                     return Ok(());
                 }
+                next_batch = Instant::now() + BATCH_EVERY;
 
-                std::mem::swap(&mut telemetry, &mut queue.telemetry);
-                std::mem::swap(&mut scoring, &mut queue.scoring);
-                std::mem::swap(&mut boundaries, &mut queue.boundaries);
-                (
-                    std::mem::take(&mut queue.clear),
-                    queue.setup.take(),
-                    queue.event.take(),
-                )
+                let setup = if queue.telemetry.len() > MAX_BATCH_TELEMETRY {
+                    // A backlog: its first updates, and what's of their epochs. What's of a later
+                    // one waits with the rest of the updates, which an epoch begun now would have
+                    // skipped as queued before it
+                    telemetry.extend(queue.telemetry.drain(..MAX_BATCH_TELEMETRY));
+                    let last = telemetry.back().map_or(i64::MIN, |(epoch, _)| *epoch);
+                    scoring.extend(queue.scoring.extract_if(.., |(epoch, ..)| *epoch <= last));
+                    boundaries.extend(queue.boundaries.extract_if(.., |(epoch, _)| *epoch <= last));
+                    // The setup once the updates queued before it are taken, counted from the rest
+                    match queue.setup.take() {
+                        Some(setup @ (epoch, .., after))
+                            if after <= MAX_BATCH_TELEMETRY && epoch <= last =>
+                        {
+                            Some(setup)
+                        }
+                        Some((epoch, setup, pushed, after)) => {
+                            let after = after.saturating_sub(MAX_BATCH_TELEMETRY);
+                            queue.setup = Some((epoch, setup, pushed, after));
+                            None
+                        }
+                        None => None,
+                    }
+                } else {
+                    std::mem::swap(&mut telemetry, &mut queue.telemetry);
+                    std::mem::swap(&mut scoring, &mut queue.scoring);
+                    std::mem::swap(&mut boundaries, &mut queue.boundaries);
+                    queue.setup.take()
+                };
+                (std::mem::take(&mut queue.clear), setup, queue.event.take())
             };
 
             // Another event: the setup is the new one's, when it comes
@@ -834,11 +904,12 @@ impl Writer {
                 queue.clear = false;
                 queue.epoch = next_epoch(queue.epoch);
                 boundaries.push((queue.epoch, EpochReason::Cleared));
+                // The newest setup, one left waiting behind a backlog too
+                if let Some((_, setup, pushed, _)) = queue.setup.take() {
+                    last_setup = Some((setup, pushed));
+                }
                 // The car's setup is still the car's: written again, in the epoch after the clear
-                setup = setup
-                    .map(|(_, setup, pushed, _)| (setup, pushed))
-                    .or_else(|| last_setup.clone())
-                    .map(|(setup, pushed)| (queue.epoch, setup, pushed, 0));
+                setup = (last_setup.clone()).map(|(setup, pushed)| (queue.epoch, setup, pushed, 0));
                 clear = true;
             }
 
@@ -872,6 +943,8 @@ impl Writer {
                 // epoch, each starting before its rows
                 let result = (|| {
                     let tx = conn.unchecked_transaction()?;
+                    telemetry_writer.opponent_wheel_rate =
+                        f64::from_bits(shared.opponent_wheel_rate.load(Ordering::Relaxed));
                     let mut epochs = boundaries
                         .iter()
                         .map(|(epoch, _)| *epoch)
@@ -931,7 +1004,10 @@ impl Writer {
                         let player_row = telemetry_writer.last_player_row();
                         write_setup(&tx, &mut setup_writer, player_row, setup, pushed)?;
                     }
-                    tx.commit()
+                    tx.commit()?;
+                    #[cfg(test)]
+                    shared.transactions.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
                 })();
                 if let Err(e) = result {
                     // The epochs it started are still to start, by a restarted writer: their
@@ -992,6 +1068,9 @@ impl Writer {
         shared
             .opponent_frequency
             .store(settings.opponent_frequency, Ordering::Relaxed);
+        shared
+            .opponent_wheel_rate
+            .store(settings.opponent_wheel_rate.to_bits(), Ordering::Relaxed);
         // Unreadable, it says nothing about clears: read again at the next look
         let Some(clear) = settings.clear else {
             return false;
@@ -2094,6 +2173,45 @@ mod tests {
         assert_eq!(rows_in(dir.path(), "standings"), 1);
     }
 
+    #[test]
+    fn opponent_wheel_rate_follows_the_settings_within_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join(SETTINGS);
+        let read = |contents: &str| {
+            fs::write(&settings, contents).unwrap();
+            Settings::read(&settings).opponent_wheel_rate
+        };
+        assert_eq!(read(r#"{"opponent_wheel_rate": 0.35}"#), 0.35);
+        assert_eq!(read(r#"{"opponent_wheel_rate": 0.01}"#), 0.2);
+        assert_eq!(read(r#"{"opponent_wheel_rate": 100}"#), 0.5);
+        for invalid in ["{}", r#"{"opponent_wheel_rate": "0.4"}"#, "{"] {
+            assert_eq!(read(invalid), DEFAULT_OPPONENT_WHEEL_HZ, "{invalid}");
+        }
+
+        // Picked up while recording, and applied to what's written after
+        fs::remove_file(&settings).unwrap();
+        let recorder = Recorder::new(dir.path(), None).unwrap();
+        fs::write(&settings, r#"{"opponent_wheel_rate": 3}"#).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while f64::from_bits(recorder.shared.opponent_wheel_rate.load(Ordering::Relaxed)) != 0.5 {
+            assert!(Instant::now() < deadline, "settings never looked at");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Car 2 is an opponent: 2 s apart at 0.5 Hz, where the default would be 4 s
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        for time in [10.0, 12.0] {
+            assert!(recorder.wants_telemetry(2, time, 0.0));
+            recorder.push_telemetry(&telemetry(2, time));
+            // Past the opponents not kept
+            for _ in 1..DEFAULT_OPPONENT_FREQUENCY {
+                recorder.wants_telemetry(2, time, 0.0);
+            }
+        }
+        drop(recorder);
+        assert_eq!(rows_in(dir.path(), "telemetry"), 2);
+        assert_eq!(rows_in(dir.path(), "telemetry_wheel"), 8);
+    }
+
     /// A restart with settings.json unreadable, missing or without a count isn't a clear request,
     /// nor is finding the same count again after.
     #[test]
@@ -2187,6 +2305,168 @@ mod tests {
         drop(recorder);
 
         assert_eq!(rows_in(dir.path(), "event_session"), 1);
+    }
+
+    /// Updates close together share a transaction: at most one every `BATCH_EVERY`, where each
+    /// would otherwise have had its own. Stopping doesn't wait for the next one.
+    #[test]
+    fn updates_close_together_share_a_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let shared = recorder.shared.clone();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        written(&recorder);
+
+        let start = Instant::now();
+        for i in 0..20 {
+            record(&recorder, &telemetry(1, 10.0 + f64::from(i) * 0.01));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        written(&recorder);
+        // Pushed just before stopping, while the writer waits for the next batch
+        for i in 20..25 {
+            record(&recorder, &telemetry(1, 10.0 + f64::from(i) * 0.01));
+        }
+        drop(recorder);
+        let elapsed = start.elapsed();
+
+        // Besides the scoring's: one per `BATCH_EVERY` since, and the one stopping cut short
+        let transactions = shared.transactions.load(Ordering::Relaxed) - 1;
+        let most = elapsed.as_millis() / BATCH_EVERY.as_millis() + 2;
+        assert!(
+            (transactions as u128) <= most && transactions < 20,
+            "{transactions} transactions in {elapsed:?}"
+        );
+        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        assert_eq!(telemetry_rows(&conn).len(), 25);
+    }
+
+    /// A recorder whose writer, after its first write, waits in its web read until `go` is sent:
+    /// what's pushed meanwhile queues up, as behind a stalled disk. The player drives car 1.
+    fn held(dir: &Path) -> (Recorder, std::sync::mpsc::Sender<()>) {
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let web: WebSource = Box::new(move |_| {
+            let _ = asked_tx.send(());
+            let _ = wait.recv();
+            WebRead {
+                forecast: None,
+                event: None,
+            }
+        });
+        let recorder = Recorder::new(dir, Some(web)).unwrap();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        (recorder, go)
+    }
+
+    /// (epoch, session_time) of every telemetry row, in order.
+    fn telemetry_times(conn: &rusqlite::Connection) -> Vec<(i64, f64)> {
+        conn.prepare("SELECT epoch, session_time FROM telemetry ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A backlog is written `MAX_BATCH_TELEMETRY` updates at a time, every one of them, each epoch's
+    /// in order, with the setup after the updates queued before it.
+    #[test]
+    fn a_backlog_is_written_in_bounded_transactions_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recorder, go) = held(dir.path());
+        let shared = recorder.shared.clone();
+        let held_at = shared.transactions.load(Ordering::Relaxed);
+
+        let first = recorder.epoch();
+        let mut expected = Vec::new();
+        for i in 0..1_500 {
+            let time = 10.0 + f64::from(i) * 0.001;
+            // In the second transaction, past the first's updates
+            if i == 1_200 {
+                recorder.push_setup(wing("P5"));
+            }
+            record(&recorder, &telemetry(1, time));
+            expected.push((first, time));
+        }
+        // Across the second transaction's updates
+        recorder.begin_epoch(EpochReason::Session);
+        let second = recorder.epoch();
+        recorder.push_scoring(session("Spa", "race", 20.0), vec![standing(1, true, 0.0)]);
+        for i in 0..1_000 {
+            let time = 20.0 + f64::from(i) * 0.001;
+            record(&recorder, &telemetry(1, time));
+            expected.push((second, time));
+        }
+        go.send(()).unwrap();
+        drop(recorder);
+
+        assert_eq!(shared.transactions.load(Ordering::Relaxed) - held_at, 3);
+        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        assert_eq!(reasons(&conn), ["start", "session"]);
+        assert_eq!(telemetry_times(&conn), expected);
+        let epoch = sql::active_epoch(&conn).unwrap();
+        assert_eq!((epoch.id, epoch.telemetry_from), (Some(second), 1_501));
+        let sessions = conn
+            .prepare("SELECT epoch, session_time FROM session ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(i64, f64)>>>()
+            .unwrap();
+        assert_eq!(sessions, [(first, 10.0), (second, 20.0)]);
+        let set: (i64, i64) = conn
+            .query_row(
+                "SELECT telemetry_id, player_telemetry_id FROM setup_set",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(set, (1_200, 1_200));
+    }
+
+    /// A backlog cut where an epoch starts: the epoch, its scoring and the setup pushed in it wait
+    /// for its updates, rather than beginning it ahead of them.
+    #[test]
+    fn a_backlog_cut_where_an_epoch_starts_begins_it_with_its_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recorder, go) = held(dir.path());
+        let first = recorder.epoch();
+        let mut expected = Vec::new();
+        for i in 0..MAX_BATCH_TELEMETRY {
+            let time = 10.0 + i as f64 * 0.001;
+            record(&recorder, &telemetry(1, time));
+            expected.push((first, time));
+        }
+        recorder.begin_epoch(EpochReason::Session);
+        let second = recorder.epoch();
+        recorder.push_scoring(session("Spa", "race", 20.0), vec![standing(1, true, 0.0)]);
+        recorder.push_setup(wing("P5"));
+        for i in 0..200 {
+            let time = 20.0 + f64::from(i) * 0.001;
+            record(&recorder, &telemetry(1, time));
+            expected.push((second, time));
+        }
+        go.send(()).unwrap();
+        drop(recorder);
+
+        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        assert_eq!(reasons(&conn), ["start", "session"]);
+        assert_eq!(telemetry_times(&conn), expected);
+        let epoch = sql::active_epoch(&conn).unwrap();
+        assert_eq!(
+            (epoch.id, epoch.telemetry_from, epoch.session_from),
+            (Some(second), 1_001, 2)
+        );
+        let set: (i64, i64, f64) = conn
+            .query_row(
+                "SELECT telemetry_id, player_telemetry_id, session_time FROM setup_set",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(set, (1_000, 1_000, 20.0));
     }
 
     #[test]

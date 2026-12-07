@@ -52,8 +52,9 @@ const CONDITION_BUDGET: Duration = Duration::from_millis(300);
 const RETRY_OPEN: Duration = Duration::from_secs(1);
 /// How often the track description is looked at again
 const LAYOUT_CHECK: Duration = Duration::from_secs(2);
-/// The most rows of a table read at a time: a query waits for no more than this
-const CHUNK: i64 = 50_000;
+/// The most rows of a table read at a time: a query waits for no more than this, and the read
+/// snapshot on the recording is released between chunks so WAL checkpoints aren't held up
+const CHUNK: i64 = 5_000;
 /// How long a query waits for the tables to catch up with the recording. Past it, it's answered
 /// with what's there and `race_state.derived_catching_up` says so
 const CATCH_UP: Duration = Duration::from_secs(3);
@@ -2438,9 +2439,10 @@ impl LapBuild {
     ) -> rusqlite::Result<Lap> {
         let state = car_state(conn, vehicle, self.last_id)?;
         let impact = state.as_ref().and_then(|state| state.f("last_impact_time"));
-        let wear = |id: i64| -> rusqlite::Result<[Option<f64>; 4]> {
+        let wear = |id: i64, first: bool| -> rusqlite::Result<[Option<f64>; 4]> {
             let mut wear = [None; 4];
-            for (wheel, r) in wheels_at(conn, id)? {
+            for (wheel, r) in wheels_in_range(conn, vehicle, id, self.first_id, self.last_id, first)?
+            {
                 if let Some(w) = wear.get_mut(wheel) {
                     // A last reading (see the header's tire_reading_time) isn't the lap's wear
                     *w = r.f("tire_wear").filter(|_| r.f("tire_reading_time").is_none());
@@ -2523,8 +2525,8 @@ impl LapBuild {
             energy_used,
             gap_ahead_end: self.gap_ahead_end,
             gap_behind_end: self.gap_behind_end,
-            wear_start: wear(self.first_id)?,
-            wear_end: wear(self.last_id)?,
+            wear_start: wear(self.first_id, true)?,
+            wear_end: wear(self.last_id, false)?,
         })
     }
 }
@@ -7538,6 +7540,37 @@ fn write_sectors(ctx: &Ctx, sc: &Scoring, vehicle: i64) -> rusqlite::Result<()> 
     Ok(())
 }
 
+/// A car's wheels at `id`, or if none were recorded on that row (opponents' wheels are throttled),
+/// its nearest wheel row within `from..=to` (`first`: earliest in the range, else latest).
+fn wheels_in_range(
+    conn: &Connection,
+    vehicle: i64,
+    id: i64,
+    from: i64,
+    to: i64,
+    first: bool,
+) -> rusqlite::Result<BTreeMap<usize, Row>> {
+    let direct = wheels_at(conn, id)?;
+    if !direct.is_empty() || from > to {
+        return Ok(direct);
+    }
+    let order = if first { "ASC" } else { "DESC" };
+    let Some(wheel_id) = scalar::<i64>(
+        conn,
+        &format!(
+            "SELECT t.id FROM telemetry t \
+             WHERE t.vehicle_id = ?1 AND t.id BETWEEN ?2 AND ?3 \
+               AND EXISTS (SELECT 1 FROM telemetry_wheel w WHERE w.telemetry_id = t.id) \
+             ORDER BY t.id {order} LIMIT 1"
+        ),
+        params![vehicle, from, to],
+    )?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    wheels_at(conn, wheel_id)
+}
+
 fn write_wheels(
     ctx: &Ctx,
     vehicle: i64,
@@ -7560,7 +7593,14 @@ fn write_wheels(
         .filter(|lap| lap.complete && Lap::has_wear(&lap.wear_end))
         .count();
     let n = done as f64 + frac;
-    for (wheel, r) in wheels_at(ctx.conn, id)? {
+    // Allow falling back into the previous lap when a throttled rival just crossed the line
+    let from = laps
+        .iter()
+        .rev()
+        .nth(1)
+        .or(laps.last())
+        .map_or(ctx.epoch.telemetry_from, |lap| lap.first_id);
+    for (wheel, r) in wheels_in_range(ctx.conn, vehicle, id, from, id, false)? {
         let Some(name) = WHEELS.get(wheel) else {
             continue;
         };
@@ -18298,5 +18338,61 @@ mod tests {
         )
         .await;
         assert_eq!(counts[1..], [["1", "3"]]);
+    }
+
+    /// Throttled opponent wheels (absent on a lap's first/last row and on the latest telemetry row)
+    /// still populate both `lap_wheel_stats` wear bounds and `wheels_now`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn throttled_opponent_wheels_still_populate_lap_wear_and_wheels_now() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let rival: i64 = conn
+            .query_row(
+                "SELECT vehicle_id FROM telemetry WHERE is_player = 0 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // Keep only every 3rd telemetry row's wheels for the rival, and explicitly drop the
+        // first/last row of each lap plus the newest row overall.
+        conn.execute(
+            "DELETE FROM telemetry_wheel WHERE telemetry_id IN (
+                 SELECT id FROM telemetry WHERE vehicle_id = ?1 AND (
+                     id IN (SELECT MIN(id) FROM telemetry WHERE vehicle_id = ?1 GROUP BY lap)
+                     OR id IN (SELECT MAX(id) FROM telemetry WHERE vehicle_id = ?1 GROUP BY lap)
+                     OR id = (SELECT MAX(id) FROM telemetry WHERE vehicle_id = ?1)
+                     OR id % 3 != 0
+                 )
+             )",
+            [rival],
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let now_rows = query(
+            &engineer,
+            &format!(
+                "SELECT wheel_name, life_left_pct IS NOT NULL, stint_wear_pct_per_lap IS NOT NULL \
+                 FROM wheels_now WHERE vehicle_id = {rival} ORDER BY wheel"
+            ),
+        )
+        .await;
+        assert_eq!(now_rows.len(), 4, "{now_rows:?}");
+        for row in &now_rows {
+            assert_eq!(&row[1..], ["1", "1"], "{row:?}");
+        }
+        let lap_rows = query(
+            &engineer,
+            &format!(
+                "SELECT COUNT(*), COUNT(life_start_pct), COUNT(life_end_pct) \
+                 FROM lap_wheel_stats WHERE vehicle_id = {rival}"
+            ),
+        )
+        .await;
+        assert_eq!(lap_rows.len(), 1);
+        assert_ne!(lap_rows[0][0], "0");
+        assert_eq!(lap_rows[0][1], lap_rows[0][0], "{lap_rows:?}");
+        assert_eq!(lap_rows[0][2], lap_rows[0][0], "{lap_rows:?}");
     }
 }

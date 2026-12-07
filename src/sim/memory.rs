@@ -250,10 +250,12 @@ impl Recording {
     /// The recorder reads settings.json when it starts and whenever it changes.
     pub fn apply(&mut self, settings: &SimulatorSettings) {
         let frequency = settings.opponent_frequency.get();
+        let wheel_rate = settings.opponent_wheel_rate;
         self.update_settings(
             format!("passing the recording settings to {}'s recorder", self.name),
             move |json| {
                 json.insert("opponent_frequency".into(), frequency.into());
+                json.insert("opponent_wheel_rate".into(), wheel_rate.into());
             },
         );
     }
@@ -527,6 +529,7 @@ mod tests {
         sim.clear();
         sim.apply(&SimulatorSettings {
             opponent_frequency: NonZeroU32::new(7).unwrap(),
+            opponent_wheel_rate: 0.35,
             pit_requests: true,
         });
         sim.clear();
@@ -542,6 +545,7 @@ mod tests {
         assert_eq!(json["clear"], 5);
         assert_eq!(json["other"], true);
         assert_eq!(json["opponent_frequency"], 7);
+        assert_eq!(json["opponent_wheel_rate"], 0.35);
     }
 
     #[tokio::test]

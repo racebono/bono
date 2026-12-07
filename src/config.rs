@@ -5,6 +5,7 @@ use crate::{
     synthesizer::{Effects, Synthesizer, SynthesizerInner},
 };
 use bono_i18n::t;
+use bono_sim::recorder::{DEFAULT_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ, MIN_OPPONENT_WHEEL_HZ};
 use camino::{Utf8Path, Utf8PathBuf};
 use sdl3::audio::AudioDeviceID;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -313,6 +314,9 @@ settings! {
         /// The pilot's input language; automatic when `None` (fixed by a lone voice language).
         pub heard_language: Option<ArrayStr<2>> = None,
         pub opponent_frequency: NonZeroU32 = NonZeroU32::new(5).unwrap(),
+        /// How often other cars' tyres and brakes are recorded, in Hz: read with
+        /// `opponent_wheel_hz`
+        pub opponent_wheel_rate: f64 = DEFAULT_OPPONENT_WHEEL_HZ,
         /// Whether the engineer may request pit stops in LMU: Bono binds Pit Request to F11 when it
         /// has no key, and brings LMU to the front for a moment to press it
         pub pit_requests: bool = true,
@@ -338,6 +342,12 @@ settings! {
 }
 
 impl RawConfig {
+    /// `opponent_wheel_rate` within its range: the file may say anything.
+    pub fn opponent_wheel_hz(&self) -> f64 {
+        self.opponent_wheel_rate()
+            .clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
+    }
+
     /// A fixed reply language is usable only while its voice is installed.
     pub fn engineer_reply_language(&self) -> Option<ArrayStr<2>> {
         self.spoken_language()
@@ -1239,6 +1249,26 @@ mod tests {
                 })
         );
         assert_eq!(*config.master_volume(), 0.5);
+    }
+
+    #[test]
+    fn keeps_the_opponent_wheel_rate_in_range() {
+        let load = |json: &str| serde_json::from_str::<RawConfig>(json).unwrap();
+        // A config from before the setting
+        assert_eq!(load("{}").opponent_wheel_hz(), 0.25);
+        assert_eq!(
+            load(r#"{"opponent_wheel_rate": 0.01}"#).opponent_wheel_hz(),
+            0.2
+        );
+        assert_eq!(
+            load(r#"{"opponent_wheel_rate": 10}"#).opponent_wheel_hz(),
+            0.5
+        );
+
+        let mut config = load("{}");
+        config.opponent_wheel_rate.set(0.35);
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(load(&saved).opponent_wheel_hz(), 0.35);
     }
 
     #[test]

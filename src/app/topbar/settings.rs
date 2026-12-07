@@ -6,6 +6,7 @@ use crate::{
     task::LocalTask,
 };
 use bono_i18n::{locales, t};
+use bono_sim::recorder::{MAX_OPPONENT_WHEEL_HZ, MIN_OPPONENT_WHEEL_HZ};
 use egui::IntoAtoms;
 use std::num::NonZeroU32;
 use tokio::runtime::Handle;
@@ -107,6 +108,19 @@ impl SettingsTopbar {
                         *frequency = updates;
                     }
                     changed
+                })
+        });
+        config.maybe_update(|raw| {
+            raw.opponent_wheel_rate
+                .edit(raw.opponent_wheel_hz(), |rate| {
+                    ui.add(
+                        egui::Slider::new(rate, MIN_OPPONENT_WHEEL_HZ..=MAX_OPPONENT_WHEEL_HZ)
+                            .step_by(0.05)
+                            .suffix(" Hz")
+                            .text(t!("settings.opponent_wheels")),
+                    )
+                    .on_hover_text(t!("settings.opponent_wheels_hover"))
+                    .changed()
                 })
         });
 

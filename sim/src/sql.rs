@@ -12,6 +12,7 @@
 //! another's.
 
 use crate::{
+    recorder::DEFAULT_OPPONENT_WHEEL_HZ,
     setup::{Setting, Setup},
     sys::{
         bono_car_state, bono_event_rule, bono_event_session, bono_forecast_point,
@@ -339,6 +340,10 @@ pub struct TelemetryWriter<'conn> {
     insert_state: Statement<'conn>,
     /// Each car's last state written, and the session time it was last seen at.
     last_states: HashMap<i64, (bono_car_state, f64)>,
+    /// The session time each car's wheels were last written at.
+    last_wheel_times: HashMap<i64, f64>,
+    /// How often opponents' wheels are written, in Hz
+    pub opponent_wheel_rate: f64,
     /// The player's latest row
     last_player_row: Option<i64>,
 }
@@ -359,6 +364,8 @@ impl<'conn> TelemetryWriter<'conn> {
                 &["telemetry_id", "vehicle_id", "session_time"],
             )?,
             last_states: HashMap::new(),
+            last_wheel_times: HashMap::new(),
+            opponent_wheel_rate: DEFAULT_OPPONENT_WHEEL_HZ,
             // Rows written before a restart count too
             last_player_row: conn.query_row(
                 "SELECT max(id) FROM telemetry WHERE is_player = 1",
@@ -368,10 +375,11 @@ impl<'conn> TelemetryWriter<'conn> {
         })
     }
 
-    /// For another epoch: each has every car's state of its own. The player's latest row stays: it
-    /// still dates a setup (one in another session is told apart by its session)
+    /// For another epoch: each has every car's state and wheels of its own. The player's latest row
+    /// stays: it still dates a setup (one in another session is told apart by its session)
     pub fn reset(&mut self) {
         self.last_states.clear();
+        self.last_wheel_times.clear();
     }
 
     /// The rows are gone: the player's latest row with them.
@@ -386,26 +394,36 @@ impl<'conn> TelemetryWriter<'conn> {
     }
 
     /// Writes an update of epoch `epoch`. Call `reset` when the epoch changes, so each epoch has
-    /// its cars' state of its own.
+    /// its cars' state of its own. An opponent's wheels are written only `opponent_wheel_rate`
+    /// times a second of session time.
     pub fn write(&mut self, epoch: i64, telemetry: &bono_telemetry) -> rusqlite::Result<()> {
         self.insert_car.raw_bind_parameter(1, epoch)?;
         telemetry.bind(&mut self.insert_car, 2)?;
         self.insert_car.raw_execute()?;
         let telemetry_id = self.conn.last_insert_rowid();
-        if telemetry.is_player.get() == Some(true) {
+        let is_player = telemetry.is_player.get() == Some(true);
+        if is_player {
             self.last_player_row = Some(telemetry_id);
         }
 
-        for (wheel, w) in telemetry.wheels.iter().enumerate() {
-            self.insert_wheel.raw_bind_parameter(1, telemetry_id)?;
-            self.insert_wheel.raw_bind_parameter(2, wheel as i64)?;
-            w.bind(&mut self.insert_wheel, 3)?;
-            self.insert_wheel.raw_execute()?;
+        let vehicle = telemetry.vehicle_id.get().unwrap_or(-1);
+        let time = telemetry.session_time.get().unwrap_or(0.0);
+        // A new session (the clock going back) writes the wheels again, as it does the state below
+        let wheels_due = is_player
+            || self.last_wheel_times.get(&vehicle).is_none_or(|last| {
+                time < last - 1.0 || time - last >= 1.0 / self.opponent_wheel_rate
+            });
+        if wheels_due {
+            for (wheel, w) in telemetry.wheels.iter().enumerate() {
+                self.insert_wheel.raw_bind_parameter(1, telemetry_id)?;
+                self.insert_wheel.raw_bind_parameter(2, wheel as i64)?;
+                w.bind(&mut self.insert_wheel, 3)?;
+                self.insert_wheel.raw_execute()?;
+            }
+            self.last_wheel_times.insert(vehicle, time);
         }
 
         // A new session (the clock going back) writes the state again, so each session has its own
-        let vehicle = telemetry.vehicle_id.get().unwrap_or(-1);
-        let time = telemetry.session_time.get().unwrap_or(0.0);
         if let Some((state, last_time)) = self.last_states.get_mut(&vehicle)
             && !state.changed(&telemetry.state)
             && time >= *last_time - 1.0
@@ -913,6 +931,63 @@ mod tests {
         assert_eq!(count("session"), 3);
         assert_eq!(count("session_sector"), 18);
         assert_eq!((count("standings"), count("standing_sector")), (4, 34));
+    }
+
+    #[test]
+    fn writes_opponents_wheels_less_often_than_the_players() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        let mut writer = TelemetryWriter::new(&conn).unwrap();
+        writer.opponent_wheel_rate = 0.25;
+        // Whether the update's wheels were written
+        let wheels = |writer: &mut TelemetryWriter, vehicle: i64, time: f64| {
+            let mut telemetry = bono_telemetry::default();
+            telemetry.vehicle_id = Some(vehicle).into();
+            telemetry.is_player = Some(vehicle == 1).into();
+            telemetry.session_time = Some(time).into();
+            writer.write(1, &telemetry).unwrap();
+            let rows = count(
+                &conn,
+                "SELECT count(*) FROM telemetry_wheel \
+                 WHERE telemetry_id = (SELECT max(id) FROM telemetry)",
+            );
+            assert!(rows == 0 || rows == 4, "{rows}");
+            rows == 4
+        };
+
+        for time in [10.0, 10.1, 10.2] {
+            assert!(wheels(&mut writer, 1, time));
+        }
+        // Each opponent on its own clock
+        assert!(wheels(&mut writer, 2, 10.0));
+        assert!(wheels(&mut writer, 3, 12.0));
+        assert!(!wheels(&mut writer, 2, 12.0));
+        assert!(!wheels(&mut writer, 2, 13.9));
+        assert!(wheels(&mut writer, 2, 14.0));
+        assert!(!wheels(&mut writer, 3, 14.0));
+        assert!(!wheels(&mut writer, 2, 17.9));
+        assert!(wheels(&mut writer, 2, 18.0));
+
+        // A second back is the same session, more isn't
+        assert!(!wheels(&mut writer, 2, 17.0));
+        assert!(wheels(&mut writer, 2, 5.0));
+        // Another epoch, and a cleared recording
+        writer.reset();
+        assert!(wheels(&mut writer, 2, 5.1));
+        writer.cleared();
+        assert!(wheels(&mut writer, 2, 5.2));
+
+        // A new rate applies from the last wheels written
+        writer.opponent_wheel_rate = 0.5;
+        assert!(!wheels(&mut writer, 2, 7.1));
+        assert!(wheels(&mut writer, 2, 7.2));
+
+        // The rest of every update is written
+        assert_eq!(count(&conn, "SELECT count(*) FROM telemetry"), 17);
+        assert_eq!(
+            count(&conn, "SELECT count(DISTINCT vehicle_id) FROM car_state"),
+            3
+        );
     }
 
     #[test]

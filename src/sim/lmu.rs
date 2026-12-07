@@ -301,10 +301,12 @@ impl Simulator for LeMansUltimate {
             self.pit_key_upkeep = Some(tokio::spawn(keep_pit_key(game, on, status)));
         }
         let frequency = settings.opponent_frequency.get();
+        let wheel_rate = settings.opponent_wheel_rate;
         self.update_settings(
             "passing the recording settings to Le Mans Ultimate",
             move |json| {
                 json.insert("opponent_frequency".into(), frequency.into());
+                json.insert("opponent_wheel_rate".into(), wheel_rate.into());
             },
         );
     }

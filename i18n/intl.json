@@ -465,6 +465,16 @@
         "es": "Se graba cada actualización de tu coche, y una de cada tantas de los demás. Menos hacen la grabación más pequeña; más hacen más precisos los avisos del spotter y las respuestas del ingeniero sobre los demás coches",
         "ca": "Es grava cada actualització del teu cotxe, i una de cada tantes de cadascun dels altres. Menys fan la gravació més petita; més fan més precisos els avisos de l'spotter i les respostes de l'enginyer sobre els altres cotxes"
     },
+    "settings.opponent_wheels": {
+        "en": "Other cars' tyres and brakes",
+        "es": "Neumáticos y frenos de los demás",
+        "ca": "Pneumàtics i frens dels altres"
+    },
+    "settings.opponent_wheels_hover": {
+        "en": "How many times a second the tyres and brakes of other cars are recorded (your car's are in every update). Fewer keep the recording much smaller, more follow their tyre wear and brake temperatures more closely",
+        "es": "Cuántas veces por segundo se graban los neumáticos y frenos de los demás coches (los de tu coche van en cada actualización). Menos hacen la grabación mucho más pequeña; más siguen de más cerca su desgaste de neumáticos y la temperatura de sus frenos",
+        "ca": "Quantes vegades per segon es graven els pneumàtics i frens dels altres cotxes (els del teu cotxe van a cada actualització). Menys fan la gravació molt més petita; més segueixen més de prop el seu desgast de pneumàtics i la temperatura dels frens"
+    },
     "volume.master": {
         "en": "Master",
         "es": "General",
