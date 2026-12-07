@@ -623,9 +623,11 @@ impl Engineer {
         conn.run(move |conn| {
             // One snapshot of the recording: the epoch and its rows as of the same write
             let _snapshot = conn.unchecked_transaction()?;
-            let ctx = Ctx::new(conn, &shared)?;
             let mut out = String::new();
-            let situation = cmd_quick(&ctx, &mut out)?;
+            let situation = match cmd_quick_off_track(conn, &shared, &mut out)? {
+                Some(situation) => situation,
+                None => cmd_quick(&Ctx::new(conn, &shared)?, &mut out)?,
+            };
             Ok((out, situation))
         })
         .await
@@ -1195,6 +1197,17 @@ fn pit_window(ctx: &Ctx) -> anyhow::Result<(Option<String>, bool)> {
 
 // --------------------------------------------------------------------------- context
 
+/// The id and vehicle of the player's newest telemetry row. Only this session's: a car the player
+/// drove in an earlier one says nothing of now.
+fn player_telemetry(conn: &Connection, epoch: Epoch) -> rusqlite::Result<Option<Row>> {
+    row(
+        conn,
+        "SELECT id, vehicle_id FROM telemetry WHERE is_player = 1 AND id >= ? \
+         ORDER BY id DESC LIMIT 1",
+        [epoch.telemetry_from],
+    )
+}
+
 /// The player's vehicle and newest row, and lazily the scoring.
 struct Ctx<'a> {
     conn: &'a Connection,
@@ -1211,13 +1224,7 @@ struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     fn new(conn: &'a Connection, shared: &'a Shared) -> anyhow::Result<Self> {
         let epoch = active_epoch(conn)?;
-        // Only this session's: a car the player drove in an earlier one says nothing of now
-        let Some(row_) = row(
-            conn,
-            "SELECT id, vehicle_id FROM telemetry WHERE is_player = 1 AND id >= ?              ORDER BY id DESC LIMIT 1",
-            [epoch.telemetry_from],
-        )?
-        else {
+        let Some(row_) = player_telemetry(conn, epoch)? else {
             bail!(
                 "no rows flagged is_player = 1 in this session (spectating, or the player isn't in a car yet)"
             );
@@ -3081,7 +3088,6 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     let pos = place.get(&ctx.vehicle).copied();
     let ahead = pos.and_then(|p| at_place(&ids, &place, p.checked_sub(1)?));
     let behind = pos.and_then(|p| at_place(&ids, &place, p + 1));
-    let age = staleness(&ctx.shared.path);
     // A side with no gap to a place (outside races, before a place, first or last): the car that
     // way on track, if the sim gives the gap
     let on_track = on_track_gaps(
@@ -3112,11 +3118,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         fmt(p.f("gap_to_place_behind"), 1, ""),
         behind.map_or("nobody".into(), |v| sc.label(v)),
         on_track.unwrap_or_default(),
-        age.map(|age| format!(
-            " | data {age:.0}s old{}",
-            if age > 10.0 { " STALE" } else { "" }
-        ))
-        .unwrap_or_default()
+        data_age(&ctx.shared.path)
     );
     if let Some(line) = sc.session_line(now, &frame) {
         say!(out, "SESSION {line}");
@@ -3278,27 +3280,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     } else if let Some(line) = player_line(progress.and_then(|p| p.strategy.as_ref())) {
         say!(out, "STRATEGY {line}");
     }
-    // The race analyst's brief, stale as its worker last checked it (at every progress
-    // snapshot). Both locks are only held to copy.
-    let store = lock(&ctx.shared.brief).clone();
-    let brief = store.and_then(|store| store.read_last());
-    let brief_status = match &brief {
-        None => BriefStatus::Absent,
-        Some((_, true)) => BriefStatus::Stale,
-        Some((_, false)) => BriefStatus::Fresh,
-    };
-    if let Some((snap, stale)) = &brief {
-        // Quoted, whole: on one line whatever it holds, the session's names it may quote too
-        say!(
-            out,
-            "BRIEF_NOW {} | call: {} | {}",
-            if *stale { "STALE" } else { "FRESH" },
-            quoted(&snap.brief.call, usize::MAX),
-            quoted(&snap.render_text(*stale), usize::MAX)
-        );
-    } else {
-        say!(out, "BRIEF_NOW ABSENT");
-    }
+    let (brief_status, brief_call) = say_brief(ctx.shared, out);
 
     let optimal = wheels
         .values()
@@ -3496,10 +3478,129 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         session_type: session("session_type"),
         phase: session("phase"),
         brief_status,
-        brief_call: brief.map(|(snap, _)| snap.brief.call),
+        brief_call,
         strategy_now_present: strategy_now.is_some(),
         active_alerts,
     })
+}
+
+/// How long ago the recording was last written, as `QUICK` ends
+fn data_age(path: &Path) -> String {
+    staleness(path).map_or(String::new(), |age| {
+        let stale = if age > 10.0 { " STALE" } else { "" };
+        format!(" | data {age:.0}s old{stale}")
+    })
+}
+
+/// Says `BRIEF_NOW`: the race analyst's brief, stale as its worker last checked it (at every
+/// progress snapshot). Gives its status and call.
+fn say_brief(shared: &Shared, out: &mut String) -> (BriefStatus, Option<String>) {
+    // Both locks are only held to copy
+    let store = lock(&shared.brief).clone();
+    let Some((snap, stale)) = store.and_then(|store| store.read_last()) else {
+        say!(out, "BRIEF_NOW ABSENT");
+        return (BriefStatus::Absent, None);
+    };
+    // Quoted, whole: on one line whatever it holds, the session's names it may quote too
+    say!(
+        out,
+        "BRIEF_NOW {} | call: {} | {}",
+        if stale { "STALE" } else { "FRESH" },
+        quoted(&snap.brief.call, usize::MAX),
+        quoted(&snap.render_text(stale), usize::MAX)
+    );
+    let status = match stale {
+        true => BriefStatus::Stale,
+        false => BriefStatus::Fresh,
+    };
+    (status, Some(snap.brief.call))
+}
+
+/// `quick` before the player's first telemetry row of the session (in the garage or on the grid
+/// before driving, or spectating): what the session, standings, forecast and data thread say
+/// without one. None once there is such a row, and without a session row either.
+fn cmd_quick_off_track(
+    conn: &Connection,
+    shared: &Shared,
+    out: &mut String,
+) -> anyhow::Result<Option<SituationHeader>> {
+    let epoch = active_epoch(conn)?;
+    if player_telemetry(conn, epoch)?.is_some() {
+        return Ok(None);
+    }
+    let sc = Scoring::load(conn, epoch, None)?;
+    let Some(session) = &sc.session else {
+        return Ok(None);
+    };
+    let now = session.f("session_time");
+
+    let me = sc.player.as_ref();
+    let vehicle = me.and_then(|me| me.i("vehicle_id"));
+    let car = match (me, vehicle) {
+        (Some(me), Some(vehicle)) => {
+            let place = me
+                .i("position")
+                .and_then(|p| usize::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .map(|p| (vehicle, p))
+                .into_iter()
+                .collect::<HashMap<_, _>>();
+            format!(
+                "in garage / not on track yet | you are {} | {}/{}",
+                sc.label(vehicle),
+                place_text(&sc, vehicle, &place, true),
+                sc.cars.len()
+            )
+        }
+        _ => "no player car yet (not on track: in the garage or spectating)".into(),
+    };
+    say!(out, "QUICK {car}{}", data_age(&shared.path));
+    if let Some(line) = sc.session_line(now, &BTreeMap::new()) {
+        say!(out, "SESSION {line}");
+    }
+    if let Some(line) = sc.weather_line() {
+        say!(out, "WEATHER {line}");
+    }
+    if let Some(line) = sc.forecast_line(conn, now)? {
+        say!(out, "FORECAST {line}");
+    }
+    // Copied, so their locks are only held for that
+    let weather_now = lock(&shared.weather).clone();
+    if let Some(weather_now) = weather_now {
+        say!(out, "WEATHER_NOW {}", weather_now_line(&weather_now, now));
+    }
+    let progress = lock(&shared.progress)
+        .clone()
+        .filter(|progress| progress.epoch == epoch.id);
+    let progress = progress.as_ref();
+    if let Some(line) = progress.and_then(|p| p.sessions.as_ref()) {
+        say!(out, "SESSIONS {line}");
+    }
+    // The standings' player, or the car they drove in an earlier session
+    if let Some(player) = derived::setup_player(conn)? {
+        say!(out, "SETUP {}", setup_line(conn, player)?);
+    }
+    let player_line = |line: Option<&(i64, String)>| {
+        line.filter(|(of, _)| Some(*of) == vehicle)
+            .map(|(_, line)| line.clone())
+    };
+    let strategy_now = player_line(progress.and_then(|p| p.strategy_now.as_ref()));
+    if let Some(line) = &strategy_now {
+        say!(out, "STRATEGY_NOW {line}");
+    } else if let Some(line) = player_line(progress.and_then(|p| p.strategy.as_ref())) {
+        say!(out, "STRATEGY {line}");
+    }
+    let (brief_status, brief_call) = say_brief(shared, out);
+
+    let text = |column| session.text(column).unwrap_or("unknown").to_owned();
+    Ok(Some(SituationHeader {
+        session_type: text("session_type"),
+        phase: text("phase"),
+        brief_status,
+        brief_call,
+        strategy_now_present: strategy_now.is_some(),
+        active_alerts: "none".into(),
+    }))
 }
 
 /// What [`Engineer::answer_snapshot`] says in `quick`'s place when it couldn't be read
@@ -5126,6 +5227,122 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("no_such_column"), "{error:#}");
+    }
+
+    /// A weekend whose player drove qualifying (as vehicle 1) and now has the race scored and
+    /// forecast, with no telemetry of it yet. `player`: whether the race's standings have them.
+    fn before_driving(player: bool) -> (tempfile::TempDir, Engineer) {
+        use bono_sim::{sql::ForecastWriter, sys::bono_forecast_point};
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let session = |kind: &str, phase: &str, t: f64| {
+            let mut s = bono_session_info::default();
+            s.session_time = Some(t).into();
+            s.session_type = Some(kind.to_owned()).into();
+            s.phase = Some(phase.to_owned()).into();
+            s.track = Some("Test Ring".to_owned()).into();
+            s.time_remaining = Some(3600.0).into();
+            s.ambient_temperature = Some(21.0).into();
+            s.rain = Some(0.0).into();
+            s
+        };
+        let standing = |vehicle: i64, is_player: bool, t: f64| {
+            let mut s = bono_standing::default();
+            s.session_time = Some(t).into();
+            s.vehicle_id = Some(vehicle).into();
+            s.is_player = Some(is_player).into();
+            s.car_number = Some(format!("5{vehicle}")).into();
+            s.vehicle_class = Some("Hypercar".to_owned()).into();
+            s.position = Some(vehicle + 2).into();
+            s
+        };
+        recorder.push_scoring(
+            session("qualifying", "green", 500.0),
+            vec![standing(1, true, 500.0)],
+        );
+        let mut telemetry = bono_telemetry::default();
+        telemetry.vehicle_id = Some(1).into();
+        telemetry.session_time = Some(500.0).into();
+        recorder.push_telemetry(&telemetry);
+        recorder.push_scoring(
+            session("race", "before_start", 0.0),
+            vec![standing(1, player, 0.0), standing(2, false, 0.0)],
+        );
+        drop(recorder);
+
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let mut point = bono_forecast_point::default();
+        point.session_time = Some(0.0).into();
+        point.session_type = Some("race".to_owned()).into();
+        point.session_fraction = Some(0.5).into();
+        point.sky = Some(6).into();
+        point.rain_chance = Some(0.8).into();
+        point.temperature = Some(19.0).into();
+        ForecastWriter::new(&conn)
+            .unwrap()
+            .write(vec![point])
+            .unwrap();
+        let epoch = active_epoch(&conn).unwrap();
+        assert!(player_telemetry(&conn, epoch).unwrap().is_none());
+        drop(conn);
+
+        let engineer = reopen(&dir);
+        (dir, engineer)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_in_the_garage_before_driving_gives_the_session_and_forecast() {
+        let (_dir, engineer) = before_driving(true);
+        let (out, situation) = engineer.quick_and_situation().await.unwrap();
+        assert!(
+            out.starts_with(
+                "QUICK in garage / not on track yet | you are vehicle 1 car_number=\"51\" | P3/2"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("
+SESSION race | before_start"), "{out}");
+        assert!(out.contains("
+WEATHER air 21 C, rain 0%"), "{out}");
+        assert!(out.contains("
+FORECAST race"), "{out}");
+        assert!(out.contains("80% rain"), "{out}");
+        assert!(out.contains("
+SETUP "), "{out}");
+        assert!(out.contains("
+BRIEF_NOW ABSENT"), "{out}");
+        assert_eq!(situation.session_type, "race");
+        assert_eq!(situation.phase, "before_start");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_without_a_player_car_gives_the_session_and_forecast() {
+        let (dir, engineer) = before_driving(false);
+        // Nor any car of theirs from earlier
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch("UPDATE telemetry SET is_player = 0; UPDATE standings SET is_player = 0")
+            .unwrap();
+        drop(conn);
+        let out = engineer.quick_text().await.unwrap();
+        assert!(out.starts_with("QUICK no player car yet"), "{out}");
+        assert!(!out.contains("you are"), "{out}");
+        assert!(out.contains("
+SESSION race"), "{out}");
+        assert!(out.contains("
+WEATHER air 21 C"), "{out}");
+        assert!(out.contains("
+FORECAST race"), "{out}");
+        assert!(!out.contains("
+SETUP "), "{out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_on_an_empty_recording_says_there_is_no_player_car() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Recorder::new(dir.path(), None).unwrap());
+        let error = reopen(&dir).quick_text().await.unwrap_err();
+        assert!(format!("{error:#}").contains("is_player = 1"), "{error:#}");
     }
 
     /// The tool, on the recording in `dir`.
