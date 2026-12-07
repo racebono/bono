@@ -20,7 +20,7 @@ use super::{
     simulator::{RaceState, same_name},
 };
 use crate::{
-    engineer::weather::{STEPS, live::WeatherNow},
+    engineer::weather::live::WeatherNow,
     sim::pit::{CornerMenu, PitMenu, PitService},
 };
 use std::{
@@ -485,7 +485,7 @@ impl Worker {
             return;
         };
         let wetness = (live.weather.as_ref())
-            .map_or(0.0, |weather| STEPS[usize::from(weather.state.step.min(5))]);
+            .map_or(0.0, |weather| weather.state.wetness(&weather.model.water));
         let wear_left = live.our_wear_left_pct.unwrap_or(f64::NAN);
         let snapshot = fitted.snapshot(wetness, wear_left);
         *lock(&self.published.calibration) = Some(snapshot);
@@ -539,7 +539,7 @@ impl Worker {
         }
         // Our damage's pace loss and our burn are the fit's, which the derived thread can't know:
         // the burn the races draw ours around, so the moves are generated on the same
-        let wetness = STEPS[usize::from(weather.state.step.min(5))];
+        let wetness = weather.state.wetness(&weather.model.water);
         let mut root = root.clone();
         for car in root.cars.iter_mut().filter(|car| car.is_us) {
             car.damage_residual_s = fitted.damage_residual_s;

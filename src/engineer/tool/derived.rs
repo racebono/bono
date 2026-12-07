@@ -343,6 +343,10 @@ fn time_weighted(changes: &[(f64, Option<f64>)], start: f64, end: f64) -> Option
     (weight > 0.0).then(|| sum / weight)
 }
 
+/// The steps the water's wetness (0 to 1) is kept at in `Stream::water_wetness`: a hundredth of a
+/// percent, so a series a session long stays short while the water rises row by row
+const WATER_WETNESS_RESOLUTION: f64 = 1e-4;
+
 /// Appends `(t, value)` to a non-decreasing `(session_time, value)` series, keeping timestamps
 /// strictly increasing and skipping consecutive duplicate values. Returns whether the series changed.
 fn push_series(series: &mut Vec<(f64, Option<f64>)>, t: f64, value: Option<f64>) -> bool {
@@ -3757,6 +3761,10 @@ pub(super) struct Stream {
     /// The epoch's track wetness and rain (fractions), as (session time, value) at each change
     wetness: Vec<(f64, Option<f64>)>,
     rain: Vec<(f64, Option<f64>)>,
+    /// The track's wetness (0 to 1) by the live weather's water, which rises within LMU's steps,
+    /// as (session time, value) at each change of [`WATER_WETNESS_RESOLUTION`] or more: the
+    /// strategy engine's laps read it (`feed::lap_row`)
+    water_wetness: Arc<Vec<(f64, Option<f64>)>>,
     /// The session time of the last session row read
     session_t: Option<f64>,
     standings_cursor: i64,
@@ -4218,6 +4226,7 @@ impl Stream {
         self.cautions.clear();
         self.wetness.clear();
         self.rain.clear();
+        Arc::make_mut(&mut self.water_wetness).clear();
         self.session_t = None;
         self.standings_cursor = epoch.standings_from - 1;
         self.standings_t = None;
@@ -4420,6 +4429,7 @@ impl Stream {
                     self.cautions.clear();
                     self.wetness.clear();
                     self.rain.clear();
+                    Arc::make_mut(&mut self.water_wetness).clear();
                     changed_from = Some(f64::NEG_INFINITY);
                     t
                 }
@@ -4454,6 +4464,9 @@ impl Stream {
                     time_of_day: row.get(11)?,
                 };
                 weather.row(conn, &session);
+                let wetness = (weather.wetness())
+                    .map(|w| (w / WATER_WETNESS_RESOLUTION).round() * WATER_WETNESS_RESOLUTION);
+                push_series(Arc::make_mut(&mut self.water_wetness), t, wetness);
             }
         }
         drop(rows);

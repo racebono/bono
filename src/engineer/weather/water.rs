@@ -1,7 +1,7 @@
 //! The hidden water W behind LMU's wetness steps:
 //! `dW/dt = c·r^p − b·(T/35)·(1 − e^(−max(T − Td, 0)/D))·W`, with the steps as thresholds on W.
 
-use super::{RainParams, WaterParams, rain::level_of};
+use super::{RainParams, STEPS, WaterParams, rain::level_of};
 
 /// Track temperature (°C) floor for drying: a track near or below 0 °C still dries, slowly.
 /// Tracks below 15 °C have never been measured.
@@ -51,6 +51,27 @@ pub fn step_after(w: &WaterParams, step: u8, water: f64) -> u8 {
         step -= 1;
     }
     step as u8
+}
+
+/// The track's wetness (0 to 1, on [`STEPS`]' scale) at `water` in wetness `step`: as W rises
+/// from the threshold that brought the step (0 for step 0) to the one that ends it, from the
+/// step's own value to the next one's, so it rises smoothly as the track wets and meets the next
+/// step's value as LMU reports it. Below that threshold (drying, the step held by the hysteresis)
+/// it stays at the step's own value; the wettest step is always its own.
+pub fn wetness(w: &WaterParams, step: u8, water: f64) -> f64 {
+    let step = usize::from(step.min(5));
+    if step == 5 {
+        return STEPS[5];
+    }
+    let from = if step == 0 { 0.0 } else { w.up[step - 1] };
+    let span = w.up[step] - from;
+    // `max`/`min` rather than `clamp`, which passes a NaN on: a NaN W reads as the step's own
+    let share = if span > 0.0 {
+        ((water - from) / span).max(0.0).min(1.0)
+    } else {
+        0.0
+    };
+    STEPS[step] + share * (STEPS[step + 1] - STEPS[step])
 }
 
 /// W at the start of a session: the "wet at start" setting scaled, or the load-in-rain amount
@@ -318,6 +339,30 @@ mod tests {
         assert_eq!(step_after(&w, 1, 0.005), 0); // under down[0]
         assert_eq!(step_after(&w, 0, 20.0), 5);
         assert_eq!(step_after(&w, 5, 0.0), 0);
+    }
+
+    #[test]
+    fn wetness_rises_smoothly_through_a_step_and_holds_while_drying() {
+        let w = params(); // up = [1, 1.87, 3.34, 6.84, 13.06], down = [0.01, 0.31, 1.62, 6.84, 13.06]
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        // Step 0: from dry to step 1's value as W reaches up[0]
+        assert_eq!(wetness(&w, 0, 0.0), 0.0);
+        assert!(close(wetness(&w, 0, 0.5), 0.025));
+        // Step 1 halfway from up[0] to up[1]: halfway from 5% to 12.5%
+        assert!(close(wetness(&w, 1, 1.435), 0.0875));
+        // Rising: each step-up meets the next step's value from both sides
+        for k in 0..4u8 {
+            let at = w.up[usize::from(k)];
+            assert!(close(wetness(&w, k, at), wetness(&w, k + 1, at)), "step {k}");
+            assert!(close(wetness(&w, k + 1, at), STEPS[usize::from(k) + 1]));
+        }
+        // Drying below the threshold that brought the step: the step's own value
+        assert_eq!(wetness(&w, 2, w.down[1]), STEPS[2]);
+        // The wettest step, and odd inputs
+        assert_eq!(wetness(&w, 5, 0.0), STEPS[5]);
+        assert_eq!(wetness(&w, 9, 100.0), STEPS[5]);
+        assert_eq!(wetness(&w, 1, f64::NAN), STEPS[1]);
+        assert_eq!(wetness(&w, 3, 1e9), STEPS[4]);
     }
 
     #[test]

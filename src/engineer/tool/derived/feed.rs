@@ -257,7 +257,7 @@ impl Feed {
         if !fresh || !stream.now_written {
             return Ok(());
         }
-        let Some(now) = Now::read(conn, f)? else {
+        let Some(now) = Now::read(conn, f, stream.water_wetness.clone())? else {
             return Ok(());
         };
         // Everything read before anything is sent or marked sent: a failure leaves it for the
@@ -454,11 +454,17 @@ struct Now {
     green_s: Option<f64>,
     /// (session time, track °C) at each change
     track_temps: Arc<Vec<(f64, f64)>>,
+    /// The water's wetness (0 to 1) as the derived thread followed it (`Stream::water_wetness`)
+    water_wetness: Arc<Vec<(f64, Option<f64>)>>,
 }
 
 impl Now {
     /// `None` without the player's car or the session's state
-    fn read(conn: &Connection, followed: &Followed) -> rusqlite::Result<Option<Self>> {
+    fn read(
+        conn: &Connection,
+        followed: &Followed,
+        water_wetness: Arc<Vec<(f64, Option<f64>)>>,
+    ) -> rusqlite::Result<Option<Self>> {
         let Some(race) = row(conn, "SELECT * FROM race_state", [])? else {
             return Ok(None);
         };
@@ -543,6 +549,7 @@ impl Now {
             extra_lap: session.as_ref().is_some_and(|s| s.b("extra_lap")),
             green_s: followed.green_s,
             track_temps: followed.track_c.clone(),
+            water_wetness,
         }))
     }
 
@@ -567,6 +574,11 @@ impl Now {
             .map(|(_, c)| *c)
             .or(first)
             .or(self.track_c)
+    }
+
+    /// The water's wetness (%) over `start` to `end`, when it was followed then
+    fn water_wetness_pct(&self, start: f64, end: f64) -> Option<f64> {
+        percent(time_weighted(&self.water_wetness, start, end))
     }
 
     /// Our class's cars still racing: not finished or out, nor in the garage
@@ -615,7 +627,12 @@ fn lap_row(
     };
     let is_player = vehicle == now.us;
     let compound = |key| named(l.text(key)).map(Compound::from_name);
-    let end = l.f("start_s").zip(l.f("time_s")).map(|(s, t)| s + t);
+    let start = l.f("start_s");
+    let end = start.zip(l.f("time_s")).map(|(s, t)| s + t);
+    // The water's wetness rises within LMU's steps, which hold while the track wets or dries
+    let wetness_avg_pct = (start.zip(end))
+        .and_then(|(start, end)| now.water_wetness_pct(start, end))
+        .or(l.f("wetness_avg_pct"));
     // Heavy damage carried into the lap or taken during it (including damage repaired in the pit
     // box before the start/finish line on tracks like Imola)
     let mut heavy_damage = None;
@@ -666,7 +683,7 @@ fn lap_row(
         contact: l.b("contact"),
         front_compound: compound("front_compound"),
         rear_compound: compound("rear_compound"),
-        wetness_avg_pct: l.f("wetness_avg_pct"),
+        wetness_avg_pct,
         track_temp_c: end.and_then(|end| now.track_c_at(end)),
         // A rival's fuel is stuck at half its tank online
         fuel_start_l: l.f("fuel_start_l").filter(|_| is_player),
@@ -1235,7 +1252,7 @@ fn write_calibration(conn: &Connection, cal: &CalibrationSnapshot) -> rusqlite::
             PaceSource::OtherWetness { weekend: false } => {
                 "earlier weekends' laps at other wetness, carried here by the wetness curve"
             }
-            PaceSource::Prior => "no laps on it: the shipped prior",
+            PaceSource::Prior => "no class laps on it yet: the shipped prior",
         };
         strategy_row(
             conn,
@@ -1611,7 +1628,9 @@ mod tests {
     }
 
     fn read_now(conn: &Connection) -> Now {
-        Now::read(conn, &Followed::default()).unwrap().unwrap()
+        Now::read(conn, &Followed::default(), Arc::default())
+            .unwrap()
+            .unwrap()
     }
 
     fn pit(states: &[(i64, &str)]) -> BTreeMap<i64, String> {
@@ -1875,6 +1894,23 @@ mod tests {
         .unwrap();
         let repaired_in_lap = lap_row(&conn, &now, 1, 4).unwrap().unwrap();
         assert_eq!(repaired_in_lap.heavy_damage, Some(true));
+    }
+
+    #[test]
+    fn a_lap_reads_the_waters_wetness_over_it_else_the_steps() {
+        let conn = tables();
+        conn.execute_batch(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s,                  complete, green, wetness_avg_pct, front_compound, rear_compound) VALUES                  (1, 2, 10, 19, 100, 100, 1, 1, 5, 'Medium', 'Medium');",
+        )
+        .unwrap();
+        // LMU's step held at 5% while the water's wetness rose from 6% to 10% halfway round
+        let water = Arc::new(vec![(50.0, Some(0.06)), (150.0, Some(0.10))]);
+        let now = Now::read(&conn, &Followed::default(), water).unwrap().unwrap();
+        let lap = lap_row(&conn, &now, 1, 2).unwrap().unwrap();
+        assert!((lap.wetness_avg_pct.unwrap() - 8.0).abs() < 1e-9);
+        // Without the water followed (an earlier session's laps): LMU's step
+        let lap = lap_row(&conn, &read_now(&conn), 1, 2).unwrap().unwrap();
+        assert_eq!(lap.wetness_avg_pct, Some(5.0));
     }
 
     #[test]

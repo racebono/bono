@@ -16,7 +16,7 @@ use super::{
         car_ahead_of_us, fuel_for_laps, laps_of, race_gap_s, same_name,
     },
 };
-use crate::engineer::weather::{Fitted as WeatherFitted, Forecast, STEPS};
+use crate::engineer::weather::{Fitted as WeatherFitted, Forecast};
 
 /// A race we run dry in counts this many places below last in class
 const DNF_PENALTY_PLACES: usize = 10;
@@ -280,7 +280,7 @@ impl SearchSession {
         let ref_lap_s = us.map_or(0.0, |us| {
             let lap = LapConditions {
                 compound: &us.compound,
-                wetness: STEPS[usize::from(root.weather.step.min(5))],
+                wetness: root.weather.wetness(&weather_model.water),
                 tyre_age: us.tyre_age_laps.max(0.0) * cal.tyre_wear_multiplier(),
                 load: us.fuel.max(0.0),
                 lapped: false,
@@ -357,7 +357,7 @@ impl SearchSession {
         let laps_left = root.laps_left(us, self.ref_lap_s);
         let wheel_off = us.tire_flat || us.wheel_detached;
         // The tread left after another lap at the wetness now, worn as the draws average
-        let wetness = STEPS[usize::from(root.weather.step.min(5))];
+        let wetness = root.weather.wetness(&self.weather_model.water);
         let worn = us.wear_left_pct.is_some_and(|tread| {
             let wear: f64 = (0..DRAWS)
                 .map(|draw| self.cal.our_wear_pct_per_lap(draw, &us.compound, wetness))
