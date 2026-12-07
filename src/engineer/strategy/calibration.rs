@@ -20,9 +20,9 @@ use super::{
         Cholesky, KeyedRng, RngPurpose, cholesky_decompose, cholesky_sample_draws, cholesky_solve,
         huber_weight, sigmoid,
     },
-    priors::{ShippedPriors, WetnessPriorCurve},
+    priors::{KNOT_COUNT, KNOTS, ShippedPriors, WetnessPriorCurve},
 };
-use crate::engineer::weather::{STEPS, history::step_of, scenario::normal};
+use crate::engineer::weather::{history::step_of, scenario::normal};
 use rand::RngExt;
 use std::collections::BTreeMap;
 
@@ -1293,6 +1293,8 @@ struct SeenLap {
     /// In `layout`
     compound: usize,
     step: u8,
+    /// The lap's wetness, 0 to 1
+    wetness: f64,
     weekend: bool,
     ours: bool,
     weight: f64,
@@ -1456,14 +1458,14 @@ impl FittedCalibration {
 
     fn use_with(&self, p: &ParamDraw, vehicle: Option<i64>, wet: bool, wetness: f64) -> f64 {
         let vehicle = vehicle.or(self.our_vehicle_id);
-        let curve: [f64; 6] =
+        let curve: [f64; KNOT_COUNT] =
             std::array::from_fn(|k| p.fuel.shared[USE_CURVES * usize::from(wet) + k]);
         (p.fuel.level(vehicle) + at(&curve, wetness)).exp() * self.fuel_use_multiplier
     }
 
     fn wear_with(&self, p: &ParamDraw, compound: &Compound, wetness: f64) -> f64 {
         let c = self.layout.index(compound);
-        let curve: [f64; 6] = std::array::from_fn(|k| p.wear[6 * c + k]);
+        let curve: [f64; KNOT_COUNT] = std::array::from_fn(|k| p.wear[KNOT_COUNT * c + k]);
         at(&curve, wetness).exp() * self.tyre_wear_multiplier
     }
 
@@ -1482,14 +1484,15 @@ impl FittedCalibration {
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct FittedLapTerms {
-    /// Log pace offset and log lap time per lap of tyre age at each of `weather::STEPS`: the
-    /// posterior mean, and the spread over the draws
-    pub pace: [Estimate; 6],
-    pub age: [Estimate; 6],
+    /// Log pace offset and log lap time per lap of tyre age at each of [`KNOTS`]: the posterior
+    /// mean, and the spread over the draws
+    pub pace: [Estimate; KNOT_COUNT],
+    pub age: [Estimate; KNOT_COUNT],
     /// Log lap time per litre, or per % of energy
     pub load: Estimate,
-    /// The fitted laps on it at each wetness step, weighed
-    pub laps: [f64; 6],
+    /// The fitted laps on it at each knot, each lap weighed and shared between the knots around
+    /// its wetness
+    pub laps: [f64; KNOT_COUNT],
     /// The passing logistic's intercept and slope, at the mode and over the draws
     pub passing: [Estimate; 2],
 }
@@ -1499,9 +1502,11 @@ impl FittedCalibration {
     pub(crate) fn fitted_lap_terms(&self, compound: &Compound) -> FittedLapTerms {
         let c = self.layout.index(compound);
         let shared = |i: usize| self.over_draws(|p| p.lap.shared[i]);
-        let mut laps = [0.0; 6];
+        let mut laps = [0.0; KNOT_COUNT];
         for seen in self.seen.iter().filter(|s| s.compound == c) {
-            laps[usize::from(seen.step.min(5))] += seen.weight;
+            for (sum, h) in laps.iter_mut().zip(hats(seen.wetness)) {
+                *sum += h * seen.weight;
+            }
         }
         let passing = |i: usize| Estimate {
             mean: self.mean.passing[i],
@@ -1511,7 +1516,7 @@ impl FittedCalibration {
             pace: std::array::from_fn(|k| shared(self.layout.pace(c) + k)),
             age: std::array::from_fn(|k| {
                 let slope =
-                    |p: &ParamDraw| self.layout.age_slope(&p.lap.shared, c, STEPS[k], false);
+                    |p: &ParamDraw| self.layout.age_slope(&p.lap.shared, c, KNOTS[k], false);
                 self.over_draws(slope)
             }),
             load: shared(self.layout.load()),
@@ -1598,6 +1603,7 @@ impl LapPool {
             .map(|f| SeenLap {
                 compound: laps.layout.index(f.compound),
                 step: step_of(f.wetness),
+                wetness: f.wetness,
                 weekend: f.source.is_none(),
                 ours: f.row.is_player,
                 weight: f.weight,
@@ -1805,8 +1811,8 @@ impl LapPool {
             }
         }
         let flat = WetnessPriorCurve {
-            mean: [0.0; 6],
-            sd: [USE_CURVE_SD; 6],
+            mean: [0.0; KNOT_COUNT],
+            sd: [USE_CURVE_SD; KNOT_COUNT],
         };
         let mut prior = Gaussian::new(2 * USE_CURVES);
         prior.curve(0, &flat);
@@ -1827,7 +1833,7 @@ impl LapPool {
         level_draws(&ridge, &current, &base, |_| fallback.ln(), COLD_USE_SD, rng)
     }
 
-    /// Our most-worn tyre's log wear per lap at the knots, six per compound of `layout`,
+    /// Our most-worn tyre's log wear per lap at the knots, [`KNOT_COUNT`] per compound of `layout`,
     /// normalised by the tyre-wear multiplier: the posterior mean and [`DRAWS`] draws
     fn fit_wear(
         &self,
@@ -1836,9 +1842,9 @@ impl LapPool {
         priors: &ShippedPriors,
         rng: &mut impl rand::Rng,
     ) -> (Vec<f64>, Vec<Vec<f64>>) {
-        let mut prior = Gaussian::new(6 * layout.n());
+        let mut prior = Gaussian::new(KNOT_COUNT * layout.n());
         for (c, compound) in layout.compounds.iter().enumerate() {
-            prior.curve(6 * c, priors.wear_curve(&ctx.class, compound));
+            prior.curve(KNOT_COUNT * c, priors.wear_curve(&ctx.class, compound));
         }
         let rows: Vec<DesignRow> = self
             .batches()
@@ -1851,7 +1857,7 @@ impl LapPool {
                 Some(DesignRow {
                     y: (wear / multiplier(row.tyre_wear_multiplier)).ln(),
                     weight: similarity(row, ctx),
-                    shared: knot_entries(6 * c, wetness).collect(),
+                    shared: knot_entries(KNOT_COUNT * c, wetness).collect(),
                     group: None,
                 })
             })
@@ -1872,20 +1878,20 @@ impl LapPool {
 }
 
 /// Where each shared lap-time parameter sits in the fit's vector, with `n` compounds and `k` a
-/// knot of `weather::STEPS`:
+/// knot of [`KNOTS`] (seven of them):
 ///
 /// | index         | parameter                                                         |
 /// |---------------|-------------------------------------------------------------------|
-/// | `6c + k`      | compound `c`'s log pace offset at knot `k`                        |
-/// | `6n + c`      | compound `c`'s tyre-age scale: on the shipped age-slope curve     |
-/// | `7n + c`      | our own extra tyre-age slope on compound `c`                      |
-/// | `8n`          | load: log lap time per litre, or per % of energy                  |
-/// | `8n + 1`      | close behind a car (fitted, then left out: the simulator blocks)  |
-/// | `8n + 2`      | lapped by a faster class                                          |
-/// | `8n + 3`      | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
-/// | `8n + 4`      | our own extra log pace per unit of wetness                        |
-/// | `8n + 5`      | our bodywork damage's log pace loss (fitted, then left out)       |
-/// | `8n + 6 + s`  | this weekend's session `s`'s log level, shared by every car       |
+/// | `7c + k`      | compound `c`'s log pace offset at knot `k`                        |
+/// | `7n + c`      | compound `c`'s tyre-age scale: on the shipped age-slope curve     |
+/// | `8n + c`      | our own extra tyre-age slope on compound `c`                      |
+/// | `9n`          | load: log lap time per litre, or per % of energy                  |
+/// | `9n + 1`      | close behind a car (fitted, then left out: the simulator blocks)  |
+/// | `9n + 2`      | lapped by a faster class                                          |
+/// | `9n + 3`      | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
+/// | `9n + 4`      | our own extra log pace per unit of wetness                        |
+/// | `9n + 5`      | our bodywork damage's log pace loss (fitted, then left out)       |
+/// | `9n + 6 + s`  | this weekend's session `s`'s log level, shared by every car       |
 ///
 /// The last two compounds are a generic dry slick and generic Wets, standing for any compound
 /// the fit has no laps on. Between knots a curve is linear. A compound's log lap time per lap of
@@ -1901,7 +1907,7 @@ struct Layout {
     compounds: Vec<Compound>,
     sessions: Vec<SessionId>,
     /// Each compound's shipped age-slope curve (its means), which its scale multiplies
-    ages: Vec<[f64; 6]>,
+    ages: Vec<[f64; KNOT_COUNT]>,
 }
 
 impl Layout {
@@ -1929,19 +1935,19 @@ impl Layout {
     }
 
     fn pace(&self, c: usize) -> usize {
-        6 * c
+        KNOT_COUNT * c
     }
 
     fn age(&self, c: usize) -> usize {
-        6 * self.n() + c
+        KNOT_COUNT * self.n() + c
     }
 
     fn our_age(&self, c: usize) -> usize {
-        7 * self.n() + c
+        (KNOT_COUNT + 1) * self.n() + c
     }
 
     fn load(&self) -> usize {
-        8 * self.n()
+        (KNOT_COUNT + 2) * self.n()
     }
 
     /// Compound `c`'s log lap time per lap of tyre age at a wetness under `beta`, ours with our
@@ -2061,14 +2067,14 @@ fn knot_wetness(wetness: f64) -> f64 {
     }
 }
 
-/// The weights of `weather::STEPS`' knots at a wetness: linear between the two around it
-pub(super) fn hats(wetness: f64) -> [f64; 6] {
+/// The weights of [`KNOTS`] at a wetness: linear between the two around it
+pub(super) fn hats(wetness: f64) -> [f64; KNOT_COUNT] {
     let w = knot_wetness(wetness);
-    let i = (0..STEPS.len() - 2)
-        .find(|&i| w <= STEPS[i + 1])
-        .unwrap_or(STEPS.len() - 2);
-    let t = (w - STEPS[i]) / (STEPS[i + 1] - STEPS[i]);
-    let mut h = [0.0; 6];
+    let i = (0..KNOT_COUNT - 2)
+        .find(|&i| w <= KNOTS[i + 1])
+        .unwrap_or(KNOT_COUNT - 2);
+    let t = (w - KNOTS[i]) / (KNOTS[i + 1] - KNOTS[i]);
+    let mut h = [0.0; KNOT_COUNT];
     h[i] = 1.0 - t;
     h[i + 1] = t;
     h
@@ -2085,7 +2091,7 @@ fn age_scale_sd(curve: &WetnessPriorCurve) -> f64 {
 }
 
 /// A curve over the knots at a wetness
-fn at(curve: &[f64; 6], wetness: f64) -> f64 {
+fn at(curve: &[f64; KNOT_COUNT], wetness: f64) -> f64 {
     hats(wetness).iter().zip(curve).map(|(h, c)| h * c).sum()
 }
 
@@ -2156,7 +2162,7 @@ const DAMAGE_ALPHA: f64 = 0.5;
 const DAMAGE_MOST_SHARE: f64 = 0.1;
 /// Where a use curve starts in the use fit's shared parameters: the dry slicks' at 0, the
 /// Wets' at this
-const USE_CURVES: usize = 6;
+const USE_CURVES: usize = KNOT_COUNT;
 /// The use fit: log noise, the curves' spread around no wetness effect, a car's offset and
 /// session deviation, and a car without readings' spread
 const USE_SIGMA_START: f64 = 0.05;
@@ -2345,7 +2351,8 @@ fn fit_laps<'a>(
             }
             let oi = layout.our_age(c);
             let slope = |k: usize| ridge.shared[i].max(0.0) * layout.ages[c][k];
-            if ridge.shared[oi] < 0.0 && (0..6).any(|k| slope(k) + ridge.shared[oi] < 0.0) {
+            if ridge.shared[oi] < 0.0 && (0..KNOT_COUNT).any(|k| slope(k) + ridge.shared[oi] < 0.0)
+            {
                 pin(oi);
             }
         }
@@ -2651,16 +2658,16 @@ impl Gaussian {
     fn curve(&mut self, offset: usize, prior: &WetnessPriorCurve) {
         let (n, rho) = (self.n(), KNOT_CORRELATION);
         let scale = 1.0 / (1.0 - rho * rho);
-        for k in 0..6 {
+        for k in 0..KNOT_COUNT {
             let i = offset + k;
             self.mean[i] = prior.mean[k];
-            let inside = if k == 0 || k == 5 {
+            let inside = if k == 0 || k == KNOT_COUNT - 1 {
                 1.0
             } else {
                 1.0 + rho * rho
             };
             self.precision[i * n + i] += scale * inside / prior.sd[k].powi(2);
-            if k < 5 {
+            if k < KNOT_COUNT - 1 {
                 let side = -scale * rho / (prior.sd[k] * prior.sd[k + 1]);
                 self.precision[i * n + i + 1] += side;
                 self.precision[(i + 1) * n + i] += side;
@@ -4265,7 +4272,7 @@ mod tests {
                 priors.pace_curve("LMP2", &generic(true)),
             ),
         ] {
-            for k in 0..6 {
+            for k in 0..KNOT_COUNT {
                 let sd = cov(offset + k, offset + k).sqrt();
                 assert!(
                     (sd / curve.sd[k] - 1.0).abs() < 0.1,
@@ -4274,7 +4281,7 @@ mod tests {
                 );
                 assert!((mean(offset + k) - curve.mean[k]).abs() < 0.1 * curve.sd[k]);
             }
-            for k in 0..5 {
+            for k in 0..KNOT_COUNT - 1 {
                 let (i, j) = (offset + k, offset + k + 1);
                 let corr = cov(i, j) / (cov(i, i) * cov(j, j)).sqrt();
                 assert!((corr - KNOT_CORRELATION).abs() < 0.05, "{k}: {corr}");
@@ -4287,7 +4294,7 @@ mod tests {
         assert!((mean(i) - 1.0).abs() < 0.1 * age_scale_sd(curve));
         let sd = cov(i, i).sqrt();
         assert!((sd * curve.mean[0] / curve.sd[0] - 1.0).abs() < 0.1, "{sd}");
-        for k in 0..6 {
+        for k in 0..KNOT_COUNT {
             assert!(age_scale_sd(curve) * curve.mean[k] <= curve.sd[k] + 1e-12, "knot {k}");
         }
     }
@@ -4706,6 +4713,44 @@ mod tests {
         assert!(damp > dry - 0.3, "fresh at 5% {damp}, dry {dry}");
         let age = cal.fitted_lap_terms(&medium).age;
         assert!(age[1].mean < age[0].mean + 0.0005, "{age:?}");
+    }
+
+    #[test]
+    fn mildly_damp_slick_laps_leave_the_12_5_percent_knot_on_the_cliff() {
+        // 24 cars on Mediums: dry laps, then six laps from 5% to 9% wet losing 1% to 3%
+        let mut pool = LapPool::new();
+        let push = |pool: &mut LapPool, l: i64, wetness: f64, loss: f64| {
+            for v in 1..=24 {
+                let jitter = if l % 2 == 0 { 0.1 } else { -0.1 };
+                pool.push_lap(LapRow {
+                    is_player: v == 1,
+                    time_s: Some((94.0 + 0.05 * v as f64 + jitter) * (1.0 + loss)),
+                    wetness_avg_pct: Some(wetness),
+                    ..lap(v, l)
+                });
+            }
+        };
+        for l in 2..=13 {
+            push(&mut pool, l, 0.0, 0.0);
+        }
+        for l in 14..=19 {
+            let t = (l - 14) as f64 / 5.0;
+            push(&mut pool, l, 5.0 + 4.0 * t, 0.01 + 0.02 * t);
+        }
+        let medium = Compound::from_name("Medium");
+        let knots = |pool: &LapPool| fit(pool, &fit_ctx()).fitted_lap_terms(&medium).pace;
+        let damp = knots(&pool);
+        assert!(damp[1].mean < 0.025 && damp[2].mean < 0.045, "{damp:?}");
+        assert!(damp[3].mean > 0.1, "12.5% knot {}", damp[3].mean);
+
+        // Then the cliff: from 3% lost at 9% wet to 15% (log 0.14) at 12.5%
+        for (l, wetness) in [(20, 10.0), (21, 11.0), (22, 12.0), (23, 12.5)] {
+            let loss = 0.03 + (wetness - 9.0) / 3.5 * 0.12;
+            push(&mut pool, l, wetness, loss);
+        }
+        let cliff = knots(&pool);
+        assert!((cliff[2].mean - 0.03).abs() < 0.015, "9% knot {}", cliff[2].mean);
+        assert!((cliff[3].mean - 0.14).abs() < 0.02, "12.5% knot {}", cliff[3].mean);
     }
 
     #[test]

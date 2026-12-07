@@ -18,10 +18,10 @@ use super::{
     Compound, Move, WakeEvent,
     calibration::{
         CarAhead, CarNow, DRAWS, Estimate, FitContext, FittedCalibration, LapDigest, LapPool,
-        LapRow, PitStopRecord, SessionId,
+        LapRow, PitStopRecord, SessionId, hats,
     },
     math::{KeyedRng, RngPurpose},
-    priors::{ShippedPriors, StopModelParams},
+    priors::{KNOT_COUNT, KNOTS, ShippedPriors, StopModelParams},
     search::{SearchConfig, SearchSession},
     simulator::{
         CarSimState, LapContext, RaceLength, RaceState, SharedLookahead, StopTerms,
@@ -30,7 +30,7 @@ use super::{
 };
 use crate::engineer::{
     tool::replay::{Replay, replay},
-    weather::{STEPS, live::WeatherNow, scenario::Scenario},
+    weather::{live::WeatherNow, scenario::Scenario},
 };
 use serde_json::{Value, json};
 use std::{
@@ -609,9 +609,9 @@ const MIN_AGE_SD: f64 = 0.0004;
 /// the recordings don't measure it
 #[derive(Clone, Debug, Default)]
 struct ClassFit {
-    pace: [[Option<Estimate>; 6]; 2],
-    age: [[Option<Estimate>; 6]; 2],
-    wear: [[Option<Estimate>; 6]; 2],
+    pace: [[Option<Estimate>; KNOT_COUNT]; 2],
+    age: [[Option<Estimate>; KNOT_COUNT]; 2],
+    wear: [[Option<Estimate>; KNOT_COUNT]; 2],
     /// What the knots rest on
     notes: Vec<String>,
 }
@@ -623,27 +623,43 @@ struct Slopes {
     load: Estimate,
     /// Log lap time per lap of tyre age, by curve (dry slick, wet) and knot; `None` where too few
     /// laps fall
-    age: [[Option<Estimate>; 6]; 2],
+    age: [[Option<Estimate>; KNOT_COUNT]; 2],
     laps: usize,
 }
 
 /// The knot nearest a wetness (%)
 fn knot_of(wetness_pct: f64) -> usize {
     let w = wetness_pct / 100.0;
-    (0..6)
-        .min_by(|&a, &b| (STEPS[a] - w).abs().total_cmp(&(STEPS[b] - w).abs()))
+    (0..KNOT_COUNT)
+        .min_by(|&a, &b| (KNOTS[a] - w).abs().total_cmp(&(KNOTS[b] - w).abs()))
         .unwrap()
 }
 
+/// One clean green lap of an AI car, as [`fit_slopes`] reads it
+struct SlopeLap {
+    car: usize,
+    /// Dry slick or wet
+    curve: usize,
+    /// The knots' weights at the lap's wetness ([`hats`]): linear between the two around it
+    hats: [f64; KNOT_COUNT],
+    /// Its knot nearest the lap's wetness, for the screen of gross mistakes
+    knot: usize,
+    ln_t: f64,
+    load: f64,
+    age: f64,
+    hours: f64,
+}
+
 /// The load and tyre-age slopes from the AI cars' true fuel (or energy) on clean green laps:
-/// `ln t = car + level(curve, knot) + load·fuel + age(curve, knot)·tyre laps + evolution·hours`,
-/// within each car. The engine's own fit reads a rival's fuel as hidden, and within a stint fuel
-/// falls one burn a lap as the tyres age one lap, so only the true fuel's different fills set the
-/// two apart. Each (curve, knot) with at least [`MIN_KNOT_LAPS`] laps gets its own level and slope;
-/// laps elsewhere are left out
+/// `ln t = car + level(curve, wetness) + load·fuel + age(curve, wetness)·tyre laps +
+/// evolution·hours`, within each car, the level and slope linear in wetness between knots as the
+/// engine's own curves are. The engine's own fit reads a rival's fuel as hidden, and within a stint
+/// fuel falls one burn a lap as the tyres age one lap, so only the true fuel's different fills set
+/// the two apart. Each (curve, knot) whose laps weigh at least [`MIN_KNOT_LAPS`] gets its own level
+/// and slope; laps weighing on any other knot are left out. A level linear in wetness takes the
+/// water rising or drying within a step, which a level per step would read as the tyres ageing
 fn fit_slopes(races: &[&Race]) -> Option<Slopes> {
-    // (car, group, ln t, load, age, hours)
-    let mut rows: Vec<(usize, (usize, usize), f64, f64, f64, f64)> = Vec::new();
+    let mut rows: Vec<SlopeLap> = Vec::new();
     let mut car = 0;
     for race in races.iter().filter(|r| !r.src.online) {
         let energy = race.uses_energy();
@@ -666,43 +682,54 @@ fn fit_slopes(races: &[&Race]) -> Option<Slopes> {
                 ) else {
                     continue;
                 };
-                let group = (usize::from(compound.wet), knot_of(wetness));
-                let age = race.tyre_age(v, row.lap) - 1.0;
-                rows.push((car, group, time.ln(), load, age, start / 3600.0));
+                rows.push(SlopeLap {
+                    car,
+                    curve: usize::from(compound.wet),
+                    hats: hats(wetness / 100.0),
+                    knot: knot_of(wetness),
+                    ln_t: time.ln(),
+                    load,
+                    age: race.tyre_age(v, row.lap) - 1.0,
+                    hours: start / 3600.0,
+                });
             }
         }
     }
-    // Groups with enough laps; within each car and group, gross mistakes (beyond 2% off the
-    // median) left out
-    let mut count: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    // Groups whose laps weigh enough, and the laps weighing on them alone
+    let mut weight: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     for r in &rows {
-        *count.entry(r.1).or_default() += 1;
+        for (k, h) in r.hats.iter().enumerate().filter(|(_, h)| **h > 0.0) {
+            *weight.entry((r.curve, k)).or_default() += h;
+        }
     }
-    let groups: Vec<(usize, usize)> = count
+    let groups: Vec<(usize, usize)> = weight
         .iter()
-        .filter(|(_, n)| **n as f64 >= MIN_KNOT_LAPS)
+        .filter(|(_, w)| **w >= MIN_KNOT_LAPS)
         .map(|(g, _)| *g)
         .collect();
-    let mut cells: BTreeMap<(usize, (usize, usize)), Vec<f64>> = BTreeMap::new();
-    for r in rows.iter().filter(|r| groups.contains(&r.1)) {
-        cells.entry((r.0, r.1)).or_default().push(r.2);
+    rows.retain(|r| (0..KNOT_COUNT).all(|k| r.hats[k] == 0.0 || groups.contains(&(r.curve, k))));
+    // Within each car and nearest knot, gross mistakes (beyond 2% off the median) left out
+    let mut cells: BTreeMap<(usize, usize, usize), Vec<f64>> = BTreeMap::new();
+    for r in &rows {
+        cells.entry((r.car, r.curve, r.knot)).or_default().push(r.ln_t);
     }
-    let mids: BTreeMap<(usize, (usize, usize)), f64> = cells
+    let mids: BTreeMap<(usize, usize, usize), f64> = cells
         .into_iter()
         .filter_map(|(k, mut v)| Some((k, median(&mut v)?)))
         .collect();
-    rows.retain(|r| mids.get(&(r.0, r.1)).is_some_and(|m| (r.2 - m).abs() < 0.02));
+    rows.retain(|r| mids.get(&(r.car, r.curve, r.knot)).is_some_and(|m| (r.ln_t - m).abs() < 0.02));
     // Columns: load, hours, a level for every group but the first, a slope for every group
-    let features = |r: &(usize, (usize, usize), f64, f64, f64, f64)| -> Vec<f64> {
-        let mut x = vec![r.3, r.5];
-        x.extend(groups.iter().skip(1).map(|g| f64::from(u8::from(*g == r.1))));
-        x.extend(groups.iter().map(|g| if *g == r.1 { r.4 } else { 0.0 }));
+    let features = |r: &SlopeLap| -> Vec<f64> {
+        let h = |g: &(usize, usize)| if g.0 == r.curve { r.hats[g.1] } else { 0.0 };
+        let mut x = vec![r.load, r.hours];
+        x.extend(groups.iter().skip(1).map(h));
+        x.extend(groups.iter().map(|g| h(g) * r.age));
         x
     };
     // Within each car
     let mut by_car: BTreeMap<usize, Vec<(Vec<f64>, f64)>> = BTreeMap::new();
     for r in &rows {
-        by_car.entry(r.0).or_default().push((features(r), r.2));
+        by_car.entry(r.car).or_default().push((features(r), r.ln_t));
     }
     let (mut x, mut y): (Vec<Vec<f64>>, Vec<f64>) = (Vec::new(), Vec::new());
     for laps in by_car.values().filter(|l| l.len() >= 10) {
@@ -725,7 +752,7 @@ fn fit_slopes(races: &[&Race]) -> Option<Slopes> {
             .position(|&u| u == i)
             .map(|p| Estimate { mean: beta[p], sd: se[p] })
     };
-    let mut age = [[None; 6]; 2];
+    let mut age = [[None; KNOT_COUNT]; 2];
     let slopes_from = 2 + groups.len() - 1;
     for (gi, g) in groups.iter().enumerate() {
         age[g.0][g.1] = at(slopes_from + gi);
@@ -807,7 +834,7 @@ fn fit_pace(races: &[&Race], slopes: Option<&Slopes>) -> (ClassFit, Vec<(String,
         };
         let terms = cal.fitted_lap_terms(compound);
         let curve = usize::from(wet);
-        for k in 0..6 {
+        for k in 0..KNOT_COUNT {
             // The dry slick on a dry track is the offsets' zero, not a measurement
             if terms.laps[k] < MIN_KNOT_LAPS || (!wet && k == 0) {
                 continue;
@@ -817,7 +844,7 @@ fn fit_pace(races: &[&Race], slopes: Option<&Slopes>) -> (ClassFit, Vec<(String,
                 sd: (TRANSFER_WIDEN * terms.pace[k].sd).max(MIN_PACE_SD),
             });
         }
-        for k in 0..6 {
+        for k in 0..KNOT_COUNT {
             // Measured: not negative, and narrower than the earlier prior
             let earlier = earlier_sd("age_slope", curve, k);
             if let Some(e) = slopes
@@ -831,7 +858,7 @@ fn fit_pace(races: &[&Race], slopes: Option<&Slopes>) -> (ClassFit, Vec<(String,
             }
         }
         fit.notes.push(format!(
-            "{} {}: laps by step {:?}; pace {:?}; age {:?}; load {:.5} ± {:.5}",
+            "{} {}: laps by knot {:?}; pace {:?}; age {:?}; load {:.5} ± {:.5}",
             first.key,
             compound.name,
             terms.laps.map(|l| l.round()),
@@ -861,7 +888,9 @@ fn earlier_sd(kind: &str, curve: usize, k: usize) -> f64 {
 
 /// The shipped priors with the pace and tyre-age curves widened for fitting (the dry slick's dry
 /// knot kept tight: it defines the offsets), and the load and the measured tyre-age knots held at
-/// `slopes`
+/// `slopes`, those that aren't negative as `fit_pace` ships them. The fit scales a compound's whole
+/// tyre-age curve by one number, so a negative knot there would read an older set as faster and
+/// move its slowness into that wetness's pace
 fn fitting_priors(class: &str, slopes: Option<&Slopes>) -> ShippedPriors {
     let mut v: Value = serde_json::from_str(include_str!("shipped_priors.json")).unwrap();
     let widen = |curves: &mut Value| {
@@ -898,7 +927,7 @@ fn fitting_priors(class: &str, slopes: Option<&Slopes>) -> ShippedPriors {
     if let Some(slopes) = slopes {
         for (curve, name) in ["dry_slick", "wet"].into_iter().enumerate() {
             for (k, e) in slopes.age[curve].iter().enumerate() {
-                if let Some(e) = e {
+                if let Some(e) = e.filter(|e| e.mean >= 0.0) {
                     generic["age_slope"][name]["mean"][k] = json!(e.mean);
                     generic["age_slope"][name]["sd"][k] = json!(e.sd.max(1e-6));
                 }
@@ -1909,7 +1938,7 @@ fn writes_shipped_priors() {
     out["load"]["sd"] = json!(sig(widest, 2));
     load_notes.extend(load_notes_skipped);
     let load_note = format!(
-        "Load: log lap time per litre (fuel cars) or per % of virtual energy, measured with the tyre-age slopes on the AI cars' true fuel or energy over clean green laps, within each car, with a level per tyre kind and wetness knot and track evolution (fit_slopes; the engine's own fit can't part load from tyre age on hidden fuel): {}; sd the widest of each class's se × {TRANSFER_WIDEN} and its distance from the shipped mean, and the earlier sd where a kind went unmeasured (at least {floor})",
+        "Load: log lap time per litre (fuel cars) or per % of virtual energy, measured with the tyre-age slopes on the AI cars' true fuel or energy over clean green laps, within each car, with a level and slope per tyre kind linear in the lap's wetness between knots and track evolution (fit_slopes; the engine's own fit can't part load from tyre age on hidden fuel): {}; sd the widest of each class's se × {TRANSFER_WIDEN} and its distance from the shipped mean, and the earlier sd where a kind went unmeasured (at least {floor})",
         load_notes.join("; ")
     );
 
@@ -1948,7 +1977,7 @@ fn writes_shipped_priors() {
     // earlier one and wide enough to hold every class
     for kind in ["pace", "age_slope", "wear"] {
         for curve in curve_names {
-            for k in 0..6 {
+            for k in 0..KNOT_COUNT {
                 let values: Vec<(f64, f64)> = fits
                     .iter()
                     .filter_map(|(key, fit)| {
@@ -2145,9 +2174,9 @@ fn writes_shipped_priors() {
     );
 
     source.push("Fitted by strategy::offline::writes_shipped_priors over D:\\LMUData (index: D:\\LMUData\\stops\\index.md), every race replayed through the derived tables into the laps and stops the feed sends the engine; held-out wrench scenarios never read. Anything not named below as fitted is an earlier hand-seeded value or a guess.".into());
-    source.push("Curves are at weather::STEPS [0, 0.05, 0.125, 0.4, 0.6, 1.0]. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age. wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1, so wear draws are log-normal.".into());
+    source.push("Curves are at strategy::priors::KNOTS [0, 0.05, 0.09, 0.125, 0.4, 0.6, 1.0], linear between them; a lap's wetness is the water model's over the lap (rising within LMU's steps), as the engine reads it. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age. wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1, so wear draws are log-normal.".into());
     source.push(format!(
-        "Pace knots: the engine's own lap-time fit (LapPool::fit) over each class's races as Bono Cloud digests, the fit's priors widened (pace sd 0.1; the dry slick on a dry track pinned at 0, defining the offsets) and the load and tyre-age slopes held at their true-fuel measurement (below); a knot is taken where at least {MIN_KNOT_LAPS} fitted laps sit at its wetness step, its sd the posterior's × {TRANSFER_WIDEN} for other tracks and cars (at least {MIN_PACE_SD}). age_slope knots: the true-fuel measurement (fit_slopes) where at least {MIN_KNOT_LAPS} laps sit at the knot and the slope isn't negative (a negative one is the track changing over the stint, not the tyre), sd its se × {TRANSFER_WIDEN} (at least {MIN_AGE_SD}). Wear knots: the curve is drawn for our own car alone, so only our own laps online count (the offline AI's wear is scripted, several times ours at multiplier 1): the median log wear of our most-worn tyre over our clean green laps nearest the knot, from at least {MIN_WEAR_LAPS} laps, sd the larger of the laps' robust spread and the earlier sd; every other wear knot keeps its hand-seeded value."
+        "Pace knots: the engine's own lap-time fit (LapPool::fit) over each class's races as Bono Cloud digests, the fit's priors widened (pace sd 0.1; the dry slick on a dry track pinned at 0, defining the offsets) and the load and the tyre-age knots that aren't negative held at their true-fuel measurement (below); a pace knot is taken where its effective knot weight is >= {MIN_KNOT_LAPS} (each fitted lap shared between the two knots around its wetness), its sd the posterior's × {TRANSFER_WIDEN} for other tracks and cars (at least {MIN_PACE_SD}). age_slope knots: the true-fuel measurement (fit_slopes, level and slope linear in the lap's water wetness between knots) where the laps around the knot weigh at least {MIN_KNOT_LAPS} on it and the slope isn't negative (a negative one is the track changing over the stint, not the tyre), sd its se × {TRANSFER_WIDEN} (at least {MIN_AGE_SD}). Wear knots: the curve is drawn for our own car alone, so only our own laps online count (the offline AI's wear is scripted, several times ours at multiplier 1): the median log wear of our most-worn tyre over our clean green laps nearest the knot, from at least {MIN_WEAR_LAPS} laps, sd the larger of the laps' robust spread and the earlier sd; every other wear knot keeps its hand-seeded value."
     ));
     source.extend(class_notes);
     source.push("generic: at each knot any class measured, the classes' mean, sd wide enough for every class and never narrower than before; other knots as before (the LMP2 hand-seeded means, wider).".into());
@@ -2171,7 +2200,7 @@ fn writes_shipped_priors() {
     for (name, class) in classes {
         for curve in curve_names {
             let w = &class["wear"][curve];
-            let knots: Vec<String> = (0..6)
+            let knots: Vec<String> = (0..KNOT_COUNT)
                 .filter_map(|k| {
                     let (m, sd) = (w["mean"][k].as_f64()?, w["sd"][k].as_f64()?);
                     Some(format!(

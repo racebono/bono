@@ -13,6 +13,11 @@ use super::Compound;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::LazyLock};
 
+/// The wetness knots of the strategy curves: LMU's `weather::STEPS` with a knee at `0.09`
+/// between `0.05` and `0.125`, where slick pace stays nearly flat before the aquaplaning cliff
+pub const KNOTS: [f64; 7] = [0.0, 0.05, 0.09, 0.125, 0.4, 0.6, 1.0];
+pub const KNOT_COUNT: usize = KNOTS.len();
+
 /// The priors, read once from the file built into Bono. Immutable, so the one static is safe to
 /// share between threads
 static SHIPPED: LazyLock<ShippedPriors> = LazyLock::new(|| {
@@ -55,11 +60,11 @@ pub struct CompoundCurves {
     pub wet: WetnessPriorCurve,
 }
 
-/// A prior mean and spread at each of `weather::STEPS`, linear between them
+/// A prior mean and spread at each of [`KNOTS`], linear between them
 #[derive(Clone, Debug, Deserialize)]
 pub struct WetnessPriorCurve {
-    pub mean: [f64; 6],
-    pub sd: [f64; 6],
+    pub mean: [f64; KNOT_COUNT],
+    pub sd: [f64; KNOT_COUNT],
 }
 
 /// Lap time per unit of load, as a log lap-time coefficient
@@ -194,16 +199,16 @@ mod tests {
         let wet_curve = p.pace_curve("LMP2", &wet);
         let unk_curve = p.pace_curve("UnknownClass", &unknown_dry);
 
-        // Dry track (step 0): Slicks faster than Wets; wet track (step 3 = 0.40): Wets faster than Slicks
+        // Dry track (knot 0): Slicks faster than Wets; wet track (knot 4 = 0.40): Wets faster than Slicks
         assert!(dry_curve.mean[0] < wet_curve.mean[0]);
-        assert!(wet_curve.mean[3] < dry_curve.mean[3]);
+        assert!(wet_curve.mean[4] < dry_curve.mean[4]);
         // Wets on dry track wear faster than Slicks on dry track
         let wet_wear = p.wear_curve("LMP2", &wet);
         let dry_wear = p.wear_curve("LMP2", &dry);
         assert!(wet_wear.mean[0] > dry_wear.mean[0]);
         // Unknown localized dry compound maps to generic dry slick curve with finite positive SDs
         assert!(unk_curve.sd.iter().all(|&s| s.is_finite() && s > 0.0));
-        assert!(unk_curve.mean[3] > unk_curve.mean[0]);
+        assert!(unk_curve.mean[4] > unk_curve.mean[0]);
     }
 
     #[test]
@@ -214,10 +219,10 @@ mod tests {
             let z = |i: usize| {
                 (wet.mean[i] - slick.mean[i]) / (wet.sd[i].powi(2) + slick.sd[i].powi(2)).sqrt()
             };
-            // Slicks faster on a dry track, Wets faster from 0.4 (steps 3..) up
-            assert!(z(0) >= 2.0, "{name}: step 0 z = {}", z(0));
-            for i in 3..6 {
-                assert!(z(i) <= -2.0, "{name}: step {i} z = {}", z(i));
+            // Slicks faster on a dry track, Wets faster from 0.4 (knots 4..) up
+            assert!(z(0) >= 2.0, "{name}: knot 0 z = {}", z(0));
+            for i in 4..KNOT_COUNT {
+                assert!(z(i) <= -2.0, "{name}: knot {i} z = {}", z(i));
             }
         }
     }
