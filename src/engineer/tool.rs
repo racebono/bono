@@ -1551,22 +1551,18 @@ impl Scoring {
         classes.any(|class| Some(class) != first)
     }
 
-    /// Explicitly quoted driver and class fields, or "car N" without scoring.
+    /// "vehicle N" (the `vehicle_id`, never the car number) with the car number, and the driver
+    /// and class when scoring names a driver, all explicitly quoted.
     fn label(&self, vehicle: i64) -> String {
-        let Some(r) = self.cars.get(&vehicle) else {
-            return format!("car {vehicle}");
+        let row = self.cars.get(&vehicle);
+        let text = |column| row.and_then(|r| r.text(column)).map(telemetry_text);
+        let number = text("car_number").map_or(String::new(), |n| format!(" car_number={n}"));
+        let id = format!("vehicle {vehicle}{number}");
+        let Some(driver) = text("driver") else {
+            return id;
         };
-        let Some(driver) = r.text("driver") else {
-            return format!("car {vehicle}");
-        };
-        match r.text("vehicle_class") {
-            Some(class) => format!(
-                "driver={} (class={}, car {vehicle})",
-                telemetry_text(driver),
-                telemetry_text(class)
-            ),
-            None => format!("driver={} (car {vehicle})", telemetry_text(driver)),
-        }
+        let class = text("vehicle_class").map_or(String::new(), |c| format!("class={c}, "));
+        format!("driver={driver} ({class}{id})")
     }
 
     /// Seconds left in the session, from the session end time (live) or the last snapshot. Before
@@ -3576,7 +3572,7 @@ fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<Str
         }
         let name = match r.text("driver") {
             Some(driver) => telemetry_text(driver.split_whitespace().last().unwrap_or(driver)),
-            None => format!("car {}", int(r.i("vehicle_id"))),
+            None => format!("vehicle {}", int(r.i("vehicle_id"))),
         };
         let class = r
             .text("vehicle_class")
@@ -5382,7 +5378,7 @@ mod tests {
         let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
         assert!(out.contains("10 laps, leader has done 3"), "{out}");
         assert!(
-            out.contains("(driver=\"Lena Fischer\" (class=\"Hypercar\", car 2)) behind"),
+            out.contains("(driver=\"Lena Fischer\" (class=\"Hypercar\", vehicle 2)) behind"),
             "{out}"
         );
         let out = run(
@@ -5985,11 +5981,36 @@ mod tests {
         assert!(out.starts_with("QUICK lap 4 S1"), "{out}");
         assert!(out.contains("| P1/2 |"), "{out}");
         assert!(
-            out.contains("right: driver=\"Lena Fischer\" (class=\"Hypercar\", car 2) ALONGSIDE"),
+            out.contains(
+                "right: driver=\"Lena Fischer\" (class=\"Hypercar\", vehicle 2) ALONGSIDE"
+            ),
             "{out}"
         );
         assert!(out.contains("SESSION race | green"), "{out}");
         assert!(out.contains("ALERTS (act now) none"), "{out}");
+    }
+
+    /// A `vehicle_id` is never named like a car number: "car 21" sent the model to car #21.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_tells_the_vehicle_id_from_the_car_number() {
+        let (dir, engineer) = race();
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch("UPDATE standings SET car_number = '47' WHERE vehicle_id = 2")
+            .unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            out.contains("(class=\"Hypercar\", vehicle 2 car_number=\"47\") ALONGSIDE"),
+            "{out}"
+        );
+
+        conn.execute_batch("UPDATE standings SET driver = NULL WHERE vehicle_id = 2")
+            .unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            out.contains("right: vehicle 2 car_number=\"47\" ALONGSIDE"),
+            "{out}"
+        );
+        assert!(!out.contains("car 2"), "{out}");
     }
 
     /// A car alongside a lap further on is a lap up; one whose lap isn't known is neither up nor down.
@@ -6003,7 +6024,7 @@ mod tests {
             ))
             .unwrap();
             let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
-            assert!(out.contains(&format!("car 2) ALONGSIDE{tag}")), "{out}");
+            assert!(out.contains(&format!("vehicle 2) ALONGSIDE{tag}")), "{out}");
             assert!(!out.contains("lap down"), "{out}");
             assert_eq!(out.contains("lap up"), !tag.is_empty(), "{out}");
         }
@@ -6060,7 +6081,7 @@ mod tests {
             out.contains("TYRES temperatures and pressures not reported by the sim"),
             "{out}"
         );
-        let fischer = "(driver=\"Lena Fischer\" (class=\"Hypercar\", car 2))";
+        let fischer = "(driver=\"Lena Fischer\" (class=\"Hypercar\", vehicle 2))";
         assert!(
             out.contains(&format!(
                 "| on track ahead 20.0s {fischer} behind 80.0s {fischer}"

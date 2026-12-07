@@ -58,7 +58,8 @@ pressure_avg_kpa, brake_avg_c, brake_peak_c)
 - lap_sector_stats(vehicle_id, lap, sector, time_s)
 - corner_passes(vehicle_id, lap, turn_index, turn_name, entry_s, apex_to_end_s, straight_s, \
 total_s, brake_m_before_apex, min_speed_kmh, exit_speed_kmh, throttle_on_m_after_apex, \
-gear_at_min, low_precision, lap_invalid, in_pit, contact): 1 row a car, lap and turn
+gear_at_min, low_precision, lap_invalid, in_pit, contact): 1 row a car, lap and turn \
+(turn_index from 1; name a corner by turn_name)
 - corner_pass_wheels(vehicle_id, lap, turn_index, wheel, surface_rise_c, surface_end_c, \
 brake_rise_c, brake_end_c)
 - wheels_now(vehicle_id, wheel, wheel_name, life_left_pct, stint_wear_pct_per_lap, compound, \

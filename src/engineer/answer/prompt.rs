@@ -174,7 +174,7 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
 ///
 /// The analyst's `score_custom_plan` (`ENGINEER_V2_ANALYST.md`) takes the same input but for
 /// naming the rival: the analyst's digest gives car numbers, while Hard's snapshot and
-/// `strategy_now` give vehicle ids (`car N`, `vehicle N`), and LMU's recordings have no car numbers.
+/// `strategy_now` give vehicle ids (`vehicle N`), and LMU's recordings have no car numbers.
 pub fn score_custom_plan_tool_def() -> ToolDef {
     ToolDef {
         name: "score_custom_plan".into(),
@@ -193,7 +193,7 @@ pub fn score_custom_plan_tool_def() -> ToolDef {
                 },
                 "target_vehicle_id": {
                     "type": "integer",
-                    "description": "Class rival vehicle_id (N of car N / vehicle N) for box_opposite/mirror"
+                    "description": "Class rival vehicle_id (N of vehicle N) for box_opposite/mirror"
                 },
                 "lap": {
                     "type": "integer",

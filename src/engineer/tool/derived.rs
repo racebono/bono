@@ -3389,7 +3389,7 @@ impl Writer<'_> {
             vec![
                 ("vehicle_id", Value::Integer(vehicle)),
                 ("lap", Value::Integer(build.lap)),
-                ("turn_index", Value::Integer(k as i64)),
+                ("turn_index", Value::Integer(k as i64 + 1)),
                 ("stint_id", stint_id),
                 ("stint_boundary", boundary),
                 ("turn_name", Value::Text(corner.name.clone())),
@@ -3461,7 +3461,7 @@ impl Writer<'_> {
                 vec![
                     ("vehicle_id", Value::Integer(vehicle)),
                     ("lap", Value::Integer(build.lap)),
-                    ("turn_index", Value::Integer(k as i64)),
+                    ("turn_index", Value::Integer(k as i64 + 1)),
                     ("wheel", Value::Integer(wheel as i64)),
                     ("surface_rise_c", real(Some(total(0)))),
                     ("surface_rise_braking_c", phase(0, 0)),
@@ -11445,11 +11445,21 @@ mod tests {
         let (_dir, engineer) = shifted_ring();
         let rows = query(
             &engineer,
-            "SELECT COUNT(*), turn_name FROM corner_passes WHERE vehicle_id = 1 AND lap = 2 GROUP BY turn_index ORDER BY turn_index",
+            "SELECT turn_index, turn_name FROM corner_passes WHERE vehicle_id = 1 AND lap = 2 GROUP BY turn_index ORDER BY turn_index",
         )
         .await;
         assert_eq!(rows.len(), 5, "{rows:?}");
-        assert!(rows[0][1].contains("T1"), "{rows:?}");
+        // Counted from 1, as the track numbers its turns
+        for (n, row) in (1..).zip(&rows) {
+            assert_eq!(row[0], n.to_string(), "{rows:?}");
+            assert!(row[1].contains(&format!("T{n}")), "{rows:?}");
+        }
+        let wheels = query(
+            &engineer,
+            "SELECT MIN(turn_index), MAX(turn_index) FROM corner_pass_wheels WHERE lap = 2",
+        )
+        .await;
+        assert_eq!(wheels[0], ["1", "5"]);
         let total = number(
             &engineer,
             "SELECT SUM(total_s) FROM corner_passes WHERE vehicle_id = 1 AND lap = 2",
@@ -11465,17 +11475,17 @@ mod tests {
         let (brake, speed, at) = (
             number(
                 &engineer,
-                "SELECT brake_m_before_apex FROM corner_passes WHERE lap = 2 AND turn_index = 0",
+                "SELECT brake_m_before_apex FROM corner_passes WHERE lap = 2 AND turn_index = 1",
             )
             .await,
             number(
                 &engineer,
-                "SELECT min_speed_kmh FROM corner_passes WHERE lap = 2 AND turn_index = 0",
+                "SELECT min_speed_kmh FROM corner_passes WHERE lap = 2 AND turn_index = 1",
             )
             .await,
             number(
                 &engineer,
-                "SELECT min_speed_at_m FROM corner_passes WHERE lap = 2 AND turn_index = 0",
+                "SELECT min_speed_at_m FROM corner_passes WHERE lap = 2 AND turn_index = 1",
             )
             .await,
         );
@@ -11614,10 +11624,10 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO corner_passes (vehicle_id, lap, turn_index, turn_name, total_s, \
              lap_invalid, in_pit, contact, low_precision, brake_m_before_apex, min_speed_kmh, exit_speed_kmh) VALUES \
-             (1, 1, 0, 'T1', 9.0, 0, 0, 0, 0, 100, 80, 100), \
-             (1, 2, 0, 'T1', 10.5, 0, 0, 0, 0, 100, 80, 100), \
-             (1, 3, 0, 'T1', 10.0, 1, 0, 0, 0, 100, 80, 100), \
-             (1, 3, 10, 'T11', 0.5, 0, 0, 0, 0, 100, 80, 100);",
+             (1, 1, 1, 'T1', 9.0, 0, 0, 0, 0, 100, 80, 100), \
+             (1, 2, 1, 'T1', 10.5, 0, 0, 0, 0, 100, 80, 100), \
+             (1, 3, 1, 'T1', 10.0, 1, 0, 0, 0, 100, 80, 100), \
+             (1, 3, 11, 'T11', 0.5, 0, 0, 0, 0, 100, 80, 100);",
         )
         .unwrap();
         let sql = SKILL
@@ -11631,7 +11641,7 @@ mod tests {
             .nth(2)
             .unwrap()
             .replace(":P", "1")
-            .replace(":TURN_INDEX", "0")
+            .replace(":TURN_INDEX", "1")
             .replace(":FROM_LAP", "2")
             .replace(":TO_LAP", "3");
         let selected = |observed: i64| {
@@ -11660,7 +11670,7 @@ mod tests {
         assert_eq!(selected(2), (3, 1));
         // The same exact index also works for inferred braking-zone names.
         conn.execute(
-            "UPDATE corner_passes SET turn_name = 'braking zone 1' WHERE turn_index = 0",
+            "UPDATE corner_passes SET turn_name = 'braking zone 1' WHERE turn_index = 1",
             [],
         )
         .unwrap();
@@ -11724,7 +11734,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(TABLES).unwrap();
         conn.execute_batch("INSERT INTO lap_stats (vehicle_id, lap, complete, green, invalid, time_s) VALUES (1, 1, 1, 1, 0, 105), (1, 2, 1, 1, 1, 100);
-            INSERT INTO corner_passes (vehicle_id, lap, turn_index, turn_name, total_s, entry_s, lap_invalid) VALUES (1, 1, 0, 'T1', 10.5, 5.5, 0), (1, 2, 0, 'T1', 10, 5, 1);").unwrap();
+            INSERT INTO corner_passes (vehicle_id, lap, turn_index, turn_name, total_s, entry_s, lap_invalid) VALUES (1, 1, 1, 'T1', 10.5, 5.5, 0), (1, 2, 1, 'T1', 10, 5, 1);").unwrap();
         let sql = SKILL
             .split_once("```sql")
             .unwrap()
@@ -11990,7 +12000,7 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO corner_passes (vehicle_id, lap, turn_index, turn_name, lap_invalid) \
-             VALUES (1, 1, 0, 'T1', 0)",
+             VALUES (1, 1, 1, 'T1', 0)",
             [],
         )
         .unwrap();
@@ -12584,7 +12594,7 @@ mod tests {
                 assert!((trace.time_at(0.0) - crossing).abs() < 0.01);
                 let entered: f64 = conn
                     .query_row(
-                        "SELECT entered_at_s FROM corner_passes WHERE lap = 1 AND turn_index = 0",
+                        "SELECT entered_at_s FROM corner_passes WHERE lap = 1 AND turn_index = 1",
                         [],
                         |row| row.get(0),
                     )
@@ -12643,12 +12653,12 @@ mod tests {
                     stream.apply_telemetry(&conn, chunk).unwrap();
                 }
                 let (rise, end): (f64, f64) = conn.query_row(
-                    "SELECT brake_rise_c, brake_end_c FROM corner_pass_wheels WHERE vehicle_id = 1 AND lap = 1 AND wheel = 0 AND turn_index = 0",
+                    "SELECT brake_rise_c, brake_end_c FROM corner_pass_wheels WHERE vehicle_id = 1 AND lap = 1 AND wheel = 0 AND turn_index = 1",
                     [], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).unwrap();
                 assert_eq!((rise, end), (200.0, 200.0), "chunk size {chunk_size}");
                 let later_rise: f64 = conn.query_row(
-                    "SELECT brake_rise_c FROM corner_pass_wheels WHERE vehicle_id = 1 AND lap = 1 AND wheel = 0 AND turn_index = 1",
+                    "SELECT brake_rise_c FROM corner_pass_wheels WHERE vehicle_id = 1 AND lap = 1 AND wheel = 0 AND turn_index = 2",
                     [], |row| row.get(0),
                 ).unwrap();
                 assert_eq!(later_rise, 0.0, "heat belongs to the first section");
@@ -12872,7 +12882,7 @@ mod tests {
             }
             let rise: f64 = conn
                 .query_row(
-                    "SELECT brake_rise_c FROM corner_pass_wheels WHERE lap = 1 AND wheel = 0 AND turn_index = 0",
+                    "SELECT brake_rise_c FROM corner_pass_wheels WHERE lap = 1 AND wheel = 0 AND turn_index = 1",
                     [],
                     |row| row.get(0),
                 )
@@ -13032,7 +13042,7 @@ mod tests {
             let lap = &stream.cars[&1].finished[0];
             assert!(!lap.green);
             let (passes, imprecise): (i64, i64) = conn.query_row(
-                "SELECT COUNT(*), MIN(low_precision) FROM corner_passes WHERE vehicle_id = 1 AND lap = 1 AND turn_index = 1",
+                "SELECT COUNT(*), MIN(low_precision) FROM corner_passes WHERE vehicle_id = 1 AND lap = 1 AND turn_index = 2",
                 [], |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
             assert_eq!((passes, imprecise), (1, 1));
@@ -13934,7 +13944,7 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(rows, [(1, 1)]);
+        assert_eq!(rows, [(2, 1)]);
     }
 
     #[test]
@@ -14078,7 +14088,7 @@ mod tests {
         let samples = partial(1990.0);
         let mut build = LapBuild::new(&samples[0], 1, Some(&layout));
         let pass = |conn: &Connection, column: &str| -> Option<Option<f64>> {
-            let sql = format!("SELECT {column} FROM corner_passes WHERE turn_index = 0");
+            let sql = format!("SELECT {column} FROM corner_passes WHERE turn_index = 1");
             conn.query_row(&sql, [], |r| r.get(0)).ok()
         };
         for sample in samples {
@@ -15418,7 +15428,7 @@ mod tests {
             let sql = sql
                 .replace(":P", "1")
                 .replace(":RIVAL", "2")
-                .replace(":TURN_INDEX", "0")
+                .replace(":TURN_INDEX", "1")
                 .replace(":OBSERVED_LAP", "3")
                 .replace(":FROM_LAP", "0")
                 .replace(":TO_LAP", "1000");
@@ -15732,7 +15742,7 @@ mod tests {
         assert!(quick.contains("TRACK"), "{quick}");
         let apex = number(
             &engineer,
-            "SELECT apex_m FROM corner_passes WHERE lap = 2 AND turn_index = 0",
+            "SELECT apex_m FROM corner_passes WHERE lap = 2 AND turn_index = 1",
         )
         .await;
         assert!((apex - 300.0).abs() < 5.0, "{apex}");
