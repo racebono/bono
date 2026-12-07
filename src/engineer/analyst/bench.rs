@@ -1220,6 +1220,7 @@ async fn run_case(
             spotter_calls: wake.spotter_calls.clone(),
             last_proactive_call: last_call.clone().or(seeded_call.clone()),
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
+            pit_entry_in_s: None,
         };
         let digest = build_digest(race, &context, DEFAULT_MAX_RIVALS);
         // What grounds the brief's numbers: the digest without what an earlier wake's model wrote
@@ -1561,6 +1562,7 @@ fn print_digests(case: &Case, prepared: &[PreparedWake]) {
                 text: c.text.clone(),
             }),
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
+            pit_entry_in_s: None,
         };
         println!(
             "===== {} wake {index} ({})\n{}",

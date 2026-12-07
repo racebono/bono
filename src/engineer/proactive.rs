@@ -318,6 +318,11 @@ impl StrategyFlipTracker {
         *self = Self::new(self.thresholds.clone());
     }
 
+    /// The call the brief covers (see `call_text`), once there is one
+    pub fn committed_move(&self) -> Option<&str> {
+        self.committed_move.as_deref()
+    }
+
     /// The brief now covers `move_id` (see `call_text`) and its projected next stop: flips are
     /// counted from them
     pub fn commit(&mut self, move_id: Option<String>, follows: Option<&StopForecast>) {

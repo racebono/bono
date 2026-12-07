@@ -9,7 +9,8 @@
 //! remarks and spotter calls, each single-line field cut at `MAX_FIELD_CHARS`.
 
 use super::{brief::BriefSnapshot, gate::WakeReason};
-use std::fmt::Write;
+use crate::engineer::proactive::ProactiveThresholds;
+use std::{collections::BTreeSet, fmt::Write};
 
 pub const BEGIN_MARKER: &str = "[BEGIN UNTRUSTED RACE DIGEST]";
 pub const END_MARKER: &str = "[END UNTRUSTED RACE DIGEST]";
@@ -22,6 +23,10 @@ const MAX_RECENT: usize = 5;
 
 /// Most characters a single-line field keeps
 const MAX_FIELD_CHARS: usize = 240;
+
+/// How many rivals beyond the listed ones `STRATEGY_NOW` still names for a surprising stop, so a
+/// whole field pitting at once stays bounded
+const MAX_FAR_STOPPERS: usize = 3;
 
 /// A class rival, as the digest lists it
 #[derive(Clone, Debug, PartialEq)]
@@ -114,8 +119,12 @@ pub struct WakeContext {
     /// lists the latest `MAX_RECENT`.
     pub spotter_calls: Vec<SpotterNote>,
     pub last_proactive_call: Option<LastProactiveCall>,
-    /// Whether this wake may propose a proactive call: not for the race's first brief alone
+    /// Whether this wake may propose a proactive call: not for the race's first brief alone, nor
+    /// after a call already said in fixed words for the same flip
     pub allow_proactive_call: bool,
+    /// Seconds to pit entry this lap, when it's so near that the wake answers in one turn without
+    /// tools
+    pub pit_entry_in_s: Option<f64>,
 }
 
 /// The digest for `input` and `wake`, listing the `max_rivals` rivals nearest to us in the class
@@ -136,9 +145,16 @@ pub fn build_digest(input: &DigestInput, wake: &WakeContext, max_rivals: usize) 
         reasons.join(", "),
         one_line(&wake.since_last_wake),
     );
-    write_block(&mut out, "STRATEGY_NOW", &input.strategy_now_text);
+    if let Some(s) = wake.pit_entry_in_s {
+        let _ = writeln!(
+            out,
+            "PIT_ENTRY: about {s:.0}s away this lap: no tools this wake, answer at once"
+        );
+    }
+    let strategy = strategy_for_digest(input, max_rivals);
+    write_block(&mut out, "STRATEGY_NOW", &strategy);
     write_block(&mut out, "WEATHER_NOW", &input.weather_now_text);
-    write_block(&mut out, "CAR", &input.car_quick_text);
+    write_block(&mut out, "CAR", &car_for_digest(&input.car_quick_text));
     write_block(
         &mut out,
         "PIT_MENU_AND_TYRES",
@@ -181,7 +197,11 @@ pub fn build_digest(input: &DigestInput, wake: &WakeContext, max_rivals: usize) 
             )
         });
     let _ = writeln!(out, "LAST_PROACTIVE_CALL: {last_call}");
-    let allowed = if wake.allow_proactive_call { "yes" } else { "no" };
+    let allowed = if wake.allow_proactive_call {
+        "yes"
+    } else {
+        "no"
+    };
     let _ = writeln!(out, "PROACTIVE_CALL_ALLOWED: {allowed}");
     out.push_str(END_MARKER);
     out
@@ -192,14 +212,67 @@ fn latest<T>(items: &[T]) -> &[T] {
     &items[items.len().saturating_sub(MAX_RECENT)..]
 }
 
-/// The `max_rivals` rivals nearest to us in class position, which is always known (unlike the
-/// gap), listed by class position, and how many farther ones are left out. Ties go to the rival
-/// ahead, so the choice doesn't depend on order.
-fn write_rivals(out: &mut String, input: &DigestInput, max_rivals: usize) {
-    if input.rivals.is_empty() {
-        out.push_str("RIVALS: none\n");
-        return;
+/// `quick`'s text without the lines the digest has sections of its own for (`STRATEGY_NOW`,
+/// `PREVIOUS_BRIEF`, `WEATHER_NOW`) and those only the answer path needs. The stint's fuel and
+/// energy outlook that ends `quick`'s `STRATEGY_NOW` is in no other section, so it stays.
+fn car_for_digest(quick: &str) -> String {
+    let lines = quick
+        .lines()
+        .filter_map(|line| match line.split(' ').next().unwrap_or_default() {
+            "STRATEGY_NOW" => {
+                (line.split_once(" | stint now: ")).map(|(_, stint)| format!("STRATEGY {stint}"))
+            }
+            "BRIEF_NOW" | "WEATHER_NOW" | "TRAFFIC" | "TRACK" | "SETUP" => None,
+            _ => Some(line.to_owned()),
+        });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// `STRATEGY_NOW` with its `rival:` rows cut to the rivals `RIVALS` lists, plus up to
+/// `MAX_FAR_STOPPERS` farther ones whose stop just made was surprising
+fn strategy_for_digest(input: &DigestInput, max_rivals: usize) -> String {
+    let listed: BTreeSet<i64> = (nearest_rivals(input, max_rivals).iter())
+        .filter_map(|rival| rival.vehicle_id)
+        .collect();
+    // Without ids there's no telling which rows are the listed rivals'
+    if listed.is_empty() {
+        return input.strategy_now_text.clone();
     }
+    let thresholds = ProactiveThresholds::default();
+    let (mut far_stoppers, mut omitted, mut omitted_pitted) = (0, 0, 0);
+    let mut lines = Vec::new();
+    for line in input.strategy_now_text.lines() {
+        let vehicle = (line.strip_prefix("rival: vehicle "))
+            .and_then(|row| row.split_once(':')?.0.parse::<i64>().ok());
+        if vehicle.is_none_or(|id| listed.contains(&id)) {
+            lines.push(line.to_owned());
+            continue;
+        }
+        // As `feed::rival_text` words it, in percent
+        let chance = (line.split_once("the stop it just made had a "))
+            .and_then(|(_, rest)| rest.split_once('%')?.0.parse::<f64>().ok());
+        let surprising = chance.is_some_and(|p| thresholds.rival_stop_is_surprising(p / 100.0));
+        if surprising && far_stoppers < MAX_FAR_STOPPERS {
+            far_stoppers += 1;
+            lines.push(line.to_owned());
+        } else {
+            omitted += 1;
+            omitted_pitted += u32::from(chance.is_some());
+        }
+    }
+    if omitted > 0 {
+        let pitted = match omitted_pitted {
+            0 => String::new(),
+            n => format!(" ({n} just pitted)"),
+        };
+        lines.push(format!("rival: {omitted} farther rivals omitted{pitted}"));
+    }
+    lines.join("\n")
+}
+
+/// The `max_rivals` rivals nearest to us in class position, which is always known (unlike the
+/// gap). Ties go to the rival ahead, so the choice doesn't depend on order.
+fn nearest_rivals(input: &DigestInput, max_rivals: usize) -> Vec<&RivalDigestLine> {
     let mut nearest: Vec<&RivalDigestLine> = input.rivals.iter().collect();
     nearest.sort_by(|a, b| {
         (a.class_pos.abs_diff(input.our_class_pos))
@@ -207,8 +280,19 @@ fn write_rivals(out: &mut String, input: &DigestInput, max_rivals: usize) {
             .then(a.class_pos.cmp(&b.class_pos))
             .then_with(|| a.car_number.cmp(&b.car_number))
     });
-    let omitted = nearest.len().saturating_sub(max_rivals);
     nearest.truncate(max_rivals);
+    nearest
+}
+
+/// The `max_rivals` nearest rivals, listed by class position, and how many farther ones are left
+/// out
+fn write_rivals(out: &mut String, input: &DigestInput, max_rivals: usize) {
+    if input.rivals.is_empty() {
+        out.push_str("RIVALS: none\n");
+        return;
+    }
+    let mut nearest = nearest_rivals(input, max_rivals);
+    let omitted = input.rivals.len() - nearest.len();
     nearest.sort_by_key(|rival| rival.class_pos);
 
     out.push_str("RIVALS (gap: + ahead of us, - behind):\n");
@@ -382,6 +466,7 @@ mod tests {
                 text: "Stay out, the engine likes one stop.".into(),
             }),
             allow_proactive_call: true,
+            pit_entry_in_s: None,
         }
     }
 
@@ -671,6 +756,23 @@ mod tests {
     }
 
     #[test]
+    fn digest_says_when_pit_entry_is_too_near_for_tools() {
+        let mut wake = sample_wake();
+        let out = build_digest(&sample_digest_input(), &wake, 10);
+        assert!(!out.contains("PIT_ENTRY"), "{out}");
+        wake.pit_entry_in_s = Some(22.4);
+        let out = build_digest(&sample_digest_input(), &wake, 10);
+        assert!(
+            out.contains(
+                "since last wake: 5 laps; FCY started on L23\n\
+                 PIT_ENTRY: about 22s away this lap: no tools this wake, answer at once\n\
+                 STRATEGY_NOW:"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn digest_says_whether_a_proactive_call_is_allowed_and_how_the_last_one_went() {
         let mut wake = sample_wake();
         wake.allow_proactive_call = false;
@@ -683,6 +785,121 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    #[test]
+    fn digest_car_drops_the_lines_it_has_elsewhere_or_only_the_answer_path_needs() {
+        let mut input = sample_digest_input();
+        let kept = [
+            "QUICK lap 23 S2 | delta +0.10s",
+            "SESSION race | green",
+            "LAPS last 2:18.1",
+            "WEATHER air 18 C | track 22 C",
+            "FORECAST rain in 10 min",
+            "CONDITIONS drying",
+            "SESSIONS race next",
+            "ENERGY VE 40% | fuel 38.4 L",
+            "TYRES FL 80",
+            "ENGINE water 90 C",
+            "ALERTS (act now) none",
+            "INFO pit window open",
+        ];
+        let dropped = [
+            "STRATEGY_NOW #1 stay out: P3.0 in class",
+            "BRIEF_NOW FRESH | call: \"Stay out\"",
+            "WEATHER_NOW rain level 20%",
+            "TRAFFIC left: clear | right: clear",
+            "TRACK T1 in 200 m",
+            "SETUP modified | 1 change",
+        ];
+        input.car_quick_text = kept
+            .iter()
+            .chain(&dropped)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = build_digest(&input, &sample_wake(), 10);
+        for line in kept {
+            assert!(
+                out.contains(&format!("\n  {line}\n")),
+                "{line:?} missing: {out}"
+            );
+        }
+        for line in dropped {
+            assert!(!out.contains(line), "{line:?} kept: {out}");
+        }
+
+        // The stint's outlook, which no other section has, outlives the rest of its line
+        input.car_quick_text =
+            "STRATEGY_NOW #1 stay out | next rival stops: x | stint now: fuel 2.90 L/lap | tank 90.0 L"
+                .into();
+        let out = build_digest(&input, &sample_wake(), 10);
+        assert!(
+            out.contains("CAR:\n  STRATEGY fuel 2.90 L/lap | tank 90.0 L\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn digest_strategy_names_the_listed_rivals_and_a_few_surprising_stoppers() {
+        // P1 to P30 around us at P21, vehicle n at Pn
+        let mut input = sample_digest_input();
+        input.rivals = (1..=30)
+            .filter(|&pos| pos != 21)
+            .map(|pos| RivalDigestLine {
+                vehicle_id: Some(pos.into()),
+                ..rival(pos, &format!("Car P{pos}"), f64::NAN)
+            })
+            .collect();
+        let others = [
+            "calibration: fuel measured",
+            "pace: Medium 2:18",
+            "search: 64 races",
+            "plan: #1 stay out",
+        ];
+        let row = |id: u32| {
+            let stop = match id {
+                // Surprising, from far off: only the first three are named
+                2..=5 => "; the stop it just made had a 5% chance",
+                // Expected, from far off
+                6 => "; the stop it just made had a 80% chance",
+                _ => "",
+            };
+            format!("rival: vehicle {id}: stops ~L31{stop}")
+        };
+        input.strategy_now_text = (others.iter().map(|line| line.to_string()))
+            .chain((1..=30).filter(|&id| id != 21).map(row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = build_digest(&input, &sample_wake(), DEFAULT_MAX_RIVALS);
+
+        for line in others {
+            assert!(
+                out.contains(&format!("\n  {line}\n")),
+                "{line:?} missing: {out}"
+            );
+        }
+        for id in (1..=30u32).filter(|&id| id != 21) {
+            let named = out.contains(&format!("rival: vehicle {id}:"));
+            let expected = id.abs_diff(21) <= 5 || (2..=4).contains(&id);
+            assert_eq!(named, expected, "vehicle {id}: {out}");
+        }
+        // 29 rivals less 10 listed and 3 stoppers; vehicles 5 and 6 pitted among the rest
+        assert!(
+            out.contains("\n  rival: 16 farther rivals omitted (2 just pitted)\nWEATHER_NOW:"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn digest_strategy_keeps_every_rival_row_without_vehicle_ids() {
+        let mut input = digest_with_rivals(4);
+        input.strategy_now_text = "plan: #1 stay out\nrival: vehicle 12: stops ~L31".into();
+        let out = build_digest(&input, &sample_wake(), 2);
+        assert!(
+            out.contains("STRATEGY_NOW:\n  plan: #1 stay out\n  rival: vehicle 12: stops ~L31\n"),
+            "{out}"
+        );
     }
 
     #[test]

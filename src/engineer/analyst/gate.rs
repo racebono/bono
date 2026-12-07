@@ -6,7 +6,7 @@
 //!
 //! A pure state machine: the worker passes the race in, with the time, tick after tick.
 
-use super::brief::{BriefCheckState, BriefSnapshot};
+use super::brief::{BriefCheckState, BriefSnapshot, InvalidateTag};
 use crate::engineer::proactive::ProactiveThresholds;
 use std::{mem, time::Duration};
 
@@ -16,8 +16,15 @@ pub struct WakeConfig {
     /// Least time between the starts of two wakes before a standard reason may start another, so
     /// clustered events batch into one wake
     pub standard_cooldown: Duration,
+    /// The shorter cooldown of a brief invalidated by the weather while strategy is in play (see
+    /// `GateInput::strategy_pressure`): a genuine wetness or rain step wakes at once, but rain
+    /// flickering between two levels can't wake the analyst more often than this
+    pub weather_cooldown: Duration,
     /// What counts as a surprising rival stop, shared with the proactive calls
     pub thresholds: ProactiveThresholds,
+    /// Laps after a surprising rival stop woke the analyst in which only a nearby rival's wakes it
+    /// again at the same wetness step, so a wave of stops doesn't wake it over and over
+    pub rival_surprise_cooldown_laps: u32,
     /// How much the most damaged part (0-1) must worsen to wake the analyst
     pub damage_delta_threshold: f64,
     /// How many laps before the projected stop to wake the analyst, once a stint
@@ -28,7 +35,9 @@ impl Default for WakeConfig {
     fn default() -> Self {
         Self {
             standard_cooldown: Duration::from_secs(90),
+            weather_cooldown: Duration::from_secs(15),
             thresholds: ProactiveThresholds::default(),
+            rival_surprise_cooldown_laps: 3,
             damage_delta_threshold: 0.10,
             pit_approach_laps: 3,
         }
@@ -72,7 +81,8 @@ pub enum WakeReason {
     /// Our projected stop is a few laps away
     ApproachingStop,
     OurPitStopFinished,
-    /// One of the current brief's `INVALIDATE_WHEN` tags fired
+    /// One of the current brief's `INVALIDATE_WHEN` tags fired. A wetness or rain tag firing
+    /// while strategy is in play waits only for the shorter `weather_cooldown`.
     BriefInvalidated,
 }
 
@@ -101,7 +111,8 @@ impl WakeReason {
 }
 
 /// The race at one tick of the worker. The gate compares it with the previous ticks itself, except
-/// for `unexpected_rival_stop` and `pilot_remark`: events the worker sets for one tick only.
+/// for `unexpected_rival_stop`, `nearby_rival_stop` and `pilot_remark`: events the worker sets for
+/// one tick only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GateInput {
     pub is_race: bool,
@@ -145,10 +156,15 @@ pub struct GateInput {
     /// Class rivals pitted this tick: the lowest chance (0-1) the strategy engine gave one of
     /// those stops. Set for one tick only.
     pub unexpected_rival_stop: Option<f64>,
+    /// The same, of the rivals near us only (also counted in `unexpected_rival_stop`)
+    pub nearby_rival_stop: Option<f64>,
     /// LMU's wetness step (an index into `weather::STEPS`)
     pub wetness_step: u8,
     /// The plugin's rain level (an index into `weather::LEVELS`)
     pub rain_level: u8,
+    /// Strategy is in play: the strategy engine's top move isn't the one the brief covers, or it
+    /// leads the best distinct call narrowly. The worker's to set.
+    pub strategy_pressure: bool,
     /// The pilot's remark the answer path flagged as bearing on strategy. Set for one tick only.
     pub pilot_remark: Option<String>,
 }
@@ -225,13 +241,21 @@ pub struct WakeGate {
     invalidated_brief_s: Option<f64>,
     /// The weather change (`weather_change_at`) that woke the analyst
     weather_woken_at: Option<f64>,
+    /// Our lap and the wetness step when a rival's stop last woke the analyst
+    rival_woken_at: Option<(u32, u8)>,
     /// The reasons of the wake in flight
     in_flight: Option<Vec<WakeReason>>,
     /// When the last wake started
     last_wake_s: Option<f64>,
     /// Standard reasons waiting for a wake
     pending: Vec<WakeReason>,
+    /// The pending reasons include a brief the weather invalidated while strategy is in play:
+    /// they wait for `weather_cooldown` only
+    pending_weather: bool,
 }
+
+/// The wetness step from which slicks and wets cross over (`weather::STEPS`: 12.5% wet)
+const CROSSOVER_WETNESS_STEP: u8 = 2;
 
 impl WakeGate {
     pub fn new(config: WakeConfig) -> Self {
@@ -244,9 +268,11 @@ impl WakeGate {
             approach_woken_at_stops: None,
             invalidated_brief_s: None,
             weather_woken_at: None,
+            rival_woken_at: None,
             in_flight: None,
             last_wake_s: None,
             pending: Vec::new(),
+            pending_weather: false,
         }
     }
 
@@ -280,6 +306,7 @@ impl WakeGate {
             let mut reasons = urgent;
             let in_flight = self.in_flight.take();
             let superseding = in_flight.is_some();
+            self.pending_weather = false;
             for reason in mem::take(&mut self.pending)
                 .into_iter()
                 .chain(in_flight.into_iter().flatten())
@@ -303,6 +330,7 @@ impl WakeGate {
         if self.in_flight.is_some() || !self.cooled_down(input.now_s) {
             return WakeDecision::DeferCooldown;
         }
+        self.pending_weather = false;
         let reasons = mem::take(&mut self.pending);
         self.start(input.now_s, &reasons);
         WakeDecision::Start {
@@ -324,8 +352,11 @@ impl WakeGate {
     }
 
     fn cooled_down(&self, now_s: f64) -> bool {
-        (self.last_wake_s)
-            .is_none_or(|last| now_s - last >= self.config.standard_cooldown.as_secs_f64())
+        let cooldown = match self.pending_weather {
+            true => self.config.weather_cooldown,
+            false => self.config.standard_cooldown,
+        };
+        (self.last_wake_s).is_none_or(|last| now_s - last >= cooldown.as_secs_f64())
     }
 
     fn urgent_reasons(&mut self, now: &GateInput) -> Vec<WakeReason> {
@@ -401,9 +432,15 @@ impl WakeGate {
             self.weather_woken_at = now.weather_change_at;
             reasons.push(WakeReason::WeatherSurprise);
         }
-        if (now.unexpected_rival_stop)
-            .is_some_and(|p| self.config.thresholds.rival_stop_is_surprising(p))
-        {
+        let surprising = |chance: Option<f64>| {
+            chance.is_some_and(|p| self.config.thresholds.rival_stop_is_surprising(p))
+        };
+        let cooled = self.rival_woken_at.is_none_or(|(lap, wetness_step)| {
+            wetness_step != now.wetness_step
+                || now.lap >= lap + self.config.rival_surprise_cooldown_laps
+        });
+        if surprising(now.unexpected_rival_stop) && (cooled || surprising(now.nearby_rival_stop)) {
+            self.rival_woken_at = Some((now.lap, now.wetness_step));
             reasons.push(WakeReason::RivalSurpriseStop);
         }
         if let Some(prev) = &self.prev {
@@ -428,15 +465,33 @@ impl WakeGate {
         {
             self.invalidated_brief_s = Some(brief.as_of_session_time_s);
             reasons.push(WakeReason::BriefInvalidated);
+            if weather_invalidated_in_play(brief, now) {
+                self.pending_weather = true;
+            }
         }
         reasons
     }
 }
 
+/// Whether a wetness or rain tag of `brief` fired at `now` while strategy is in play: the engine
+/// disagrees with the brief or leads narrowly, or the track is (or was, for the brief) in the
+/// slick-wet crossover
+fn weather_invalidated_in_play(brief: &BriefSnapshot, now: &GateInput) -> bool {
+    let state = now.check_state();
+    let weather_fired = (brief.brief.invalidate_when.iter()).any(|tag| {
+        matches!(
+            tag,
+            InvalidateTag::WetnessStepChange | InvalidateTag::RainLevelChange
+        ) && tag.fired(&brief.baseline, &state)
+    });
+    let crossover = now.wetness_step.max(brief.baseline.wetness_step) >= CROSSOVER_WETNESS_STEP;
+    weather_fired && (now.strategy_pressure || crossover)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engineer::analyst::brief::{Brief, InvalidateTag, MIN_BRIEF_AFTER_LAPS, Posture};
+    use crate::engineer::analyst::brief::{Brief, MIN_BRIEF_AFTER_LAPS, Posture};
 
     fn dry_lap(lap: u32) -> GateInput {
         GateInput {
@@ -461,8 +516,10 @@ mod tests {
             weather_forecast_surprising: false,
             weather_plan_surprising: false,
             unexpected_rival_stop: None,
+            nearby_rival_stop: None,
             wetness_step: 0,
             rain_level: 0,
+            strategy_pressure: false,
             pilot_remark: None,
         }
     }
@@ -539,6 +596,7 @@ mod tests {
         let rival_stop = |now_s, prob| GateInput {
             now_s,
             unexpected_rival_stop: Some(prob),
+            nearby_rival_stop: Some(prob),
             ..dry_lap(12)
         };
         // Rival 1's unexpected stop starts a standard wake
@@ -579,6 +637,36 @@ mod tests {
     }
 
     #[test]
+    fn a_wave_of_distant_rival_stops_wakes_once_in_a_few_laps() {
+        let mut gate = baseline_done_gate();
+        let mut tick = |lap, wetness_step, nearby, wakes: bool| {
+            let input = GateInput {
+                unexpected_rival_stop: Some(0.05),
+                nearby_rival_stop: nearby,
+                wetness_step,
+                ..dry_lap(lap)
+            };
+            let expected = match wakes {
+                true => standard(vec![WakeReason::RivalSurpriseStop]),
+                false => WakeDecision::None,
+            };
+            assert_eq!(gate.evaluate(&input, None), expected, "lap {lap}");
+            gate.mark_finished();
+        };
+        tick(10, 0, None, true);
+        tick(11, 0, None, false);
+        // A nearby rival's still wakes, unless its stop was expected
+        tick(12, 0, Some(0.5), false);
+        tick(12, 0, Some(0.05), true);
+        // Three laps counted from that wake
+        tick(14, 0, None, false);
+        tick(15, 0, None, true);
+        // The track's wetness changed: another wave
+        tick(16, 1, None, true);
+        tick(17, 1, None, false);
+    }
+
+    #[test]
     fn quiet_green_laps_after_baseline_never_wake() {
         let mut gate = baseline_done_gate();
         for lap in 2..=15 {
@@ -592,6 +680,7 @@ mod tests {
         let rival_stop = |now_s| GateInput {
             now_s,
             unexpected_rival_stop: Some(0.05),
+            nearby_rival_stop: Some(0.05),
             ..dry_lap(12)
         };
         let quiet = |now_s| GateInput {
@@ -659,7 +748,10 @@ mod tests {
             strategy_flip: true,
             ..dry_lap(2)
         };
-        assert_eq!(gate.evaluate(&shift_soon, None), WakeDecision::DeferCooldown);
+        assert_eq!(
+            gate.evaluate(&shift_soon, None),
+            WakeDecision::DeferCooldown
+        );
         let immediate_soon = GateInput {
             now_s: 150.0,
             immediate_strategy_flip: true,
@@ -764,6 +856,127 @@ mod tests {
         }
         assert_eq!(
             evaluate(&mut gate, 1 + MIN_BRIEF_AFTER_LAPS),
+            standard(vec![WakeReason::BriefInvalidated])
+        );
+    }
+
+    /// A brief written at `as_of_s` for the race at `baseline`, made stale by `tags`
+    fn brief_at(as_of_s: f64, baseline: &GateInput, tags: Vec<InvalidateTag>) -> BriefSnapshot {
+        BriefSnapshot {
+            as_of_session_time_s: as_of_s,
+            trigger: "initial_baseline".into(),
+            baseline: baseline.check_state(),
+            brief: Brief {
+                posture: Posture::WaitAndSee,
+                call: "Stay out on slicks while the track holds.".into(),
+                why: "Light drizzle.".into(),
+                pilot_context: None,
+                contingencies: vec![],
+                invalidate_when: tags,
+                invalidate_note: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_weather_invalidation_in_play_skips_the_standard_cooldown() {
+        let weather_tags = || {
+            vec![
+                InvalidateTag::WetnessStepChange,
+                InvalidateTag::RainLevelChange,
+            ]
+        };
+        let at = |now_s, wetness_step, rain_level, strategy_pressure| GateInput {
+            now_s,
+            wetness_step,
+            rain_level,
+            strategy_pressure,
+            ..dry_lap(2)
+        };
+
+        // Into the crossover band (12.5% wet): wakes 30 s after the last wake, not 90 s
+        let mut gate = baseline_done_gate();
+        let brief = brief_at(100.0, &at(100.0, 1, 1, false), weather_tags());
+        assert_eq!(
+            gate.evaluate(&at(130.0, 2, 1, false), Some(&brief)),
+            standard(vec![WakeReason::BriefInvalidated])
+        );
+        // Drying out of the band counts too
+        let mut gate = baseline_done_gate();
+        let brief = brief_at(100.0, &at(100.0, 2, 1, false), weather_tags());
+        assert_eq!(
+            gate.evaluate(&at(130.0, 1, 1, false), Some(&brief)),
+            standard(vec![WakeReason::BriefInvalidated])
+        );
+
+        // A step below the band while the engine disagrees with the brief, or leads narrowly
+        let mut gate = baseline_done_gate();
+        let brief = brief_at(100.0, &at(100.0, 0, 0, true), weather_tags());
+        assert_eq!(
+            gate.evaluate(&at(130.0, 1, 0, true), Some(&brief)),
+            standard(vec![WakeReason::BriefInvalidated])
+        );
+        gate.mark_finished();
+        // Rain flickering back right after: held to the 15 s weather cooldown
+        let brief = brief_at(130.0, &at(130.0, 1, 0, true), weather_tags());
+        assert_eq!(
+            gate.evaluate(&at(135.0, 1, 1, true), Some(&brief)),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(
+            gate.evaluate(&at(145.0, 1, 1, true), Some(&brief)),
+            standard(vec![WakeReason::BriefInvalidated])
+        );
+        // Not while a wake is in flight: the change waits for it
+        let brief = brief_at(145.0, &at(145.0, 1, 1, true), weather_tags());
+        assert_eq!(
+            gate.evaluate(&at(170.0, 1, 2, true), Some(&brief)),
+            WakeDecision::DeferCooldown
+        );
+        gate.mark_finished();
+        assert_eq!(
+            gate.evaluate(&at(171.0, 1, 2, true), Some(&brief)),
+            standard(vec![WakeReason::BriefInvalidated])
+        );
+    }
+
+    #[test]
+    fn routine_invalidations_still_wait_for_the_standard_cooldown() {
+        let at = |now_s, lap, wetness_step, strategy_pressure| GateInput {
+            now_s,
+            wetness_step,
+            strategy_pressure,
+            ..dry_lap(lap)
+        };
+
+        // A drizzle step outside the crossover, with the engine agreeing with the brief
+        let mut gate = baseline_done_gate();
+        let tags = vec![InvalidateTag::WetnessStepChange];
+        let brief = brief_at(100.0, &at(100.0, 1, 0, false), tags);
+        assert_eq!(
+            gate.evaluate(&at(130.0, 1, 1, false), Some(&brief)),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(
+            gate.evaluate(&at(150.0, 1, 0, false), Some(&brief)),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(
+            gate.evaluate(&at(190.0, 1, 0, false), Some(&brief)),
+            standard(vec![WakeReason::BriefInvalidated])
+        );
+
+        // A lap timer, even in the crossover with strategy in play: only the weather tags skip it
+        let mut gate = baseline_done_gate();
+        let tags = vec![InvalidateTag::AfterLaps(MIN_BRIEF_AFTER_LAPS)];
+        let brief = brief_at(100.0, &at(100.0, 1, 3, true), tags);
+        let timer_up = 1 + MIN_BRIEF_AFTER_LAPS;
+        assert_eq!(
+            gate.evaluate(&at(130.0, timer_up, 3, true), Some(&brief)),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(
+            gate.evaluate(&at(190.0, timer_up, 3, true), Some(&brief)),
             standard(vec![WakeReason::BriefInvalidated])
         );
     }
