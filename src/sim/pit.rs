@@ -637,6 +637,11 @@ pub trait PitService: Send + Sync {
     fn read(&self) -> anyhow::Result<PitMenu>;
     /// Writes `change`, checked against `menu` (the menu as last read)
     fn write(&self, menu: &PitMenu, change: &Resolved) -> anyhow::Result<()>;
+    /// Whether `request_stop` can be called: the game has a pit request, and the pilot lets the
+    /// engineer make it. Cheap: no blocking
+    fn takes_stop_requests(&self) -> bool {
+        false
+    }
     /// `true` requests a stop, `false` cancels one
     fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
         let _ = request;

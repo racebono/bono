@@ -75,8 +75,8 @@ impl Default for ProactiveThresholds {
             lead_time_min_s: 2.0,
             follows_min_share: 0.6,
             follows_action_laps: 5,
-            follows_min_lap_shift: 2,
-            follows_min_restarts: 2,
+            follows_min_lap_shift: 3,
+            follows_min_restarts: 3,
         }
     }
 }
@@ -742,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn tracker_track2_fires_on_near_term_follows_shift_held_for_two_restarts() {
+    fn tracker_track2_fires_on_near_term_follows_shift_held_for_three_restarts() {
         let staying = |follows| plan(Move::StayOut, 5, CLEAR, Some(follows));
         let tracker = || {
             let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
@@ -762,6 +762,10 @@ mod tests {
         );
         assert_eq!(
             wet_soon.observe(12, &snap(1300.0, 64, staying(stop(15, "Wet", 0.85)))),
+            None
+        );
+        assert_eq!(
+            wet_soon.observe(12, &snap(1400.0, 64, staying(stop(15, "Wet", 0.85)))),
             Some(FlipKind::FollowsShift {
                 lap_median: 15,
                 compound: "wet".into()
@@ -769,13 +773,13 @@ mod tests {
         );
         // Reported once
         assert_eq!(
-            wet_soon.observe(13, &snap(1400.0, 64, staying(stop(15, "Wet", 0.85)))),
+            wet_soon.observe(13, &snap(1500.0, 64, staying(stop(15, "Wet", 0.85)))),
             None
         );
 
-        // Too far off, too few races, or a lap's jitter on the same compound: quiet
+        // Too far off, too few races, or two laps' jitter on the same compound: quiet
         let quiet = |mut tracker: StrategyFlipTracker, lap: u32, follows: StopForecast| {
-            (0..3)
+            (0..4)
                 .map(|n| {
                     tracker.observe(
                         lap,
@@ -788,6 +792,26 @@ mod tests {
         assert!(quiet(tracker(), 12, stop(15, "Wet", 0.4)));
         let mut jitter = StrategyFlipTracker::new(ProactiveThresholds::default());
         jitter.commit(Some("stay out".into()), Some(&stop(15, "Wet", 0.9)));
-        assert!(quiet(jitter, 12, stop(16, "Wet", 0.9)));
+        assert!(quiet(jitter, 12, stop(17, "Wet", 0.9)));
+        // Three laps on the same compound is a shift
+        let mut later = StrategyFlipTracker::new(ProactiveThresholds::default());
+        later.commit(Some("stay out".into()), Some(&stop(15, "Wet", 0.9)));
+        let flips: Vec<_> = (0..3)
+            .map(|n| {
+                let follows = staying(stop(12, "Wet", 0.9));
+                later.observe(10, &snap(1200.0 + 100.0 * n as f64, 64, follows))
+            })
+            .collect();
+        assert_eq!(
+            flips,
+            [
+                None,
+                None,
+                Some(FlipKind::FollowsShift {
+                    lap_median: 12,
+                    compound: "wet".into()
+                })
+            ]
+        );
     }
 }

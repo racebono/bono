@@ -21,6 +21,9 @@ const MAX_BRIEF_WORDS: usize = 250;
 /// two.
 pub const MIN_BRIEF_AFTER_LAPS: u32 = 5;
 
+/// The wetness step from which slicks and wets cross over (`weather::STEPS`: 12.5% wet)
+pub const CROSSOVER_WETNESS_STEP: u8 = 2;
+
 /// How the brief stands towards the strategy engine's ranking
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,8 +170,9 @@ pub struct PitSetup {
     pub fuel_leave_l: Option<f64>,
     #[serde(default)]
     pub energy_leave_pct: Option<f64>,
-    /// Exact mountable compound name from PIT_MENU_AND_TYRES (e.g. "Wet", "Medium"), or null to
-    /// leave as set
+    /// Exact mountable compound name from PIT_MENU_AND_TYRES (e.g. "Wet", "Medium"),
+    /// `"no_change"` to keep the fitted tyres (cancelling any staged change), or null to leave as
+    /// set
     #[serde(default)]
     pub tyres: Option<String>,
     /// Exact repair option as listed under PIT_MENU_AND_TYRES's `repair:` line, or null to leave
@@ -283,11 +287,32 @@ impl Brief {
 }
 
 impl BriefSnapshot {
-    /// Whether one of the brief's tags has fired since it was written. A lap count lower than the
-    /// brief's means a new session, so the brief is stale whatever its tags.
-    pub fn is_stale(&self, now: &BriefCheckState) -> bool {
-        now.lap < self.baseline.lap
-            || (self.brief.invalidate_when.iter()).any(|tag| tag.fired(&self.baseline, now))
+    /// The brief's tags that have fired since it was written. Drizzle stopping (rain level 1 to 0)
+    /// on a track short of the slick-wet crossover doesn't fire `rain_level_change` unless
+    /// strategy is in play (`GateInput::strategy_pressure`): nothing the brief covers changes.
+    pub fn fired_tags(
+        &self,
+        now: &BriefCheckState,
+        strategy_pressure: bool,
+    ) -> impl Iterator<Item = InvalidateTag> + '_ {
+        let base = &self.baseline;
+        let drizzle_stopped = base.rain_level == 1
+            && now.rain_level == 0
+            && base.wetness_step.max(now.wetness_step) < CROSSOVER_WETNESS_STEP;
+        let now = *now;
+        (self.brief.invalidate_when.iter().copied()).filter(move |tag| {
+            tag.fired(base, &now)
+                && !(*tag == InvalidateTag::RainLevelChange
+                    && drizzle_stopped
+                    && !strategy_pressure)
+        })
+    }
+
+    /// Whether one of the brief's tags has fired since it was written ([`Self::fired_tags`]). A
+    /// lap count lower than the brief's means a new session, so the brief is stale whatever its
+    /// tags.
+    pub fn is_stale(&self, now: &BriefCheckState, strategy_pressure: bool) -> bool {
+        now.lap < self.baseline.lap || self.fired_tags(now, strategy_pressure).next().is_some()
     }
 
     /// The brief as compact text for the answer path, one field per line, marked if `stale`
@@ -361,11 +386,16 @@ impl BriefStore {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// The latest brief and whether it's stale at `now` or was at an earlier read, if there is one
-    pub fn read_current(&self, now: &BriefCheckState) -> Option<(BriefSnapshot, bool)> {
+    /// The latest brief and whether it's stale at `now` (with strategy in play or not, see
+    /// [`BriefSnapshot::fired_tags`]) or was at an earlier read, if there is one
+    pub fn read_current(
+        &self,
+        now: &BriefCheckState,
+        strategy_pressure: bool,
+    ) -> Option<(BriefSnapshot, bool)> {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let (snap, stale) = current.as_mut()?;
-        *stale = *stale || snap.is_stale(now);
+        *stale = *stale || snap.is_stale(now, strategy_pressure);
         Some((snap.clone(), *stale))
     }
 
@@ -482,22 +512,67 @@ mod tests {
                 InvalidateTag::AfterLaps(4),
             ],
         );
-        assert!(!snap.is_stale(&BriefCheckState {
-            lap: 26,
-            ..baseline
-        }));
-        assert!(snap.is_stale(&BriefCheckState {
+        assert!(!snap.is_stale(
+            &BriefCheckState {
+                lap: 26,
+                ..baseline
+            },
+            false
+        ));
+        assert!(snap.is_stale(
+            &BriefCheckState {
+                under_fcy: false,
+                ..baseline
+            },
+            false
+        ));
+        assert!(snap.is_stale(
+            &BriefCheckState {
+                pit_stops: 1,
+                ..baseline
+            },
+            false
+        ));
+        assert!(snap.is_stale(
+            &BriefCheckState {
+                lap: 27,
+                ..baseline
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn drizzle_stopping_short_of_the_crossover_fires_only_with_strategy_in_play() {
+        let tags = vec![InvalidateTag::RainLevelChange];
+        let state = |wetness_step, rain_level| BriefCheckState {
+            lap: 10,
             under_fcy: false,
-            ..baseline
-        }));
-        assert!(snap.is_stale(&BriefCheckState {
-            pit_stops: 1,
-            ..baseline
-        }));
-        assert!(snap.is_stale(&BriefCheckState {
-            lap: 27,
-            ..baseline
-        }));
+            pit_stops: 0,
+            wetness_step,
+            rain_level,
+        };
+        let stale =
+            |from, to, pressure| sample_snapshot(from, tags.clone()).is_stale(&to, pressure);
+        // Rain 1 to 0 on a damp track, with the engine agreeing with the brief: not stale
+        assert!(!stale(state(1, 1), state(1, 0), false));
+        assert!(!stale(state(0, 1), state(1, 0), false));
+        // With strategy in play, at or from the crossover, or rain starting: stale
+        assert!(stale(state(1, 1), state(1, 0), true));
+        assert!(stale(state(2, 1), state(1, 0), false));
+        assert!(stale(state(1, 1), state(2, 0), false));
+        assert!(stale(state(1, 0), state(1, 1), false));
+        assert!(stale(state(1, 2), state(1, 0), false));
+        // Another tag still fires on its own
+        let mut snap = sample_snapshot(state(1, 1), tags.clone());
+        snap.brief
+            .invalidate_when
+            .push(InvalidateTag::WetnessStepChange);
+        assert!(snap.is_stale(&state(0, 0), false));
+        assert_eq!(
+            snap.fired_tags(&state(0, 0), false).collect::<Vec<_>>(),
+            [InvalidateTag::WetnessStepChange]
+        );
     }
 
     #[test]
@@ -516,7 +591,7 @@ mod tests {
         let mut trust = sample_snapshot(baseline, tags.clone());
         trust.brief.posture = Posture::TrustEngine;
         store.publish(trust);
-        let (snap, stale) = store.read_current(&at_lap(40)).unwrap();
+        let (snap, stale) = store.read_current(&at_lap(40), false).unwrap();
         assert_eq!(snap.brief.invalidate_when, [InvalidateTag::FcyStarts]);
         assert!(!stale);
         let text = snap.render_text(false);
@@ -526,8 +601,8 @@ mod tests {
             let mut snap = sample_snapshot(baseline, tags.clone());
             snap.brief.posture = posture;
             store.publish(snap);
-            assert!(!store.read_current(&at_lap(14)).unwrap().1);
-            let (snap, stale) = store.read_current(&at_lap(15)).unwrap();
+            assert!(!store.read_current(&at_lap(14), false).unwrap().1);
+            let (snap, stale) = store.read_current(&at_lap(15), false).unwrap();
             assert!(stale);
             assert_eq!(
                 snap.brief.invalidate_when,
@@ -539,8 +614,8 @@ mod tests {
         let mut long = sample_snapshot(baseline, vec![InvalidateTag::AfterLaps(8)]);
         long.brief.posture = Posture::WaitAndSee;
         store.publish(long);
-        assert!(!store.read_current(&at_lap(17)).unwrap().1);
-        assert!(store.read_current(&at_lap(18)).unwrap().1);
+        assert!(!store.read_current(&at_lap(17), false).unwrap().1);
+        assert!(store.read_current(&at_lap(18), false).unwrap().1);
     }
 
     #[test]
@@ -654,19 +729,22 @@ mod tests {
         };
         store.publish(sample_snapshot(baseline, vec![InvalidateTag::FcyEnds]));
         let (snap, stale) = store
-            .read_current(&BriefCheckState {
-                under_fcy: false,
-                ..baseline
-            })
+            .read_current(
+                &BriefCheckState {
+                    under_fcy: false,
+                    ..baseline
+                },
+                false,
+            )
             .unwrap();
         assert_eq!(snap.baseline.lap, 10);
         assert!(stale);
         // A new FCY doesn't bring the expired brief back
-        assert!(store.read_current(&baseline).unwrap().1);
+        assert!(store.read_current(&baseline, false).unwrap().1);
         store.publish(sample_snapshot(baseline, vec![InvalidateTag::FcyEnds]));
-        assert!(!store.read_current(&baseline).unwrap().1);
+        assert!(!store.read_current(&baseline, false).unwrap().1);
         store.clear();
-        assert!(store.read_current(&baseline).is_none());
+        assert!(store.read_current(&baseline, false).is_none());
     }
 
     #[test]

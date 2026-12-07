@@ -106,10 +106,14 @@ impl PitService for LmuPit {
         Ok(())
     }
 
+    fn takes_stop_requests(&self) -> bool {
+        self.requests_on.load(Ordering::Relaxed)
+    }
+
     /// Presses the pilot's Pit Request key, which toggles the request: only when it changes what
     /// the pilot asked for, and checked by LMU showing it.
     fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
-        if !self.requests_on.load(Ordering::Relaxed) {
+        if !self.takes_stop_requests() {
             bail!(
                 "the pilot turned stop requests off in Bono's settings (\"Let the engineer request \
                  pit stops\")"

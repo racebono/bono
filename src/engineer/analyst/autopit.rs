@@ -1,5 +1,6 @@
-//! Prepared pit stops: the race analyst's `pit_setup` set in the game's pit menu, and a stop to the
-//! flag kept topped up lap by lap without the model (`AnalystOutput::pit_setup`).
+//! Prepared pit stops: the race analyst's `pit_setup` set in the game's pit menu (and the stop
+//! requested when it's for this lap), and a stop to the flag kept topped up lap by lap without the
+//! model (`AnalystOutput::pit_setup`).
 //!
 //! Bono never touches the menu with the car in the pit lane or stopped in its box, outside green
 //! or full course yellow running, or in a field the pilot changed since our last stop (on the
@@ -10,7 +11,10 @@
 use super::brief::{PitFuelMode, PitSetup};
 use crate::{
     engineer::{pit::PitTool, tool::ToFinish},
-    sim::pit::{CornerMap, Fit, Number, PitChange, PitMenu, Position, Tyre, TyreRequest},
+    sim::pit::{
+        CornerMap, Fit, NoChangeTag, Number, PitChange, PitMenu, Position, StopOutcome, Tyre,
+        TyreRequest,
+    },
 };
 use std::sync::Arc;
 
@@ -146,10 +150,20 @@ pub fn fuel_target(
     Ok(Some((field, target, band)))
 }
 
-/// The tyres to fit for `compound`: new ones of it on all four corners, `None` if they're already
-/// fitted, `Err` if a corner doesn't offer it new
+/// The tyres to fit for `compound`: new ones of it on all four corners, or none for `no_change`.
+/// `None` if the menu already has that, `Err` if a corner doesn't offer it new
 fn tyre_change(compound: &str, menu: &PitMenu) -> Result<Option<CornerMap<TyreRequest>>, ()> {
     let corners = menu.corners.as_ref().ok_or(())?;
+    let all = |request: TyreRequest| CornerMap {
+        fl: Some(request.clone()),
+        fr: Some(request.clone()),
+        rl: Some(request.clone()),
+        rr: Some(request),
+    };
+    if compound.eq_ignore_ascii_case("no_change") {
+        let ticked = corners.iter().any(|c| c.fitted.is_some());
+        return Ok(ticked.then(|| all(TyreRequest::NoChange(NoChangeTag::NoChange))));
+    }
     let new = |c: &crate::sim::pit::CornerMenu, name: &str| {
         c.tyres.iter().any(|t| !t.used && t.compound == name)
     };
@@ -171,19 +185,11 @@ fn tyre_change(compound: &str, menu: &PitMenu) -> Result<Option<CornerMap<TyreRe
     if corners.iter().all(fitted) {
         return Ok(None);
     }
-    let fit = || {
-        Some(TyreRequest::Fit(Fit {
-            compound: name.clone(),
-            used: false,
-            tread_pct: None,
-        }))
-    };
-    Ok(Some(CornerMap {
-        fl: fit(),
-        fr: fit(),
-        rl: fit(),
-        rr: fit(),
-    }))
+    Ok(Some(all(TyreRequest::Fit(Fit {
+        compound: name,
+        used: false,
+        tread_pct: None,
+    }))))
 }
 
 /// The repair `option` to select, as the game names it (its own words, in its language): `None` if
@@ -256,12 +262,13 @@ pub fn plan(
 /// What a prepare did, for the call it goes with
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Nothing written: the menu had it already, it's the pilot's, or the car can't be prepared
-    /// where it is
+    /// Nothing written or requested: the menu had it already, it's the pilot's, or the car can't
+    /// be prepared where it is
     Unchanged,
-    /// Written, and the menu shows all of it
+    /// Written or the stop requested, and the menu shows all of it
     Set,
-    /// Something asked for isn't in the menu: not offered, not taken, or the change failed
+    /// Something asked for isn't done: not offered, not taken, or the change or the stop request
+    /// failed
     Incomplete,
 }
 
@@ -293,7 +300,8 @@ pub type SeenStore = Arc<tokio::sync::Mutex<Option<Seen>>>;
 
 /// Sets `setup` in the menu (only its fuel when `fuel_only`, for the lap's sync), unless the car
 /// is in the pits or the race isn't `racing`, and around the fields the pilot changed. With no
-/// setup it only looks at the menu, to tell the pilot's changes from Bono's.
+/// setup it only looks at the menu, to tell the pilot's changes from Bono's. A setup for this lap
+/// then has the stop requested, where the game and the pilot's setting take requests.
 pub async fn prepare(
     tool: &PitTool,
     seen: &SeenStore,
@@ -305,6 +313,10 @@ pub async fn prepare(
 ) -> Outcome {
     let mut seen = seen.lock().await;
     let last = seen.clone();
+    let request = racing
+        && !fuel_only
+        && setup.as_ref().is_some_and(|setup| setup.for_this_lap)
+        && tool.takes_stop_requests();
     let result = tool
         .change_with(move |menu| {
             let now = Seen::observe(last.as_ref(), pit_stops, menu);
@@ -312,11 +324,11 @@ pub async fn prepare(
                 Some(setup) => plan(&setup, menu, &to_finish, now.edited, fuel_only),
                 None => Plan::default(),
             };
-            ((now, plan.unavailable), plan.change)
+            ((now, plan.unavailable, menu.position), plan.change)
         })
         .await;
     match result {
-        Ok(((mut now, unavailable), applied)) => {
+        Ok(((mut now, unavailable, mut position), applied)) => {
             let complete = unavailable.is_empty();
             if !complete {
                 log::info!(
@@ -324,11 +336,12 @@ pub async fn prepare(
                     unavailable.join(", ")
                 );
             }
-            let outcome = match applied {
+            let mut outcome = match applied {
                 None if complete => Outcome::Unchanged,
                 None => Outcome::Incomplete,
                 Some(applied) => {
                     now.set_by_us(&applied.menu);
+                    position = applied.menu.position;
                     if !applied.missing.is_empty() {
                         log::warn!(
                             "The prepared stop didn't take: {}",
@@ -342,6 +355,19 @@ pub async fn prepare(
                 }
             };
             *seen = Some(now);
+            // Only from plainly on track: the game's key toggles the request
+            if request && position == Position::OnTrack {
+                match tool.request_stop(true).await {
+                    Ok(StopOutcome::Requested) if outcome == Outcome::Unchanged => {
+                        outcome = Outcome::Set;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::warn!("Couldn't request the prepared stop: {e:#}");
+                        outcome = Outcome::Incomplete;
+                    }
+                }
+            }
             outcome
         }
         Err(e) => {
@@ -361,7 +387,10 @@ pub(crate) mod tests {
             tests::{iracing_menu, menu},
         },
     };
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
 
     pub(crate) fn setup(fuel_mode: PitFuelMode) -> PitSetup {
         PitSetup {
@@ -538,6 +567,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn no_change_unticks_the_tyres_staged_before() {
+        let keep = PitSetup {
+            tyres: Some("No_Change".into()),
+            ..setup(PitFuelMode::Keep)
+        };
+        let planned = |menu: &PitMenu, edited: Edited, fuel_only: bool| {
+            plan(&keep, menu, &ToFinish::default(), edited, fuel_only)
+        };
+        let untick = Some(TyreRequest::NoChange(NoChangeTag::NoChange));
+        for mut menu in [menu(), iracing_menu()] {
+            // Nothing staged: already no change
+            assert_eq!(planned(&menu, Edited::default(), false), Plan::default());
+            // One corner staged is enough to untick all four
+            menu.corners.as_mut().unwrap()[2].fitted = Some(1);
+            let change = planned(&menu, Edited::default(), false).change.unwrap();
+            let CornerMap { fl, fr, rl, rr } = &change.tyres;
+            assert_eq!([fl, fr, rl, rr], [&untick; 4]);
+            let resolved = crate::sim::pit::check(&menu, &change).unwrap();
+            assert_eq!(resolved.tyres, [Some(None); 4]);
+            // The pilot's tyres, and the fuel sync, are left alone
+            let edited = Edited {
+                tyres: true,
+                ..Edited::default()
+            };
+            assert_eq!(planned(&menu, edited, false), Plan::default());
+            assert_eq!(planned(&menu, Edited::default(), true), Plan::default());
+        }
+        let mut without = menu();
+        without.corners = None;
+        let missing = planned(&without, Edited::default(), false);
+        assert_eq!(missing.unavailable, vec!["tyres"]);
+    }
+
+    #[test]
     fn repair_takes_an_option_the_menu_offers() {
         let mut lmu = menu();
         lmu.repair = Some(Choice {
@@ -646,6 +709,11 @@ pub(crate) mod tests {
     pub(crate) struct Game {
         pub menu: Mutex<PitMenu>,
         writes: Mutex<u32>,
+        /// Whether it takes stop requests (off, as in a game without them)
+        pub takes_requests: AtomicBool,
+        /// Stop requests fail
+        request_fails: AtomicBool,
+        requests: Mutex<Vec<bool>>,
     }
 
     impl Game {
@@ -653,7 +721,15 @@ pub(crate) mod tests {
             Arc::new(Self {
                 menu: Mutex::new(menu),
                 writes: Mutex::new(0),
+                takes_requests: AtomicBool::new(false),
+                request_fails: AtomicBool::new(false),
+                requests: Mutex::default(),
             })
+        }
+
+        /// The stop requests and cancels made
+        pub(crate) fn requests(&self) -> Vec<bool> {
+            self.requests.lock().unwrap().clone()
         }
 
         pub(crate) fn writes(&self) -> u32 {
@@ -702,6 +778,19 @@ pub(crate) mod tests {
                 menu.repair.as_mut().unwrap().current = repair;
             }
             Ok(())
+        }
+
+        fn takes_stop_requests(&self) -> bool {
+            self.takes_requests.load(Relaxed)
+        }
+
+        fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
+            self.requests.lock().unwrap().push(request);
+            if self.request_fails.load(Relaxed) {
+                anyhow::bail!("LMU hasn't shown the change");
+            }
+            self.menu.lock().unwrap().position = Position::StopRequested;
+            Ok(StopOutcome::Requested)
         }
     }
 
@@ -759,6 +848,69 @@ pub(crate) mod tests {
         // After our stop, it's prepared again
         assert_eq!(sync(50.0, 1).await, Outcome::Set);
         assert_eq!(game.energy(), 50.0);
+    }
+
+    /// A game with `menu` that takes stop requests
+    fn requesting(menu: PitMenu) -> (Arc<Game>, PitTool) {
+        let game = Game::new(menu);
+        game.takes_requests.store(true, Relaxed);
+        (game.clone(), PitTool::new(game))
+    }
+
+    async fn prepare_in(tool: &PitTool, setup: PitSetup, racing: bool, fuel_only: bool) -> Outcome {
+        let seen = SeenStore::default();
+        let to_finish = ToFinish::default();
+        prepare(tool, &seen, 0, racing, Some(setup), fuel_only, to_finish).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_for_this_lap_is_requested_once() {
+        // With the menu as wanted already, and with it written first
+        for (pct, writes) in [(100.0, 0), (30.0, 1)] {
+            let (game, tool) = requesting(menu_at(pct));
+            let full = setup(PitFuelMode::Full);
+            let outcome = prepare_in(&tool, full.clone(), true, false).await;
+            assert_eq!(outcome, Outcome::Set, "{pct}");
+            assert_eq!((game.writes(), game.requests()), (writes, vec![true]));
+            // Requested already: the key isn't pressed again
+            let outcome = prepare_in(&tool, full, true, false).await;
+            assert_eq!(outcome, Outcome::Unchanged, "{pct}");
+            assert_eq!(game.requests(), vec![true]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_stop_is_requested_unless_it_is_for_this_lap_and_may_be() {
+        let now = setup(PitFuelMode::Full);
+        let staged = PitSetup {
+            for_this_lap: false,
+            ..now.clone()
+        };
+        let on_track = Position::OnTrack;
+        for (what, setup, position, takes, racing, fuel_only) in [
+            ("pre-staged", staged, on_track, true, true, false),
+            ("requests off", now.clone(), on_track, false, true, false),
+            ("fuel sync", now.clone(), on_track, true, true, true),
+            ("not racing", now.clone(), on_track, true, false, false),
+            ("in the pits", now.clone(), Position::Entering, true, true, false),
+            ("unknown", now, Position::Unknown, true, true, false),
+        ] {
+            let mut menu = menu_at(30.0);
+            menu.position = position;
+            let (game, tool) = requesting(menu);
+            game.takes_requests.store(takes, Relaxed);
+            prepare_in(&tool, setup, racing, fuel_only).await;
+            assert!(game.requests().is_empty(), "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stop_request_keeps_the_menu_and_is_incomplete() {
+        let (game, tool) = requesting(menu_at(30.0));
+        game.request_fails.store(true, Relaxed);
+        let outcome = prepare_in(&tool, setup(PitFuelMode::Full), true, false).await;
+        assert_eq!(outcome, Outcome::Incomplete);
+        assert_eq!((game.energy(), game.requests()), (100.0, vec![true]));
     }
 
     #[tokio::test(start_paused = true)]

@@ -186,6 +186,8 @@ impl RaceAnalyst {
             let lap_s = progress.last_lap.as_ref().and_then(|lap| lap.time_s);
             let track = running.deps.tool().track_now();
             tick.time_to_pit_entry_s = time_to_pit_entry_s(track.as_ref(), running.key.1, lap_s);
+            tick.race.in_pit_lane = (track.as_ref())
+                .is_some_and(|track| track.epoch == running.key.1 && track.in_pit_lane);
             tick.pilot_lang = race.lang.to_string();
             tick.auto_prepare_pit_stops = race.auto_prepare;
             running.handle.push_state(tick);
@@ -469,6 +471,8 @@ fn next_tick(
             // The worker's to set, from the plans and the brief they cover
             strategy_pressure: false,
             pilot_remark: None,
+            // The caller's to set, from the track now
+            in_pit_lane: false,
         },
         weather_surprise: surprise.cloned(),
         rival_stop_chances,

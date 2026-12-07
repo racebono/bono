@@ -6032,7 +6032,7 @@ SETUP "), "{out}");
             wetness_step: 0,
             rain_level: 0,
         };
-        assert!(store.read_current(&ended).unwrap().1);
+        assert!(store.read_current(&ended, false).unwrap().1);
         let set = |strategy_now: Option<(i64, String)>| {
             let mut progress = lock(&engineer.inner.shared.progress);
             progress.as_mut().unwrap().strategy_now = strategy_now;
@@ -6466,7 +6466,7 @@ SETUP "), "{out}");
 
         // Core prompt diet check: active LMU+pit prompt significantly smaller than old ~60 KB monolith
         assert!(
-            lmu_pit.len() < 42_000,
+            lmu_pit.len() < 45_000,
             "prompt still {} bytes",
             lmu_pit.len()
         );

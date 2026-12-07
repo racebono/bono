@@ -363,6 +363,24 @@ impl PitTool {
         .context("the pit change stopped")?
     }
 
+    /// Whether code may call `request_stop` (see [`PitService::takes_stop_requests`])
+    pub fn takes_stop_requests(&self) -> bool {
+        self.service.takes_stop_requests()
+    }
+
+    /// A stop request (or cancel) for code rather than the model, one at a time with every change
+    pub async fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
+        let one = self.one_at_a_time.clone().lock_owned().await;
+        let service = self.service.clone();
+        // The lock goes with the key press, which runs to the end even if the caller goes away
+        tokio::task::spawn_blocking(move || {
+            let _one = one;
+            service.request_stop(request)
+        })
+        .await
+        .context("the pit request stopped")?
+    }
+
     async fn stop(&self, turn: u64, request: bool) -> anyhow::Result<String> {
         let service = self.service.clone();
         let outcome = tokio::task::spawn_blocking(move || service.request_stop(request))

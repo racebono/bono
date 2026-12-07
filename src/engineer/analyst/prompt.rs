@@ -120,7 +120,7 @@ Stay silent for a track-limit warning, a routine confirmation, a rival's stop th
 - deadline: when it's no longer worth saying: pit_entry_this_lap, end_of_lap, after_laps:N or after_seconds:N (5 to 180).
 - invalidate_when: the brief's tags that would make it wrong, or an empty list.
 
-pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, or null. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so.";
+pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, \"no_change\" to keep the fitted tyres (cancels a staged change), or null to leave as set. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so.";
 
 /// The analyst's system prompt
 pub fn analyst_system_prompt() -> &'static str {
@@ -323,8 +323,8 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        // About 80 of them document `pit_setup`
-        assert!(words < 1210, "{words} words");
+        // About 95 of them document `pit_setup`
+        assert!(words < 1225, "{words} words");
     }
 
     #[test]
@@ -341,6 +341,7 @@ mod tests {
             "energy_leave_pct",
             "keep",
             "PIT_MENU_AND_TYRES",
+            "\"no_change\" to keep the fitted tyres",
             "lists it under repair, or null to leave as set",
             "Never say in proactive_call's text that the pit menu is already set",
         ] {
