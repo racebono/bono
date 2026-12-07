@@ -619,9 +619,9 @@ fn priority(wake: &WakeEvent) -> u8 {
     match wake {
         WakeEvent::LapFinished => 0,
         WakeEvent::WeatherChanged => 1,
-        WakeEvent::WeatherSurprise => 2,
-        WakeEvent::PhaseChanged => 3,
-        WakeEvent::RivalPitStateChanged { .. } => 4,
+        WakeEvent::RivalPitStateChanged { .. } => 2,
+        WakeEvent::WeatherSurprise => 3,
+        WakeEvent::PhaseChanged => 4,
         WakeEvent::OurStopFinished => 5,
         WakeEvent::Damage => 6,
     }
@@ -934,6 +934,16 @@ mod tests {
         // The standings' compounds are fitted, without a lap on Softs
         let cal = handle.calibration().unwrap();
         assert!(cal.pace.iter().any(|pace| pace.compound == soft()));
+    }
+
+    #[test]
+    fn a_rival_pitting_never_outranks_a_phase_change_or_a_weather_surprise() {
+        let rival = priority(&WakeEvent::RivalPitStateChanged {
+            vehicle_id: AHEAD,
+            pit: RivalPit::Entered,
+        });
+        assert!(priority(&WakeEvent::PhaseChanged) > rival);
+        assert!(priority(&WakeEvent::WeatherSurprise) > rival);
     }
 
     #[test]

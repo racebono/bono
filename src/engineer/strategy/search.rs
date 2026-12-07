@@ -33,6 +33,9 @@ const MIN_SPLIT_SHARE: f64 = 0.1;
 /// about 2 × this many races' simulation however long the search has run. About 1 s in release,
 /// estimated from 2 × 1024 races measured at about 4 s, while the worker's search waits for it
 const MAX_QUERY_RACES: usize = 256;
+/// The most cars we `box opposite` or `mirror`: each adds up to 6 moves, and in a pit wave
+/// (rain, a full-course yellow) most of the field requests its stop at once
+const MAX_CONDITIONAL_TARGETS: usize = 2;
 /// A forecast point with this rain chance or more counts as rain, for the short fill to the
 /// forecast's next change
 const RAINY_CHANCE: f64 = 0.5;
@@ -337,14 +340,15 @@ impl SearchSession {
     ///   holds it, else full, and with two stops or more to go, short fills of half a tank and to
     ///   the forecast's next change between rain and dry; with and without a repair when we have
     ///   bodywork damage;
-    /// - `box opposite` and `mirror` the class car directly ahead within the reaction gap, and any
-    ///   within a pit loss whose stop is requested, each with a fuel stop keeping our set (when
+    /// - `box opposite` and `mirror` the class car directly ahead within the reaction gap, then
+    ///   the closest within a pit loss whose stop is requested, up to
+    ///   [`MAX_CONDITIONAL_TARGETS`] in all, each with a fuel stop keeping our set (when
     ///   that's legal and wanted), a new dry set and a new wet one (our own compound when it's of
     ///   that kind and may be fitted). Never when staying out isn't legal: either may resolve to
     ///   it.
     ///
     /// Typically 5 to 20 moves; at most `6 × (compounds + 1) + 1 + 6 × targets`, 43 with four
-    /// compounds, damage, two stops or more to go and two targets
+    /// compounds, damage, two stops or more to go and every target
     pub fn generate_root_moves(&self) -> Vec<Move> {
         let root = &self.root;
         let Some(us) = root.cars.iter().find(|car| car.is_us) else {
@@ -428,7 +432,7 @@ impl SearchSession {
             }
         }
 
-        // Conditional moves on the car ahead, and on any close car whose stop is requested
+        // Conditional moves on the car ahead, and on the closest cars whose stop is requested
         if !stay_legal {
             return moves;
         }
@@ -442,17 +446,19 @@ impl SearchSession {
             targets.push(ahead.vehicle_id);
         }
         let pit_loss_s = self.cal.pit_costs.lane_loss_s;
-        for car in root
+        let mut pitting = root
             .cars
             .iter()
-            .filter(|car| !car.is_us && car.pit_requested)
-        {
-            if race_gap_s(car, us, self.ref_lap_s).abs() <= pit_loss_s
-                && !targets.contains(&car.vehicle_id)
-            {
-                targets.push(car.vehicle_id);
-            }
-        }
+            .filter(|car| !car.is_us && car.pit_requested && !targets.contains(&car.vehicle_id))
+            .map(|car| {
+                let gap_s = race_gap_s(car, us, self.ref_lap_s).abs();
+                (gap_s, car.vehicle_id)
+            })
+            .filter(|&(gap_s, _)| gap_s <= pit_loss_s)
+            .collect::<Vec<_>>();
+        pitting.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let free = MAX_CONDITIONAL_TARGETS - targets.len();
+        targets.extend(pitting.into_iter().take(free).map(|(_, id)| id));
         let repair_bodywork = us.damage_residual_s * laps_left as f64 > us.repair_s;
         let services = [false, true].into_iter().filter_map(|wet| {
             let compound =
@@ -1546,6 +1552,28 @@ mod tests {
             targets(vec![car(2, 999.0, false), car(3, 1001.0, true)]),
             [2, 3]
         );
+
+        // 4) In a pit wave only the car ahead and the closest requested stops are targets,
+        // equal gaps going to the lower id
+        let wave = || {
+            (10..22)
+                .rev()
+                .map(|id| car(id, 1000.0 + (id / 2) as f64, true))
+        };
+        assert_eq!(targets(wave().collect()), [10, 11]);
+        let ahead = car(2, 999.0, false);
+        assert_eq!(targets(wave().chain([ahead.clone()]).collect()), [2, 10]);
+        let moves = |cars: Vec<CarSimState>| {
+            let mut all = vec![ours.clone()];
+            all.extend(cars);
+            let root = race(RaceLength::Laps { total: 30 }, dry(), all);
+            let session = session(root, calibration(1.0), dry_forecast());
+            session.moves().len()
+        };
+        assert_eq!(
+            moves(wave().chain([ahead.clone()]).collect()),
+            moves(vec![ahead, car(10, 1005.0, true)])
+        );
     }
 
     /// Us alone with fuel for `fuel_laps`, `laps_left` to the flag after this lap
@@ -1955,6 +1983,10 @@ mod tests {
         let snap = fine.snapshot(WakeEvent::LapFinished, 0.0);
         assert!(snap.plans.len() > 1);
         assert!(snap.plans[0].lead_over_distinct_call.is_some());
-        assert!(snap.plans[1..].iter().all(|p| p.lead_over_distinct_call.is_none()));
+        assert!(
+            snap.plans[1..]
+                .iter()
+                .all(|p| p.lead_over_distinct_call.is_none())
+        );
     }
 }

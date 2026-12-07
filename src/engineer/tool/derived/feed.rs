@@ -919,11 +919,10 @@ impl Followed {
             return Ok(None);
         };
         let telemetry_id = our.i("telemetry_id").unwrap_or(i64::MAX);
-        let damaged = car_state(conn, now.us, telemetry_id)?.is_some_and(|s| severity(&s) > 0);
-        if !damaged {
+        let Some(state) = car_state(conn, now.us, telemetry_id)?.filter(|s| severity(s) > 0) else {
             self.damage_since_lap = None;
             return Ok(None);
-        }
+        };
         let lap = our.i("lap").unwrap_or(0);
         let since_lap = *self.damage_since_lap.get_or_insert(lap);
         let sectors = rows(
@@ -933,6 +932,7 @@ impl Followed {
         )?;
         Ok(Some(LiveDamageInput {
             has_bodywork_damage: true,
+            parts_detached: state.b("parts_detached"),
             since_lap,
             clean_sector_s: sectors.iter().map_while(|s| s.f("best_s")).collect(),
             current_sector_s: sectors.iter().map_while(|s| s.f("current_lap_s")).collect(),
@@ -1229,18 +1229,25 @@ fn write_calibration(conn: &Connection, cal: &CalibrationSnapshot) -> rusqlite::
         let source = match pace.source {
             PaceSource::Weekend => "this weekend's laps",
             PaceSource::History => "earlier weekends' laps",
-            PaceSource::Prior => "no laps: the shipped prior",
+            PaceSource::OtherWetness { weekend: true } => {
+                "this weekend's laps at other wetness, carried here by the wetness curve"
+            }
+            PaceSource::OtherWetness { weekend: false } => {
+                "earlier weekends' laps at other wetness, carried here by the wetness curve"
+            }
+            PaceSource::Prior => "no laps on it: the shipped prior",
         };
         strategy_row(
             conn,
             "pace",
             format!(
-                "{}: {:.2} s (±{:.2}) clear lap on fresh tyres, from {source} ({:.0} of ours); \
-                 a fresh set lasts {:.0} laps",
+                "{}: {:.2} s (±{:.2}) clear lap on fresh tyres, from {source} ({:.0} of ours at \
+                 this wetness, {:.0} at any); a fresh set lasts {:.0} laps",
                 pace.compound.name,
                 pace.lap_s.mean,
                 pace.lap_s.sd,
                 pace.own_laps,
+                pace.own_laps_any_wetness,
                 pace.fresh_laps_to_floor,
             ),
             vec![
@@ -2140,5 +2147,56 @@ mod tests {
         let line = strategy_now_line(&strategy, None);
         assert!(line.ends_with("runs dry in 1.5% of races"), "{line}");
         assert!(!line.contains("rival") && !line.contains("stint"), "{line}");
+    }
+
+    #[test]
+    fn a_compound_seen_only_at_other_wetness_says_so() {
+        use crate::engineer::strategy::calibration::{CompoundPace, Estimate, PitCosts};
+        let conn = tables();
+        let estimate = |mean| Estimate { mean, sd: 0.5 };
+        let cal = CalibrationSnapshot {
+            pace: vec![CompoundPace {
+                compound: Compound::from_name("Medium"),
+                lap_s: estimate(95.4),
+                own_laps: 0.0,
+                own_laps_any_wetness: 14.0,
+                source: PaceSource::OtherWetness { weekend: true },
+                fresh_laps_to_floor: 30.0,
+            }],
+            use_per_lap: estimate(2.5),
+            uses_energy: false,
+            tyre_laps_to_floor: None,
+            recent_residual_s: None,
+            damage_residual_s: 0.0,
+            lap_noise_sd_s: 0.3,
+            pit_costs: PitCosts {
+                lane_loss_s: 25.0,
+                lane_loss_sd_s: 2.0,
+                refuel_rate_l_per_s: 2.0,
+                refuel_rate_sd_l_per_s: 0.1,
+                energy_rate_pct_per_s: 2.0,
+                tyre_change_s: 6.0,
+                tyre_change_sd_s: 0.5,
+                tyres_after_fuel: false,
+                repair_s_per_severity: 10.0,
+                min_stop_s: None,
+            },
+            low_confidence: false,
+        };
+        write_calibration(&conn, &cal).unwrap();
+        let summary: String = conn
+            .query_row(
+                "SELECT summary FROM strategy_now WHERE kind = 'pace'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            summary.contains(
+                "from this weekend's laps at other wetness, carried here by the wetness curve \
+                 (0 of ours at this wetness, 14 at any)"
+            ),
+            "{summary}"
+        );
     }
 }

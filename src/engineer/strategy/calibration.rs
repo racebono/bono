@@ -1104,8 +1104,10 @@ pub struct FitContext {
 /// Our damage as the derived thread sees it now
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveDamageInput {
-    /// `parts_detached`, or aero, suspension, engine or transmission damage
+    /// Bodywork damage a repair mends: a `car_state.body_damage_*` zone at 1 or more
     pub has_bodywork_damage: bool,
+    /// `car_state.parts_detached`: our damaged laps are too far from our pace to fit
+    pub parts_detached: bool,
     /// The lap it happened on. Later complete laps are damaged laps; this one is only partly
     pub since_lap: i64,
     /// Our clean time in each sector of the lap (`sectors_now.best_s`)
@@ -1155,7 +1157,10 @@ pub enum PaceSource {
     Weekend,
     /// Only Bono Cloud's
     History,
-    /// No laps: the shipped prior
+    /// None at about this wetness, only at others (this weekend's among them when `weekend`):
+    /// carried here by the fitted wetness curve, which between laps follows the shipped one
+    OtherWetness { weekend: bool },
+    /// No laps on it: the shipped prior
     Prior,
 }
 
@@ -1168,6 +1173,8 @@ pub struct CompoundPace {
     pub lap_s: Estimate,
     /// Our own laps on it at this wetness step, other tracks' and builds' counted at their weight
     pub own_laps: f64,
+    /// The same at any wetness
+    pub own_laps_any_wetness: f64,
     pub source: PaceSource,
     /// Laps a fresh set lasts to [`WEAR_FLOOR_PCT`] at this wetness
     pub fresh_laps_to_floor: f64,
@@ -1372,22 +1379,28 @@ impl FittedCalibration {
             .filter(|(_, compound)| !compound.name.is_empty())
             .map(|(c, compound)| {
                 let lap = now(compound);
-                let seen: Vec<&SeenLap> = self
-                    .seen
-                    .iter()
-                    .filter(|s| s.compound == c && s.step == step)
-                    .collect();
-                let source = if seen.iter().any(|s| s.weekend) {
+                let on: Vec<&SeenLap> = self.seen.iter().filter(|s| s.compound == c).collect();
+                let here: Vec<&SeenLap> = on.iter().copied().filter(|s| s.step == step).collect();
+                let source = if here.iter().any(|s| s.weekend) {
                     PaceSource::Weekend
-                } else if seen.is_empty() {
-                    PaceSource::Prior
-                } else {
+                } else if !here.is_empty() {
                     PaceSource::History
+                } else if !on.is_empty() {
+                    PaceSource::OtherWetness {
+                        weekend: on.iter().any(|s| s.weekend),
+                    }
+                } else {
+                    PaceSource::Prior
+                };
+                // An empty sum is -0, which would print as "-0"
+                let ours = |laps: &[&SeenLap]| {
+                    laps.iter().filter(|s| s.ours).map(|s| s.weight).sum::<f64>() + 0.0
                 };
                 CompoundPace {
                     compound: compound.clone(),
                     lap_s: self.over_draws(|p| self.lap_time_with(p, None, &lap)),
-                    own_laps: seen.iter().filter(|s| s.ours).map(|s| s.weight).sum(),
+                    own_laps: ours(&here),
+                    own_laps_any_wetness: ours(&on),
                     source,
                     fresh_laps_to_floor: (100.0 - WEAR_FLOOR_PCT)
                         / self.wear_with(&self.mean, compound, current_wetness),
@@ -1633,11 +1646,7 @@ impl LapPool {
         full: f64,
         rivals: &[RivalStartingState],
     ) -> Vec<LapFacts<'a>> {
-        let damaged_from = ctx
-            .live_damage
-            .as_ref()
-            .filter(|d| d.has_bodywork_damage)
-            .map(|d| d.since_lap);
+        let live_damage = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage);
         let close = |row: &LapRow| {
             row.gap_ahead_end_s
                 .is_some_and(|g| g.is_finite() && g < TRAFFIC_CLOSE_S)
@@ -1715,8 +1724,12 @@ impl LapPool {
                 let previous = batch
                     .laps
                     .get(&(row.session.clone(), row.vehicle_id, row.lap - 1));
-                let damaged =
-                    current && row.is_player && damaged_from.is_some_and(|l| row.lap >= l);
+                // Ours since the damage. The impact lap is only partly damaged, and a lap with
+                // parts off is too far from our pace to read; the rest are fitted with the damage
+                // offset, so they read our pace whatever their heavy damage
+                let damage =
+                    live_damage.filter(|d| current && row.is_player && row.lap >= d.since_lap);
+                let damaged = damage.is_some_and(|d| row.lap > d.since_lap && !d.parts_detached);
                 facts.push(LapFacts {
                     row,
                     source,
@@ -1733,10 +1746,13 @@ impl LapPool {
                     close: close(row) && previous.is_some_and(close),
                     lapped: row.lapped_by_faster_class == Some(true),
                     ages,
+                    damaged,
                     in_fit: clean_pace(row)
                         && row.lap > 1
-                        && row.heavy_damage != Some(true)
-                        && !damaged,
+                        && match damage {
+                            Some(_) => damaged,
+                            None => row.heavy_damage != Some(true),
+                        },
                 });
             }
         }
@@ -1863,7 +1879,8 @@ impl LapPool {
 /// | `13n + 2`     | lapped by a faster class                                          |
 /// | `13n + 3`     | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
 /// | `13n + 4`     | our own extra log pace per unit of wetness                        |
-/// | `13n + 5 + s` | this weekend's session `s`'s log level, shared by every car       |
+/// | `13n + 5`     | our bodywork damage's log pace loss (fitted, then left out)       |
+/// | `13n + 6 + s` | this weekend's session `s`'s log level, shared by every car       |
 ///
 /// The last two compounds are a generic dry slick and generic Wets, standing for any compound
 /// the fit has no laps on. Between knots a curve is linear. Each car's level (its offset for its
@@ -1923,14 +1940,19 @@ impl Layout {
         self.load() + 4
     }
 
+    /// On our laps since our bodywork damage only: the simulator adds the damage residual instead
+    fn damage(&self) -> usize {
+        self.load() + 5
+    }
+
     /// A session of this weekend's level, when it's in the fit
     fn session(&self, session: &SessionId) -> Option<usize> {
         let s = self.sessions.iter().position(|s| s == session)?;
-        Some(self.load() + 5 + s)
+        Some(self.load() + 6 + s)
     }
 
     fn len(&self) -> usize {
-        self.load() + 5 + self.sessions.len()
+        self.load() + 6 + self.sessions.len()
     }
 
     /// A compound's place: the fitted one of its name in any case, else the generic one of its
@@ -2072,6 +2094,11 @@ const SESSION_LEVEL_SD: f64 = 0.02;
 /// Our own deviations from the class, centred on 0. Guesses
 const OUR_WET_SD: f64 = 0.02;
 const OUR_AGE_SD: f64 = 0.0005;
+/// Our bodywork damage's log pace loss, centred on 0 and never negative: weakly informative, so
+/// our damaged laps set it wherever a clean lap of ours sets our level, and otherwise it shares
+/// their slowness with our level in the session. A guess: two spreads (~6%) cover most damage
+/// still driven on, short of [`DAMAGE_MOST_SHARE`]
+const DAMAGE_SD: f64 = 0.03;
 /// Closer than this behind a car at both ends of a lap, it was held up
 const TRAFFIC_CLOSE_S: f64 = 1.0;
 /// Track temperature's reference, °C: its term is 0 here
@@ -2133,8 +2160,11 @@ struct LapFacts<'a> {
     /// Its effective tyre age at the start with each case's chance: one case, or two after a
     /// stop that may have kept the tyres
     ages: Vec<(f64, f64)>,
-    /// In the fit: clean, green, past lap 1, without heavy damage, and not one of our damaged
-    /// laps (those are the damage residual's)
+    /// One of our laps this session completed wholly after our bodywork damage, fitted with the
+    /// damage's offset
+    damaged: bool,
+    /// In the fit: clean, green and past lap 1; a rival's (or ours from before) without heavy
+    /// damage, ours since our damage only when `damaged` and no parts are off
     in_fit: bool,
 }
 
@@ -2242,6 +2272,9 @@ fn fit_laps<'a>(
         for &(p, age) in &fact.ages {
             let mut shared = layout.entries(&fact.conditions(age), fact.row.is_player, fact.close);
             shared.extend(session_level(fact).map(|s| (s, 1.0)));
+            if fact.damaged {
+                shared.push((layout.damage(), 1.0));
+            }
             rows.push(DesignRow {
                 y: fact.y,
                 weight: fact.weight * p,
@@ -2266,8 +2299,11 @@ fn fit_laps<'a>(
                 any = true;
             }
         };
-        if ridge.shared[layout.load()] < 0.0 {
-            pin(layout.load());
+        // Nor can damage
+        for i in [layout.load(), layout.damage()] {
+            if ridge.shared[i] < 0.0 {
+                pin(i);
+            }
         }
         for c in 0..layout.n() {
             for k in 0..6 {
@@ -2354,6 +2390,7 @@ impl Layout {
         prior.single(self.lapped(), 0.0, LAPPED_SD);
         prior.single(self.temp(), 0.0, TEMP_SD);
         prior.single(self.our_wet(), 0.0, OUR_WET_SD);
+        prior.single(self.damage(), 0.0, DAMAGE_SD);
         for session in &self.sessions {
             let s = self.session(session).expect("a laid-out session");
             prior.single(s, 0.0, SESSION_LEVEL_SD);
@@ -2988,7 +3025,11 @@ fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTre
         let (true, Some(level)) = (current, level) else {
             continue;
         };
-        let predicted = (level + fact.log_offset(&laps.layout, &laps.mean.shared, false)).exp();
+        let mut log_predicted = level + fact.log_offset(&laps.layout, &laps.mean.shared, false);
+        if fact.damaged {
+            log_predicted += laps.mean.shared[laps.layout.damage()];
+        }
+        let predicted = log_predicted.exp();
         let most = laps.ridge.delta * predicted;
         let r = (fact.y.exp() - predicted).clamp(-most, most);
         recent
@@ -3000,8 +3041,9 @@ fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTre
 }
 
 /// Our bodywork damage's loss per lap, from 0 to [`DAMAGE_MOST_SHARE`] of our clean lap: over the
-/// clean green laps completed since, weighed towards the latest and never trimmed as outliers;
-/// before one completes, the live sectors' loss so far against our clean lap now
+/// clean green laps completed since, against the fit without its damage offset, weighed towards
+/// the latest and never trimmed as outliers; before one completes, the live sectors' loss so far
+/// against our clean lap now
 fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
     let Some(damage) = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage) else {
         return 0.0;
@@ -3962,6 +4004,7 @@ mod tests {
         // Bodywork damage on lap 32, whose first sector of three came in 1.8 s down
         let damage = LiveDamageInput {
             has_bodywork_damage: true,
+            parts_detached: false,
             since_lap: 32,
             clean_sector_s: vec![31.3, 31.4, 31.3],
             current_sector_s: vec![33.1],
@@ -4223,6 +4266,7 @@ mod tests {
         let damaged = |current_sector_s: Vec<f64>, impact_into_lap_s: Option<f64>| FitContext {
             live_damage: Some(LiveDamageInput {
                 has_bodywork_damage: true,
+                parts_detached: false,
                 since_lap: 32,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
                 current_sector_s,
@@ -4479,5 +4523,140 @@ mod tests {
                 cal.lap_time_s(d, 0, &light),
             );
         }
+    }
+
+    /// Bodywork damage on lap `since_lap`, no sector of the lap in progress read yet
+    fn bodywork(since_lap: i64, parts_detached: bool) -> FitContext {
+        FitContext {
+            live_damage: Some(LiveDamageInput {
+                has_bodywork_damage: true,
+                parts_detached,
+                since_lap,
+                clean_sector_s: vec![31.3, 31.4, 31.3],
+                current_sector_s: Vec::new(),
+                impact_into_lap_s: None,
+            }),
+            ..fit_ctx()
+        }
+    }
+
+    #[test]
+    fn lap_one_damage_keeps_our_race_laps_reading_our_pace_and_the_wetness() {
+        // Two slow qualifying laps at 98.86 s; minor damage on lap 1 of the race (a zone at 2,
+        // so heavy), then steady laps: dry at 93.8 to 94.0 s, then 1.5 s slower at 5% wetness
+        let qualifying = SessionId {
+            session_type: "qualifying".into(),
+            number: 1,
+        };
+        let mut pool = LapPool::new();
+        for l in 2..=3 {
+            pool.push_lap(LapRow {
+                session: qualifying.clone(),
+                is_player: true,
+                time_s: Some(98.86),
+                ..lap(1, l)
+            });
+        }
+        for l in 1..=14 {
+            let (time, wetness) = match l {
+                1 => (105.0, 0.0),
+                2..=8 => (if l % 2 == 0 { 93.8 } else { 94.0 }, 0.0),
+                _ => (if l % 2 == 0 { 95.3 } else { 95.5 }, 5.0),
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                wetness_avg_pct: Some(wetness),
+                heavy_damage: Some(true),
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &bodywork(1, false));
+        let medium = Compound::from_name("Medium");
+        let dry = mean_lap(&cal, 1, &cond(&medium, 0.0, 4.0, 37.5));
+        assert!((dry - 93.9).abs() < 0.5, "dry {dry}");
+        let damp = mean_lap(&cal, 1, &cond(&medium, 0.05, 10.0, 37.5));
+        assert!((damp - 95.4).abs() < 0.6, "damp {damp}");
+        // Faster than qualifying: nothing says the damage costs pace
+        assert!(cal.damage_residual_s < 0.5, "{}", cal.damage_residual_s);
+        assert!(!cal.low_confidence);
+        let snap = cal.snapshot(0.05, 60.0);
+        let pace = snap.pace.iter().find(|p| p.compound == medium).unwrap();
+        assert_eq!(pace.source, PaceSource::Weekend);
+        assert!(pace.own_laps >= 5.0, "{}", pace.own_laps);
+    }
+
+    #[test]
+    fn damage_after_clean_race_laps_separates_from_our_clean_pace() {
+        // Clean laps alternate 93.9 and 94.1 s; heavy damage on lap 21, then laps 3.1 s down
+        let mut pool = LapPool::new();
+        for l in 2..=30 {
+            let time = match l {
+                ..=20 => 94.0 + if l % 2 == 0 { -0.1 } else { 0.1 },
+                21 => 99.0,
+                _ => 97.1 + if l % 2 == 0 { -0.1 } else { 0.1 },
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                heavy_damage: Some(l >= 21),
+                ..lap(1, l)
+            });
+        }
+        let medium = Compound::from_name("Medium");
+        let clean = |cal: &FittedCalibration| mean_lap(cal, 1, &cond(&medium, 0.0, 15.0, 37.5));
+        let ours = |cal: &FittedCalibration| {
+            let snap = cal.snapshot(0.0, 60.0);
+            snap.pace.iter().find(|p| p.compound == medium).unwrap().own_laps
+        };
+        // The damaged laps are fitted, with their own offset
+        let cal = fit(&pool, &bodywork(21, false));
+        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
+        assert!(
+            (cal.damage_residual_s - 3.1).abs() < 0.4,
+            "{}",
+            cal.damage_residual_s
+        );
+        let recent = cal.recent_residual_s(1).unwrap();
+        assert!(recent.abs() < 0.5, "recent {recent}");
+        assert!((ours(&cal) - 28.0).abs() < 0.5, "{}", ours(&cal));
+
+        // With parts off they're left out, and still read as the damage's loss
+        let cal = fit(&pool, &bodywork(21, true));
+        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
+        assert!(
+            (cal.damage_residual_s - 3.1).abs() < 0.4,
+            "{}",
+            cal.damage_residual_s
+        );
+        assert!((ours(&cal) - 19.0).abs() < 0.5, "{}", ours(&cal));
+    }
+
+    #[test]
+    fn a_new_wetness_step_reads_our_laps_at_other_wetness_not_the_prior() {
+        // Dry Medium laps only, then the track steps to 5% and 12.5%
+        let mut pool = LapPool::new();
+        for l in 2..=20 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &fit_ctx());
+        let (medium, wet) = (Compound::from_name("Medium"), Compound::from_name("Wet"));
+        for wetness in [0.05, 0.125] {
+            let snap = cal.snapshot(wetness, 60.0);
+            let pace = |c: &Compound| snap.pace.iter().find(|p| p.compound == *c).unwrap();
+            let medium = pace(&medium);
+            assert_eq!(medium.source, PaceSource::OtherWetness { weekend: true });
+            assert!(medium.own_laps == 0.0 && medium.own_laps.is_sign_positive());
+            assert_eq!(format!("{:.0}", medium.own_laps), "0");
+            assert!((medium.own_laps_any_wetness - 19.0).abs() < 0.5);
+            let wet = pace(&wet);
+            assert_eq!(wet.source, PaceSource::Prior);
+            assert!(wet.own_laps_any_wetness.is_sign_positive());
+        }
+        let snap = cal.snapshot(0.0, 60.0);
+        assert_eq!(snap.pace[0].source, PaceSource::Weekend);
     }
 }
