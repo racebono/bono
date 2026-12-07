@@ -819,7 +819,7 @@ macro_rules! say {
 mod derived;
 mod plan;
 mod progress;
-pub use derived::{AnalystRace, BriefRow};
+pub use derived::{AnalystRace, BriefRow, LeaveLevel, ToFinish};
 pub(crate) use derived::{call_text, custom_plan_text};
 #[cfg(test)]
 pub(crate) use derived::replay;

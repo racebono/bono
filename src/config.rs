@@ -305,6 +305,9 @@ settings! {
         pub corner_names: bool = false,
         /// Whether the race analyst runs in races, for accounts whose Bono Cloud plan has it
         pub race_analyst: bool = true,
+        /// Whether the race analyst's stops are prepared in the pit menu (LMU): fuel, tyres and
+        /// repair set before the stop, and the fuel to the flag kept up to date each lap
+        pub auto_prepare_pit_stops: bool = true,
         /// The engineer's reply language; the pilot's language when `None`.
         pub spoken_language: Option<ArrayStr<2>> = None,
         /// The pilot's input language; automatic when `None` (fixed by a lone voice language).
@@ -1012,6 +1015,19 @@ mod tests {
         let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
         assert!(!*loaded.race_analyst());
         assert!(*loaded.corner_names());
+    }
+
+    #[test]
+    fn auto_prepare_pit_stops_defaults_true_and_round_trips() {
+        // A config saved before the setting existed prepares the stops
+        let mut config = serde_json::from_str::<RawConfig>(r#"{"race_analyst":false}"#).unwrap();
+        assert!(*config.auto_prepare_pit_stops());
+
+        config.auto_prepare_pit_stops.set(false);
+        let saved = serde_json::to_string(&config).unwrap();
+        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
+        assert!(!*loaded.auto_prepare_pit_stops());
+        assert!(!*loaded.race_analyst());
     }
 
     #[test]

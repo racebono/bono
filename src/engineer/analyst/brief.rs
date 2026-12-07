@@ -139,6 +139,45 @@ pub struct Brief {
 pub struct AnalystOutput {
     pub brief: Brief,
     pub proactive_call: Option<ProactiveCallCandidate>,
+    /// The stop the desktop prepares in the pit menu, when the analyst calls or pre-stages one.
+    /// Missing from older Bono Cloud answers.
+    #[serde(default)]
+    pub pit_setup: Option<PitSetup>,
+}
+
+/// How much fuel or virtual energy the prepared stop leaves with
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PitFuelMode {
+    /// Enough to reach the flag, worked out live by the desktop and kept up to date lap by lap
+    ToFinish,
+    /// A full tank, or 100% energy
+    Full,
+    /// `fuel_leave_l` or `energy_leave_pct`
+    Exact,
+    /// Left as set
+    Keep,
+}
+
+/// The pit menu the analyst wants for the stop it calls or pre-stages (`bono-web`'s schema)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PitSetup {
+    pub fuel_mode: PitFuelMode,
+    #[serde(default)]
+    pub fuel_leave_l: Option<f64>,
+    #[serde(default)]
+    pub energy_leave_pct: Option<f64>,
+    /// Exact mountable compound name from PIT_MENU_AND_TYRES (e.g. "Wet", "Medium"), or null to
+    /// leave as set
+    #[serde(default)]
+    pub tyres: Option<String>,
+    /// Exact repair option as listed under PIT_MENU_AND_TYRES's `repair:` line, or null to leave
+    /// as set
+    #[serde(default)]
+    pub repair: Option<String>,
+    /// True when the stop is for the end of this lap (BoxNow / urgent); false when pre-staging an
+    /// approaching stop
+    pub for_this_lap: bool,
 }
 
 /// The parts of the race the invalidation tags are checked against
@@ -377,6 +416,7 @@ mod tests {
                 deadline: CallDeadline::PitEntryThisLap,
                 invalidate_when: vec![InvalidateTag::FcyEnds],
             }),
+            pit_setup: None,
         }
     }
 
@@ -542,6 +582,64 @@ mod tests {
         let old = r#"{"text": "Box.", "lang": "en", "urgency": "immediate",
             "expires": "end_of_lap"}"#;
         assert!(serde_json::from_str::<ProactiveCallCandidate>(old).is_err());
+    }
+
+    #[test]
+    fn pit_setup_is_optional_and_reads_every_mode() {
+        let brief = r#""brief": {"posture": "trust_engine", "call": "Stay out.", "why": "Fine.",
+            "contingencies": [], "invalidate_when": []}, "proactive_call": null"#;
+        // Older answers have no `pit_setup`, newer ones may send it null
+        for json in [
+            format!("{{{brief}}}"),
+            format!(r#"{{{brief}, "pit_setup": null}}"#),
+        ] {
+            let output: AnalystOutput = serde_json::from_str(&json).unwrap();
+            assert_eq!(output.pit_setup, None);
+        }
+        for (fuel, mode) in [
+            ("to_finish", PitFuelMode::ToFinish),
+            ("full", PitFuelMode::Full),
+            ("exact", PitFuelMode::Exact),
+            ("keep", PitFuelMode::Keep),
+        ] {
+            for repair in [Some("Reparar carrocería"), None] {
+                let json = format!(
+                    r#"{{{brief}, "pit_setup": {{"fuel_mode": "{fuel}", "energy_leave_pct": 62.5,
+                    "tyres": "Wet", "repair": {}, "for_this_lap": true}}}}"#,
+                    serde_json::json!(repair)
+                );
+                let setup = serde_json::from_str::<AnalystOutput>(&json)
+                    .unwrap()
+                    .pit_setup
+                    .unwrap();
+                assert_eq!(
+                    setup,
+                    PitSetup {
+                        fuel_mode: mode,
+                        fuel_leave_l: None,
+                        energy_leave_pct: Some(62.5),
+                        tyres: Some("Wet".into()),
+                        repair: repair.map(Into::into),
+                        for_this_lap: true,
+                    }
+                );
+                // And back, as `bono-web` writes it
+                let back = serde_json::to_value(&setup).unwrap();
+                assert_eq!(back["fuel_mode"], fuel);
+                assert_eq!(back["repair"], serde_json::json!(repair));
+            }
+        }
+        // The nullable fields may be left out
+        let bare =
+            format!(r#"{{{brief}, "pit_setup": {{"fuel_mode": "keep", "for_this_lap": false}}}}"#);
+        let setup = serde_json::from_str::<AnalystOutput>(&bare)
+            .unwrap()
+            .pit_setup
+            .unwrap();
+        assert_eq!((setup.tyres, setup.repair), (None, None));
+        let unknown =
+            format!(r#"{{{brief}, "pit_setup": {{"fuel_mode": "half", "for_this_lap": false}}}}"#);
+        assert!(serde_json::from_str::<AnalystOutput>(&unknown).is_err());
     }
 
     #[test]

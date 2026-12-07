@@ -252,6 +252,9 @@ enum WireResponse {
         /// Read on its own (see `read_proactive_call`): a malformed call doesn't lose the brief
         #[serde(default)]
         proactive_call: Option<serde_json::Value>,
+        /// Read on its own too: a malformed setup doesn't lose the brief or the call
+        #[serde(default)]
+        pit_setup: Option<serde_json::Value>,
         #[serde(default)]
         usage: AnalystUsage,
     },
@@ -260,9 +263,17 @@ enum WireResponse {
 /// The final answer's proactive call, if it has a well-formed one: a malformed call is logged and
 /// dropped on its own, and the brief that came with it still published (spec §2)
 fn read_proactive_call(value: Option<serde_json::Value>) -> Option<ProactiveCallCandidate> {
+    read_part(value, "proactive call")
+}
+
+/// The final answer's `what`, if it has a well-formed one: a malformed one is logged and dropped
+fn read_part<T: serde::de::DeserializeOwned>(
+    value: Option<serde_json::Value>,
+    what: &str,
+) -> Option<T> {
     let value = value.filter(|value| !value.is_null())?;
     serde_json::from_value(value)
-        .inspect_err(|e| log::warn!("Dropped the analyst's malformed proactive call: {e}"))
+        .inspect_err(|e| log::warn!("Dropped the analyst's malformed {what}: {e}"))
         .ok()
 }
 
@@ -291,11 +302,13 @@ async fn read_turn(resp: reqwest::Response) -> Result<AnalystTurnResponse, Analy
         WireResponse::Final {
             brief,
             proactive_call,
+            pit_setup,
             usage,
         } => AnalystTurnResponse::Final {
             output: AnalystOutput {
                 brief,
                 proactive_call: read_proactive_call(proactive_call),
+                pit_setup: read_part(pit_setup, "pit setup"),
             },
             usage,
         },
@@ -426,6 +439,26 @@ mod tests {
             };
             assert_eq!(output.brief.posture, Posture::OverrideEngine, "{deadline}");
             assert_eq!(output.proactive_call.is_some(), kept, "{deadline}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_pit_setup_is_dropped_and_the_brief_kept() {
+        for (fuel_mode, kept) in [("to_finish", true), ("half", false)] {
+            let mut body = final_body("fcy_ends");
+            body["pit_setup"] = json!({
+                "fuel_mode": fuel_mode,
+                "tyres": "Wet",
+                "repair": null,
+                "for_this_lap": true
+            });
+            let (url, _requests) = mock_headers(vec![(200, body.to_string())], "").await;
+            let response = client(url, "access-1").turn(request(None, Vec::new())).await;
+            let Ok(AnalystTurnResponse::Final { output, .. }) = response else {
+                panic!("{fuel_mode}: not a final brief: {response:?}");
+            };
+            assert_eq!(output.brief.posture, Posture::OverrideEngine, "{fuel_mode}");
+            assert_eq!(output.pit_setup.is_some(), kept, "{fuel_mode}");
         }
     }
 

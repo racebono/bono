@@ -118,7 +118,9 @@ Stay silent for a track-limit warning, a routine confirmation, a rival's stop th
 - lang: pilot_lang.
 - priority: urgent if the pilot must act this lap, said at once wherever the car is; else normal, said on the next straight long enough for it.
 - deadline: when it's no longer worth saying: pit_entry_this_lap, end_of_lap, after_laps:N or after_seconds:N (5 to 180).
-- invalidate_when: the brief's tags that would make it wrong, or an empty list.";
+- invalidate_when: the brief's tags that would make it wrong, or an empty list.
+
+pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, or null. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so.";
 
 /// The analyst's system prompt
 pub fn analyst_system_prompt() -> &'static str {
@@ -321,7 +323,29 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        assert!(words < 1125, "{words} words");
+        // About 80 of them document `pit_setup`
+        assert!(words < 1210, "{words} words");
+    }
+
+    #[test]
+    fn prompt_documents_the_pit_setup() {
+        let prompt = analyst_system_prompt();
+        for expected in [
+            "pit_setup",
+            "for_this_lap: true",
+            "for_this_lap: false",
+            "to_finish",
+            "full",
+            "exact",
+            "fuel_leave_l",
+            "energy_leave_pct",
+            "keep",
+            "PIT_MENU_AND_TYRES",
+            "lists it under repair, or null to leave as set",
+            "Never say in proactive_call's text that the pit menu is already set",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected:?}");
+        }
     }
 
     #[test]

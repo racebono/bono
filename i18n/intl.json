@@ -124,6 +124,16 @@
         "es": "En las carreras de Le Mans Ultimate, el analista de carrera sigue la carrera en segundo plano en Bono Cloud y mantiene al día la estrategia del ingeniero. Usa la asignación de analista de carrera de tu plan",
         "ca": "A les curses de Le Mans Ultimate, l'analista de cursa segueix la cursa en segon pla a Bono Cloud i manté al dia l'estratègia de l'enginyer. Fa servir l'assignació d'analista de cursa del teu pla"
     },
+    "engineer.auto_prepare_pit_stops": {
+        "en": "Prepare pit stops",
+        "es": "Preparar paradas en boxes",
+        "ca": "Preparar parades a boxes"
+    },
+    "engineer.auto_prepare_pit_stops_hover": {
+        "en": "When the race analyst calls a stop, Bono sets its fuel, tyres and repair in the pit menu, and keeps the fuel to the flag up to date each lap. Never while you're in the pit lane, and never a setting you changed yourself before the stop",
+        "es": "Cuando el analista de carrera pide una parada, Bono pone su combustible, neumáticos y reparación en el menú de boxes, y mantiene al día el combustible hasta la bandera en cada vuelta. Nunca mientras estás en el pit lane, ni un ajuste que hayas cambiado tú antes de la parada",
+        "ca": "Quan l'analista de cursa demana una parada, Bono hi posa el combustible, els pneumàtics i la reparació al menú de boxes, i manté al dia el combustible fins a la bandera a cada volta. Mai mentre ets al pit lane, ni un ajust que hagis canviat tu abans de la parada"
+    },
     "spotter": {
         "en": "Spotter",
         "es": "Spotter",

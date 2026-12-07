@@ -22,14 +22,15 @@ use crate::{
     account::{Account, Status},
     config::ArrayStr,
     engineer::{
-        game_session, pit,
+        game_session,
+        pit::{self, PitLock, PitTool},
         proactive::CallOutcome,
         scheduler::TrackNow,
         strategy::{
             Move,
             search::{SearchConfig, StrategySnapshot},
         },
-        tool::{BriefRow, Engineer as EngineerTool, Progress, custom_plan_text},
+        tool::{BriefRow, Engineer as EngineerTool, Progress, ToFinish, custom_plan_text},
         weather::{scenario::WeatherState, surprise::Surprise},
     },
     provider::bono_cloud::{self, Lease},
@@ -107,6 +108,10 @@ pub struct Race<'a> {
     pub progress: Option<&'a Progress>,
     /// The game's pit menu, in games the engineer can read it in
     pub pit: Option<Arc<dyn PitService>>,
+    /// Taken by every change to the pit menu, the conversation's too: one at a time
+    pub pit_lock: PitLock,
+    /// The setting (`auto_prepare_pit_stops`): the analyst's stops are prepared in the pit menu
+    pub auto_prepare: bool,
     /// The signed-in account's lease, which the conversation shares: the engineer ends it
     pub lease: Option<&'a Lease>,
     /// The language the pilot speaks
@@ -158,7 +163,8 @@ impl RaceAnalyst {
             && let Some((key, tool)) = wanted
             && let Some(lease) = race.lease
         {
-            self.running = Some(Running::start(key, tool, race.pit, lease, race.lang));
+            let pit = (race.pit).map(|service| (service, race.pit_lock.clone()));
+            self.running = Some(Running::start(key, tool, pit, lease, race.lang));
         }
         let Some(running) = &mut self.running else {
             return Vec::new();
@@ -181,6 +187,7 @@ impl RaceAnalyst {
             let track = running.deps.tool().track_now();
             tick.time_to_pit_entry_s = time_to_pit_entry_s(track.as_ref(), running.key.1, lap_s);
             tick.pilot_lang = race.lang.to_string();
+            tick.auto_prepare_pit_stops = race.auto_prepare;
             running.handle.push_state(tick);
         }
         std::iter::from_fn(|| running.events.try_recv().ok()).collect()
@@ -327,18 +334,20 @@ impl Running {
         self.handle.shutdown();
     }
 
+    /// `pit`: the game's pit menu, and the lock its changes take turns with
     fn start(
         key: (String, i64),
         tool: &EngineerTool,
-        pit: Option<Arc<dyn PitService>>,
+        pit: Option<(Arc<dyn PitService>, PitLock)>,
         lease: &Lease,
         lang: ArrayStr<2>,
     ) -> Self {
         log::info!("The race analyst starts for this race");
         let (released_tx, released) = oneshot::channel();
+        let pit_tool = (pit.clone()).map(|(service, lock)| PitTool::with_lock(service, lock));
         let deps = Arc::new(ToolDeps {
             tool: Some(tool.clone()),
-            pit,
+            pit: pit.map(|(service, _)| service),
             lang: Mutex::new(lang),
             nearby: Mutex::default(),
             released: Some(released_tx),
@@ -351,6 +360,7 @@ impl Running {
                 scorer: deps.clone(),
                 sql: deps.clone(),
                 mirror: deps.clone(),
+                pit: pit_tool,
             },
             call_tx,
         );
@@ -465,9 +475,10 @@ fn next_tick(
         nearby_stop_chances,
         strategy,
         epoch,
-        // The caller's to set, from the track now and the pilot's language
+        // The caller's to set, from the track now, the pilot's language and the setting
         time_to_pit_entry_s: None,
         pilot_lang: String::new(),
+        auto_prepare_pit_stops: false,
     })
 }
 
@@ -539,6 +550,10 @@ impl DigestSource for ToolDeps {
             *lock(&self.nearby) = nearby_rivals(&input);
             Ok(input)
         })
+    }
+
+    fn to_finish(&self) -> BoxFuture<'_, anyhow::Result<ToFinish>> {
+        Box::pin(async move { Ok(self.tool().analyst_race().await?.to_finish) })
     }
 }
 
@@ -695,6 +710,8 @@ mod tests {
             tool: Some(tool),
             progress: Some(progress),
             pit: None,
+            pit_lock: PitLock::default(),
+            auto_prepare: true,
             lease: Some(lease),
             lang: arrstr!("en"),
         }
