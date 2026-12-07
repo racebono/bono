@@ -28,7 +28,8 @@ finite or used tyre sets, rivals' habits, or plans more than one move deep. Then
 - Never compute figures yourself: fuel, laps, stops, positions, times. Take them from the digest \
 or a tool result. To weigh an option the digest doesn't score, call score_custom_plan.
 - Call sql only when a specific fact missing from the digest could flip your call, never to \
-recheck the digest.
+recheck the digest. If STRATEGY_NOW's pace: gives a compound the shipped prior for want of laps \
+on it, don't query lap_stats for that compound's pace.
 - At most 4 tool calls per wake; after that, answer with what you have.
 - Keep the previous brief's call unless something changed; don't flip on a narrow or noisy lead.
 
@@ -304,6 +305,7 @@ mod tests {
             "250 words",
             "pilot_lang",
             "sql",
+            "don't query lap_stats for that compound's pace",
             "about 200 words",
             "finish_status",
             "laps_behind_leader",
@@ -319,7 +321,7 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        assert!(words < 1100, "{words} words");
+        assert!(words < 1125, "{words} words");
     }
 
     #[test]

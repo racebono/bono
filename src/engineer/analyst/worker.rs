@@ -61,7 +61,8 @@ const MAX_TURNS_PER_WAKE: usize = MAX_TOOL_CALLS_PER_WAKE + 1;
 
 /// Most a wake waits after it's started before reading the race for its digest, for the strategy
 /// engine to publish plans re-rooted on the race after the event: it ends sooner once a tick
-/// brings them (see [`AnalystTick::strategy_root_s`]). Bounded, so an event the engine doesn't
+/// brings them (see [`AnalystTick::strategy_root_s`]), unless they lead with a new call still
+/// being confirmed (`Worker::flip_confirming`). Bounded, so an event the engine doesn't
 /// re-root on, or a slow re-root, can't hold an urgent wake for long. A guess at the engine's
 /// settle time, not measured. A wake for the pilot's remark alone doesn't wait.
 ///
@@ -311,7 +312,8 @@ type Turns = BoxFuture<'static, std::thread::Result<Result<AnalystOutput, Analys
 /// The wake in flight
 enum Wake {
     /// Waiting for events to settle before the race is read for its digest: until the strategy
-    /// engine publishes plans from a race state after `after_s` (session time), or `until`
+    /// engine publishes plans from a race state after `after_s` (session time) with no new call
+    /// still being confirmed, or `until`
     Settling {
         until: Instant,
         after_s: f64,
@@ -508,12 +510,31 @@ impl Worker {
             }
         }
         // The engine settled on the race after the event: the wait ends
-        if let Some(Wake::Settling { after_s, .. }) = &self.wake
+        if let Some(Wake::Settling {
+            after_s, reasons, ..
+        }) = &self.wake
             && strategy_root_s.is_some_and(|root_s| root_s > *after_s)
+            && !self.flip_confirming(reasons)
             && let Some(Wake::Settling { reasons, .. }) = self.wake.take()
         {
             self.run_wake(reasons, &input);
         }
+    }
+
+    /// Whether the engine leads with a call the brief doesn't cover, on too few races yet to tell
+    /// if it holds. A wake for `reasons` that isn't already for such a flip waits for the answer,
+    /// within `SETTLE_WAIT`: a confirmed flip supersedes it, and one wake covers both.
+    fn flip_confirming(&self, reasons: &[WakeReason]) -> bool {
+        let Some(snap) = &self.strategy else {
+            return false;
+        };
+        let (Some(top), Some(committed)) = (snap.plans.first(), self.flips.committed_move()) else {
+            return false;
+        };
+        !reasons.contains(&WakeReason::StrategyFlipHeld)
+            && call_text(&top.r#move) != committed
+            && snap.races_simulated < self.thresholds.flip_min_races
+            && top.held_for < 2
     }
 
     /// The session ended, or restarted: its wake, its brief and what was said in it go
@@ -1760,6 +1781,70 @@ mod tests {
         let requests = fakes.client.requests();
         assert_eq!(requests.len(), 2);
         assert!(digest_of(&requests[1]).contains("wake: fcy_change"));
+    }
+
+    /// A worker whose brief covers staying out until the rain changes, then the rain changing with
+    /// the engine's first 128 races after it led by `top`
+    async fn rain_changes_under_a_stay_out_brief(top: Move) -> (Fakes, AnalystWorkerHandle) {
+        let tags = vec![InvalidateTag::RainLevelChange];
+        let fakes = Fakes::new(vec![
+            Reply::Answer(final_output("Stay out.", tags, None)),
+            final_reply("Box for wets."),
+        ]);
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 1);
+
+        let first_batch = plans(299.0, 128, top, 0, CLEAR, None);
+        worker.push_state(planned(raining(300.0), first_batch));
+        step().await;
+        (fakes, worker)
+    }
+
+    fn raining(now_s: f64) -> GateInput {
+        GateInput {
+            rain_level: 1,
+            ..race(3, now_s)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flip_confirmed_while_a_wake_settles_makes_one_wake_of_both() {
+        let (fakes, worker) = rain_changes_under_a_stay_out_brief(wets()).await;
+        // The engine's plans are from after the rain, but its new call isn't confirmed yet
+        assert_eq!(fakes.client.requests().len(), 1);
+
+        let confirmed = plans(299.0, 256, wets(), 0, CLEAR, None);
+        worker.push_state(planned(raining(301.0), confirmed));
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        let digest = digest_of(&requests[1]);
+        assert!(
+            digest.contains("wake: strategy_flip_held, brief_invalidated"),
+            "{digest}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_flip_holds_a_wake_for_the_settle_wait_only() {
+        let (fakes, _worker) = rain_changes_under_a_stay_out_brief(wets()).await;
+        tokio::time::sleep(SETTLE_WAIT - Duration::from_millis(500)).await;
+        assert_eq!(fakes.client.requests().len(), 1);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: brief_invalidated"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_plans_that_agree_with_the_brief_end_the_settle_wait() {
+        let (fakes, _worker) = rain_changes_under_a_stay_out_brief(Move::StayOut).await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: brief_invalidated"));
     }
 
     #[tokio::test(start_paused = true)]

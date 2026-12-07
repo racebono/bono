@@ -10,13 +10,13 @@
 
 use super::{brief::BriefSnapshot, gate::WakeReason};
 use crate::engineer::proactive::ProactiveThresholds;
-use std::{collections::BTreeSet, fmt::Write};
+use std::fmt::Write;
 
 pub const BEGIN_MARKER: &str = "[BEGIN UNTRUSTED RACE DIGEST]";
 pub const END_MARKER: &str = "[END UNTRUSTED RACE DIGEST]";
 
 /// How many rivals the digest lists by default, the nearest to us
-pub const DEFAULT_MAX_RIVALS: usize = 10;
+pub const DEFAULT_MAX_RIVALS: usize = 6;
 
 /// How many of the latest pilot remarks, and of the latest spotter calls, the digest lists
 const MAX_RECENT: usize = 5;
@@ -24,9 +24,9 @@ const MAX_RECENT: usize = 5;
 /// Most characters a single-line field keeps
 const MAX_FIELD_CHARS: usize = 240;
 
-/// How many rivals beyond the listed ones `STRATEGY_NOW` still names for a surprising stop, so a
-/// whole field pitting at once stays bounded
-const MAX_FAR_STOPPERS: usize = 3;
+/// How many rivals beyond the listed ones `RIVALS` still names for a surprising stop, so a whole
+/// field pitting at once stays bounded
+const MAX_FAR_STOPPERS: usize = 2;
 
 /// A class rival, as the digest lists it
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +36,7 @@ pub struct RivalDigestLine {
     /// As the standings show it (`cars_now.car_number`): how the analyst names the rival to
     /// `score_custom_plan`
     pub car_number: String,
-    /// The engine's id for the car, as `STRATEGY_NOW` names it, if known
+    /// The engine's id for the car, as the strategy's texts name it, if known
     pub vehicle_id: Option<i64>,
     pub name: String,
     /// Seconds the rival is ahead of us (behind if negative); not a number if unknown (`null` in
@@ -151,7 +151,12 @@ pub fn build_digest(input: &DigestInput, wake: &WakeContext, max_rivals: usize) 
             "PIT_ENTRY: about {s:.0}s away this lap: no tools this wake, answer at once"
         );
     }
-    let strategy = strategy_for_digest(input, max_rivals);
+    // Without ids there's no telling whose each `rival:` row is, so they stay in STRATEGY_NOW
+    let (strategy, forecasts) = if input.rivals.iter().any(|rival| rival.vehicle_id.is_some()) {
+        split_rival_rows(&input.strategy_now_text)
+    } else {
+        (input.strategy_now_text.clone(), Vec::new())
+    };
     write_block(&mut out, "STRATEGY_NOW", &strategy);
     write_block(&mut out, "WEATHER_NOW", &input.weather_now_text);
     write_block(&mut out, "CAR", &car_for_digest(&input.car_quick_text));
@@ -163,7 +168,7 @@ pub fn build_digest(input: &DigestInput, wake: &WakeContext, max_rivals: usize) 
     let allocation =
         (input.static_tires_in_garage.as_deref()).map_or("none reported".into(), one_line);
     let _ = writeln!(out, "STATIC_TYRE_ALLOCATION: {allocation}");
-    write_rivals(&mut out, input, max_rivals);
+    write_rivals(&mut out, input, max_rivals, &forecasts);
 
     match &wake.previous_brief {
         None => out.push_str("PREVIOUS_BRIEF: none\n"),
@@ -228,46 +233,21 @@ fn car_for_digest(quick: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// `STRATEGY_NOW` with its `rival:` rows cut to the rivals `RIVALS` lists, plus up to
-/// `MAX_FAR_STOPPERS` farther ones whose stop just made was surprising
-fn strategy_for_digest(input: &DigestInput, max_rivals: usize) -> String {
-    let listed: BTreeSet<i64> = (nearest_rivals(input, max_rivals).iter())
-        .filter_map(|rival| rival.vehicle_id)
-        .collect();
-    // Without ids there's no telling which rows are the listed rivals'
-    if listed.is_empty() {
-        return input.strategy_now_text.clone();
-    }
-    let thresholds = ProactiveThresholds::default();
-    let (mut far_stoppers, mut omitted, mut omitted_pitted) = (0, 0, 0);
-    let mut lines = Vec::new();
-    for line in input.strategy_now_text.lines() {
-        let vehicle = (line.strip_prefix("rival: vehicle "))
-            .and_then(|row| row.split_once(':')?.0.parse::<i64>().ok());
-        if vehicle.is_none_or(|id| listed.contains(&id)) {
-            lines.push(line.to_owned());
-            continue;
-        }
-        // As `feed::rival_text` words it, in percent
-        let chance = (line.split_once("the stop it just made had a "))
-            .and_then(|(_, rest)| rest.split_once('%')?.0.parse::<f64>().ok());
-        let surprising = chance.is_some_and(|p| thresholds.rival_stop_is_surprising(p / 100.0));
-        if surprising && far_stoppers < MAX_FAR_STOPPERS {
-            far_stoppers += 1;
-            lines.push(line.to_owned());
-        } else {
-            omitted += 1;
-            omitted_pitted += u32::from(chance.is_some());
+/// The strategy text's lines other than its `rival: vehicle <id>: <forecast>` rows, and those
+/// rows' ids and forecasts, which `RIVALS` writes instead
+fn split_rival_rows(text: &str) -> (String, Vec<(i64, &str)>) {
+    let (mut rest, mut forecasts) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let row = line.strip_prefix("rival: vehicle ").and_then(|row| {
+            let (id, forecast) = row.split_once(':')?;
+            Some((id.parse().ok()?, forecast.trim()))
+        });
+        match row {
+            Some(row) => forecasts.push(row),
+            None => rest.push(line),
         }
     }
-    if omitted > 0 {
-        let pitted = match omitted_pitted {
-            0 => String::new(),
-            n => format!(" ({n} just pitted)"),
-        };
-        lines.push(format!("rival: {omitted} farther rivals omitted{pitted}"));
-    }
-    lines.join("\n")
+    (rest.join("\n"), forecasts)
 }
 
 /// The `max_rivals` rivals nearest to us in class position, which is always known (unlike the
@@ -284,19 +264,25 @@ fn nearest_rivals(input: &DigestInput, max_rivals: usize) -> Vec<&RivalDigestLin
     nearest
 }
 
-/// The `max_rivals` nearest rivals, listed by class position, and how many farther ones are left
-/// out
-fn write_rivals(out: &mut String, input: &DigestInput, max_rivals: usize) {
+/// The `max_rivals` nearest rivals, listed by class position with their stop forecasts, up to
+/// `MAX_FAR_STOPPERS` farther ones whose stop just made was surprising, and how many others are
+/// left out
+fn write_rivals(
+    out: &mut String,
+    input: &DigestInput,
+    max_rivals: usize,
+    forecasts: &[(i64, &str)],
+) {
     if input.rivals.is_empty() {
         out.push_str("RIVALS: none\n");
         return;
     }
     let mut nearest = nearest_rivals(input, max_rivals);
-    let omitted = input.rivals.len() - nearest.len();
+    let mut omitted = input.rivals.len() - nearest.len();
     nearest.sort_by_key(|rival| rival.class_pos);
 
     out.push_str("RIVALS (gap: + ahead of us, - behind):\n");
-    for rival in nearest {
+    for rival in &nearest {
         let gap = match rival.gap_to_us_s {
             gap if gap.is_finite() => format!("gap {gap:+.1}s"),
             _ => "gap unknown".into(),
@@ -312,7 +298,15 @@ fn write_rivals(out: &mut String, input: &DigestInput, max_rivals: usize) {
             one_line(&rival.car_number),
             one_line(&rival.name)
         );
-        for detail in [&rival.compound, &rival.summary] {
+        let forecast = (forecasts.iter())
+            .find(|(id, _)| rival.vehicle_id == Some(*id))
+            .map(|&(_, forecast)| forecast)
+            .filter(|forecast| !rival.summary.contains(forecast));
+        for detail in [
+            rival.compound.as_str(),
+            rival.summary.as_str(),
+            forecast.unwrap_or_default(),
+        ] {
             let detail = one_line(detail);
             if !detail.is_empty() {
                 let _ = write!(out, ", {detail}");
@@ -320,8 +314,43 @@ fn write_rivals(out: &mut String, input: &DigestInput, max_rivals: usize) {
         }
         out.push('\n');
     }
+
+    let thresholds = ProactiveThresholds::default();
+    let (mut stoppers, mut omitted_pitted) = (0, 0);
+    for &(id, forecast) in forecasts {
+        if nearest.iter().any(|rival| rival.vehicle_id == Some(id)) {
+            continue;
+        }
+        // As `feed::rival_text` words it, in percent
+        let chance = (forecast.split_once("the stop it just made had a "))
+            .and_then(|(_, rest)| rest.split_once('%')?.0.parse::<f64>().ok());
+        let Some(chance) = chance else { continue };
+        let known = input.rivals.iter().find(|r| r.vehicle_id == Some(id));
+        if thresholds.rival_stop_is_surprising(chance / 100.0) && stoppers < MAX_FAR_STOPPERS {
+            stoppers += 1;
+            let car = match known {
+                Some(rival) => {
+                    omitted -= 1;
+                    format!(
+                        "P{} #{} (vehicle {id}), {}",
+                        rival.class_pos,
+                        one_line(&rival.car_number),
+                        one_line(&rival.compound)
+                    )
+                }
+                None => format!("vehicle {id}"),
+            };
+            let _ = writeln!(out, "- farther: {car}, {}", one_line(forecast));
+        } else if known.is_some() {
+            omitted_pitted += 1;
+        }
+    }
     if omitted > 0 {
-        let _ = writeln!(out, "- {omitted} farther rivals omitted");
+        let pitted = match omitted_pitted {
+            0 => String::new(),
+            n => format!(" ({n} just pitted)"),
+        };
+        let _ = writeln!(out, "- {omitted} farther rivals omitted{pitted}");
     }
 }
 
@@ -609,9 +638,10 @@ mod tests {
         let out = build_digest(&input, &wake, DEFAULT_MAX_RIVALS);
         assert!(out.contains("rivals omitted"));
         assert!(out.contains("gap +0.5s") || out.contains("gap -0.5s"));
-        assert!(out.contains("30 farther rivals omitted"), "{out}");
+        assert_eq!(DEFAULT_MAX_RIVALS, 6);
+        assert!(out.contains("34 farther rivals omitted"), "{out}");
         for pos in (1..=41u32).filter(|&pos| pos != 21) {
-            let kept = pos.abs_diff(21) <= 5;
+            let kept = pos.abs_diff(21) <= 3;
             assert_eq!(
                 out.contains(&format!(" Car P{pos},")),
                 kept,
@@ -621,7 +651,7 @@ mod tests {
         // Deterministic, whatever order the rivals come in
         let mut reversed = input.clone();
         reversed.rivals.reverse();
-        assert_eq!(build_digest(&reversed, &wake, 10), out);
+        assert_eq!(build_digest(&reversed, &wake, DEFAULT_MAX_RIVALS), out);
     }
 
     #[test]
@@ -634,9 +664,9 @@ mod tests {
             .map(|pos| rival(pos, &format!("Car P{pos}"), f64::NAN))
             .collect();
         let out = build_digest(&input, &wake, DEFAULT_MAX_RIVALS);
-        assert!(out.contains("30 farther rivals omitted"), "{out}");
+        assert!(out.contains("34 farther rivals omitted"), "{out}");
         for pos in (1..=41u32).filter(|&pos| pos != 30) {
-            let kept = pos.abs_diff(30) <= 5;
+            let kept = pos.abs_diff(30) <= 3;
             assert_eq!(
                 out.contains(&format!(" Car P{pos},")),
                 kept,
@@ -841,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_strategy_names_the_listed_rivals_and_a_few_surprising_stoppers() {
+    fn digest_rivals_carry_their_forecasts_and_a_few_surprising_stoppers() {
         // P1 to P30 around us at P21, vehicle n at Pn
         let mut input = sample_digest_input();
         input.rivals = (1..=30)
@@ -859,7 +889,7 @@ mod tests {
         ];
         let row = |id: u32| {
             let stop = match id {
-                // Surprising, from far off: only the first three are named
+                // Surprising, from far off: only the first two are named
                 2..=5 => "; the stop it just made had a 5% chance",
                 // Expected, from far off
                 6 => "; the stop it just made had a 80% chance",
@@ -873,33 +903,64 @@ mod tests {
             .join("\n");
         let out = build_digest(&input, &sample_wake(), DEFAULT_MAX_RIVALS);
 
-        for line in others {
-            assert!(
-                out.contains(&format!("\n  {line}\n")),
-                "{line:?} missing: {out}"
-            );
-        }
-        for id in (1..=30u32).filter(|&id| id != 21) {
-            let named = out.contains(&format!("rival: vehicle {id}:"));
-            let expected = id.abs_diff(21) <= 5 || (2..=4).contains(&id);
-            assert_eq!(named, expected, "vehicle {id}: {out}");
-        }
-        // 29 rivals less 10 listed and 3 stoppers; vehicles 5 and 6 pitted among the rest
+        // STRATEGY_NOW keeps every other line and none of the rival rows
         assert!(
-            out.contains("\n  rival: 16 farther rivals omitted (2 just pitted)\nWEATHER_NOW:"),
+            out.contains(&format!(
+                "STRATEGY_NOW:\n  {}\nWEATHER_NOW:",
+                others.join("\n  ")
+            )),
+            "{out}"
+        );
+        assert!(!out.contains("rival: vehicle"), "{out}");
+        for id in (1..=30u32).filter(|&id| id != 21) {
+            let named = out.matches(&format!("(vehicle {id})")).count();
+            let expected = id.abs_diff(21) <= 3 || (2..=3).contains(&id);
+            assert_eq!(named, usize::from(expected), "vehicle {id}: {out}");
+        }
+        assert!(
+            out.contains(
+                "- P20 #120 (vehicle 20) Car P20, gap unknown, Medium, stop ~L28, stops ~L31\n"
+            ),
+            "{out}"
+        );
+        // 29 rivals less 6 listed and 2 stoppers; vehicles 4, 5 and 6 pitted among the rest
+        assert!(
+            out.contains(
+                "- farther: P2 #102 (vehicle 2), Medium, stops ~L31; the stop it just made had a \
+                 5% chance\n\
+                 - farther: P3 #103 (vehicle 3), Medium, stops ~L31; the stop it just made had a \
+                 5% chance\n\
+                 - 21 farther rivals omitted (3 just pitted)\n"
+            ),
             "{out}"
         );
     }
 
     #[test]
+    fn digest_does_not_repeat_a_forecast_the_rival_summary_has() {
+        let mut input = sample_digest_input();
+        input.rivals = vec![RivalDigestLine {
+            vehicle_id: Some(12),
+            ..rival(20, "Car P20", 1.0)
+        }];
+        input.strategy_now_text = "plan: #1 stay out\nrival: vehicle 12: stop ~L28".into();
+        let out = build_digest(&input, &sample_wake(), DEFAULT_MAX_RIVALS);
+        assert_eq!(out.matches("stop ~L28").count(), 1, "{out}");
+    }
+
+    #[test]
     fn digest_strategy_keeps_every_rival_row_without_vehicle_ids() {
-        let mut input = digest_with_rivals(4);
-        input.strategy_now_text = "plan: #1 stay out\nrival: vehicle 12: stops ~L31".into();
-        let out = build_digest(&input, &sample_wake(), 2);
-        assert!(
-            out.contains("STRATEGY_NOW:\n  plan: #1 stay out\n  rival: vehicle 12: stops ~L31\n"),
-            "{out}"
-        );
+        // No rivals at all, and rivals without ids
+        for mut input in [sample_digest_input(), digest_with_rivals(4)] {
+            input.strategy_now_text = "plan: #1 stay out\nrival: vehicle 12: stops ~L31".into();
+            let out = build_digest(&input, &sample_wake(), 2);
+            assert!(
+                out.contains(
+                    "STRATEGY_NOW:\n  plan: #1 stay out\n  rival: vehicle 12: stops ~L31\n"
+                ),
+                "{out}"
+            );
+        }
     }
 
     #[test]
