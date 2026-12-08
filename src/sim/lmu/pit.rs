@@ -299,15 +299,18 @@ fn number(row: &Row, name: &str) -> anyhow::Result<Number> {
 }
 
 /// A tyre row's tyres (every option but "no change"), each with its option's index in the row.
-/// Options without a compound and a used flag, and used ones without their tread, are left out.
+/// Options without a text, a compound and a used flag, LMU's "INVALID" ones, and used ones without
+/// their tread, are left out.
 fn tyres(row: &Row) -> Vec<(usize, Tyre)> {
     (row.options.iter().enumerate().skip(1))
         .filter_map(|(at, option)| {
+            // LMU says "INVALID" where there's no tyre to fit: no used one, or none new left of
+            // the allocation
+            let text = text(option).filter(|text| !text.trim().eq_ignore_ascii_case("INVALID"))?;
             let compound = option.get("type").and_then(Value::as_str)?;
             let used = option.get("isUsed").and_then(Value::as_bool)?;
-            let tread_pct = used.then(|| text(option).and_then(tread)).flatten();
-            // A used tyre says how much tread it has left: LMU's "INVALID" one, where there's
-            // no used tyre, doesn't
+            let tread_pct = used.then(|| tread(text)).flatten();
+            // A used tyre says how much tread it has left
             if used && tread_pct.is_none() {
                 return None;
             }
@@ -830,6 +833,48 @@ mod tests {
         let fl = &m.corners.as_ref().unwrap()[0];
         assert_eq!(fl.tyres.len(), 2, "{:?}", fl.tyres);
         assert!(fl.tyres.iter().all(|tyre| !tyre.used));
+    }
+
+    #[test]
+    fn invalid_slots_are_left_out_and_the_rest_keep_their_option() {
+        // The new slick allocation used up: "INVALID" new slots ahead of the tyres left
+        let settings = serde_json::json!([
+            {"text": "No cambiar"},
+            {"isUsed": false, "text": "INVALID", "type": "Medium"},
+            {"isUsed": false, "text": "INVALID", "type": "Hard"},
+            {"isUsed": false, "text": "Nuevo Mojado ", "type": "Wet"},
+            {"isUsed": true, "text": "Usado Medio  77%", "type": "Medium"},
+            {"isUsed": true, "text": "INVALID", "type": "Hard"},
+        ]);
+        let rows = Value::Array(
+            (TYRE_ROWS.iter())
+                .map(|name| {
+                    serde_json::json!({"name": name, "currentSetting": 4, "settings": settings})
+                })
+                .collect(),
+        );
+        let m = parse(&rows, &fixture("standings.json")).unwrap();
+        let fl = &m.corners.as_ref().unwrap()[0];
+        let tyre = |compound: &str, used, tread_pct| Tyre {
+            compound: compound.into(),
+            used,
+            tread_pct,
+        };
+        assert_eq!(
+            fl.tyres,
+            [tyre("Wet", false, None), tyre("Medium", true, Some(77.0))]
+        );
+        assert_eq!(fl.fitted, Some(1));
+        let change = PitChange {
+            tyres: CornerMap {
+                fl: Some(serde_json::from_value(serde_json::json!({"compound": "Wet"})).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = apply(&rows, &m, &check(&m, &change).unwrap()).unwrap();
+        assert_eq!(current(&out, "FL TIRE:"), 3);
+        assert_eq!(current(&out, "FR TIRE:"), 4);
     }
 
     #[test]

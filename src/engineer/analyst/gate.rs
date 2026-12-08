@@ -418,11 +418,17 @@ impl WakeGate {
                 }
             }
         }
+        // The wake for our finished stop already reads the plans from after it: a flip doesn't
+        // start it over. If its brief doesn't cover the call, the worker's flip tracker reports
+        // the flip again once the brief is out.
+        let after_stop = (self.in_flight.as_ref())
+            .is_some_and(|reasons| reasons.contains(&WakeReason::OurPitStopFinished));
         if now.strategy_settled
             && self.phase != Some(RacePhase::BeforeGreen)
             && self.baseline_done
             && now.immediate_strategy_flip
             && !now.in_pit_lane
+            && !after_stop
         {
             reasons.push(WakeReason::StrategyFlipHeld);
         }
@@ -864,6 +870,65 @@ mod tests {
                 reasons: vec![WakeReason::StrategyFlipHeld],
             }
         );
+    }
+
+    #[test]
+    fn a_strategy_flip_does_not_supersede_the_wake_for_our_stop() {
+        let stopped = |now_s| GateInput {
+            now_s,
+            our_pit_stops: 1,
+            ..dry_lap(10)
+        };
+        let flip = |now_s| GateInput {
+            immediate_strategy_flip: true,
+            ..stopped(now_s)
+        };
+        let in_flight = || {
+            let mut gate = baseline_done_gate();
+            assert_eq!(gate.evaluate(&dry_lap(9), None), WakeDecision::None);
+            assert_eq!(
+                gate.evaluate(&stopped(1000.0), None),
+                standard(vec![WakeReason::OurPitStopFinished])
+            );
+            gate
+        };
+        let mut gate = in_flight();
+        assert_eq!(gate.evaluate(&flip(1004.0), None), WakeDecision::None);
+        // Nothing was queued for later either, and once the wake ends a flip wakes as usual
+        gate.mark_finished();
+        assert_eq!(gate.evaluate(&stopped(1300.0), None), WakeDecision::None);
+        assert_eq!(
+            gate.evaluate(&flip(1301.0), None),
+            WakeDecision::Start {
+                urgent: true,
+                reasons: vec![WakeReason::StrategyFlipHeld],
+            }
+        );
+
+        // Other urgent changes still supersede it
+        for (input, reason) in [
+            (
+                GateInput {
+                    under_fcy: true,
+                    ..flip(1004.0)
+                },
+                WakeReason::FcyChange,
+            ),
+            (
+                GateInput {
+                    max_damage: 0.5,
+                    ..flip(1004.0)
+                },
+                WakeReason::Damage,
+            ),
+        ] {
+            assert_eq!(
+                in_flight().evaluate(&input, None),
+                WakeDecision::Supersede {
+                    reasons: vec![reason, WakeReason::OurPitStopFinished],
+                }
+            );
+        }
     }
 
     #[test]
