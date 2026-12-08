@@ -5737,9 +5737,9 @@ impl Stream {
         let ctx = match Ctx::new(conn, shared) {
             Ok(ctx) => ctx,
             Err(e) => {
-                // No player's car in the epoch yet (in the garage, say): the event and the plans
-                // from the earlier sessions are known all the same
-                if let Err(e) = self.write_sessions_alone(conn, fresh) {
+                // No player's car in the epoch yet (in the garage, say): the event, the forecast
+                // and the plans from the earlier sessions are known all the same
+                if let Err(e) = self.write_sessions_alone(conn, fresh, problems) {
                     problems.push(format!("sessions_now: {e:#}"));
                 }
                 return Err(e);
@@ -5827,10 +5827,20 @@ impl Stream {
         Ok(())
     }
 
-    /// `sessions_now` and `rules_now` without the player's telemetry in the epoch yet: the plans
-    /// from the earlier sessions' laps, on the tank the player's car had on them.
-    fn write_sessions_alone(&self, conn: &Connection, fresh: &mut Fresh) -> anyhow::Result<()> {
+    /// `forecast_now`, `sessions_now` and `rules_now` without the player's telemetry in the epoch
+    /// yet: the plans from the earlier sessions' laps, on the tank the player's car had on them.
+    fn write_sessions_alone(
+        &self,
+        conn: &Connection,
+        fresh: &mut Fresh,
+        problems: &mut Vec<String>,
+    ) -> anyhow::Result<()> {
         let sc = Scoring::load(conn, self.epoch, None)?;
+        // On the session's clock, as `quick` says the forecast before driving
+        let now = sc.session.as_ref().and_then(|s| s.f("session_time"));
+        if let Err(e) = write_forecast(conn, &sc, now) {
+            problems.push(format!("forecast_now: {e}"));
+        }
         fresh.fallback = fallback(
             &self.earlier,
             self.runs,
@@ -18551,6 +18561,32 @@ mod tests {
         )
         .await;
         assert_eq!(counts[1..], [["1", "3"]]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forecast_now_is_written_before_the_player_drives() {
+        let (dir, engineer) = race();
+        // Qualifying under way, the player still in the garage: scored, but no telemetry
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        bono_sim::sql::begin_epoch(&conn, i64::MAX, bono_sim::sql::EpochReason::Session).unwrap();
+        conn.execute_batch(
+            "INSERT INTO session (session_time, session_type, session_end_time, phase) \
+             VALUES (600.0, 'qualifying', 1200.0, 'green');
+             INSERT INTO forecast (generation, session_time, session_type, session_fraction) \
+             VALUES (1, 600.0, 'qualifying', 1.0), (1, 600.0, 'race', 0.5);",
+        )
+        .unwrap();
+        // After the result's header: a note that the other tables are incomplete comes first
+        let rows = query(
+            &engineer,
+            "SELECT session_type, is_current_session, minutes_from_now FROM forecast_now \
+             ORDER BY rowid",
+        )
+        .await;
+        assert_eq!(
+            rows[1..],
+            [["\"qualifying\"", "1", "10"], ["\"race\"", "0", "NULL"]]
+        );
     }
 
     /// Throttled opponent wheels (absent on a lap's first/last row and on the latest telemetry row)

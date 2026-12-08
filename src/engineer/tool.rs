@@ -1737,6 +1737,7 @@ impl Scoring {
 
         let fraction = |r: &Row| r.f("session_fraction").unwrap_or(0.0);
         let chance = |r: &Row| r.f("rain_chance").unwrap_or(0.0);
+        let by_part = |r: &Row| format!("{}: {}", part_of(fraction(r)), point(r));
         let wettest = |rows: &[Row]| -> Option<Row> {
             rows.iter()
                 .max_by(|a, b| chance(a).partial_cmp(&chance(b)).unwrap_or(Ordering::Equal))
@@ -1786,10 +1787,7 @@ impl Scoring {
                     }
                 }
                 _ => {
-                    parts.extend(
-                        rows.iter()
-                            .map(|r| format!("{}: {}", part_of(fraction(r)), point(r))),
-                    );
+                    parts.extend(rows.iter().map(by_part));
                     if let Some(wet) = wettest(&rows)
                         && chance(&wet) > 0.0
                     {
@@ -1813,24 +1811,24 @@ impl Scoring {
 
         if kind != "race" {
             let race = Self::forecast(conn, "race")?;
-            if let Some(wet) = wettest(&race) {
-                let mut summary = match chance(&wet) > 0.0 {
-                    true => format!(
-                        "race: up to {:.0}% rain chance {} in the race",
-                        chance(&wet) * 100.0,
-                        part_of(fraction(&wet))
-                    ),
-                    false => "race: dry".into(),
+            if !race.is_empty() {
+                // One peak would hide rain that comes and goes, so a wet race gives every point
+                let summary = if race.iter().any(|r| chance(r) > 0.0) {
+                    let points = race.iter().map(by_part).collect::<Vec<_>>();
+                    format!("race: {}", points.join(" | "))
+                } else {
+                    let mut summary = String::from("race: dry");
+                    let temps = race
+                        .iter()
+                        .filter_map(|r| r.f("temperature"))
+                        .collect::<Vec<_>>();
+                    if !temps.is_empty() {
+                        let min = temps.iter().copied().fold(f64::INFINITY, f64::min);
+                        let max = temps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let _ = write!(summary, ", {min:.0}-{max:.0} C");
+                    }
+                    summary
                 };
-                let temps = race
-                    .iter()
-                    .filter_map(|r| r.f("temperature"))
-                    .collect::<Vec<_>>();
-                if !temps.is_empty() {
-                    let min = temps.iter().copied().fold(f64::INFINITY, f64::min);
-                    let max = temps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let _ = write!(summary, ", {min:.0}-{max:.0} C");
-                }
                 line = Some(match line {
                     Some(line) => format!("{line} || {summary}"),
                     None => summary,
@@ -4103,6 +4101,62 @@ mod tests {
                 " | points are a quarter of the session apart; rain can start or stop between them"
             ),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn a_race_to_come_is_compact_when_dry_and_point_by_point_with_any_rain() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forecast (id INTEGER PRIMARY KEY, session_type TEXT, generation INTEGER,
+                 session_fraction REAL, sky INTEGER, sky_text TEXT, rain_chance REAL,
+                 temperature REAL);",
+        )
+        .unwrap();
+        // The line in practice, for a race of these rain chances, a point a quarter of it apart
+        let line = |chances: [f64; 5]| {
+            conn.execute_batch(
+                "DELETE FROM forecast;
+                 INSERT INTO forecast VALUES (1, 'practice', 1, 0.0, 1, NULL, 0.0, 18.0);",
+            )
+            .unwrap();
+            for (i, chance) in chances.into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO forecast VALUES (NULL, 'race', 1, ?1 * 0.25, 1, NULL, ?2, 20 + ?1)",
+                    rusqlite::params![i as i64, chance],
+                )
+                .unwrap();
+            }
+            let scoring = Scoring {
+                session: row(&conn, "SELECT 'practice' AS session_type", []).unwrap(),
+                yellow_sectors: Vec::new(),
+                sector_yellows: false,
+                cars: BTreeMap::new(),
+                player: None,
+                event: Vec::new(),
+                rules: Vec::new(),
+            };
+            scoring.forecast_line(&conn, None).unwrap().unwrap()
+        };
+        let practice = "practice: at the start: 0% rain, light clouds, 18 C";
+
+        assert_eq!(line([0.0; 5]), format!("{practice} || race: dry, 20-24 C"));
+        assert_eq!(
+            line([0.0, 0.0, 0.6, 0.0, 0.0]),
+            format!(
+                "{practice} || race: at the start: 0% rain, light clouds, 20 C | \
+                 early: 0% rain, light clouds, 21 C | halfway: 60% rain, light clouds, 22 C | \
+                 late: 0% rain, light clouds, 23 C | at the end: 0% rain, light clouds, 24 C"
+            )
+        );
+        // Rain at both ends of the race, not only its peak
+        assert_eq!(
+            line([0.75, 0.0, 0.0, 0.0, 1.0]),
+            format!(
+                "{practice} || race: at the start: 75% rain, light clouds, 20 C | \
+                 early: 0% rain, light clouds, 21 C | halfway: 0% rain, light clouds, 22 C | \
+                 late: 0% rain, light clouds, 23 C | at the end: 100% rain, light clouds, 24 C"
+            )
         );
     }
 
