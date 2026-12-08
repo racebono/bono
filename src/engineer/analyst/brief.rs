@@ -207,6 +207,8 @@ pub struct BriefSnapshot {
     /// The race when the wake's digest was built (not when the brief came back), to check the
     /// tags against: a pit stop during the wake must still fire `our_pit_stop`
     pub baseline: BriefCheckState,
+    /// The brief calls our stop at the end of `baseline.lap`
+    pub box_this_lap: bool,
     pub brief: Brief,
 }
 
@@ -287,9 +289,11 @@ impl Brief {
 }
 
 impl BriefSnapshot {
-    /// The brief's tags that have fired since it was written. Drizzle stopping (rain level 1 to 0)
-    /// on a track short of the slick-wet crossover doesn't fire `rain_level_change` unless
-    /// strategy is in play (`GateInput::strategy_pressure`): nothing the brief covers changes.
+    /// The brief's tags that have fired since it was written. Unless strategy is in play
+    /// (`GateInput::strategy_pressure`), some weather changes don't count, as nothing the brief
+    /// covers changes: drizzle stopping (rain level 1 to 0) on a track short of the slick-wet
+    /// crossover, and a track already at the crossover getting wetter (a higher wetness step, or
+    /// more of the rain already falling).
     pub fn fired_tags(
         &self,
         now: &BriefCheckState,
@@ -299,12 +303,18 @@ impl BriefSnapshot {
         let drizzle_stopped = base.rain_level == 1
             && now.rain_level == 0
             && base.wetness_step.max(now.wetness_step) < CROSSOVER_WETNESS_STEP;
+        let wet = base.wetness_step >= CROSSOVER_WETNESS_STEP;
+        let wetter = wet && now.wetness_step > base.wetness_step;
+        let heavier_rain = wet && base.rain_level >= 1 && now.rain_level > base.rain_level;
         let now = *now;
         (self.brief.invalidate_when.iter().copied()).filter(move |tag| {
-            tag.fired(base, &now)
-                && !(*tag == InvalidateTag::RainLevelChange
-                    && drizzle_stopped
-                    && !strategy_pressure)
+            let ignored = !strategy_pressure
+                && match tag {
+                    InvalidateTag::WetnessStepChange => wetter,
+                    InvalidateTag::RainLevelChange => drizzle_stopped || heavier_rain,
+                    _ => false,
+                };
+            tag.fired(base, &now) && !ignored
         })
     }
 
@@ -432,6 +442,7 @@ mod tests {
             as_of_session_time_s: 1800.0,
             trigger: "full_course_yellow".into(),
             baseline,
+            box_this_lap: false,
             brief: sample_brief(tags),
         }
     }
@@ -573,6 +584,42 @@ mod tests {
             snap.fired_tags(&state(0, 0), false).collect::<Vec<_>>(),
             [InvalidateTag::WetnessStepChange]
         );
+    }
+
+    #[test]
+    fn a_wet_track_getting_wetter_fires_only_with_strategy_in_play() {
+        let state = |wetness_step, rain_level| BriefCheckState {
+            lap: 10,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step,
+            rain_level,
+        };
+        let stale =
+            |tag, from, to, pressure| sample_snapshot(from, vec![tag]).is_stale(&to, pressure);
+        let wetness = InvalidateTag::WetnessStepChange;
+        let rain = InvalidateTag::RainLevelChange;
+        // Wetter, or raining harder, from the crossover up: only with strategy in play
+        for (tag, from, to) in [
+            (wetness, state(2, 1), state(3, 1)),
+            (wetness, state(4, 3), state(5, 3)),
+            (rain, state(2, 1), state(2, 2)),
+            (rain, state(4, 4), state(4, 5)),
+        ] {
+            assert!(!stale(tag, from, to, false), "{from:?} to {to:?}");
+            assert!(stale(tag, from, to, true), "{from:?} to {to:?}");
+        }
+        // Rain starting, reaching the crossover, drying and easing still count
+        for (tag, from, to) in [
+            (rain, state(3, 0), state(3, 1)),
+            (rain, state(1, 1), state(1, 2)),
+            (wetness, state(1, 1), state(2, 1)),
+            (wetness, state(0, 1), state(3, 1)),
+            (wetness, state(5, 1), state(4, 1)),
+            (rain, state(4, 3), state(4, 2)),
+        ] {
+            assert!(stale(tag, from, to, false), "{from:?} to {to:?}");
+        }
     }
 
     #[test]

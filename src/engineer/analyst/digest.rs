@@ -444,6 +444,7 @@ mod tests {
                 wetness_step: 0,
                 rain_level: 0,
             },
+            box_this_lap: false,
             brief: Brief {
                 posture: Posture::TrustEngine,
                 call: "Follow the engine: one stop for Mediums.".into(),

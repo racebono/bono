@@ -355,6 +355,8 @@ struct WakeBasis {
     baseline: BriefCheckState,
     /// The strategy engine's top move then (see `call_text`), and our next stop after it
     top_move_id: Option<String>,
+    /// That move boxes this lap
+    top_boxes: bool,
     top_follows: Option<StopForecast>,
     /// The wake is for a different call this lap that held (`FlipKind::ImmediateMove`)
     immediate_flip: bool,
@@ -732,6 +734,7 @@ impl Worker {
                 .join(","),
             baseline,
             top_move_id: top.map(|plan| call_text(&plan.r#move)),
+            top_boxes: top.is_some_and(|plan| matches!(plan.r#move, Move::BoxNow(_))),
             top_follows: top.and_then(|plan| plan.follows.clone()),
             immediate_flip: self.immediate_flip && reasons.contains(&WakeReason::StrategyFlipHeld),
             allow_call: context.allow_proactive_call,
@@ -882,10 +885,14 @@ impl Worker {
         }
         let previous_call = (self.store.read_last()).map(|(snap, _)| snap.brief.call);
         let (call, posture) = (output.brief.call.clone(), output.brief.posture);
+        // Its stop is for this lap, or it follows the engine and the engine boxes now
+        let box_this_lap = (output.pit_setup.as_ref()).is_some_and(|setup| setup.for_this_lap)
+            || (posture == Posture::TrustEngine && basis.top_boxes);
         self.store.publish(BriefSnapshot {
             as_of_session_time_s: basis.as_of_session_time_s,
             trigger: basis.trigger.clone(),
             baseline: basis.baseline,
+            box_this_lap,
             brief: output.brief,
         });
         // The race may have moved on during the wake (a stop, the FCY ending): the brief can be
@@ -3039,6 +3046,44 @@ mod tests {
         assert!(!fakes.mirror.last().unwrap().stale);
         // The stop it staged is still followed at the lap's end
         assert_eq!(game.energy(), 70.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_brief_knows_whether_it_calls_our_stop_this_lap() {
+        let setup = |for_this_lap| PitSetup {
+            for_this_lap,
+            ..autopit::tests::setup(PitFuelMode::ToFinish)
+        };
+        let boxing = || plans(90.0, 512, wets(), 5, CLEAR, None);
+        for (posture, engine, pit_setup, expected) in [
+            (Posture::TrustEngine, boxing(), None, true),
+            // Overriding an engine that boxes now may well mean staying out
+            (Posture::OverrideEngine, boxing(), None, false),
+            (
+                Posture::OverrideEngine,
+                staying(90.0),
+                Some(setup(true)),
+                true,
+            ),
+            // Only pre-staged for later
+            (
+                Posture::TrustEngine,
+                staying(90.0),
+                Some(setup(false)),
+                false,
+            ),
+        ] {
+            let mut answer = final_posture("The call.", posture, vec![], None);
+            if let Ok(AnalystTurnResponse::Final { output, .. }) = &mut answer {
+                output.pit_setup = pit_setup.clone();
+            }
+            let fakes = Fakes::new(vec![Reply::Answer(answer)]);
+            let (worker, _events) = fakes.spawn();
+            worker.push_state(planned(race(1, 100.0), engine));
+            settle().await;
+            let (snap, _) = worker.brief_store().read_last().unwrap();
+            assert_eq!(snap.box_this_lap, expected, "{posture:?} {pit_setup:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

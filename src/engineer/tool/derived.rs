@@ -15304,6 +15304,7 @@ mod tests {
                 wetness_step: 0,
                 rain_level: 0,
             },
+            box_this_lap: false,
             brief: Brief {
                 posture: Posture::OverrideEngine,
                 call: "Box now under FCY for Mediums.".into(),

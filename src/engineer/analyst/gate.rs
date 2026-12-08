@@ -2,7 +2,8 @@
 //! only, on the race's inflection points, never every lap.
 //!
 //! Urgent changes start a wake at once, superseding one in flight. Standard ones wait for the wake
-//! in flight and the cooldown, and batch into one wake. One wake runs at a time.
+//! in flight and the cooldown, and batch into one wake. One wake runs at a time. In the pit lane,
+//! only urgent changes, our finished stop and the race's first brief wake.
 //!
 //! A pure state machine: the worker passes the race in, with the time, tick after tick.
 
@@ -169,8 +170,9 @@ pub struct GateInput {
     pub strategy_pressure: bool,
     /// The pilot's remark the answer path flagged as bearing on strategy. Set for one tick only.
     pub pilot_remark: Option<String>,
-    /// Our car is in the pit lane: the engine's call flips as the stop is served (box now, then
-    /// stay out), so strategy flips and the approaching stop don't wake the analyst
+    /// Our car is in the pit lane: nothing there to decide, and the engine's call flips as the
+    /// stop is served (box now, then stay out). Only urgent changes (a strategy flip isn't one
+    /// there), our finished stop and the race's first brief wake the analyst.
     pub in_pit_lane: bool,
 }
 
@@ -216,7 +218,7 @@ impl RacePhase {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WakeDecision {
     None,
-    /// Standard reasons are waiting for the wake in flight or the cooldown
+    /// Standard reasons are waiting for the wake in flight, the cooldown or the pit exit
     DeferCooldown,
     Start {
         urgent: bool,
@@ -334,7 +336,16 @@ impl WakeGate {
         if self.pending.is_empty() {
             return WakeDecision::None;
         }
-        if self.in_flight.is_some() || !self.cooled_down(input.now_s) {
+        // Reasons queued before the pit lane wait for its exit, unless our stop or the first brief
+        // is among them
+        let held_in_pit_lane = input.in_pit_lane
+            && !(self.pending.iter()).any(|reason| {
+                matches!(
+                    reason,
+                    WakeReason::OurPitStopFinished | WakeReason::InitialBaseline
+                )
+            });
+        if held_in_pit_lane || self.in_flight.is_some() || !self.cooled_down(input.now_s) {
             return WakeDecision::DeferCooldown;
         }
         self.pending_weather = false;
@@ -435,7 +446,14 @@ impl WakeGate {
                 reasons.push(WakeReason::StrategyFlipHeld);
             }
         }
-        if let Some(at) = now.weather_change_at
+        // The brief already calls our stop this lap, with the engine still behind it
+        let boxing = current_brief.is_some_and(|brief| {
+            brief.box_this_lap && now.lap == brief.baseline.lap && !now.strategy_pressure
+        });
+        // Weather and rivals change nothing about a stop under way, or called for this lap
+        let stopping = now.in_pit_lane || boxing;
+        if !stopping
+            && let Some(at) = now.weather_change_at
             && Some(at) != self.weather_woken_at
             && now.weather_forecast_surprising
             && now.weather_plan_surprising
@@ -456,12 +474,15 @@ impl WakeGate {
             wetness_step != now.wetness_step
                 || now.lap >= lap + self.config.rival_surprise_cooldown_laps
         });
-        if surprising(now.unexpected_rival_stop) && (cooled || surprising(now.nearby_rival_stop)) {
+        if !stopping
+            && surprising(now.unexpected_rival_stop)
+            && (cooled || surprising(now.nearby_rival_stop))
+        {
             self.rival_woken_at = Some((now.lap, now.wetness_step));
             reasons.push(WakeReason::RivalSurpriseStop);
         }
         if let Some(prev) = &self.prev {
-            if now.in_pit_window && !prev.in_pit_window {
+            if now.in_pit_window && !prev.in_pit_window && !now.in_pit_lane {
                 reasons.push(WakeReason::PitWindowEntered);
             }
             if now.our_pit_stops > prev.our_pit_stops {
@@ -477,25 +498,30 @@ impl WakeGate {
             self.approach_woken_at_stops = Some(now.our_pit_stops);
             reasons.push(WakeReason::ApproachingStop);
         }
+        let weather = |tag| {
+            matches!(
+                tag,
+                InvalidateTag::WetnessStepChange | InvalidateTag::RainLevelChange
+            )
+        };
         if let Some(brief) = current_brief
             && self.invalidated_brief_s != Some(brief.as_of_session_time_s)
+            && !now.in_pit_lane
             && brief.is_stale(&now.check_state(), now.strategy_pressure)
+            // Boxing this lap, the weather alone waits
+            && !(boxing
+                && brief
+                    .fired_tags(&now.check_state(), now.strategy_pressure)
+                    .all(weather))
         {
             self.invalidated_brief_s = Some(brief.as_of_session_time_s);
             reasons.push(WakeReason::BriefInvalidated);
-            let weather_fired =
-                (brief.fired_tags(&now.check_state(), now.strategy_pressure)).any(|tag| {
-                    matches!(
-                        tag,
-                        InvalidateTag::WetnessStepChange | InvalidateTag::RainLevelChange
-                    )
-                });
-            if weather_fired {
+            if (brief.fired_tags(&now.check_state(), now.strategy_pressure)).any(weather) {
                 self.weather_invalidated_s = Some(now.now_s);
                 // Strategy is in play: the engine disagrees with the brief or leads narrowly, or
-                // the track is (or was, for the brief) in the slick-wet crossover
-                let crossover =
-                    now.wetness_step.max(brief.baseline.wetness_step) >= CROSSOVER_WETNESS_STEP;
+                // the wetness reached, left or crossed the slick-wet crossover step
+                let (from, to) = (brief.baseline.wetness_step, now.wetness_step);
+                let crossover = (from.min(to)..=from.max(to)).contains(&CROSSOVER_WETNESS_STEP);
                 if now.strategy_pressure || crossover {
                     self.pending_weather = true;
                 }
@@ -809,6 +835,7 @@ mod tests {
             as_of_session_time_s: 150.0,
             trigger: "initial_baseline".into(),
             baseline: dry_lap(1).check_state(),
+            box_this_lap: false,
             brief: Brief {
                 posture: Posture::TrustEngine,
                 call: "Stay out to lap 30.".into(),
@@ -848,6 +875,7 @@ mod tests {
                 as_of_session_time_s: 100.0,
                 trigger: "initial_baseline".into(),
                 baseline: dry_lap(1).check_state(),
+                box_this_lap: false,
                 brief: Brief {
                     posture,
                     call: "Stay out to lap 30.".into(),
@@ -890,6 +918,7 @@ mod tests {
             as_of_session_time_s: as_of_s,
             trigger: "initial_baseline".into(),
             baseline: baseline.check_state(),
+            box_this_lap: false,
             brief: Brief {
                 posture: Posture::WaitAndSee,
                 call: "Stay out on slicks while the track holds.".into(),
@@ -1346,6 +1375,249 @@ mod tests {
         assert_eq!(
             gate.evaluate(&at(993.0, 2, 0, false), Some(&brief)),
             standard(vec![WakeReason::BriefInvalidated])
+        );
+    }
+
+    #[test]
+    fn in_the_pit_lane_standard_reasons_wait_or_drop() {
+        // Everything standard at once: a weather surprise that also fires the brief's tag, a
+        // rival's surprise stop and the pit window opening
+        let busy = |now_s, in_pit_lane| GateInput {
+            now_s,
+            in_pit_lane,
+            rain_level: 1,
+            weather_change_at: Some(500.0),
+            weather_forecast_surprising: true,
+            weather_plan_surprising: true,
+            unexpected_rival_stop: Some(0.05),
+            nearby_rival_stop: Some(0.05),
+            in_pit_window: true,
+            ..dry_lap(10)
+        };
+        let mut gate = baseline_done_gate();
+        let brief = brief_at(100.0, &dry_lap(1), vec![InvalidateTag::RainLevelChange]);
+        assert_eq!(
+            gate.evaluate(&busy(1000.0, true), Some(&brief)),
+            WakeDecision::None
+        );
+        // Out of the lane: the weather still counts, the one-tick rival stop and the window's
+        // opening are gone
+        let out = GateInput {
+            unexpected_rival_stop: None,
+            nearby_rival_stop: None,
+            ..busy(1030.0, false)
+        };
+        assert_eq!(
+            gate.evaluate(&out, Some(&brief)),
+            standard(vec![
+                WakeReason::WeatherSurprise,
+                WakeReason::BriefInvalidated
+            ])
+        );
+
+        // The race's first brief doesn't wait for the pit exit
+        let mut gate = WakeGate::new(WakeConfig::default());
+        let from_the_pits = GateInput {
+            in_pit_lane: true,
+            ..dry_lap(1)
+        };
+        assert_eq!(
+            gate.evaluate(&from_the_pits, None),
+            standard(vec![WakeReason::InitialBaseline])
+        );
+    }
+
+    #[test]
+    fn a_reason_queued_before_the_pit_lane_waits_for_its_exit_or_our_stop() {
+        let at = |now_s, in_pit_lane, our_pit_stops| GateInput {
+            now_s,
+            in_pit_lane,
+            our_pit_stops,
+            ..dry_lap(2)
+        };
+        // A rival's surprise stop inside the cooldown, queued on track
+        let queued = || {
+            let mut gate = baseline_done_gate();
+            let rival = GateInput {
+                unexpected_rival_stop: Some(0.05),
+                ..at(150.0, false, 0)
+            };
+            assert_eq!(gate.evaluate(&rival, None), WakeDecision::DeferCooldown);
+            gate
+        };
+        let mut gate = queued();
+        assert_eq!(
+            gate.evaluate(&at(300.0, true, 0), None),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(
+            gate.evaluate(&at(330.0, false, 0), None),
+            standard(vec![WakeReason::RivalSurpriseStop])
+        );
+
+        // Our stop takes it along
+        let mut gate = queued();
+        assert_eq!(
+            gate.evaluate(&at(170.0, true, 1), None),
+            standard(vec![
+                WakeReason::RivalSurpriseStop,
+                WakeReason::OurPitStopFinished
+            ])
+        );
+
+        // So does an urgent change
+        let mut gate = queued();
+        let urgent = GateInput {
+            under_fcy: true,
+            max_damage: 0.5,
+            ..at(170.0, true, 0)
+        };
+        assert_eq!(
+            gate.evaluate(&urgent, None),
+            WakeDecision::Start {
+                urgent: true,
+                reasons: vec![
+                    WakeReason::FcyChange,
+                    WakeReason::Damage,
+                    WakeReason::RivalSurpriseStop
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn only_a_wetness_change_at_the_crossover_skips_the_standard_cooldown() {
+        for (from, to, fast) in [(5, 4, false), (4, 3, false), (3, 2, true), (3, 1, true)] {
+            let at = |now_s, wetness_step| GateInput {
+                now_s,
+                wetness_step,
+                rain_level: 1,
+                ..dry_lap(2)
+            };
+            let mut gate = baseline_done_gate();
+            let tags = vec![InvalidateTag::WetnessStepChange];
+            let brief = brief_at(100.0, &at(100.0, from), tags);
+            let expected = match fast {
+                true => standard(vec![WakeReason::BriefInvalidated]),
+                false => WakeDecision::DeferCooldown,
+            };
+            assert_eq!(
+                gate.evaluate(&at(130.0, to), Some(&brief)),
+                expected,
+                "{from} to {to}"
+            );
+            if !fast {
+                assert_eq!(
+                    gate.evaluate(&at(280.0, to), Some(&brief)),
+                    standard(vec![WakeReason::BriefInvalidated])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn boxing_this_lap_holds_the_weather_and_rivals_until_the_next_lap() {
+        let boxing = |tags| BriefSnapshot {
+            box_this_lap: true,
+            ..brief_at(900.0, &dry_lap(10), tags)
+        };
+        let rain = || boxing(vec![InvalidateTag::RainLevelChange]);
+        let busy = |now_s, lap| GateInput {
+            now_s,
+            rain_level: 1,
+            weather_change_at: Some(950.0),
+            weather_forecast_surprising: true,
+            weather_plan_surprising: true,
+            unexpected_rival_stop: Some(0.05),
+            nearby_rival_stop: Some(0.05),
+            ..dry_lap(lap)
+        };
+        let all = || {
+            standard(vec![
+                WakeReason::WeatherSurprise,
+                WakeReason::RivalSurpriseStop,
+                WakeReason::BriefInvalidated,
+            ])
+        };
+        let mut gate = baseline_done_gate();
+        assert_eq!(
+            gate.evaluate(&busy(1000.0, 10), Some(&rain())),
+            WakeDecision::None
+        );
+        // Still out on the next lap: they count again
+        assert_eq!(gate.evaluate(&busy(1100.0, 11), Some(&rain())), all());
+
+        // So they do with strategy in play
+        let mut gate = baseline_done_gate();
+        let pressure = GateInput {
+            strategy_pressure: true,
+            ..busy(1000.0, 10)
+        };
+        assert_eq!(gate.evaluate(&pressure, Some(&rain())), all());
+
+        // The engine turning against the stop, a yellow and the pilot still wake
+        let quiet = |now_s| GateInput {
+            now_s,
+            ..dry_lap(10)
+        };
+        for (input, reason) in [
+            (
+                GateInput {
+                    immediate_strategy_flip: true,
+                    ..quiet(1000.0)
+                },
+                WakeReason::StrategyFlipHeld,
+            ),
+            (
+                GateInput {
+                    under_fcy: true,
+                    ..quiet(1000.0)
+                },
+                WakeReason::FcyChange,
+            ),
+            (
+                GateInput {
+                    pilot_remark: Some("rears are gone".into()),
+                    ..quiet(1000.0)
+                },
+                WakeReason::PilotRadio,
+            ),
+        ] {
+            let mut gate = baseline_done_gate();
+            assert_eq!(
+                gate.evaluate(&quiet(950.0), Some(&rain())),
+                WakeDecision::None
+            );
+            assert_eq!(
+                gate.evaluate(&input, Some(&rain())),
+                WakeDecision::Start {
+                    urgent: true,
+                    reasons: vec![reason]
+                }
+            );
+        }
+
+        // A tag that isn't the weather's still invalidates the brief
+        let mut gate = baseline_done_gate();
+        let brief = boxing(vec![
+            InvalidateTag::RainLevelChange,
+            InvalidateTag::OurPitStop,
+        ]);
+        let stopped = GateInput {
+            our_pit_stops: 1,
+            rain_level: 1,
+            ..quiet(1000.0)
+        };
+        assert_eq!(
+            gate.evaluate(&quiet(950.0), Some(&brief)),
+            WakeDecision::None
+        );
+        assert_eq!(
+            gate.evaluate(&stopped, Some(&brief)),
+            standard(vec![
+                WakeReason::OurPitStopFinished,
+                WakeReason::BriefInvalidated
+            ])
         );
     }
 

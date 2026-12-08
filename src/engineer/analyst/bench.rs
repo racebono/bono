@@ -1034,6 +1034,7 @@ fn snapshot(brief: Brief, lap: u32, trigger: &str) -> BriefSnapshot {
             wetness_step: 0,
             rain_level: 0,
         },
+        box_this_lap: false,
         brief,
     }
 }
