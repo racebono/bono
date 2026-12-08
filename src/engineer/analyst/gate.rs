@@ -252,8 +252,9 @@ pub struct WakeGate {
     /// When a wetness or rain tag last invalidated the brief, so a weather surprise for the same
     /// change doesn't wake the analyst again
     weather_invalidated_s: Option<f64>,
-    /// Our lap and the wetness step when a rival's stop last woke the analyst
-    rival_woken_at: Option<(u32, u8)>,
+    /// Our lap and the wetness step when a rival's stop last woke the analyst, and whether a
+    /// nearby rival's stop was among it
+    rival_woken_at: Option<(u32, u8, bool)>,
     /// The reasons of the wake in flight
     in_flight: Option<Vec<WakeReason>>,
     /// When the last wake started
@@ -470,15 +471,18 @@ impl WakeGate {
         let surprising = |chance: Option<f64>| {
             chance.is_some_and(|p| self.config.thresholds.rival_stop_is_surprising(p))
         };
-        let cooled = self.rival_woken_at.is_none_or(|(lap, wetness_step)| {
+        let cooled = self.rival_woken_at.is_none_or(|(lap, wetness_step, _)| {
             wetness_step != now.wetness_step
                 || now.lap >= lap + self.config.rival_surprise_cooldown_laps
         });
-        if !stopping
-            && surprising(now.unexpected_rival_stop)
-            && (cooled || surprising(now.nearby_rival_stop))
-        {
-            self.rival_woken_at = Some((now.lap, now.wetness_step));
+        // A nearby rival's stop still wakes inside the cooldown when the last wake had none, or
+        // when it moves our strategy: not each car a field-wide wave brings near us
+        let nearby = surprising(now.nearby_rival_stop);
+        let nearby_news = nearby
+            && (self.rival_woken_at)
+                .is_none_or(|(.., was_nearby)| !was_nearby || now.strategy_pressure);
+        if !stopping && surprising(now.unexpected_rival_stop) && (cooled || nearby_news) {
+            self.rival_woken_at = Some((now.lap, now.wetness_step, nearby));
             reasons.push(WakeReason::RivalSurpriseStop);
         }
         if let Some(prev) = &self.prev {
@@ -637,10 +641,12 @@ mod tests {
     #[test]
     fn clustered_rival_stops_coalesce_within_cooldown_and_urgent_supersedes_in_flight() {
         let mut gate = baseline_done_gate();
+        // Each nearby and moving our strategy, so each would wake
         let rival_stop = |now_s, prob| GateInput {
             now_s,
             unexpected_rival_stop: Some(prob),
             nearby_rival_stop: Some(prob),
+            strategy_pressure: true,
             ..dry_lap(12)
         };
         // Rival 1's unexpected stop starts a standard wake
@@ -713,6 +719,36 @@ mod tests {
     }
 
     #[test]
+    fn a_wave_of_nearby_rival_stops_wakes_again_only_under_strategy_pressure() {
+        let mut gate = baseline_done_gate();
+        let mut tick = |lap, nearby: bool, strategy_pressure, wakes: bool| {
+            let input = GateInput {
+                now_s: lap as f64 * 200.0,
+                unexpected_rival_stop: Some(0.05),
+                nearby_rival_stop: nearby.then_some(0.05),
+                strategy_pressure,
+                ..dry_lap(lap)
+            };
+            let expected = match wakes {
+                true => standard(vec![WakeReason::RivalSurpriseStop]),
+                false => WakeDecision::None,
+            };
+            assert_eq!(gate.evaluate(&input, None), expected, "lap {lap}");
+            gate.mark_finished();
+        };
+        // A distant car first: the nearby one after it still wakes, once
+        tick(10, false, false, true);
+        tick(11, true, false, true);
+        // The wave bringing more cars near us, our strategy unmoved: no more
+        tick(12, true, false, false);
+        // One that moves our strategy wakes
+        tick(13, true, true, true);
+        tick(14, true, false, false);
+        // Three laps on, the cooldown's over
+        tick(16, true, false, true);
+    }
+
+    #[test]
     fn quiet_green_laps_after_baseline_never_wake() {
         let mut gate = baseline_done_gate();
         for lap in 2..=15 {
@@ -723,10 +759,12 @@ mod tests {
     #[test]
     fn pending_reasons_start_once_the_wake_finishes_and_the_cooldown_clears() {
         let mut gate = baseline_done_gate();
+        // Each nearby and moving our strategy, so each would wake
         let rival_stop = |now_s| GateInput {
             now_s,
             unexpected_rival_stop: Some(0.05),
             nearby_rival_stop: Some(0.05),
+            strategy_pressure: true,
             ..dry_lap(12)
         };
         let quiet = |now_s| GateInput {

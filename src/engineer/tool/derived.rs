@@ -1895,46 +1895,54 @@ impl EarlierLap {
     }
 }
 
-/// The newest run of one session's laps in `earlier` with two green complete laps or more, and
-/// its last five, with the tank on them: of the player's `car` alone when both it and the lap's
-/// are known. `session`: the current one's scoring row; `last_run`: as `this_session` takes it.
+/// The newest run of one session's laps in `earlier` with two green complete laps or more (else
+/// the newest with one, a rough guide), and its last five, with the tank on them: of the player's
+/// `car` alone when both it and the lap's are known. `session`: the current one's scoring row;
+/// `last_run`: as `this_session` takes it.
 fn fallback(
     earlier: &[EarlierLap],
     last_run: u64,
     session: Option<&Row>,
     car: Option<&str>,
 ) -> Option<Fallback> {
-    let mut runs = earlier.chunk_by(EarlierLap::same_run).rev();
-    runs.find_map(|laps| {
-        // Another car's pace and use say nothing of this one's
-        let green = laps
-            .iter()
-            .filter(|earlier| car.zip(earlier.car.as_deref()).is_none_or(|(a, b)| a == b))
-            .filter(|earlier| earlier.lap.complete && earlier.lap.green)
-            .collect::<Vec<_>>();
-        if green.len() < 2 {
-            return None;
-        }
-        let first = &laps[0];
-        let green = &green[green.len().saturating_sub(5)..];
-        let tank = green.iter().rev().find_map(|earlier| earlier.tank_l);
-        let laps = green
-            .iter()
-            .map(|earlier| earlier.lap.clone())
-            .collect::<Vec<_>>();
-        let mut label = first
-            .session_type
-            .clone()
-            .unwrap_or_else(|| "earlier session".into());
-        if let Some(number) = first.session_number {
-            label.push_str(&format!(" {number}"));
-        }
-        if first.this_session(session, last_run) {
-            label.push_str(", earlier in this session");
-        }
-        label.push_str(&format!(", {} green laps", laps.len()));
-        Some(Fallback { laps, label, tank })
-    })
+    let runs = earlier
+        .chunk_by(EarlierLap::same_run)
+        .rev()
+        .map(|laps| {
+            // Another car's pace and use say nothing of this one's
+            let green = laps
+                .iter()
+                .filter(|earlier| car.zip(earlier.car.as_deref()).is_none_or(|(a, b)| a == b))
+                .filter(|earlier| earlier.lap.complete && earlier.lap.green)
+                .collect::<Vec<_>>();
+            (&laps[0], green)
+        })
+        .collect::<Vec<_>>();
+    let (first, green) = (runs.iter().find(|(_, green)| green.len() >= 2))
+        .or_else(|| runs.iter().find(|(_, green)| green.len() == 1))?;
+    let green = &green[green.len().saturating_sub(5)..];
+    let tank = green.iter().rev().find_map(|earlier| earlier.tank_l);
+    let laps = green
+        .iter()
+        .map(|earlier| earlier.lap.clone())
+        .collect::<Vec<_>>();
+    let mut label = first
+        .session_type
+        .clone()
+        .unwrap_or_else(|| "earlier session".into());
+    if let Some(number) = first.session_number {
+        label.push_str(&format!(" {number}"));
+    }
+    if first.this_session(session, last_run) {
+        label.push_str(", earlier in this session");
+    }
+    label.push_str(&format!(", {}", green_laps(laps.len())));
+    Some(Fallback { laps, label, tank })
+}
+
+/// "1 green lap", "4 green laps"
+fn green_laps(n: usize) -> String {
+    format!("{n} green lap{}", if n == 1 { "" } else { "s" })
 }
 
 /// LMU reports tire_wear as the fraction REMAINING (1.0 = new) even though the schema says worn.
@@ -4074,6 +4082,8 @@ impl Stream {
             self.session_start = session_start(conn, epoch.telemetry_from)?;
             self.cursor = self.session_start - 1;
             self.weather = live_weather(shared);
+            // Started mid-weekend (Bono restarted, say): the epochs before it weren't followed
+            self.hydrate_earlier(conn, epoch)?;
             self.started = true;
         } else if epoch.id != self.epoch.id {
             // Another session (or another part of the timeline), with or without the player's
@@ -4104,7 +4114,7 @@ impl Stream {
             .query_map(params![self.cursor, CHUNK], sample)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let session_from = self.session_cursor;
-        let weather_rewrote = match self.read_cautions(conn) {
+        let weather_rewrote = match self.read_cautions(conn, i64::MAX) {
             Ok(rewrote) => rewrote,
             Err(e) => {
                 drop(tx);
@@ -4305,11 +4315,78 @@ impl Stream {
         self.start_session(conn, start)
     }
 
+    /// The player's complete laps of the weekend's epochs before `epoch`, which the stream starts
+    /// at without having followed them: as `carry_over` would have kept them, each epoch a run.
+    /// Their laps are built as the stream builds them, from the player's rows alone, and what
+    /// that writes is undone. No standings are read: their official times only mark laps invalid,
+    /// which says nothing of a lap being green.
+    fn hydrate_earlier(&mut self, conn: &Connection, epoch: Epoch) -> rusqlite::Result<()> {
+        let Some(id) = epoch.id else {
+            return Ok(());
+        };
+        let epochs = rows(
+            conn,
+            "SELECT id, telemetry_from, session_from, standings_from FROM epoch WHERE id < ? \
+             ORDER BY id",
+            [id],
+        )?
+        .iter()
+        .map(|r| Epoch {
+            id: r.i("id"),
+            telemetry_from: r.i("telemetry_from").unwrap_or(1),
+            session_from: r.i("session_from").unwrap_or(1),
+            standings_from: r.i("standings_from").unwrap_or(1),
+        })
+        .collect::<Vec<_>>();
+        if epochs.is_empty() {
+            return Ok(());
+        }
+        // The lap rows written building them are undone when it's dropped
+        let _undone = conn.unchecked_transaction()?;
+        let (mut earlier, mut runs) = (Vec::new(), self.runs);
+        for (i, &old) in epochs.iter().enumerate() {
+            let next = epochs.get(i + 1).copied().unwrap_or(epoch);
+            let mut past = Stream {
+                epoch: old,
+                runs,
+                cursor: old.telemetry_from - 1,
+                session_start: old.telemetry_from,
+                session_cursor: old.session_from - 1,
+                ..Stream::default()
+            };
+            // Its cautions, for which laps were green
+            past.read_cautions(conn, next.session_from)?;
+            // The player's rows alone: a weekend's are a fraction of every car's. Without an index
+            // by car, the epoch's ids are scanned, but only the player's rows are read out
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {SAMPLE_COLUMNS} FROM telemetry WHERE id > ? AND id < ? AND is_player <> 0 \
+                 ORDER BY id LIMIT ?"
+            ))?;
+            loop {
+                let samples = stmt
+                    .query_map(params![past.cursor, next.telemetry_from, CHUNK], sample)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if samples.is_empty() {
+                    break;
+                }
+                past.apply_telemetry(conn, &samples)?;
+            }
+            if let Some(laps) = past.carry_over(conn, next)? {
+                earlier.extend(laps);
+            }
+            runs += 1;
+        }
+        self.earlier = earlier;
+        self.runs = runs;
+        Ok(())
+    }
+
     /// The player's complete laps of the epoch being left for `epoch`, for `earlier_laps`; `None`
     /// when `epoch` is of another weekend (a new event, or the recording cleared), and those kept
     /// so far are the last one's. Only an epoch the stream followed adds laps: one it never read
     /// adds nothing, and one it was behind on only what it had read. Bono's recording starts
-    /// afresh when Bono starts, so normally that's every epoch, read to its end.
+    /// afresh when Bono starts, so normally that's every epoch, read to its end; a stream started
+    /// mid-weekend reads the epochs before its first (`hydrate_earlier`).
     fn carry_over(
         &self,
         conn: &Connection,
@@ -4460,17 +4537,17 @@ impl Stream {
     /// Reads the session's new rows for when the full course yellows were, and the weather. All of
     /// them at once (a row only comes as something changes): the telemetry's laps can be told with
     /// them. The live weather follows them too. Returns whether any already-written `lap_stats`
-    /// rows had their weather backfilled.
-    fn read_cautions(&mut self, conn: &Connection) -> rusqlite::Result<bool> {
+    /// rows had their weather backfilled. Only rows before `to` (an earlier epoch's end).
+    fn read_cautions(&mut self, conn: &Connection, to: i64) -> rusqlite::Result<bool> {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT id, session_time, track_wetness_average, rain, \
              full_course_yellow <> 'none' OR phase = 'full_course_yellow', \
              vehicle_count, session_type, phase, time_remaining, {}, track_temperature, \
              time_of_day \
-             FROM session WHERE id > ? AND session_time IS NOT NULL ORDER BY id",
+             FROM session WHERE id > ? AND id < ? AND session_time IS NOT NULL ORDER BY id",
             history::session_column(conn, "raining")?,
         ))?;
-        let mut rows = stmt.query([self.session_cursor])?;
+        let mut rows = stmt.query([self.session_cursor, to])?;
         let mut changed_from: Option<f64> = None;
         let mut advanced = false;
         while let Some(row) = rows.next()? {
@@ -6470,12 +6547,20 @@ fn started(car: Option<&Row>, laps: &[Lap]) -> bool {
     }
 }
 
-/// A race that hasn't started yet: on the grid, or before it.
+/// A race that may not have started yet: on the grid, or before it, or paused (LMU pauses a race
+/// before its start too). Callers check the car hasn't `started`: a pause after it is mid-race.
 fn before_the_start(session: &Row) -> bool {
     is_race(session)
         && matches!(
             session.text("phase"),
-            Some("before_start" | "reconnaissance" | "grid_walk" | "formation_lap" | "countdown")
+            Some(
+                "before_start"
+                    | "reconnaissance"
+                    | "grid_walk"
+                    | "formation_lap"
+                    | "countdown"
+                    | "paused"
+            )
         )
 }
 
@@ -6641,8 +6726,9 @@ impl<'a> Stint<'a> {
             .filter(|(_, i)| *i == index)
             .map(|(lap, _)| *lap)
             .collect();
+        // An earlier session's one lap only when this one has none
         if baseline.len() < 2
-            && let Some(fallback) = fallback
+            && let Some(fallback) = fallback.filter(|f| f.laps.len() > baseline.len())
         {
             return Self {
                 own,
@@ -7900,7 +7986,7 @@ fn write_sessions(
 }
 
 /// The plan for `race` (its `event_session` row, of `length_laps`) from its start, at `stint`'s
-/// pace and use a lap when its baseline has two laps or more: its laps, the fuel and energy they
+/// pace and use a lap when it has a baseline (a rough one of a single lap): its laps, the fuel and energy they
 /// take, and the stops, starting with `tank` full. Only `plan_source` without a pace or a length.
 fn race_plan(
     race: &Row,
@@ -7909,7 +7995,7 @@ fn race_plan(
     stint: Option<&Stint>,
     tank: Option<f64>,
 ) -> Columns {
-    let Some(stint) = stint.filter(|stint| stint.baseline.len() >= 2) else {
+    let Some(stint) = stint.filter(|stint| !stint.baseline.is_empty()) else {
         return vec![("plan_source", Value::Text("no green laps yet".into()))];
     };
     let finish = race.text("finish").unwrap_or("unknown");
@@ -7947,9 +8033,9 @@ fn race_plan(
         (
             "plan_source",
             Value::Text(format!(
-                "{}, {} green laps",
+                "{}, {}",
                 stint.baseline_session.as_deref().unwrap_or("this session"),
-                stint.baseline.len()
+                green_laps(stint.baseline.len())
             )),
         ),
     ]
@@ -13797,7 +13883,7 @@ mod tests {
             )
             .unwrap();
         }
-        stream.read_cautions(&conn).unwrap();
+        stream.read_cautions(&conn, i64::MAX).unwrap();
         for chunk in samples.chunks(100) {
             stream.apply_telemetry(&conn, chunk).unwrap();
         }
@@ -13883,7 +13969,7 @@ mod tests {
             )
             .unwrap();
         }
-        stream.read_cautions(&conn).unwrap();
+        stream.read_cautions(&conn, i64::MAX).unwrap();
         for chunk in samples.chunks(100) {
             stream.apply_telemetry(&conn, chunk).unwrap();
         }
@@ -16969,6 +17055,50 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_laps_are_read_again_after_a_restart_mid_weekend() {
+        let (dir, engineer) = race();
+        edit_recording(&dir, PRACTICE);
+        drop(engineer);
+        next_epoch(
+            &dir,
+            i64::MAX,
+            bono_sim::sql::EpochReason::Session,
+            "qualifying",
+        );
+        // Bono started again in qualifying: practice was never followed
+        let engineer = reopen(&dir);
+        let practice = |lap: &'static str| {
+            [
+                "\"practice\"",
+                "1",
+                "0",
+                "\"Oreca 07\"",
+                lap,
+                "100",
+                "1",
+                "25",
+                "30",
+                "\"Medium\"",
+            ]
+        };
+        assert_eq!(
+            query(
+                &engineer,
+                "SELECT session_type, session_number, this_session, car, lap, time_s, complete, \
+                 wetness_avg_pct, track_c, compound FROM earlier_laps ORDER BY rowid",
+            )
+            .await,
+            [practice("1"), practice("2"), practice("3")]
+        );
+        // What building them wrote is undone: `lap_stats` is qualifying's alone
+        assert_eq!(complete_laps(&engineer).await, 0.0);
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM lap_stats WHERE vehicle_id = 2").await,
+            0.0
+        );
+    }
+
     /// The player's race laps `laps` at `speed` m/s, braking at 300-350 m and back on the power
     /// at 400 m, then the next lap's first row: in one transaction, carrying on from the row at 0 m
     /// of the first lap.
@@ -17571,6 +17701,88 @@ mod tests {
             "race, 2 green laps"
         );
         assert!(fallback(&[], 1, None, None).is_none());
+    }
+
+    #[test]
+    fn without_two_green_laps_the_fallback_is_the_newest_single_one() {
+        // Practice with one green lap, then qualifying with one
+        let mut earlier = practice_laps(2, 112.0, 2.9, 2.5);
+        earlier[1].lap.green = false;
+        earlier.extend(practice_laps(2, 100.0, 2.0, 2.0).into_iter().map(|mut lap| {
+            lap.session_type = Some("qualifying".into());
+            lap.run = 2;
+            lap.lap.green = lap.lap.lap == 2;
+            lap
+        }));
+        let qualifying = fallback(&earlier, 2, None, None).unwrap();
+        assert_eq!(qualifying.label, "qualifying 1, 1 green lap");
+        assert_eq!(qualifying.laps.len(), 1);
+        let stint = Stint::earlier(&qualifying);
+        assert_eq!(stint.baseline_session.as_deref(), Some("qualifying 1"));
+        assert_eq!(stint.avg_time, Some(100.0));
+        // A rough plan from it, saying so
+        let conn = plan(QUALIFYING, &[QUALIFYING_ROW, RACE_ROW], &stint);
+        let race = row(&conn, "SELECT * FROM sessions_now WHERE session_type = 'race'", [])
+            .unwrap()
+            .unwrap();
+        assert_eq!(race.f("expected_laps"), Some(44.0));
+        assert_eq!(race.f("fuel_per_lap_l"), Some(2.0));
+        assert_eq!(
+            race.text("plan_source"),
+            Some("qualifying 1, 1 green lap")
+        );
+        // A run of two after it is still preferred
+        earlier.extend(practice_laps(2, 105.0, 2.0, 2.0).into_iter().map(|mut lap| {
+            lap.session_type = Some("warmup".into());
+            lap.run = 3;
+            lap
+        }));
+        assert_eq!(
+            fallback(&earlier, 3, None, None).unwrap().label,
+            "warmup 1, 2 green laps"
+        );
+        // No green lap at all: no plan
+        for lap in &mut earlier {
+            lap.lap.green = false;
+        }
+        assert!(fallback(&earlier, 3, None, None).is_none());
+    }
+
+    #[test]
+    fn a_race_paused_before_its_start_is_planned() {
+        let earlier = practice_laps(4, 112.0, 2.9, 2.5);
+        let fallback = fallback(&earlier, 1, None, None).unwrap();
+        let paused = "'race' AS session_type, 1 AS session_number, 'paused' AS phase";
+        let conn = plan(paused, &[QUALIFYING_ROW, RACE_ROW], &Stint::earlier(&fallback));
+        assert_eq!(
+            race_plan_numbers(&conn),
+            (false, Some("practice 1, 4 green laps".into()))
+        );
+        assert_eq!(
+            sessions_line(&conn).unwrap().as_deref(),
+            Some(
+                "race 1 (not started): 72 min (time); plan ~39 laps, 113 L, VE 98%, 1 stop \
+                 (from practice 1, 4 green laps)"
+            )
+        );
+        // Paused once the car has started: mid-race, no plan
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let sc = Scoring {
+            session: Some(columns(&conn, paused)),
+            yellow_sectors: Vec::new(),
+            sector_yellows: false,
+            cars: BTreeMap::new(),
+            player: None,
+            event: [QUALIFYING_ROW, RACE_ROW]
+                .iter()
+                .map(|r| columns(&conn, r))
+                .collect(),
+            rules: Vec::new(),
+        };
+        let stint = Stint::earlier(&fallback);
+        write_sessions(&conn, &sc, Some(100.0), Some(&stint), Some(90.0), true).unwrap();
+        assert_eq!(race_plan_numbers(&conn), (true, None));
     }
 
     #[test]

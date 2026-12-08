@@ -400,6 +400,24 @@ mod tests {
     }
 
     #[test]
+    fn no_telemetry_refuses_only_questions_about_the_car_now() {
+        let prompts = build_prompts(Some("lmu"), true, false);
+        for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
+            for rule in [
+                "a question about the car now",
+                "No telemetry yet, get in the car.",
+                "strategy",
+                "rough",
+                "no green lap yet",
+            ] {
+                assert!(prompt.contains(rule), "{path}: {rule}");
+            }
+        }
+        assert!(prompts.hard.contains("Planning before a race"));
+        assert!(prompts.hard.contains("`earlier_laps`"));
+    }
+
+    #[test]
     fn declaring_a_box_applies_the_proposal_and_a_question_does_not() {
         let prompts = build_prompts(Some("lmu"), true, false);
         for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
