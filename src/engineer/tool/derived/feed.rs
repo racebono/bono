@@ -666,6 +666,25 @@ fn lap_row(
         )?,
         false => None,
     };
+    // Each of our wheels' life and grip force; a rival's are hidden
+    let (mut wheel_life_start_pct, mut wheel_life_end_pct, mut wheel_force_n) =
+        ([None; 4], [None; 4], [None; 4]);
+    if is_player {
+        for w in rows(
+            conn,
+            "SELECT wheel, life_start_pct, life_end_pct, grip_force_avg_n FROM lap_wheel_stats \
+             WHERE vehicle_id = ? AND lap = ?",
+            params![vehicle, lap],
+        )? {
+            if let Some(wheel) = (w.i("wheel").and_then(|w| usize::try_from(w).ok()))
+                .filter(|&w| w < 4)
+            {
+                wheel_life_start_pct[wheel] = w.f("life_start_pct");
+                wheel_life_end_pct[wheel] = w.f("life_end_pct");
+                wheel_force_n[wheel] = w.f("grip_force_avg_n");
+            }
+        }
+    }
     Ok(Some(LapRow {
         session: now.session.clone(),
         track: now.track.clone(),
@@ -700,6 +719,9 @@ fn lap_row(
         lapped_by_faster_class: None,
         class_car_ahead: None,
         wear_pct,
+        wheel_life_start_pct,
+        wheel_life_end_pct,
+        wheel_force_n,
     }))
 }
 
@@ -757,13 +779,36 @@ fn stop_record(
     let (Some(from), Some(to)) = (inl.i("first_id"), out.i("last_id")) else {
         return Ok(None);
     };
-    let tyres_changed = match is_player {
-        true => scalar::<i64>(
-            conn,
-            &format!("SELECT MAX(o.life_end_pct > i.life_start_pct + ?2) {NEW_SET} AND o.lap = ?3"),
-            params![vehicle, NEW_SET_PCT, out_lap],
-        )?
-        .map(|changed| changed != 0),
+    // Ours, by corner: its wheel's life rose across the stop, or its axle's compound changed
+    let corners_changed = match is_player {
+        true => {
+            let mut changed = [false; 4];
+            for w in rows(
+                conn,
+                &format!(
+                    "SELECT o.wheel {NEW_SET} AND o.lap = ?3 \
+                     AND o.life_end_pct > i.life_start_pct + ?2"
+                ),
+                params![vehicle, NEW_SET_PCT, out_lap],
+            )? {
+                let wheel = w.i("wheel").and_then(|w| usize::try_from(w).ok());
+                if let Some(c) = wheel.and_then(|w| changed.get_mut(w)) {
+                    *c = true;
+                }
+            }
+            let axle = |key: &str| {
+                let name = |l: Option<&Row>| named(l?.text(key)).map(str::to_owned);
+                matches!(
+                    (name(before.as_ref()), name(Some(&out))),
+                    (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b)
+                )
+            };
+            let (front, rear) = (axle("front_compound"), axle("rear_compound"));
+            for (c, changed) in changed.iter_mut().enumerate() {
+                *changed |= if c < 2 { front } else { rear };
+            }
+            Some(changed)
+        }
         false => None,
     };
     let lane = pit_lane(conn, vehicle, from, to)?;
@@ -790,7 +835,7 @@ fn stop_record(
         energy_added_pct: lane.energy_added_pct,
         compound_before: compound(before.as_ref()),
         compound_after: compound(Some(&out)),
-        tyres_changed,
+        corners_changed,
         repaired,
     }))
 }
@@ -1904,6 +1949,64 @@ mod tests {
     }
 
     #[test]
+    fn our_lap_rows_carry_each_wheels_life_and_force() {
+        let conn = tables();
+        conn.execute_batch(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, \
+                 complete, green, front_compound, rear_compound) VALUES \
+                 (1, 3, 10, 19, 200, 100, 1, 1, 'Medium', 'Medium'), \
+                 (2, 3, 11, 20, 200, 100, 1, 1, 'Medium', 'Medium');
+             INSERT INTO lap_wheel_stats (vehicle_id, lap, wheel, life_start_pct, life_end_pct, \
+                 grip_force_avg_n) VALUES \
+                 (1, 3, 0, 80, 78, 3417), (1, 3, 1, 90, 89, 2242), (1, 3, 2, 82, 80.5, 4639), \
+                 (1, 3, 3, 85, 83.5, 3939), (2, 3, 0, 100, 100, 3000);",
+        )
+        .unwrap();
+        let now = read_now(&conn);
+        let row = lap_row(&conn, &now, 1, 3).unwrap().unwrap();
+        assert_eq!(
+            row.wheel_life_start_pct,
+            [Some(80.0), Some(90.0), Some(82.0), Some(85.0)]
+        );
+        assert_eq!(
+            row.wheel_life_end_pct,
+            [Some(78.0), Some(89.0), Some(80.5), Some(83.5)]
+        );
+        assert_eq!(row.wheel_force_n[2], Some(4639.0));
+        // A rival's wheels are hidden
+        let rival_row = lap_row(&conn, &now, 2, 3).unwrap().unwrap();
+        assert_eq!(rival_row.wheel_force_n, [None; 4]);
+        assert_eq!(rival_row.wheel_life_start_pct, [None; 4]);
+    }
+
+    #[test]
+    fn a_fronts_only_stop_records_the_fronts_changed() {
+        let conn = tables();
+        // In on lap 21, out on lap 22 on two new fronts, the rears kept, one compound
+        conn.execute_batch(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, complete, \
+                 front_compound, rear_compound) VALUES \
+                 (1, 20, 10, 29, 1, 'Medium', 'Medium'), \
+                 (1, 21, 30, 49, 1, 'Medium', 'Medium'), \
+                 (1, 22, 50, 69, 1, 'Medium', 'Medium');
+             INSERT INTO lap_wheel_stats (vehicle_id, lap, wheel, life_start_pct, life_end_pct) \
+                 VALUES (1, 21, 0, 73, 71), (1, 21, 1, 88, 87), (1, 21, 2, 78, 77), \
+                 (1, 21, 3, 81, 80), (1, 22, 0, 100, 99), (1, 22, 1, 100, 99.5), \
+                 (1, 22, 2, 77, 76), (1, 22, 3, 80, 79);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, start_reason, start_lap) \
+                 VALUES (3, 1, 2, 'pit stop', 22);",
+        )
+        .unwrap();
+        let stops = Followed::default()
+            .new_stops(&conn, &read_now(&conn))
+            .unwrap();
+        let [stop] = stops.as_slice() else {
+            panic!("{stops:?}");
+        };
+        assert_eq!(stop.corners_changed, Some([true, true, false, false]));
+    }
+
+    #[test]
     fn a_lap_reads_the_waters_wetness_over_it_else_the_steps() {
         let conn = tables();
         conn.execute_batch(
@@ -2013,7 +2116,7 @@ mod tests {
         );
         // The damage taken on the in lap counts: it was there at pit entry
         assert_eq!(
-            (stop.tyres_changed, stop.repaired),
+            (stop.corners_changed.map(|c| c.contains(&true)), stop.repaired),
             (Some(true), Some(true))
         );
         // Without a pit speed limit: from its first row stopped to its last

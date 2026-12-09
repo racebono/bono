@@ -352,20 +352,23 @@ impl Race {
     /// ours online), else all four on a compound change, else all four on an online rival (its
     /// wear hidden, taken as changed)
     fn wheels_changed(&self, stop: &PitStopRecord) -> u8 {
+        self.corners_changed(stop).iter().filter(|c| **c).count() as u8
+    }
+
+    /// Which tyres a stop changed, FL FR RL RR, as [`Self::wheels_changed`] counts them
+    fn corners_changed(&self, stop: &PitStopRecord) -> [bool; 4] {
         let seen = self
             .truth(stop.vehicle_id, stop.lap + 1)
-            .map_or(0, |t| t.wheels_changed);
+            .map_or([false; 4], |t| t.corners_changed);
         let compound = match (&stop.compound_before, &stop.compound_after) {
             (Some(a), Some(b)) => a.name != b.name,
             _ => false,
         };
         let hidden = self.src.online && !stop.is_player;
-        if seen > 0 {
+        if seen.contains(&true) {
             seen
-        } else if compound || hidden {
-            4
         } else {
-            0
+            [compound || hidden; 4]
         }
     }
 
@@ -417,7 +420,7 @@ impl Race {
                 Some(v) if stop.vehicle_id == v => {
                     let mut ours = stop.clone();
                     ours.is_player = true;
-                    ours.tyres_changed = Some(self.changed_tyres(stop));
+                    ours.corners_changed = Some(self.corners_changed(stop));
                     ours.fuel_added_l = self.r.stop_fuel_l.get(&(v, stop.lap)).copied();
                     pool.push_stop(ours);
                 }

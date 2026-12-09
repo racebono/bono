@@ -136,6 +136,11 @@ pub struct LapRow {
     /// Our most-worn tyre's wear over the lap (%): the largest `life_start_pct − life_end_pct`
     /// of the car's four `lap_wheel_stats` rows. Ours only: a rival's wear is hidden
     pub wear_pct: Option<f64>,
+    /// Each wheel's `lap_wheel_stats.life_start_pct` and `life_end_pct`, FL FR RL RR. Ours only
+    pub wheel_life_start_pct: [Option<f64>; 4],
+    pub wheel_life_end_pct: [Option<f64>; 4],
+    /// Each wheel's `lap_wheel_stats.grip_force_avg_n`, FL FR RL RR. Ours only
+    pub wheel_force_n: [Option<f64>; 4],
 }
 
 /// The same-class car directly ahead of a car as a lap began
@@ -180,9 +185,10 @@ pub struct PitStopRecord {
     pub compound_before: Option<Compound>,
     /// The compound after it: `lap_stats.front_compound` of the out lap
     pub compound_after: Option<Compound>,
-    /// Whether the tyres were changed, where that's known: ours, from `lap_wheel_stats`'s
-    /// `life_start_pct` rising across the stop. `None` for rivals, whose wear is stuck at 1
-    pub tyres_changed: Option<bool>,
+    /// Which corners' tyres were changed, FL FR RL RR, where that's known: ours, each from its
+    /// wheel's `lap_wheel_stats.life_start_pct` rising across the stop or its axle's compound
+    /// changing. `None` for rivals, whose wear is stuck at 1
+    pub corners_changed: Option<[bool; 4]>,
     /// Whether the stop repaired bodywork: the body damage zones (`car_state.body_damage_*`)
     /// damaged at pit entry and at 0 by the out lap's end
     pub repaired: Option<bool>,
@@ -881,7 +887,8 @@ fn tyre_ages(stops: &[&PitStopRecord], now: i64, p_changed: f64) -> RivalTyreAge
 
 /// Whether a stop changed tyres, where that's known: told, or the compound changed
 fn tyre_case(stop: &PitStopRecord) -> Option<bool> {
-    stop.tyres_changed
+    stop.corners_changed
+        .map(|c| c.contains(&true))
         .or(match (&stop.compound_before, &stop.compound_after) {
             (Some(before), Some(after)) if before.name != after.name => Some(true),
             _ => None,
@@ -3227,6 +3234,9 @@ mod tests {
             lapped_by_faster_class: None,
             class_car_ahead: None,
             wear_pct: None,
+            wheel_life_start_pct: [None; 4],
+            wheel_life_end_pct: [None; 4],
+            wheel_force_n: [None; 4],
         }
     }
 
@@ -3250,7 +3260,7 @@ mod tests {
             energy_added_pct: None,
             compound_before: Some(Compound::from_name(before)),
             compound_after: Some(Compound::from_name(after)),
-            tyres_changed: None,
+            corners_changed: None,
             repaired: Some(false),
         }
     }
@@ -3597,7 +3607,7 @@ mod tests {
                 track: track.into(),
                 is_player: true,
                 fuel_added_l: Some(75.0),
-                tyres_changed: Some(tyres),
+                corners_changed: Some([tyres; 4]),
                 ..stop(1, lap_no, stationary_s, "Medium", "Medium")
             });
         };
@@ -3623,7 +3633,7 @@ mod tests {
         pool.push_stop(PitStopRecord {
             is_player: true,
             fuel_added_l: Some(0.0),
-            tyres_changed: Some(true),
+            corners_changed: Some([true; 4]),
             ..stop(1, 10, 12.0, "Medium", "Medium")
         });
         let tyres = pool
@@ -3709,7 +3719,7 @@ mod tests {
         pool.push_stop(PitStopRecord {
             is_player: true,
             fuel_added_l: Some(25.0),
-            tyres_changed: Some(false),
+            corners_changed: Some([false; 4]),
             ..stop(1, 10, 40.0, "Medium", "Medium")
         });
         let rate = |min| {
@@ -3959,7 +3969,7 @@ mod tests {
             pool.push_stop(PitStopRecord {
                 is_player: true,
                 fuel_added_l: Some(47.5),
-                tyres_changed: Some(tyres),
+                corners_changed: Some([tyres; 4]),
                 ..stop(1, lap_no, 25.0, "Medium", "Medium")
             });
         }

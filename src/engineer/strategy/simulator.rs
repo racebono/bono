@@ -2937,6 +2937,9 @@ pub(super) mod tests {
             lapped_by_faster_class: None,
             class_car_ahead: ahead,
             wear_pct: None,
+            wheel_life_start_pct: [None; 4],
+            wheel_life_end_pct: [None; 4],
+            wheel_force_n: [None; 4],
         }
     }
 

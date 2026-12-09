@@ -2999,6 +2999,9 @@ struct WheelHeat {
     pressure: Option<f64>,
     brake: Option<f64>,
     brake_peak: Option<f64>,
+    /// The mean of the tyre's combined lateral and longitudinal force (N): how much of the car's
+    /// grip it carries
+    grip_force: Option<f64>,
 }
 
 impl WheelHeat {
@@ -3052,7 +3055,31 @@ fn lap_heat(
             pressure: r.f("pressure"),
             brake: r.f("brake"),
             brake_peak: r.f("brake_peak"),
+            grip_force: None,
         };
+    }
+    // The force's size is summed here: SQLite's `sqrt` is only there in builds with its math
+    // functions
+    let mut sums = [(0.0, 0u32); 4];
+    let mut stmt = conn.prepare_cached(
+        "SELECT w.wheel, w.lateral_force, w.longitudinal_force \
+         FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
+         WHERE t.vehicle_id = ? AND t.id BETWEEN ? AND ? \
+             AND w.lateral_force IS NOT NULL AND w.longitudinal_force IS NOT NULL",
+    )?;
+    let mut forces = stmt.query(params![vehicle, first_id, last_id])?;
+    while let Some(r) = forces.next()? {
+        let (wheel, lat, lon): (i64, f64, f64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        if let Some(sum) = usize::try_from(wheel).ok().and_then(|w| sums.get_mut(w))
+            && lat.is_finite()
+            && lon.is_finite()
+        {
+            sum.0 += lat.hypot(lon);
+            sum.1 += 1;
+        }
+    }
+    for (h, (sum, n)) in heat.iter_mut().zip(sums) {
+        h.grip_force = (n > 0).then(|| sum / f64::from(n));
     }
     Ok(heat)
 }

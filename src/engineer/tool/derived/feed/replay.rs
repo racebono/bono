@@ -27,9 +27,9 @@ pub(crate) struct LapTruth {
     /// The most-worn tyre's life left (%) as the lap started
     pub life_start_pct: Option<f64>,
     /// The tyres changed at the stop ending the lap before (or, with the box before the line, at
-    /// the one ending this lap): how many wheels' life rose from the previous lap's start to this
-    /// one's end, 0 to 4
-    pub wheels_changed: u8,
+    /// the one ending this lap): the wheels, FL FR RL RR, whose life rose from the previous lap's
+    /// start to this one's end
+    pub corners_changed: [bool; 4],
 }
 
 /// One race as the strategy engine would have been fed it, at its end
@@ -142,7 +142,7 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
                 fuel_used_l: r.f("fuel_used_l"),
                 wear_pct: r.f("wear_pct"),
                 life_start_pct: r.f("life_start_pct"),
-                wheels_changed: 0,
+                corners_changed: [false; 4],
             },
         );
     }
@@ -151,17 +151,20 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         // `NEW_SET` for every car, by wheel: `o` is the out lap when the tyres went on at `i`'s end
         // (and the in lap too when they went on before the line, as at Imola). A stop can change
         // two tyres rather than four
-        "SELECT o.vehicle_id, o.lap, COUNT(DISTINCT o.wheel) AS wheels \
+        "SELECT o.vehicle_id, o.lap, o.wheel \
          FROM lap_wheel_stats o JOIN lap_wheel_stats i \
          ON i.vehicle_id = o.vehicle_id AND i.wheel = o.wheel AND i.lap = o.lap - 1 \
-         WHERE o.life_end_pct > i.life_start_pct + ?1 GROUP BY o.vehicle_id, o.lap",
+         WHERE o.life_end_pct > i.life_start_pct + ?1",
         [NEW_SET_PCT],
     )? {
-        if let (Some(vehicle), Some(lap), Some(wheels)) =
-            (r.i("vehicle_id"), r.i("lap"), r.i("wheels"))
+        if let (Some(vehicle), Some(lap), Some(wheel)) =
+            (r.i("vehicle_id"), r.i("lap"), r.i("wheel"))
             && let Some(t) = truth.get_mut(&(vehicle, lap))
+            && let Some(changed) = usize::try_from(wheel)
+                .ok()
+                .and_then(|w| t.corners_changed.get_mut(w))
         {
-            t.wheels_changed = wheels.clamp(0, 4) as u8;
+            *changed = true;
         }
     }
 
