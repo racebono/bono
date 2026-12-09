@@ -97,6 +97,9 @@ pub enum WorkerMsg {
         state: Box<LiveState>,
         wakes: Vec<WakeEvent>,
     },
+    /// The pit menu didn't take a stop the analyst called: it's read again for the compounds we
+    /// can fit, and the search re-rooted
+    PitMenuChanged,
     /// An analyst's query, answered on `reply` against the current search; dropped unanswered
     /// when there's no race search
     CustomPlan {
@@ -202,8 +205,8 @@ struct Inbox {
     wake: Option<WakeEvent>,
     /// Every rival's pit-state change, in order
     rival_pits: Vec<(i64, RivalPit)>,
-    /// Our stop finished, so the pit menu is read again
-    our_stop: bool,
+    /// Our stop finished, or the pit menu didn't take a stop, so the pit menu is read again
+    read_menu: bool,
     queries: Vec<(CustomPlan, oneshot::Sender<CustomPlanResult>)>,
     shutdown: bool,
 }
@@ -352,7 +355,7 @@ impl Worker {
                         WakeEvent::RivalPitStateChanged { vehicle_id, pit } => {
                             inbox.rival_pits.push((vehicle_id, pit));
                         }
-                        WakeEvent::OurStopFinished => inbox.our_stop = true,
+                        WakeEvent::OurStopFinished => inbox.read_menu = true,
                         WakeEvent::LapFinished => inbox.our_lap = true,
                         _ => {}
                     }
@@ -360,6 +363,13 @@ impl Worker {
                     if kept.is_none_or(|kept| priority(&wake) >= priority(kept)) {
                         inbox.wake = Some(wake);
                     }
+                }
+            }
+            WorkerMsg::PitMenuChanged => {
+                inbox.read_menu = true;
+                let wake = WakeEvent::PitMenuChanged;
+                if (inbox.wake.as_ref()).is_none_or(|kept| priority(&wake) >= priority(kept)) {
+                    inbox.wake = Some(wake);
                 }
             }
             WorkerMsg::CustomPlan { plan, reply } => inbox.queries.push((plan, reply)),
@@ -381,7 +391,7 @@ impl Worker {
     }
 
     /// One step on the messages drained: a new session starts afresh and reads the pit menu, as
-    /// does our stop finishing; new rows refit the calibration (rivals' laps at most every
+    /// do our stop finishing and the menu not taking a stop; new rows refit the calibration (rivals' laps at most every
     /// [`REFIT_EVERY`]), as do our damage and new compounds;
     /// rivals' pit-state changes are read on the search before it re-roots; a wake-up re-roots it,
     /// as does a live state while there's no search; then the queries are answered and the search
@@ -406,7 +416,7 @@ impl Worker {
         if self.live.is_none() || self.stalled {
             return;
         }
-        if started || inbox.our_stop {
+        if started || inbox.read_menu {
             self.menu_compounds = self.read_menu();
         }
         let compounds = self.mountable();
@@ -695,7 +705,7 @@ fn priority(wake: &WakeEvent) -> u8 {
         WakeEvent::RivalPitStateChanged { .. } => 2,
         WakeEvent::WeatherSurprise => 3,
         WakeEvent::PhaseChanged => 4,
-        WakeEvent::OurStopFinished => 5,
+        WakeEvent::OurStopFinished | WakeEvent::PitMenuChanged => 5,
         WakeEvent::Damage => 6,
     }
 }
@@ -1008,6 +1018,51 @@ mod tests {
         // The standings' compounds are fitted, without a lap on Softs
         let cal = handle.calibration().unwrap();
         assert!(cal.pace.iter().any(|pace| pace.compound == soft()));
+    }
+
+    /// A pit menu the test changes, counting reads
+    struct Menu {
+        reads: AtomicUsize,
+        menu: Mutex<PitMenu>,
+    }
+
+    impl PitService for Menu {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(lock(&self.menu).clone())
+        }
+
+        fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+    }
+
+    #[test]
+    fn a_pit_menu_that_didnt_take_a_stop_is_read_again_and_the_search_re_rooted() {
+        // New Mediums and Wets at every corner
+        let pit = Arc::new(Menu {
+            reads: AtomicUsize::new(0),
+            menu: Mutex::new(crate::sim::pit::tests::menu()),
+        });
+        let handle = spawn(Some(pit.clone()), config(16));
+        send_live(&handle, live("race", 1.0, false), Vec::new());
+        let before = strategy_at(&handle, 1.0, 16);
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 1);
+        // LMU has no new Mediums left for the rear
+        for corner in &mut lock(&pit.menu).corners.as_mut().unwrap()[2..] {
+            corner.tyres[0].used = true;
+        }
+        handle.send(WorkerMsg::PitMenuChanged);
+        let after = wait_for(|| {
+            (handle.strategy()).filter(|snap| {
+                snap.wake_event == WakeEvent::PitMenuChanged && snap.races_simulated >= 16
+            })
+        });
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
+        // Fewer moves: none boxes for Mediums
+        assert!(after.moves_evaluated < before.moves_evaluated);
+        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
+        assert!(!after.plans.iter().any(|plan| mediums(&plan.r#move)));
     }
 
     #[test]

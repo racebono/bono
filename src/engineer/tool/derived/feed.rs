@@ -1584,6 +1584,7 @@ fn wake_text(wake: &WakeEvent) -> String {
             format!("vehicle {vehicle_id} {what}")
         }
         WakeEvent::OurStopFinished => "our stop finishing".into(),
+        WakeEvent::PitMenuChanged => "the pit menu not taking a stop".into(),
         WakeEvent::WeatherSurprise => "a weather surprise".into(),
     }
 }

@@ -323,6 +323,14 @@ impl Engineer {
             .await
     }
 
+    /// Tells the strategy engine the pit menu didn't take a stop, so it reads what we can fit again
+    /// and re-roots. Without waiting.
+    pub fn pit_menu_changed(&self) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            strategy.send(worker::WorkerMsg::PitMenuChanged);
+        }
+    }
+
     /// Scopes on-demand raw-table schema output to `sim` (e.g. `"lmu"`, `"iracing"`, `"rrre"`).
     pub fn with_sim(mut self, sim: &'static str) -> Self {
         self.sim = Some(sim);

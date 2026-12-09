@@ -8,7 +8,7 @@
 //! the [`BriefStore`] directly, never through the task, so a reader never waits on a wake.
 
 use super::{
-    autopit::{self, Outcome, SeenStore},
+    autopit::{self, Prepared, SeenStore},
     brief::{
         AnalystOutput, BriefCheckState, BriefSnapshot, BriefStore, InvalidateTag, PitFuelMode,
         PitSetup, Posture,
@@ -91,8 +91,13 @@ const MAX_KEPT: usize = 5;
 const SINGLE_SHOT_PIT_ENTRY_S: f64 = 30.0;
 
 /// Seconds to pit entry under which a different call this lap is said at once in fixed words,
-/// ahead of the wake: even one model turn, speech and the pilot's reaction could miss pit entry
+/// ahead of the wake: even one model turn, speech and the pilot's reaction could miss pit entry.
+/// Under it too, a stop the pit menu didn't take all of is requested as it is, not re-planned.
 const FIXED_CALL_PIT_ENTRY_S: f64 = 18.0;
+
+/// Re-plans of a stop for this lap the pit menu didn't take all of, a stop of ours: past them, it's
+/// requested with the menu as it is
+const MAX_REPLANS_PER_STOP: u32 = 1;
 
 /// A lead of the engine's top move over its best distinct call narrower than this (s) keeps
 /// strategy in play (`GateInput::strategy_pressure`)
@@ -115,6 +120,10 @@ pub trait StrategyScorer: Send + Sync {
     /// `plan` scored against the engine's current simulated races, as text for the analyst. The
     /// scorer maps a rival's car number to its vehicle id.
     fn score_custom_plan(&self, plan: CustomPlan) -> BoxFuture<'_, anyhow::Result<String>>;
+
+    /// The pit menu didn't take a stop: the engine reads it again for what can be fitted, and
+    /// re-roots. Without waiting.
+    fn pit_menu_changed(&self) {}
 }
 
 /// Runs the analyst's `sql` (`Engineer::analyst_sql`)
@@ -190,10 +199,11 @@ enum Msg {
     PilotRemark(PilotRemark),
     SpotterCall(SpotterNote),
     CallOutcome(CallOutcome),
-    /// The pit menu was prepared for the stop of the call held with this id
+    /// The pit menu was prepared for `setup`, with the call held with id `call`
     Prepared {
-        id: u64,
-        outcome: Outcome,
+        call: Option<u64>,
+        setup: Option<PitSetup>,
+        prepared: Prepared,
     },
     Shutdown,
 }
@@ -313,6 +323,10 @@ pub fn spawn_analyst_worker(
         pit_setup: None,
         seen: SeenStore::default(),
         held_call: None,
+        pilot_lang: String::new(),
+        replans: (0, 0),
+        prep_failed: Vec::new(),
+        pending_prep_failed: false,
     };
     tokio::spawn(worker.run(rx));
     AnalystWorkerHandle { tx, store, halted }
@@ -360,6 +374,8 @@ struct WakeBasis {
     top_follows: Option<StopForecast>,
     /// The wake is for a different call this lap that held (`FlipKind::ImmediateMove`)
     immediate_flip: bool,
+    /// The wake re-plans a stop the pit menu didn't take all of (`WakeReason::PitPrepFailed`)
+    replan: bool,
     /// The wake may propose a proactive call: not the race's first brief alone
     allow_call: bool,
     epoch: i64,
@@ -417,6 +433,14 @@ struct Worker {
     seen: SeenStore,
     /// A proactive call waiting for its stop to be prepared, to say what was set
     held_call: Option<QueuedCall>,
+    /// The latest tick's pilot language
+    pilot_lang: String,
+    /// Our car's stops, and the re-plans of a stop the pit menu didn't take all of made then
+    replans: (u32, u32),
+    /// What the pit menu didn't take of the stop being re-planned, for the wake's digest
+    prep_failed: Vec<String>,
+    /// The re-plan's wake, for the next tick's gate input only
+    pending_prep_failed: bool,
 }
 
 impl Worker {
@@ -446,15 +470,11 @@ impl Worker {
                         call.status = outcome.status.as_str();
                     }
                 }
-                Event::Msg(Some(Msg::Prepared { id, outcome })) => {
-                    // Only the call still held: a newer brief replaced or dropped any other
-                    if let Some(mut call) = self.held_call.take_if(|call| call.id == id) {
-                        if let Some(words) = outcome.words(&call.candidate.lang) {
-                            call.candidate.text = format!("{} {words}", call.candidate.text);
-                        }
-                        let _ = self.call_tx.send(AnalystEvent::Call(call));
-                    }
-                }
+                Event::Msg(Some(Msg::Prepared {
+                    call,
+                    setup,
+                    prepared,
+                })) => self.on_prepared(call, setup, prepared),
                 Event::Msg(Some(Msg::SpotterCall(note))) => {
                     self.spotter_calls.push_back((Instant::now(), note));
                     if self.spotter_calls.len() > MAX_KEPT {
@@ -497,6 +517,7 @@ impl Worker {
             _ => f64::NEG_INFINITY,
         };
         input.pilot_remark = self.pending_remark.take();
+        input.pit_prep_failed = mem::take(&mut self.pending_prep_failed);
         input.unexpected_rival_stop = tick.rival_stop_chances.iter().copied().reduce(f64::min);
         input.nearby_rival_stop = tick.nearby_stop_chances.iter().copied().reduce(f64::min);
         let surprise = tick.weather_surprise.as_ref();
@@ -536,6 +557,7 @@ impl Worker {
         self.strategy = tick.strategy;
         self.epoch = tick.epoch;
         self.time_to_pit_entry_s = tick.time_to_pit_entry_s;
+        self.pilot_lang.clone_from(&tick.pilot_lang);
         self.latest = Some(input.clone());
         let stale = current.as_ref().is_some_and(|(_, stale)| *stale);
         let prev = prev.filter(|_| !restarted && input.is_race);
@@ -617,18 +639,21 @@ impl Worker {
             let setup = (self.pit_setup.as_ref())
                 .map(|(setup, _)| setup.clone())
                 .filter(|setup| setup.fuel_mode == PitFuelMode::ToFinish);
-            self.spawn_prepare(race, setup, true, None);
+            self.spawn_prepare(race, setup, true, None, false);
         }
     }
 
     /// Prepares `setup` in the pit menu (only its fuel when `fuel_only`) on the runtime, or only
-    /// looks at the menu without one. The call held with id `call` is said once it's done.
+    /// looks at the menu without one, then answers with `Msg::Prepared`. A stop for this lap is
+    /// requested once the menu has all of it, or as it is when `press_anyway`. The call held with
+    /// id `call` is said once it's done.
     fn spawn_prepare(
         &self,
         race: &GateInput,
         setup: Option<PitSetup>,
         fuel_only: bool,
         call: Option<u64>,
+        press_anyway: bool,
     ) {
         let Some(tool) = self.deps.pit.clone() else {
             return;
@@ -648,15 +673,119 @@ impl Worker {
                 }
                 _ => ToFinish::default(),
             };
-            let outcome =
-                autopit::prepare(&tool, &seen, pit_stops, racing, setup, fuel_only, to_finish)
-                    .await;
-            if let Some(id) = call
-                && let Some(to_self) = to_self.upgrade()
-            {
-                let _ = to_self.send(Msg::Prepared { id, outcome });
+            let prepared = autopit::prepare(
+                &tool,
+                &seen,
+                pit_stops,
+                racing,
+                setup.clone(),
+                fuel_only,
+                to_finish,
+                press_anyway,
+            )
+            .await;
+            if let Some(to_self) = to_self.upgrade() {
+                let _ = to_self.send(Msg::Prepared {
+                    call,
+                    setup,
+                    prepared,
+                });
             }
         });
+    }
+
+    /// A prepare of `setup` ended. A stop for this lap it held back, still the brief's, is
+    /// re-planned around what the menu didn't take, once a stop and with time left before pit
+    /// entry; else it's requested as it is. Otherwise the call held with id `call` is said with
+    /// what was set. A stop requested without that call has "box this lap" said: the call that
+    /// goes with a stop for this lap already says so (`pit_setup` in the analyst's prompt).
+    fn on_prepared(&mut self, call: Option<u64>, setup: Option<PitSetup>, prepared: Prepared) {
+        // Only the call still held: a newer brief replaced or dropped any other
+        let held = call.and_then(|id| self.held_call.take_if(|held| held.id == id));
+        let current = (self.pit_setup.as_ref()).is_some_and(|(now, _)| Some(now) == setup.as_ref());
+        if prepared.held_back && current {
+            if self.may_replan() {
+                // The held call is for a stop that can't be set: the re-plan's brief says the next
+                self.replan(prepared.failed);
+            } else {
+                self.held_call = held;
+                self.request_as_is(call);
+            }
+            return;
+        }
+        match held {
+            Some(mut held) => {
+                if let Some(words) = prepared.outcome.words(&held.candidate.lang) {
+                    held.candidate.text = format!("{} {words}", held.candidate.text);
+                }
+                let _ = self.call_tx.send(AnalystEvent::Call(held));
+            }
+            None if prepared.pressed => self.say_box_this_lap(&prepared),
+            None => {}
+        }
+    }
+
+    /// Whether a stop the menu didn't take all of may be re-planned: once a stop of ours
+    /// (`MAX_REPLANS_PER_STOP`), while the analyst still wakes, with time for a wake before pit
+    /// entry
+    fn may_replan(&self) -> bool {
+        let stops = (self.latest.as_ref()).map(|race| race.our_pit_stops);
+        let (at, made) = self.replans;
+        let made = if Some(at) == stops { made } else { 0 };
+        made < MAX_REPLANS_PER_STOP
+            && !self.halted.load(Ordering::Relaxed)
+            && (self.time_to_pit_entry_s).is_some_and(|s| s >= FIXED_CALL_PIT_ENTRY_S)
+    }
+
+    /// Wakes the analyst at the next tick, urgently, to plan the stop again around the settings
+    /// the menu didn't take (`failed`), with the strategy engine re-reading the menu
+    fn replan(&mut self, failed: Vec<String>) {
+        log::info!(
+            "Re-planning the stop around what the pit menu didn't take: {}",
+            failed.join(", ")
+        );
+        let stops = (self.latest.as_ref()).map_or(0, |race| race.our_pit_stops);
+        let (at, made) = self.replans;
+        let made = if at == stops { made } else { 0 };
+        self.replans = (stops, made + 1);
+        self.prep_failed = failed;
+        self.pending_prep_failed = true;
+        self.deps.scorer.pit_menu_changed();
+    }
+
+    /// Requests the brief's stop for this lap with the menu as it is, the call held with id
+    /// `call` said with it: the fallback once a re-plan can't help
+    fn request_as_is(&mut self, call: Option<u64>) {
+        let setup = (self.pit_setup.as_ref()).map(|(setup, _)| setup.clone());
+        let (Some(setup), Some(race)) = (setup.filter(|s| s.for_this_lap), self.latest.clone())
+        else {
+            return;
+        };
+        log::info!("Requesting the stop with the pit menu as it is");
+        self.spawn_prepare(&race, Some(setup), false, call, true);
+    }
+
+    /// Says "box this lap" for the stop Bono just requested, with what `prepared` set, in the
+    /// pilot's language (none in one without the words). A call held for another stop stays held.
+    fn say_box_this_lap(&mut self, prepared: &Prepared) {
+        let lang = self.pilot_lang.clone();
+        let (Some(words), Some(race)) = (autopit::box_words(&lang), self.latest.clone()) else {
+            return;
+        };
+        let text = match prepared.outcome.words(&lang) {
+            Some(more) => format!("{words} {more}"),
+            None => words.into(),
+        };
+        let candidate = ProactiveCallCandidate {
+            text,
+            lang,
+            priority: CallPriority::Urgent,
+            deadline: CallDeadline::PitEntryThisLap,
+            invalidate_when: vec![InvalidateTag::OurPitStop],
+        };
+        let (held, epoch, baseline) = (self.held_call.take(), self.epoch, race.check_state());
+        self.send_call(candidate, baseline, race.now_s, None, epoch, false);
+        self.held_call = held;
     }
 
     /// The session ended, or restarted: its wake, its brief and what was said in it go
@@ -678,6 +807,9 @@ impl Worker {
         self.last_call = None;
         self.pit_setup = None;
         self.held_call = None;
+        self.replans = (0, 0);
+        self.prep_failed.clear();
+        self.pending_prep_failed = false;
         // A prepare still under way keeps the menu it saw to itself
         self.seen = SeenStore::default();
     }
@@ -725,6 +857,7 @@ impl Worker {
             allow_proactive_call: reasons != [WakeReason::InitialBaseline]
                 && !self.called_pit_entry,
             pit_entry_in_s: self.pit_entry_rush(&reasons),
+            pit_prep_failed: self.prep_failed.clone(),
         };
         let top = (self.strategy.as_ref()).and_then(|snap| snap.plans.first());
         let basis = WakeBasis {
@@ -737,6 +870,7 @@ impl Worker {
             top_boxes: top.is_some_and(|plan| matches!(plan.r#move, Move::BoxNow(_))),
             top_follows: top.and_then(|plan| plan.follows.clone()),
             immediate_flip: self.immediate_flip && reasons.contains(&WakeReason::StrategyFlipHeld),
+            replan: reasons.contains(&WakeReason::PitPrepFailed),
             allow_call: context.allow_proactive_call,
             epoch: self.epoch,
         };
@@ -747,11 +881,13 @@ impl Worker {
         self.wake = Some(Wake::Running { turns, basis });
     }
 
-    /// Seconds to pit entry this lap, if a wake for `reasons` is for a different call this lap and
-    /// must answer in one turn to beat pit entry
+    /// Seconds to pit entry this lap, if a wake for `reasons` is for a different call this lap, or
+    /// re-plans this lap's stop, and must answer in one turn to beat pit entry
     fn pit_entry_rush(&self, reasons: &[WakeReason]) -> Option<f64> {
+        let this_lap = (self.immediate_flip && reasons.contains(&WakeReason::StrategyFlipHeld))
+            || reasons.contains(&WakeReason::PitPrepFailed);
         (self.time_to_pit_entry_s)
-            .filter(|_| self.immediate_flip && reasons.contains(&WakeReason::StrategyFlipHeld))
+            .filter(|_| this_lap)
             .filter(|s| *s < SINGLE_SHOT_PIT_ENTRY_S)
     }
 
@@ -873,6 +1009,13 @@ impl Worker {
             (self.flips).commit(basis.top_move_id, basis.top_follows.as_ref());
             self.immediate_flip = false;
         }
+        // A re-plan without a brief leaves the stop it was for, requested as it is
+        if basis.replan {
+            self.prep_failed.clear();
+            if !published {
+                self.request_as_is(None);
+            }
+        }
         self.gate.mark_finished();
     }
 
@@ -934,7 +1077,7 @@ impl Worker {
         };
         let Some(candidate) = candidate else {
             if let Some((setup, race)) = prepare {
-                self.spawn_prepare(&race, Some(setup), false, None);
+                self.spawn_prepare(&race, Some(setup), false, None, false);
             }
             if previous_call.as_ref() != Some(&call) {
                 self.held_call = None;
@@ -959,7 +1102,7 @@ impl Worker {
         );
         // Said once the menu is prepared, with what was set
         if let Some((setup, race)) = prepare {
-            self.spawn_prepare(&race, Some(setup), false, Some(id));
+            self.spawn_prepare(&race, Some(setup), false, Some(id), false);
         }
         true
     }
@@ -1245,6 +1388,8 @@ mod tests {
     struct FakeScorer {
         plans: Mutex<Vec<CustomPlan>>,
         panics: bool,
+        /// Times the engine was told the pit menu changed
+        menu_changes: AtomicUsize,
     }
 
     impl StrategyScorer for FakeScorer {
@@ -1252,6 +1397,10 @@ mod tests {
             assert!(!self.panics, "the scorer broke");
             self.plans.lock().unwrap().push(plan);
             Box::pin(async { Ok("expected class P3 (p10-p90 P2-P5)".into()) })
+        }
+
+        fn pit_menu_changed(&self) {
+            self.menu_changes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1361,6 +1510,7 @@ mod tests {
             rain_level: 0,
             strategy_pressure: false,
             pilot_remark: None,
+            pit_prep_failed: false,
             in_pit_lane: false,
         }
     }
@@ -2418,17 +2568,186 @@ mod tests {
         settle().await;
         worker.push_state(auto(fcy(2, 200.0)));
         settle().await;
-        // The menu had the fuel already: the request is what was set
+        // The menu had the fuel already: the request is what was set. The call already says to
+        // box: no second one
         assert_eq!(
             next_call(&mut calls).unwrap().candidate.text,
             "Box this lap. Pit menu is set."
         );
+        assert!(next_call(&mut calls).is_none());
         assert_eq!((game.writes(), game.requests()), (0, vec![true]));
         // The pilot cancels it: the lap's sync doesn't ask again
         game.menu.lock().unwrap().position = Position::OnTrack;
         worker.push_state(auto(fcy(3, 300.0)));
         settle().await;
         assert_eq!(game.requests(), vec![true]);
+    }
+
+    /// The tick for `race` with the stops prepared, `pit_entry_s` from pit entry
+    fn auto_at(race: GateInput, pit_entry_s: f64) -> AnalystTick {
+        AnalystTick {
+            time_to_pit_entry_s: Some(pit_entry_s),
+            ..auto(race)
+        }
+    }
+
+    /// Past every try at the pit menu (`autopit::PREPARE_RETRIES`, each waiting for the game)
+    async fn tried() {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
+
+    /// A stop for this lap on new Wets, and a game taking stop requests that never takes the rear
+    /// tyres, the analyst answering with `replies`
+    fn wets_refused(replies: Vec<Reply>) -> (Fakes, Arc<Game>, PitSetup) {
+        let wets = PitSetup {
+            tyres: Some("Wet".into()),
+            ..autopit::tests::setup(PitFuelMode::Full)
+        };
+        let (fakes, game) = with_game(replies, 30.0, ToFinish::default());
+        game.takes_requests.store(true, Ordering::Relaxed);
+        game.refuse_rears.store(u32::MAX, Ordering::Relaxed);
+        (fakes, game, wets)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_the_menu_wont_take_is_replanned_once_then_requested_as_it_is() {
+        let (fakes, game, wets) = wets_refused(vec![]);
+        fakes.client.replies.lock().unwrap().extend([
+            final_reply("Stay out."),
+            prepared(
+                "Box under the yellow.",
+                Some("Box this lap for wets."),
+                wets.clone(),
+            ),
+            // The re-plan sticks with the wets, which the menu still won't take
+            prepared(
+                "Box for wets all the same.",
+                Some("Box this lap, wets all round."),
+                wets,
+            ),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(auto_at(race(1, 100.0), 60.0));
+        settle().await;
+        worker.push_state(auto_at(fcy(2, 200.0), 60.0));
+        settle().await;
+        tried().await;
+        // Not requested, nothing said, the engine told to read the menu again
+        assert!(game.requests().is_empty());
+        assert!(next_call(&mut calls).is_none());
+        assert_eq!(fakes.scorer.menu_changes.load(Ordering::SeqCst), 1);
+
+        // The next tick wakes the analyst urgently, with what the menu didn't take
+        worker.push_state(auto_at(fcy(2, 230.0), 50.0));
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 3);
+        let digest = digest_of(&requests[2]);
+        assert!(digest.contains("wake: pit_prep_failed"), "{digest}");
+        assert!(
+            digest.contains("PIT_PREP_FAILED: the pit menu didn't take RL tyre, RR tyre"),
+            "{digest}"
+        );
+        // Its stop doesn't take either: no second re-plan, it's requested as it is, the call
+        // said with it
+        tried().await;
+        tried().await;
+        assert_eq!(game.requests(), vec![true]);
+        let call = next_call(&mut calls).unwrap();
+        assert_eq!(
+            call.candidate.text,
+            "Box this lap, wets all round. Check the pit menu, not everything took."
+        );
+        assert!(next_call(&mut calls).is_none());
+        assert_eq!(fakes.client.requests().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replan_that_fails_requests_the_stop_as_it_is_and_says_to_box() {
+        let (fakes, game, wets) = wets_refused(vec![]);
+        fakes.client.replies.lock().unwrap().extend([
+            final_reply("Stay out."),
+            prepared("Box under the yellow.", Some("Box this lap."), wets),
+            Reply::Answer(Err(AnalystError::InvalidResponse("no brief".into()))),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(auto_at(race(1, 100.0), 60.0));
+        settle().await;
+        worker.push_state(auto_at(fcy(2, 200.0), 60.0));
+        settle().await;
+        tried().await;
+        worker.push_state(auto_at(fcy(2, 230.0), 50.0));
+        settle().await;
+        tried().await;
+        assert_eq!(fakes.client.requests().len(), 3);
+        assert_eq!(game.requests(), vec![true]);
+        // The call held for the stop went with the re-plan: "box this lap" is said instead
+        assert_eq!(
+            next_call(&mut calls).unwrap().candidate.text,
+            "Box this lap. Check the pit menu, not everything took."
+        );
+        assert!(next_call(&mut calls).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_the_menu_wont_take_near_pit_entry_is_requested_as_it_is_at_once() {
+        let (fakes, game, wets) = wets_refused(vec![]);
+        fakes.client.replies.lock().unwrap().extend([
+            final_reply("Stay out."),
+            prepared("Box under the yellow.", Some("Box this lap."), wets),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(auto_at(race(1, 100.0), 60.0));
+        settle().await;
+        worker.push_state(auto_at(fcy(2, 200.0), 12.0));
+        settle().await;
+        tried().await;
+        tried().await;
+        assert_eq!(game.requests(), vec![true]);
+        assert_eq!(
+            next_call(&mut calls).unwrap().candidate.text,
+            "Box this lap. Check the pit menu, not everything took."
+        );
+        // No re-plan
+        worker.push_state(auto_at(fcy(2, 215.0), 8.0));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 2);
+        assert_eq!(fakes.scorer.menu_changes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_requested_without_a_call_has_box_this_lap_said() {
+        let (fakes, game) = with_game(
+            vec![
+                final_reply("Stay out."),
+                prepared(
+                    "Box under the yellow.",
+                    None,
+                    autopit::tests::setup(PitFuelMode::ToFinish),
+                ),
+            ],
+            60.0,
+            autopit::tests::to_finish(60.0, 8.0),
+        );
+        game.takes_requests.store(true, Ordering::Relaxed);
+        let (worker, mut calls) = fakes.spawn();
+        let spanish = |race| AnalystTick {
+            pilot_lang: "es".into(),
+            ..auto(race)
+        };
+        worker.push_state(spanish(race(1, 100.0)));
+        settle().await;
+        worker.push_state(spanish(fcy(2, 200.0)));
+        settle().await;
+        assert_eq!(game.requests(), vec![true]);
+        let call = next_call(&mut calls).unwrap();
+        assert_eq!(
+            call.candidate.text,
+            "Entra en boxes esta vuelta. Menú de boxes preparado."
+        );
+        assert_eq!(call.candidate.lang, "es");
+        assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
+        assert!(next_call(&mut calls).is_none());
     }
 
     #[tokio::test(start_paused = true)]

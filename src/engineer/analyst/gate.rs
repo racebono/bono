@@ -67,6 +67,9 @@ pub enum WakeReason {
     TrackLimitWarning,
     /// The answer path flagged the pilot's remark as bearing on strategy
     PilotRadio,
+    /// The pit menu didn't take all of the stop called for this lap, even tried again: it's
+    /// re-planned around what it didn't take
+    PitPrepFailed,
 
     // Standard: wait for the wake in flight and the cooldown
     /// The race's first brief, once the strategy engine settles
@@ -101,6 +104,7 @@ impl WakeReason {
             Self::Penalty => "penalty",
             Self::TrackLimitWarning => "track_limit_warning",
             Self::PilotRadio => "pilot_radio",
+            Self::PitPrepFailed => "pit_prep_failed",
             Self::InitialBaseline => "initial_baseline",
             Self::StrategyFlipHeld => "strategy_flip_held",
             Self::WeatherSurprise => "weather_surprise",
@@ -170,6 +174,9 @@ pub struct GateInput {
     pub strategy_pressure: bool,
     /// The pilot's remark the answer path flagged as bearing on strategy. Set for one tick only.
     pub pilot_remark: Option<String>,
+    /// The pit menu didn't take all of the stop called for this lap: the worker re-plans it. Set
+    /// for one tick only.
+    pub pit_prep_failed: bool,
     /// Our car is in the pit lane: nothing there to decide, and the engine's call flips as the
     /// stop is served (box now, then stay out). Only urgent changes (a strategy flip isn't one
     /// there), our finished stop and the race's first brief wake the analyst.
@@ -435,6 +442,9 @@ impl WakeGate {
         if now.pilot_remark.is_some() {
             reasons.push(WakeReason::PilotRadio);
         }
+        if now.pit_prep_failed {
+            reasons.push(WakeReason::PitPrepFailed);
+        }
         reasons
     }
 
@@ -574,6 +584,7 @@ mod tests {
             rain_level: 0,
             strategy_pressure: false,
             pilot_remark: None,
+            pit_prep_failed: false,
             in_pit_lane: false,
         }
     }
@@ -1268,6 +1279,14 @@ mod tests {
                 ..base.clone()
             },
             urgent(vec![WakeReason::PilotRadio]),
+        );
+        check(
+            &mut gate,
+            GateInput {
+                pit_prep_failed: true,
+                ..base.clone()
+            },
+            urgent(vec![WakeReason::PitPrepFailed]),
         );
         check(
             &mut gate,

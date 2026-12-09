@@ -125,6 +125,8 @@ pub struct WakeContext {
     /// Seconds to pit entry this lap, when it's so near that the wake answers in one turn without
     /// tools
     pub pit_entry_in_s: Option<f64>,
+    /// What the pit menu didn't take of the stop called for this lap, when the wake re-plans it
+    pub pit_prep_failed: Vec<String>,
 }
 
 /// The digest for `input` and `wake`, listing the `max_rivals` rivals nearest to us in the class
@@ -165,6 +167,14 @@ pub fn build_digest(input: &DigestInput, wake: &WakeContext, max_rivals: usize) 
         "PIT_MENU_AND_TYRES",
         &input.pit_menu_and_tyres_text,
     );
+    if !wake.pit_prep_failed.is_empty() {
+        let failed: Vec<String> = wake.pit_prep_failed.iter().map(|f| one_line(f)).collect();
+        let _ = writeln!(
+            out,
+            "PIT_PREP_FAILED: the pit menu didn't take {} for the stop called this lap",
+            failed.join(", ")
+        );
+    }
     let allocation =
         (input.static_tires_in_garage.as_deref()).map_or("none reported".into(), one_line);
     let _ = writeln!(out, "STATIC_TYRE_ALLOCATION: {allocation}");
@@ -497,6 +507,7 @@ mod tests {
             }),
             allow_proactive_call: true,
             pit_entry_in_s: None,
+            pit_prep_failed: Vec::new(),
         }
     }
 
@@ -784,6 +795,22 @@ mod tests {
         ] {
             assert!(out.contains(expected), "{expected:?} missing: {out}");
         }
+    }
+
+    #[test]
+    fn digest_lists_what_the_pit_menu_didnt_take_on_one_line_each() {
+        let mut wake = sample_wake();
+        let out = build_digest(&sample_digest_input(), &wake, 10);
+        assert!(!out.contains("PIT_PREP_FAILED"), "{out}");
+        wake.pit_prep_failed = vec!["RL tyre".into(), "RR\ntyre".into()];
+        let out = build_digest(&sample_digest_input(), &wake, 10);
+        assert!(
+            out.contains(
+                "\nPIT_PREP_FAILED: the pit menu didn't take RL tyre, RR tyre for the stop called \
+                 this lap\nSTATIC_TYRE_ALLOCATION:"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::{
         TyreRequest,
     },
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 /// What Bono last saw set in the menu, or set itself, since our last stop
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -295,13 +295,49 @@ impl Outcome {
     }
 }
 
+/// "Box this lap" in the pilot's language `lang`, for a stop Bono requested without a call of its
+/// own that says so: none in a language without them, as [`Outcome::words`]
+pub fn box_words(lang: &str) -> Option<&'static str> {
+    Some(match lang {
+        "en" => "Box this lap.",
+        "es" => "Entra en boxes esta vuelta.",
+        "fr" => "Rentre aux stands ce tour.",
+        "de" => "Komm diese Runde an die Box.",
+        "it" => "Rientra ai box questo giro.",
+        "pt" => "Entra nos boxes nesta volta.",
+        _ => return None,
+    })
+}
+
 /// The menu as seen by the prepares and syncs of one race session, one at a time
 pub type SeenStore = Arc<tokio::sync::Mutex<Option<Seen>>>;
 
+/// More tries at a menu that didn't take all of a prepared stop: each reads the menu again and
+/// writes what's still missing
+pub const PREPARE_RETRIES: u32 = 2;
+
+/// The wait before each of those tries, for the game to settle. A guess, not measured.
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// What a prepare came to
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prepared {
+    pub outcome: Outcome,
+    /// What it asked for that the menu doesn't offer or didn't take, after the retries
+    pub failed: Vec<String>,
+    /// A stop for this lap left unrequested because the menu didn't take all of it (`failed`)
+    pub held_back: bool,
+    /// Bono pressed Pit Request
+    pub pressed: bool,
+}
+
 /// Sets `setup` in the menu (only its fuel when `fuel_only`, for the lap's sync), unless the car
-/// is in the pits or the race isn't `racing`, and around the fields the pilot changed. With no
-/// setup it only looks at the menu, to tell the pilot's changes from Bono's. A setup for this lap
-/// then has the stop requested, where the game and the pilot's setting take requests.
+/// is in the pits or the race isn't `racing`, and around the fields the pilot changed. What the
+/// menu didn't take is tried again, up to `PREPARE_RETRIES` times. With no setup it only looks at
+/// the menu, to tell the pilot's changes from Bono's. A setup for this lap then has the stop
+/// requested, where the game and the pilot's setting take requests: once the menu has all of it,
+/// or as it is when `press_anyway`.
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare(
     tool: &PitTool,
     seen: &SeenStore,
@@ -310,13 +346,77 @@ pub async fn prepare(
     setup: Option<PitSetup>,
     fuel_only: bool,
     to_finish: ToFinish,
-) -> Outcome {
+    press_anyway: bool,
+) -> Prepared {
     let mut seen = seen.lock().await;
-    let last = seen.clone();
     let request = racing
         && !fuel_only
         && setup.as_ref().is_some_and(|setup| setup.for_this_lap)
         && tool.takes_stop_requests();
+    let mut attempt = 0;
+    let (mut outcome, failed, position) = loop {
+        let (outcome, failed, position) = write_once(
+            tool, &mut seen, pit_stops, racing, &setup, fuel_only, &to_finish,
+        )
+        .await;
+        // What the menu didn't take is tried again, not a menu that can't be read
+        if failed.is_empty() || attempt == PREPARE_RETRIES {
+            break (outcome, failed, position);
+        }
+        attempt += 1;
+        log::info!(
+            "Trying the pit menu again ({attempt} of {PREPARE_RETRIES}): {}",
+            failed.join(", ")
+        );
+        tokio::time::sleep(RETRY_DELAY).await;
+    };
+    let held_back = request
+        && matches!(position, Some(Position::OnTrack | Position::StopRequested))
+        && !failed.is_empty()
+        && !press_anyway;
+    let mut pressed = false;
+    // Only from plainly on track: the game's key toggles the request
+    if request
+        && position == Some(Position::OnTrack)
+        && (outcome != Outcome::Incomplete || press_anyway)
+    {
+        match tool.request_stop(true).await {
+            Ok(StopOutcome::Requested) => {
+                log::info!("Pressed Pit Request for the prepared stop ({outcome:?})");
+                pressed = true;
+                if outcome == Outcome::Unchanged {
+                    outcome = Outcome::Set;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("Couldn't request the prepared stop: {e:#}");
+                outcome = Outcome::Incomplete;
+            }
+        }
+    }
+    Prepared {
+        outcome,
+        failed,
+        held_back,
+        pressed,
+    }
+}
+
+/// One try at writing `setup` in the menu, as `prepare` does: what it came to, what it asked for
+/// that the menu doesn't offer or didn't take, and where the car is (`None` if the menu couldn't
+/// be read or written)
+async fn write_once(
+    tool: &PitTool,
+    seen: &mut Option<Seen>,
+    pit_stops: u32,
+    racing: bool,
+    setup: &Option<PitSetup>,
+    fuel_only: bool,
+    to_finish: &ToFinish,
+) -> (Outcome, Vec<String>, Option<Position>) {
+    let last = seen.clone();
+    let (setup, to_finish) = (setup.clone(), to_finish.clone());
     let result = tool
         .change_with(move |menu| {
             let now = Seen::observe(last.as_ref(), pit_stops, menu);
@@ -327,54 +427,41 @@ pub async fn prepare(
             ((now, plan.unavailable, menu.position), plan.change)
         })
         .await;
-    match result {
-        Ok(((mut now, unavailable, mut position), applied)) => {
-            let complete = unavailable.is_empty();
-            if !complete {
-                log::info!(
-                    "Couldn't prepare in the pit menu: {}",
-                    unavailable.join(", ")
-                );
-            }
-            let mut outcome = match applied {
-                None if complete => Outcome::Unchanged,
-                None => Outcome::Incomplete,
-                Some(applied) => {
-                    now.set_by_us(&applied.menu);
-                    position = applied.menu.position;
-                    if !applied.missing.is_empty() {
-                        log::warn!(
-                            "The prepared stop didn't take: {}",
-                            applied.missing.join(", ")
-                        );
-                    }
-                    match complete && applied.missing.is_empty() {
-                        true => Outcome::Set,
-                        false => Outcome::Incomplete,
-                    }
-                }
-            };
-            *seen = Some(now);
-            // Only from plainly on track: the game's key toggles the request
-            if request && position == Position::OnTrack {
-                match tool.request_stop(true).await {
-                    Ok(StopOutcome::Requested) if outcome == Outcome::Unchanged => {
-                        outcome = Outcome::Set;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("Couldn't request the prepared stop: {e:#}");
-                        outcome = Outcome::Incomplete;
-                    }
-                }
-            }
-            outcome
-        }
+    let ((mut now, unavailable, mut position), applied) = match result {
+        Ok(result) => result,
         Err(e) => {
             log::warn!("Couldn't prepare the stop in the pit menu: {e:#}");
-            Outcome::Incomplete
+            return (Outcome::Incomplete, Vec::new(), None);
         }
+    };
+    if !unavailable.is_empty() {
+        log::info!(
+            "Couldn't prepare in the pit menu: {}",
+            unavailable.join(", ")
+        );
     }
+    let mut failed: Vec<String> = unavailable.iter().map(|field| field.to_string()).collect();
+    let outcome = match applied {
+        None if failed.is_empty() => Outcome::Unchanged,
+        None => Outcome::Incomplete,
+        Some(applied) => {
+            now.set_by_us(&applied.menu);
+            position = applied.menu.position;
+            if !applied.missing.is_empty() {
+                log::warn!(
+                    "The prepared stop didn't take: {}",
+                    applied.missing.join(", ")
+                );
+            }
+            failed.extend(applied.missing);
+            match failed.is_empty() {
+                true => Outcome::Set,
+                false => Outcome::Incomplete,
+            }
+        }
+    };
+    *seen = Some(now);
+    (outcome, failed, Some(position))
 }
 
 #[cfg(test)]
@@ -387,9 +474,10 @@ pub(crate) mod tests {
             tests::{iracing_menu, menu},
         },
     };
+    use futures::FutureExt;
     use std::sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     };
 
     pub(crate) fn setup(fuel_mode: PitFuelMode) -> PitSetup {
@@ -714,6 +802,8 @@ pub(crate) mod tests {
         /// Stop requests fail
         request_fails: AtomicBool,
         requests: Mutex<Vec<bool>>,
+        /// The next writes whose rear tyres the game doesn't take (as LMU with too few sets left)
+        pub refuse_rears: AtomicU32,
     }
 
     impl Game {
@@ -724,6 +814,7 @@ pub(crate) mod tests {
                 takes_requests: AtomicBool::new(false),
                 request_fails: AtomicBool::new(false),
                 requests: Mutex::default(),
+                refuse_rears: AtomicU32::new(0),
             })
         }
 
@@ -769,7 +860,11 @@ pub(crate) mod tests {
             if let Some(energy) = change.energy_leave_pct {
                 menu.energy_leave_pct.as_mut().unwrap().value = energy;
             }
-            for at in 0..4 {
+            let refused = self.refuse_rears.load(Relaxed) > 0;
+            if refused {
+                self.refuse_rears.fetch_sub(1, Relaxed);
+            }
+            for at in (0..4).filter(|at| !refused || *at < 2) {
                 if let Some(fit) = change.tyres[at] {
                     menu.corners.as_mut().unwrap()[at].fitted = fit;
                 }
@@ -809,7 +904,9 @@ pub(crate) mod tests {
             let tool = PitTool::new(game.clone());
             let seen = SeenStore::default();
             let setup = Some(setup(PitFuelMode::Full));
-            let outcome = prepare(&tool, &seen, 0, racing, setup, false, ToFinish::default()).await;
+            let to_finish = ToFinish::default();
+            let prepared = prepare(&tool, &seen, 0, racing, setup, false, to_finish, false).await;
+            let outcome = prepared.outcome;
             assert_eq!(outcome, Outcome::Unchanged, "{position:?} {racing}");
             assert_eq!(game.writes(), 0, "{position:?} {racing}");
         }
@@ -830,7 +927,9 @@ pub(crate) mod tests {
                 to_finish_setup.clone(),
                 true,
                 to_finish(leave, 8.0),
+                false,
             )
+            .map(|prepared| prepared.outcome)
         };
         // Prepared: set to what reaching the flag takes
         assert_eq!(sync(60.0, 0).await, Outcome::Set);
@@ -860,7 +959,8 @@ pub(crate) mod tests {
     async fn prepare_in(tool: &PitTool, setup: PitSetup, racing: bool, fuel_only: bool) -> Outcome {
         let seen = SeenStore::default();
         let to_finish = ToFinish::default();
-        prepare(tool, &seen, 0, racing, Some(setup), fuel_only, to_finish).await
+        let setup = Some(setup);
+        (prepare(tool, &seen, 0, racing, setup, fuel_only, to_finish, false).await).outcome
     }
 
     #[tokio::test(start_paused = true)]
@@ -930,10 +1030,79 @@ pub(crate) mod tests {
             Some(slicks),
             false,
             ToFinish::default(),
+            false,
         )
-        .await;
+        .await
+        .outcome;
         // The energy was set, the tyres aren't offered
         assert_eq!(outcome, Outcome::Incomplete);
         assert_eq!(game.energy(), 100.0);
+    }
+
+    /// A stop for this lap on new Wets, in a game that takes stop requests and refuses the rear
+    /// tyres of its next `refused` writes
+    fn wets_refused(refused: u32) -> (Arc<Game>, PitTool, PitSetup) {
+        let (game, tool) = requesting(menu_at(30.0));
+        game.refuse_rears.store(refused, Relaxed);
+        let wets = PitSetup {
+            tyres: Some("Wet".into()),
+            ..setup(PitFuelMode::Full)
+        };
+        (game, tool, wets)
+    }
+
+    async fn prepare_stop(tool: &PitTool, setup: PitSetup, press_anyway: bool) -> Prepared {
+        let (seen, to_finish) = (SeenStore::default(), ToFinish::default());
+        let setup = Some(setup);
+        prepare(tool, &seen, 0, true, setup, false, to_finish, press_anyway).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_menu_that_takes_the_stop_on_a_retry_has_it_requested() {
+        let (game, tool, wets) = wets_refused(1);
+        let prepared = prepare_stop(&tool, wets, false).await;
+        let expected = Prepared {
+            outcome: Outcome::Set,
+            failed: Vec::new(),
+            held_back: false,
+            pressed: true,
+        };
+        assert_eq!(prepared, expected);
+        assert_eq!((game.writes(), game.requests()), (2, vec![true]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_menu_that_never_takes_the_stop_holds_back_the_request() {
+        let (game, tool, wets) = wets_refused(u32::MAX);
+        let prepared = prepare_stop(&tool, wets, false).await;
+        assert_eq!(prepared.outcome, Outcome::Incomplete);
+        assert_eq!(prepared.failed, ["RL tyre", "RR tyre"]);
+        assert!(prepared.held_back && !prepared.pressed);
+        // Tried, then tried again `PREPARE_RETRIES` times, and the key left alone
+        assert_eq!(game.writes(), 1 + PREPARE_RETRIES);
+        assert!(game.requests().is_empty());
+        // The energy it did take stays
+        assert_eq!(game.energy(), 100.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fallback_requests_the_stop_with_the_menu_as_it_is() {
+        let (game, tool, wets) = wets_refused(u32::MAX);
+        let prepared = prepare_stop(&tool, wets, true).await;
+        assert_eq!(prepared.outcome, Outcome::Incomplete);
+        assert!(!prepared.held_back && prepared.pressed);
+        assert_eq!(game.requests(), vec![true]);
+    }
+
+    #[test]
+    fn box_words_come_in_the_pilots_language() {
+        assert_eq!(box_words("en"), Some("Box this lap."));
+        assert!(box_words("es").unwrap().contains("esta vuelta"));
+        assert_eq!(box_words("ja"), None);
+        // Spoken words only (`ProactiveCallCandidate::validate`)
+        for lang in ["en", "es", "fr", "de", "it", "pt"] {
+            let words = box_words(lang).unwrap();
+            assert!(!words.contains(['/', '*', '#', '-']), "{words}");
+        }
     }
 }

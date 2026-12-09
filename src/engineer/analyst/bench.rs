@@ -1231,6 +1231,7 @@ async fn run_case(
             last_proactive_call: last_call.clone().or(seeded_call.clone()),
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
             pit_entry_in_s: None,
+            pit_prep_failed: Vec::new(),
         };
         let digest = build_digest(race, &context, DEFAULT_MAX_RIVALS);
         // What grounds the brief's numbers: the digest without what an earlier wake's model wrote
@@ -1574,6 +1575,7 @@ fn print_digests(case: &Case, prepared: &[PreparedWake]) {
             }),
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
             pit_entry_in_s: None,
+            pit_prep_failed: Vec::new(),
         };
         println!(
             "===== {} wake {index} ({})\n{}",

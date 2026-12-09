@@ -471,6 +471,7 @@ fn next_tick(
             // The worker's to set, from the plans and the brief they cover
             strategy_pressure: false,
             pilot_remark: None,
+            pit_prep_failed: false,
             // The caller's to set, from the track now
             in_pit_lane: false,
         },
@@ -616,6 +617,10 @@ impl BriefMirror for ToolDeps {
 impl StrategyScorer for ToolDeps {
     fn score_custom_plan(&self, plan: CustomPlan) -> BoxFuture<'_, anyhow::Result<String>> {
         Box::pin(score_with_engine(self.tool(), plan))
+    }
+
+    fn pit_menu_changed(&self) {
+        self.tool().pit_menu_changed();
     }
 }
 
