@@ -2591,9 +2591,11 @@ mod tests {
         }
     }
 
-    /// Past every try at the pit menu (`autopit::PREPARE_RETRIES`, each waiting for the game)
+    /// Past every try at the pit menu (`autopit::PREPARE_RETRIES`, each waiting
+    /// `autopit::RETRY_DELAY` for the game), and what follows them
     async fn tried() {
-        tokio::time::sleep(Duration::from_secs(20)).await;
+        let retries = autopit::RETRY_DELAY * autopit::PREPARE_RETRIES;
+        tokio::time::sleep(retries + Duration::from_secs(20)).await;
     }
 
     /// A stop for this lap on new Wets, and a game taking stop requests that never takes the rear

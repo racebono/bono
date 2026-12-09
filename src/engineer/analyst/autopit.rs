@@ -317,7 +317,7 @@ pub type SeenStore = Arc<tokio::sync::Mutex<Option<Seen>>>;
 pub const PREPARE_RETRIES: u32 = 2;
 
 /// The wait before each of those tries, for the game to settle. A guess, not measured.
-const RETRY_DELAY: Duration = Duration::from_millis(500);
+pub const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// What a prepare came to
 #[derive(Clone, Debug, PartialEq)]
