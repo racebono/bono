@@ -15,7 +15,7 @@
 //! Plain Rust over the rows passed in; the derived thread feeds them.
 
 use super::{
-    Compound,
+    Compound, CornerTyre,
     math::{
         Cholesky, KeyedRng, RngPurpose, cholesky_decompose, cholesky_sample_draws, cholesky_solve,
         huber_weight, sigmoid,
@@ -418,7 +418,12 @@ impl LapPool {
                     (Some(energy), None) if energy >= 0.0 => 0.0,
                     _ => return None,
                 };
-                Some(stationary - fill_time).filter(|t| *t > 0.0)
+                // A stop changing some corners took that share of a whole set's time
+                let corners = (stop.corners_changed)
+                    .map(|c| c.iter().filter(|c| **c).count())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(4);
+                Some((stationary - fill_time) * 4.0 / corners as f64).filter(|t| *t > 0.0)
             })
             .collect();
 
@@ -1076,6 +1081,94 @@ pub const DRAWS: usize = 32;
 /// Our tyres are changed before the most-worn one's tread left (`life_left_pct`) falls to this.
 /// A guess until it's tuned
 pub const WEAR_FLOOR_PCT: f64 = 10.0;
+/// The draw index that reads the posterior mean instead of a draw
+pub const MEAN_DRAW: usize = usize::MAX;
+/// A corner's pace weight and wear ratio are shrunk toward even by this many laps' worth
+const CORNER_PSEUDO_LAPS: f64 = 5.0;
+/// Below this wetness (%) a lap's wear is a dry one, for a used tyre's laps in the lap-time fit
+const DRY_WEAR_WETNESS_PCT: f64 = 5.0;
+/// A wheel whose life starts the out lap at or above this (%) took a new tyre
+const NEW_TYRE_LIFE_PCT: f64 = 99.0;
+
+/// How a track uses each corner, FL FR RL RR, from our laps this weekend
+#[derive(Clone, Debug, PartialEq)]
+pub struct CornerModel {
+    /// Pace weight: each corner's share of the four tyres' grip force, summing to 1. Grip lost at
+    /// a corner costs lap time in proportion
+    pub weight: [f64; 4],
+    /// Each corner's wear over the most-worn corner's, the largest exactly 1
+    pub wear_ratio: [f64; 4],
+}
+
+impl CornerModel {
+    /// Every corner alike: a matched set as one tyre
+    pub const EVEN: Self = Self {
+        weight: [0.25; 4],
+        wear_ratio: [1.0; 4],
+    };
+
+    /// Laps of grip age each corner gains per lap: its wear ratio over the weighted mean ratio,
+    /// so a matched set ages one lap a lap
+    pub fn age_rate(&self) -> [f64; 4] {
+        let mean: f64 = (0..4).map(|c| self.weight[c] * self.wear_ratio[c]).sum();
+        if !(mean.is_finite() && mean > 0.0) {
+            return [1.0; 4];
+        }
+        self.wear_ratio.map(|r| r / mean)
+    }
+}
+
+/// A lap on a set that may be mixed, as [`FittedCalibration::set_lap_time_s`] reads it
+#[derive(Clone, Copy, Debug)]
+pub struct SetConditions<'a> {
+    pub tyres: &'a [CornerTyre; 4],
+    /// The track's wetness, 0 to 1
+    pub wetness: f64,
+    /// Fuel (L), or energy (%), at the lap's start
+    pub load: f64,
+    pub lapped: bool,
+    pub track_c: f64,
+}
+
+/// A set's corners by compound: each distinct compound with its corners' summed pace weight `W`
+/// (over all four's) and their weighted grip age `ā` (laps, each corner's at `rate`), in corner
+/// order. A lap's log time is `Σ W·ln T(compound, ā)`, as `ln T` is linear in a compound's terms
+pub(crate) fn compound_groups<'a>(
+    tyres: &'a [CornerTyre; 4],
+    weight: &[f64; 4],
+    rate: &[f64; 4],
+) -> Vec<(&'a Compound, f64, f64)> {
+    let total: f64 = weight.iter().sum();
+    let even = !(total.is_finite() && total > 0.0);
+    let w = |c: usize| if even { 0.25 } else { weight[c] / total };
+    let mut groups: Vec<(&Compound, f64, f64, f64, usize)> = Vec::with_capacity(2);
+    for (c, tyre) in tyres.iter().enumerate() {
+        let age = rate[c] * tyre.laps.max(0.0);
+        let same = |k: &Compound| {
+            k.wet == tyre.compound.wet && k.name.eq_ignore_ascii_case(&tyre.compound.name)
+        };
+        match groups.iter_mut().find(|g| same(g.0)) {
+            Some(g) => {
+                g.1 += w(c);
+                g.2 += w(c) * age;
+                g.3 += age;
+                g.4 += 1;
+            }
+            None => groups.push((&tyre.compound, w(c), w(c) * age, age, 1)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(k, weight, weighted_age, age, n)| {
+            let mean = if weight > 0.0 {
+                weighted_age / weight
+            } else {
+                age / n as f64
+            };
+            (k, weight, mean)
+        })
+        .collect()
+}
 
 /// What the fit needs besides the pool
 #[derive(Clone, Debug)]
@@ -1289,6 +1382,8 @@ pub struct FittedCalibration {
     our_last: OurLastLap,
     /// The fitted laps, for the snapshot's lap counts and sources
     seen: Vec<SeenLap>,
+    /// How the track uses each of our corners
+    corners: CornerModel,
 }
 
 #[derive(Clone, Debug)]
@@ -1362,6 +1457,65 @@ impl FittedCalibration {
     /// The tyre-wear multiplier the wear is scaled by
     pub fn tyre_wear_multiplier(&self) -> f64 {
         self.tyre_wear_multiplier
+    }
+
+    /// How the track uses each of our corners
+    pub fn corners(&self) -> &CornerModel {
+        &self.corners
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_corners(&mut self, corners: CornerModel) {
+        self.corners = corners;
+    }
+
+    /// A car's clear-road lap time (s) under draw `draw_idx` on a set that may be mixed: each
+    /// compound's time at its corners' weighted grip age, blended geometrically by their pace
+    /// weight. Our corners age at the corner model's rates, a rival's at one lap a lap (its wear
+    /// is hidden). A matched set's is [`Self::lap_time_s`]'s
+    pub fn set_lap_time_s(&self, draw_idx: usize, vehicle_id: i64, set: &SetConditions) -> f64 {
+        let p = self.draw(draw_idx);
+        let ours = Some(vehicle_id) == self.our_vehicle_id;
+        let rate = if ours { self.corners.age_rate() } else { [1.0; 4] };
+        let offset: f64 = compound_groups(set.tyres, &self.corners.weight, &rate)
+            .into_iter()
+            .map(|(compound, weight, age)| {
+                let lap = LapConditions {
+                    compound,
+                    wetness: set.wetness,
+                    tyre_age: age * self.tyre_wear_multiplier,
+                    load: set.load,
+                    lapped: set.lapped,
+                    track_c: set.track_c,
+                };
+                weight * self.layout.log_offset(&p.lap.shared, &lap, ours, false)
+            })
+            .sum();
+        (p.lap.level(Some(vehicle_id)) + offset).exp()
+    }
+
+    /// Our `corner`'s wear (% per lap) on `compound` under draw `draw_idx`: the most-worn
+    /// tyre's, [`Self::our_wear_pct_per_lap`], at the corner's wear ratio
+    pub fn corner_wear_pct_per_lap(
+        &self,
+        draw_idx: usize,
+        compound: &Compound,
+        wetness: f64,
+        corner: usize,
+    ) -> f64 {
+        self.our_wear_pct_per_lap(draw_idx, compound, wetness) * self.corners.wear_ratio[corner]
+    }
+
+    /// The laps a used tyre with `tread_pct` left on our `corner` is worth: those the corner
+    /// takes to wear it that far, dry, at the posterior mean
+    pub fn used_tyre_laps(&self, compound: &Compound, tread_pct: f64, corner: usize) -> f64 {
+        let wear = self.corner_wear_pct_per_lap(MEAN_DRAW, compound, 0.0, corner);
+        let worn = (100.0 - tread_pct).max(0.0);
+        if worn > 0.0 && wear > 0.0 && wear.is_finite() {
+            worn / wear
+        } else {
+            0.0
+        }
     }
 
     /// A car's recent laps' error against the fit this session (s, positive: slower), weighed
@@ -1458,6 +1612,9 @@ impl FittedCalibration {
     }
 
     fn draw(&self, idx: usize) -> &ParamDraw {
+        if idx == MEAN_DRAW {
+            return &self.mean;
+        }
         &self.draws[idx % self.draws.len()]
     }
 
@@ -1587,7 +1744,8 @@ impl LapPool {
             &ctx.cars,
         );
 
-        let facts = self.lap_facts(ctx, uses_energy, our_use, full, &rivals);
+        let corners = self.fit_corners(ctx);
+        let facts = self.lap_facts(ctx, uses_energy, our_use, full, &rivals, &corners);
         let laps = fit_laps(&facts, ctx, uses_energy, full, priors, rng);
         let (wear_mean, wear_draws) = self.fit_wear(ctx, &laps.layout, priors, rng);
         let (passing, passing_draws) = fit_passing(&facts, &laps, ctx, priors, rng);
@@ -1657,7 +1815,88 @@ impl LapPool {
             low_confidence,
             our_last,
             seen,
+            corners,
         }
+    }
+
+    /// Our clean green laps of the class this weekend
+    fn our_weekend_laps<'a>(&'a self, ctx: &'a FitContext) -> impl Iterator<Item = &'a LapRow> {
+        (self.weekend.laps.values())
+            .filter(|row| row.is_player && row.class == ctx.class && clean_use(row) && row.green)
+    }
+
+    /// How the track uses our corners, from this weekend's laps (see [`CornerModel`]). Pace
+    /// weights from laps with all four wheels' grip force, wear ratios from laps with all four
+    /// wheels' life on one compound; each shrunk toward even by [`CORNER_PSEUDO_LAPS`]
+    fn fit_corners(&self, ctx: &FitContext) -> CornerModel {
+        let (mut shares, mut n) = ([0.0; 4], 0.0);
+        for row in self.our_weekend_laps(ctx) {
+            let Some(force) = all_four(&row.wheel_force_n).filter(|f| f.iter().all(|f| *f >= 0.0))
+            else {
+                continue;
+            };
+            let total: f64 = force.iter().sum();
+            if total > 0.0 && total.is_finite() {
+                for c in 0..4 {
+                    shares[c] += force[c] / total;
+                }
+                n += 1.0;
+            }
+        }
+        let k = CORNER_PSEUDO_LAPS;
+        let weight = shares.map(|share| (share + k * 0.25) / (n + k));
+
+        // Each corner's wear over the most-worn's, averaged over laps weighed by the most-worn's
+        let (mut worn, mut top_sum, mut m) = ([0.0; 4], 0.0, 0.0);
+        for row in self.our_weekend_laps(ctx).filter(|row| one_compound(row)) {
+            let (Some(start), Some(end)) = (
+                all_four(&row.wheel_life_start_pct),
+                all_four(&row.wheel_life_end_pct),
+            ) else {
+                continue;
+            };
+            let wear: [f64; 4] = std::array::from_fn(|c| (start[c] - end[c]).max(0.0));
+            let top = wear.iter().copied().fold(0.0, f64::max);
+            if top > 0.0 && top.is_finite() {
+                for c in 0..4 {
+                    worn[c] += wear[c];
+                }
+                top_sum += top;
+                m += 1.0;
+            }
+        }
+        let ratio = std::array::from_fn(|c| {
+            let mean = if top_sum > 0.0 { worn[c] / top_sum } else { 1.0 };
+            (m * mean + k) / (m + k)
+        });
+        let most = ratio.iter().copied().fold(0.0, f64::max);
+        CornerModel {
+            weight,
+            wear_ratio: ratio.map(|r: f64| if most > 0.0 { r / most } else { 1.0 }),
+        }
+    }
+
+    /// Our most-worn tyre's mean wear per lap on dry laps this weekend, by compound name (lower
+    /// case), and over all compounds: for a used tyre's laps in the lap-time fit, which runs
+    /// before the wear fit
+    fn dry_wear(&self, ctx: &FitContext) -> (BTreeMap<String, f64>, Option<f64>) {
+        let mut sums: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        for row in self.our_weekend_laps(ctx).filter(|row| one_compound(row)) {
+            let (Some(compound), Some(wear), Some(wetness)) = (
+                row.front_compound.as_ref(),
+                row.wear_pct.filter(|w| w.is_finite() && *w > 0.0),
+                row.wetness_avg_pct.filter(|w| w.is_finite()),
+            ) else {
+                continue;
+            };
+            if wetness <= DRY_WEAR_WETNESS_PCT {
+                let sum = sums.entry(compound.name.to_lowercase()).or_default();
+                *sum = (sum.0 + wear, sum.1 + 1.0);
+            }
+        }
+        let (all, n) = sums.values().fold((0.0, 0.0), |a, s| (a.0 + s.0, a.1 + s.1));
+        let means = (sums.into_iter()).map(|(k, (s, n))| (k, s / n)).collect();
+        (means, (n > 0.0).then(|| all / n))
     }
 
     /// Every lap of our class the lap-time fit can place: with a time, a compound and a wetness
@@ -1668,8 +1907,10 @@ impl LapPool {
         our_use: f64,
         full: f64,
         rivals: &[RivalStartingState],
+        corners: &CornerModel,
     ) -> Vec<LapFacts<'a>> {
         let live_damage = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage);
+        let dry_wear = self.dry_wear(ctx);
         let close = |row: &LapRow| {
             row.gap_ahead_end_s
                 .is_some_and(|g| g.is_finite() && g < TRAFFIC_CLOSE_S)
@@ -1715,10 +1956,23 @@ impl LapPool {
                     .filter(|stop| stop.lap < row.lap)
                     .collect();
                 let tyre_multiplier = multiplier(row.tyre_wear_multiplier);
-                let ages = tyre_laps(row.lap, &before, p_changed)
-                    .into_iter()
-                    .map(|(p, laps)| (p, laps * tyre_multiplier))
-                    .collect();
+                // Ours by corner where every stop says which corners it changed; else as one set
+                let ours = row.is_player.then(|| {
+                    our_corners(batch, row, compound, &before, corners, &dry_wear)
+                });
+                let cases = match ours.flatten() {
+                    Some(tyres) => {
+                        let groups = compound_groups(&tyres, &corners.weight, &corners.age_rate());
+                        let groups = (groups.into_iter())
+                            .map(|(k, w, age)| (k.clone(), w, age * tyre_multiplier))
+                            .collect();
+                        vec![(1.0, groups)]
+                    }
+                    None => tyre_laps(row.lap, &before, p_changed)
+                        .into_iter()
+                        .map(|(p, laps)| (p, vec![(compound.clone(), 1.0, laps * tyre_multiplier)]))
+                        .collect(),
+                };
                 // Read where it's sent. Else a rival's in its current stint is back from its fuel
                 // now by its burn (Stage 1.2's), and any other's is as burnt from a full tank at
                 // its last stop: a rival's at its burn, ours at ours
@@ -1768,7 +2022,7 @@ impl LapPool {
                         .unwrap_or(TRACK_REF_C),
                     close: close(row) && previous.is_some_and(close),
                     lapped: row.lapped_by_faster_class == Some(true),
-                    ages,
+                    cases,
                     damaged,
                     in_fit: clean_pace(row)
                         && row.lap > 1
@@ -1862,6 +2116,8 @@ impl LapPool {
             .batches()
             .flat_map(|batch| batch.laps.values())
             .filter(|row| row.is_player && row.class == ctx.class && clean_use(row) && row.green)
+            // A lap on two compounds can't say which one wore its most-worn tyre
+            .filter(|row| one_compound(row))
             .filter_map(|row| {
                 let c = layout.index(row.front_compound.as_ref()?);
                 let wear = row.wear_pct.filter(|w| w.is_finite() && *w > 0.0)?;
@@ -2208,9 +2464,10 @@ struct LapFacts<'a> {
     track_c: f64,
     close: bool,
     lapped: bool,
-    /// Its effective tyre age at the start with each case's chance: one case, or two after a
-    /// stop that may have kept the tyres
-    ages: Vec<(f64, f64)>,
+    /// Its tyres at the start, with each case's chance: one case, or two after a stop that may
+    /// have kept the tyres. A case is its set's compound groups (see [`compound_groups`]): each
+    /// compound with its pace weight and effective tyre age
+    cases: Vec<(f64, Vec<(Compound, f64, f64)>)>,
     /// One of our laps this session completed wholly after our bodywork damage, fitted with the
     /// damage's offset
     damaged: bool,
@@ -2220,9 +2477,9 @@ struct LapFacts<'a> {
 }
 
 impl LapFacts<'_> {
-    fn conditions(&self, tyre_age: f64) -> LapConditions<'_> {
+    fn conditions<'c>(&self, compound: &'c Compound, tyre_age: f64) -> LapConditions<'c> {
         LapConditions {
-            compound: self.compound,
+            compound,
             wetness: self.wetness,
             tyre_age,
             load: self.load,
@@ -2231,18 +2488,104 @@ impl LapFacts<'_> {
         }
     }
 
+    /// A tyre case's non-zero entries in the shared parameters: its compound groups' entries,
+    /// each at its pace weight. The terms every group shares sum to their own, as the weights sum
+    /// to 1
+    fn entries(&self, layout: &Layout, groups: &[(Compound, f64, f64)]) -> Vec<(usize, f64)> {
+        let mut x: Vec<(usize, f64)> = Vec::with_capacity(12);
+        for (compound, weight, age) in groups {
+            let lap = self.conditions(compound, *age);
+            for (i, v) in layout.entries(&lap, self.row.is_player, self.close) {
+                match x.iter_mut().find(|e| e.0 == i) {
+                    Some(e) => e.1 += weight * v,
+                    None => x.push((i, weight * v)),
+                }
+            }
+        }
+        x
+    }
+
     /// Its log time beyond its car's level under `beta`, over its tyre cases: on a clear road
     /// when `clear`, else in the traffic it had
     fn log_offset(&self, layout: &Layout, beta: &[f64], clear: bool) -> f64 {
-        self.ages
+        self.cases
             .iter()
-            .map(|&(p, age)| {
-                let mut lap = self.conditions(age);
-                lap.lapped &= !clear;
-                p * layout.log_offset(beta, &lap, self.row.is_player, self.close && !clear)
+            .map(|(p, groups)| {
+                let offset: f64 = (groups.iter())
+                    .map(|(compound, weight, age)| {
+                        let mut lap = self.conditions(compound, *age);
+                        lap.lapped &= !clear;
+                        let close = self.close && !clear;
+                        weight * layout.log_offset(beta, &lap, self.row.is_player, close)
+                    })
+                    .sum();
+                p * offset
             })
             .sum()
     }
+}
+
+/// All four wheels' values, when every one is a number
+fn all_four(values: &[Option<f64>; 4]) -> Option<[f64; 4]> {
+    let mut out = [0.0; 4];
+    for (o, v) in out.iter_mut().zip(values) {
+        *o = v.filter(|v| v.is_finite())?;
+    }
+    Some(out)
+}
+
+/// A lap on one compound front and rear, or without a rear compound read
+fn one_compound(row: &LapRow) -> bool {
+    match (&row.front_compound, &row.rear_compound) {
+        (Some(front), Some(rear)) => front.name.eq_ignore_ascii_case(&rear.name),
+        _ => true,
+    }
+}
+
+/// Our tyres by corner at the start of `row`, its fronts on `front` and its rears on the lap's
+/// rear compound: each corner's laps since its last change, plus the laps a used tyre fitted
+/// then was worth (its life at the start of the next lap, worn at the corner's share of
+/// `dry_wear`). `None` when a stop before it doesn't say which corners it changed
+fn our_corners(
+    batch: &Batch,
+    row: &LapRow,
+    front: &Compound,
+    before: &[&PitStopRecord],
+    corners: &CornerModel,
+    dry_wear: &(BTreeMap<String, f64>, Option<f64>),
+) -> Option<[CornerTyre; 4]> {
+    let changed: Vec<[bool; 4]> = (before.iter())
+        .map(|stop| stop.corners_changed)
+        .collect::<Option<_>>()?;
+    let rear = row.rear_compound.as_ref().unwrap_or(front);
+    Some(std::array::from_fn(|c| {
+        let compound = if c < 2 { front } else { rear };
+        let last = (before.iter().zip(&changed))
+            .rev()
+            .find(|(_, changed)| changed[c])
+            .map(|(stop, _)| stop.lap);
+        let since = (row.lap - 1 - last.unwrap_or(0)).max(0) as f64;
+        // The tyre's life as it began its first lap: the out lap's, or the session's first
+        let first = last.map_or(1, |lap| lap + 1);
+        let key = (row.session.clone(), row.vehicle_id, first);
+        let life = (batch.laps.get(&key)).and_then(|l| l.wheel_life_start_pct[c]);
+        let wear = (dry_wear.0.get(&compound.name.to_lowercase()).copied())
+            .or(dry_wear.1)
+            .map(|w| w * corners.wear_ratio[c]);
+        let used = match (life, wear) {
+            (Some(life), Some(wear)) if life < NEW_TYRE_LIFE_PCT && wear > 0.0 => {
+                (100.0 - life).max(0.0) / wear
+            }
+            _ => 0.0,
+        };
+        CornerTyre {
+            compound: compound.clone(),
+            laps: since + used,
+            tread_pct: None,
+            flat: false,
+            detached: false,
+        }
+    }))
 }
 
 /// A car's tyre laps at the start of `lap`, from its stops before it and the chance each changed
@@ -2293,7 +2636,10 @@ fn fit_laps<'a>(
 ) -> LapFit {
     // The fitted laps' compounds and those we can fit, and this weekend's sessions
     let mut compounds: Vec<Compound> = Vec::new();
-    let fitted = facts.iter().filter(|f| f.in_fit).map(|f| f.compound);
+    let fitted = (facts.iter().filter(|f| f.in_fit)).flat_map(|f| {
+        let groups = f.cases.iter().flat_map(|(_, groups)| groups);
+        std::iter::once(f.compound).chain(groups.map(|(compound, _, _)| compound))
+    });
     for compound in fitted.chain(&ctx.compounds) {
         let known = compounds
             .iter()
@@ -2320,8 +2666,9 @@ fn fit_laps<'a>(
     let mut rows = Vec::new();
     for fact in facts.iter().filter(|f| f.in_fit) {
         let (g, j) = cars.slot(fact.source, fact.row, ctx, fact.y);
-        for &(p, age) in &fact.ages {
-            let mut shared = layout.entries(&fact.conditions(age), fact.row.is_player, fact.close);
+        for (p, groups) in &fact.cases {
+            let p = *p;
+            let mut shared = fact.entries(&layout, groups);
             shared.extend(session_level(fact).map(|s| (s, 1.0)));
             if fact.damaged {
                 shared.push((layout.damage(), 1.0));
@@ -4794,5 +5141,232 @@ mod tests {
         }
         let snap = cal.snapshot(0.0, 60.0);
         assert_eq!(snap.pace[0].source, PaceSource::Weekend);
+    }
+
+    /// Monza's corners in `v2-5`: force shares and wear ratios
+    const MONZA: CornerModel = CornerModel {
+        weight: [0.24, 0.157, 0.326, 0.277],
+        wear_ratio: [1.0, 0.456, 0.868, 0.763],
+    };
+
+    /// Our clean dry Medium laps 2..=20
+    fn our_pool() -> LapPool {
+        let mut pool = LapPool::new();
+        for l in 2..=20 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                ..lap(1, l)
+            });
+        }
+        pool
+    }
+
+    fn set_conditions(tyres: &[CornerTyre; 4]) -> SetConditions<'_> {
+        SetConditions {
+            tyres,
+            wetness: 0.0,
+            load: 40.0,
+            lapped: false,
+            track_c: 25.0,
+        }
+    }
+
+    #[test]
+    fn a_matched_set_gives_todays_lap_time_whatever_the_corner_model() {
+        let mut cal = fit(&our_pool(), &fit_ctx());
+        cal.set_corners(MONZA);
+        let medium = Compound::from_name("Medium");
+        for laps in [0.0, 7.5, 20.0] {
+            for vehicle in [1, 2] {
+                let set = CornerTyre::matched(&medium, laps, None);
+                let age = laps * cal.tyre_wear_multiplier();
+                let today = cal.lap_time_s(0, vehicle, &cond(&medium, 0.0, age, 40.0));
+                let mixed = cal.set_lap_time_s(0, vehicle, &set_conditions(&set));
+                assert!((mixed / today - 1.0).abs() < 1e-12, "{laps} {vehicle}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_fronts_on_a_20_lap_set_run_like_a_set_12_3_laps_old() {
+        let mut cal = fit(&our_pool(), &fit_ctx());
+        cal.set_corners(MONZA);
+        let medium = Compound::from_name("Medium");
+        let mut set = CornerTyre::matched(&medium, 20.0, None);
+        set[0].laps = 0.0;
+        set[1].laps = 0.0;
+        let rate = MONZA.age_rate();
+        let age = (0.326 * rate[2] + 0.277 * rate[3]) * 20.0;
+        assert!((age - 12.267).abs() < 1e-3, "{age}");
+        let blended = cal.lap_time_s(0, 1, &cond(&medium, 0.0, age, 40.0));
+        let mixed = cal.set_lap_time_s(0, 1, &set_conditions(&set));
+        assert!((mixed / blended - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_front_rear_split_is_the_weighted_geometric_mean_of_its_compounds() {
+        let mut cal = fit(&our_pool(), &fit_ctx());
+        cal.set_corners(MONZA);
+        let (hard, medium) = (Compound::from_name("Hard"), Compound::from_name("Medium"));
+        let mut set = CornerTyre::matched(&medium, 5.0, None);
+        set[0].compound = hard.clone();
+        set[1].compound = hard.clone();
+        let groups = compound_groups(&set, &MONZA.weight, &MONZA.age_rate());
+        let [(_, w_front, a_front), (_, w_rear, a_rear)] = groups.as_slice() else {
+            panic!("{groups:?}");
+        };
+        assert!((w_front - 0.397).abs() < 1e-12 && (w_rear - 0.603).abs() < 1e-12);
+        let time = |c: &Compound, age: f64| cal.lap_time_s(0, 1, &cond(c, 0.0, age, 40.0)).ln();
+        let expected = w_front * time(&hard, *a_front) + w_rear * time(&medium, *a_rear);
+        let mixed = cal.set_lap_time_s(0, 1, &set_conditions(&set));
+        assert!((mixed.ln() / expected - 1.0).abs() < 1e-12);
+    }
+
+    /// Our green Medium laps with each wheel's force and wear
+    fn corner_laps(forces: [Option<f64>; 4], wear: [f64; 4]) -> LapPool {
+        let mut pool = LapPool::new();
+        for l in 2..=21 {
+            let start = 100.0 - l as f64 * 2.0;
+            pool.push_lap(LapRow {
+                is_player: true,
+                wear_pct: Some(2.0),
+                wheel_force_n: forces,
+                wheel_life_start_pct: [Some(start); 4],
+                wheel_life_end_pct: wear.map(|w| Some(start - w)),
+                ..lap(1, l)
+            });
+        }
+        pool
+    }
+
+    #[test]
+    fn corner_model_reads_force_shares_and_wear_ratios_from_our_laps() {
+        let forces = [3417.0, 2242.0, 4639.0, 3939.0].map(Some);
+        let cal = fit(
+            &corner_laps(forces, [2.0, 0.912, 1.736, 1.526]),
+            &fit_ctx(),
+        );
+        let m = cal.corners();
+        let share = 3417.0 / (3417.0 + 2242.0 + 4639.0 + 3939.0);
+        assert!((m.weight[0] - (20.0 * share + 5.0 * 0.25) / 25.0).abs() < 1e-9);
+        assert!((m.weight.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert_eq!(m.wear_ratio[0], 1.0);
+        assert!((m.wear_ratio[1] - (20.0 * 0.456 + 5.0) / 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn corner_model_without_forces_keeps_even_weights() {
+        let forces = [Some(3000.0), None, Some(3000.0), Some(3000.0)];
+        let cal = fit(&corner_laps(forces, [2.0; 4]), &fit_ctx());
+        assert_eq!(cal.corners().weight, [0.25; 4]);
+        assert!(cal.corners().age_rate().iter().all(|r| r.is_finite()));
+        let cal = fit(&our_pool(), &fit_ctx());
+        assert_eq!(*cal.corners(), CornerModel::EVEN);
+    }
+
+    #[test]
+    fn laps_with_different_compounds_stay_out_of_the_wear_fit() {
+        let medium = Compound::from_name("Medium");
+        let ours = |l: i64, wear: f64| LapRow {
+            is_player: true,
+            wear_pct: Some(wear),
+            ..lap(1, l)
+        };
+        let mut matched = LapPool::new();
+        for l in 2..=11 {
+            matched.push_lap(ours(l, 2.0));
+        }
+        let mut mixed = LapPool::new();
+        for l in 2..=11 {
+            mixed.push_lap(ours(l, 2.0));
+        }
+        for l in 12..=21 {
+            mixed.push_lap(LapRow {
+                front_compound: Some(Compound::from_name("Hard")),
+                ..ours(l, 5.0)
+            });
+        }
+        let wear = |pool: &LapPool| {
+            fit(pool, &fit_ctx()).our_wear_pct_per_lap(MEAN_DRAW, &medium, 0.0)
+        };
+        assert_eq!(wear(&matched), wear(&mixed));
+    }
+
+    #[test]
+    fn a_two_tyre_stop_counts_half_the_tyre_time_in_the_pit_cost_fit() {
+        let priors = fixture_priors();
+        let tyres = |seconds: f64, corners: [bool; 4]| {
+            let mut pool = LapPool::new();
+            pool.push_stop(PitStopRecord {
+                is_player: true,
+                fuel_added_l: Some(0.0),
+                corners_changed: Some(corners),
+                ..stop(1, 10, seconds, "Medium", "Medium")
+            });
+            pool.estimate_pit_costs("Imola", "LMP2", false, None, priors)
+                .tyre_change_s
+        };
+        let four = tyres(12.0, [true; 4]);
+        let two = tyres(6.0, [true, false, true, false]);
+        assert!((four - two).abs() < 1e-9, "{four} {two}");
+    }
+
+    #[test]
+    fn used_tyre_laps_invert_the_corner_wear() {
+        let mut cal = fit(&our_pool(), &fit_ctx());
+        cal.set_corners(MONZA);
+        let medium = Compound::from_name("Medium");
+        let laps = cal.used_tyre_laps(&medium, 88.0, 2);
+        let wear = cal.corner_wear_pct_per_lap(MEAN_DRAW, &medium, 0.0, 2);
+        assert!((laps * wear - 12.0).abs() < 1e-9, "{laps} {wear}");
+        assert_eq!(cal.used_tyre_laps(&medium, 100.0, 2), 0.0);
+    }
+
+    #[test]
+    fn a_mixed_set_lap_enters_the_fit_as_its_corner_blend() {
+        // Our Mediums to lap 15, then new Hard fronts on the Medium rears: each compound's pace and
+        // age, blended by corner weight, make the laps' times
+        let (hard, medium) = (Compound::from_name("Hard"), Compound::from_name("Medium"));
+        let forces = [3417.0, 2242.0, 4639.0, 3939.0].map(Some);
+        let truth = |c: &Compound, age: f64| match c.name.as_str() {
+            "Hard" => 94.6 + 0.03 * age,
+            _ => 94.0 + 0.06 * age,
+        };
+        let mut pool = LapPool::new();
+        for l in 2..=30 {
+            let (time, front) = if l <= 15 {
+                (truth(&medium, (l - 1) as f64), &medium)
+            } else {
+                let w_front = 0.240 + 0.157;
+                let mixed = w_front * truth(&hard, (l - 16) as f64).ln()
+                    + (1.0 - w_front) * truth(&medium, (l - 1) as f64).ln();
+                (mixed.exp(), &hard)
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                front_compound: Some(front.clone()),
+                wheel_force_n: forces,
+                ..lap(1, l)
+            });
+        }
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(0.0),
+            corners_changed: Some([true, true, false, false]),
+            ..stop(1, 15, 12.0, "Medium", "Hard")
+        });
+        let cal = fit(&pool, &fit_ctx());
+        let mut set = CornerTyre::matched(&medium, 24.0, None);
+        set[0] = CornerTyre::matched(&hard, 9.0, None)[0].clone();
+        set[1] = set[0].clone();
+        let conditions = SetConditions {
+            load: 37.5,
+            ..set_conditions(&set)
+        };
+        let predicted = cal.set_lap_time_s(MEAN_DRAW, 1, &conditions);
+        let row = pool.weekend.laps.values().find(|r| r.lap == 25).unwrap();
+        let actual = row.time_s.unwrap();
+        assert!((predicted / actual - 1.0).abs() < 0.002, "{predicted} {actual}");
     }
 }

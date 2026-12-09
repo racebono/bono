@@ -35,6 +35,31 @@ impl Compound {
     }
 }
 
+/// One corner's tyre on a simulated car. Corners go FL, FR, RL, RR, as `sim::pit::Corner`
+#[derive(Clone, Debug, PartialEq)]
+pub struct CornerTyre {
+    pub compound: Compound,
+    /// Laps this corner's tyre has run; a used tyre starts at the laps its tread is worth
+    pub laps: f64,
+    /// Ours only: tread left (%)
+    pub tread_pct: Option<f64>,
+    pub flat: bool,
+    pub detached: bool,
+}
+
+impl CornerTyre {
+    /// Four corners of one compound, `laps` laps old, with `tread_pct` left
+    pub fn matched(compound: &Compound, laps: f64, tread_pct: Option<f64>) -> [CornerTyre; 4] {
+        std::array::from_fn(|_| CornerTyre {
+            compound: compound.clone(),
+            laps,
+            tread_pct,
+            flat: false,
+            detached: false,
+        })
+    }
+}
+
 /// How much fuel or virtual energy a stop adds
 #[derive(Clone, Debug, PartialEq)]
 pub enum FuelTarget {
