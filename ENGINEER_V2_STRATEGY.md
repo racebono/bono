@@ -66,10 +66,9 @@ Inside this single system, there are two clean stages with **no duplicate simula
   search, and the analyst judges cheap yellow-flag stops; FCY dynamics aren't simulated in v1.
 - **Fuel-saving placement** (which corners to lift in) and **track calibration by trace alignment**
   (both deferred in `ENGINEER_V2.md`).
-- **Tyre allocation limits, 2-tyre changes, used tyres, and mixed front/rear compounds in v1.**
-  *(Decided with the pilot, 2026-12-04.)* v1 models unlimited 4-tyre matched fresh sets (plus
-  keeping all 4 tyres). Finite weekend allocations (`tires_in_garage`), 2-tyre changes, used sets,
-  and mixed front/rear compounds are deferred to `ENGINEER_V2.md`'s revisit list.
+- **Tyre allocation limits, 2-tyre changes, used tyres, and mixed front/rear compounds** were left
+  out of v1 *(decided with the pilot, 2026-12-04)* and are now designed in
+  `ENGINEER_V2_MIXED_TYRES.md`: per-corner tyres, stops and LMU's weekend allocation.
 - **Rival habits beyond running close to empty** (e.g. always filling full or pitting a lap late
   for wets), **fitting human rivals separately from AI**, and **enforcing a wear floor for rivals**
   (whose LMU wear is hidden online). All remain on `ENGINEER_V2.md`'s "To revisit once v2 is

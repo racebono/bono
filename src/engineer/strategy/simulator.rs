@@ -582,9 +582,9 @@ pub fn rival_stop_chance(
 ) -> RivalDecision {
     let options = StopOptions::new(car, ctx);
     match rival_stop(params, &options, cover) {
-        Some((pit_chance, fit)) => RivalDecision {
+        Some(pit_chance) => RivalDecision {
             pit_chance,
-            service: Some(options.service(&fit.unwrap_or(KEEP))),
+            service: Some(options.service(&options.best_now().1.unwrap_or(KEEP))),
         },
         None => RivalDecision {
             pit_chance: 0.0,
@@ -648,36 +648,33 @@ pub fn rival_stop_terms(
     cover: bool,
 ) -> (StopTerms, Option<PitServiceChoice>) {
     let options = StopOptions::new(car, ctx);
-    let (terms, fit) = stop_terms(&options, cover, true);
-    let service = (terms != StopTerms::Out).then(|| options.service(&fit.unwrap_or(KEEP)));
+    let terms = stop_terms(&options, cover, true);
+    let service =
+        (terms != StopTerms::Out).then(|| options.service(&options.best_now().1.unwrap_or(KEEP)));
     (terms, service)
 }
 
-/// [`rival_stop_chance`] without the service: the chance, and the tyres a stop fits. `None` when
-/// the car can't stop
-fn rival_stop(
-    params: &StopModelParams,
-    options: &StopOptions,
-    cover: bool,
-) -> Option<(f64, Option<Plan>)> {
+/// [`rival_stop_chance`] without the service: the chance, `None` when the car can't stop. The
+/// tyres a stop fits are `options.best_now()`'s, worked out only for a stop the roll makes
+fn rival_stop(params: &StopModelParams, options: &StopOptions, cover: bool) -> Option<f64> {
     match stop_terms(options, cover, !params.use_fuel_only_timing) {
-        (StopTerms::Out, _) => None,
-        (terms, fit) => Some((terms.chance(params), fit)),
+        StopTerms::Out => None,
+        terms => Some(terms.chance(params)),
     }
 }
 
-/// The hard limits, the fast skip, then the logit's terms (`gain_s` only `with_gain`: it's the
-/// costly one), and the tyres a stop fits
-fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> (StopTerms, Option<Plan>) {
+/// The hard limits, the fast skip, then the logit's terms (`gain_s` only `with_gain`: it and the
+/// best stop now it's measured from are the costly ones)
+fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> StopTerms {
     let (car, ctx) = (options.car, options.ctx);
     if options.laps == 0 {
-        return (StopTerms::Out, None);
+        return StopTerms::Out;
     }
     if (ctx.lap_idx == 0 && car.pit_requested) || options.forced() {
-        return (StopTerms::Forced, options.best_now().1);
+        return StopTerms::Forced;
     }
     if !ctx.pit_window_open {
-        return (StopTerms::Out, None);
+        return StopTerms::Out;
     }
     let fuel_laps = car.fuel_laps();
     if fuel_laps > options.laps as f64 + SKIP_FUEL_MARGIN_LAPS
@@ -686,16 +683,17 @@ fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> (StopTerms
         && !options.owes
         && options.switch_gain_s() < non_neg(ctx.cal.pit_costs.lane_loss_s)
     {
-        return (StopTerms::Out, None);
+        return StopTerms::Out;
     }
-    let (now_s, fit) = options.best_now();
-    let terms = StopTerms::Scored {
-        gain_s: if with_gain { options.gain_s(now_s) } else { 0.0 },
+    StopTerms::Scored {
+        gain_s: match with_gain {
+            true => options.gain_s(options.best_now().0),
+            false => 0.0,
+        },
         ln_fuel_laps: fuel_laps.max(MIN_LOG_FUEL_LAPS).ln(),
         cover,
         damage: car.heavy_damage,
-    };
-    (terms, fit)
+    }
 }
 
 /// Our moves after the root lap (2.2.4): the same hard limits as a rival's, with our tyres' wear
@@ -854,9 +852,12 @@ struct StopOptions<'a> {
     max_stay: usize,
     /// Laps our set lasts before its first corner's wear floor; endless for a rival
     wear_laps: usize,
-    /// Our wear (% per lap at each wetness knot) per look-ahead compound and corner; empty when
-    /// we don't track tread (rivals or unknown tread)
-    wear: Vec<[[f64; KNOT_COUNT]; 4]>,
+    /// Per look-ahead compound, our most-worn tyre's expected wear (%) summed over the look-ahead,
+    /// `worn[k][n]` over laps `0..n`: a corner wears its `wear_ratio` of it. Empty when we don't
+    /// track tread (rivals or unknown tread)
+    worn: Vec<Vec<f64>>,
+    /// Each corner's wear ratio
+    wear_ratio: [f64; 4],
     /// Laps a full tank lasts
     tank_laps: usize,
     /// A flat or a detached wheel: the set can't be kept
@@ -882,25 +883,31 @@ impl<'a> StopOptions<'a> {
         let cal = ctx.cal;
         let laps = ctx.remaining_laps.min(look.laps());
         let tracked = car.is_us && car.tyres.iter().any(|t| t.tread_pct.is_some());
-        let wear: Vec<[[f64; KNOT_COUNT]; 4]> = if tracked {
-            look.compounds
-                .iter()
+        let worn: Vec<Vec<f64>> = if tracked {
+            (look.compounds.iter())
                 .map(|k| {
-                    std::array::from_fn(|c| {
-                        std::array::from_fn(|step| {
-                            non_neg(cal.corner_wear_pct_per_lap(ctx.draw_idx, k, KNOTS[step], c))
-                        })
-                    })
+                    let wear: [f64; KNOT_COUNT] = std::array::from_fn(|step| {
+                        non_neg(cal.our_wear_pct_per_lap(ctx.draw_idx, k, KNOTS[step]))
+                    });
+                    let mut sum = 0.0;
+                    let sums = (0..laps).map(|lap| {
+                        let chances = look.steps_on(lap);
+                        sum += (0..KNOT_COUNT).map(|s| chances[s] * wear[s]).sum::<f64>();
+                        sum
+                    });
+                    std::iter::once(0.0).chain(sums).collect()
                 })
                 .collect()
         } else {
             Vec::new()
         };
+        let corners = cal.corners();
+        let wear_ratio = corners.wear_ratio.map(non_neg);
         let set: [CornerRun; 4] = std::array::from_fn(|c| {
             let tyre = &car.tyres[c];
             let compound = look.index(&tyre.compound);
-            let floor = match (tyre.tread_pct, wear.get(compound)) {
-                (Some(tread), Some(wear)) => laps_to_wear_floor(tread, &wear[c], look, 0, laps),
+            let floor = match (tyre.tread_pct, worn.get(compound)) {
+                (Some(tread), Some(worn)) => wear_floor_lap(worn, wear_ratio[c], tread, 0),
                 _ => usize::MAX,
             };
             CornerRun {
@@ -919,7 +926,6 @@ impl<'a> StopOptions<'a> {
         };
         // A compound owed rules out the car's own, when the look-ahead has another
         let owes = car.owes() && look.compounds.iter().any(|k| pays(car, k));
-        let corners = cal.corners();
         let rate = if car.is_us {
             corners.age_rate()
         } else {
@@ -959,7 +965,8 @@ impl<'a> StopOptions<'a> {
             laps,
             max_stay,
             wear_laps,
-            wear,
+            worn,
+            wear_ratio,
             tank_laps: laps_of(car.tank, car.burn_per_lap),
             wheel_off,
             owes,
@@ -1055,10 +1062,8 @@ impl<'a> StopOptions<'a> {
     /// The look-ahead lap corner `c` reaches the wear floor on, on a tyre of compound `k` with
     /// `tread` left at lap `from`; `usize::MAX` when tread isn't tracked
     fn floor_of(&self, k: usize, c: usize, tread: f64, from: usize) -> usize {
-        match self.wear.get(k) {
-            Some(wear) => {
-                from + laps_to_wear_floor(tread, &wear[c], self.ctx.lookahead, from, self.laps)
-            }
+        match self.worn.get(k) {
+            Some(worn) => wear_floor_lap(worn, self.wear_ratio[c], tread, from),
             None => usize::MAX,
         }
     }
@@ -1318,12 +1323,14 @@ impl<'a> StopOptions<'a> {
     /// to the flag: its time saved summed over the laps where it's faster. No plan of stops gains
     /// more, so below one lane loss no stop pays for itself
     fn switch_gain_s(&self) -> f64 {
+        let kept: Vec<f64> = (0..self.laps)
+            .map(|k| self.set_lap_s(&self.set, k))
+            .collect();
         self.sums
             .iter()
             .map(|new| {
-                (0..self.laps)
-                    .map(|k| {
-                        let kept = self.set_lap_s(&self.set, k);
+                (kept.iter().enumerate())
+                    .map(|(k, kept)| {
                         let fresh = new.fresh_lap_s(k) + new.age_per_lap_s(k) * k as f64;
                         (kept - fresh).max(0.0)
                     })
@@ -1407,25 +1414,17 @@ pub(crate) fn plan_times_s(
         .collect()
 }
 
-/// Laps a set starting at `tread` runs from lap `from` (up to `to`) before its tread falls to
-/// [`WEAR_FLOOR_PCT`], at `wear` (% per lap at each wetness knot). Tread that isn't a number is
-/// already at the floor
-fn laps_to_wear_floor(
-    tread: f64,
-    wear: &[f64; KNOT_COUNT],
-    look: &SharedLookahead,
-    from: usize,
-    to: usize,
-) -> usize {
-    let mut above_floor = tread - WEAR_FLOOR_PCT;
-    for k in from..to {
-        let chances = look.steps_on(k);
-        above_floor -= (0..KNOT_COUNT).map(|step| chances[step] * wear[step]).sum::<f64>();
-        if above_floor.is_nan() || above_floor <= 0.0 {
-            return k - from;
-        }
-    }
-    to.saturating_sub(from)
+/// The look-ahead lap a tyre with `tread` left at lap `from` reaches [`WEAR_FLOOR_PCT`] on, worn
+/// at `ratio` of `worn` (expected wear summed over the look-ahead, `worn[n]` over laps `0..n`):
+/// the lap it would cross the floor in. The look-ahead's end when it never does; tread that isn't
+/// a number is already at the floor
+fn wear_floor_lap(worn: &[f64], ratio: f64, tread: f64, from: usize) -> usize {
+    let room = tread - WEAR_FLOOR_PCT;
+    let Some(laps) = worn.get(from + 1..) else {
+        return from;
+    };
+    let start = worn[from];
+    from + laps.partition_point(|&sum| ratio * (sum - start) < room)
 }
 
 /// Whole laps `load` (fuel or energy) lasts at `burn` a lap with [`FUEL_MARGIN_LAPS`] still in
@@ -2130,7 +2129,7 @@ impl<'a> Simulator<'a> {
                 .iter()
                 .any(|&j| j != i && race_gap_s(&state.cars[j], car, cache.step_s).abs() <= cover_s);
             let options = StopOptions::new(car, ctx_of(i, car));
-            if let Some((chance, fit)) = rival_stop(&seed.stop_params, &options, cover) {
+            if let Some(chance) = rival_stop(&seed.stop_params, &options, cover) {
                 let mut rng = KeyedRng::new(
                     race_id,
                     car.vehicle_id,
@@ -2138,7 +2137,8 @@ impl<'a> Simulator<'a> {
                     RngPurpose::RivalPit,
                 );
                 if rng.next_f64() < chance {
-                    services[i] = Some(options.service(&fit.unwrap_or(KEEP)));
+                    let fit = options.best_now().1.unwrap_or(KEEP);
+                    services[i] = Some(options.service(&fit));
                 }
             }
         }

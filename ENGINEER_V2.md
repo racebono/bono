@@ -293,9 +293,6 @@ end and the evaluation has scored it.
   move for the end of this lap; later laps follow a default policy. Revisit: test on recorded and
   synthetic races whether observation-branched MCTS with a second level changes the chosen move
   often enough to adopt it.
-- **Tyre sets** (strategy engine, decided 2026-12-04). v1 models unlimited matched sets of 4 fresh
-  tyres, or keeping all 4. Revisit finite weekend allocations, 2-tyre changes, used sets and mixed
-  front and rear compounds for tyre-limited endurance events once v1 runs end to end.
 - **Rivals' tyre wear floor** (strategy engine, decided 2026-12-04). LMU hides rivals' tyre wear
   online, so only our car is held to a wear floor; rivals' tyres age by laps alone. Revisit if
   rivals often stop for tyres before fuel in high-wear races.

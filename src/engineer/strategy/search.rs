@@ -708,6 +708,15 @@ impl SearchSession {
         &self.moves
     }
 
+    /// Every move with what it did, best first: the whole ranking, for the offline reports
+    #[cfg(test)]
+    pub(crate) fn ranked(&self) -> Vec<(Move, Expected)> {
+        let rows = self.rows();
+        (self.ranking().into_iter())
+            .map(|m| (self.moves[m].clone(), Expected::of(rows[m])))
+            .collect()
+    }
+
     /// The moves' indices, best first (see [`rank`])
     fn ranking(&self) -> Vec<usize> {
         let shares = (0..self.moves.len())

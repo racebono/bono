@@ -2582,7 +2582,7 @@ fn one_compound(row: &LapRow) -> bool {
 
 /// Our tyres by corner at the start of `row`, its fronts on `front` and its rears on the lap's
 /// rear compound: each corner's laps since its last change, plus the laps a used tyre fitted
-/// then was worth (its life at the start of the next lap, worn at the corner's share of
+/// then was worth (its life as it went on, see [`fitted_life`], worn at the corner's share of
 /// `dry_wear`). `None` when a stop before it doesn't say which corners it changed
 fn our_corners(
     batch: &Batch,
@@ -2603,10 +2603,14 @@ fn our_corners(
             .find(|(_, changed)| changed[c])
             .map(|(stop, _)| stop.lap);
         let since = (row.lap - 1 - last.unwrap_or(0)).max(0) as f64;
-        // The tyre's life as it began its first lap: the out lap's, or the session's first
-        let first = last.map_or(1, |lap| lap + 1);
-        let key = (row.session.clone(), row.vehicle_id, first);
-        let life = (batch.laps.get(&key)).and_then(|l| l.wheel_life_start_pct[c]);
+        let life_at = |lap: i64| {
+            let key = (row.session.clone(), row.vehicle_id, lap);
+            (batch.laps.get(&key)).and_then(|l| l.wheel_life_start_pct[c])
+        };
+        let life = match last {
+            Some(stop_lap) => fitted_life(life_at(stop_lap + 1), life_at(stop_lap + 2)),
+            None => life_at(1),
+        };
         let wear = (dry_wear.0.get(&compound.name.to_lowercase()).copied())
             .or(dry_wear.1)
             .map(|w| w * corners.wear_ratio[c]);
@@ -2624,6 +2628,17 @@ fn our_corners(
             detached: false,
         }
     }))
+}
+
+/// A changed tyre's life as it went on at a stop: the out lap's at its start, or, when the box
+/// comes after the line (as at Monza), the next lap's, the out lap having started on the old
+/// tyre. The higher of the two, as a tyre that went on has more life than the one that came off
+/// and wears on the out lap
+pub(crate) fn fitted_life(out_lap: Option<f64>, next_lap: Option<f64>) -> Option<f64> {
+    match (out_lap, next_lap) {
+        (Some(out), Some(next)) => Some(out.max(next)),
+        (out, next) => out.or(next),
+    }
 }
 
 /// A car's tyre laps at the start of `lap`, from its stops before it and the chance each changed
@@ -5431,5 +5446,62 @@ mod tests {
         let row = pool.weekend.laps.values().find(|r| r.lap == 25).unwrap();
         let actual = row.time_s.unwrap();
         assert!((predicted / actual - 1.0).abs() < 0.002, "{predicted} {actual}");
+    }
+
+    #[test]
+    fn new_tyres_fitted_after_the_line_are_read_new() {
+        // As at Monza: the box comes after the line, so the out lap (16) still starts on the old
+        // fronts (70%) and the new ones (99.5%) show from lap 17. They aren't used tyres
+        let (hard, medium) = (Compound::from_name("Hard"), Compound::from_name("Medium"));
+        let truth = |c: &Compound, age: f64| match c.name.as_str() {
+            "Hard" => 94.6 + 0.03 * age,
+            _ => 94.0 + 0.06 * age,
+        };
+        let mut pool = LapPool::new();
+        for l in 2..=30 {
+            let (time, front, front_life) = if l <= 15 {
+                let life = 100.0 - 2.0 * (l - 1) as f64;
+                (truth(&medium, (l - 1) as f64), &medium, life)
+            } else {
+                let mixed = 0.5 * truth(&hard, (l - 16) as f64).ln()
+                    + 0.5 * truth(&medium, (l - 1) as f64).ln();
+                let life = if l == 16 {
+                    70.0
+                } else {
+                    99.5 - 2.0 * (l - 17) as f64
+                };
+                (mixed.exp(), &hard, life)
+            };
+            let rear_life = 100.0 - 1.5 * (l - 1) as f64;
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                wear_pct: Some(2.0),
+                front_compound: Some(front.clone()),
+                wheel_life_start_pct: [front_life, front_life, rear_life, rear_life].map(Some),
+                ..lap(1, l)
+            });
+        }
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            fuel_added_l: Some(0.0),
+            corners_changed: Some([true, true, false, false]),
+            ..stop(1, 15, 12.0, "Medium", "Hard")
+        });
+        let cal = fit(&pool, &fit_ctx());
+        let mut set = CornerTyre::matched(&medium, 24.0, None);
+        set[0] = CornerTyre::matched(&hard, 9.0, None)[0].clone();
+        set[1] = set[0].clone();
+        let conditions = SetConditions {
+            load: 37.5,
+            ..set_conditions(&set)
+        };
+        let predicted = cal.set_lap_time_s(MEAN_DRAW, 1, &conditions);
+        let row = pool.weekend.laps.values().find(|r| r.lap == 25).unwrap();
+        let actual = row.time_s.unwrap();
+        assert!(
+            (predicted / actual - 1.0).abs() < 0.002,
+            "{predicted} {actual}"
+        );
     }
 }
