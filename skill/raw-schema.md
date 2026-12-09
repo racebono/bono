@@ -15,7 +15,7 @@ Raw tables (prefer derived). Filter `telemetry` by `id` (only index: `first_id..
 [rrre] - RaceRoom: `push_to_pass_active_time_left` `push_to_pass_cooldown_left`(s) `total_downforce`. lap_invalidated NULL <0.5s; delta_best player; rivals heading=travel; pitch/roll/rates game signs; turbo bar; shaft_torque undoc; ride heights axle avg; NULL: gap_to_car_*,engine_overheating,regeneration_power,electric_motor_*,abs_active.
 
 ## telemetry_wheel
-`telemetry_wheel` (4 per `telemetry` row, no `vehicle_id`: join `telemetry` on `telemetry_id`; `wheel` 0 FL..3 RR):
+`telemetry_wheel` (4 per player `telemetry` row, others' every few s; no `vehicle_id`: join `telemetry` on `telemetry_id`; `wheel` 0 FL..3 RR):
 - `suspension_deflection` `ride_height` `camber`(rad) `brake_temperature` `brake_pressure` `rotation_speed`(rad/s) `tire_load` `surface_type`(0 dry,1 wet,2 grass,3 dirt,4 gravel,5 kerb,6 special)
 - `tire_pressure`(running) `tire_surface_temperature_left` `tire_surface_temperature_center` `tire_surface_temperature_right`(behind:in=R on L,L on R) `tire_inner_temperature_left` `tire_inner_temperature_center` `tire_inner_temperature_right`(under tread) `tire_carcass_temperature` `tire_optimal_temperature`(>200 K) `tire_wear`(falls=life left) `tire_compound`(names in cars_now)
 [lmu] - LMU: `suspension_force` `wheel_vertical_position` `toe` `lateral_patch_velocity` `longitudinal_patch_velocity` `lateral_ground_velocity` `longitudinal_ground_velocity` `lateral_force` `longitudinal_force` `sliding_fraction` `tire_compound_type`(undoc) `tire_vertical_deflection` `tire_flat` `wheel_detached`. brake_pressure 0-1(pedal+bias); tire_compound=car idx.

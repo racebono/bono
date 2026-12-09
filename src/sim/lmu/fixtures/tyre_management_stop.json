@@ -1,0 +1,169 @@
+{
+  "optimalCompoundConditions": {
+    "compounds": [
+      {
+        "optimalTemperature": 92.0,
+        "type": "Medium"
+      },
+      {
+        "optimalTemperature": 99.0,
+        "type": "Hard"
+      },
+      {
+        "optimalTemperature": 51.9,
+        "type": "Wet"
+      }
+    ]
+  },
+  "tireInvGarageOptions": {
+    "newTiresRemaining": 2,
+    "selectedTires": [
+      {
+        "compoundIndex": 0,
+        "index": 1,
+        "isUsed": false,
+        "type": 0,
+        "wearValue": 100
+      },
+      {
+        "compoundIndex": 0,
+        "index": 1,
+        "isUsed": false,
+        "type": 0,
+        "wearValue": 100
+      },
+      {
+        "compoundIndex": 0,
+        "index": 0,
+        "isUsed": true,
+        "type": 2,
+        "wearValue": 98
+      },
+      {
+        "compoundIndex": 0,
+        "index": 0,
+        "isUsed": true,
+        "type": 2,
+        "wearValue": 98
+      }
+    ],
+    "tireOptions": [
+      [
+        {
+          "compoundIndex": 0,
+          "index": 1,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        },
+        {
+          "compoundIndex": 1,
+          "index": 2,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        },
+        {
+          "compoundIndex": 2,
+          "index": 3,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        },
+        {
+          "compoundIndex": 0,
+          "index": 4,
+          "isUsed": true,
+          "type": 1,
+          "wearValue": 90
+        }
+      ],
+      [
+        {
+          "compoundIndex": 0,
+          "index": 1,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        },
+        {
+          "compoundIndex": 1,
+          "index": 2,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        },
+        {
+          "compoundIndex": 2,
+          "index": 3,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        },
+        {
+          "compoundIndex": 0,
+          "index": 4,
+          "isUsed": true,
+          "type": 1,
+          "wearValue": 96
+        }
+      ],
+      [
+        {
+          "compoundIndex": 0,
+          "index": 0,
+          "isUsed": true,
+          "type": 2,
+          "wearValue": 98
+        },
+        {
+          "compoundIndex": 2,
+          "index": 3,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        }
+      ],
+      [
+        {
+          "compoundIndex": 0,
+          "index": 0,
+          "isUsed": true,
+          "type": 2,
+          "wearValue": 98
+        },
+        {
+          "compoundIndex": 2,
+          "index": 3,
+          "isUsed": false,
+          "type": 0,
+          "wearValue": 100
+        }
+      ]
+    ]
+  },
+  "tireInventory": {
+    "bestConditionsUsed": [
+      [
+        90,
+        96,
+        -1,
+        -1
+      ],
+      [
+        -1,
+        -1,
+        -1,
+        -1
+      ],
+      [
+        100,
+        100,
+        100,
+        100
+      ]
+    ],
+    "maxAvailableTires": 8,
+    "newTires": 2
+  }
+}

@@ -100,6 +100,8 @@ pub enum WakeEvent {
     RivalPitStateChanged { vehicle_id: i64, pit: RivalPit },
     /// Our own pit stop finished
     OurStopFinished,
+    /// The pit menu didn't take a stop the analyst called: what it offers may have changed
+    PitMenuChanged,
     /// The weather surprise crossed its threshold
     WeatherSurprise,
 }

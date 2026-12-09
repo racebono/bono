@@ -21,6 +21,9 @@ const MAX_BRIEF_WORDS: usize = 250;
 /// two.
 pub const MIN_BRIEF_AFTER_LAPS: u32 = 5;
 
+/// The wetness step from which slicks and wets cross over (`weather::STEPS`: 12.5% wet)
+pub const CROSSOVER_WETNESS_STEP: u8 = 2;
+
 /// How the brief stands towards the strategy engine's ranking
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +142,46 @@ pub struct Brief {
 pub struct AnalystOutput {
     pub brief: Brief,
     pub proactive_call: Option<ProactiveCallCandidate>,
+    /// The stop the desktop prepares in the pit menu, when the analyst calls or pre-stages one.
+    /// Missing from older Bono Cloud answers.
+    #[serde(default)]
+    pub pit_setup: Option<PitSetup>,
+}
+
+/// How much fuel or virtual energy the prepared stop leaves with
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PitFuelMode {
+    /// Enough to reach the flag, worked out live by the desktop and kept up to date lap by lap
+    ToFinish,
+    /// A full tank, or 100% energy
+    Full,
+    /// `fuel_leave_l` or `energy_leave_pct`
+    Exact,
+    /// Left as set
+    Keep,
+}
+
+/// The pit menu the analyst wants for the stop it calls or pre-stages (`bono-web`'s schema)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PitSetup {
+    pub fuel_mode: PitFuelMode,
+    #[serde(default)]
+    pub fuel_leave_l: Option<f64>,
+    #[serde(default)]
+    pub energy_leave_pct: Option<f64>,
+    /// Exact mountable compound name from PIT_MENU_AND_TYRES (e.g. "Wet", "Medium"),
+    /// `"no_change"` to keep the fitted tyres (cancelling any staged change), or null to leave as
+    /// set
+    #[serde(default)]
+    pub tyres: Option<String>,
+    /// Exact repair option as listed under PIT_MENU_AND_TYRES's `repair:` line, or null to leave
+    /// as set
+    #[serde(default)]
+    pub repair: Option<String>,
+    /// True when the stop is for the end of this lap (BoxNow / urgent); false when pre-staging an
+    /// approaching stop
+    pub for_this_lap: bool,
 }
 
 /// The parts of the race the invalidation tags are checked against
@@ -164,6 +207,8 @@ pub struct BriefSnapshot {
     /// The race when the wake's digest was built (not when the brief came back), to check the
     /// tags against: a pit stop during the wake must still fire `our_pit_stop`
     pub baseline: BriefCheckState,
+    /// The brief calls our stop at the end of `baseline.lap`
+    pub box_this_lap: bool,
     pub brief: Brief,
 }
 
@@ -244,11 +289,40 @@ impl Brief {
 }
 
 impl BriefSnapshot {
-    /// Whether one of the brief's tags has fired since it was written. A lap count lower than the
-    /// brief's means a new session, so the brief is stale whatever its tags.
-    pub fn is_stale(&self, now: &BriefCheckState) -> bool {
-        now.lap < self.baseline.lap
-            || (self.brief.invalidate_when.iter()).any(|tag| tag.fired(&self.baseline, now))
+    /// The brief's tags that have fired since it was written. Unless strategy is in play
+    /// (`GateInput::strategy_pressure`), some weather changes don't count, as nothing the brief
+    /// covers changes: drizzle stopping (rain level 1 to 0) on a track short of the slick-wet
+    /// crossover, and a track already at the crossover getting wetter (a higher wetness step, or
+    /// more of the rain already falling).
+    pub fn fired_tags(
+        &self,
+        now: &BriefCheckState,
+        strategy_pressure: bool,
+    ) -> impl Iterator<Item = InvalidateTag> + '_ {
+        let base = &self.baseline;
+        let drizzle_stopped = base.rain_level == 1
+            && now.rain_level == 0
+            && base.wetness_step.max(now.wetness_step) < CROSSOVER_WETNESS_STEP;
+        let wet = base.wetness_step >= CROSSOVER_WETNESS_STEP;
+        let wetter = wet && now.wetness_step > base.wetness_step;
+        let heavier_rain = wet && base.rain_level >= 1 && now.rain_level > base.rain_level;
+        let now = *now;
+        (self.brief.invalidate_when.iter().copied()).filter(move |tag| {
+            let ignored = !strategy_pressure
+                && match tag {
+                    InvalidateTag::WetnessStepChange => wetter,
+                    InvalidateTag::RainLevelChange => drizzle_stopped || heavier_rain,
+                    _ => false,
+                };
+            tag.fired(base, &now) && !ignored
+        })
+    }
+
+    /// Whether one of the brief's tags has fired since it was written ([`Self::fired_tags`]). A
+    /// lap count lower than the brief's means a new session, so the brief is stale whatever its
+    /// tags.
+    pub fn is_stale(&self, now: &BriefCheckState, strategy_pressure: bool) -> bool {
+        now.lap < self.baseline.lap || self.fired_tags(now, strategy_pressure).next().is_some()
     }
 
     /// The brief as compact text for the answer path, one field per line, marked if `stale`
@@ -322,11 +396,16 @@ impl BriefStore {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// The latest brief and whether it's stale at `now` or was at an earlier read, if there is one
-    pub fn read_current(&self, now: &BriefCheckState) -> Option<(BriefSnapshot, bool)> {
+    /// The latest brief and whether it's stale at `now` (with strategy in play or not, see
+    /// [`BriefSnapshot::fired_tags`]) or was at an earlier read, if there is one
+    pub fn read_current(
+        &self,
+        now: &BriefCheckState,
+        strategy_pressure: bool,
+    ) -> Option<(BriefSnapshot, bool)> {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let (snap, stale) = current.as_mut()?;
-        *stale = *stale || snap.is_stale(now);
+        *stale = *stale || snap.is_stale(now, strategy_pressure);
         Some((snap.clone(), *stale))
     }
 
@@ -363,6 +442,7 @@ mod tests {
             as_of_session_time_s: 1800.0,
             trigger: "full_course_yellow".into(),
             baseline,
+            box_this_lap: false,
             brief: sample_brief(tags),
         }
     }
@@ -377,6 +457,7 @@ mod tests {
                 deadline: CallDeadline::PitEntryThisLap,
                 invalidate_when: vec![InvalidateTag::FcyEnds],
             }),
+            pit_setup: None,
         }
     }
 
@@ -442,22 +523,103 @@ mod tests {
                 InvalidateTag::AfterLaps(4),
             ],
         );
-        assert!(!snap.is_stale(&BriefCheckState {
-            lap: 26,
-            ..baseline
-        }));
-        assert!(snap.is_stale(&BriefCheckState {
+        assert!(!snap.is_stale(
+            &BriefCheckState {
+                lap: 26,
+                ..baseline
+            },
+            false
+        ));
+        assert!(snap.is_stale(
+            &BriefCheckState {
+                under_fcy: false,
+                ..baseline
+            },
+            false
+        ));
+        assert!(snap.is_stale(
+            &BriefCheckState {
+                pit_stops: 1,
+                ..baseline
+            },
+            false
+        ));
+        assert!(snap.is_stale(
+            &BriefCheckState {
+                lap: 27,
+                ..baseline
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn drizzle_stopping_short_of_the_crossover_fires_only_with_strategy_in_play() {
+        let tags = vec![InvalidateTag::RainLevelChange];
+        let state = |wetness_step, rain_level| BriefCheckState {
+            lap: 10,
             under_fcy: false,
-            ..baseline
-        }));
-        assert!(snap.is_stale(&BriefCheckState {
-            pit_stops: 1,
-            ..baseline
-        }));
-        assert!(snap.is_stale(&BriefCheckState {
-            lap: 27,
-            ..baseline
-        }));
+            pit_stops: 0,
+            wetness_step,
+            rain_level,
+        };
+        let stale =
+            |from, to, pressure| sample_snapshot(from, tags.clone()).is_stale(&to, pressure);
+        // Rain 1 to 0 on a damp track, with the engine agreeing with the brief: not stale
+        assert!(!stale(state(1, 1), state(1, 0), false));
+        assert!(!stale(state(0, 1), state(1, 0), false));
+        // With strategy in play, at or from the crossover, or rain starting: stale
+        assert!(stale(state(1, 1), state(1, 0), true));
+        assert!(stale(state(2, 1), state(1, 0), false));
+        assert!(stale(state(1, 1), state(2, 0), false));
+        assert!(stale(state(1, 0), state(1, 1), false));
+        assert!(stale(state(1, 2), state(1, 0), false));
+        // Another tag still fires on its own
+        let mut snap = sample_snapshot(state(1, 1), tags.clone());
+        snap.brief
+            .invalidate_when
+            .push(InvalidateTag::WetnessStepChange);
+        assert!(snap.is_stale(&state(0, 0), false));
+        assert_eq!(
+            snap.fired_tags(&state(0, 0), false).collect::<Vec<_>>(),
+            [InvalidateTag::WetnessStepChange]
+        );
+    }
+
+    #[test]
+    fn a_wet_track_getting_wetter_fires_only_with_strategy_in_play() {
+        let state = |wetness_step, rain_level| BriefCheckState {
+            lap: 10,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step,
+            rain_level,
+        };
+        let stale =
+            |tag, from, to, pressure| sample_snapshot(from, vec![tag]).is_stale(&to, pressure);
+        let wetness = InvalidateTag::WetnessStepChange;
+        let rain = InvalidateTag::RainLevelChange;
+        // Wetter, or raining harder, from the crossover up: only with strategy in play
+        for (tag, from, to) in [
+            (wetness, state(2, 1), state(3, 1)),
+            (wetness, state(4, 3), state(5, 3)),
+            (rain, state(2, 1), state(2, 2)),
+            (rain, state(4, 4), state(4, 5)),
+        ] {
+            assert!(!stale(tag, from, to, false), "{from:?} to {to:?}");
+            assert!(stale(tag, from, to, true), "{from:?} to {to:?}");
+        }
+        // Rain starting, reaching the crossover, drying and easing still count
+        for (tag, from, to) in [
+            (rain, state(3, 0), state(3, 1)),
+            (rain, state(1, 1), state(1, 2)),
+            (wetness, state(1, 1), state(2, 1)),
+            (wetness, state(0, 1), state(3, 1)),
+            (wetness, state(5, 1), state(4, 1)),
+            (rain, state(4, 3), state(4, 2)),
+        ] {
+            assert!(stale(tag, from, to, false), "{from:?} to {to:?}");
+        }
     }
 
     #[test]
@@ -476,7 +638,7 @@ mod tests {
         let mut trust = sample_snapshot(baseline, tags.clone());
         trust.brief.posture = Posture::TrustEngine;
         store.publish(trust);
-        let (snap, stale) = store.read_current(&at_lap(40)).unwrap();
+        let (snap, stale) = store.read_current(&at_lap(40), false).unwrap();
         assert_eq!(snap.brief.invalidate_when, [InvalidateTag::FcyStarts]);
         assert!(!stale);
         let text = snap.render_text(false);
@@ -486,8 +648,8 @@ mod tests {
             let mut snap = sample_snapshot(baseline, tags.clone());
             snap.brief.posture = posture;
             store.publish(snap);
-            assert!(!store.read_current(&at_lap(14)).unwrap().1);
-            let (snap, stale) = store.read_current(&at_lap(15)).unwrap();
+            assert!(!store.read_current(&at_lap(14), false).unwrap().1);
+            let (snap, stale) = store.read_current(&at_lap(15), false).unwrap();
             assert!(stale);
             assert_eq!(
                 snap.brief.invalidate_when,
@@ -499,8 +661,8 @@ mod tests {
         let mut long = sample_snapshot(baseline, vec![InvalidateTag::AfterLaps(8)]);
         long.brief.posture = Posture::WaitAndSee;
         store.publish(long);
-        assert!(!store.read_current(&at_lap(17)).unwrap().1);
-        assert!(store.read_current(&at_lap(18)).unwrap().1);
+        assert!(!store.read_current(&at_lap(17), false).unwrap().1);
+        assert!(store.read_current(&at_lap(18), false).unwrap().1);
     }
 
     #[test]
@@ -545,6 +707,64 @@ mod tests {
     }
 
     #[test]
+    fn pit_setup_is_optional_and_reads_every_mode() {
+        let brief = r#""brief": {"posture": "trust_engine", "call": "Stay out.", "why": "Fine.",
+            "contingencies": [], "invalidate_when": []}, "proactive_call": null"#;
+        // Older answers have no `pit_setup`, newer ones may send it null
+        for json in [
+            format!("{{{brief}}}"),
+            format!(r#"{{{brief}, "pit_setup": null}}"#),
+        ] {
+            let output: AnalystOutput = serde_json::from_str(&json).unwrap();
+            assert_eq!(output.pit_setup, None);
+        }
+        for (fuel, mode) in [
+            ("to_finish", PitFuelMode::ToFinish),
+            ("full", PitFuelMode::Full),
+            ("exact", PitFuelMode::Exact),
+            ("keep", PitFuelMode::Keep),
+        ] {
+            for repair in [Some("Reparar carrocería"), None] {
+                let json = format!(
+                    r#"{{{brief}, "pit_setup": {{"fuel_mode": "{fuel}", "energy_leave_pct": 62.5,
+                    "tyres": "Wet", "repair": {}, "for_this_lap": true}}}}"#,
+                    serde_json::json!(repair)
+                );
+                let setup = serde_json::from_str::<AnalystOutput>(&json)
+                    .unwrap()
+                    .pit_setup
+                    .unwrap();
+                assert_eq!(
+                    setup,
+                    PitSetup {
+                        fuel_mode: mode,
+                        fuel_leave_l: None,
+                        energy_leave_pct: Some(62.5),
+                        tyres: Some("Wet".into()),
+                        repair: repair.map(Into::into),
+                        for_this_lap: true,
+                    }
+                );
+                // And back, as `bono-web` writes it
+                let back = serde_json::to_value(&setup).unwrap();
+                assert_eq!(back["fuel_mode"], fuel);
+                assert_eq!(back["repair"], serde_json::json!(repair));
+            }
+        }
+        // The nullable fields may be left out
+        let bare =
+            format!(r#"{{{brief}, "pit_setup": {{"fuel_mode": "keep", "for_this_lap": false}}}}"#);
+        let setup = serde_json::from_str::<AnalystOutput>(&bare)
+            .unwrap()
+            .pit_setup
+            .unwrap();
+        assert_eq!((setup.tyres, setup.repair), (None, None));
+        let unknown =
+            format!(r#"{{{brief}, "pit_setup": {{"fuel_mode": "half", "for_this_lap": false}}}}"#);
+        assert!(serde_json::from_str::<AnalystOutput>(&unknown).is_err());
+    }
+
+    #[test]
     fn brief_store_preserves_previous_snapshot_and_flags_stale_reads() {
         let store = BriefStore::default();
         let baseline = BriefCheckState {
@@ -556,19 +776,22 @@ mod tests {
         };
         store.publish(sample_snapshot(baseline, vec![InvalidateTag::FcyEnds]));
         let (snap, stale) = store
-            .read_current(&BriefCheckState {
-                under_fcy: false,
-                ..baseline
-            })
+            .read_current(
+                &BriefCheckState {
+                    under_fcy: false,
+                    ..baseline
+                },
+                false,
+            )
             .unwrap();
         assert_eq!(snap.baseline.lap, 10);
         assert!(stale);
         // A new FCY doesn't bring the expired brief back
-        assert!(store.read_current(&baseline).unwrap().1);
+        assert!(store.read_current(&baseline, false).unwrap().1);
         store.publish(sample_snapshot(baseline, vec![InvalidateTag::FcyEnds]));
-        assert!(!store.read_current(&baseline).unwrap().1);
+        assert!(!store.read_current(&baseline, false).unwrap().1);
         store.clear();
-        assert!(store.read_current(&baseline).is_none());
+        assert!(store.read_current(&baseline, false).is_none());
     }
 
     #[test]

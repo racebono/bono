@@ -2,8 +2,8 @@
 //! threading" and "Wake-up events & re-rooting"). The derived thread sends it laps, stops, the
 //! live state and wake-ups; it refits the calibration as new rows arrive (see [`REFIT_EVERY`])
 //! and, in races, re-roots the search on each wake-up and refines it a small batch at a time
-//! until the next message, publishing both snapshots behind short locks. The pit menu is read
-//! here too, so its HTTP calls never run on the UI thread.
+//! until the next message, publishing both snapshots behind short locks. The pit menu and the
+//! new tyres left are read here too, so their HTTP calls never run on the UI thread.
 //!
 //! Between batches it drains every message waiting, so a burst of wake-ups re-roots once, on the
 //! newest live state, and an analyst's query is answered before the next batch.
@@ -20,7 +20,7 @@ use super::{
     simulator::{RaceState, same_name},
 };
 use crate::{
-    engineer::weather::{STEPS, live::WeatherNow},
+    engineer::{proactive::ProactiveThresholds, weather::live::WeatherNow},
     sim::pit::{CornerMenu, PitMenu, PitService},
 };
 use std::{
@@ -41,12 +41,19 @@ use tokio::sync::oneshot;
 /// from the measured 18 to 31 ms a race), where 256 would leave the analyst on the last root's
 /// plans for 5 to 8 s after each wake-up. Ranking for a snapshot costs about 0.1 s at 16k races,
 /// a small share of the 64 races between two
-const PUBLISH_RACES: usize = 64;
+pub(super) const PUBLISH_RACES: usize = 64;
+/// A root stops refining before `max_races` once a snapshot of at least this many races shows a
+/// settled call (see [`settled`]): past the 256 races and two snapshots the analyst's flip
+/// tracker needs (`ProactiveThresholds::flip_min_races`), so a settled root still fires a flip
+const SETTLE_RACES: usize = 512;
 /// How long [`Handle::score_custom_plan`] waits for its answer, over the worst case in release: a
-/// pit-menu read under way (LMU's two requests, each step of which may take 750 ms when LMU hangs,
-/// though a refused connection fails at once), the batch under way (under 0.5 s), the races up to
-/// [`PUBLISH_RACES`] after a re-root (about 2 s) and the query itself (about 1 s)
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// pit-menu read and a read of the new tyres left under way (LMU's three requests, each of whose
+/// four steps may take 750 ms when LMU hangs, though a refused connection fails at once), the
+/// batch under way (under 0.5 s), the races up to [`PUBLISH_RACES`] after a re-root (about 2 s)
+/// and the query itself (about 1 s)
+const QUERY_TIMEOUT: Duration = Duration::from_secs(13);
+/// The tyres a new set takes: with fewer new dry tyres left, only wets can be fitted
+const SET: u32 = 4;
 /// Rivals' laps refit the calibration at most this often: every car's lap would refit it a few
 /// times a second in a full field. Our own laps, any stop, a new session, new compounds and our
 /// damage refit it at once. A choice: the pace of the field moves little within a few seconds
@@ -93,6 +100,9 @@ pub enum WorkerMsg {
         state: Box<LiveState>,
         wakes: Vec<WakeEvent>,
     },
+    /// The pit menu didn't take a stop the analyst called: it's read again for the compounds we
+    /// can fit, and the search re-rooted
+    PitMenuChanged,
     /// An analyst's query, answered on `reply` against the current search; dropped unanswered
     /// when there's no race search
     CustomPlan {
@@ -124,7 +134,10 @@ pub fn spawn(pit_service: Option<Arc<dyn PitService>>, config: SearchConfig) -> 
     let worker = Worker::new(pit_service, config, published.clone());
     let thread = std::thread::Builder::new()
         .name("bono-strategy".into())
-        .spawn(move || worker.run(&recv));
+        .spawn(move || {
+            lower_priority();
+            worker.run(&recv);
+        });
     let thread = match thread {
         Ok(thread) => Some(thread),
         Err(e) => {
@@ -168,8 +181,8 @@ impl Handle {
 
 impl Drop for Handle {
     /// Ends the worker and waits for it: at most the step under way, which can be a pit-menu read
-    /// (about 6 s at worst, when LMU hangs) and a batch. So drop it off the UI thread, as the
-    /// engineer drops its tools
+    /// and a read of the new tyres left (about 9 s at worst, when LMU hangs) and a batch. So drop
+    /// it off the UI thread, as the engineer drops its tools
     fn drop(&mut self) {
         let _ = self.send.send(WorkerMsg::Shutdown);
         if let Some(thread) = self.thread.take()
@@ -195,8 +208,9 @@ struct Inbox {
     wake: Option<WakeEvent>,
     /// Every rival's pit-state change, in order
     rival_pits: Vec<(i64, RivalPit)>,
-    /// Our stop finished, so the pit menu is read again
-    our_stop: bool,
+    /// Our stop finished, or the pit menu didn't take a stop, so the pit menu and the new tyres
+    /// left are read again
+    read_menu: bool,
     queries: Vec<(CustomPlan, oneshot::Sender<CustomPlanResult>)>,
     shutdown: bool,
 }
@@ -212,6 +226,10 @@ struct Search {
     requested: Vec<i64>,
     /// Races in the last snapshot published from it
     published_races: usize,
+    /// When it was rooted, for the log
+    started: Instant,
+    /// It settled (see [`settled`]) or reached `max_races`: it runs no more races
+    done: bool,
 }
 
 struct Worker {
@@ -226,6 +244,11 @@ struct Worker {
     /// The matched sets the pit menu offers, read at the session's start and after our stops;
     /// `None` when it couldn't be read
     menu_compounds: Option<Vec<Compound>>,
+    /// The new dry tyres left of the weekend's allocation (see [`Worker::read_new_tyres`]);
+    /// `None` when unknown or unlimited
+    new_tyres_left: Option<u32>,
+    /// Our laps completed at the last live state, to read the new tyres left on each lap
+    our_laps: Option<i64>,
     /// The last fit, and the compounds it was given, which the search mounts
     fitted: Option<Arc<FittedCalibration>>,
     fitted_compounds: Vec<Compound>,
@@ -257,6 +280,8 @@ impl Worker {
             lap_compounds: Vec::new(),
             live: None,
             menu_compounds: None,
+            new_tyres_left: None,
+            our_laps: None,
             fitted: None,
             fitted_compounds: Vec::new(),
             search: None,
@@ -306,7 +331,7 @@ impl Worker {
 
     /// Whether the search has races left to run
     fn refining(&self) -> bool {
-        (self.search.as_ref()).is_some_and(|s| s.session.races_done() < self.config.max_races)
+        (self.search.as_ref()).is_some_and(|s| !s.done)
     }
 
     /// Adds `msg` to `inbox`, rows straight into the pool
@@ -341,7 +366,7 @@ impl Worker {
                         WakeEvent::RivalPitStateChanged { vehicle_id, pit } => {
                             inbox.rival_pits.push((vehicle_id, pit));
                         }
-                        WakeEvent::OurStopFinished => inbox.our_stop = true,
+                        WakeEvent::OurStopFinished => inbox.read_menu = true,
                         WakeEvent::LapFinished => inbox.our_lap = true,
                         _ => {}
                     }
@@ -349,6 +374,13 @@ impl Worker {
                     if kept.is_none_or(|kept| priority(&wake) >= priority(kept)) {
                         inbox.wake = Some(wake);
                     }
+                }
+            }
+            WorkerMsg::PitMenuChanged => {
+                inbox.read_menu = true;
+                let wake = WakeEvent::PitMenuChanged;
+                if (inbox.wake.as_ref()).is_none_or(|kept| priority(&wake) >= priority(kept)) {
+                    inbox.wake = Some(wake);
                 }
             }
             WorkerMsg::CustomPlan { plan, reply } => inbox.queries.push((plan, reply)),
@@ -370,12 +402,13 @@ impl Worker {
     }
 
     /// One step on the messages drained: a new session starts afresh and reads the pit menu, as
-    /// does our stop finishing; new rows refit the calibration (rivals' laps at most every
+    /// do our stop finishing and the menu not taking a stop; the new tyres left are read then too
+    /// (see [`Worker::read_new_tyres`]); new rows refit the calibration (rivals' laps at most every
     /// [`REFIT_EVERY`]), as do our damage and new compounds;
     /// rivals' pit-state changes are read on the search before it re-roots; a wake-up re-roots it,
     /// as does a live state while there's no search; then the queries are answered and the search
     /// refined by a batch
-    fn step(&mut self, inbox: Inbox) {
+    fn step(&mut self, mut inbox: Inbox) {
         let started = (inbox.live.as_ref()).is_some_and(|live| {
             (self.live.as_ref()).is_none_or(|old| old.fit.session != live.fit.session)
         });
@@ -389,15 +422,16 @@ impl Worker {
             self.stalled = false;
         }
         let live_came = inbox.live.is_some();
-        if let Some(live) = inbox.live {
+        if let Some(live) = inbox.live.take() {
             self.live = Some(live);
         }
         if self.live.is_none() || self.stalled {
             return;
         }
-        if started || inbox.our_stop {
+        if started || inbox.read_menu {
             self.menu_compounds = self.read_menu();
         }
+        self.read_new_tyres(started, &inbox);
         let compounds = self.mountable();
         self.unfitted |= inbox.new_rows;
         let rows_due = self.unfitted
@@ -443,9 +477,50 @@ impl Worker {
         }
     }
 
+    /// Reads the new tyres left, on this thread: at the session's start, each time our laps
+    /// completed change (a set is counted once it's driven, so the race start, a restart or a
+    /// drive out of the garage shows within a lap), after our stop or the pit menu not taking one,
+    /// and on any wake-up while our car is in its garage stall (the pilot may pick another set
+    /// there, and no laps go by). Never on every live state: each read is a request LMU takes a
+    /// third of a second over
+    fn read_new_tyres(&mut self, started: bool, inbox: &Inbox) {
+        let us = (self.live.as_ref())
+            .and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
+        let in_garage = us.is_some_and(|car| car.in_garage);
+        let laps = us.map(|car| car.laps_completed);
+        let lap_changed = self.our_laps.is_some() && laps != self.our_laps;
+        self.our_laps = laps;
+        let due = started || lap_changed || inbox.read_menu || (in_garage && inbox.wake.is_some());
+        if !due {
+            return;
+        }
+        let Some(pit) = &self.pit else {
+            return;
+        };
+        self.new_tyres_left = match pit.new_tyres_left(in_garage) {
+            Ok(left) => left,
+            Err(e) => {
+                log::debug!(
+                    "The strategy engine couldn't read the new tyres left, so it takes the pit \
+                     menu's: {e:#}"
+                );
+                None
+            }
+        };
+    }
+
     /// The compounds we can fit: the pit menu's, else those in the standings and on our class's
-    /// laps
+    /// laps; only wets when too few new dry tyres are left for a set
     fn mountable(&self) -> Vec<Compound> {
+        let mut found = self.offered();
+        if self.new_tyres_left.is_some_and(|left| left < SET) {
+            found.retain(|compound| compound.wet);
+        }
+        found
+    }
+
+    /// The compounds the pit menu offers, else those in the standings and on our class's laps
+    fn offered(&self) -> Vec<Compound> {
         if let Some(menu) = &self.menu_compounds {
             return menu.clone();
         }
@@ -485,9 +560,10 @@ impl Worker {
             return;
         };
         let wetness = (live.weather.as_ref())
-            .map_or(0.0, |weather| STEPS[usize::from(weather.state.step.min(5))]);
+            .map_or(0.0, |weather| weather.state.wetness(&weather.model.water));
         let wear_left = live.our_wear_left_pct.unwrap_or(f64::NAN);
-        let snapshot = fitted.snapshot(wetness, wear_left);
+        let mut snapshot = fitted.snapshot(wetness, wear_left);
+        snapshot.new_tyres_left = self.new_tyres_left;
         *lock(&self.published.calibration) = Some(snapshot);
     }
 
@@ -527,7 +603,11 @@ impl Worker {
     /// A new search from the live root, in a race with the weather and a fit to run on; none
     /// otherwise
     fn reroot(&mut self, wake: WakeEvent) {
-        self.search = None;
+        if let Some(old) = self.search.take()
+            && !old.done
+        {
+            old.log("re-rooted");
+        }
         let (Some(live), Some(fitted)) = (&self.live, &self.fitted) else {
             return;
         };
@@ -539,7 +619,7 @@ impl Worker {
         }
         // Our damage's pace loss and our burn are the fit's, which the derived thread can't know:
         // the burn the races draw ours around, so the moves are generated on the same
-        let wetness = STEPS[usize::from(weather.state.step.min(5))];
+        let wetness = weather.state.wetness(&weather.model.water);
         let mut root = root.clone();
         for car in root.cars.iter_mut().filter(|car| car.is_us) {
             car.damage_residual_s = fitted.damage_residual_s;
@@ -571,6 +651,8 @@ impl Worker {
             at_s: live.at_s,
             requested,
             published_races: 0,
+            started: Instant::now(),
+            done: false,
         });
     }
 
@@ -588,15 +670,14 @@ impl Worker {
         }
     }
 
-    /// Runs the next batch, and publishes when due
+    /// Runs the next batch, and publishes when due. A published snapshot that settles the root
+    /// (see [`settled`]), or reaches `max_races`, ends its refining
     fn refine(&mut self) {
-        let Some(search) = &mut self.search else {
+        let Some(search) = (self.search.as_mut()).filter(|s| !s.done) else {
             return;
         };
         let max = self.config.max_races;
-        if search.session.races_done() < max {
-            search.session.run_batch(self.config.batch_size.max(1));
-        }
+        search.session.run_batch(self.config.batch_size.max(1));
         let races = search.session.races_done();
         let due = races > search.published_races
             && (races >= search.published_races + PUBLISH_RACES || races >= max);
@@ -609,7 +690,64 @@ impl Worker {
         }
         search.published_races = races;
         self.prev_best = (snapshot.plans.first()).map(|plan| (plan.r#move.clone(), plan.held_for));
+        let settled = settled(&snapshot, &self.config);
         *lock(&self.published.strategy) = Some(snapshot);
+        if settled || races >= max {
+            search.done = true;
+            search.log(if settled { "settled" } else { "hit the cap" });
+        }
+    }
+}
+
+impl Search {
+    /// Logs how the root's refining ended
+    fn log(&self, how: &str) {
+        log::debug!(
+            "Strategy root ({:?} at {:.0} s) {how}: {} races of {} moves in {} ms",
+            self.wake,
+            self.at_s,
+            self.session.races_done(),
+            self.session.moves().len(),
+            self.started.elapsed().as_millis(),
+        );
+    }
+}
+
+/// Whether `snapshot` settles its root, so more races are unlikely to change the call: it has
+/// [`SETTLE_RACES`] races, its leading call's lead over the next distinct call is clear by the
+/// analyst's own test (`ProactiveThresholds::lead_is_clear`, which also holds with no other call to
+/// make), and the leader's run-dry share is over 2 standard errors from the ranking's run-dry cap
+/// (`max_run_dry_prob`), so more races can't move it across the gate. Close calls refine to
+/// `max_races`
+pub(super) fn settled(snapshot: &StrategySnapshot, config: &SearchConfig) -> bool {
+    let Some(top) = snapshot.plans.first() else {
+        return false;
+    };
+    let cap = config.max_run_dry_prob;
+    // The binomial standard error of a share at the cap
+    let dry_se = (cap * (1.0 - cap) / snapshot.races_simulated as f64).sqrt();
+    snapshot.races_simulated >= SETTLE_RACES
+        && ProactiveThresholds::default().lead_is_clear(top.lead_over_distinct_call)
+        && (top.expected.p_dry - cap).abs() > 2.0 * dry_se
+}
+
+/// Runs the calling thread below normal priority on Windows, so the search yields the processor
+/// to the game, the UI and speech; nothing elsewhere. A failure is logged and the thread runs on
+fn lower_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: `GetCurrentThread` returns a pseudo handle to the calling thread, valid on it
+        // and never closed
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        if ok == 0 {
+            log::warn!(
+                "The strategy engine runs at normal priority: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 }
 
@@ -619,10 +757,10 @@ fn priority(wake: &WakeEvent) -> u8 {
     match wake {
         WakeEvent::LapFinished => 0,
         WakeEvent::WeatherChanged => 1,
-        WakeEvent::WeatherSurprise => 2,
-        WakeEvent::PhaseChanged => 3,
-        WakeEvent::RivalPitStateChanged { .. } => 4,
-        WakeEvent::OurStopFinished => 5,
+        WakeEvent::RivalPitStateChanged { .. } => 2,
+        WakeEvent::WeatherSurprise => 3,
+        WakeEvent::PhaseChanged => 4,
+        WakeEvent::OurStopFinished | WakeEvent::PitMenuChanged => 5,
         WakeEvent::Damage => 6,
     }
 }
@@ -685,7 +823,8 @@ mod tests {
         engineer::{
             strategy::{
                 calibration::{CarNow, SessionId},
-                search::RivalStopSummary,
+                LeadDelta,
+                search::{Expected, PlanSummary, RivalStopSummary},
                 simulator::{
                     CarSimState, RaceLength, fuel_for_laps,
                     tests::{
@@ -936,6 +1075,180 @@ mod tests {
         assert!(cal.pace.iter().any(|pace| pace.compound == soft()));
     }
 
+    /// A pit menu the test changes, counting reads
+    struct Menu {
+        reads: AtomicUsize,
+        menu: Mutex<PitMenu>,
+    }
+
+    impl PitService for Menu {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(lock(&self.menu).clone())
+        }
+
+        fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+    }
+
+    #[test]
+    fn a_pit_menu_that_didnt_take_a_stop_is_read_again_and_the_search_re_rooted() {
+        // New Mediums and Wets at every corner
+        let pit = Arc::new(Menu {
+            reads: AtomicUsize::new(0),
+            menu: Mutex::new(crate::sim::pit::tests::menu()),
+        });
+        let handle = spawn(Some(pit.clone()), config(16));
+        send_live(&handle, live("race", 1.0, false), Vec::new());
+        let before = strategy_at(&handle, 1.0, 16);
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 1);
+        // LMU has no new Mediums left for the rear
+        for corner in &mut lock(&pit.menu).corners.as_mut().unwrap()[2..] {
+            corner.tyres[0].used = true;
+        }
+        handle.send(WorkerMsg::PitMenuChanged);
+        let after = wait_for(|| {
+            (handle.strategy()).filter(|snap| {
+                snap.wake_event == WakeEvent::PitMenuChanged && snap.races_simulated >= 16
+            })
+        });
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
+        // Fewer moves: none boxes for Mediums
+        assert!(after.moves_evaluated < before.moves_evaluated);
+        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
+        assert!(!after.plans.iter().any(|plan| mediums(&plan.r#move)));
+    }
+
+    /// New Mediums and Wets at every corner, with the new tyres left the test sets; records
+    /// whether the car was in the garage at each read of them
+    struct Allocation {
+        left: Mutex<Option<u32>>,
+        reads: Mutex<Vec<bool>>,
+    }
+
+    impl PitService for Allocation {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            Ok(crate::sim::pit::tests::menu())
+        }
+
+        fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+
+        fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
+            lock(&self.reads).push(in_garage);
+            Ok(*lock(&self.left))
+        }
+    }
+
+    #[test]
+    fn the_new_tyres_left_are_read_when_they_may_have_changed() {
+        let pit = Arc::new(Allocation {
+            left: Mutex::new(Some(2)),
+            reads: Mutex::new(Vec::new()),
+        });
+        let handle = spawn(Some(pit.clone()), config(16));
+        let state = |at_s, in_garage, laps| {
+            let mut state = live("race", at_s, false);
+            state.fit.cars[0].in_garage = in_garage;
+            state.fit.cars[0].laps_completed = laps;
+            state
+        };
+        // Sent, then waited for: each re-roots on its own state
+        let step = |at_s, in_garage, laps, wake| {
+            send_live(&handle, state(at_s, in_garage, laps), vec![wake]);
+            strategy_at(&handle, at_s, 16)
+        };
+        let reads = || lock(&pit.reads).clone();
+        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
+
+        // The session's start reads them: 2 left, so no stop for new Mediums
+        send_live(&handle, state(1.0, false, 0), Vec::new());
+        let two_left = strategy_at(&handle, 1.0, 16);
+        assert!(!two_left.plans.iter().any(|plan| mediums(&plan.r#move)));
+        assert_eq!(handle.calibration().unwrap().new_tyres_left, Some(2));
+        assert_eq!(reads(), [false]);
+        // A live state alone, or a wake-up on track, on the same lap doesn't
+        send_live(&handle, state(2.0, false, 0), Vec::new());
+        step(3.0, false, 0, WakeEvent::WeatherChanged);
+        assert_eq!(reads(), [false]);
+        // Each lap does, the first one too (no `LapFinished` comes for it)
+        send_live(&handle, state(4.0, false, 1), Vec::new());
+        wait_for(|| (lock(&pit.reads).len() == 2).then_some(()));
+        step(5.0, false, 2, WakeEvent::LapFinished);
+        assert_eq!(reads(), [false; 3]);
+        // Our stop and the pit menu not taking one do
+        step(6.0, false, 2, WakeEvent::OurStopFinished);
+        handle.send(WorkerMsg::PitMenuChanged);
+        wait_for(|| (handle.strategy()).filter(|s| s.wake_event == WakeEvent::PitMenuChanged));
+        assert_eq!(reads(), [false; 5]);
+        // Unknown now: the menu's Mediums are back
+        *lock(&pit.left) = None;
+        let unknown = step(7.0, false, 3, WakeEvent::LapFinished);
+        assert!(unknown.moves_evaluated > two_left.moves_evaluated);
+        assert_eq!(handle.calibration().unwrap().new_tyres_left, None);
+        // In the garage: not on a live state alone, but on any wake-up
+        send_live(&handle, state(8.0, true, 3), Vec::new());
+        step(9.0, true, 3, WakeEvent::WeatherChanged);
+        assert_eq!(reads(), [false, false, false, false, false, false, true]);
+    }
+
+    /// LMU's web API not answering the tyre screen, as outside a session
+    struct NoTyreScreen;
+
+    impl PitService for NoTyreScreen {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            anyhow::bail!("not in this test")
+        }
+
+        fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+
+        fn new_tyres_left(&self, _in_garage: bool) -> anyhow::Result<Option<u32>> {
+            anyhow::bail!("LMU's web API didn't answer (http status: 404)")
+        }
+    }
+
+    #[test]
+    fn a_failed_read_leaves_the_new_tyres_left_unknown() {
+        let mut worker = Worker::new(Some(Arc::new(NoTyreScreen)), config(16), Arc::default());
+        worker.live = Some(live("race", 1.0, false));
+        worker.new_tyres_left = Some(2);
+        worker.read_new_tyres(true, &Inbox::default());
+        assert_eq!(worker.new_tyres_left, None);
+    }
+
+    #[test]
+    fn too_few_new_tyres_for_a_set_leave_only_wets_to_fit() {
+        let mut worker = Worker::new(None, config(16), Arc::default());
+        worker.live = Some(live("race", 1.0, false));
+        let hard = Compound::from_name("Hard");
+        worker.menu_compounds = Some(vec![medium(), hard.clone(), wet()]);
+        worker.new_tyres_left = Some(2);
+        assert_eq!(worker.mountable(), [wet()]);
+        // Unknown or unlimited, or a set's worth left: the menu's, as without a count
+        for left in [None, Some(4), Some(8)] {
+            worker.new_tyres_left = left;
+            assert_eq!(worker.mountable(), [medium(), hard.clone(), wet()]);
+        }
+        // Without the menu, the standings' wets
+        worker.menu_compounds = None;
+        worker.new_tyres_left = Some(0);
+        assert_eq!(worker.mountable(), [wet()]);
+    }
+
+    #[test]
+    fn a_rival_pitting_never_outranks_a_phase_change_or_a_weather_surprise() {
+        let rival = priority(&WakeEvent::RivalPitStateChanged {
+            vehicle_id: AHEAD,
+            pit: RivalPit::Entered,
+        });
+        assert!(priority(&WakeEvent::PhaseChanged) > rival);
+        assert!(priority(&WakeEvent::WeatherSurprise) > rival);
+    }
+
     #[test]
     fn rival_pit_entry_captures_pre_reset_stop_surprise_probability() {
         let handle = spawn(None, config(16));
@@ -1069,6 +1382,56 @@ mod tests {
         // The search goes on after it
         let races = first.races_simulated;
         wait_for(|| (handle.strategy()).filter(|snap| snap.races_simulated > races));
+    }
+
+    #[test]
+    fn a_root_settles_on_a_clear_lead_with_enough_races_clear_of_the_dry_cap() {
+        let snap = |races: usize, lead: Option<LeadDelta>, p_dry: f64| StrategySnapshot {
+            at_s: 0.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: races,
+            moves_evaluated: 2,
+            plans: vec![PlanSummary {
+                r#move: Move::StayOut,
+                rank: 1,
+                expected: Expected {
+                    races,
+                    pos_mean: 3.0,
+                    pos_p10: 2.0,
+                    pos_p90: 4.0,
+                    laps_mean: 40.0,
+                    time_s_mean: 3600.0,
+                    time_s_p10: 3590.0,
+                    time_s_p90: 3610.0,
+                    p_dry,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: lead,
+                held_for: 1,
+                hinges_on: Vec::new(),
+                follows: None,
+            }],
+            rivals: Vec::new(),
+        };
+        let lead = |time_s_mean: f64, time_s_se: f64| LeadDelta {
+            pos_mean: 0.0,
+            pos_se: 0.0,
+            time_s_mean,
+            time_s_se,
+        };
+        let config = SearchConfig::default();
+        let clear = Some(lead(61.5, 2.2));
+        assert!(settled(&snap(SETTLE_RACES, clear, 0.0), &config));
+        // Too few races, however clear
+        assert!(!settled(&snap(SETTLE_RACES - 1, clear, 0.0), &config));
+        // A close call refines on
+        assert!(!settled(&snap(SETTLE_RACES, Some(lead(1.0, 0.8)), 0.0), &config));
+        // No other call to make settles too
+        assert!(settled(&snap(SETTLE_RACES, None, 0.0), &config));
+        // Running dry near the cap could cross the ranking's gate
+        assert!(!settled(&snap(SETTLE_RACES, clear, 0.012), &config));
+        assert!(settled(&snap(SETTLE_RACES, clear, 0.05), &config));
+        assert!(!settled(&snap(0, clear, 0.0), &config));
     }
 
     #[test]

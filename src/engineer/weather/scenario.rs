@@ -4,7 +4,7 @@
 use super::{
     Fitted, Forecast, STEPS, TrackTempFit, WaterParams,
     rain::{next_boundary, next_move, sky_level, stretch},
-    water::{dew_point_c, drying_rate, step_after, water_after},
+    water::{self, dew_point_c, drying_rate, step_after, water_after},
 };
 use rand::RngExt;
 
@@ -26,6 +26,13 @@ pub struct WeatherState {
     /// Wetness step, an index into [`STEPS`]
     pub step: u8,
     pub track_c: f64,
+}
+
+impl WeatherState {
+    /// The track's wetness (0 to 1) at its water within its step (see [`water::wetness`])
+    pub fn wetness(&self, w: &WaterParams) -> f64 {
+        water::wetness(w, self.step, self.water)
+    }
 }
 
 /// One scenario's multipliers on the model's rates, so the search hedges against the model's

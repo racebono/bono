@@ -84,6 +84,19 @@ impl EngineerTopbar {
                         .changed()
                 })
             });
+            // Only the race analyst's stops are prepared
+            let analyst_on = *config.get().race_analyst();
+            config.maybe_update(|raw| {
+                raw.auto_prepare_pit_stops
+                    .edit(*raw.auto_prepare_pit_stops(), |on| {
+                        ui.add_enabled(
+                            analyst_on,
+                            egui::Checkbox::new(on, t!("engineer.auto_prepare_pit_stops")),
+                        )
+                        .on_hover_text(t!("engineer.auto_prepare_pit_stops_hover"))
+                        .changed()
+                    })
+            });
         }
     }
 }

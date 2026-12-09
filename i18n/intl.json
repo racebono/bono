@@ -124,6 +124,16 @@
         "es": "En las carreras de Le Mans Ultimate, el analista de carrera sigue la carrera en segundo plano en Bono Cloud y mantiene al día la estrategia del ingeniero. Usa la asignación de analista de carrera de tu plan",
         "ca": "A les curses de Le Mans Ultimate, l'analista de cursa segueix la cursa en segon pla a Bono Cloud i manté al dia l'estratègia de l'enginyer. Fa servir l'assignació d'analista de cursa del teu pla"
     },
+    "engineer.auto_prepare_pit_stops": {
+        "en": "Prepare pit stops",
+        "es": "Preparar paradas en boxes",
+        "ca": "Preparar parades a boxes"
+    },
+    "engineer.auto_prepare_pit_stops_hover": {
+        "en": "When the race analyst calls a stop, Bono sets its fuel, tyres and repair in the pit menu, and keeps the fuel to the flag up to date each lap. Never while you're in the pit lane, and never a setting you changed yourself before the stop",
+        "es": "Cuando el analista de carrera pide una parada, Bono pone su combustible, neumáticos y reparación en el menú de boxes, y mantiene al día el combustible hasta la bandera en cada vuelta. Nunca mientras estás en el pit lane, ni un ajuste que hayas cambiado tú antes de la parada",
+        "ca": "Quan l'analista de cursa demana una parada, Bono hi posa el combustible, els pneumàtics i la reparació al menú de boxes, i manté al dia el combustible fins a la bandera a cada volta. Mai mentre ets al pit lane, ni un ajust que hagis canviat tu abans de la parada"
+    },
     "spotter": {
         "en": "Spotter",
         "es": "Spotter",
@@ -454,6 +464,16 @@
         "en": "Every update of your car is recorded, and one in this many of each other car's. Fewer keep the recording smaller, more make the spotter's calls and the engineer's answers about other cars more precise",
         "es": "Se graba cada actualización de tu coche, y una de cada tantas de los demás. Menos hacen la grabación más pequeña; más hacen más precisos los avisos del spotter y las respuestas del ingeniero sobre los demás coches",
         "ca": "Es grava cada actualització del teu cotxe, i una de cada tantes de cadascun dels altres. Menys fan la gravació més petita; més fan més precisos els avisos de l'spotter i les respostes de l'enginyer sobre els altres cotxes"
+    },
+    "settings.opponent_wheels": {
+        "en": "Other cars' tyres and brakes",
+        "es": "Neumáticos y frenos de los demás",
+        "ca": "Pneumàtics i frens dels altres"
+    },
+    "settings.opponent_wheels_hover": {
+        "en": "How many times a second the tyres and brakes of other cars are recorded (your car's are in every update). Fewer keep the recording much smaller, more follow their tyre wear and brake temperatures more closely",
+        "es": "Cuántas veces por segundo se graban los neumáticos y frenos de los demás coches (los de tu coche van en cada actualización). Menos hacen la grabación mucho más pequeña; más siguen de más cerca su desgaste de neumáticos y la temperatura de sus frenos",
+        "ca": "Quantes vegades per segon es graven els pneumàtics i frens dels altres cotxes (els del teu cotxe van a cada actualització). Menys fan la gravació molt més petita; més segueixen més de prop el seu desgast de pneumàtics i la temperatura dels frens"
     },
     "volume.master": {
         "en": "Master",

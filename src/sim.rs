@@ -442,6 +442,8 @@ impl fmt::Display for Version {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SimulatorSettings {
     pub opponent_frequency: NonZeroU32,
+    /// How often other cars' tyres and brakes are recorded, in Hz
+    pub opponent_wheel_rate: f64,
     /// Whether the engineer may request pit stops (in LMU, by pressing the pilot's Pit Request key)
     pub pit_requests: bool,
 }

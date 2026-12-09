@@ -8,8 +8,8 @@ use crate::{
     engineer::tool::telemetry_text,
     provider::ToolHandler,
     sim::pit::{
-        Corner, Number, PitChange, PitMenu, PitService, Position, StopOutcome, Timing, check,
-        left_as_set, timing, unmet,
+        Corner, Number, PitChange, PitMenu, PitService, Position, Resolved, StopOutcome, Timing,
+        check, left_as_set, timing, unmet,
     },
 };
 use anyhow::Context as _;
@@ -25,15 +25,18 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// How often a change waiting for the game reads the menu again
 const SETTLE_POLL: Duration = Duration::from_millis(250);
 
-/// The tool, for one conversation. Cheap to clone.
+/// Held for a whole change or stop request, by every [`PitTool`] that shares it: two changes each
+/// writing back the menu they read would undo each other (two presses of a toggling key, too)
+pub type PitLock = Arc<tokio::sync::Mutex<()>>;
+
+/// The tool, for one conversation (or the race analyst's prepared stops). Cheap to clone.
 #[derive(Clone)]
 pub struct PitTool {
     service: Arc<dyn PitService>,
     settle: Duration,
-    /// Held for a whole change or stop request: the calls of one message run at once, and two
-    /// changes each writing back the menu they read would undo each other (two presses of a
-    /// toggling key, too)
-    one_at_a_time: Arc<tokio::sync::Mutex<()>>,
+    /// The calls of one message run at once, and the race analyst may prepare a stop meanwhile:
+    /// one change at a time
+    one_at_a_time: PitLock,
     /// Locked only to note a change or read them, never across a wait
     changes: Arc<Mutex<Changes>>,
 }
@@ -48,6 +51,14 @@ struct Changes {
     /// Each with the turn whose history has it, if that's kept: the one that asked for it, or
     /// was last told it
     made: Vec<(u64, String)>,
+}
+
+/// What [`PitTool::change_with`] wrote: the menu as read back, and what of the change it doesn't
+/// show (see [`unmet`])
+#[derive(Clone, Debug)]
+pub struct Applied {
+    pub menu: PitMenu,
+    pub missing: Vec<String>,
 }
 
 /// What the model asks the tool.
@@ -69,10 +80,15 @@ impl PitTool {
     }
 
     pub fn new(service: Arc<dyn PitService>) -> Self {
+        Self::with_lock(service, PitLock::default())
+    }
+
+    /// The tool, taking turns at the menu with every other tool holding `lock`
+    pub fn with_lock(service: Arc<dyn PitService>, lock: PitLock) -> Self {
         Self {
             service,
             settle: SETTLE,
-            one_at_a_time: Arc::default(),
+            one_at_a_time: lock,
             changes: Arc::default(),
         }
     }
@@ -254,24 +270,7 @@ impl PitTool {
             }
         }
 
-        // Read back until it shows, or the wait ends: a read that fails is only not knowing yet
-        let start = tokio::time::Instant::now();
-        let mut last = None;
-        loop {
-            if let Ok(after) = self.read().await {
-                let missing = unmet(&after, &resolved);
-                let done = missing.is_empty();
-                last = Some((after, missing));
-                if done {
-                    break;
-                }
-            }
-            if start.elapsed() >= self.settle {
-                break;
-            }
-            tokio::time::sleep(SETTLE_POLL).await;
-        }
-        let Some((after, missing)) = last else {
+        let Some((after, missing)) = self.settled(&resolved).await else {
             made();
             return Ok("The change was sent, but the pit menu couldn't be read back to confirm \
                        it: say it's not confirmed."
@@ -305,6 +304,81 @@ impl PitTool {
             }
         }
         Ok(text)
+    }
+
+    /// The menu read back until it shows `resolved`, or the wait ends, with what it doesn't show:
+    /// `None` if it couldn't be read at all (a read that fails is only not knowing yet)
+    async fn settled(&self, resolved: &Resolved) -> Option<(PitMenu, Vec<String>)> {
+        let start = tokio::time::Instant::now();
+        let mut last = None;
+        loop {
+            if let Ok(after) = self.read().await {
+                let missing = unmet(&after, resolved);
+                let done = missing.is_empty();
+                last = Some((after, missing));
+                if done {
+                    break;
+                }
+            }
+            if start.elapsed() >= self.settle {
+                break;
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+        last
+    }
+
+    /// A change for code rather than the model: reads the menu, has `plan` decide on it (what it
+    /// returns, and the change to write, if any), and writes and reads it back as `change` does,
+    /// one at a time with every other change. The plan's result, and what was written: `Err` if
+    /// the menu couldn't be read, the change was refused, or it can't be told what it set.
+    pub async fn change_with<T: Send + 'static>(
+        &self,
+        plan: impl FnOnce(&PitMenu) -> (T, Option<PitChange>) + Send + 'static,
+    ) -> anyhow::Result<(T, Option<Applied>)> {
+        let one = self.one_at_a_time.clone().lock_owned().await;
+        let tool = self.clone();
+        // Runs to the end even if the caller goes away, as `run`'s changes do
+        tokio::spawn(async move {
+            let _one = one;
+            let before = tool.read().await?;
+            let (planned, change) = plan(&before);
+            let Some(change) = change else {
+                return Ok((planned, None));
+            };
+            let resolved = check(&before, &change)?;
+            let service = tool.service.clone();
+            let write = resolved.clone();
+            let written = tokio::task::spawn_blocking(move || service.write(&before, &write))
+                .await
+                .context("the pit menu write stopped")?;
+            // A write that errs may still have changed the menu: the read-back says
+            match (tool.settled(&resolved).await, written) {
+                (Some((menu, missing)), _) => Ok((planned, Some(Applied { menu, missing }))),
+                (None, Err(e)) => Err(e.context("and the pit menu couldn't be read back")),
+                (None, Ok(())) => anyhow::bail!("the pit menu couldn't be read back to confirm it"),
+            }
+        })
+        .await
+        .context("the pit change stopped")?
+    }
+
+    /// Whether code may call `request_stop` (see [`PitService::takes_stop_requests`])
+    pub fn takes_stop_requests(&self) -> bool {
+        self.service.takes_stop_requests()
+    }
+
+    /// A stop request (or cancel) for code rather than the model, one at a time with every change
+    pub async fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
+        let one = self.one_at_a_time.clone().lock_owned().await;
+        let service = self.service.clone();
+        // The lock goes with the key press, which runs to the end even if the caller goes away
+        tokio::task::spawn_blocking(move || {
+            let _one = one;
+            service.request_stop(request)
+        })
+        .await
+        .context("the pit request stopped")?
     }
 
     async fn stop(&self, turn: u64, request: bool) -> anyhow::Result<String> {
@@ -913,6 +987,53 @@ PIT OPTIONS".into();
         tyres.unwrap();
         energy.unwrap();
         assert_eq!(service.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tools_sharing_a_lock_change_one_at_a_time() {
+        // The conversation's change and the race analyst's prepared stop
+        let service = Arc::new(SlowService {
+            menu: Mutex::new(menu()),
+            running: Default::default(),
+            most: Default::default(),
+            writes: Default::default(),
+        });
+        let lock = PitLock::default();
+        let radio = PitTool::with_lock(service.clone(), lock.clone());
+        let analyst = PitTool::with_lock(service.clone(), lock);
+        let asked = radio.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50})));
+        let prepared = analyst.change_with(|menu| {
+            let change = PitChange {
+                energy_leave_pct: Some(60.0),
+                ..PitChange::default()
+            };
+            (menu.energy_leave_pct.as_ref().unwrap().value, Some(change))
+        });
+        let (asked, prepared) = tokio::join!(asked, prepared);
+        asked.unwrap();
+        let (_, applied) = prepared.unwrap();
+        let applied = applied.unwrap();
+        assert!(applied.missing.is_empty());
+        assert_eq!(service.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn change_with_writes_only_what_the_plan_asks() {
+        let service = FakeService::new(menu(), true);
+        let tool = PitTool::new(service.clone());
+        // Nothing to change: the menu as read, no write
+        let (seen, applied) = tool.change_with(|menu| (menu.position, None)).await.unwrap();
+        assert_eq!(seen, Position::OnTrack);
+        assert!(applied.is_none());
+        assert_eq!(*service.writes.lock().unwrap(), 0);
+        // A change the game doesn't take is said missing
+        let refused = PitTool::new(FakeService::new(menu(), false));
+        let change = PitChange {
+            energy_leave_pct: Some(50.0),
+            ..PitChange::default()
+        };
+        let (_, applied) = refused.change_with(move |_| ((), Some(change))).await.unwrap();
+        assert_eq!(applied.unwrap().missing, ["energy"]);
     }
 
     #[tokio::test(start_paused = true)]

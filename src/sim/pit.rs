@@ -637,10 +637,22 @@ pub trait PitService: Send + Sync {
     fn read(&self) -> anyhow::Result<PitMenu>;
     /// Writes `change`, checked against `menu` (the menu as last read)
     fn write(&self, menu: &PitMenu, change: &Resolved) -> anyhow::Result<()>;
+    /// Whether `request_stop` can be called: the game has a pit request, and the pilot lets the
+    /// engineer make it. Cheap: no blocking
+    fn takes_stop_requests(&self) -> bool {
+        false
+    }
     /// `true` requests a stop, `false` cancels one
     fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
         let _ = request;
         bail!("this game has no pit request: the pilot just drives into the pits")
+    }
+    /// The new dry tyres left of the weekend's allocation, which the pit menu may still offer
+    /// past its end; `in_garage` when our car is in its garage stall. `None` when the game
+    /// doesn't limit them or doesn't say. Blocking, like `read`
+    fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
+        let _ = in_garage;
+        Ok(None)
     }
 }
 

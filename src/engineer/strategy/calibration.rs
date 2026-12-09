@@ -20,9 +20,9 @@ use super::{
         Cholesky, KeyedRng, RngPurpose, cholesky_decompose, cholesky_sample_draws, cholesky_solve,
         huber_weight, sigmoid,
     },
-    priors::{ShippedPriors, WetnessPriorCurve},
+    priors::{KNOT_COUNT, KNOTS, ShippedPriors, WetnessPriorCurve},
 };
-use crate::engineer::weather::{STEPS, history::step_of, scenario::normal};
+use crate::engineer::weather::{history::step_of, scenario::normal};
 use rand::RngExt;
 use std::collections::BTreeMap;
 
@@ -102,7 +102,8 @@ pub struct LapRow {
     /// for both
     pub front_compound: Option<Compound>,
     pub rear_compound: Option<Compound>,
-    /// `lap_stats.wetness_avg_pct`
+    /// The lap's average wetness (%): the water model's as the derived thread followed it over the
+    /// lap, which rises within LMU's steps, else `lap_stats.wetness_avg_pct` (LMU's steps)
     pub wetness_avg_pct: Option<f64>,
     /// `race_state.track_c` (`session.track_temperature`) as the lap ends
     pub track_temp_c: Option<f64>,
@@ -1104,8 +1105,10 @@ pub struct FitContext {
 /// Our damage as the derived thread sees it now
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveDamageInput {
-    /// `parts_detached`, or aero, suspension, engine or transmission damage
+    /// Bodywork damage a repair mends: a `car_state.body_damage_*` zone at 1 or more
     pub has_bodywork_damage: bool,
+    /// `car_state.parts_detached`: our damaged laps are too far from our pace to fit
+    pub parts_detached: bool,
     /// The lap it happened on. Later complete laps are damaged laps; this one is only partly
     pub since_lap: i64,
     /// Our clean time in each sector of the lap (`sectors_now.best_s`)
@@ -1155,7 +1158,10 @@ pub enum PaceSource {
     Weekend,
     /// Only Bono Cloud's
     History,
-    /// No laps: the shipped prior
+    /// None at about this wetness, only at others (this weekend's among them when `weekend`):
+    /// carried here by the fitted wetness curve, which between laps follows the shipped one
+    OtherWetness { weekend: bool },
+    /// No laps on it: the shipped prior
     Prior,
 }
 
@@ -1168,6 +1174,8 @@ pub struct CompoundPace {
     pub lap_s: Estimate,
     /// Our own laps on it at this wetness step, other tracks' and builds' counted at their weight
     pub own_laps: f64,
+    /// The same at any wetness
+    pub own_laps_any_wetness: f64,
     pub source: PaceSource,
     /// Laps a fresh set lasts to [`WEAR_FLOOR_PCT`] at this wetness
     pub fresh_laps_to_floor: f64,
@@ -1194,6 +1202,9 @@ pub struct CalibrationSnapshot {
     pub pit_costs: PitCosts,
     /// Our pace isn't from our own laps this weekend
     pub low_confidence: bool,
+    /// The new dry tyres left of the weekend's allocation, as the strategy worker last read them
+    /// (`PitService::new_tyres_left`); `None` when unknown or unlimited
+    pub new_tyres_left: Option<u32>,
 }
 
 /// One draw of every fitted parameter, for one simulated race
@@ -1285,6 +1296,8 @@ struct SeenLap {
     /// In `layout`
     compound: usize,
     step: u8,
+    /// The lap's wetness, 0 to 1
+    wetness: f64,
     weekend: bool,
     ours: bool,
     weight: f64,
@@ -1372,22 +1385,28 @@ impl FittedCalibration {
             .filter(|(_, compound)| !compound.name.is_empty())
             .map(|(c, compound)| {
                 let lap = now(compound);
-                let seen: Vec<&SeenLap> = self
-                    .seen
-                    .iter()
-                    .filter(|s| s.compound == c && s.step == step)
-                    .collect();
-                let source = if seen.iter().any(|s| s.weekend) {
+                let on: Vec<&SeenLap> = self.seen.iter().filter(|s| s.compound == c).collect();
+                let here: Vec<&SeenLap> = on.iter().copied().filter(|s| s.step == step).collect();
+                let source = if here.iter().any(|s| s.weekend) {
                     PaceSource::Weekend
-                } else if seen.is_empty() {
-                    PaceSource::Prior
-                } else {
+                } else if !here.is_empty() {
                     PaceSource::History
+                } else if !on.is_empty() {
+                    PaceSource::OtherWetness {
+                        weekend: on.iter().any(|s| s.weekend),
+                    }
+                } else {
+                    PaceSource::Prior
+                };
+                // An empty sum is -0, which would print as "-0"
+                let ours = |laps: &[&SeenLap]| {
+                    laps.iter().filter(|s| s.ours).map(|s| s.weight).sum::<f64>() + 0.0
                 };
                 CompoundPace {
                     compound: compound.clone(),
                     lap_s: self.over_draws(|p| self.lap_time_with(p, None, &lap)),
-                    own_laps: seen.iter().filter(|s| s.ours).map(|s| s.weight).sum(),
+                    own_laps: ours(&here),
+                    own_laps_any_wetness: ours(&on),
                     source,
                     fresh_laps_to_floor: (100.0 - WEAR_FLOOR_PCT)
                         / self.wear_with(&self.mean, compound, current_wetness),
@@ -1415,6 +1434,8 @@ impl FittedCalibration {
             lap_noise_sd_s: self.lap_noise_sd * self.lap_time_with(&self.mean, None, &now(&ours)),
             pit_costs: self.pit_costs.clone(),
             low_confidence: self.low_confidence,
+            // The worker's to fill: the fit doesn't know
+            new_tyres_left: None,
         }
     }
 
@@ -1442,14 +1463,14 @@ impl FittedCalibration {
 
     fn use_with(&self, p: &ParamDraw, vehicle: Option<i64>, wet: bool, wetness: f64) -> f64 {
         let vehicle = vehicle.or(self.our_vehicle_id);
-        let curve: [f64; 6] =
+        let curve: [f64; KNOT_COUNT] =
             std::array::from_fn(|k| p.fuel.shared[USE_CURVES * usize::from(wet) + k]);
         (p.fuel.level(vehicle) + at(&curve, wetness)).exp() * self.fuel_use_multiplier
     }
 
     fn wear_with(&self, p: &ParamDraw, compound: &Compound, wetness: f64) -> f64 {
         let c = self.layout.index(compound);
-        let curve: [f64; 6] = std::array::from_fn(|k| p.wear[6 * c + k]);
+        let curve: [f64; KNOT_COUNT] = std::array::from_fn(|k| p.wear[KNOT_COUNT * c + k]);
         at(&curve, wetness).exp() * self.tyre_wear_multiplier
     }
 
@@ -1468,14 +1489,15 @@ impl FittedCalibration {
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct FittedLapTerms {
-    /// Log pace offset and log lap time per lap of tyre age at each of `weather::STEPS`: the
-    /// posterior mean, and the spread over the draws
-    pub pace: [Estimate; 6],
-    pub age: [Estimate; 6],
+    /// Log pace offset and log lap time per lap of tyre age at each of [`KNOTS`]: the posterior
+    /// mean, and the spread over the draws
+    pub pace: [Estimate; KNOT_COUNT],
+    pub age: [Estimate; KNOT_COUNT],
     /// Log lap time per litre, or per % of energy
     pub load: Estimate,
-    /// The fitted laps on it at each wetness step, weighed
-    pub laps: [f64; 6],
+    /// The fitted laps on it at each knot, each lap weighed and shared between the knots around
+    /// its wetness
+    pub laps: [f64; KNOT_COUNT],
     /// The passing logistic's intercept and slope, at the mode and over the draws
     pub passing: [Estimate; 2],
 }
@@ -1485,9 +1507,11 @@ impl FittedCalibration {
     pub(crate) fn fitted_lap_terms(&self, compound: &Compound) -> FittedLapTerms {
         let c = self.layout.index(compound);
         let shared = |i: usize| self.over_draws(|p| p.lap.shared[i]);
-        let mut laps = [0.0; 6];
+        let mut laps = [0.0; KNOT_COUNT];
         for seen in self.seen.iter().filter(|s| s.compound == c) {
-            laps[usize::from(seen.step.min(5))] += seen.weight;
+            for (sum, h) in laps.iter_mut().zip(hats(seen.wetness)) {
+                *sum += h * seen.weight;
+            }
         }
         let passing = |i: usize| Estimate {
             mean: self.mean.passing[i],
@@ -1495,7 +1519,11 @@ impl FittedCalibration {
         };
         FittedLapTerms {
             pace: std::array::from_fn(|k| shared(self.layout.pace(c) + k)),
-            age: std::array::from_fn(|k| shared(self.layout.age(c) + k)),
+            age: std::array::from_fn(|k| {
+                let slope =
+                    |p: &ParamDraw| self.layout.age_slope(&p.lap.shared, c, KNOTS[k], false);
+                self.over_draws(slope)
+            }),
             load: shared(self.layout.load()),
             laps,
             passing: [passing(0), passing(1)],
@@ -1580,6 +1608,7 @@ impl LapPool {
             .map(|f| SeenLap {
                 compound: laps.layout.index(f.compound),
                 step: step_of(f.wetness),
+                wetness: f.wetness,
                 weekend: f.source.is_none(),
                 ours: f.row.is_player,
                 weight: f.weight,
@@ -1633,11 +1662,7 @@ impl LapPool {
         full: f64,
         rivals: &[RivalStartingState],
     ) -> Vec<LapFacts<'a>> {
-        let damaged_from = ctx
-            .live_damage
-            .as_ref()
-            .filter(|d| d.has_bodywork_damage)
-            .map(|d| d.since_lap);
+        let live_damage = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage);
         let close = |row: &LapRow| {
             row.gap_ahead_end_s
                 .is_some_and(|g| g.is_finite() && g < TRAFFIC_CLOSE_S)
@@ -1715,8 +1740,12 @@ impl LapPool {
                 let previous = batch
                     .laps
                     .get(&(row.session.clone(), row.vehicle_id, row.lap - 1));
-                let damaged =
-                    current && row.is_player && damaged_from.is_some_and(|l| row.lap >= l);
+                // Ours since the damage. The impact lap is only partly damaged, and a lap with
+                // parts off is too far from our pace to read; the rest are fitted with the damage
+                // offset, so they read our pace whatever their heavy damage
+                let damage =
+                    live_damage.filter(|d| current && row.is_player && row.lap >= d.since_lap);
+                let damaged = damage.is_some_and(|d| row.lap > d.since_lap && !d.parts_detached);
                 facts.push(LapFacts {
                     row,
                     source,
@@ -1733,10 +1762,13 @@ impl LapPool {
                     close: close(row) && previous.is_some_and(close),
                     lapped: row.lapped_by_faster_class == Some(true),
                     ages,
+                    damaged,
                     in_fit: clean_pace(row)
                         && row.lap > 1
-                        && row.heavy_damage != Some(true)
-                        && !damaged,
+                        && match damage {
+                            Some(_) => damaged,
+                            None => row.heavy_damage != Some(true),
+                        },
                 });
             }
         }
@@ -1784,8 +1816,8 @@ impl LapPool {
             }
         }
         let flat = WetnessPriorCurve {
-            mean: [0.0; 6],
-            sd: [USE_CURVE_SD; 6],
+            mean: [0.0; KNOT_COUNT],
+            sd: [USE_CURVE_SD; KNOT_COUNT],
         };
         let mut prior = Gaussian::new(2 * USE_CURVES);
         prior.curve(0, &flat);
@@ -1806,7 +1838,7 @@ impl LapPool {
         level_draws(&ridge, &current, &base, |_| fallback.ln(), COLD_USE_SD, rng)
     }
 
-    /// Our most-worn tyre's log wear per lap at the knots, six per compound of `layout`,
+    /// Our most-worn tyre's log wear per lap at the knots, [`KNOT_COUNT`] per compound of `layout`,
     /// normalised by the tyre-wear multiplier: the posterior mean and [`DRAWS`] draws
     fn fit_wear(
         &self,
@@ -1815,9 +1847,9 @@ impl LapPool {
         priors: &ShippedPriors,
         rng: &mut impl rand::Rng,
     ) -> (Vec<f64>, Vec<Vec<f64>>) {
-        let mut prior = Gaussian::new(6 * layout.n());
+        let mut prior = Gaussian::new(KNOT_COUNT * layout.n());
         for (c, compound) in layout.compounds.iter().enumerate() {
-            prior.curve(6 * c, priors.wear_curve(&ctx.class, compound));
+            prior.curve(KNOT_COUNT * c, priors.wear_curve(&ctx.class, compound));
         }
         let rows: Vec<DesignRow> = self
             .batches()
@@ -1830,7 +1862,7 @@ impl LapPool {
                 Some(DesignRow {
                     y: (wear / multiplier(row.tyre_wear_multiplier)).ln(),
                     weight: similarity(row, ctx),
-                    shared: knot_entries(6 * c, wetness).collect(),
+                    shared: knot_entries(KNOT_COUNT * c, wetness).collect(),
                     group: None,
                 })
             })
@@ -1851,39 +1883,55 @@ impl LapPool {
 }
 
 /// Where each shared lap-time parameter sits in the fit's vector, with `n` compounds and `k` a
-/// knot of `weather::STEPS`:
+/// knot of [`KNOTS`] (seven of them):
 ///
 /// | index         | parameter                                                         |
 /// |---------------|-------------------------------------------------------------------|
-/// | `6c + k`      | compound `c`'s log pace offset at knot `k`                        |
-/// | `6n + 6c + k` | compound `c`'s log lap time per lap of effective tyre age at `k`  |
-/// | `12n + c`     | our own extra tyre-age slope on compound `c`                      |
-/// | `13n`         | load: log lap time per litre, or per % of energy                  |
-/// | `13n + 1`     | close behind a car (fitted, then left out: the simulator blocks)  |
-/// | `13n + 2`     | lapped by a faster class                                          |
-/// | `13n + 3`     | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
-/// | `13n + 4`     | our own extra log pace per unit of wetness                        |
-/// | `13n + 5 + s` | this weekend's session `s`'s log level, shared by every car       |
+/// | `7c + k`      | compound `c`'s log pace offset at knot `k`                        |
+/// | `7n + c`      | compound `c`'s tyre-age scale: on the shipped age-slope curve     |
+/// | `8n + c`      | our own extra tyre-age slope on compound `c`                      |
+/// | `9n`          | load: log lap time per litre, or per % of energy                  |
+/// | `9n + 1`      | close behind a car (fitted, then left out: the simulator blocks)  |
+/// | `9n + 2`      | lapped by a faster class                                          |
+/// | `9n + 3`      | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
+/// | `9n + 4`      | our own extra log pace per unit of wetness                        |
+/// | `9n + 5`      | our bodywork damage's log pace loss (fitted, then left out)       |
+/// | `9n + 6 + s`  | this weekend's session `s`'s log level, shared by every car       |
 ///
 /// The last two compounds are a generic dry slick and generic Wets, standing for any compound
-/// the fit has no laps on. Between knots a curve is linear. Each car's level (its offset for its
-/// weekend plus its deviation in each session) isn't here: those are eliminated before the dense
-/// solve (see [`fit_ridge`]). Our own base pace is our car's offset. Bono Cloud's sessions have
+/// the fit has no laps on. Between knots a curve is linear. A compound's log lap time per lap of
+/// effective tyre age is its scale times its shipped curve (`ages`): one number for every wetness,
+/// set where its laps' tyre ages vary most. A wetness step's laps are mostly of one stint, their
+/// tyre age rising with the session clock, so a slope of the step's own would read anything that
+/// changes with time there (the water rising under a reported step, the whole field slowing) as
+/// the tyres ageing. Each car's level (its offset for its weekend plus its deviation in each
+/// session) isn't here: those are eliminated before the dense solve (see [`fit_ridge`]). Our own base pace is our car's offset. Bono Cloud's sessions have
 /// no shared level: their shifts stay in each car's deviations
 #[derive(Clone, Debug)]
 struct Layout {
     compounds: Vec<Compound>,
     sessions: Vec<SessionId>,
+    /// Each compound's shipped age-slope curve (its means), which its scale multiplies
+    ages: Vec<[f64; KNOT_COUNT]>,
 }
 
 impl Layout {
-    /// `named` with the generic compounds after them
-    fn new(named: Vec<Compound>, sessions: Vec<SessionId>) -> Self {
+    /// `named` with the generic compounds after them, in `class`
+    fn new(
+        named: Vec<Compound>,
+        sessions: Vec<SessionId>,
+        class: &str,
+        priors: &ShippedPriors,
+    ) -> Self {
         let mut compounds = named;
         compounds.extend([generic(false), generic(true)]);
+        let ages = (compounds.iter())
+            .map(|compound| priors.age_slope_curve(class, compound).mean)
+            .collect();
         Self {
             compounds,
             sessions,
+            ages,
         }
     }
 
@@ -1892,19 +1940,26 @@ impl Layout {
     }
 
     fn pace(&self, c: usize) -> usize {
-        6 * c
+        KNOT_COUNT * c
     }
 
     fn age(&self, c: usize) -> usize {
-        6 * self.n() + 6 * c
+        KNOT_COUNT * self.n() + c
     }
 
     fn our_age(&self, c: usize) -> usize {
-        12 * self.n() + c
+        (KNOT_COUNT + 1) * self.n() + c
     }
 
     fn load(&self) -> usize {
-        13 * self.n()
+        (KNOT_COUNT + 2) * self.n()
+    }
+
+    /// Compound `c`'s log lap time per lap of tyre age at a wetness under `beta`, ours with our
+    /// own extra
+    fn age_slope(&self, beta: &[f64], c: usize, wetness: f64, ours: bool) -> f64 {
+        beta[self.age(c)] * at(&self.ages[c], wetness)
+            + if ours { beta[self.our_age(c)] } else { 0.0 }
     }
 
     fn close(&self) -> usize {
@@ -1923,14 +1978,19 @@ impl Layout {
         self.load() + 4
     }
 
+    /// On our laps since our bodywork damage only: the simulator adds the damage residual instead
+    fn damage(&self) -> usize {
+        self.load() + 5
+    }
+
     /// A session of this weekend's level, when it's in the fit
     fn session(&self, session: &SessionId) -> Option<usize> {
         let s = self.sessions.iter().position(|s| s == session)?;
-        Some(self.load() + 5 + s)
+        Some(self.load() + 6 + s)
     }
 
     fn len(&self) -> usize {
-        self.load() + 5 + self.sessions.len()
+        self.load() + 6 + self.sessions.len()
     }
 
     /// A compound's place: the fitted one of its name in any case, else the generic one of its
@@ -1950,7 +2010,7 @@ impl Layout {
         let c = self.index(lap.compound);
         let mut x = Vec::with_capacity(12);
         x.extend(knot_entries(self.pace(c), lap.wetness));
-        x.extend(knot_entries(self.age(c), lap.wetness).map(|(i, h)| (i, h * tyre_age)));
+        x.push((self.age(c), at(&self.ages[c], lap.wetness) * tyre_age));
         if ours {
             x.push((self.our_age(c), tyre_age));
         }
@@ -1978,12 +2038,8 @@ impl Layout {
         let pace: f64 = knot_entries(self.pace(c), lap.wetness)
             .map(|(i, h)| beta[i] * h)
             .sum();
-        let age_slope = knot_entries(self.age(c), lap.wetness)
-            .map(|(i, h)| beta[i] * h)
-            .sum::<f64>()
-            + if ours { beta[self.our_age(c)] } else { 0.0 };
         let mut total = pace
-            + age_slope.max(0.0) * tyre_age
+            + self.age_slope(beta, c, lap.wetness, ours).max(0.0) * tyre_age
             + beta[self.load()].max(0.0) * load
             + beta[self.temp()] * (track_c - TRACK_REF_C);
         if close {
@@ -2016,21 +2072,31 @@ fn knot_wetness(wetness: f64) -> f64 {
     }
 }
 
-/// The weights of `weather::STEPS`' knots at a wetness: linear between the two around it
-fn hats(wetness: f64) -> [f64; 6] {
+/// The weights of [`KNOTS`] at a wetness: linear between the two around it
+pub(super) fn hats(wetness: f64) -> [f64; KNOT_COUNT] {
     let w = knot_wetness(wetness);
-    let i = (0..STEPS.len() - 2)
-        .find(|&i| w <= STEPS[i + 1])
-        .unwrap_or(STEPS.len() - 2);
-    let t = (w - STEPS[i]) / (STEPS[i + 1] - STEPS[i]);
-    let mut h = [0.0; 6];
+    let i = (0..KNOT_COUNT - 2)
+        .find(|&i| w <= KNOTS[i + 1])
+        .unwrap_or(KNOT_COUNT - 2);
+    let t = (w - KNOTS[i]) / (KNOTS[i + 1] - KNOTS[i]);
+    let mut h = [0.0; KNOT_COUNT];
     h[i] = 1.0 - t;
     h[i + 1] = t;
     h
 }
 
+/// The spread of a compound's tyre-age scale: its shipped curve's tightest knot's, relative to
+/// the knot's mean, so no knot's slope is looser than shipped. 1 when no knot's mean is positive
+fn age_scale_sd(curve: &WetnessPriorCurve) -> f64 {
+    let tightest = (curve.mean.iter().zip(&curve.sd))
+        .filter(|(mean, _)| **mean > 0.0)
+        .map(|(mean, sd)| sd / mean)
+        .fold(f64::INFINITY, f64::min);
+    if tightest.is_finite() { tightest } else { 1.0 }
+}
+
 /// A curve over the knots at a wetness
-fn at(curve: &[f64; 6], wetness: f64) -> f64 {
+fn at(curve: &[f64; KNOT_COUNT], wetness: f64) -> f64 {
     hats(wetness).iter().zip(curve).map(|(h, c)| h * c).sum()
 }
 
@@ -2072,6 +2138,11 @@ const SESSION_LEVEL_SD: f64 = 0.02;
 /// Our own deviations from the class, centred on 0. Guesses
 const OUR_WET_SD: f64 = 0.02;
 const OUR_AGE_SD: f64 = 0.0005;
+/// Our bodywork damage's log pace loss, centred on 0 and never negative: weakly informative, so
+/// our damaged laps set it wherever a clean lap of ours sets our level, and otherwise it shares
+/// their slowness with our level in the session. A guess: two spreads (~6%) cover most damage
+/// still driven on, short of [`DAMAGE_MOST_SHARE`]
+const DAMAGE_SD: f64 = 0.03;
 /// Closer than this behind a car at both ends of a lap, it was held up
 const TRAFFIC_CLOSE_S: f64 = 1.0;
 /// Track temperature's reference, °C: its term is 0 here
@@ -2096,7 +2167,7 @@ const DAMAGE_ALPHA: f64 = 0.5;
 const DAMAGE_MOST_SHARE: f64 = 0.1;
 /// Where a use curve starts in the use fit's shared parameters: the dry slicks' at 0, the
 /// Wets' at this
-const USE_CURVES: usize = 6;
+const USE_CURVES: usize = KNOT_COUNT;
 /// The use fit: log noise, the curves' spread around no wetness effect, a car's offset and
 /// session deviation, and a car without readings' spread
 const USE_SIGMA_START: f64 = 0.05;
@@ -2133,8 +2204,11 @@ struct LapFacts<'a> {
     /// Its effective tyre age at the start with each case's chance: one case, or two after a
     /// stop that may have kept the tyres
     ages: Vec<(f64, f64)>,
-    /// In the fit: clean, green, past lap 1, without heavy damage, and not one of our damaged
-    /// laps (those are the damage residual's)
+    /// One of our laps this session completed wholly after our bodywork damage, fitted with the
+    /// damage's offset
+    damaged: bool,
+    /// In the fit: clean, green and past lap 1; a rival's (or ours from before) without heavy
+    /// damage, ours since our damage only when `damaged` and no parts are off
     in_fit: bool,
 }
 
@@ -2227,7 +2301,7 @@ fn fit_laps<'a>(
             sessions.push(fact.row.session.clone());
         }
     }
-    let layout = Layout::new(compounds, sessions);
+    let layout = Layout::new(compounds, sessions, &ctx.class, priors);
     let session_level = |f: &LapFacts| {
         f.source
             .is_none()
@@ -2242,6 +2316,9 @@ fn fit_laps<'a>(
         for &(p, age) in &fact.ages {
             let mut shared = layout.entries(&fact.conditions(age), fact.row.is_player, fact.close);
             shared.extend(session_level(fact).map(|s| (s, 1.0)));
+            if fact.damaged {
+                shared.push((layout.damage(), 1.0));
+            }
             rows.push(DesignRow {
                 y: fact.y,
                 weight: fact.weight * p,
@@ -2266,19 +2343,20 @@ fn fit_laps<'a>(
                 any = true;
             }
         };
-        if ridge.shared[layout.load()] < 0.0 {
-            pin(layout.load());
+        // Nor can damage
+        for i in [layout.load(), layout.damage()] {
+            if ridge.shared[i] < 0.0 {
+                pin(i);
+            }
         }
         for c in 0..layout.n() {
-            for k in 0..6 {
-                let i = layout.age(c) + k;
-                if ridge.shared[i] < 0.0 {
-                    pin(i);
-                }
+            let i = layout.age(c);
+            if ridge.shared[i] < 0.0 {
+                pin(i);
             }
             let oi = layout.our_age(c);
-            if ridge.shared[oi] < 0.0
-                && (0..6).any(|k| ridge.shared[layout.age(c) + k].max(0.0) + ridge.shared[oi] < 0.0)
+            let slope = |k: usize| ridge.shared[i].max(0.0) * layout.ages[c][k];
+            if ridge.shared[oi] < 0.0 && (0..KNOT_COUNT).any(|k| slope(k) + ridge.shared[oi] < 0.0)
             {
                 pin(oi);
             }
@@ -2335,13 +2413,14 @@ fn fit_laps<'a>(
 }
 
 impl Layout {
-    /// The prior: each compound's curves centred on the shipped ones, load on the shipped
-    /// coefficient, the rest on 0
+    /// The prior: each compound's pace curve centred on the shipped one and its tyre-age scale on
+    /// 1, load on the shipped coefficient, the rest on 0
     fn prior(&self, class: &str, uses_energy: bool, priors: &ShippedPriors) -> Gaussian {
         let mut prior = Gaussian::new(self.len());
         for (c, compound) in self.compounds.iter().enumerate() {
             prior.curve(self.pace(c), priors.pace_curve(class, compound));
-            prior.curve(self.age(c), priors.age_slope_curve(class, compound));
+            let age = priors.age_slope_curve(class, compound);
+            prior.single(self.age(c), 1.0, age_scale_sd(age));
             prior.single(self.our_age(c), 0.0, OUR_AGE_SD);
         }
         let load = if uses_energy {
@@ -2354,6 +2433,7 @@ impl Layout {
         prior.single(self.lapped(), 0.0, LAPPED_SD);
         prior.single(self.temp(), 0.0, TEMP_SD);
         prior.single(self.our_wet(), 0.0, OUR_WET_SD);
+        prior.single(self.damage(), 0.0, DAMAGE_SD);
         for session in &self.sessions {
             let s = self.session(session).expect("a laid-out session");
             prior.single(s, 0.0, SESSION_LEVEL_SD);
@@ -2583,16 +2663,16 @@ impl Gaussian {
     fn curve(&mut self, offset: usize, prior: &WetnessPriorCurve) {
         let (n, rho) = (self.n(), KNOT_CORRELATION);
         let scale = 1.0 / (1.0 - rho * rho);
-        for k in 0..6 {
+        for k in 0..KNOT_COUNT {
             let i = offset + k;
             self.mean[i] = prior.mean[k];
-            let inside = if k == 0 || k == 5 {
+            let inside = if k == 0 || k == KNOT_COUNT - 1 {
                 1.0
             } else {
                 1.0 + rho * rho
             };
             self.precision[i * n + i] += scale * inside / prior.sd[k].powi(2);
-            if k < 5 {
+            if k < KNOT_COUNT - 1 {
                 let side = -scale * rho / (prior.sd[k] * prior.sd[k + 1]);
                 self.precision[i * n + i + 1] += side;
                 self.precision[(i + 1) * n + i] += side;
@@ -2988,7 +3068,11 @@ fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTre
         let (true, Some(level)) = (current, level) else {
             continue;
         };
-        let predicted = (level + fact.log_offset(&laps.layout, &laps.mean.shared, false)).exp();
+        let mut log_predicted = level + fact.log_offset(&laps.layout, &laps.mean.shared, false);
+        if fact.damaged {
+            log_predicted += laps.mean.shared[laps.layout.damage()];
+        }
+        let predicted = log_predicted.exp();
         let most = laps.ridge.delta * predicted;
         let r = (fact.y.exp() - predicted).clamp(-most, most);
         recent
@@ -3000,8 +3084,9 @@ fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTre
 }
 
 /// Our bodywork damage's loss per lap, from 0 to [`DAMAGE_MOST_SHARE`] of our clean lap: over the
-/// clean green laps completed since, weighed towards the latest and never trimmed as outliers;
-/// before one completes, the live sectors' loss so far against our clean lap now
+/// clean green laps completed since, against the fit without its damage offset, weighed towards
+/// the latest and never trimmed as outliers; before one completes, the live sectors' loss so far
+/// against our clean lap now
 fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
     let Some(damage) = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage) else {
         return 0.0;
@@ -3962,6 +4047,7 @@ mod tests {
         // Bodywork damage on lap 32, whose first sector of three came in 1.8 s down
         let damage = LiveDamageInput {
             has_bodywork_damage: true,
+            parts_detached: false,
             since_lap: 32,
             clean_sector_s: vec![31.3, 31.4, 31.3],
             current_sector_s: vec![33.1],
@@ -4172,7 +4258,7 @@ mod tests {
         // neighbours it has, and adjacent knots move together
         let priors = ShippedPriors::shipped();
         let medium = Compound::from_name("Medium");
-        let layout = Layout::new(vec![medium.clone()], vec![race()]);
+        let layout = Layout::new(vec![medium.clone()], vec![race()], "LMP2", priors);
         let prior = layout.prior("LMP2", false, priors);
         let factor = factor_spd(&prior.precision, prior.n());
         let mut rng = KeyedRng::new(3, 0, 0, RngPurpose::ParamDraw);
@@ -4186,13 +4272,12 @@ mod tests {
         let generic_wet = layout.index(&generic(true));
         for (offset, curve) in [
             (layout.pace(0), priors.pace_curve("LMP2", &medium)),
-            (layout.age(0), priors.age_slope_curve("LMP2", &medium)),
             (
                 layout.pace(generic_wet),
                 priors.pace_curve("LMP2", &generic(true)),
             ),
         ] {
-            for k in 0..6 {
+            for k in 0..KNOT_COUNT {
                 let sd = cov(offset + k, offset + k).sqrt();
                 assert!(
                     (sd / curve.sd[k] - 1.0).abs() < 0.1,
@@ -4201,11 +4286,21 @@ mod tests {
                 );
                 assert!((mean(offset + k) - curve.mean[k]).abs() < 0.1 * curve.sd[k]);
             }
-            for k in 0..5 {
+            for k in 0..KNOT_COUNT - 1 {
                 let (i, j) = (offset + k, offset + k + 1);
                 let corr = cov(i, j) / (cov(i, i) * cov(j, j)).sqrt();
                 assert!((corr - KNOT_CORRELATION).abs() < 0.05, "{k}: {corr}");
             }
+        }
+        // The tyre-age scale is centred on the shipped curve, its slope on a dry track (the
+        // curve's tightest knot) as spread as shipped and no knot's looser
+        let curve = priors.age_slope_curve("LMP2", &medium);
+        let i = layout.age(0);
+        assert!((mean(i) - 1.0).abs() < 0.1 * age_scale_sd(curve));
+        let sd = cov(i, i).sqrt();
+        assert!((sd * curve.mean[0] / curve.sd[0] - 1.0).abs() < 0.1, "{sd}");
+        for k in 0..KNOT_COUNT {
+            assert!(age_scale_sd(curve) * curve.mean[k] <= curve.sd[k] + 1e-12, "knot {k}");
         }
     }
 
@@ -4223,6 +4318,7 @@ mod tests {
         let damaged = |current_sector_s: Vec<f64>, impact_into_lap_s: Option<f64>| FitContext {
             live_damage: Some(LiveDamageInput {
                 has_bodywork_damage: true,
+                parts_detached: false,
                 since_lap: 32,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
                 current_sector_s,
@@ -4479,5 +4575,214 @@ mod tests {
                 cal.lap_time_s(d, 0, &light),
             );
         }
+    }
+
+    /// Bodywork damage on lap `since_lap`, no sector of the lap in progress read yet
+    fn bodywork(since_lap: i64, parts_detached: bool) -> FitContext {
+        FitContext {
+            live_damage: Some(LiveDamageInput {
+                has_bodywork_damage: true,
+                parts_detached,
+                since_lap,
+                clean_sector_s: vec![31.3, 31.4, 31.3],
+                current_sector_s: Vec::new(),
+                impact_into_lap_s: None,
+            }),
+            ..fit_ctx()
+        }
+    }
+
+    #[test]
+    fn lap_one_damage_keeps_our_race_laps_reading_our_pace_and_the_wetness() {
+        // Two slow qualifying laps at 98.86 s; minor damage on lap 1 of the race (a zone at 2,
+        // so heavy), then steady laps: dry at 93.8 to 94.0 s, then 1.5 s slower at 5% wetness
+        let qualifying = SessionId {
+            session_type: "qualifying".into(),
+            number: 1,
+        };
+        let mut pool = LapPool::new();
+        for l in 2..=3 {
+            pool.push_lap(LapRow {
+                session: qualifying.clone(),
+                is_player: true,
+                time_s: Some(98.86),
+                ..lap(1, l)
+            });
+        }
+        for l in 1..=14 {
+            let (time, wetness) = match l {
+                1 => (105.0, 0.0),
+                2..=8 => (if l % 2 == 0 { 93.8 } else { 94.0 }, 0.0),
+                _ => (if l % 2 == 0 { 95.3 } else { 95.5 }, 5.0),
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                wetness_avg_pct: Some(wetness),
+                heavy_damage: Some(true),
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &bodywork(1, false));
+        let medium = Compound::from_name("Medium");
+        let dry = mean_lap(&cal, 1, &cond(&medium, 0.0, 4.0, 37.5));
+        assert!((dry - 93.9).abs() < 0.5, "dry {dry}");
+        let damp = mean_lap(&cal, 1, &cond(&medium, 0.05, 10.0, 37.5));
+        assert!((damp - 95.4).abs() < 0.6, "damp {damp}");
+        // Faster than qualifying: nothing says the damage costs pace
+        assert!(cal.damage_residual_s < 0.5, "{}", cal.damage_residual_s);
+        assert!(!cal.low_confidence);
+        let snap = cal.snapshot(0.05, 60.0);
+        let pace = snap.pace.iter().find(|p| p.compound == medium).unwrap();
+        assert_eq!(pace.source, PaceSource::Weekend);
+        assert!(pace.own_laps >= 5.0, "{}", pace.own_laps);
+    }
+
+    #[test]
+    fn damage_after_clean_race_laps_separates_from_our_clean_pace() {
+        // Clean laps alternate 93.9 and 94.1 s; heavy damage on lap 21, then laps 3.1 s down
+        let mut pool = LapPool::new();
+        for l in 2..=30 {
+            let time = match l {
+                ..=20 => 94.0 + if l % 2 == 0 { -0.1 } else { 0.1 },
+                21 => 99.0,
+                _ => 97.1 + if l % 2 == 0 { -0.1 } else { 0.1 },
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                heavy_damage: Some(l >= 21),
+                ..lap(1, l)
+            });
+        }
+        let medium = Compound::from_name("Medium");
+        let clean = |cal: &FittedCalibration| mean_lap(cal, 1, &cond(&medium, 0.0, 15.0, 37.5));
+        let ours = |cal: &FittedCalibration| {
+            let snap = cal.snapshot(0.0, 60.0);
+            snap.pace.iter().find(|p| p.compound == medium).unwrap().own_laps
+        };
+        // The damaged laps are fitted, with their own offset
+        let cal = fit(&pool, &bodywork(21, false));
+        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
+        assert!(
+            (cal.damage_residual_s - 3.1).abs() < 0.4,
+            "{}",
+            cal.damage_residual_s
+        );
+        let recent = cal.recent_residual_s(1).unwrap();
+        assert!(recent.abs() < 0.5, "recent {recent}");
+        assert!((ours(&cal) - 28.0).abs() < 0.5, "{}", ours(&cal));
+
+        // With parts off they're left out, and still read as the damage's loss
+        let cal = fit(&pool, &bodywork(21, true));
+        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
+        assert!(
+            (cal.damage_residual_s - 3.1).abs() < 0.4,
+            "{}",
+            cal.damage_residual_s
+        );
+        assert!((ours(&cal) - 19.0).abs() < 0.5, "{}", ours(&cal));
+    }
+
+    #[test]
+    fn water_rising_within_a_step_is_not_read_as_tyre_age() {
+        // 24 cars on one set of Mediums: dry laps, then six laps at a constant reported 5% while
+        // the water rises under it, every car slowing lap by lap (ours by 8 s, the rivals' by 6
+        // s). Only the tyre age changes on those laps; the pace of a fresh set is not faster for it
+        let mut pool = LapPool::new();
+        for v in 1..=24 {
+            let ours = v == 1;
+            for l in 2..=19 {
+                let dry =
+                    93.5 + 0.05 * v as f64 + 0.06 * l as f64 + if l % 2 == 0 { 0.1 } else { -0.1 };
+                let (slowing, wetness) = match l {
+                    ..=13 => (0.0, 0.0),
+                    _ => ((l - 13) as f64 * if ours { 1.4 } else { 1.0 }, 5.0),
+                };
+                pool.push_lap(LapRow {
+                    is_player: ours,
+                    time_s: Some(dry + slowing),
+                    wetness_avg_pct: Some(wetness),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let cal = fit(&pool, &fit_ctx());
+        let medium = Compound::from_name("Medium");
+        let fresh = |wetness: f64| {
+            let snap = cal.snapshot(wetness, 60.0);
+            snap.pace.iter().find(|p| p.compound == medium).unwrap().lap_s.mean
+        };
+        let (dry, damp) = (fresh(0.0), fresh(0.05));
+        assert!((dry - 93.6).abs() < 0.8, "dry {dry}");
+        assert!(damp > dry - 0.3, "fresh at 5% {damp}, dry {dry}");
+        let age = cal.fitted_lap_terms(&medium).age;
+        assert!(age[1].mean < age[0].mean + 0.0005, "{age:?}");
+    }
+
+    #[test]
+    fn mildly_damp_slick_laps_leave_the_12_5_percent_knot_on_the_cliff() {
+        // 24 cars on Mediums: dry laps, then six laps from 5% to 9% wet losing 1% to 3%
+        let mut pool = LapPool::new();
+        let push = |pool: &mut LapPool, l: i64, wetness: f64, loss: f64| {
+            for v in 1..=24 {
+                let jitter = if l % 2 == 0 { 0.1 } else { -0.1 };
+                pool.push_lap(LapRow {
+                    is_player: v == 1,
+                    time_s: Some((94.0 + 0.05 * v as f64 + jitter) * (1.0 + loss)),
+                    wetness_avg_pct: Some(wetness),
+                    ..lap(v, l)
+                });
+            }
+        };
+        for l in 2..=13 {
+            push(&mut pool, l, 0.0, 0.0);
+        }
+        for l in 14..=19 {
+            let t = (l - 14) as f64 / 5.0;
+            push(&mut pool, l, 5.0 + 4.0 * t, 0.01 + 0.02 * t);
+        }
+        let medium = Compound::from_name("Medium");
+        let knots = |pool: &LapPool| fit(pool, &fit_ctx()).fitted_lap_terms(&medium).pace;
+        let damp = knots(&pool);
+        assert!(damp[1].mean < 0.025 && damp[2].mean < 0.045, "{damp:?}");
+        assert!(damp[3].mean > 0.1, "12.5% knot {}", damp[3].mean);
+
+        // Then the cliff: from 3% lost at 9% wet to 15% (log 0.14) at 12.5%
+        for (l, wetness) in [(20, 10.0), (21, 11.0), (22, 12.0), (23, 12.5)] {
+            let loss = 0.03 + (wetness - 9.0) / 3.5 * 0.12;
+            push(&mut pool, l, wetness, loss);
+        }
+        let cliff = knots(&pool);
+        assert!((cliff[2].mean - 0.03).abs() < 0.015, "9% knot {}", cliff[2].mean);
+        assert!((cliff[3].mean - 0.14).abs() < 0.02, "12.5% knot {}", cliff[3].mean);
+    }
+
+    #[test]
+    fn a_new_wetness_step_reads_our_laps_at_other_wetness_not_the_prior() {
+        // Dry Medium laps only, then the track steps to 5% and 12.5%
+        let mut pool = LapPool::new();
+        for l in 2..=20 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &fit_ctx());
+        let (medium, wet) = (Compound::from_name("Medium"), Compound::from_name("Wet"));
+        for wetness in [0.05, 0.125] {
+            let snap = cal.snapshot(wetness, 60.0);
+            let pace = |c: &Compound| snap.pace.iter().find(|p| p.compound == *c).unwrap();
+            let medium = pace(&medium);
+            assert_eq!(medium.source, PaceSource::OtherWetness { weekend: true });
+            assert!(medium.own_laps == 0.0 && medium.own_laps.is_sign_positive());
+            assert_eq!(format!("{:.0}", medium.own_laps), "0");
+            assert!((medium.own_laps_any_wetness - 19.0).abs() < 0.5);
+            let wet = pace(&wet);
+            assert_eq!(wet.source, PaceSource::Prior);
+            assert!(wet.own_laps_any_wetness.is_sign_positive());
+        }
+        let snap = cal.snapshot(0.0, 60.0);
+        assert_eq!(snap.pace[0].source, PaceSource::Weekend);
     }
 }

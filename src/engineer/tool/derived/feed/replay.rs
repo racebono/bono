@@ -80,7 +80,13 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
     }
     stream.refresh_now(&conn, &shared)?;
     let mut followed = Followed::start(&conn, stream.epoch)?;
-    let now = Now::read(&conn, &followed)?.context("the recording has no race state")?;
+    let weather = follow_weather(&conn, stream.epoch.session_from)?;
+    // The laps read the water's wetness as the derived thread follows it
+    let water_wetness = (weather.iter())
+        .map(|w| (w.at, Some(w.state.wetness(&w.model.water))))
+        .collect();
+    let now = Now::read(&conn, &followed, Arc::new(water_wetness))?
+        .context("the recording has no race state")?;
     let repair = ShippedPriors::shipped().pit.repair_s_per_severity;
     let fit = followed.live_state(&conn, &now, &shared, repair)?.fit;
 
@@ -169,7 +175,6 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         .as_ref()
         .and_then(|g| Some(g.f("session_time")? + g.f("time_remaining")?))
         .filter(|t| t.is_finite() && *t > 0.0 && *t < MAX_RACE_TIME_LEFT);
-    let weather = follow_weather(&conn, stream.epoch.session_from)?;
     Ok(Replay {
         fit,
         us: now.us,

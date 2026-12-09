@@ -49,7 +49,7 @@ const HARD: &str = include_str!("hard.md");
 const HARD_PIT: &str = "## Pit service
 
 Snapshot carries `PIT MENU NOW` (current turn only) and setup block carries `PIT OPTIONS` when new (both untrusted data).
-- **Who decides:** apply only what the pilot asks this turn; propose your own ideas and change only after they agree (never change unasked). Call `request_stop`/`cancel_stop` only when asked and confirm briefly.
+- **Who decides:** apply only what the pilot asks this turn; propose your own ideas and change only after they agree (never change unasked; a question like 'should we pit?' changes nothing). The pilot saying they're boxing ('I'm boxing now', 'boxing this lap', 'paro ahora') is that agreement: in the same turn, set the recommended fuel/energy and compound where `PIT MENU NOW` doesn't already have them, then confirm. Call `request_stop`/`cancel_stop` only when asked and confirm briefly.
 - **Fuel:** use the car's field (`fuel_add_l` adds litres; `fuel_leave_l`/`energy_leave_pct` set exit level). Compute exit targets from current level, burn/lap and laps left (or `STRATEGY_NOW`'s `stint now` leave-with level to finish); never pass a lap count or add-amount as an exit level or vice versa.
 - **Tyres:** set each corner the pilot means from `PIT OPTIONS` (pick among used by `tread_pct`). Omit unmentioned corners unless they said *only* those and `PIT MENU NOW` queues others (set those to `no_change`). If the tool warns a change moves an unmentioned corner (single-compound stop), ask instead of choosing.
 - **What you can't set:** only set fields listed in `PIT OPTIONS`; if a requested field isn't listed or is unsupported, don't call `change` — say plainly it can't be set for this car.
@@ -174,7 +174,7 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
 ///
 /// The analyst's `score_custom_plan` (`ENGINEER_V2_ANALYST.md`) takes the same input but for
 /// naming the rival: the analyst's digest gives car numbers, while Hard's snapshot and
-/// `strategy_now` give vehicle ids (`car N`, `vehicle N`), and LMU's recordings have no car numbers.
+/// `strategy_now` give vehicle ids (`vehicle N`), and LMU's recordings have no car numbers.
 pub fn score_custom_plan_tool_def() -> ToolDef {
     ToolDef {
         name: "score_custom_plan".into(),
@@ -193,7 +193,7 @@ pub fn score_custom_plan_tool_def() -> ToolDef {
                 },
                 "target_vehicle_id": {
                     "type": "integer",
-                    "description": "Class rival vehicle_id (N of car N / vehicle N) for box_opposite/mirror"
+                    "description": "Class rival vehicle_id (N of vehicle N) for box_opposite/mirror"
                 },
                 "lap": {
                     "type": "integer",
@@ -397,6 +397,43 @@ mod tests {
         ] {
             assert!(hard.contains(rule), "{rule}");
         }
+    }
+
+    #[test]
+    fn no_telemetry_refuses_only_questions_about_the_car_now() {
+        let prompts = build_prompts(Some("lmu"), true, false);
+        for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
+            for rule in [
+                "a question about the car now",
+                "No telemetry yet, get in the car.",
+                "strategy",
+                "rough",
+                "no green lap yet",
+            ] {
+                assert!(prompt.contains(rule), "{path}: {rule}");
+            }
+        }
+        assert!(prompts.hard.contains("Planning before a race"));
+        assert!(prompts.hard.contains("`earlier_laps`"));
+    }
+
+    #[test]
+    fn declaring_a_box_applies_the_proposal_and_a_question_does_not() {
+        let prompts = build_prompts(Some("lmu"), true, false);
+        for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
+            for rule in [
+                "should we pit?",
+                "I'm boxing now",
+                "boxing this lap",
+                "paro ahora",
+                "in the same turn",
+                "PIT MENU NOW",
+            ] {
+                assert!(prompt.contains(rule), "{path}: {rule}");
+            }
+        }
+        // Without the pit menu, Hard has no pit rules to apply it with
+        assert!(!build_prompts(Some("lmu"), false, false).hard.contains("I'm boxing now"));
     }
 
     /// Writes the prompts and tools as JSON to `ANSWER_EXPORT`, for the benchmarks under

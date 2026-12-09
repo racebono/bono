@@ -697,6 +697,15 @@ fn output_schema(provider: Provider) -> Value {
             "deadline": text,
             "invalidate_when": texts,
         }))),
+        // As `bono-web` asks for it (`brief::PitSetup`)
+        "pit_setup": nullable(object(json!({
+            "fuel_mode": {"type": "string", "enum": ["to_finish", "full", "exact", "keep"]},
+            "fuel_leave_l": nullable(json!({"type": "number"})),
+            "energy_leave_pct": nullable(json!({"type": "number"})),
+            "tyres": nullable(text.clone()),
+            "repair": nullable(text.clone()),
+            "for_this_lap": {"type": "boolean"},
+        }))),
     }))
 }
 
@@ -1025,6 +1034,7 @@ fn snapshot(brief: Brief, lap: u32, trigger: &str) -> BriefSnapshot {
             wetness_step: 0,
             rain_level: 0,
         },
+        box_this_lap: false,
         brief,
     }
 }
@@ -1220,6 +1230,8 @@ async fn run_case(
             spotter_calls: wake.spotter_calls.clone(),
             last_proactive_call: last_call.clone().or(seeded_call.clone()),
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
+            pit_entry_in_s: None,
+            pit_prep_failed: Vec::new(),
         };
         let digest = build_digest(race, &context, DEFAULT_MAX_RIVALS);
         // What grounds the brief's numbers: the digest without what an earlier wake's model wrote
@@ -1251,6 +1263,7 @@ async fn run_case(
             scorer: tools.clone(),
             sql: tools.clone(),
             mirror: tools.clone(),
+            pit: None,
         });
         let wake_id = format!("bench-{}-{index}-{repeat}", case.id);
         let start = Instant::now();
@@ -1561,6 +1574,8 @@ fn print_digests(case: &Case, prepared: &[PreparedWake]) {
                 text: c.text.clone(),
             }),
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
+            pit_entry_in_s: None,
+            pit_prep_failed: Vec::new(),
         };
         println!(
             "===== {} wake {index} ({})\n{}",
@@ -1575,7 +1590,7 @@ mod tests {
     use super::*;
     use crate::engineer::proactive::{CallDeadline, CallPriority};
     use crate::engineer::analyst::{
-        brief::{Posture, ProactiveCallCandidate},
+        brief::{PitFuelMode, PitSetup, Posture, ProactiveCallCandidate},
         client::AnalystToolResult,
         plan::PlanMove,
         prompt::analyst_tool_schemas,
@@ -1783,7 +1798,16 @@ mod tests {
         let schema = output_schema(Provider::OpenAi);
         let (want, have) = keys(&schema, &value);
         assert_eq!(want, have);
-        for field in ["brief", "proactive_call"] {
+        output.pit_setup = Some(PitSetup {
+            fuel_mode: PitFuelMode::ToFinish,
+            fuel_leave_l: None,
+            energy_leave_pct: None,
+            tyres: Some("Wet".into()),
+            repair: None,
+            for_this_lap: true,
+        });
+        let value = serde_json::to_value(&output).unwrap();
+        for field in ["brief", "proactive_call", "pit_setup"] {
             let (want, have) = keys(&schema["properties"][field], &value[field]);
             assert_eq!(want, have, "{field}");
         }

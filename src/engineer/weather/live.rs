@@ -365,6 +365,17 @@ impl LiveWeather {
         })
     }
 
+    /// The track's wetness now (0 to 1) by the water within LMU's step (see
+    /// [`water::wetness`](super::water::wetness)); none until the water is followed
+    pub fn wetness(&self) -> Option<f64> {
+        let tracker = self.tracker.as_ref()?;
+        Some(super::water::wetness(
+            &self.model.water,
+            tracker.step,
+            tracker.water,
+        ))
+    }
+
     /// What's published; none until the water is followed
     pub fn now(&self) -> Option<WeatherNow> {
         let state = self.state()?;

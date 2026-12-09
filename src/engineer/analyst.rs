@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod bench;
+pub mod autopit;
 pub mod brief;
 pub mod client;
 pub mod digest;

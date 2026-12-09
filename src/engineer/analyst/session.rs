@@ -7,6 +7,7 @@
 //! only starts tasks and copies what's already in memory (the progress snapshot, the live weather,
 //! the strategy engine's latest plans).
 
+pub use super::worker::AnalystEvent;
 use super::{
     client::BonoCloudAnalystClient,
     digest::{DigestInput, SpotterNote},
@@ -17,15 +18,19 @@ use super::{
         RemarkSender, StrategyScorer, WorkerDeps, spawn_analyst_worker,
     },
 };
-pub use super::worker::AnalystEvent;
 use crate::{
     account::{Account, Status},
     config::ArrayStr,
     engineer::{
-        game_session, pit,
+        game_session,
+        pit::{self, PitLock, PitTool},
         proactive::CallOutcome,
-        strategy::{Move, search::StrategySnapshot},
-        tool::{BriefRow, Engineer as EngineerTool, Progress, custom_plan_text},
+        scheduler::TrackNow,
+        strategy::{
+            Move,
+            search::{SearchConfig, StrategySnapshot},
+        },
+        tool::{BriefRow, Engineer as EngineerTool, Progress, ToFinish, custom_plan_text},
         weather::{scenario::WeatherState, surprise::Surprise},
     },
     provider::bono_cloud::{self, Lease},
@@ -103,6 +108,10 @@ pub struct Race<'a> {
     pub progress: Option<&'a Progress>,
     /// The game's pit menu, in games the engineer can read it in
     pub pit: Option<Arc<dyn PitService>>,
+    /// Taken by every change to the pit menu, the conversation's too: one at a time
+    pub pit_lock: PitLock,
+    /// The setting (`auto_prepare_pit_stops`): the analyst's stops are prepared in the pit menu
+    pub auto_prepare: bool,
     /// The signed-in account's lease, which the conversation shares: the engineer ends it
     pub lease: Option<&'a Lease>,
     /// The language the pilot speaks
@@ -154,7 +163,8 @@ impl RaceAnalyst {
             && let Some((key, tool)) = wanted
             && let Some(lease) = race.lease
         {
-            self.running = Some(Running::start(key, tool, race.pit, lease, race.lang));
+            let pit = (race.pit).map(|service| (service, race.pit_lock.clone()));
+            self.running = Some(Running::start(key, tool, pit, lease, race.lang));
         }
         let Some(running) = &mut self.running else {
             return Vec::new();
@@ -163,15 +173,23 @@ impl RaceAnalyst {
         // Not until the weather's known: a brief's baseline would read it as dry
         if let Some(progress) = race.progress.filter(|p| running.ticked != Some(p.seq))
             && let Some(weather) = running.deps.tool().weather()
-            && let Some(tick) = next_tick(
+            && let Some(mut tick) = next_tick(
                 (&mut running.ticked, &mut running.stops_told),
                 progress,
                 &weather.state,
                 weather.surprise.as_ref(),
                 running.deps.tool().strategy(),
                 running.key.1,
+                &lock(&running.deps.nearby).clone(),
             )
         {
+            let lap_s = progress.last_lap.as_ref().and_then(|lap| lap.time_s);
+            let track = running.deps.tool().track_now();
+            tick.time_to_pit_entry_s = time_to_pit_entry_s(track.as_ref(), running.key.1, lap_s);
+            tick.race.in_pit_lane = (track.as_ref())
+                .is_some_and(|track| track.epoch == running.key.1 && track.in_pit_lane);
+            tick.pilot_lang = race.lang.to_string();
+            tick.auto_prepare_pit_stops = race.auto_prepare;
             running.handle.push_state(tick);
         }
         std::iter::from_fn(|| running.events.try_recv().ok()).collect()
@@ -318,19 +336,22 @@ impl Running {
         self.handle.shutdown();
     }
 
+    /// `pit`: the game's pit menu, and the lock its changes take turns with
     fn start(
         key: (String, i64),
         tool: &EngineerTool,
-        pit: Option<Arc<dyn PitService>>,
+        pit: Option<(Arc<dyn PitService>, PitLock)>,
         lease: &Lease,
         lang: ArrayStr<2>,
     ) -> Self {
         log::info!("The race analyst starts for this race");
         let (released_tx, released) = oneshot::channel();
+        let pit_tool = (pit.clone()).map(|(service, lock)| PitTool::with_lock(service, lock));
         let deps = Arc::new(ToolDeps {
             tool: Some(tool.clone()),
-            pit,
+            pit: pit.map(|(service, _)| service),
             lang: Mutex::new(lang),
+            nearby: Mutex::default(),
             released: Some(released_tx),
         });
         let (call_tx, events) = mpsc::unbounded_channel();
@@ -341,6 +362,7 @@ impl Running {
                 scorer: deps.clone(),
                 sql: deps.clone(),
                 mirror: deps.clone(),
+                pit: pit_tool,
             },
             call_tx,
         );
@@ -385,13 +407,32 @@ fn next_tick(
     surprise: Option<&Surprise>,
     strategy: Option<StrategySnapshot>,
     epoch: i64,
+    nearby: &BTreeSet<i64>,
 ) -> Option<AnalystTick> {
     if *ticked == Some(progress.seq) {
         return None;
     }
     *ticked = Some(progress.seq);
     let race = progress.race.as_ref()?;
-    let top = strategy.as_ref().and_then(|strategy| strategy.plans.first());
+    let top = strategy
+        .as_ref()
+        .and_then(|strategy| strategy.plans.first());
+    let (mut rival_stop_chances, mut nearby_stop_chances) = (Vec::new(), Vec::new());
+    for rival in strategy.iter().flat_map(|strategy| &strategy.rivals) {
+        match rival.last_actual_stop_prob {
+            // Held from the stop's start to its end: told once
+            Some(p) if stops_told.insert(rival.vehicle_id) => {
+                rival_stop_chances.push(p);
+                if nearby.contains(&rival.vehicle_id) {
+                    nearby_stop_chances.push(p);
+                }
+            }
+            Some(_) => {}
+            None => {
+                stops_told.remove(&rival.vehicle_id);
+            }
+        }
+    }
     Some(AnalystTick {
         race: GateInput {
             is_race: progress.session_type.as_deref() == Some("race"),
@@ -424,28 +465,36 @@ fn next_tick(
             weather_forecast_surprising: false,
             weather_plan_surprising: false,
             unexpected_rival_stop: None,
+            nearby_rival_stop: None,
             wetness_step: weather.step,
             rain_level: weather.level,
+            // The worker's to set, from the plans and the brief they cover
+            strategy_pressure: false,
             pilot_remark: None,
+            pit_prep_failed: false,
+            // The caller's to set, from the track now
+            in_pit_lane: false,
         },
         weather_surprise: surprise.cloned(),
-        rival_stop_chances: strategy.as_ref().map_or_else(Vec::new, |strategy| {
-            let mut chances = Vec::new();
-            for rival in &strategy.rivals {
-                match rival.last_actual_stop_prob {
-                    // Held from the stop's start to its end: told once
-                    Some(p) if stops_told.insert(rival.vehicle_id) => chances.push(p),
-                    Some(_) => {}
-                    None => {
-                        stops_told.remove(&rival.vehicle_id);
-                    }
-                }
-            }
-            chances
-        }),
+        rival_stop_chances,
+        nearby_stop_chances,
         strategy,
         epoch,
+        // The caller's to set, from the track now, the pilot's language and the setting
+        time_to_pit_entry_s: None,
+        pilot_lang: String::new(),
+        auto_prepare_pit_stops: false,
     })
+}
+
+/// Driven seconds from our car to pit entry this lap, at the average pace of a lap of `lap_s` (our
+/// last lap's time): an estimate, as pace varies round the lap. None once past pit entry, in the
+/// pit lane, or without the track now in race session `epoch`, its pit entry or a lap time.
+fn time_to_pit_entry_s(track: Option<&TrackNow>, epoch: i64, lap_s: Option<f64>) -> Option<f64> {
+    let track = track.filter(|track| track.epoch == epoch && !track.in_pit_lane)?;
+    let lap_s = lap_s.filter(|s| s.is_finite() && *s > 0.0)?;
+    let left_m = track.pit_entry_m? - track.lap_distance_m;
+    (track.track_length_m > 0.0 && left_m > 0.0).then(|| left_m / track.track_length_m * lap_s)
 }
 
 /// What the worker reads and writes through the recording's tool
@@ -455,6 +504,9 @@ struct ToolDeps {
     pit: Option<Arc<dyn PitService>>,
     /// The language the pilot speaks now
     lang: Mutex<ArrayStr<2>>,
+    /// The class rivals near us as the last digest read them (see `nearby_rivals`): at most as old
+    /// as the last wake, so recent whenever a rival's stop is being held back after one
+    nearby: Mutex<BTreeSet<i64>>,
     /// Told once the tool is dropped, for the app to wait on as it quits
     released: Option<oneshot::Sender<()>>,
 }
@@ -499,9 +551,28 @@ impl DigestSource for ToolDeps {
                 None => "not available in this game".into(),
             };
             let lang = lock(&self.lang).to_string();
-            read_digest_input(self.tool(), lang, pit_menu_and_tyres_text).await
+            let input = read_digest_input(self.tool(), lang, pit_menu_and_tyres_text).await?;
+            *lock(&self.nearby) = nearby_rivals(&input);
+            Ok(input)
         })
     }
+
+    fn to_finish(&self) -> BoxFuture<'_, anyhow::Result<ToFinish>> {
+        Box::pin(async move { Ok(self.tool().analyst_race().await?.to_finish) })
+    }
+}
+
+/// The class rivals near us: next to us in the class, or within the gap the strategy engine
+/// reacts to a stop at
+fn nearby_rivals(input: &DigestInput) -> BTreeSet<i64> {
+    let reaction_gap_s = SearchConfig::default().reaction_gap_s;
+    (input.rivals.iter())
+        .filter(|rival| {
+            rival.class_pos.abs_diff(input.our_class_pos) == 1
+                || rival.gap_to_us_s.abs() <= reaction_gap_s
+        })
+        .filter_map(|rival| rival.vehicle_id)
+        .collect()
 }
 
 /// The digest's race as `tool` reads it now, in the pilot's `lang`, with the pit menu's text
@@ -547,6 +618,10 @@ impl StrategyScorer for ToolDeps {
     fn score_custom_plan(&self, plan: CustomPlan) -> BoxFuture<'_, anyhow::Result<String>> {
         Box::pin(score_with_engine(self.tool(), plan))
     }
+
+    fn pit_menu_changed(&self) {
+        self.tool().pit_menu_changed();
+    }
 }
 
 /// Scores `plan` with the strategy engine `tool` runs (also the benchmark's, on its recordings).
@@ -567,9 +642,8 @@ pub(super) async fn score_with_engine(
                 .and_then(|rival| rival.vehicle_id)
         })
         .map_err(anyhow::Error::msg)?;
-    let result = (tool.score_custom_plan(plan).await).context(
-        "the strategy engine didn't score it: no race search yet, or no answer in time",
-    )?;
+    let result = (tool.score_custom_plan(plan).await)
+        .context("the strategy engine didn't score it: no race search yet, or no answer in time")?;
     Ok(custom_plan_text(&result))
 }
 
@@ -583,7 +657,7 @@ mod tests {
     use crate::{
         arrstr,
         engineer::{
-            analyst::digest::PilotRemark,
+            analyst::digest::{PilotRemark, RivalDigestLine},
             strategy::{
                 Compound, FuelTarget, PitServiceChoice, WakeEvent,
                 search::{Expected, PlanSummary, RivalStopSummary, StopForecast},
@@ -645,6 +719,8 @@ mod tests {
             tool: Some(tool),
             progress: Some(progress),
             pit: None,
+            pit_lock: PitLock::default(),
+            auto_prepare: true,
             lease: Some(lease),
             lang: arrstr!("en"),
         }
@@ -768,7 +844,8 @@ mod tests {
         let weather = weather();
         let (mut ticked, mut told) = (None, BTreeSet::new());
         let mut next = |progress: &Progress| {
-            next_tick((&mut ticked, &mut told), progress, &weather, None, None, 7)
+            let told = (&mut ticked, &mut told);
+            next_tick(told, progress, &weather, None, None, 7, &BTreeSet::new())
         };
         let tick = next(&progress(1, "race")).unwrap();
         assert!(tick.race.is_race);
@@ -785,6 +862,66 @@ mod tests {
             ..progress(3, "race")
         };
         assert!(next(&empty).is_none());
+    }
+
+    #[test]
+    fn time_to_pit_entry_is_estimated_at_the_last_laps_pace() {
+        let track = TrackNow {
+            epoch: 7,
+            session_time_s: 1000.0,
+            lap: 5,
+            lap_distance_m: 4000.0,
+            track_length_m: 5000.0,
+            braking: false,
+            stopped: false,
+            in_pit_lane: false,
+            under_fcy: false,
+            pit_stops: 0,
+            wetness_step: 0,
+            rain_level: 0,
+            has_windows: true,
+            time_to_next_brake_s: None,
+            max_quiet_window_s: 0.0,
+            at_longest_window_entry: false,
+            pit_entry_m: Some(4500.0),
+        };
+        // 500 m of a 5 km lap at 100 s a lap
+        let estimate = time_to_pit_entry_s(Some(&track), 7, Some(100.0)).unwrap();
+        assert!((estimate - 10.0).abs() < 1e-9, "{estimate}");
+
+        // Past pit entry, at it, or in the pit lane: nothing left to beat this lap
+        for past in [
+            TrackNow {
+                lap_distance_m: 4600.0,
+                ..track.clone()
+            },
+            TrackNow {
+                lap_distance_m: 4500.0,
+                ..track.clone()
+            },
+            TrackNow {
+                in_pit_lane: true,
+                ..track.clone()
+            },
+        ] {
+            assert_eq!(time_to_pit_entry_s(Some(&past), 7, Some(100.0)), None);
+        }
+        // Unknown: no track now, another session's, no pit entry, track length or lap time
+        let no_entry = TrackNow {
+            pit_entry_m: None,
+            ..track.clone()
+        };
+        let no_length = TrackNow {
+            track_length_m: 0.0,
+            ..track.clone()
+        };
+        assert_eq!(time_to_pit_entry_s(None, 7, Some(100.0)), None);
+        assert_eq!(time_to_pit_entry_s(Some(&track), 8, Some(100.0)), None);
+        assert_eq!(time_to_pit_entry_s(Some(&no_entry), 7, Some(100.0)), None);
+        assert_eq!(time_to_pit_entry_s(Some(&no_length), 7, Some(100.0)), None);
+        for lap_s in [None, Some(0.0), Some(f64::NAN)] {
+            assert_eq!(time_to_pit_entry_s(Some(&track), 7, lap_s), None);
+        }
     }
 
     fn weather() -> WeatherState {
@@ -858,6 +995,8 @@ mod tests {
                 None,
                 strategy.cloned(),
                 7,
+                // Rival 12 is near us from its second stop on
+                &BTreeSet::from_iter((seq > 7).then_some(12)),
             )
             .unwrap()
         };
@@ -893,7 +1032,9 @@ mod tests {
 
         // A rival's stop is told once, however many snapshots carry it, and again for its next
         let pitting = strategy(270.0, Move::StayOut, 5, Some(0.05));
-        assert_eq!(next(Some(&pitting)).rival_stop_chances, vec![0.05]);
+        let tick = next(Some(&pitting));
+        assert_eq!(tick.rival_stop_chances, vec![0.05]);
+        assert!(tick.nearby_stop_chances.is_empty());
         assert!(next(Some(&pitting)).rival_stop_chances.is_empty());
         assert!(
             next(Some(&strategy(280.0, Move::StayOut, 6, None)))
@@ -901,6 +1042,42 @@ mod tests {
                 .is_empty()
         );
         let again = strategy(290.0, Move::StayOut, 7, Some(0.4));
-        assert_eq!(next(Some(&again)).rival_stop_chances, vec![0.4]);
+        let tick = next(Some(&again));
+        assert_eq!(tick.rival_stop_chances, vec![0.4]);
+        assert_eq!(tick.nearby_stop_chances, vec![0.4]);
+    }
+
+    #[test]
+    fn rivals_are_nearby_next_to_us_in_class_or_within_the_reaction_gap() {
+        let rival = |id: u32, gap_to_us_s| RivalDigestLine {
+            class_pos: id,
+            car_number: id.to_string(),
+            vehicle_id: Some(id.into()),
+            name: "x".into(),
+            gap_to_us_s,
+            compound: String::new(),
+            summary: String::new(),
+        };
+        let input = DigestInput {
+            track: "Spa".into(),
+            lap: 1,
+            sector: 1,
+            our_class_pos: 5,
+            time_or_laps_left: String::new(),
+            pilot_lang: "en".into(),
+            strategy_now_text: String::new(),
+            weather_now_text: String::new(),
+            car_quick_text: String::new(),
+            pit_menu_and_tyres_text: String::new(),
+            static_tires_in_garage: None,
+            rivals: vec![
+                rival(2, 30.0),
+                rival(3, 4.0),
+                rival(4, f64::NAN),
+                rival(6, -40.0),
+                rival(7, -6.0),
+            ],
+        };
+        assert_eq!(nearby_rivals(&input), BTreeSet::from([3, 4, 6]));
     }
 }

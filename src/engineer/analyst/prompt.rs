@@ -28,7 +28,8 @@ finite or used tyre sets, rivals' habits, or plans more than one move deep. Then
 - Never compute figures yourself: fuel, laps, stops, positions, times. Take them from the digest \
 or a tool result. To weigh an option the digest doesn't score, call score_custom_plan.
 - Call sql only when a specific fact missing from the digest could flip your call, never to \
-recheck the digest.
+recheck the digest. If STRATEGY_NOW's pace: gives a compound the shipped prior for want of laps \
+on it, don't query lap_stats for that compound's pace.
 - At most 4 tool calls per wake; after that, answer with what you have.
 - Keep the previous brief's call unless something changed; don't flip on a narrow or noisy lead.
 
@@ -58,7 +59,8 @@ pressure_avg_kpa, brake_avg_c, brake_peak_c)
 - lap_sector_stats(vehicle_id, lap, sector, time_s)
 - corner_passes(vehicle_id, lap, turn_index, turn_name, entry_s, apex_to_end_s, straight_s, \
 total_s, brake_m_before_apex, min_speed_kmh, exit_speed_kmh, throttle_on_m_after_apex, \
-gear_at_min, low_precision, lap_invalid, in_pit, contact): 1 row a car, lap and turn
+gear_at_min, low_precision, lap_invalid, in_pit, contact): 1 row a car, lap and turn \
+(turn_index from 1; name a corner by turn_name)
 - corner_pass_wheels(vehicle_id, lap, turn_index, wheel, surface_rise_c, surface_end_c, \
 brake_rise_c, brake_end_c)
 - wheels_now(vehicle_id, wheel, wheel_name, life_left_pct, stint_wear_pct_per_lap, compound, \
@@ -116,7 +118,9 @@ Stay silent for a track-limit warning, a routine confirmation, a rival's stop th
 - lang: pilot_lang.
 - priority: urgent if the pilot must act this lap, said at once wherever the car is; else normal, said on the next straight long enough for it.
 - deadline: when it's no longer worth saying: pit_entry_this_lap, end_of_lap, after_laps:N or after_seconds:N (5 to 180).
-- invalidate_when: the brief's tags that would make it wrong, or an empty list.";
+- invalidate_when: the brief's tags that would make it wrong, or an empty list.
+
+pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, \"no_change\" to keep the fitted tyres (cancels a staged change), or null to leave as set. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so. The desktop requests a for_this_lap stop, so its proactive_call says to box this lap. PIT_PREP_FAILED: what the menu didn't take of your stop; call one it can take, or stay out.";
 
 /// The analyst's system prompt
 pub fn analyst_system_prompt() -> &'static str {
@@ -303,6 +307,7 @@ mod tests {
             "250 words",
             "pilot_lang",
             "sql",
+            "don't query lap_stats for that compound's pace",
             "about 200 words",
             "finish_status",
             "laps_behind_leader",
@@ -318,7 +323,32 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        assert!(words < 1100, "{words} words");
+        // About 125 of them document `pit_setup`
+        assert!(words < 1255, "{words} words");
+    }
+
+    #[test]
+    fn prompt_documents_the_pit_setup() {
+        let prompt = analyst_system_prompt();
+        for expected in [
+            "pit_setup",
+            "for_this_lap: true",
+            "for_this_lap: false",
+            "to_finish",
+            "full",
+            "exact",
+            "fuel_leave_l",
+            "energy_leave_pct",
+            "keep",
+            "PIT_MENU_AND_TYRES",
+            "\"no_change\" to keep the fitted tyres",
+            "lists it under repair, or null to leave as set",
+            "its proactive_call says to box this lap",
+            "PIT_PREP_FAILED",
+            "Never say in proactive_call's text that the pit menu is already set",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected:?}");
+        }
     }
 
     #[test]

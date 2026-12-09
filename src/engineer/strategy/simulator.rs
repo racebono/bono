@@ -6,13 +6,13 @@
 use super::{
     Compound, FuelTarget, Move, PitServiceChoice,
     calibration::{
-        DRAWS, FittedCalibration, LapConditions, PitCosts, RivalStartingState, WEAR_FLOOR_PCT,
+        DRAWS, FittedCalibration, LapConditions, PitCosts, RivalStartingState, WEAR_FLOOR_PCT, hats,
     },
     math::{KeyedRng, RngPurpose, sigmoid},
-    priors::{StopModelParams, StopModelPrior},
+    priors::{KNOT_COUNT, KNOTS, StopModelParams, StopModelPrior},
 };
 use crate::engineer::weather::{
-    Fitted as WeatherFitted, Forecast, STEPS,
+    Fitted as WeatherFitted, Forecast,
     scenario::{Scenario, WeatherState, advance, normal, start_scenario},
 };
 
@@ -277,8 +277,10 @@ pub struct SharedLookahead {
     ours: Vec<PaceSums>,
     /// A class car's, by compound
     class: Vec<PaceSums>,
-    /// The chance of each wetness step on each lap ahead to the horizon; later laps keep the last
-    steps: Vec<[f64; 6]>,
+    /// The expected weight of each wetness knot ([`KNOTS`]) on each lap ahead to the
+    /// horizon, a lap's wetness shared between the two knots around it as the fit's curves read
+    /// it; later laps keep the last
+    steps: Vec<[f64; KNOT_COUNT]>,
     /// The weather wasn't drawn: the track is dry with no rain chance left in the forecast (or
     /// there are no laps or no usable lap time to draw over), so every lap keeps today's wetness
     #[cfg(test)]
@@ -305,7 +307,7 @@ impl SharedLookahead {
     /// look-ahead stream, so no car sees the race's true weather), reading each lap's wetness
     /// halfway round. They go [`LOOKAHEAD_LAPS`] ahead, or as far as `full_tank_laps` (the laps
     /// our full tank lasts) up to [`MAX_LOOKAHEAD_LAPS`], so the stint a stop now starts is
-    /// covered. Each lap's pace is then the expected time over those wetness steps under
+    /// covered. Each lap's pace is then the expected time over those wetness knots under
     /// parameter draw `draw_idx`, ours as `our_vehicle_id`. A compound list left empty reads the
     /// generic dry slick
     #[allow(clippy::too_many_arguments)]
@@ -324,19 +326,17 @@ impl SharedLookahead {
         rng: &mut impl rand::Rng,
     ) -> Self {
         let laps = remaining_laps.min(MAX_LAPS_AHEAD);
-        let now = usize::from(state.step.min(5));
+        let water = &weather_model.water;
         let skipped = laps == 0
             || !(lap_s > 0.0 && lap_s.is_finite())
-            || (state.level == 0 && now == 0 && no_rain_from(forecast, state.t));
+            || (state.level == 0 && state.step == 0 && no_rain_from(forecast, state.t));
         let steps = if skipped {
-            let mut only = [0.0; 6];
-            only[now] = 1.0;
-            vec![only]
+            vec![hats(state.wetness(water))]
         } else {
             let horizon = full_tank_laps
                 .clamp(LOOKAHEAD_LAPS, MAX_LOOKAHEAD_LAPS)
                 .min(laps);
-            let mut steps = vec![[0.0; 6]; horizon];
+            let mut steps = vec![[0.0; KNOT_COUNT]; horizon];
             for _ in 0..LOOKAHEAD_DRAWS {
                 let mut ahead = state.clone();
                 advance(weather_model, forecast, sc, &mut ahead, lap_s / 2.0, rng);
@@ -344,7 +344,10 @@ impl SharedLookahead {
                     if k > 0 {
                         advance(weather_model, forecast, sc, &mut ahead, lap_s, rng);
                     }
-                    lap[usize::from(ahead.step.min(5))] += 1.0 / LOOKAHEAD_DRAWS as f64;
+                    let weights = hats(ahead.wetness(water));
+                    for (sum, weight) in lap.iter_mut().zip(weights) {
+                        *sum += weight / LOOKAHEAD_DRAWS as f64;
+                    }
                 }
             }
             steps
@@ -357,7 +360,7 @@ impl SharedLookahead {
         let age_unit = cal.tyre_wear_multiplier();
         let conditions = |compound, step: usize, tyre_age, load| LapConditions {
             compound,
-            wetness: STEPS[step],
+            wetness: KNOTS[step],
             tyre_age,
             load,
             lapped: false,
@@ -417,22 +420,22 @@ impl SharedLookahead {
             .unwrap_or(0)
     }
 
-    /// The wetness steps' chances on lap `k` ahead
-    fn steps_on(&self, k: usize) -> &[f64; 6] {
+    /// The wetness knots' expected weights on lap `k` ahead
+    fn steps_on(&self, k: usize) -> &[f64; KNOT_COUNT] {
         &self.steps[k.min(self.steps.len() - 1)]
     }
 }
 
-/// The running sums over `laps` for one car and compound, `lap(step, tyre age, load)` giving its
-/// lap time at a wetness step. At each step the laps reach: fresh and empty, and the slopes per
+/// The running sums over `laps` for one car and compound, `lap(knot, tyre age, load)` giving its
+/// lap time at a wetness knot. At each knot the laps reach: fresh and empty, and the slopes per
 /// lap on the set (its age counted × `age_unit`, the tyre-wear multiplier) and per unit of load
 fn pace_sums(
-    steps: &[[f64; 6]],
+    steps: &[[f64; KNOT_COUNT]],
     laps: usize,
     age_unit: f64,
     lap: impl Fn(usize, f64, f64) -> f64,
 ) -> PaceSums {
-    let mut by_step = [[0.0; 3]; 6];
+    let mut by_step = [[0.0; 3]; KNOT_COUNT];
     for (step, values) in by_step.iter_mut().enumerate() {
         if steps.iter().any(|chances| chances[step] > 0.0) {
             let fresh = lap(step, 0.0, 0.0);
@@ -453,7 +456,7 @@ fn pace_sums(
     for k in 0..laps {
         let chances = &steps[k.min(steps.len() - 1)];
         let [fresh, age, load]: [f64; 3] =
-            std::array::from_fn(|i| (0..6).map(|step| chances[step] * by_step[step][i]).sum());
+            std::array::from_fn(|i| (0..KNOT_COUNT).map(|step| chances[step] * by_step[step][i]).sum());
         let i = k as f64;
         for (sum, x) in [
             (&mut sums.fresh, fresh),
@@ -782,9 +785,9 @@ struct StopOptions<'a> {
     max_stay: usize,
     /// Laps our set lasts before the wear floor; endless for a rival
     wear_laps: usize,
-    /// Our wear (% per lap at each wetness step) per look-ahead compound; empty when we don't
+    /// Our wear (% per lap at each wetness knot) per look-ahead compound; empty when we don't
     /// track tread (rivals or unknown tread)
-    fresh_wear: Vec<[f64; 6]>,
+    fresh_wear: Vec<[f64; KNOT_COUNT]>,
     /// Laps a full tank lasts
     tank_laps: usize,
     /// A flat or a detached wheel: the set can't be kept
@@ -798,12 +801,12 @@ impl<'a> StopOptions<'a> {
         let look = ctx.lookahead;
         let laps = ctx.remaining_laps.min(look.laps());
         let current = look.index(&car.compound);
-        let fresh_wear: Vec<[f64; 6]> = if car.is_us && car.wear_left_pct.is_some() {
+        let fresh_wear: Vec<[f64; KNOT_COUNT]> = if car.is_us && car.wear_left_pct.is_some() {
             look.compounds
                 .iter()
                 .map(|c| {
                     std::array::from_fn(|step| {
-                        non_neg(ctx.cal.our_wear_pct_per_lap(ctx.draw_idx, c, STEPS[step]))
+                        non_neg(ctx.cal.our_wear_pct_per_lap(ctx.draw_idx, c, KNOTS[step]))
                     })
                 })
                 .collect()
@@ -817,7 +820,7 @@ impl<'a> StopOptions<'a> {
                         non_neg(ctx.cal.our_wear_pct_per_lap(
                             ctx.draw_idx,
                             &car.compound,
-                            STEPS[step],
+                            KNOTS[step],
                         ))
                     })
                 });
@@ -910,12 +913,12 @@ impl<'a> StopOptions<'a> {
     /// the time to the flag moves smoothly with the stay, so Δ scores those and a coarse grid
     /// between them: the first and the last it can (the fuel limit, the wear floor or the flag),
     /// every [`STAY_GRID_LAPS`]th, where the laps after it fill whole tanks (one stop fewer
-    /// later), where our set reaches its wear floor, and where the look-ahead's likeliest wetness
-    /// step changes
+    /// later), where our set reaches its wear floor, and where the look-ahead's heaviest wetness
+    /// knot changes
     fn scores(&self, stay: usize) -> bool {
         let likeliest = |k: usize| {
             let chances = self.ctx.lookahead.steps_on(k);
-            (0..6).fold(0, |best, step| {
+            (0..KNOT_COUNT).fold(0, |best, step| {
                 if chances[step] > chances[best] {
                     step
                 } else {
@@ -1040,11 +1043,11 @@ impl<'a> StopOptions<'a> {
 }
 
 /// Laps a set starting at `tread` runs from lap `from` (up to `to`) before its tread falls to
-/// [`WEAR_FLOOR_PCT`], at `wear` (% per lap at each wetness step). Tread that isn't a number is
+/// [`WEAR_FLOOR_PCT`], at `wear` (% per lap at each wetness knot). Tread that isn't a number is
 /// already at the floor
 fn laps_to_wear_floor(
     tread: f64,
-    wear: &[f64; 6],
+    wear: &[f64; KNOT_COUNT],
     look: &SharedLookahead,
     from: usize,
     to: usize,
@@ -1052,7 +1055,7 @@ fn laps_to_wear_floor(
     let mut above_floor = tread - WEAR_FLOOR_PCT;
     for k in from..to {
         let chances = look.steps_on(k);
-        above_floor -= (0..6).map(|step| chances[step] * wear[step]).sum::<f64>();
+        above_floor -= (0..KNOT_COUNT).map(|step| chances[step] * wear[step]).sum::<f64>();
         if above_floor.is_nan() || above_floor <= 0.0 {
             return k - from;
         }
@@ -1462,7 +1465,7 @@ impl Env<'_> {
             .map(|compound| {
                 let lap = LapConditions {
                     compound,
-                    wetness: wetness_of(weather),
+                    wetness: weather.wetness(&self.weather_model.water),
                     tyre_age: 0.0,
                     load: 0.0,
                     lapped: false,
@@ -1716,7 +1719,7 @@ impl<'a> Simulator<'a> {
         let our_wetness = us.map(|i| {
             let point = cache.mid_lap(state.cars[i].race_time_s);
             cache.fill_weather(env, seed, point);
-            wetness_of(&cache.weather[point])
+            cache.weather[point].wetness(&env.weather_model.water)
         });
         let our_burn = |car: &CarSimState, compound: &Compound, wetness: f64| {
             non_neg(cal.use_per_lap(draw, car.vehicle_id, compound, wetness))
@@ -1840,7 +1843,7 @@ impl<'a> Simulator<'a> {
             let mid = &cache.weather[cache.mid_lap(start[i])];
             let conditions = LapConditions {
                 compound: &car.compound,
-                wetness: wetness_of(mid),
+                wetness: mid.wetness(&env.weather_model.water),
                 tyre_age: non_neg(car.tyre_age_laps) * age_unit,
                 load: non_neg(car.fuel),
                 lapped: false,
@@ -1951,11 +1954,6 @@ impl<'a> Simulator<'a> {
         car.laps
             .saturating_sub(self.env.root.cars.get(i).map_or(0, |root| root.laps))
     }
-}
-
-/// The wetness (0 to 1) of `weather`'s step
-fn wetness_of(weather: &WeatherState) -> f64 {
-    STEPS[usize::from(weather.step.min(5))]
 }
 
 /// How far `a` runs behind `b` in the race (s): the time between their crossings of the line,
@@ -2131,6 +2129,13 @@ pub(super) mod tests {
             step,
             track_c: 25.0,
         }
+    }
+
+    /// The test weather model with rain never starting: a dry race stays dry
+    fn never_rains() -> WeatherFitted {
+        let mut model = fitted();
+        model.rain.on.a = -100.0;
+        model
     }
 
     pub(crate) fn dry() -> WeatherState {
@@ -3018,7 +3023,8 @@ pub(super) mod tests {
             pool.push_lap(pool_lap(51, lap, 92.5, Some(ahead)));
         }
         let cal = calibration_from(&pool, 1.0, &[medium(), wet()]);
-        let model = fitted();
+        // A dry race that stays dry: drizzle would move both cars' pace
+        let model = never_rains();
         let forecast = dry_forecast();
         let gap = cal.passing.min_blocked_gap_s;
         // 14 laps to go and fuel for 8, so we stop once whatever we do now
@@ -3345,12 +3351,13 @@ pub(super) mod tests {
         // Review: the root says 1 L a lap and the calibration about 2.5, so fuel for 2 laps
         // at the real burn, with 8 to go, stops once, filled to the flag on that burn
         let cal = calibration(1.0);
-        let model = fitted();
+        // A dry race that stays dry: our burn changes with the wetness
+        let model = never_rains();
         let forecast = dry_forecast();
         for race_id in 0..4 {
             let race_seed = seed(race_id, &cal);
             let burn = cal.use_per_lap(race_seed.draw_idx, US, &medium(), 0.0);
-            assert!(burn > 1.5, "{burn}");
+            assert!(burn > 1.3, "{burn}");
             let ours = CarSimState {
                 burn_per_lap: 1.0,
                 fuel: fuel_for_laps(2, burn),

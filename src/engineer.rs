@@ -200,6 +200,9 @@ pub struct Engineer {
     learning: Option<Learning>,
     /// The race analyst, for LMU races
     analyst: RaceAnalyst,
+    /// Taken by every change to the game's pit menu, the conversation's and the race analyst's
+    /// prepared stops: one at a time
+    pit_lock: pit::PitLock,
     /// The engineer's unprompted speech, synthesized in one piece and waiting for the radio: the
     /// race analyst's proactive call, and the scheduled turns' answers (each with whether it was
     /// cut off). Let go once the spotter and the pilot are quiet and, but for an urgent call, once
@@ -492,11 +495,11 @@ const GAP_AFTER: Duration = Duration::from_millis(300);
 
 /// How long after a question is sent the app says a short acknowledgement, if the model hasn't
 /// written anything yet (see [`acknowledgement`])
-pub const ACKNOWLEDGE_AFTER: Duration = Duration::from_secs(2);
+pub const ACKNOWLEDGE_AFTER: Duration = Duration::from_millis(2500);
 
 /// How much earlier than that the acknowledgement is pushed to speech: about how long it takes
 /// to synthesize, so the pilot hears it at about [`ACKNOWLEDGE_AFTER`]
-const ACKNOWLEDGE_LEAD: Duration = Duration::from_millis(250);
+const ACKNOWLEDGE_LEAD: Duration = Duration::from_millis(80);
 
 /// How far behind where it was interrupted an answer resumes, in seconds.
 const RESUME_BEHIND: f32 = 0.4;
@@ -846,6 +849,7 @@ impl Engineer {
     pub fn new(client: reqwest::Client, account: Option<Account>) -> Self {
         Self {
             analyst: RaceAnalyst::new(client.clone()),
+            pit_lock: pit::PitLock::default(),
             scheduler: SpeechScheduler::new(),
             synthesizing: Vec::new(),
             next_parked: 0,
@@ -1447,6 +1451,8 @@ impl Engineer {
             tool: self.tool.as_ref(),
             progress: self.progress.as_ref(),
             pit: sim.and_then(|sim| sim.pit()),
+            pit_lock: self.pit_lock.clone(),
+            auto_prepare: *config_now.auto_prepare_pit_stops(),
             lease: lease.as_ref(),
             lang,
         };
@@ -3105,7 +3111,7 @@ impl Engineer {
     ) -> anyhow::Result<Session> {
         let schedule_tool = ScheduleTool::new(tool.clone());
         // Only for a game the engineer can change the pit menu in
-        let pit_tool = pit.map(PitTool::new);
+        let pit_tool = pit.map(|pit| PitTool::with_lock(pit, self.pit_lock.clone()));
         let has_pit = pit_tool.is_some();
         let tools = session_tools(&tool, &schedule_tool, pit_tool.as_ref());
         let model = config.get().model.clone();

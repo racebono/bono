@@ -24,6 +24,8 @@ use std::{
 const MENU_URL: &str = "http://localhost:6397/rest/garage/PitMenu/receivePitMenu";
 const LOAD_URL: &str = "http://localhost:6397/rest/garage/PitMenu/loadPitMenu";
 const STANDINGS_URL: &str = "http://localhost:6397/rest/watch/standings";
+/// The garage's tyre screen, with the weekend's tyre allocation. LMU answers 404 outside a session
+const TYRES_URL: &str = "http://localhost:6397/rest/garage/UIScreen/TireManagement";
 
 /// How long each step of a web API request may take. It's on this PC: anything slower means it
 /// isn't answering.
@@ -106,10 +108,14 @@ impl PitService for LmuPit {
         Ok(())
     }
 
+    fn takes_stop_requests(&self) -> bool {
+        self.requests_on.load(Ordering::Relaxed)
+    }
+
     /// Presses the pilot's Pit Request key, which toggles the request: only when it changes what
     /// the pilot asked for, and checked by LMU showing it.
     fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
-        if !self.requests_on.load(Ordering::Relaxed) {
+        if !self.takes_stop_requests() {
             bail!(
                 "the pilot turned stop requests off in Bono's settings (\"Let the engineer request \
                  pit stops\")"
@@ -141,6 +147,54 @@ impl PitService for LmuPit {
             }
         }
     }
+
+    /// One request, which takes LMU about a third of a second
+    fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
+        new_tyres_left(&self.get(TYRES_URL)?, in_garage)
+    }
+}
+
+/// The new dry tyres left, from the `TireManagement` screen: `tireInventory.newTires`, which counts
+/// a set once it's driven on (the race's starting set too), and wets not at all. In the garage the
+/// set selected to drive out on (`tireInvGarageOptions.selectedTires`) isn't counted yet, so its
+/// new dry tyres are taken off. The pit menu's choice doesn't change `newTires`. `None` when the
+/// allocation is unlimited, which this takes `maxAvailableTires` 0 to mean (not yet seen in the
+/// game). Err when it isn't shaped as expected
+pub fn new_tyres_left(screen: &Value, in_garage: bool) -> anyhow::Result<Option<u32>> {
+    let count = |key: &str| {
+        (screen.pointer(&format!("/tireInventory/{key}")))
+            .and_then(Value::as_u64)
+            .and_then(|count| u32::try_from(count).ok())
+            .with_context(|| format!("LMU's tyre screen has no tireInventory.{key} count"))
+    };
+    let new = count("newTires")?;
+    if count("maxAvailableTires")? == 0 {
+        return Ok(None);
+    }
+    if !in_garage {
+        return Ok(Some(new));
+    }
+    let selected = (screen.pointer("/tireInvGarageOptions/selectedTires"))
+        .and_then(Value::as_array)
+        .context("LMU's tyre screen has no selectedTires")?;
+    // `compoundIndex` is the compound's place in `optimalCompoundConditions` (LMU lists both in
+    // the pit menu's order): a tyre whose compound isn't found there is counted
+    let compounds = screen.pointer("/optimalCompoundConditions/compounds");
+    let wet = |tyre: &Value| {
+        let at = tyre.get("compoundIndex").and_then(Value::as_u64);
+        let name = at
+            .and_then(|at| compounds?.get(usize::try_from(at).ok()?)?.get("type")?.as_str());
+        name.is_some_and(|name| name.to_lowercase().contains("wet"))
+    };
+    let mut fitted = 0;
+    for tyre in selected {
+        let used = (tyre.get("isUsed").and_then(Value::as_bool))
+            .context("a tyre selected in LMU's tyre screen doesn't say whether it's used")?;
+        if !used && !wet(tyre) {
+            fitted += 1;
+        }
+    }
+    Ok(Some(new.saturating_sub(fitted)))
 }
 
 /// What a press came to, once LMU shows it: `None` while it doesn't (yet). A cancel only counts
@@ -295,15 +349,18 @@ fn number(row: &Row, name: &str) -> anyhow::Result<Number> {
 }
 
 /// A tyre row's tyres (every option but "no change"), each with its option's index in the row.
-/// Options without a compound and a used flag, and used ones without their tread, are left out.
+/// Options without a text, a compound and a used flag, LMU's "INVALID" ones, and used ones without
+/// their tread, are left out.
 fn tyres(row: &Row) -> Vec<(usize, Tyre)> {
     (row.options.iter().enumerate().skip(1))
         .filter_map(|(at, option)| {
+            // LMU says "INVALID" where there's no tyre to fit: no used one, or none new left of
+            // the allocation
+            let text = text(option).filter(|text| !text.trim().eq_ignore_ascii_case("INVALID"))?;
             let compound = option.get("type").and_then(Value::as_str)?;
             let used = option.get("isUsed").and_then(Value::as_bool)?;
-            let tread_pct = used.then(|| text(option).and_then(tread)).flatten();
-            // A used tyre says how much tread it has left: LMU's "INVALID" one, where there's
-            // no used tyre, doesn't
+            let tread_pct = used.then(|| tread(text)).flatten();
+            // A used tyre says how much tread it has left
             if used && tread_pct.is_none() {
                 return None;
             }
@@ -829,6 +886,48 @@ mod tests {
     }
 
     #[test]
+    fn invalid_slots_are_left_out_and_the_rest_keep_their_option() {
+        // The new slick allocation used up: "INVALID" new slots ahead of the tyres left
+        let settings = serde_json::json!([
+            {"text": "No cambiar"},
+            {"isUsed": false, "text": "INVALID", "type": "Medium"},
+            {"isUsed": false, "text": "INVALID", "type": "Hard"},
+            {"isUsed": false, "text": "Nuevo Mojado ", "type": "Wet"},
+            {"isUsed": true, "text": "Usado Medio  77%", "type": "Medium"},
+            {"isUsed": true, "text": "INVALID", "type": "Hard"},
+        ]);
+        let rows = Value::Array(
+            (TYRE_ROWS.iter())
+                .map(|name| {
+                    serde_json::json!({"name": name, "currentSetting": 4, "settings": settings})
+                })
+                .collect(),
+        );
+        let m = parse(&rows, &fixture("standings.json")).unwrap();
+        let fl = &m.corners.as_ref().unwrap()[0];
+        let tyre = |compound: &str, used, tread_pct| Tyre {
+            compound: compound.into(),
+            used,
+            tread_pct,
+        };
+        assert_eq!(
+            fl.tyres,
+            [tyre("Wet", false, None), tyre("Medium", true, Some(77.0))]
+        );
+        assert_eq!(fl.fitted, Some(1));
+        let change = PitChange {
+            tyres: CornerMap {
+                fl: Some(serde_json::from_value(serde_json::json!({"compound": "Wet"})).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = apply(&rows, &m, &check(&m, &change).unwrap()).unwrap();
+        assert_eq!(current(&out, "FL TIRE:"), 3);
+        assert_eq!(current(&out, "FR TIRE:"), 4);
+    }
+
+    #[test]
     fn apply_refuses_when_replace_brakes_read_differs() {
         // Read with brakes to replace, then a read that says otherwise: written back, it would
         // untick them without anyone asking
@@ -921,6 +1020,67 @@ mod tests {
         assert_eq!(pit.request_stop(true).unwrap(), StopOutcome::AlreadyRequested);
         assert_eq!(pit.request_stop(false).unwrap(), StopOutcome::Cancelled);
         assert_eq!(pit.request_stop(false).unwrap(), StopOutcome::NotRequested);
+    }
+
+    fn tyre_screen(when: &str) -> Value {
+        fixture(&format!("tyre_management_{when}.json"))
+    }
+
+    #[test]
+    fn new_tyres_left_from_the_tyre_screen() {
+        // An 8-tyre allocation, as LMU showed it: 8 in the garage with a new set selected, 4 once
+        // driven out on it, 2 after a stop for new fronts
+        assert_eq!(new_tyres_left(&tyre_screen("garage"), true).unwrap(), Some(4));
+        assert_eq!(new_tyres_left(&tyre_screen("track"), false).unwrap(), Some(4));
+        assert_eq!(new_tyres_left(&tyre_screen("stop"), false).unwrap(), Some(2));
+        // On track the selection is the pit menu's, which takes nothing off
+        assert_eq!(new_tyres_left(&tyre_screen("garage"), false).unwrap(), Some(8));
+        // Used tyres selected in the garage take nothing off: two new fronts, two used rears
+        assert_eq!(new_tyres_left(&tyre_screen("stop"), true).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn new_wets_selected_in_the_garage_take_nothing_off() {
+        let mut screen = tyre_screen("garage");
+        let selected = &mut screen["tireInvGarageOptions"]["selectedTires"];
+        for tyre in selected.as_array_mut().unwrap() {
+            // The third compound, Wet
+            tyre["compoundIndex"] = 2.into();
+        }
+        assert_eq!(new_tyres_left(&screen, true).unwrap(), Some(8));
+    }
+
+    #[test]
+    fn an_unlimited_or_unreadable_allocation_is_unknown() {
+        let mut unlimited = tyre_screen("track");
+        unlimited["tireInventory"]["maxAvailableTires"] = 0.into();
+        assert_eq!(new_tyres_left(&unlimited, false).unwrap(), None);
+        assert!(new_tyres_left(&serde_json::json!({}), false).is_err());
+        let mut text = tyre_screen("track");
+        text["tireInventory"]["newTires"] = "4".into();
+        assert!(new_tyres_left(&text, false).is_err());
+        let mut unselected = tyre_screen("garage");
+        unselected["tireInvGarageOptions"] = serde_json::json!({});
+        assert!(new_tyres_left(&unselected, true).is_err());
+        assert_eq!(new_tyres_left(&unselected, false).unwrap(), Some(8));
+    }
+
+    #[test]
+    fn a_tyre_screen_not_found_is_an_error() {
+        // LMU answers 404 outside a session
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/rest/garage/UIScreen/TireManagement");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let pit = LmuPit::new(Game::fake(), Arc::new(AtomicBool::new(true)));
+        assert!(pit.get(&url).is_err());
+        server.join().unwrap();
     }
 
     #[test]
