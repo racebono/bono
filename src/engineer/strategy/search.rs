@@ -67,7 +67,7 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             batch_size: 16,
-            max_races: 16_384,
+            max_races: 4_096,
             max_run_dry_prob: 0.015,
             pos_tie_z: 1.0,
             conditional_min_time_s: 0.5,

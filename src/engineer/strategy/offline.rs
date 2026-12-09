@@ -2470,14 +2470,35 @@ fn search_moments(race: &Race, kind: Moment) -> Vec<String> {
     failures
 }
 
-/// The search from the root at our line after `lap`: the race as the engine would see it then,
-/// `us` ours (our fuel and wear read, rivals' hidden as online), the weather as tracked. Its
-/// snapshot after 512 races, and the time they took
+/// The search from the root at our line after `lap` (see [`session_at`]): its snapshot after 512
+/// races, and the time they took
 fn search_at(
     race: &Race,
     us: i64,
     lap: i64,
 ) -> Result<(super::search::StrategySnapshot, f64), String> {
+    let (mut session, t) = session_at(race, us, lap, SearchConfig::default())?;
+    let started = std::time::Instant::now();
+    while session.races_done() < 512 {
+        let before = session.races_done();
+        session.run_batch(16);
+        if session.races_done() == before {
+            break;
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    Ok((session.snapshot(WakeEvent::LapFinished, t), elapsed))
+}
+
+/// A search from the root at our line after `lap`, and that line's session time: the race as the
+/// engine would see it then, `us` ours (our fuel and wear read, rivals' hidden as online), the
+/// weather as tracked
+fn session_at(
+    race: &Race,
+    us: i64,
+    lap: i64,
+    config: SearchConfig,
+) -> Result<(SearchSession, f64), String> {
     let t = race.end_s(us, lap).ok_or("no line time")?;
     let green = race.r.green_s.unwrap_or(0.0);
     let weather = race.weather_at(t).ok_or("no weather")?;
@@ -2570,23 +2591,242 @@ fn search_at(
         weather: weather.state.clone(),
         cars,
     };
-    let mut session = SearchSession::new(
+    let session = SearchSession::new(
         root,
         cal,
         weather.model.clone(),
         weather.forecast.clone(),
         race.compounds(),
         None,
-        SearchConfig::default(),
+        config,
     );
-    let started = std::time::Instant::now();
-    while session.races_done() < 512 {
-        let before = session.races_done();
-        session.run_batch(16);
-        if session.races_done() == before {
-            break;
+    Ok((session, t))
+}
+
+/// What one root's search came to under one stopping rule
+struct RootRun {
+    races: usize,
+    /// Processor time on the search's thread, and wall time (s)
+    cpu_s: f64,
+    wall_s: f64,
+    top: Move,
+    clear: bool,
+    /// Why it stopped
+    how: &'static str,
+}
+
+/// The `bono-strategy` thread's search over a real race, before and after the early stop: from
+/// our line after each of our laps of `D:\LMUData\v2-5` (a 60-minute Hypercar race at Monza),
+/// in batches of 16 races with a snapshot every `PUBLISH_RACES`, as the worker runs it. Before:
+/// to 16,384 races, the old `max_races`, with no early stop. After: until a snapshot settles
+/// (`worker::settled`) or 4,096 races. Races are seeded by id, so one run per root to 16,384 gives
+/// both, the after one as its first races. Roots run on 8 threads at once, each timed on its own
+/// thread. In release, a few minutes (the replay about 1.5 of them):
+/// `just test --release strategy::offline::strategy_cpu_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "reads D:\\LMUData\\v2-5 (minutes in release): run by hand"]
+fn strategy_cpu_bench() {
+    use super::worker::{PUBLISH_RACES, settled};
+    use crate::engineer::proactive::ProactiveThresholds;
+    use std::time::Instant;
+
+    const OLD_MAX: usize = 16_384;
+    const THREADS: usize = 8;
+    static SOURCE: Source = Source {
+        name: "v2-5",
+        path: r"D:\LMUData\v2-5\telemetry.db",
+        online: true,
+    };
+    println!(
+        "profile: {}",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
         }
+    );
+    let started = Instant::now();
+    let race = Race::new(&SOURCE, replay(Path::new(SOURCE.path)).unwrap());
+    println!(
+        "replayed {} in {:.0} s",
+        SOURCE.name,
+        started.elapsed().as_secs_f64()
+    );
+    let us = race.r.us;
+    let laps: Vec<i64> = (1..=race.last_lap[&us]).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&lap) = laps.get(i) else {
+                        return;
+                    };
+                    let config = SearchConfig {
+                        max_races: OLD_MAX,
+                        ..SearchConfig::default()
+                    };
+                    let (mut session, t) = match session_at(&race, us, lap, config) {
+                        Ok(found) => found,
+                        Err(why) => {
+                            println!("lap {lap}: no root: {why}");
+                            continue;
+                        }
+                    };
+                    let (cpu0, wall0) = (thread_cpu_s(), Instant::now());
+                    let run = |session: &SearchSession, how| {
+                        let snap = session.snapshot(WakeEvent::LapFinished, t);
+                        let top = &snap.plans[0];
+                        RootRun {
+                            races: snap.races_simulated,
+                            cpu_s: thread_cpu_s() - cpu0,
+                            wall_s: wall0.elapsed().as_secs_f64(),
+                            top: top.r#move.clone(),
+                            clear: ProactiveThresholds::default()
+                                .lead_is_clear(top.lead_over_distinct_call),
+                            how,
+                        }
+                    };
+                    let default = SearchConfig::default();
+                    let mut after = None;
+                    let mut published = 0;
+                    while session.races_done() < OLD_MAX {
+                        session.run_batch(16);
+                        let races = session.races_done();
+                        if races < published + PUBLISH_RACES && races < OLD_MAX {
+                            continue;
+                        }
+                        published = races;
+                        let snap = session.snapshot(WakeEvent::LapFinished, t);
+                        if after.is_none() {
+                            if settled(&snap, &default) {
+                                after = Some(run(&session, "settled"));
+                            } else if races >= default.max_races {
+                                after = Some(run(&session, "hit the cap"));
+                            }
+                        }
+                    }
+                    let before = run(&session, "hit the cap");
+                    // Until the next lap's wake re-rooted it
+                    let lap_s = race.end_s(us, lap + 1).map(|end| end - t);
+                    let moves = session.moves().len();
+                    let after = after.expect("4,096 races are always reached");
+                    println!(
+                        "lap {lap}: {moves} moves; after {} races ({}) {:.1} s; before {:.1} s",
+                        after.races, after.how, after.cpu_s, before.cpu_s
+                    );
+                    results
+                        .lock()
+                        .unwrap()
+                        .push((lap, moves, lap_s, before, after));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|r| r.0);
+
+    println!(
+        "\n| lap | moves | lap s | before races | before CPU s | after races | after CPU s | after stop | top before | top after | clear b/a |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
+    for (lap, moves, lap_s, b, a) in &results {
+        println!(
+            "| {lap} | {moves} | {} | {} | {:.1} | {} | {:.1} | {} | {:?} | {:?} | {}/{} |",
+            lap_s.map_or("-".into(), |s| format!("{s:.0}")),
+            b.races,
+            b.cpu_s,
+            a.races,
+            a.cpu_s,
+            a.how,
+            b.top,
+            a.top,
+            b.clear,
+            a.clear,
+        );
     }
-    let elapsed = started.elapsed().as_secs_f64();
-    Ok((session.snapshot(WakeEvent::LapFinished, t), elapsed))
+    let summary = |name: &str, runs: Vec<(&RootRun, Option<f64>)>| {
+        let races: usize = runs.iter().map(|(r, _)| r.races).sum();
+        let cpu: f64 = runs.iter().map(|(r, _)| r.cpu_s).sum();
+        let wall: f64 = runs.iter().map(|(r, _)| r.wall_s).sum();
+        // Cut at the next lap's wake, as in a race: the thread was busy throughout
+        let cut: f64 = runs
+            .iter()
+            .map(|(r, lap_s)| lap_s.map_or(r.cpu_s, |s| r.cpu_s.min(s)))
+            .sum();
+        let mut ms: Vec<f64> = runs.iter().map(|(r, _)| 1e3 * r.cpu_s).collect();
+        ms.sort_by(f64::total_cmp);
+        let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
+        println!(
+            "{name}: {} roots, {races} races ({:.0} a root), {cpu:.1} CPU-s, {wall:.1} wall-s, {cut:.1} CPU-s cut at the next lap; per root CPU ms p50 {:.0} p90 {:.0} max {:.0}; {:.2} CPU ms a race of every move",
+            runs.len(),
+            races as f64 / runs.len() as f64,
+            at(0.5),
+            at(0.9),
+            at(1.0),
+            1e3 * cpu / races as f64,
+        );
+    };
+    summary("before", results.iter().map(|r| (&r.3, r.2)).collect());
+    summary("after", results.iter().map(|r| (&r.4, r.2)).collect());
+    let moves: usize = results.iter().map(|r| r.1).sum();
+    let move_races: usize = results.iter().map(|r| r.1 * r.3.races).sum();
+    let cpu: f64 = results.iter().map(|r| r.3.cpu_s).sum();
+    println!(
+        "{:.3} CPU ms a simulated race of one move (mean {:.1} moves)",
+        1e3 * cpu / move_races as f64,
+        moves as f64 / results.len() as f64
+    );
+    let differ: Vec<_> = results
+        .iter()
+        .filter(|(_, _, _, b, a)| b.top != a.top || b.clear != a.clear)
+        .collect();
+    let same_top = results.iter().filter(|r| r.3.top == r.4.top).count();
+    println!(
+        "agreement: top move {same_top}/{n}, top move and clear lead {}/{n}",
+        results.len() - differ.len(),
+        n = results.len()
+    );
+    for (lap, _, _, b, a) in differ {
+        println!(
+            "  lap {lap}: before {:?} clear {}, after {:?} clear {} ({} races, {})",
+            b.top, b.clear, a.top, a.clear, a.races, a.how
+        );
+    }
+}
+
+/// Processor time the calling thread has used (s), user and kernel; NaN off Windows
+fn thread_cpu_s() -> f64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetCurrentThread, GetThreadTimes},
+        };
+        let zero = || FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+        // SAFETY: the pseudo handle is the calling thread's, and each pointer a live FILETIME
+        let ok = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        assert!(ok != 0, "{}", std::io::Error::last_os_error());
+        // In 100 ns units
+        let s = |t: FILETIME| {
+            (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) as f64 * 1e-7
+        };
+        s(kernel) + s(user)
+    }
+    #[cfg(not(windows))]
+    f64::NAN
 }

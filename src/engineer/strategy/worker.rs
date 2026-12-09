@@ -20,7 +20,7 @@ use super::{
     simulator::{RaceState, same_name},
 };
 use crate::{
-    engineer::weather::live::WeatherNow,
+    engineer::{proactive::ProactiveThresholds, weather::live::WeatherNow},
     sim::pit::{CornerMenu, PitMenu, PitService},
 };
 use std::{
@@ -41,7 +41,11 @@ use tokio::sync::oneshot;
 /// from the measured 18 to 31 ms a race), where 256 would leave the analyst on the last root's
 /// plans for 5 to 8 s after each wake-up. Ranking for a snapshot costs about 0.1 s at 16k races,
 /// a small share of the 64 races between two
-const PUBLISH_RACES: usize = 64;
+pub(super) const PUBLISH_RACES: usize = 64;
+/// A root stops refining before `max_races` once a snapshot of at least this many races shows a
+/// settled call (see [`settled`]): past the 256 races and two snapshots the analyst's flip
+/// tracker needs (`ProactiveThresholds::flip_min_races`), so a settled root still fires a flip
+const SETTLE_RACES: usize = 512;
 /// How long [`Handle::score_custom_plan`] waits for its answer, over the worst case in release: a
 /// pit-menu read under way (LMU's two requests, each step of which may take 750 ms when LMU hangs,
 /// though a refused connection fails at once), the batch under way (under 0.5 s), the races up to
@@ -124,7 +128,10 @@ pub fn spawn(pit_service: Option<Arc<dyn PitService>>, config: SearchConfig) -> 
     let worker = Worker::new(pit_service, config, published.clone());
     let thread = std::thread::Builder::new()
         .name("bono-strategy".into())
-        .spawn(move || worker.run(&recv));
+        .spawn(move || {
+            lower_priority();
+            worker.run(&recv);
+        });
     let thread = match thread {
         Ok(thread) => Some(thread),
         Err(e) => {
@@ -212,6 +219,10 @@ struct Search {
     requested: Vec<i64>,
     /// Races in the last snapshot published from it
     published_races: usize,
+    /// When it was rooted, for the log
+    started: Instant,
+    /// It settled (see [`settled`]) or reached `max_races`: it runs no more races
+    done: bool,
 }
 
 struct Worker {
@@ -306,7 +317,7 @@ impl Worker {
 
     /// Whether the search has races left to run
     fn refining(&self) -> bool {
-        (self.search.as_ref()).is_some_and(|s| s.session.races_done() < self.config.max_races)
+        (self.search.as_ref()).is_some_and(|s| !s.done)
     }
 
     /// Adds `msg` to `inbox`, rows straight into the pool
@@ -527,7 +538,11 @@ impl Worker {
     /// A new search from the live root, in a race with the weather and a fit to run on; none
     /// otherwise
     fn reroot(&mut self, wake: WakeEvent) {
-        self.search = None;
+        if let Some(old) = self.search.take()
+            && !old.done
+        {
+            old.log("re-rooted");
+        }
         let (Some(live), Some(fitted)) = (&self.live, &self.fitted) else {
             return;
         };
@@ -571,6 +586,8 @@ impl Worker {
             at_s: live.at_s,
             requested,
             published_races: 0,
+            started: Instant::now(),
+            done: false,
         });
     }
 
@@ -588,15 +605,14 @@ impl Worker {
         }
     }
 
-    /// Runs the next batch, and publishes when due
+    /// Runs the next batch, and publishes when due. A published snapshot that settles the root
+    /// (see [`settled`]), or reaches `max_races`, ends its refining
     fn refine(&mut self) {
-        let Some(search) = &mut self.search else {
+        let Some(search) = (self.search.as_mut()).filter(|s| !s.done) else {
             return;
         };
         let max = self.config.max_races;
-        if search.session.races_done() < max {
-            search.session.run_batch(self.config.batch_size.max(1));
-        }
+        search.session.run_batch(self.config.batch_size.max(1));
         let races = search.session.races_done();
         let due = races > search.published_races
             && (races >= search.published_races + PUBLISH_RACES || races >= max);
@@ -609,7 +625,64 @@ impl Worker {
         }
         search.published_races = races;
         self.prev_best = (snapshot.plans.first()).map(|plan| (plan.r#move.clone(), plan.held_for));
+        let settled = settled(&snapshot, &self.config);
         *lock(&self.published.strategy) = Some(snapshot);
+        if settled || races >= max {
+            search.done = true;
+            search.log(if settled { "settled" } else { "hit the cap" });
+        }
+    }
+}
+
+impl Search {
+    /// Logs how the root's refining ended
+    fn log(&self, how: &str) {
+        log::debug!(
+            "Strategy root ({:?} at {:.0} s) {how}: {} races of {} moves in {} ms",
+            self.wake,
+            self.at_s,
+            self.session.races_done(),
+            self.session.moves().len(),
+            self.started.elapsed().as_millis(),
+        );
+    }
+}
+
+/// Whether `snapshot` settles its root, so more races are unlikely to change the call: it has
+/// [`SETTLE_RACES`] races, its leading call's lead over the next distinct call is clear by the
+/// analyst's own test (`ProactiveThresholds::lead_is_clear`, which also holds with no other call to
+/// make), and the leader's run-dry share is over 2 standard errors from the ranking's run-dry cap
+/// (`max_run_dry_prob`), so more races can't move it across the gate. Close calls refine to
+/// `max_races`
+pub(super) fn settled(snapshot: &StrategySnapshot, config: &SearchConfig) -> bool {
+    let Some(top) = snapshot.plans.first() else {
+        return false;
+    };
+    let cap = config.max_run_dry_prob;
+    // The binomial standard error of a share at the cap
+    let dry_se = (cap * (1.0 - cap) / snapshot.races_simulated as f64).sqrt();
+    snapshot.races_simulated >= SETTLE_RACES
+        && ProactiveThresholds::default().lead_is_clear(top.lead_over_distinct_call)
+        && (top.expected.p_dry - cap).abs() > 2.0 * dry_se
+}
+
+/// Runs the calling thread below normal priority on Windows, so the search yields the processor
+/// to the game, the UI and speech; nothing elsewhere. A failure is logged and the thread runs on
+fn lower_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: `GetCurrentThread` returns a pseudo handle to the calling thread, valid on it
+        // and never closed
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        if ok == 0 {
+            log::warn!(
+                "The strategy engine runs at normal priority: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 }
 
@@ -685,7 +758,8 @@ mod tests {
         engineer::{
             strategy::{
                 calibration::{CarNow, SessionId},
-                search::RivalStopSummary,
+                LeadDelta,
+                search::{Expected, PlanSummary, RivalStopSummary},
                 simulator::{
                     CarSimState, RaceLength, fuel_for_laps,
                     tests::{
@@ -1079,6 +1153,56 @@ mod tests {
         // The search goes on after it
         let races = first.races_simulated;
         wait_for(|| (handle.strategy()).filter(|snap| snap.races_simulated > races));
+    }
+
+    #[test]
+    fn a_root_settles_on_a_clear_lead_with_enough_races_clear_of_the_dry_cap() {
+        let snap = |races: usize, lead: Option<LeadDelta>, p_dry: f64| StrategySnapshot {
+            at_s: 0.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: races,
+            moves_evaluated: 2,
+            plans: vec![PlanSummary {
+                r#move: Move::StayOut,
+                rank: 1,
+                expected: Expected {
+                    races,
+                    pos_mean: 3.0,
+                    pos_p10: 2.0,
+                    pos_p90: 4.0,
+                    laps_mean: 40.0,
+                    time_s_mean: 3600.0,
+                    time_s_p10: 3590.0,
+                    time_s_p90: 3610.0,
+                    p_dry,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: lead,
+                held_for: 1,
+                hinges_on: Vec::new(),
+                follows: None,
+            }],
+            rivals: Vec::new(),
+        };
+        let lead = |time_s_mean: f64, time_s_se: f64| LeadDelta {
+            pos_mean: 0.0,
+            pos_se: 0.0,
+            time_s_mean,
+            time_s_se,
+        };
+        let config = SearchConfig::default();
+        let clear = Some(lead(61.5, 2.2));
+        assert!(settled(&snap(SETTLE_RACES, clear, 0.0), &config));
+        // Too few races, however clear
+        assert!(!settled(&snap(SETTLE_RACES - 1, clear, 0.0), &config));
+        // A close call refines on
+        assert!(!settled(&snap(SETTLE_RACES, Some(lead(1.0, 0.8)), 0.0), &config));
+        // No other call to make settles too
+        assert!(settled(&snap(SETTLE_RACES, None, 0.0), &config));
+        // Running dry near the cap could cross the ranking's gate
+        assert!(!settled(&snap(SETTLE_RACES, clear, 0.012), &config));
+        assert!(settled(&snap(SETTLE_RACES, clear, 0.05), &config));
+        assert!(!settled(&snap(0, clear, 0.0), &config));
     }
 
     #[test]
