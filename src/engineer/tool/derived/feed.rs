@@ -20,7 +20,8 @@ use super::*;
 use crate::engineer::{
     proactive::ProactiveThresholds,
     strategy::{
-        Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, RivalPit, WakeEvent,
+        Compound, CornerTyre, FuelTarget, LeadDelta, Move, PitServiceChoice, RivalPit,
+        TyreInventory, WakeEvent,
         calibration::{
             CalibrationSnapshot, CarNow, FitContext, LapRow, LiveDamageInput, PaceSource,
             PitStopRecord, SessionId, UNKNOWN_TANK_L,
@@ -1115,17 +1116,21 @@ fn race_root(
             let life = w.f("life_left_pct")?;
             Some(life - w.f("wear_pct_per_lap").unwrap_or(0.0).max(0.0) * left)
         });
+        let compound = Compound::from_name(&compound);
+        // A flat or detached wheel anywhere counts on every corner, a set changed whole
+        let mut tyres = CornerTyre::matched(&compound, tyre_age.max(0.0), wear_left);
+        for tyre in &mut tyres {
+            tyre.flat = wheels.is_some_and(|w| w.b("flat"));
+            tyre.detached = wheels.is_some_and(|w| w.b("detached"));
+        }
+        let owes = now.compound_change_required && !changed_compound.contains(&vehicle);
         cars.push(CarSimState {
             vehicle_id: vehicle,
             is_us,
-            compound: Compound::from_name(&compound),
-            tyre_age_laps: tyre_age.max(0.0),
+            tyres,
             fuel: fuel.map_or(0.0, |fuel| (fuel - burn * left).max(0.0)),
             burn_per_lap: burn,
             tank,
-            wear_left_pct: wear_left,
-            tire_flat: wheels.is_some_and(|w| w.b("flat")),
-            wheel_detached: wheels.is_some_and(|w| w.b("detached")),
             heavy_damage: state.as_ref().is_some_and(heavy),
             // The worker sets ours from the calibration it fits
             damage_residual_s: 0.0,
@@ -1133,8 +1138,7 @@ fn race_root(
             // Requested, or on its way to its box or in it: stopping at the end of this lap
             pit_requested: pit_committed(car.text("pit_state")),
             pitted_this_lap: false,
-            must_change_compound: now.compound_change_required
-                && !changed_compound.contains(&vehicle),
+            must_change_off: std::array::from_fn(|_| owes.then(|| compound.clone())),
             race_time_s: now.at_s + to_line_s - race_start,
             laps,
         });
@@ -1147,6 +1151,7 @@ fn race_root(
         pit_window: now.pit_window,
         weather,
         cars,
+        inventory: TyreInventory::default(),
     }))
 }
 
@@ -1570,7 +1575,7 @@ fn move_text(m: &Move) -> String {
 /// medium, repair"
 pub(crate) fn call_text(m: &Move) -> String {
     let service =
-        |service: &PitServiceChoice| format!("{}{}", tyres_text(service), repair_text(service));
+        |service: &PitServiceChoice| format!("{}{}", service.tyres_text(), repair_text(service));
     move_with(m, service).to_lowercase()
 }
 
@@ -1602,14 +1607,7 @@ fn service_text(service: &PitServiceChoice) -> String {
         FuelTarget::Full => "full tank".to_owned(),
         FuelTarget::ShortFillLaps(laps) => format!("fuel for {laps:.0} laps"),
     };
-    format!("{}, {fuel}{}", tyres_text(service), repair_text(service))
-}
-
-fn tyres_text(service: &PitServiceChoice) -> String {
-    match service.change_tyres {
-        true => format!("new {}", service.compound.name),
-        false => format!("keep the {}", service.compound.name),
-    }
+    format!("{}, {fuel}{}", service.tyres_text(), repair_text(service))
 }
 
 fn repair_text(service: &PitServiceChoice) -> &'static str {
@@ -1694,10 +1692,8 @@ mod tests {
     #[test]
     fn a_custom_plan_reads_as_a_strategy_now_plan() {
         let service = PitServiceChoice {
-            compound: Compound::from_name("Wet"),
-            change_tyres: true,
-            fuel: FuelTarget::Full,
             repair_bodywork: true,
+            ..PitServiceChoice::new_set(Compound::from_name("Wet"), FuelTarget::Full)
         };
         let expected = Expected {
             races: 256,
@@ -1751,11 +1747,15 @@ mod tests {
 
     #[test]
     fn a_call_is_its_move_whatever_the_fuel() {
-        let stop = |compound: &str, fuel, change_tyres| PitServiceChoice {
-            compound: Compound::from_name(compound),
-            change_tyres,
-            fuel,
-            repair_bodywork: true,
+        let stop = |compound: &str, fuel, change_tyres| {
+            let service = match change_tyres {
+                true => PitServiceChoice::new_set(Compound::from_name(compound), fuel),
+                false => PitServiceChoice::keep(fuel),
+            };
+            PitServiceChoice {
+                repair_bodywork: true,
+                ..service
+            }
         };
         let call = |service| call_text(&Move::BoxNow(service));
         let short = call(stop("Medium", FuelTarget::ShortFillLaps(12.0), true));
@@ -2164,12 +2164,12 @@ mod tests {
         assert_eq!((us.fuel, us.burn_per_lap, us.tank), (52.5, 10.0, 100.0));
         assert_eq!((rival.fuel, rival.burn_per_lap), (65.0, 10.0));
         // Our most worn tyre, a lap's wear on for the rest of the lap
-        assert_eq!(us.wear_left_pct, Some(78.5));
-        assert_eq!(rival.wear_left_pct, None);
-        assert!(us.tire_flat && !rival.tire_flat);
+        assert!(us.tyres.iter().all(|t| t.tread_pct == Some(78.5)));
+        assert!(rival.tyres.iter().all(|t| t.tread_pct.is_none()));
+        assert!(us.tyres.iter().all(|t| t.flat) && !rival.tyres.iter().any(|t| t.flat));
         // Entering the pit lane is stopping
         assert!(rival.pit_requested && !us.pit_requested);
-        assert_eq!(rival.compound, Compound::from_name("Medium"));
+        assert_eq!(rival.compound(), &Compound::from_name("Medium"));
         // Two levels of bodywork damage to repair
         assert!(us.heavy_damage);
         assert_eq!((us.repair_s, rival.repair_s), (15.0, 0.0));
@@ -2246,12 +2246,10 @@ mod tests {
                     follows: Some(stop(31)),
                 },
                 PlanSummary {
-                    r#move: Move::BoxNow(PitServiceChoice {
-                        compound: medium.clone(),
-                        change_tyres: true,
-                        fuel: FuelTarget::ToFlag,
-                        repair_bodywork: false,
-                    }),
+                    r#move: Move::BoxNow(PitServiceChoice::new_set(
+                        medium.clone(),
+                        FuelTarget::ToFlag,
+                    )),
                     rank: 2,
                     expected: expected(3.6, 0.015),
                     lead_over_next: None,

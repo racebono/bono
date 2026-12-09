@@ -4,9 +4,10 @@
 //! from a root move on a race's seed.
 
 use super::{
-    Compound, FuelTarget, Move, PitServiceChoice,
+    Compound, CornerTyre, FuelTarget, Move, PitServiceChoice, TyreFit, TyreInventory,
     calibration::{
-        DRAWS, FittedCalibration, LapConditions, PitCosts, RivalStartingState, WEAR_FLOOR_PCT, hats,
+        DRAWS, FittedCalibration, LapConditions, PitCosts, RivalStartingState, SetConditions,
+        WEAR_FLOOR_PCT, hats,
     },
     math::{KeyedRng, RngPurpose, sigmoid},
     priors::{KNOT_COUNT, KNOTS, StopModelParams, StopModelPrior},
@@ -82,19 +83,14 @@ pub enum RaceLength {
 pub struct CarSimState {
     pub vehicle_id: i64,
     pub is_us: bool,
-    pub compound: Compound,
-    /// Laps on the current set
-    pub tyre_age_laps: f64,
+    /// Per corner, FL FR RL RR. A rival's tread is `None`: LMU hides its wear
+    pub tyres: [CornerTyre; 4],
     /// Fuel (L), or energy (%) in an energy class, at the end of the current lap
     pub fuel: f64,
     /// Fuel or energy used per lap
     pub burn_per_lap: f64,
     /// What a full tank holds (L), or 100 (%)
     pub tank: f64,
-    /// Our most-worn tyre's tread left (%); `None` for a rival, whose wear LMU hides
-    pub wear_left_pct: Option<f64>,
-    pub tire_flat: bool,
-    pub wheel_detached: bool,
     /// Unrepaired heavy damage: the stop model's `damage`
     pub heavy_damage: bool,
     /// Pace lost per lap to bodywork damage (s) until a repair: ours from the calibration, a
@@ -106,8 +102,9 @@ pub struct CarSimState {
     pub pit_requested: bool,
     /// Pitted at the end of the lap just run, for the stop model's `cover`
     pub pitted_this_lap: bool,
-    /// Still owes the rules a stop onto another compound
-    pub must_change_compound: bool,
+    /// Per corner, the compound the rules still want it moved off; all `None` when nothing is
+    /// owed
+    pub must_change_off: [Option<Compound>; 4],
     /// Since the start (s)
     pub race_time_s: f64,
     pub laps: u32,
@@ -125,6 +122,16 @@ impl CarSimState {
         }
         (self.fuel.max(0.0) / self.burn_per_lap).min(ENDLESS_LAPS)
     }
+
+    /// The front-left tyre's compound: the set's, when it's matched
+    pub fn compound(&self) -> &Compound {
+        &self.tyres[0].compound
+    }
+
+    /// Still owes the rules a stop onto another compound
+    pub fn owes(&self) -> bool {
+        self.must_change_off.iter().any(Option::is_some)
+    }
 }
 
 /// A simulated race between passes: each car as it crosses the line at the end of its current lap,
@@ -141,6 +148,8 @@ pub struct RaceState {
     pub weather: WeatherState,
     /// Every car of our class, us included
     pub cars: Vec<CarSimState>,
+    /// Our tyres left for the weekend
+    pub inventory: TyreInventory,
 }
 
 impl RaceState {
@@ -283,7 +292,6 @@ pub struct SharedLookahead {
     steps: Vec<[f64; KNOT_COUNT]>,
     /// The weather wasn't drawn: the track is dry with no rain chance left in the forecast (or
     /// there are no laps or no usable lap time to draw over), so every lap keeps today's wetness
-    #[cfg(test)]
     pub skipped_weather_draws: bool,
 }
 
@@ -388,7 +396,6 @@ impl SharedLookahead {
             ours,
             class,
             steps,
-            #[cfg(test)]
             skipped_weather_draws: skipped,
         }
     }
@@ -490,18 +497,18 @@ impl PaceSums {
         }
     }
 
-    /// The expected time (s) of laps `from..to`, starting them `age` laps into the set with `load`
-    /// aboard and burning `burn` a lap:
-    /// `Σ fresh_k + age_k·(age + k − from) + load_k·(load − burn·(k − from))`
-    fn stint_s(&self, from: usize, to: usize, age: f64, load: f64, burn: f64) -> f64 {
+    /// The expected time (s) of laps `from..to`, starting them `age` laps of grip age into the
+    /// tyre, gaining `rate` a lap, with `load` aboard and burning `burn` a lap:
+    /// `Σ fresh_k + age_k·(age + rate·(k − from)) + load_k·(load − burn·(k − from))`
+    fn stint_s(&self, from: usize, to: usize, age: f64, rate: f64, load: f64, burn: f64) -> f64 {
         if to <= from {
             return 0.0;
         }
         let over = |sum: &[f64]| sum[to] - sum[from];
         let start = from as f64;
         over(&self.fresh)
-            + (age - start) * over(&self.age)
-            + over(&self.age_k)
+            + (age - rate * start) * over(&self.age)
+            + rate * over(&self.age_k)
             + (load + burn * start) * over(&self.load)
             - burn * over(&self.load_k)
     }
@@ -538,6 +545,8 @@ pub struct LapContext<'a> {
     pub lap_idx: usize,
     /// A stop may end this lap, by the car's own count
     pub pit_window_open: bool,
+    /// Our tyres left: what our stops may fit (a rival's are unlimited)
+    pub inventory: &'a TyreInventory,
 }
 
 /// A rival's stop at the end of this lap
@@ -570,7 +579,7 @@ pub fn rival_stop_chance(
     match rival_stop(params, &options, cover) {
         Some((pit_chance, fit)) => RivalDecision {
             pit_chance,
-            service: Some(options.service(fit)),
+            service: Some(options.service(&fit.unwrap_or(KEEP))),
         },
         None => RivalDecision {
             pit_chance: 0.0,
@@ -635,7 +644,7 @@ pub fn rival_stop_terms(
 ) -> (StopTerms, Option<PitServiceChoice>) {
     let options = StopOptions::new(car, ctx);
     let (terms, fit) = stop_terms(&options, cover, true);
-    let service = (terms != StopTerms::Out).then(|| options.service(fit));
+    let service = (terms != StopTerms::Out).then(|| options.service(&fit.unwrap_or(KEEP)));
     (terms, service)
 }
 
@@ -645,7 +654,7 @@ fn rival_stop(
     params: &StopModelParams,
     options: &StopOptions,
     cover: bool,
-) -> Option<(f64, Option<usize>)> {
+) -> Option<(f64, Option<Plan>)> {
     match stop_terms(options, cover, !params.use_fuel_only_timing) {
         (StopTerms::Out, _) => None,
         (terms, fit) => Some((terms.chance(params), fit)),
@@ -654,7 +663,7 @@ fn rival_stop(
 
 /// The hard limits, the fast skip, then the logit's terms (`gain_s` only `with_gain`: it's the
 /// costly one), and the tyres a stop fits
-fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> (StopTerms, Option<usize>) {
+fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> (StopTerms, Option<Plan>) {
     let (car, ctx) = (options.car, options.ctx);
     if options.laps == 0 {
         return (StopTerms::Out, None);
@@ -696,14 +705,14 @@ impl DefaultPolicy {
             return Move::StayOut;
         }
         if options.forced() {
-            return Move::BoxNow(options.service(options.best_now().1));
+            return Move::BoxNow(options.service(&options.best_now().1.unwrap_or(KEEP)));
         }
         if !ctx.pit_window_open || options.laps <= 1 {
             return Move::StayOut;
         }
         let (now_s, fit) = options.best_now();
         if options.gain_s(now_s) > DEFAULT_POLICY_MIN_GAIN_S {
-            Move::BoxNow(options.service(fit))
+            Move::BoxNow(options.service(&fit.unwrap_or(KEEP)))
         } else {
             Move::StayOut
         }
@@ -726,13 +735,14 @@ impl DecisionHook for KeepDefault {
     }
 }
 
-/// A stop's time lost (s): the lane, then refuelling `fill` and changing tyres (one after the
-/// other, or together), and any repair, the time stationary held to the rules' shortest stop
+/// A stop's time lost (s): the lane, then refuelling `fill` and changing tyres on `corners` of
+/// the four (one after the other, or together), and any repair, the time stationary held to the
+/// rules' shortest stop
 pub fn stop_time_s(
     costs: &PitCosts,
     uses_energy: bool,
     fill: f64,
-    change_tyres: bool,
+    corners: u8,
     repair_s: f64,
 ) -> f64 {
     let rate = if uses_energy {
@@ -745,11 +755,7 @@ pub fn stop_time_s(
     } else {
         0.0
     };
-    let tyres_s = if change_tyres {
-        non_neg(costs.tyre_change_s)
-    } else {
-        0.0
-    };
+    let tyres_s = non_neg(costs.tyre_change_s) * f64::from(corners.min(4)) / 4.0;
     let service_s = if costs.tyres_after_fuel {
         fuel_s + tyres_s
     } else {
@@ -759,16 +765,70 @@ pub fn stop_time_s(
     non_neg(costs.lane_loss_s) + stationary_s
 }
 
+/// A tyre a plan fits on one corner, as the closed form reads it
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    /// Its compound in the look-ahead
+    compound: usize,
+    /// A used tyre's place in the corner's pool ([`StopOptions::pool`]); `None` for a new one
+    used: Option<usize>,
+}
+
+/// What a stop fits, per corner FL FR RL RR: `None` keeps the corner's tyre. All `None` keeps the
+/// set
+type Plan = [Option<Fit>; 4];
+
+/// The plan that keeps every tyre
+const KEEP: Plan = [None; 4];
+
+/// One corner as the closed form runs it
+#[derive(Clone, Copy, Debug)]
+struct CornerRun {
+    /// Its compound in the look-ahead
+    compound: usize,
+    /// Laps its tyre has run at the start of the stint
+    laps: f64,
+    /// The look-ahead lap it reaches the wear floor on: it runs the laps before it.
+    /// `usize::MAX` when its tread isn't tracked
+    floor: usize,
+    /// Flat or detached: it can't run on
+    off: bool,
+}
+
+/// A used tyre in one of our corners' pools, as the closed form reads it
+#[derive(Clone, Copy, Debug)]
+struct UsedTyre {
+    /// Its compound in the look-ahead
+    compound: usize,
+    tread: f64,
+    /// The laps its tread is worth on the corner
+    laps: f64,
+}
+
+/// The most used tyres per corner the closed form reads, its freshest
+const MAX_POOL: usize = 64;
+
+/// What our inventory has left as the closed form's stops take from it
+#[derive(Clone, Copy, Debug)]
+struct Stock {
+    /// New dry tyres; `None`: unlimited
+    new_dry: Option<u32>,
+    /// Per corner, the pool's tyres already fitted, by place
+    taken: [u64; 4],
+}
+
 /// A car's stops at the end of this lap, compared in closed form over the look-ahead.
 ///
 /// `Δ = time to the flag(best plan that stops later, or not at all) − time to the flag(best stop
 /// now)`, positive when stopping now is better. Its assumptions, in one place:
-/// - a lap's time is the look-ahead's expected clear-road time, linear in the laps on the set and
-///   the load, plus the car's damage residual until a repair;
+/// - a lap's time is the look-ahead's expected clear-road time, linear in each corner's grip age
+///   (its laps at the corner's age rate) and the load, blended over the corners by pace weight,
+///   plus the car's damage residual until a repair;
 /// - a stop fills to the flag when the tank holds it, else fills up; it repairs when the residual
 ///   over the laps after it outweighs the repair;
-/// - any stops after it come when fuel (or, for us, the fresh set's wear floor) runs out, fill to
-///   the flag or up, and fit a fresh set of the same compound;
+/// - any stops after it come when fuel (or, for us, a corner's wear floor) runs out, fill to the
+///   flag or up, and fit a new set of the same compound, filled in where our inventory can't
+///   cover it (see [`StopOptions::fill`]);
 /// - the next stop can't wait past the fuel (or, for us, the wear floor), and a kept set of ours
 ///   must last its stint; wear is otherwise not a cost;
 /// - the pit window, if open now, stays open
@@ -777,99 +837,244 @@ struct StopOptions<'a> {
     ctx: LapContext<'a>,
     /// The look-ahead's table it reads: ours, or a class car's
     sums: &'a [PaceSums],
-    /// The car's compound in the look-ahead
-    current: usize,
+    /// The car's corners now
+    set: [CornerRun; 4],
+    /// Each corner's pace weight, and the grip age it gains a lap (ours at the corner model's
+    /// rates, a rival's one)
+    weight: [f64; 4],
+    rate: [f64; 4],
     /// Laps to the flag after this one
     laps: usize,
     /// Laps the car can still run before it must stop
     max_stay: usize,
-    /// Laps our set lasts before the wear floor; endless for a rival
+    /// Laps our set lasts before its first corner's wear floor; endless for a rival
     wear_laps: usize,
-    /// Our wear (% per lap at each wetness knot) per look-ahead compound; empty when we don't
-    /// track tread (rivals or unknown tread)
-    fresh_wear: Vec<[f64; KNOT_COUNT]>,
+    /// Our wear (% per lap at each wetness knot) per look-ahead compound and corner; empty when
+    /// we don't track tread (rivals or unknown tread)
+    wear: Vec<[[f64; KNOT_COUNT]; 4]>,
     /// Laps a full tank lasts
     tank_laps: usize,
     /// A flat or a detached wheel: the set can't be kept
     wheel_off: bool,
     /// The rules still want a stop onto another compound, and the look-ahead has one
     owes: bool,
+    /// The look-ahead lap a stop now reaches on its fuel, or the flag: corners that can't get
+    /// there take new tyres first
+    reach: usize,
+    /// Ours with a per-corner pit menu: a set the inventory can't cover is filled in
+    fill_in: bool,
+    /// Ours on a dry track with no rain chance left: wets don't cover for dry tyres
+    no_wets: bool,
+    /// Per corner, our used tyres in the look-ahead's compounds, the freshest first
+    pool: [Vec<UsedTyre>; 4],
+    /// Our inventory now; unlimited for a rival
+    stock: Stock,
 }
 
 impl<'a> StopOptions<'a> {
     fn new(car: &'a CarSimState, ctx: LapContext<'a>) -> Self {
         let look = ctx.lookahead;
+        let cal = ctx.cal;
         let laps = ctx.remaining_laps.min(look.laps());
-        let current = look.index(&car.compound);
-        let fresh_wear: Vec<[f64; KNOT_COUNT]> = if car.is_us && car.wear_left_pct.is_some() {
+        let tracked = car.is_us && car.tyres.iter().any(|t| t.tread_pct.is_some());
+        let wear: Vec<[[f64; KNOT_COUNT]; 4]> = if tracked {
             look.compounds
                 .iter()
-                .map(|c| {
-                    std::array::from_fn(|step| {
-                        non_neg(ctx.cal.our_wear_pct_per_lap(ctx.draw_idx, c, KNOTS[step]))
+                .map(|k| {
+                    std::array::from_fn(|c| {
+                        std::array::from_fn(|step| {
+                            non_neg(cal.corner_wear_pct_per_lap(ctx.draw_idx, k, KNOTS[step], c))
+                        })
                     })
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let wear_laps = match car.wear_left_pct {
-            Some(tread) => {
-                let wear = fresh_wear.get(current).copied().unwrap_or_else(|| {
-                    std::array::from_fn(|step| {
-                        non_neg(ctx.cal.our_wear_pct_per_lap(
-                            ctx.draw_idx,
-                            &car.compound,
-                            KNOTS[step],
-                        ))
-                    })
-                });
-                laps_to_wear_floor(tread, &wear, look, 0, laps)
+        let set: [CornerRun; 4] = std::array::from_fn(|c| {
+            let tyre = &car.tyres[c];
+            let compound = look.index(&tyre.compound);
+            let floor = match (tyre.tread_pct, wear.get(compound)) {
+                (Some(tread), Some(wear)) => laps_to_wear_floor(tread, &wear[c], look, 0, laps),
+                _ => usize::MAX,
+            };
+            CornerRun {
+                compound,
+                laps: non_neg(tyre.laps),
+                floor,
+                off: tyre.flat || tyre.detached,
             }
-            None => usize::MAX,
-        };
-        let wheel_off = car.tire_flat || car.wheel_detached;
+        });
+        let wear_laps = set.iter().map(|c| c.floor).min().unwrap_or(usize::MAX);
+        let wheel_off = set.iter().any(|c| c.off);
         let max_stay = if wheel_off {
             0
         } else {
             laps_of(car.fuel, car.burn_per_lap).min(wear_laps).min(laps)
         };
         // A compound owed rules out the car's own, when the look-ahead has another
-        let owes =
-            car.must_change_compound && look.compounds.iter().any(|c| !same_name(c, &car.compound));
+        let owes = car.owes() && look.compounds.iter().any(|k| pays(car, k));
+        let corners = cal.corners();
+        let rate = if car.is_us {
+            corners.age_rate()
+        } else {
+            [1.0; 4]
+        };
+        let burn = non_neg(car.burn_per_lap);
+        let fuel = non_neg(car.fuel);
+        let fill = (fuel_for_laps(laps, burn).min(non_neg(car.tank)) - fuel).max(0.0);
+        let inventory = ctx.inventory;
+        let fill_in = car.is_us && inventory.per_corner;
+        let mut pool: [Vec<UsedTyre>; 4] = Default::default();
+        if fill_in && !inventory.one_compound {
+            for (c, corner) in pool.iter_mut().enumerate() {
+                corner.extend(inventory.used[c].iter().filter_map(|tyre| {
+                    let tread = tyre.used_tread_pct?;
+                    let compound = look
+                        .compounds
+                        .iter()
+                        .position(|k| same_name(k, &tyre.compound))?;
+                    Some(UsedTyre {
+                        compound,
+                        tread,
+                        laps: cal.used_tyre_laps(&tyre.compound, tread, c),
+                    })
+                }));
+                corner.sort_by(|a, b| b.tread.total_cmp(&a.tread));
+                corner.truncate(MAX_POOL);
+            }
+        }
         Self {
             car,
             ctx,
             sums: look.table(car.is_us),
-            current,
+            set,
+            weight: corners.weight,
+            rate,
             laps,
             max_stay,
             wear_laps,
-            fresh_wear,
+            wear,
             tank_laps: laps_of(car.tank, car.burn_per_lap),
             wheel_off,
             owes,
+            reach: laps_of(fuel + fill, burn).min(laps),
+            fill_in,
+            no_wets: car.is_us && look.skipped_weather_draws,
+            pool,
+            stock: Stock {
+                new_dry: if car.is_us {
+                    inventory.new_dry_left
+                } else {
+                    None
+                },
+                taken: [0; 4],
+            },
         }
     }
 
-    /// Laps a fresh set of `compound` lasts from lap `from` before hitting [`WEAR_FLOOR_PCT`];
-    /// endless when tread is not tracked
-    fn fresh_wear_laps(&self, compound: usize, from: usize) -> usize {
-        let Some(wear) = self.fresh_wear.get(compound) else {
-            return usize::MAX;
-        };
-        laps_to_wear_floor(100.0, wear, self.ctx.lookahead, from, self.laps)
-    }
-
-    /// The tyres a stop may fit, as look-ahead compounds; `None` keeps the set. A compound owed
-    /// rules out the car's own, by name
-    fn fits(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+    /// The tyres a stop may fit: each look-ahead compound's new set, filled in where our
+    /// inventory can't cover it, then keeping the set. A compound owed rules out the car's own,
+    /// by name, and our wets are out on a dry track with no rain chance left
+    fn fits(&self) -> impl Iterator<Item = Plan> + '_ {
         let compounds = &self.ctx.lookahead.compounds;
         let keeps = !self.wheel_off && !self.owes;
         (0..compounds.len())
-            .filter(move |&c| !(self.owes && same_name(&compounds[c], &self.car.compound)))
-            .map(Some)
-            .chain(keeps.then_some(None))
+            .filter(move |&k| !(self.owes && !pays(self.car, &compounds[k])))
+            .filter(move |&k| !(self.no_wets && compounds[k].wet))
+            .filter_map(move |k| self.fill(k, &self.set, 0, self.reach, &self.stock))
+            .chain(keeps.then_some(KEEP))
+    }
+
+    /// A new set of look-ahead compound `k` on `set` at lap `from`, from `stock`: four new tyres
+    /// when it holds them. Otherwise, with a per-corner menu, it's filled in: new tyres first on
+    /// the corners that must change (at the floor, flat or off, or of the other kind, wet or dry)
+    /// or can't run to `reach` (the next stop or the flag), then by grip age (`w·ρ·laps`); then
+    /// the freshest used tyre of `k` that lasts a lap above the floor and has run fewer laps than
+    /// the one on, or relieves a corner that must change; else the corner keeps its tyre.
+    /// `None` when that changes nothing or leaves a corner that must change
+    fn fill(
+        &self,
+        k: usize,
+        set: &[CornerRun; 4],
+        from: usize,
+        reach: usize,
+        stock: &Stock,
+    ) -> Option<Plan> {
+        let compounds = &self.ctx.lookahead.compounds;
+        let new = Some(Fit {
+            compound: k,
+            used: None,
+        });
+        let wet = compounds[k].wet;
+        let new_left = if wet { None } else { stock.new_dry };
+        if new_left.is_none_or(|n| n >= 4) {
+            return Some([new; 4]);
+        }
+        if !self.fill_in {
+            return None;
+        }
+        let must: [bool; 4] = std::array::from_fn(|c| {
+            let corner = &set[c];
+            corner.floor <= from || corner.off || compounds[corner.compound].wet != wet
+        });
+        let mut order = [0, 1, 2, 3];
+        let age = |c: usize| self.weight[c] * self.rate[c] * set[c].laps;
+        let first = |c: usize| must[c] || set[c].floor < reach;
+        order.sort_by(|&a, &b| first(b).cmp(&first(a)).then(age(b).total_cmp(&age(a))));
+        let mut plan = KEEP;
+        for &c in order.iter().take(new_left.unwrap_or(0) as usize) {
+            plan[c] = new;
+        }
+        for c in 0..4 {
+            if plan[c].is_some() {
+                continue;
+            }
+            let used = self.pool[c].iter().enumerate().find(|&(i, tyre)| {
+                tyre.compound == k
+                    && stock.taken[c] & (1 << i) == 0
+                    && self.floor_of(k, c, tyre.tread, from) > from
+                    && (must[c] || tyre.laps < set[c].laps)
+            });
+            plan[c] = used.map(|(i, _)| Fit {
+                compound: k,
+                used: Some(i),
+            });
+            if plan[c].is_none() && must[c] {
+                return None;
+            }
+        }
+        plan.iter().any(Option::is_some).then_some(plan)
+    }
+
+    /// The look-ahead lap corner `c` reaches the wear floor on, on a tyre of compound `k` with
+    /// `tread` left at lap `from`; `usize::MAX` when tread isn't tracked
+    fn floor_of(&self, k: usize, c: usize, tread: f64, from: usize) -> usize {
+        match self.wear.get(k) {
+            Some(wear) => {
+                from + laps_to_wear_floor(tread, &wear[c], self.ctx.lookahead, from, self.laps)
+            }
+            None => usize::MAX,
+        }
+    }
+
+    /// `set` after a stop at lap `from` fits `plan`
+    fn after_stop(&self, set: &[CornerRun; 4], plan: &Plan, from: usize) -> [CornerRun; 4] {
+        std::array::from_fn(|c| match plan[c] {
+            None => set[c],
+            Some(Fit { compound, used }) => {
+                let (laps, tread) = match used {
+                    None => (0.0, 100.0),
+                    Some(i) => (self.pool[c][i].laps, self.pool[c][i].tread),
+                };
+                CornerRun {
+                    compound,
+                    laps,
+                    floor: self.floor_of(compound, c, tread, from),
+                    off: false,
+                }
+            }
+        })
     }
 
     /// A stop is forced: it can't run another lap, or a compound is still owed with only the
@@ -878,12 +1083,20 @@ impl<'a> StopOptions<'a> {
         self.max_stay == 0 || (self.owes && self.laps <= 1)
     }
 
-    /// Seconds to the flag of the best stop now, and the tyres it fits
-    fn best_now(&self) -> (f64, Option<usize>) {
+    /// One of our corners can't run the next lap (at the wear floor, flat or off) and no stop
+    /// relieves it: we're out of tyres
+    fn stranded(&self) -> bool {
+        self.laps > 0
+            && self.set.iter().any(|c| c.floor == 0 || c.off)
+            && !self.fits().any(|plan| plan != KEEP)
+    }
+
+    /// Seconds to the flag of the best stop now, and the tyres it fits; `None` with nothing to fit
+    fn best_now(&self) -> (f64, Option<Plan>) {
         self.fits()
-            .map(|fit| (self.time_to_flag_s(0, fit), fit))
+            .map(|plan| (self.time_to_flag_s(0, &plan), plan))
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap_or((f64::INFINITY, None))
+            .map_or((f64::INFINITY, None), |(time, plan)| (time, Some(plan)))
     }
 
     /// Δ against the best stop now, taking `now_s`, over the stays [`Self::scores`] picks
@@ -893,11 +1106,11 @@ impl<'a> StopOptions<'a> {
             if stay >= self.laps {
                 // To the flag without stopping, unless a compound is owed
                 if !self.owes {
-                    later_s = later_s.min(self.time_to_flag_s(stay, None));
+                    later_s = later_s.min(self.time_to_flag_s(stay, &KEEP));
                 }
             } else {
-                for fit in self.fits() {
-                    later_s = later_s.min(self.time_to_flag_s(stay, fit));
+                for plan in self.fits() {
+                    later_s = later_s.min(self.time_to_flag_s(stay, &plan));
                 }
             }
         }
@@ -934,17 +1147,44 @@ impl<'a> StopOptions<'a> {
             || likeliest(stay) != likeliest(stay - 1)
     }
 
-    /// Seconds to the flag running `stay` more laps on the set, then stopping to fit `fit` (`None`
-    /// keeps the set), unless `stay` reaches the flag
-    fn time_to_flag_s(&self, stay: usize, fit: Option<usize>) -> f64 {
+    /// The expected time (s) of laps `from..to` on `set` with `load` aboard, burning `burn` a lap:
+    /// a matched set's one stint, else each corner's at its grip age and rate, by pace weight
+    fn set_stint_s(
+        &self,
+        set: &[CornerRun; 4],
+        from: usize,
+        to: usize,
+        load: f64,
+        burn: f64,
+    ) -> f64 {
+        if let Some((k, laps)) = matched(set) {
+            return self.sums[k].stint_s(from, to, laps, 1.0, load, burn);
+        }
+        (0..4)
+            .map(|c| {
+                let (corner, rate) = (&set[c], self.rate[c]);
+                self.weight[c]
+                    * self.sums[corner.compound].stint_s(
+                        from,
+                        to,
+                        rate * corner.laps,
+                        rate,
+                        load,
+                        burn,
+                    )
+            })
+            .sum()
+    }
+
+    /// Seconds to the flag running `stay` more laps on the set, then stopping to fit `plan`
+    /// (`KEEP` keeps the set), unless `stay` reaches the flag
+    fn time_to_flag_s(&self, stay: usize, plan: &Plan) -> f64 {
         let (car, cal) = (self.car, self.ctx.cal);
         let burn = non_neg(car.burn_per_lap);
         let tank = non_neg(car.tank);
         let fuel = non_neg(car.fuel);
         let residual = non_neg(car.damage_residual_s);
-        let age = non_neg(car.tyre_age_laps);
-        let mut time =
-            self.sums[self.current].stint_s(0, stay, age, fuel, burn) + residual * stay as f64;
+        let mut time = self.set_stint_s(&self.set, 0, stay, fuel, burn) + residual * stay as f64;
         if stay >= self.laps {
             return time;
         }
@@ -958,41 +1198,72 @@ impl<'a> StopOptions<'a> {
             &cal.pit_costs,
             cal.uses_energy,
             fill,
-            fit.is_some(),
+            corners_changed(plan),
             repair_s,
         );
         if !repair {
             time += residual * after as f64;
         }
 
-        let (compound, mut age) = match fit {
-            Some(c) => (c, 0.0),
-            None => (self.current, age + stay as f64),
-        };
-        let (mut from, mut load, mut kept) = (stay, left + fill, fit.is_none());
+        let mut set = self.set;
+        for corner in &mut set {
+            corner.laps += stay as f64;
+        }
+        // A kept corner must run the lap after the stop
+        if *plan != KEEP
+            && (0..4).any(|c| plan[c].is_none() && (set[c].floor <= stay || set[c].off))
+        {
+            return f64::INFINITY;
+        }
+        let mut set = self.after_stop(&set, plan, stay);
+        let mut stock = self.stock;
+        take(&mut stock, plan, &self.ctx.lookahead.compounds);
+        // Later stops fit the plan's compound, or the car's when it keeps the set
+        let later = plan
+            .iter()
+            .flatten()
+            .next()
+            .map_or(self.set[0].compound, |fit| fit.compound);
+        let (mut from, mut load, mut kept) = (stay, left + fill, *plan == KEEP);
         loop {
             // At least a lap, so the stints always move on
             let fuel_laps = laps_of(load, burn).max(1);
             let stint_laps = if kept {
                 fuel_laps
             } else {
-                fuel_laps.min(self.fresh_wear_laps(compound, from).max(1))
+                let floor = set.iter().map(|c| c.floor).min().unwrap_or(usize::MAX);
+                fuel_laps.min(floor.saturating_sub(from).max(1))
             };
             let to = from.saturating_add(stint_laps).min(self.laps);
             if kept && to > self.wear_laps {
                 return f64::INFINITY;
             }
-            time += self.sums[compound].stint_s(from, to, age, load, burn);
+            time += self.set_stint_s(&set, from, to, load, burn);
             if to >= self.laps {
                 return time;
             }
-            // A later stop, when fuel or the fresh set's wear runs out
+            // A later stop, when fuel or a corner's wear runs out
+            for corner in &mut set {
+                corner.laps += (to - from) as f64;
+            }
             let left = (load - burn * (to - from) as f64).max(0.0);
             let target = fuel_for_laps(self.laps - to, burn).min(tank);
             let fill = (target - left).max(0.0);
             load = left.max(target);
-            time += stop_time_s(&cal.pit_costs, cal.uses_energy, fill, true, 0.0);
-            (from, age, kept) = (to, 0.0, false);
+            let reach = to.saturating_add(laps_of(load, burn)).min(self.laps);
+            let Some(next) = self.fill(later, &set, to, reach, &stock) else {
+                return f64::INFINITY;
+            };
+            time += stop_time_s(
+                &cal.pit_costs,
+                cal.uses_energy,
+                fill,
+                corners_changed(&next),
+                0.0,
+            );
+            set = self.after_stop(&set, &next, to);
+            take(&mut stock, &next, &self.ctx.lookahead.compounds);
+            (from, kept) = (to, false);
         }
     }
 
@@ -1002,16 +1273,18 @@ impl<'a> StopOptions<'a> {
         non_neg(self.car.damage_residual_s) * laps_after as f64 > non_neg(self.car.repair_s)
     }
 
-    /// The stop that fits `fit`, to the flag when the tank holds it, else full
-    fn service(&self, fit: Option<usize>) -> PitServiceChoice {
+    /// The stop that fits `plan`, to the flag when the tank holds it, else full
+    fn service(&self, plan: &Plan) -> PitServiceChoice {
         let car = self.car;
         let need = fuel_for_laps(self.laps, car.burn_per_lap);
+        let compounds = &self.ctx.lookahead.compounds;
         PitServiceChoice {
-            compound: fit.map_or_else(
-                || car.compound.clone(),
-                |c| self.ctx.lookahead.compounds[c].clone(),
-            ),
-            change_tyres: fit.is_some(),
+            tyres: std::array::from_fn(|c| {
+                plan[c].map(|fit| TyreFit {
+                    compound: compounds[fit.compound].clone(),
+                    used_tread_pct: fit.used.map(|i| self.pool[c][i].tread),
+                })
+            }),
             fuel: if need <= non_neg(car.tank) {
                 FuelTarget::ToFlag
             } else {
@@ -1021,18 +1294,31 @@ impl<'a> StopOptions<'a> {
         }
     }
 
+    /// Our expected clear-road time (s) on lap `k` ahead on `set`, without load, its corners
+    /// aged from lap 0
+    fn set_lap_s(&self, set: &[CornerRun; 4], k: usize) -> f64 {
+        let lap = |sums: &PaceSums, age: f64| sums.fresh_lap_s(k) + sums.age_per_lap_s(k) * age;
+        if let Some((compound, laps)) = matched(set) {
+            return lap(&self.sums[compound], laps + k as f64);
+        }
+        (0..4)
+            .map(|c| {
+                let (corner, rate) = (&set[c], self.rate[c]);
+                self.weight[c] * lap(&self.sums[corner.compound], rate * (corner.laps + k as f64))
+            })
+            .sum()
+    }
+
     /// The most a fresh set of any compound, the car's own included, could gain on the car's set
     /// to the flag: its time saved summed over the laps where it's faster. No plan of stops gains
     /// more, so below one lane loss no stop pays for itself
     fn switch_gain_s(&self) -> f64 {
-        let age = non_neg(self.car.tyre_age_laps);
-        let ours = &self.sums[self.current];
         self.sums
             .iter()
             .map(|new| {
                 (0..self.laps)
                     .map(|k| {
-                        let kept = ours.fresh_lap_s(k) + ours.age_per_lap_s(k) * (age + k as f64);
+                        let kept = self.set_lap_s(&self.set, k);
                         let fresh = new.fresh_lap_s(k) + new.age_per_lap_s(k) * k as f64;
                         (kept - fresh).max(0.0)
                     })
@@ -1040,6 +1326,46 @@ impl<'a> StopOptions<'a> {
             })
             .fold(0.0, f64::max)
     }
+}
+
+/// A matched set's compound and laps: every corner alike
+fn matched(set: &[CornerRun; 4]) -> Option<(usize, f64)> {
+    let first = &set[0];
+    set.iter()
+        .all(|c| c.compound == first.compound && c.laps == first.laps)
+        .then_some((first.compound, first.laps))
+}
+
+/// How many corners `plan` changes
+fn corners_changed(plan: &Plan) -> u8 {
+    plan.iter().filter(|fit| fit.is_some()).count() as u8
+}
+
+/// Takes `plan`'s tyres from `stock`
+fn take(stock: &mut Stock, plan: &Plan, compounds: &[Compound]) {
+    for (c, fit) in plan.iter().enumerate() {
+        match fit {
+            Some(Fit { used: Some(i), .. }) => stock.taken[c] |= 1 << i,
+            Some(Fit {
+                compound,
+                used: None,
+            }) if !compounds[*compound].wet => {
+                if let Some(left) = &mut stock.new_dry {
+                    *left = left.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether fitting `compound` pays some of what `car` owes the rules: a corner owing a move off
+/// another compound
+pub(crate) fn pays(car: &CarSimState, compound: &Compound) -> bool {
+    car.must_change_off
+        .iter()
+        .flatten()
+        .any(|owed| !same_name(compound, owed))
 }
 
 /// Laps a set starting at `tread` runs from lap `from` (up to `to`) before its tread falls to
@@ -1214,7 +1540,9 @@ impl RivalSeed {
         };
         car.burn_per_lap = self.burn_per_lap;
         car.fuel = now - self.burn_per_lap;
-        car.tyre_age_laps = self.tyre_age_laps + 1.0;
+        for tyre in &mut car.tyres {
+            tyre.laps = self.tyre_age_laps + 1.0;
+        }
     }
 }
 
@@ -1234,6 +1562,8 @@ pub struct OurStopTrace {
     /// The lap it's at the end of: 0 is our lap in progress at the root
     pub lap_idx: usize,
     pub service: PitServiceChoice,
+    /// What we run from there, on the front left
+    pub compound: Compound,
 }
 
 /// How one simulated race ended for us
@@ -1250,9 +1580,11 @@ pub struct RaceOutcome {
     /// Our race time (s) at each crossing of the line: the root lap's end first, then one a lap,
     /// to the flag or the last lap before we ran dry. Moves compare their times at a common lap
     pub our_crossings_s: Vec<f64>,
-    /// We set off on a lap without the fuel or energy for it (see [`laps_of`]); the race stops
-    /// there
+    /// We set off on a lap without the fuel or energy for it (see [`laps_of`]), or without a
+    /// tyre to last it; the race stops there
     pub ran_dry: bool,
+    /// It was the tyres: a corner at the wear floor (or flat or off) and none left to fit
+    pub ran_out_of_tyres: bool,
     /// Every car reached the flag, so the stop traces below cover the whole race: false when we
     /// ran dry or the race ran into [`MAX_SIM_LAPS`]
     pub reached_flag: bool,
@@ -1270,8 +1602,10 @@ pub struct LapResult {
     /// Our move at the line, a conditional one resolved: `StayOut` or `BoxNow`. `StayOut` when we
     /// didn't run this pass
     pub our_move: Move,
-    /// We set off on the next lap without the fuel or energy for it
+    /// We set off on the next lap without the fuel or energy for it, or without a tyre to last it
     pub ran_dry: bool,
+    /// It was the tyres
+    pub ran_out_of_tyres: bool,
 }
 
 /// Buffers a pass reuses, by car
@@ -1514,10 +1848,11 @@ impl<'a> Simulator<'a> {
         mountable: &[Compound],
     ) -> Self {
         let mut compounds: Vec<Compound> = Vec::new();
-        for compound in mountable
-            .iter()
-            .chain(root.cars.iter().map(|c| &c.compound))
-        {
+        for compound in mountable.iter().chain(
+            root.cars
+                .iter()
+                .flat_map(|c| c.tyres.iter().map(|t| &t.compound)),
+        ) {
             if !compounds
                 .iter()
                 .any(|known| known.name.eq_ignore_ascii_case(&compound.name))
@@ -1561,6 +1896,7 @@ impl<'a> Simulator<'a> {
             total_time_s: 0.0,
             our_crossings_s: Vec::new(),
             ran_dry: false,
+            ran_out_of_tyres: false,
             reached_flag: false,
             rival_first_stops: Vec::new(),
             our_later_stops: Vec::new(),
@@ -1602,6 +1938,7 @@ impl<'a> Simulator<'a> {
                         outcome.our_later_stops.push(OurStopTrace {
                             lap_idx,
                             service: service.clone(),
+                            compound: car.compound().clone(),
                         });
                     }
                 } else if !outcome
@@ -1612,7 +1949,7 @@ impl<'a> Simulator<'a> {
                     outcome.rival_first_stops.push(RivalStopTrace {
                         vehicle_id: car.vehicle_id,
                         lap_idx,
-                        compound: car.compound.clone(),
+                        compound: car.compound().clone(),
                     });
                 }
                 if lap_idx == 0 && ahead == Some(car.vehicle_id) {
@@ -1628,6 +1965,7 @@ impl<'a> Simulator<'a> {
             }
             if lap.ran_dry {
                 outcome.ran_dry = true;
+                outcome.ran_out_of_tyres = lap.ran_out_of_tyres;
                 break;
             }
             if self.scratch.runs[us] {
@@ -1726,7 +2064,7 @@ impl<'a> Simulator<'a> {
         };
         if let (Some(i), Some(wetness)) = (us, our_wetness) {
             let car = &mut state.cars[i];
-            car.burn_per_lap = our_burn(car, &car.compound, wetness);
+            car.burn_per_lap = our_burn(car, car.compound(), wetness);
         }
         let ctx_of = |i: usize, car: &CarSimState| LapContext {
             cal,
@@ -1735,6 +2073,7 @@ impl<'a> Simulator<'a> {
             remaining_laps: left[i],
             lap_idx: own_lap(i, car) as usize,
             pit_window_open: state.pit_window_open(car.laps),
+            inventory: &state.inventory,
         };
 
         // Stops at the line: the rivals' first, as a conditional move of ours reads them. A
@@ -1760,7 +2099,7 @@ impl<'a> Simulator<'a> {
                     RngPurpose::RivalPit,
                 );
                 if rng.next_f64() < chance {
-                    services[i] = Some(options.service(fit));
+                    services[i] = Some(options.service(&fit.unwrap_or(KEEP)));
                 }
             }
         }
@@ -1789,8 +2128,11 @@ impl<'a> Simulator<'a> {
                 })
             };
             our_move = resolve(chosen, stops);
-            let changes_tyres = matches!(&our_move, Move::BoxNow(service) if service.change_tyres);
-            if (car.tire_flat || car.wheel_detached) && !changes_tyres {
+            // A flat or detached wheel takes a tyre
+            let off = |c: usize| car.tyres[c].flat || car.tyres[c].detached;
+            let relieves = matches!(&our_move, Move::BoxNow(service)
+                if (0..4).all(|c| !off(c) || service.tyres[c].is_some()));
+            if (0..4).any(off) && !relieves {
                 our_move = default_move();
             }
             if let Move::BoxNow(service) = &our_move {
@@ -1805,17 +2147,38 @@ impl<'a> Simulator<'a> {
             let mut sets_off_s = car.race_time_s;
             if runs[i] {
                 if let Some(service) = &services[i] {
-                    if service.change_tyres
+                    if let Some(fit) = service.tyres.iter().flatten().next()
                         && let Some(wetness) = our_wetness.filter(|_| car.is_us)
                     {
-                        car.burn_per_lap = our_burn(car, &service.compound, wetness);
+                        car.burn_per_lap = our_burn(car, &fit.compound, wetness);
                     }
-                    sets_off_s += pit(car, service, left[i], &seed.pit_costs, cal.uses_energy);
+                    let inventory = &mut state.inventory;
+                    sets_off_s += pit(car, service, left[i], &seed.pit_costs, cal, inventory);
                 }
                 car.pitted_this_lap = services[i].is_some();
                 ran_dry |= car.is_us && laps_of(car.fuel, car.burn_per_lap) == 0;
             }
             start.push(sets_off_s);
+        }
+        // Out of tyres: a corner of ours can't run the next lap and nothing is left to fit. Only
+        // a limited inventory can run out
+        let mut ran_out_of_tyres = false;
+        if let Some(i) = us
+            && !ran_dry
+            && state.inventory.new_dry_left.is_some()
+        {
+            let car = &state.cars[i];
+            let ctx = LapContext {
+                cal,
+                draw_idx: draw,
+                lookahead: &cache.ahead_at(car.race_time_s).lookahead,
+                remaining_laps: left[i],
+                lap_idx: own_lap(i, car) as usize,
+                pit_window_open: state.pit_window_open(car.laps),
+                inventory: &state.inventory,
+            };
+            ran_out_of_tyres = StopOptions::new(car, ctx).stranded();
+            ran_dry |= ran_out_of_tyres;
         }
 
         // The next lap's clear-road time with the car's own noise, at the weather halfway round
@@ -1828,7 +2191,6 @@ impl<'a> Simulator<'a> {
         {
             cache.fill_weather(env, seed, point);
         }
-        let age_unit = cal.tyre_wear_multiplier();
         let noise_sd = non_neg(cal.lap_noise_sd);
         lap_s.clear();
         arrival.clear();
@@ -1841,10 +2203,9 @@ impl<'a> Simulator<'a> {
                 continue;
             }
             let mid = &cache.weather[cache.mid_lap(start[i])];
-            let conditions = LapConditions {
-                compound: &car.compound,
+            let conditions = SetConditions {
+                tyres: &car.tyres,
                 wetness: mid.wetness(&env.weather_model.water),
-                tyre_age: non_neg(car.tyre_age_laps) * age_unit,
                 load: non_neg(car.fuel),
                 lapped: false,
                 track_c: mid.track_c,
@@ -1855,7 +2216,7 @@ impl<'a> Simulator<'a> {
                 own_lap(i, car),
                 RngPurpose::LapNoise,
             );
-            let clear_s = cal.lap_time_s(draw, car.vehicle_id, &conditions);
+            let clear_s = cal.set_lap_time_s(draw, car.vehicle_id, &conditions);
             let time_s =
                 clear_s * (noise_sd * normal(&mut rng)).exp() + non_neg(car.damage_residual_s);
             lap_s.push(time_s);
@@ -1925,9 +2286,12 @@ impl<'a> Simulator<'a> {
                 continue;
             }
             car.fuel -= non_neg(car.burn_per_lap);
-            car.tyre_age_laps = non_neg(car.tyre_age_laps) + 1.0;
-            if let Some(tread) = &mut car.wear_left_pct {
-                *tread -= non_neg(cal.our_wear_pct_per_lap(draw, &car.compound, wetness[i]));
+            for (c, tyre) in car.tyres.iter_mut().enumerate() {
+                tyre.laps = non_neg(tyre.laps) + 1.0;
+                if let Some(tread) = &mut tyre.tread_pct {
+                    let wear = cal.corner_wear_pct_per_lap(draw, &tyre.compound, wetness[i], c);
+                    *tread -= non_neg(wear);
+                }
             }
             car.laps += 1;
         }
@@ -1939,7 +2303,11 @@ impl<'a> Simulator<'a> {
         let point = cache.weather_at(leader_after_s);
         cache.fill_weather(env, seed, point);
         state.weather = cache.weather[point].clone();
-        LapResult { our_move, ran_dry }
+        LapResult {
+            our_move,
+            ran_dry,
+            ran_out_of_tyres,
+        }
     }
 
     /// The rain's level at the weather point nearest `t`
@@ -1984,14 +2352,16 @@ fn resolve(chosen: Move, stops: impl Fn(i64) -> bool) -> Move {
     }
 }
 
-/// Carries out `service` on `car` at the line with `remaining` laps to the flag: fuel, tyres and
-/// repair. Returns the time it loses
+/// Carries out `service` on `car` at the line with `remaining` laps to the flag: fuel, tyres per
+/// corner (ours taken from `inventory`, the tyres taken off joining it) and repair. Returns the
+/// time it loses at `costs`
 fn pit(
     car: &mut CarSimState,
     service: &PitServiceChoice,
     remaining: usize,
     costs: &PitCosts,
-    uses_energy: bool,
+    cal: &FittedCalibration,
+    inventory: &mut TyreInventory,
 ) -> f64 {
     let burn = non_neg(car.burn_per_lap);
     let wanted = match service.fuel {
@@ -2002,19 +2372,28 @@ fn pit(
     let fuel = non_neg(car.fuel);
     let fill = (wanted.min(non_neg(car.tank)) - fuel).max(0.0);
     car.fuel = fuel + fill;
-    if service.change_tyres {
-        if !service
-            .compound
-            .name
-            .eq_ignore_ascii_case(&car.compound.name)
+    if car.is_us {
+        inventory.take(&service.tyres, &car.tyres);
+    }
+    for (c, fit) in service.tyres.iter().enumerate() {
+        let Some(fit) = fit else { continue };
+        let owed = &mut car.must_change_off[c];
+        if owed
+            .as_ref()
+            .is_some_and(|owed| !owed.name.eq_ignore_ascii_case(&fit.compound.name))
         {
-            car.must_change_compound = false;
+            *owed = None;
         }
-        car.compound = service.compound.clone();
-        car.tyre_age_laps = 0.0;
-        car.wear_left_pct = car.wear_left_pct.map(|_| 100.0);
-        car.tire_flat = false;
-        car.wheel_detached = false;
+        let (laps, tread) = match fit.used_tread_pct {
+            None => (0.0, 100.0),
+            Some(tread) => (cal.used_tyre_laps(&fit.compound, tread, c), tread),
+        };
+        let tyre = &mut car.tyres[c];
+        tyre.compound = fit.compound.clone();
+        tyre.laps = laps;
+        tyre.tread_pct = tyre.tread_pct.map(|_| tread);
+        tyre.flat = false;
+        tyre.detached = false;
     }
     let repair_s = if service.repair_bodywork {
         let repair_s = non_neg(car.repair_s);
@@ -2024,7 +2403,13 @@ fn pit(
     } else {
         0.0
     };
-    stop_time_s(costs, uses_energy, fill, service.change_tyres, repair_s)
+    stop_time_s(
+        costs,
+        cal.uses_energy,
+        fill,
+        service.corners_changed(),
+        repair_s,
+    )
 }
 
 /// Whether `car` is ahead of `other` in the class: more laps, or as many in less time. Right at
@@ -2051,8 +2436,10 @@ pub(super) mod tests {
     use super::*;
     use crate::engineer::{
         strategy::{
+            TyreFit,
             calibration::{
-                CarAhead, CarNow, FitContext, LapConditions, LapPool, LapRow, SessionId,
+                CarAhead, CarNow, CornerModel, FitContext, LapConditions, LapPool, LapRow,
+                SessionId,
             },
             priors::ShippedPriors,
         },
@@ -2224,7 +2611,56 @@ pub(super) mod tests {
             remaining_laps,
             lap_idx,
             pit_window_open: true,
+            inventory: &UNLIMITED,
         }
+    }
+
+    /// Today's world: unlimited new sets, no per-corner menu
+    pub(crate) static UNLIMITED: TyreInventory = TyreInventory {
+        new_dry_left: None,
+        used: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        per_corner: false,
+        one_compound: false,
+    };
+
+    /// `car` with every corner `laps` laps old
+    pub(crate) fn aged(mut car: CarSimState, laps: f64) -> CarSimState {
+        for tyre in &mut car.tyres {
+            tyre.laps = laps;
+        }
+        car
+    }
+
+    /// `car` with `tread` left on every corner
+    pub(crate) fn treaded(mut car: CarSimState, tread: Option<f64>) -> CarSimState {
+        for tyre in &mut car.tyres {
+            tyre.tread_pct = tread;
+        }
+        car
+    }
+
+    /// `car` with every wheel flat or detached, as `race_root` reads either today
+    pub(crate) fn wheels_off(mut car: CarSimState, flat: bool, detached: bool) -> CarSimState {
+        for tyre in &mut car.tyres {
+            tyre.flat = flat;
+            tyre.detached = detached;
+        }
+        car
+    }
+
+    /// The compound `service` fits as a new set on all four corners
+    pub(crate) fn new_set_of(service: &PitServiceChoice) -> Option<&Compound> {
+        let first = service.tyres[0].as_ref()?;
+        service
+            .tyres
+            .iter()
+            .all(|t| t.as_ref() == Some(first) && first.used_tread_pct.is_none())
+            .then_some(&first.compound)
+    }
+
+    /// The compound `service` fits first
+    fn fitted_compound(service: &PitServiceChoice) -> &Compound {
+        &service.tyres.iter().flatten().next().unwrap().compound
     }
 
     /// A rival 10 laps into its set, with 20 laps of fuel in a 75 L tank
@@ -2232,20 +2668,16 @@ pub(super) mod tests {
         CarSimState {
             vehicle_id: 2,
             is_us: false,
-            compound,
-            tyre_age_laps: 10.0,
+            tyres: CornerTyre::matched(&compound, 10.0, None),
             fuel: 50.0,
             burn_per_lap: 2.5,
             tank: 75.0,
-            wear_left_pct: None,
-            tire_flat: false,
-            wheel_detached: false,
             heavy_damage: false,
             damage_residual_s: 0.0,
             repair_s: 0.0,
             pit_requested: false,
             pitted_this_lap: false,
-            must_change_compound: false,
+            must_change_off: [None, None, None, None],
             race_time_s: 1200.0,
             laps: 10,
         }
@@ -2253,12 +2685,14 @@ pub(super) mod tests {
 
     /// Us, with 80% tread left
     pub(crate) fn us(compound: Compound) -> CarSimState {
-        CarSimState {
-            vehicle_id: US,
-            is_us: true,
-            wear_left_pct: Some(80.0),
-            ..rival(compound)
-        }
+        treaded(
+            CarSimState {
+                vehicle_id: US,
+                is_us: true,
+                ..rival(compound)
+            },
+            Some(80.0),
+        )
     }
 
     /// The shipped stop model's means
@@ -2340,7 +2774,14 @@ pub(super) mod tests {
         };
         let root = rival_stop_chance(&model, &requested, ctx(&cal, &dry_look, 20, 0), false);
         assert_eq!(root.pit_chance, 1.0);
-        assert!(!root.service.unwrap().compound.wet);
+        assert!(
+            root.service
+                .unwrap()
+                .tyres
+                .iter()
+                .flatten()
+                .all(|t| !t.compound.wet)
+        );
         let next = rival_stop_chance(&model, &requested, ctx(&cal, &dry_look, 20, 1), false);
         assert!(next.pit_chance < 0.5, "{next:?}");
         // Fuel for less than the next lap forces a stop
@@ -2376,8 +2817,16 @@ pub(super) mod tests {
             in_rain.pit_chance > in_dry.pit_chance + 0.2,
             "{in_dry:?} {in_rain:?}"
         );
-        assert!(in_rain.service.unwrap().compound.wet);
-        assert!(!in_dry.service.unwrap().compound.wet);
+        assert!(fitted_compound(&in_rain.service.unwrap()).wet);
+        assert!(
+            in_dry
+                .service
+                .unwrap()
+                .tyres
+                .iter()
+                .flatten()
+                .all(|t| !t.compound.wet)
+        );
         // Covering a car that stopped last lap raises the chance too
         let covering = rival_stop_chance(&model, &short, ctx(&cal, &dry_look, 20, 3), true);
         assert!(covering.pit_chance > in_dry.pit_chance);
@@ -2386,7 +2835,7 @@ pub(super) mod tests {
         let in_dry = rival_stop_chance(&fuel_only, &short, ctx(&cal, &dry_look, 20, 3), false);
         let in_rain = rival_stop_chance(&fuel_only, &short, ctx(&cal, &rain_look, 20, 3), false);
         assert!((in_rain.pit_chance - in_dry.pit_chance).abs() < 1e-12);
-        assert!(in_rain.service.unwrap().compound.wet);
+        assert!(fitted_compound(&in_rain.service.unwrap()).wet);
         // Far from the fuel limit with nothing to gain from another compound: skipped
         let full = rival_stop_chance(&model, &rival(medium()), ctx(&cal, &dry_look, 10, 3), false);
         assert_eq!(
@@ -2413,34 +2862,24 @@ pub(super) mod tests {
         let look = lookahead(&cal, &dry(), &dry_forecast(), 2);
         let rate = cal.our_wear_pct_per_lap(DRAW, &wet(), 0.0);
         assert!(rate > 2.0, "{rate}");
-        let fresh_enough = CarSimState {
-            tyre_age_laps: 0.0,
-            wear_left_pct: Some(WEAR_FLOOR_PCT + 2.5 * rate),
-            ..us(wet())
-        };
+        let fresh_enough = treaded(aged(us(wet()), 0.0), Some(WEAR_FLOOR_PCT + 2.5 * rate));
         assert_eq!(
             DefaultPolicy::choose(&fresh_enough, ctx(&cal, &look, 2, 4)),
             Move::StayOut
         );
         // Half a lap's tread above the floor: the next lap would cross it
-        let worn = CarSimState {
-            wear_left_pct: Some(WEAR_FLOOR_PCT + 0.5 * rate),
-            ..fresh_enough.clone()
-        };
+        let worn = treaded(fresh_enough.clone(), Some(WEAR_FLOOR_PCT + 0.5 * rate));
         let chosen = DefaultPolicy::choose(&worn, ctx(&cal, &look, 2, 4));
         assert!(
-            matches!(chosen, Move::BoxNow(ref s) if s.change_tyres && !s.compound.wet),
+            matches!(chosen, Move::BoxNow(ref s) if new_set_of(s).is_some_and(|c| !c.wet)),
             "{chosen:?}"
         );
         // Tread for one more lap, not two: the stop can't be avoided, so it comes now, before
         // another slow lap on Wets
-        let one_more = CarSimState {
-            wear_left_pct: Some(WEAR_FLOOR_PCT + 1.5 * rate),
-            ..fresh_enough.clone()
-        };
+        let one_more = treaded(fresh_enough.clone(), Some(WEAR_FLOOR_PCT + 1.5 * rate));
         let chosen = DefaultPolicy::choose(&one_more, ctx(&cal, &look, 2, 4));
         assert!(
-            matches!(chosen, Move::BoxNow(ref s) if s.change_tyres && !s.compound.wet),
+            matches!(chosen, Move::BoxNow(ref s) if new_set_of(s).is_some_and(|c| !c.wet)),
             "{chosen:?}"
         );
     }
@@ -2492,12 +2931,16 @@ pub(super) mod tests {
         let look = lookahead(&cal, &dry(), &dry_forecast(), 25);
         // 1) At 90% tread (~7 laps left on the faster Wets): DefaultPolicy must NOT chain a fresh
         //    Wet stop now; staying out until the wear floor and then taking Mediums is faster.
-        let car = CarSimState {
-            fuel: 70.0,
-            tyre_age_laps: 1.0,
-            wear_left_pct: Some(90.0),
-            ..us(wet())
-        };
+        let car = treaded(
+            aged(
+                CarSimState {
+                    fuel: 70.0,
+                    ..us(wet())
+                },
+                1.0,
+            ),
+            Some(90.0),
+        );
         assert_eq!(
             DefaultPolicy::choose(&car, ctx(&cal, &look, 25, 4)),
             Move::StayOut,
@@ -2505,13 +2948,10 @@ pub(super) mod tests {
         );
         // 2) At the wear floor (forced stop now, 25 laps left): fresh Wets would require multiple
         //    wear stops, so DefaultPolicy switches to Mediums even though Wets are 2% faster.
-        let at_floor = CarSimState {
-            wear_left_pct: Some(WEAR_FLOOR_PCT),
-            ..car
-        };
+        let at_floor = treaded(car, Some(WEAR_FLOOR_PCT));
         let chosen = DefaultPolicy::choose(&at_floor, ctx(&cal, &look, 25, 4));
         assert!(
-            matches!(chosen, Move::BoxNow(ref s) if s.change_tyres && !s.compound.wet),
+            matches!(chosen, Move::BoxNow(ref s) if new_set_of(s).is_some_and(|c| !c.wet)),
             "expected switch to Medium at wear floor, got {chosen:?}"
         );
     }
@@ -2555,12 +2995,16 @@ pub(super) mod tests {
         let mut rng = KeyedRng::new(1, 0, 0, RngPurpose::ParamDraw);
         let cal = LapPool::new().fit(&ctx_fit, &priors, &mut rng);
         let look = lookahead(&cal, &dry(), &dry_forecast(), 25);
-        let car = CarSimState {
-            fuel: 52.0,
-            tyre_age_laps: 1.0,
-            wear_left_pct: Some(98.0),
-            ..us(medium())
-        };
+        let car = treaded(
+            aged(
+                CarSimState {
+                    fuel: 52.0,
+                    ..us(medium())
+                },
+                1.0,
+            ),
+            Some(98.0),
+        );
         assert_eq!(DefaultPolicy::choose(&car, ctx(&cal, &look, 25, 4)), Move::StayOut);
     }
 
@@ -2581,7 +3025,8 @@ pub(super) mod tests {
         assert!(
             matches!(
                 chosen,
-                Move::BoxNow(ref s) if s.change_tyres && s.compound.wet && s.repair_bodywork
+                Move::BoxNow(ref s)
+                    if new_set_of(s).is_some_and(|c| c.wet) && s.repair_bodywork
             ),
             "{chosen:?}"
         );
@@ -2600,25 +3045,16 @@ pub(super) mod tests {
                 fuel: 0.9 * 2.5,
                 ..last.clone()
             },
-            CarSimState {
-                tire_flat: true,
-                ..last.clone()
-            },
-            CarSimState {
-                wear_left_pct: Some(WEAR_FLOOR_PCT),
-                ..last.clone()
-            },
+            wheels_off(last.clone(), true, false),
+            treaded(last.clone(), Some(WEAR_FLOOR_PCT)),
         ] {
             let chosen = DefaultPolicy::choose(&forced, ctx(&cal, &look, 1, 4));
             assert!(matches!(chosen, Move::BoxNow(_)), "{forced:?}: {chosen:?}");
         }
-        let flat = CarSimState {
-            tire_flat: true,
-            ..last.clone()
-        };
+        let flat = wheels_off(last.clone(), true, false);
         let chosen = DefaultPolicy::choose(&flat, ctx(&cal, &look, 1, 4));
         assert!(
-            matches!(chosen, Move::BoxNow(ref s) if s.change_tyres),
+            matches!(chosen, Move::BoxNow(ref s) if s.corners_changed() == 4),
             "{chosen:?}"
         );
         // At the flag nothing stops us, a flat included
@@ -2662,19 +3098,23 @@ pub(super) mod tests {
                         burn_per_lap: 0.0,
                         ..rival(medium())
                     },
-                    CarSimState {
-                        fuel: f64::NAN,
-                        tyre_age_laps: f64::NAN,
-                        tank: 0.0,
-                        ..rival(wet())
-                    },
-                    CarSimState {
-                        burn_per_lap: f64::NAN,
-                        wear_left_pct: Some(f64::NAN),
-                        damage_residual_s: f64::INFINITY,
-                        must_change_compound: true,
-                        ..us(medium())
-                    },
+                    aged(
+                        CarSimState {
+                            fuel: f64::NAN,
+                            tank: 0.0,
+                            ..rival(wet())
+                        },
+                        f64::NAN,
+                    ),
+                    treaded(
+                        CarSimState {
+                            burn_per_lap: f64::NAN,
+                            damage_residual_s: f64::INFINITY,
+                            must_change_off: std::array::from_fn(|_| Some(medium())),
+                            ..us(medium())
+                        },
+                        Some(f64::NAN),
+                    ),
                 ] {
                     for params in [&params(false), &params(true), &nan_params] {
                         let d =
@@ -2712,9 +3152,9 @@ pub(super) mod tests {
         };
         let options = StopOptions::new(&car, ctx(&cal, &look, 7, 3));
         let fill = fuel_for_laps(7, 2.52) - car.fuel;
-        let by_hand = stop_time_s(&cal.pit_costs, false, fill, false, 0.0)
-            + options.sums[options.current].stint_s(0, 7, 10.0, car.fuel + fill, 2.52);
-        let keep_now = options.time_to_flag_s(0, None);
+        let by_hand = stop_time_s(&cal.pit_costs, false, fill, 0, 0.0)
+            + options.sums[options.set[0].compound].stint_s(0, 7, 10.0, 1.0, car.fuel + fill, 2.52);
+        let keep_now = options.time_to_flag_s(0, &KEEP);
         assert!(
             (keep_now - by_hand).abs() < 1e-9,
             "{keep_now} against {by_hand}"
@@ -2774,12 +3214,14 @@ pub(super) mod tests {
         assert!(class_lap(&fast) < class_lap(&slow));
         let model = params(false);
         // Fuel far past the flag on a fresh set, three laps to go: skipped
-        let fresh = CarSimState {
-            tyre_age_laps: 0.0,
-            fuel: 1000.0,
-            tank: 1000.0,
-            ..rival(slow)
-        };
+        let fresh = aged(
+            CarSimState {
+                fuel: 1000.0,
+                tank: 1000.0,
+                ..rival(slow)
+            },
+            0.0,
+        );
         let d = rival_stop_chance(&model, &fresh, ctx(&cal, &look, 3, 3), false);
         assert_eq!(
             d,
@@ -2789,10 +3231,7 @@ pub(super) mod tests {
             }
         );
         // On a 60-lap-old set with 60 laps to go, fresh tyres win back far more: scored
-        let old = CarSimState {
-            tyre_age_laps: 60.0,
-            ..fresh
-        };
+        let old = aged(fresh, 60.0);
         let d = rival_stop_chance(&model, &old, ctx(&cal, &look, 60, 3), false);
         assert!(d.service.is_some(), "{d:?}");
     }
@@ -2846,10 +3285,7 @@ pub(super) mod tests {
                 fuel: 10.0,
                 ..rival(medium())
             },
-            CarSimState {
-                tyre_age_laps: 25.0,
-                ..rival(medium())
-            },
+            aged(rival(medium()), 25.0),
         ] {
             let [as_us, as_other] = [&looks[0], &looks[1]]
                 .map(|look| rival_stop_chance(&model, &car, ctx(&cal, look, 25, 3), false));
@@ -2863,6 +3299,7 @@ pub(super) mod tests {
             pit_window: None,
             weather,
             cars,
+            inventory: TyreInventory::default(),
         }
     }
 
@@ -2878,12 +3315,12 @@ pub(super) mod tests {
 
     /// A new set of `compound`, fuel to the flag
     pub(crate) fn new_set(compound: Compound) -> PitServiceChoice {
-        PitServiceChoice {
-            compound,
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        }
+        PitServiceChoice::new_set(compound, FuelTarget::ToFlag)
+    }
+
+    /// Fuel to the flag, every tyre kept
+    fn keep() -> PitServiceChoice {
+        PitServiceChoice::keep(FuelTarget::ToFlag)
     }
 
     /// Race `race_id` from `root` under `forecast` with `root_move`, Mediums and Wets mountable
@@ -2948,13 +3385,15 @@ pub(super) mod tests {
         // Review Focus #2: no rivals at all, a dry 45-lap race and a 30-lap tank, one lap run
         let cal = calibration(1.0);
         assert!(cal.rivals.is_empty());
-        let alone = CarSimState {
-            tyre_age_laps: 1.0,
-            fuel: 75.0 - 2.5,
-            race_time_s: LAP_S,
-            laps: 1,
-            ..us(medium())
-        };
+        let alone = aged(
+            CarSimState {
+                fuel: 75.0 - 2.5,
+                race_time_s: LAP_S,
+                laps: 1,
+                ..us(medium())
+            },
+            1.0,
+        );
         let root = race(RaceLength::Laps { total: 45 }, dry(), vec![alone]);
         let model = fitted();
         let forecast = dry_forecast();
@@ -3042,17 +3481,16 @@ pub(super) mod tests {
             race_time_s: 999.2,
             ..ours.clone()
         };
-        let slow = CarSimState {
-            vehicle_id: 2,
-            is_us: false,
-            wear_left_pct: None,
-            ..slow
-        };
+        let slow = treaded(
+            CarSimState {
+                vehicle_id: 2,
+                is_us: false,
+                ..slow
+            },
+            None,
+        );
         // Fuel only, as the later stop staying out
-        let box_now = Move::BoxNow(PitServiceChoice {
-            change_tyres: false,
-            ..new_set(medium())
-        });
+        let box_now = Move::BoxNow(keep());
         let (mut held, mut gain_s, mut clean_gain_s) = (0, 0.0, 0.0);
         let races = 8;
         for race_id in 0..races {
@@ -3060,9 +3498,9 @@ pub(super) mod tests {
             assert!(cal.passing_chance(draw, 1.5) < 0.1);
             let at = |car: &CarSimState| {
                 let lap = LapConditions {
-                    compound: &car.compound,
+                    compound: car.compound(),
                     wetness: 0.0,
-                    tyre_age: car.tyre_age_laps,
+                    tyre_age: car.tyres[0].laps,
                     load: car.fuel,
                     lapped: false,
                     track_c: 25.0,
@@ -3120,22 +3558,28 @@ pub(super) mod tests {
         let cal = calibration(1.0);
         let model = fitted();
         let forecast = dry_forecast();
-        let hurt = CarSimState {
-            tire_flat: true,
-            wheel_detached: true,
-            heavy_damage: true,
-            damage_residual_s: 2.5,
-            repair_s: 20.0,
-            ..us(medium())
-        };
+        let hurt = wheels_off(
+            CarSimState {
+                heavy_damage: true,
+                damage_residual_s: 2.5,
+                repair_s: 20.0,
+                ..us(medium())
+            },
+            true,
+            true,
+        );
         let race_seed = seed(1, &cal);
         let after = |car: &CarSimState, change_tyres: bool, repair_bodywork: bool| {
             let root = race(RaceLength::Laps { total: 30 }, dry(), vec![car.clone()]);
             let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+            let tyres = if change_tyres {
+                new_set(medium())
+            } else {
+                keep()
+            };
             let service = PitServiceChoice {
-                change_tyres,
                 repair_bodywork,
-                ..new_set(medium())
+                ..tyres
             };
             let mut state = root.clone();
             let step = sim.step_lap(
@@ -3151,26 +3595,23 @@ pub(super) mod tests {
 
         // 1) New tyres clear the flat and the detached wheel, not the bodywork
         let tyres = after(&hurt, true, false);
-        assert!(!tyres.tire_flat && !tyres.wheel_detached);
+        assert!(tyres.tyres.iter().all(|t| !t.flat && !t.detached));
         assert_eq!(tyres.damage_residual_s, 2.5);
         assert!(tyres.heavy_damage);
-        assert_eq!(tyres.tyre_age_laps, 1.0);
-        assert!(tyres.wear_left_pct.unwrap() < 100.0 && tyres.wear_left_pct.unwrap() > 95.0);
+        assert!(tyres.tyres.iter().all(|t| t.laps == 1.0));
+        let tread = tyres.tyres[0].tread_pct.unwrap();
+        assert!(tread < 100.0 && tread > 95.0);
         assert!(tyres.pitted_this_lap);
         // 2) A repair alone clears the bodywork, not the tyres' age (with a wheel off it can't
         // be had: see `flat_or_detached_wheel_forces_new_tyres_whatever_our_move`)
-        let bodywork = CarSimState {
-            tire_flat: false,
-            wheel_detached: false,
-            ..hurt.clone()
-        };
+        let bodywork = wheels_off(hurt.clone(), false, false);
         let repaired = after(&bodywork, false, true);
-        assert_eq!(repaired.tyre_age_laps, bodywork.tyre_age_laps + 1.0);
+        assert_eq!(repaired.tyres[0].laps, bodywork.tyres[0].laps + 1.0);
         assert_eq!(repaired.damage_residual_s, 0.0);
         assert!(!repaired.heavy_damage);
         // 3) Both: the repair's 20 s at the stop against the 2.5 s the lap no longer loses
         let both = after(&hurt, true, true);
-        assert!(!both.tire_flat && both.damage_residual_s == 0.0);
+        assert!(!both.tyres[0].flat && both.damage_residual_s == 0.0);
         let extra_s = both.race_time_s - tyres.race_time_s;
         assert!((extra_s - (20.0 - 2.5)).abs() < 1e-9, "{extra_s}");
     }
@@ -3279,10 +3720,7 @@ pub(super) mod tests {
             race_time_s: ours.race_time_s + 5.0,
             ..rival(medium())
         };
-        let fuel_stop = Move::BoxNow(PitServiceChoice {
-            change_tyres: false,
-            ..new_set(medium())
-        });
+        let fuel_stop = Move::BoxNow(keep());
         let races = 8;
         for rival in [across, level] {
             let root = race(
@@ -3389,10 +3827,7 @@ pub(super) mod tests {
         let model = fitted();
         let forecast = dry_forecast();
         let race_seed = seed(1, &cal);
-        let fuel_only = PitServiceChoice {
-            change_tyres: false,
-            ..new_set(medium())
-        };
+        let fuel_only = keep();
         let moves = [
             Move::StayOut,
             Move::BoxNow(fuel_only.clone()),
@@ -3403,11 +3838,7 @@ pub(super) mod tests {
             },
         ];
         for (tire_flat, wheel_detached) in [(true, false), (false, true)] {
-            let hurt = CarSimState {
-                tire_flat,
-                wheel_detached,
-                ..us(medium())
-            };
+            let hurt = wheels_off(us(medium()), tire_flat, wheel_detached);
             let root = race(RaceLength::Laps { total: 30 }, dry(), vec![hurt]);
             let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
             for root_move in &moves {
@@ -3416,10 +3847,10 @@ pub(super) mod tests {
                 let Move::BoxNow(service) = &step.our_move else {
                     panic!("{root_move:?} kept a wheel off");
                 };
-                assert!(service.change_tyres, "{root_move:?}");
+                assert_eq!(service.corners_changed(), 4, "{root_move:?}");
                 let car = &state.cars[0];
-                assert!(!car.tire_flat && !car.wheel_detached && car.pitted_this_lap);
-                assert_eq!(car.tyre_age_laps, 1.0);
+                assert!(car.tyres.iter().all(|t| !t.flat && !t.detached) && car.pitted_this_lap);
+                assert!(car.tyres.iter().all(|t| t.laps == 1.0));
             }
         }
     }
@@ -3516,15 +3947,19 @@ pub(super) mod tests {
 
         // Numbers that aren't, on us and on rivals; a field without us; an empty field
         let broken = vec![
-            CarSimState {
-                fuel: f64::NAN,
-                burn_per_lap: f64::NAN,
-                tank: f64::NAN,
-                tyre_age_laps: f64::NAN,
-                wear_left_pct: Some(f64::NAN),
-                damage_residual_s: f64::NAN,
-                ..at(10)
-            },
+            treaded(
+                aged(
+                    CarSimState {
+                        fuel: f64::NAN,
+                        burn_per_lap: f64::NAN,
+                        tank: f64::NAN,
+                        damage_residual_s: f64::NAN,
+                        ..at(10)
+                    },
+                    f64::NAN,
+                ),
+                Some(f64::NAN),
+            ),
             CarSimState {
                 fuel: f64::NAN,
                 race_time_s: f64::NAN,
@@ -3611,5 +4046,305 @@ pub(super) mod tests {
             "{alone:.0} races/s with a seed each, {shared:.0} races/s with {} moves a seed",
             moves.len()
         );
+    }
+
+    /// Monza's corners in `v2-5`: force shares and wear ratios
+    const MONZA: CornerModel = CornerModel {
+        weight: [0.24, 0.157, 0.326, 0.277],
+        wear_ratio: [1.0, 0.456, 0.868, 0.763],
+    };
+
+    fn new(compound: Compound) -> Option<TyreFit> {
+        Some(TyreFit {
+            compound,
+            used_tread_pct: None,
+        })
+    }
+
+    fn used(compound: Compound, tread: f64) -> Option<TyreFit> {
+        Some(TyreFit {
+            compound,
+            used_tread_pct: Some(tread),
+        })
+    }
+
+    fn fit(tyres: [Option<TyreFit>; 4]) -> PitServiceChoice {
+        PitServiceChoice { tyres, ..keep() }
+    }
+
+    /// `car` with `treads` left, FL FR RL RR
+    fn with_treads(mut car: CarSimState, treads: [f64; 4]) -> CarSimState {
+        for (tyre, tread) in car.tyres.iter_mut().zip(treads) {
+            tyre.tread_pct = Some(tread);
+        }
+        car
+    }
+
+    #[test]
+    fn a_two_tyre_stop_costs_half_the_tyre_time() {
+        let costs = PitCosts {
+            tyre_change_s: 20.0,
+            lane_loss_s: 25.0,
+            tyres_after_fuel: true,
+            min_stop_s: None,
+            ..calibration(1.0).pit_costs
+        };
+        assert_eq!(stop_time_s(&costs, false, 0.0, 2, 0.0), 35.0);
+        assert_eq!(stop_time_s(&costs, false, 0.0, 4, 0.0), 45.0);
+        assert_eq!(stop_time_s(&costs, false, 0.0, 0, 0.0), 25.0);
+    }
+
+    #[test]
+    fn each_corner_wears_at_its_ratio_and_the_first_at_the_floor_forces_its_change() {
+        let mut cal = calibration(1.0);
+        cal.set_corners(MONZA);
+        let rate = cal.our_wear_pct_per_lap(DRAW, &medium(), 0.0);
+        // A lap on the dry: each corner loses its share of the most-worn tyre's wear
+        let alone = treaded(us(medium()), Some(60.0));
+        let root = race(RaceLength::Laps { total: 30 }, dry(), vec![alone]);
+        let model = fitted();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+        let mut state = root.clone();
+        let race_seed = seed(1, &cal);
+        sim.step_lap(&mut state, &race_seed, &Move::StayOut, &mut KeepDefault);
+        let race_rate = cal.our_wear_pct_per_lap(race_seed.draw_idx, &medium(), 0.0);
+        for (c, tyre) in state.cars[0].tyres.iter().enumerate() {
+            let worn = 60.0 - tyre.tread_pct.unwrap();
+            assert!(
+                (worn - race_rate * MONZA.wear_ratio[c]).abs() < 1e-9,
+                "{c}: {worn}"
+            );
+        }
+        // The front left a lap from the floor, the rest well above it: a stop that changes it
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 20);
+        let car = with_treads(
+            us(medium()),
+            [WEAR_FLOOR_PCT + 0.5 * rate, 60.0, 40.0, 50.0],
+        );
+        let chosen = DefaultPolicy::choose(&car, ctx(&cal, &look, 20, 4));
+        assert!(
+            matches!(chosen, Move::BoxNow(ref s) if s.tyres[0].is_some()),
+            "{chosen:?}"
+        );
+        // A rear at the floor alone does the same at its own ratio
+        let rear = with_treads(
+            us(medium()),
+            [
+                60.0,
+                60.0,
+                60.0,
+                WEAR_FLOOR_PCT + 0.5 * rate * MONZA.wear_ratio[3],
+            ],
+        );
+        let chosen = DefaultPolicy::choose(&rear, ctx(&cal, &look, 20, 4));
+        assert!(
+            matches!(chosen, Move::BoxNow(ref s) if s.tyres[3].is_some()),
+            "{chosen:?}"
+        );
+    }
+
+    #[test]
+    fn a_set_the_inventory_cannot_cover_is_filled_in_where_it_gains_most() {
+        let mut cal = calibration(1.0);
+        cal.set_corners(MONZA);
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 20);
+        let inventory = TyreInventory {
+            new_dry_left: Some(2),
+            used: [
+                vec![],
+                vec![],
+                vec![],
+                used(medium(), 89.0).into_iter().collect(),
+            ],
+            per_corner: true,
+            one_compound: false,
+        };
+        // Under a lap of fuel: a forced stop, on a set 30 laps old on every corner. The used
+        // Medium is worth fewer laps on RR
+        let car = CarSimState {
+            fuel: 2.0,
+            ..aged(treaded(us(medium()), Some(60.0)), 30.0)
+        };
+        assert!(cal.used_tyre_laps(&medium(), 89.0, 3) < 30.0);
+        let options = StopOptions::new(
+            &car,
+            LapContext {
+                inventory: &inventory,
+                ..ctx(&cal, &look, 20, 4)
+            },
+        );
+        assert!(options.forced());
+        let medium_k = look.index(&medium());
+        let plan = options
+            .fits()
+            .find(|plan| plan.iter().flatten().any(|fit| fit.compound == medium_k))
+            .unwrap();
+        // New on the corners whose grip ages most (RL, then FL), the used Medium on RR
+        assert_eq!(
+            options.service(&plan).tyres,
+            [new(medium()), None, new(medium()), used(medium(), 89.0)]
+        );
+    }
+
+    #[test]
+    fn tyres_taken_off_join_the_used_pool() {
+        let cal = calibration(1.0);
+        let mut car = with_treads(us(medium()), [70.0, 85.0, 60.0, 65.0]);
+        let mut inventory = TyreInventory {
+            new_dry_left: Some(4),
+            per_corner: true,
+            ..TyreInventory::default()
+        };
+        let fronts = fit([new(medium()), new(medium()), None, None]);
+        pit(&mut car, &fronts, 10, &cal.pit_costs, &cal, &mut inventory);
+        assert_eq!(inventory.new_dry_left, Some(2));
+        assert!(inventory.used[0].contains(&used(medium(), 70.0).unwrap()));
+        assert!(inventory.used[1].contains(&used(medium(), 85.0).unwrap()));
+        assert!(inventory.used[2].is_empty() && inventory.used[3].is_empty());
+        assert_eq!(car.tyres[0].tread_pct, Some(100.0));
+        assert_eq!(car.tyres[0].laps, 0.0);
+        assert_eq!(car.tyres[2].tread_pct, Some(60.0));
+        assert_eq!(car.tyres[2].laps, 10.0);
+        // A used tyre leaves the pool and runs from the laps its tread is worth
+        let rears = fit([None, None, used(medium(), 70.0), None]);
+        inventory.used[2] = vec![used(medium(), 70.0).unwrap()];
+        pit(&mut car, &rears, 10, &cal.pit_costs, &cal, &mut inventory);
+        assert!(!inventory.used[2].contains(&used(medium(), 70.0).unwrap()));
+        assert!(inventory.used[2].contains(&used(medium(), 60.0).unwrap()));
+        assert_eq!(car.tyres[2].laps, cal.used_tyre_laps(&medium(), 70.0, 2));
+        assert_eq!(inventory.new_dry_left, Some(2));
+    }
+
+    /// Our race on Mediums at 15% tread, 30 laps to go, with `used` on every corner and no new
+    /// dry tyre left, under `forecast`
+    fn out_of_tyres_race(forecast: &Forecast, used_tyres: Vec<TyreFit>) -> RaceOutcome {
+        let cal = calibration(1.0);
+        let car = treaded(
+            CarSimState {
+                fuel: 72.5,
+                race_time_s: LAP_S,
+                laps: 1,
+                ..us(medium())
+            },
+            Some(15.0),
+        );
+        let root = RaceState {
+            inventory: TyreInventory {
+                new_dry_left: Some(0),
+                used: std::array::from_fn(|_| used_tyres.clone()),
+                per_corner: true,
+                one_compound: false,
+            },
+            ..race(RaceLength::Laps { total: 31 }, dry(), vec![car])
+        };
+        run(&cal, forecast, &root, &Move::StayOut, 1)
+    }
+
+    #[test]
+    fn running_out_of_dry_tyres_ends_our_race_like_running_dry() {
+        let outcome = out_of_tyres_race(&dry_forecast(), vec![]);
+        assert!(outcome.ran_dry && outcome.ran_out_of_tyres, "{outcome:?}");
+        assert!(!outcome.reached_flag);
+        assert!(outcome.our_later_stops.iter().all(|stop| {
+            stop.service
+                .tyres
+                .iter()
+                .flatten()
+                .all(|fit| !fit.compound.wet)
+        }));
+    }
+
+    #[test]
+    fn wets_cover_for_no_dry_tyres_only_while_rain_is_possible() {
+        let outcome = out_of_tyres_race(&rain_forecast(), vec![]);
+        assert!(!outcome.ran_out_of_tyres, "{outcome:?}");
+        assert!(outcome.our_later_stops.iter().any(|stop| {
+            stop.service
+                .tyres
+                .iter()
+                .flatten()
+                .any(|fit| fit.compound.wet)
+        }));
+    }
+
+    #[test]
+    fn a_used_tyre_at_the_floor_relieves_nothing() {
+        let floor = used(medium(), 9.0).unwrap();
+        let outcome = out_of_tyres_race(&dry_forecast(), vec![floor]);
+        assert!(outcome.ran_dry && outcome.ran_out_of_tyres, "{outcome:?}");
+        assert!(outcome.our_later_stops.iter().all(|stop| {
+            stop.service
+                .tyres
+                .iter()
+                .flatten()
+                .all(|fit| fit.used_tread_pct.is_none())
+        }));
+    }
+
+    #[test]
+    fn the_compound_debt_clears_per_corner() {
+        let cal = calibration(1.0);
+        let hard = Compound::from_name("Hard");
+        let mut car = us(medium());
+        car.tyres[0].compound = hard.clone();
+        car.tyres[1].compound = hard.clone();
+        car.must_change_off = [
+            Some(hard.clone()),
+            Some(hard.clone()),
+            Some(medium()),
+            Some(medium()),
+        ];
+        let mut inventory = TyreInventory::default();
+        let mut swapped = car.clone();
+        let swap = fit([
+            new(medium()),
+            new(medium()),
+            new(hard.clone()),
+            new(hard.clone()),
+        ]);
+        pit(
+            &mut swapped,
+            &swap,
+            10,
+            &cal.pit_costs,
+            &cal,
+            &mut inventory,
+        );
+        assert!(!swapped.owes());
+        let mut fronts = car.clone();
+        let medium_fronts = fit([new(medium()), new(medium()), None, None]);
+        pit(
+            &mut fronts,
+            &medium_fronts,
+            10,
+            &cal.pit_costs,
+            &cal,
+            &mut inventory,
+        );
+        assert!(fronts.owes());
+        assert_eq!(
+            fronts.must_change_off,
+            [None, None, Some(medium()), Some(medium())]
+        );
+    }
+
+    #[test]
+    fn a_stint_with_an_age_rate_sums_each_laps_age() {
+        let cal = calibration(1.0);
+        let look = lookahead(&cal, &downpour(), &rain_forecast(), 20);
+        let sums = &look.ours[look.index(&medium())];
+        let by_lap = |rate: f64| -> f64 {
+            (2..7)
+                .map(|k| {
+                    sums.fresh_lap_s(k) + sums.age_per_lap_s(k) * (4.0 + rate * (k - 2) as f64)
+                })
+                .sum()
+        };
+        for rate in [1.0, 0.57] {
+            let stint = sums.stint_s(2, 7, 4.0, rate, 0.0, 0.0);
+            assert!((stint - by_lap(rate)).abs() < 1e-9, "{rate}: {stint}");
+        }
+        assert!(sums.stint_s(2, 7, 4.0, 0.57, 0.0, 0.0) < sums.stint_s(2, 7, 4.0, 1.0, 0.0, 0.0));
     }
 }

@@ -15,7 +15,7 @@
 //! `just test --release strategy::offline::back_test_recordings -- --ignored --nocapture`
 
 use super::{
-    Compound, Move, WakeEvent,
+    Compound, CornerTyre, Move, TyreInventory, WakeEvent,
     calibration::{
         CarAhead, CarNow, DRAWS, Estimate, FitContext, FittedCalibration, LapDigest, LapPool,
         LapRow, PitStopRecord, SessionId, hats,
@@ -1456,6 +1456,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
     };
     let class_burn = race.class_burn().unwrap_or(1.0);
     let cover_s = cal.pit_costs.lane_loss_s.max(0.0);
+    let unlimited = TyreInventory::default();
     let session = race.r.fit.session.clone();
     let mut rows = Vec::new();
     for &v in &race.cars {
@@ -1507,14 +1508,10 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
             let car = CarSimState {
                 vehicle_id: v,
                 is_us: false,
-                compound: compound.clone(),
-                tyre_age_laps: race.tyre_age(v, lap),
+                tyres: CornerTyre::matched(&compound, race.tyre_age(v, lap), None),
                 fuel,
                 burn_per_lap: burn,
                 tank,
-                wear_left_pct: None,
-                tire_flat: false,
-                wheel_detached: false,
                 // Online only: the offline AI drives on with heavy damage and never repairs it, so
                 // its flag says nothing of when a person stops to repair
                 heavy_damage: race.src.online
@@ -1523,7 +1520,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 repair_s: 0.0,
                 pit_requested: false,
                 pitted_this_lap: false,
-                must_change_compound: false,
+                must_change_off: [None, None, None, None],
                 race_time_s: t - race.r.green_s.unwrap_or(0.0),
                 laps: lap as u32,
             };
@@ -1551,6 +1548,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 remaining_laps: remaining,
                 lap_idx: 1,
                 pit_window_open: true,
+                inventory: &unlimited,
             };
             // A class car within one lane loss stopped at its previous lap's end
             let cover = race.stops.iter().any(|(&other, stops)| {
@@ -1567,7 +1565,14 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 terms,
                 stopped: stop.is_some(),
                 current_wet: compound.wet,
-                model_wet: service.map(|s| s.compound.wet),
+                // What it runs after the stop: the fitted compound, or its own kept
+                model_wet: service.map(|s| {
+                    s.tyres
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map_or(compound.wet, |fit| fit.compound.wet)
+                }),
                 actual_wet: stop.and_then(|s| s.compound_after.as_ref().map(|c| c.wet)),
             });
         }
@@ -2441,7 +2446,13 @@ fn search_moments(race: &Race, kind: Moment) -> Vec<String> {
         };
         let ok = match (&best.r#move, expect_box) {
             (Move::StayOut, false) => true,
-            (Move::BoxNow(service), true) => right_compound(&service.compound),
+            (Move::BoxNow(service), true) => match service.tyres.iter().flatten().next() {
+                Some(fit) => right_compound(&fit.compound),
+                // A kept set: the compound it runs on
+                None => race
+                    .compound_on(us, lap)
+                    .is_some_and(|c| right_compound(&c)),
+            },
             (Move::StayOut, true) => best.follows.as_ref().is_some_and(|f| {
                 right_compound(&f.compound)
                     && i64::from(f.lap_median) <= stop_lap + SWITCH_LAPS
@@ -2545,13 +2556,14 @@ fn session_at(
         };
         let life = race.truth(v, done + 1).and_then(|tr| tr.life_start_pct);
         let wear = race.truth(v, done).and_then(|tr| tr.wear_pct).unwrap_or(0.0);
+        let compound = race
+            .compound_on(v, done)
+            .ok_or(format!("car {v}: no compound on lap {done}"))?;
+        let tread = is_us.then(|| life.map(|l| l - wear)).flatten();
         cars.push(CarSimState {
             vehicle_id: v,
             is_us,
-            compound: race
-                .compound_on(v, done)
-                .ok_or(format!("car {v}: no compound on lap {done}"))?,
-            tyre_age_laps: race.tyre_age(v, done + 1),
+            tyres: CornerTyre::matched(&compound, race.tyre_age(v, done + 1), tread),
             // A rival's are the seeds' to replace
             fuel: match is_us {
                 true => race.load_at_end(v, done).ok_or("no fuel of ours")? - our_burn,
@@ -2559,15 +2571,12 @@ fn session_at(
             },
             burn_per_lap: our_burn,
             tank,
-            wear_left_pct: is_us.then(|| life.map(|l| l - wear)).flatten(),
-            tire_flat: false,
-            wheel_detached: false,
             heavy_damage: false,
             damage_residual_s: 0.0,
             repair_s: 0.0,
             pit_requested: false,
             pitted_this_lap: false,
-            must_change_compound: false,
+            must_change_off: [None, None, None, None],
             race_time_s: race
                 .end_s(v, done)
                 .ok_or(format!("car {v}: no line time on lap {done}"))?
@@ -2593,6 +2602,7 @@ fn session_at(
         pit_window: None,
         weather: weather.state.clone(),
         cars,
+        inventory: TyreInventory::default(),
     };
     let session = SearchSession::new(
         root,

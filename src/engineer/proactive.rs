@@ -637,12 +637,10 @@ mod tests {
     }
 
     fn box_now(compound: &str, fuel: FuelTarget) -> Move {
-        Move::BoxNow(PitServiceChoice {
-            compound: Compound::from_name(compound),
-            change_tyres: true,
+        Move::BoxNow(PitServiceChoice::new_set(
+            Compound::from_name(compound),
             fuel,
-            repair_bodywork: false,
-        })
+        ))
     }
 
     fn wets() -> Move {

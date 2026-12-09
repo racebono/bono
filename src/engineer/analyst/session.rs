@@ -1021,12 +1021,7 @@ mod tests {
         assert_eq!(next(Some(&unlikely)).race.projected_stop_lap, None);
 
         // Boxing leads: the stop is this lap's, so none is projected beyond it
-        let service = PitServiceChoice {
-            compound: Compound::from_name("Wet"),
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        };
+        let service = PitServiceChoice::new_set(Compound::from_name("Wet"), FuelTarget::ToFlag);
         let tick = next(Some(&strategy(260.0, Move::BoxNow(service), 1, None)));
         assert_eq!(tick.race.projected_stop_lap, None);
 

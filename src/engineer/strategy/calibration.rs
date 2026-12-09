@@ -1143,7 +1143,7 @@ pub(crate) fn compound_groups<'a>(
     let w = |c: usize| if even { 0.25 } else { weight[c] / total };
     let mut groups: Vec<(&Compound, f64, f64, f64, usize)> = Vec::with_capacity(2);
     for (c, tyre) in tyres.iter().enumerate() {
-        let age = rate[c] * tyre.laps.max(0.0);
+        let age = rate[c] * age_laps(tyre.laps);
         let same = |k: &Compound| {
             k.wet == tyre.compound.wet && k.name.eq_ignore_ascii_case(&tyre.compound.name)
         };
@@ -1168,6 +1168,11 @@ pub(crate) fn compound_groups<'a>(
             (k, weight, mean)
         })
         .collect()
+}
+
+/// A tyre's laps as an age: 0 when it isn't a finite number of laps or more
+fn age_laps(laps: f64) -> f64 {
+    if laps.is_finite() { laps.max(0.0) } else { 0.0 }
 }
 
 /// What the fit needs besides the pool
@@ -1474,6 +1479,22 @@ impl FittedCalibration {
     /// weight. Our corners age at the corner model's rates, a rival's at one lap a lap (its wear
     /// is hidden). A matched set's is [`Self::lap_time_s`]'s
     pub fn set_lap_time_s(&self, draw_idx: usize, vehicle_id: i64, set: &SetConditions) -> f64 {
+        let first = &set.tyres[0];
+        if set
+            .tyres
+            .iter()
+            .all(|t| t.compound == first.compound && age_laps(t.laps) == age_laps(first.laps))
+        {
+            let lap = LapConditions {
+                compound: &first.compound,
+                wetness: set.wetness,
+                tyre_age: age_laps(first.laps) * self.tyre_wear_multiplier,
+                load: set.load,
+                lapped: set.lapped,
+                track_c: set.track_c,
+            };
+            return self.lap_time_s(draw_idx, vehicle_id, &lap);
+        }
         let p = self.draw(draw_idx);
         let ours = Some(vehicle_id) == self.our_vehicle_id;
         let rate = if ours { self.corners.age_rate() } else { [1.0; 4] };
@@ -5182,7 +5203,7 @@ mod tests {
                 let age = laps * cal.tyre_wear_multiplier();
                 let today = cal.lap_time_s(0, vehicle, &cond(&medium, 0.0, age, 40.0));
                 let mixed = cal.set_lap_time_s(0, vehicle, &set_conditions(&set));
-                assert!((mixed / today - 1.0).abs() < 1e-12, "{laps} {vehicle}");
+                assert_eq!(mixed, today, "{laps} {vehicle}");
             }
         }
     }

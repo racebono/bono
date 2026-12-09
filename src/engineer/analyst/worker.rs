@@ -1126,10 +1126,7 @@ fn fixed_call_text(m: &Move) -> Option<String> {
     match m {
         Move::StayOut => Some("Stay out, stay out. Don't box this lap.".into()),
         Move::BoxNow(service) => {
-            let tyres = match service.change_tyres {
-                true => format!("new {} tyres", service.compound.name),
-                false => "keep the tyres".into(),
-            };
+            let tyres = service.tyres_text();
             let repair = if service.repair_bodywork {
                 ", repair"
             } else {
@@ -1603,12 +1600,10 @@ mod tests {
     }
 
     fn wets() -> Move {
-        Move::BoxNow(PitServiceChoice {
-            compound: Compound::from_name("Wet"),
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        })
+        Move::BoxNow(PitServiceChoice::new_set(
+            Compound::from_name("Wet"),
+            FuelTarget::ToFlag,
+        ))
     }
 
     /// The next proactive call sent, skipping the briefs' changes
@@ -3126,10 +3121,7 @@ mod tests {
             flip_near_pit_entry(Some(12.0), "en", Reply::Later(later)).await;
         // Said before the analyst answers
         let call = next_call(&mut events).unwrap();
-        assert_eq!(
-            call.candidate.text,
-            "Box this lap, box this lap, new Wet tyres."
-        );
+        assert_eq!(call.candidate.text, "Box this lap, box this lap, new Wet.");
         assert_eq!(call.candidate.priority, CallPriority::Urgent);
         assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
         assert_eq!(call.candidate.invalidate_when, [InvalidateTag::OurPitStop]);
@@ -3143,7 +3135,7 @@ mod tests {
         let digest = digest_of(&requests[1]);
         for expected in [
             "PIT_ENTRY: about 12s away this lap",
-            "LAST_PROACTIVE_CALL: L2 pending: Box this lap, box this lap, new Wet tyres.",
+            "LAST_PROACTIVE_CALL: L2 pending: Box this lap, box this lap, new Wet.",
             "PROACTIVE_CALL_ALLOWED: no",
         ] {
             assert!(digest.contains(expected), "{expected:?} missing: {digest}");
@@ -3232,11 +3224,15 @@ mod tests {
     #[test]
     fn fixed_call_words() {
         use crate::engineer::strategy::{Compound, FuelTarget, PitServiceChoice};
-        let service = |change_tyres, repair_bodywork| PitServiceChoice {
-            compound: Compound::from_name("Medium"),
-            change_tyres,
-            fuel: FuelTarget::Full,
-            repair_bodywork,
+        let service = |change_tyres, repair_bodywork| {
+            let tyres = match change_tyres {
+                true => PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::Full),
+                false => PitServiceChoice::keep(FuelTarget::Full),
+            };
+            PitServiceChoice {
+                repair_bodywork,
+                ..tyres
+            }
         };
         assert_eq!(
             fixed_call_text(&Move::StayOut).as_deref(),
@@ -3244,7 +3240,7 @@ mod tests {
         );
         assert_eq!(
             fixed_call_text(&Move::BoxNow(service(true, true))).as_deref(),
-            Some("Box this lap, box this lap, new Medium tyres, repair.")
+            Some("Box this lap, box this lap, new Medium, repair.")
         );
         assert_eq!(
             fixed_call_text(&Move::BoxNow(service(false, false))).as_deref(),

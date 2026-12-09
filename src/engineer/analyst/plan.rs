@@ -163,11 +163,13 @@ pub(crate) fn parse_service(service: Option<ServiceArgs>) -> Result<PitServiceCh
             _ => return Err("short_fill needs short_fill_laps, 1 or more".into()),
         },
     };
+    let tyres = match service.change_tyres {
+        true => PitServiceChoice::new_set(Compound::from_name(&service.compound), fuel),
+        false => PitServiceChoice::keep(fuel),
+    };
     Ok(PitServiceChoice {
-        compound: Compound::from_name(&service.compound),
-        change_tyres: service.change_tyres,
-        fuel,
         repair_bodywork: service.repair_bodywork,
+        ..tyres
     })
 }
 
@@ -184,12 +186,7 @@ mod tests {
             "fuel": "to_flag",
             "repair_bodywork": false
         });
-        let medium = PitServiceChoice {
-            compound: Compound::from_name("Medium"),
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        };
+        let medium = PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::ToFlag);
         let parse = |input: Value| CustomPlan::parse(&input);
         assert_eq!(
             parse(json!({"plan": "stay_out"})),
@@ -257,10 +254,8 @@ mod tests {
     #[test]
     fn a_plan_names_its_rival_by_vehicle_id_for_the_engine() {
         let service = PitServiceChoice {
-            compound: Compound::from_name("Wet"),
-            change_tyres: true,
-            fuel: FuelTarget::Full,
             repair_bodywork: true,
+            ..PitServiceChoice::new_set(Compound::from_name("Wet"), FuelTarget::Full)
         };
         let cars = [("7", 12), ("51", 3)];
         let vehicle_id =

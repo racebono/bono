@@ -114,12 +114,7 @@ mod tests {
     use serde_json::json;
 
     fn medium() -> PitServiceChoice {
-        PitServiceChoice {
-            compound: Compound::from_name("Medium"),
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        }
+        PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::ToFlag)
     }
 
     #[test]

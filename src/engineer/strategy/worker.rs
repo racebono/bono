@@ -623,7 +623,7 @@ impl Worker {
         let mut root = root.clone();
         for car in root.cars.iter_mut().filter(|car| car.is_us) {
             car.damage_residual_s = fitted.damage_residual_s;
-            let burn = fitted.our_mean_use_per_lap(&car.compound, wetness);
+            let burn = fitted.our_mean_use_per_lap(car.compound(), wetness);
             if burn.is_finite() && burn > 0.0 {
                 car.burn_per_lap = burn;
             }
@@ -1116,7 +1116,10 @@ mod tests {
         assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
         // Fewer moves: none boxes for Mediums
         assert!(after.moves_evaluated < before.moves_evaluated);
-        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
+        let mediums = |m: &Move| {
+            matches!(m, Move::BoxNow(s)
+                if s.tyres.iter().flatten().any(|t| same_name(&t.compound, &medium())))
+        };
         assert!(!after.plans.iter().any(|plan| mediums(&plan.r#move)));
     }
 
@@ -1161,7 +1164,10 @@ mod tests {
             strategy_at(&handle, at_s, 16)
         };
         let reads = || lock(&pit.reads).clone();
-        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
+        let mediums = |m: &Move| {
+            matches!(m, Move::BoxNow(s)
+                if s.tyres.iter().flatten().any(|t| same_name(&t.compound, &medium())))
+        };
 
         // The session's start reads them: 2 left, so no stop for new Mediums
         send_live(&handle, state(1.0, false, 0), Vec::new());
