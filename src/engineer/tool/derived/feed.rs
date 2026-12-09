@@ -20,8 +20,8 @@ use super::*;
 use crate::engineer::{
     proactive::ProactiveThresholds,
     strategy::{
-        Compound, CornerTyre, FuelTarget, LeadDelta, Move, PitServiceChoice, RivalPit,
-        TyreInventory, WakeEvent,
+        CORNER_NAMES, Compound, CornerTyre, FuelTarget, LeadDelta, Move, PitServiceChoice,
+        RivalPit, TyreInventory, WakeEvent,
         calibration::{
             CalibrationSnapshot, CarNow, FitContext, LapRow, LiveDamageInput, NEW_TYRE_LIFE_PCT,
             PaceSource, PitStopRecord, SessionId, UNKNOWN_TANK_L,
@@ -966,9 +966,12 @@ impl Followed {
                 live_damage: damage,
             },
             standings_compounds,
-            our_wear_left_pct: (now.wheels.get(&now.us).into_iter().flatten())
-                .filter_map(|w| w.f("life_left_pct"))
-                .min_by(f64::total_cmp),
+            our_wear_left_pct: std::array::from_fn(|c| {
+                let wheels = now.wheels.get(&now.us).into_iter().flatten();
+                wheels
+                    .filter(|w| wheel_of(w) == Some(c))
+                    .find_map(|w| w.f("life_left_pct"))
+            }),
             weather,
             race,
             at_s: now.at_s,
@@ -1344,7 +1347,16 @@ fn write_calibration(conn: &Connection, cal: &CalibrationSnapshot) -> rusqlite::
     );
     if let Some(laps) = cal.tyre_laps_to_floor {
         summary.push_str(&format!("; this set lasts {laps:.0} more laps"));
+        if let Some(c) = cal.tyre_floor_corner {
+            summary.push_str(&format!(" ({} first)", CORNER_NAMES[c]));
+        }
     }
+    let per_corner = |values: &[f64; 4]| values.map(|v| format!("{v:.2}")).join("/");
+    summary.push_str(&format!(
+        "; corners FL/FR/RL/RR take pace weight {} and wear {} of the most worn's",
+        per_corner(&cal.corner_weight),
+        per_corner(&cal.corner_wear_ratio),
+    ));
     if let Some(residual) = cal.recent_residual_s {
         summary.push_str(&format!("; recent laps {residual:+.2} s off the fit"));
     }
@@ -2492,7 +2504,10 @@ mod tests {
             }],
             use_per_lap: estimate(2.5),
             uses_energy: false,
-            tyre_laps_to_floor: None,
+            tyre_laps_to_floor: Some(12.4),
+            tyre_floor_corner: Some(3),
+            corner_weight: [0.24, 0.157, 0.326, 0.277],
+            corner_wear_ratio: [1.0, 0.456, 0.868, 0.763],
             recent_residual_s: None,
             damage_residual_s: 0.0,
             lap_noise_sd_s: 0.3,
@@ -2521,6 +2536,14 @@ mod tests {
             .unwrap();
         assert!(
             calibration.contains("; 2 new dry tyres left of the weekend's allocation"),
+            "{calibration}"
+        );
+        // The corner that reaches the floor first, and the corner model
+        assert!(
+            calibration.contains(
+                "; this set lasts 12 more laps (RR first); corners FL/FR/RL/RR take pace weight \
+                 0.24/0.16/0.33/0.28 and wear 1.00/0.46/0.87/0.76 of the most worn's"
+            ),
             "{calibration}"
         );
         let summary: String = conn

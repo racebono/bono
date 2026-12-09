@@ -90,7 +90,7 @@ impl TyreFit {
 }
 
 /// The corners' names, FL FR RL RR
-const CORNER_NAMES: [&str; 4] = ["FL", "FR", "RL", "RR"];
+pub(crate) const CORNER_NAMES: [&str; 4] = ["FL", "FR", "RL", "RR"];
 
 /// What a stop does
 #[derive(Clone, Debug, PartialEq)]

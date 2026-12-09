@@ -36,8 +36,9 @@ impl ScorePlanTool {
             anyhow!(
                 "the strategy engine didn't score it: no race search yet (only in races, once \
                  STRATEGY_NOW is in the snapshot), or no answer in time"
-            )
-        })?;
+                )
+            })?
+            .map_err(|rule| anyhow!("our tyres left can't cover this stop: {rule}"))?;
         Ok(custom_plan_text(&result))
     }
 }

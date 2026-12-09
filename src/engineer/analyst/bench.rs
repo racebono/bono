@@ -680,6 +680,11 @@ fn output_schema(provider: Provider) -> Value {
     };
     let text = json!({"type": "string"});
     let texts = json!({"type": "array", "items": text});
+    let tyre = object(json!({
+        "compound": text,
+        "used": {"type": "boolean"},
+        "tread_pct": nullable(json!({"type": "number"})),
+    }));
     object(json!({
         "brief": object(json!({
             "posture": {"type": "string", "enum": ["trust_engine", "override_engine", "wait_and_see"]},
@@ -703,6 +708,12 @@ fn output_schema(provider: Provider) -> Value {
             "fuel_leave_l": nullable(json!({"type": "number"})),
             "energy_leave_pct": nullable(json!({"type": "number"})),
             "tyres": nullable(text.clone()),
+            "tyres_by_corner": nullable(object(json!({
+                "fl": nullable(tyre.clone()),
+                "fr": nullable(tyre.clone()),
+                "rl": nullable(tyre.clone()),
+                "rr": nullable(tyre.clone()),
+            }))),
             "repair": nullable(text.clone()),
             "for_this_lap": {"type": "boolean"},
         }))),
@@ -1143,7 +1154,8 @@ async fn engine_ready(tool: &EngineerTool, races: usize) -> anyhow::Result<()> {
     let deadline = Instant::now() + ENGINE_WAIT;
     loop {
         let probe = EnginePlan::Move(Move::StayOut);
-        if (tool.score_custom_plan(probe).await).is_some_and(|s| s.expected.races >= races) {
+        let scored = tool.score_custom_plan(probe).await;
+        if scored.is_some_and(|s| s.is_ok_and(|s| s.expected.races >= races)) {
             return Ok(());
         }
         anyhow::ensure!(
@@ -1803,6 +1815,7 @@ mod tests {
             fuel_leave_l: None,
             energy_leave_pct: None,
             tyres: Some("Wet".into()),
+            tyres_by_corner: None,
             repair: None,
             for_this_lap: true,
         });

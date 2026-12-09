@@ -838,8 +838,21 @@ impl SearchSession {
 
     /// Scores `plan` on the first of the races run (at most the config's `max_query_races`),
     /// against the leading move, which it runs again on them: the two are timed at their own
-    /// common lap (see [`common_lap_times`])
-    pub fn score_custom_plan(&self, plan: &CustomPlan) -> CustomPlanResult {
+    /// common lap (see [`common_lap_times`]). A stop our tyres left can't cover is refused, with
+    /// the rule it breaks
+    pub fn score_custom_plan(&self, plan: &CustomPlan) -> Result<CustomPlanResult, String> {
+        let service = match plan {
+            CustomPlan::Move(Move::StayOut) => None,
+            CustomPlan::Move(
+                Move::BoxNow(service)
+                | Move::BoxOpposite { service, .. }
+                | Move::Mirror { service, .. },
+            )
+            | CustomPlan::StopOnLap { service, .. } => Some(service),
+        };
+        if let Some(service) = service.filter(|service| service.corners_changed() > 0) {
+            self.root.inventory.allows(&service.tyres)?;
+        }
         struct FixedStop {
             lap_idx: usize,
             service: PitServiceChoice,
@@ -903,11 +916,11 @@ impl SearchSession {
             let delta = lead(&rows, &leader_rows, |_| true);
             (self.moves[leader].clone(), delta)
         });
-        CustomPlanResult {
+        Ok(CustomPlanResult {
             plan: plan.clone(),
             expected: Expected::of(&rows),
             vs_leader,
-        }
+        })
     }
 
     /// What the model gave a stop `vehicle_id` then made at the end of its lap in progress, its
@@ -1978,6 +1991,40 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_plan_beyond_the_allocation_is_refused() {
+        let inventory = TyreInventory {
+            new_dry_left: Some(2),
+            per_corner: true,
+            ..TyreInventory::default()
+        };
+        let mut session = session(worn_root(inventory), calibration(1.0), dry_forecast());
+        session.run_batch(4);
+        let four = CustomPlan::Move(Move::BoxNow(new_set(medium())));
+        let err = session.score_custom_plan(&four).unwrap_err();
+        assert!(err.contains("only 2 new dry tyres are left"), "{err}");
+        // Two of them, or keeping the set, are scored
+        let fronts = PitServiceChoice {
+            tyres: [
+                new_set(medium()).tyres[0].clone(),
+                new_set(medium()).tyres[1].clone(),
+                None,
+                None,
+            ],
+            ..new_set(medium())
+        };
+        assert!(
+            session
+                .score_custom_plan(&CustomPlan::Move(Move::BoxNow(fronts)))
+                .is_ok()
+        );
+        assert!(
+            session
+                .score_custom_plan(&CustomPlan::Move(Move::StayOut))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn custom_plan_scores_against_exact_current_batch_seeds() {
         // Rain on the way, two rivals close by with a few laps of fuel
         let mut cars = vec![us(medium())];
@@ -2001,21 +2048,25 @@ mod tests {
             lap: session.our_laps + 2,
             service: wets.clone(),
         };
-        let scored = session.score_custom_plan(&later);
-        assert_eq!(scored, session.score_custom_plan(&later));
+        let scored = session.score_custom_plan(&later).unwrap();
+        assert_eq!(scored, session.score_custom_plan(&later).unwrap());
         assert_eq!(scored.expected.races, 24);
         let (leader, delta) = scored.vs_leader.clone().unwrap();
         assert!(delta.time_s_mean.is_finite() && delta.time_s_se.is_finite());
         // The leading move replays its own races exactly...
-        let replay = session.score_custom_plan(&CustomPlan::Move(leader.clone()));
+        let replay = session
+            .score_custom_plan(&CustomPlan::Move(leader.clone()))
+            .unwrap();
         let (_, same) = replay.vs_leader.unwrap();
         assert_eq!((same.pos_mean, same.pos_se), (0.0, 0.0));
         assert_eq!((same.time_s_mean, same.time_s_se), (0.0, 0.0));
         // ...and boxing on this lap is the `box now` move's races
-        let now = session.score_custom_plan(&CustomPlan::StopOnLap {
-            lap: session.our_laps,
-            service: wets.clone(),
-        });
+        let now = session
+            .score_custom_plan(&CustomPlan::StopOnLap {
+                lap: session.our_laps,
+                service: wets.clone(),
+            })
+            .unwrap();
         let m = session
             .moves()
             .iter()
@@ -2037,17 +2088,21 @@ mod tests {
         // A query replays at most the config's cap of races, the first ones, the leader
         // alongside on the same races
         session.config.max_query_races = 8;
-        let capped = session.score_custom_plan(&later);
+        let capped = session.score_custom_plan(&later).unwrap();
         assert_eq!(capped.expected.races, 8);
-        let replay = session.score_custom_plan(&CustomPlan::Move(leader.clone()));
+        let replay = session
+            .score_custom_plan(&CustomPlan::Move(leader.clone()))
+            .unwrap();
         assert_eq!(replay.expected.races, 8);
         let (_, same) = replay.vs_leader.unwrap();
         assert_eq!((same.pos_mean, same.time_s_mean), (0.0, 0.0));
         let first = Expected::of(&session.records[m].rows[..8]);
-        let now = session.score_custom_plan(&CustomPlan::StopOnLap {
-            lap: session.our_laps,
-            service: wets,
-        });
+        let now = session
+            .score_custom_plan(&CustomPlan::StopOnLap {
+                lap: session.our_laps,
+                service: wets,
+            })
+            .unwrap();
         assert_eq!(now.expected, first);
     }
 

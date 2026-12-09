@@ -313,8 +313,12 @@ impl Engineer {
     }
 
     /// Scores `plan` against the strategy engine's current race search, waiting without holding a
-    /// thread (see [`worker::Handle::score_custom_plan`]). `None` without a race search
-    pub async fn score_custom_plan(&self, plan: CustomPlan) -> Option<CustomPlanResult> {
+    /// thread (see [`worker::Handle::score_custom_plan`]), or the rule of our tyres left its stop
+    /// breaks. `None` without a race search
+    pub async fn score_custom_plan(
+        &self,
+        plan: CustomPlan,
+    ) -> Option<Result<CustomPlanResult, String>> {
         self.inner
             .shared
             .strategy

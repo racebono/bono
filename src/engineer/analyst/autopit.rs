@@ -10,7 +10,7 @@
 
 use super::brief::{PitFuelMode, PitSetup};
 use crate::{
-    engineer::{pit::PitTool, tool::ToFinish},
+    engineer::{pit::PitTool, strategy::Compound, tool::ToFinish},
     sim::pit::{
         CornerMap, Fit, NoChangeTag, Number, PitChange, PitMenu, Position, StopOutcome, Tyre,
         TyreRequest,
@@ -192,6 +192,43 @@ fn tyre_change(compound: &str, menu: &PitMenu) -> Result<Option<CornerMap<TyreRe
     }))))
 }
 
+/// The tyres to fit per corner, a `None` corner keeping its tyre: `None` if the menu already has
+/// that, `Err` if the menu wouldn't take it (`sim::pit::check`) or it fits more new dry tyres than
+/// `new_tyres_left`
+fn corner_change(
+    corners: &CornerMap<Fit>,
+    menu: &PitMenu,
+    new_tyres_left: Option<u32>,
+) -> Result<Option<CornerMap<TyreRequest>>, ()> {
+    let on = menu.corners.as_ref().ok_or(())?;
+    let fits = corners.by_corner();
+    let new_dry = (fits.iter().flatten())
+        .filter(|fit| !fit.used && !Compound::from_name(&fit.compound).wet)
+        .count();
+    if new_tyres_left.is_some_and(|left| new_dry > left as usize) {
+        return Err(());
+    }
+    let request = |fit: Option<&Fit>| {
+        Some(match fit {
+            Some(fit) => TyreRequest::Fit(fit.clone()),
+            None => TyreRequest::NoChange(NoChangeTag::NoChange),
+        })
+    };
+    let tyres = CornerMap {
+        fl: request(fits[0]),
+        fr: request(fits[1]),
+        rl: request(fits[2]),
+        rr: request(fits[3]),
+    };
+    let change = PitChange {
+        tyres,
+        ..PitChange::default()
+    };
+    let resolved = crate::sim::pit::check(menu, &change).map_err(|_| ())?;
+    let set = (0..4).all(|c| resolved.tyres[c] == Some(on[c].fitted));
+    Ok((!set).then_some(change.tyres))
+}
+
 /// The repair `option` to select, as the game names it (its own words, in its language): `None` if
 /// it's already selected, `Err` if the menu doesn't offer it
 fn repair_change(option: &str, menu: &PitMenu) -> Result<Option<String>, ()> {
@@ -214,13 +251,14 @@ pub struct Plan {
 }
 
 /// What `setup` changes in `menu`, around the fields the pilot `edited`; only its fuel when
-/// `fuel_only`
+/// `fuel_only`. Its tyres may take no more new dry ones than `new_tyres_left`
 pub fn plan(
     setup: &PitSetup,
     menu: &PitMenu,
     to_finish: &ToFinish,
     edited: Edited,
     fuel_only: bool,
+    new_tyres_left: Option<u32>,
 ) -> Plan {
     let mut change = PitChange::default();
     let mut unavailable = Vec::new();
@@ -239,13 +277,19 @@ pub fn plan(
             Err(()) => unavailable.push("fuel"),
         }
     }
-    if !fuel_only {
-        if let Some(compound) = setup.tyres.as_deref().filter(|_| !edited.tyres) {
-            match tyre_change(compound, menu) {
-                Ok(tyres) => change.tyres = tyres.unwrap_or_default(),
-                Err(()) => unavailable.push("tyres"),
-            }
+    if !fuel_only && !edited.tyres {
+        let tyres = match (&setup.tyres_by_corner, setup.tyres.as_deref()) {
+            (Some(corners), _) => Some(corner_change(corners, menu, new_tyres_left)),
+            (None, Some(compound)) => Some(tyre_change(compound, menu)),
+            (None, None) => None,
+        };
+        match tyres {
+            Some(Ok(tyres)) => change.tyres = tyres.unwrap_or_default(),
+            Some(Err(())) => unavailable.push("tyres"),
+            None => {}
         }
+    }
+    if !fuel_only {
         if let Some(option) = setup.repair.as_deref().filter(|_| !edited.repair) {
             match repair_change(option, menu) {
                 Ok(repair) => change.repair = repair,
@@ -336,7 +380,7 @@ pub struct Prepared {
 /// menu didn't take is tried again, up to `PREPARE_RETRIES` times. With no setup it only looks at
 /// the menu, to tell the pilot's changes from Bono's. A setup for this lap then has the stop
 /// requested, where the game and the pilot's setting take requests: once the menu has all of it,
-/// or as it is when `press_anyway`.
+/// or as it is when `press_anyway`. Its tyres take no more new dry ones than `new_tyres_left`.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare(
     tool: &PitTool,
@@ -347,6 +391,7 @@ pub async fn prepare(
     fuel_only: bool,
     to_finish: ToFinish,
     press_anyway: bool,
+    new_tyres_left: Option<u32>,
 ) -> Prepared {
     let mut seen = seen.lock().await;
     let request = racing
@@ -357,6 +402,7 @@ pub async fn prepare(
     let (mut outcome, failed, position) = loop {
         let (outcome, failed, position) = write_once(
             tool, &mut seen, pit_stops, racing, &setup, fuel_only, &to_finish,
+            new_tyres_left,
         )
         .await;
         // What the menu didn't take is tried again, not a menu that can't be read
@@ -406,6 +452,7 @@ pub async fn prepare(
 /// One try at writing `setup` in the menu, as `prepare` does: what it came to, what it asked for
 /// that the menu doesn't offer or didn't take, and where the car is (`None` if the menu couldn't
 /// be read or written)
+#[allow(clippy::too_many_arguments)]
 async fn write_once(
     tool: &PitTool,
     seen: &mut Option<Seen>,
@@ -414,6 +461,7 @@ async fn write_once(
     setup: &Option<PitSetup>,
     fuel_only: bool,
     to_finish: &ToFinish,
+    new_tyres_left: Option<u32>,
 ) -> (Outcome, Vec<String>, Option<Position>) {
     let last = seen.clone();
     let (setup, to_finish) = (setup.clone(), to_finish.clone());
@@ -421,7 +469,14 @@ async fn write_once(
         .change_with(move |menu| {
             let now = Seen::observe(last.as_ref(), pit_stops, menu);
             let plan = match setup.filter(|_| racing && may_change(menu)) {
-                Some(setup) => plan(&setup, menu, &to_finish, now.edited, fuel_only),
+                Some(setup) => plan(
+                    &setup,
+                    menu,
+                    &to_finish,
+                    now.edited,
+                    fuel_only,
+                    new_tyres_left,
+                ),
                 None => Plan::default(),
             };
             ((now, plan.unavailable, menu.position), plan.change)
@@ -488,6 +543,7 @@ pub(crate) mod tests {
             tyres: None,
             repair: None,
             for_this_lap: true,
+            tyres_by_corner: None,
         }
     }
 
@@ -575,6 +631,7 @@ pub(crate) mod tests {
                 &to_finish(60.0, 8.0),
                 Edited::default(),
                 true,
+                None,
             )
         };
         // Within half a lap's use (4%): left as set
@@ -602,6 +659,7 @@ pub(crate) mod tests {
             &to_finish(60.0, 8.0),
             Edited::default(),
             false,
+            None,
         )
         .change
         .unwrap();
@@ -624,11 +682,18 @@ pub(crate) mod tests {
             repair: true,
         };
         assert_eq!(
-            plan(&wets, &menu, &to_finish(60.0, 8.0), edited, false),
+            plan(&wets, &menu, &to_finish(60.0, 8.0), edited, false, None),
             Plan::default()
         );
         // The lap's sync touches the fuel only
-        let synced = plan(&wets, &menu, &to_finish(60.0, 8.0), Edited::default(), true);
+        let synced = plan(
+            &wets,
+            &menu,
+            &to_finish(60.0, 8.0),
+            Edited::default(),
+            true,
+            None,
+        );
         let synced = synced.change.unwrap();
         assert_eq!(synced.energy_leave_pct, Some(60.0));
         assert_eq!((synced.tyres.fl, synced.repair), (None, None));
@@ -644,6 +709,7 @@ pub(crate) mod tests {
             &ToFinish::default(),
             Edited::default(),
             false,
+            None,
         );
         assert_eq!(
             missing,
@@ -654,6 +720,84 @@ pub(crate) mod tests {
         );
     }
 
+    fn medium(used: bool, tread_pct: Option<f64>) -> Fit {
+        Fit {
+            compound: "Medium".into(),
+            used,
+            tread_pct,
+        }
+    }
+
+    /// A stop that fits `corners` (FL FR RL RR, `None` keeps one), naming Wets for all four too
+    fn by_corner([fl, fr, rl, rr]: [Option<Fit>; 4]) -> PitSetup {
+        PitSetup {
+            tyres: Some("Wet".into()),
+            tyres_by_corner: Some(CornerMap { fl, fr, rl, rr }),
+            ..setup(PitFuelMode::Keep)
+        }
+    }
+
+    #[test]
+    fn tyres_by_corner_fits_each_corner_and_keeps_the_nulls() {
+        let menu = menu();
+        let new = Some(medium(false, None));
+        let setup = by_corner([new.clone(), new, None, Some(medium(true, Some(99.0)))]);
+        let planned = plan(
+            &setup,
+            &menu,
+            &ToFinish::default(),
+            Edited::default(),
+            false,
+            None,
+        );
+        assert!(planned.unavailable.is_empty(), "{planned:?}");
+        let change = planned.change.unwrap();
+        assert_eq!(change.tyres.fl, Some(TyreRequest::Fit(medium(false, None))));
+        assert_eq!(
+            change.tyres.rl,
+            Some(TyreRequest::NoChange(NoChangeTag::NoChange))
+        );
+        assert_eq!(
+            change.tyres.rr,
+            Some(TyreRequest::Fit(medium(true, Some(99.0))))
+        );
+        crate::sim::pit::check(&menu, &change).unwrap();
+    }
+
+    #[test]
+    fn more_new_dry_tyres_than_left_are_unavailable() {
+        let new = Some(medium(false, None));
+        let setup = by_corner([new.clone(), new, None, None]);
+        let edited = Edited::default();
+        let planned = plan(
+            &setup,
+            &menu(),
+            &ToFinish::default(),
+            edited,
+            false,
+            Some(1),
+        );
+        assert_eq!((planned.change, planned.unavailable), (None, vec!["tyres"]));
+        // Two left take them
+        let planned = plan(
+            &setup,
+            &menu(),
+            &ToFinish::default(),
+            edited,
+            false,
+            Some(2),
+        );
+        assert!(planned.change.is_some() && planned.unavailable.is_empty());
+    }
+
+    #[test]
+    fn a_used_tyre_the_menu_does_not_list_is_unavailable() {
+        let setup = by_corner([None, None, None, Some(medium(true, Some(87.7)))]);
+        let edited = Edited::default();
+        let planned = plan(&setup, &menu(), &ToFinish::default(), edited, false, None);
+        assert_eq!((planned.change, planned.unavailable), (None, vec!["tyres"]));
+    }
+
     #[test]
     fn no_change_unticks_the_tyres_staged_before() {
         let keep = PitSetup {
@@ -661,7 +805,7 @@ pub(crate) mod tests {
             ..setup(PitFuelMode::Keep)
         };
         let planned = |menu: &PitMenu, edited: Edited, fuel_only: bool| {
-            plan(&keep, menu, &ToFinish::default(), edited, fuel_only)
+            plan(&keep, menu, &ToFinish::default(), edited, fuel_only, None)
         };
         let untick = Some(TyreRequest::NoChange(NoChangeTag::NoChange));
         for mut menu in [menu(), iracing_menu()] {
@@ -724,7 +868,14 @@ pub(crate) mod tests {
         let mut no_row = menu_at(30.0);
         no_row.repair = None;
         for menu in [menu_at(30.0), no_row] {
-            let planned = plan(&stop, &menu, &ToFinish::default(), Edited::default(), false);
+            let planned = plan(
+                &stop,
+                &menu,
+                &ToFinish::default(),
+                Edited::default(),
+                false,
+                None,
+            );
             assert_eq!(planned.unavailable, vec!["repair"]);
             let change = planned.change.unwrap();
             assert_eq!(change.energy_leave_pct, Some(100.0));
@@ -743,6 +894,7 @@ pub(crate) mod tests {
                 &ToFinish::default(),
                 edited,
                 fuel_only,
+                None,
             );
             assert!(planned.unavailable.is_empty());
             assert_eq!(planned.change.unwrap().repair, None);
@@ -905,7 +1057,10 @@ pub(crate) mod tests {
             let seen = SeenStore::default();
             let setup = Some(setup(PitFuelMode::Full));
             let to_finish = ToFinish::default();
-            let prepared = prepare(&tool, &seen, 0, racing, setup, false, to_finish, false).await;
+            let prepared = prepare(
+                &tool, &seen, 0, racing, setup, false, to_finish, false, None,
+            )
+            .await;
             let outcome = prepared.outcome;
             assert_eq!(outcome, Outcome::Unchanged, "{position:?} {racing}");
             assert_eq!(game.writes(), 0, "{position:?} {racing}");
@@ -928,6 +1083,7 @@ pub(crate) mod tests {
                 true,
                 to_finish(leave, 8.0),
                 false,
+                None,
             )
             .map(|prepared| prepared.outcome)
         };
@@ -960,7 +1116,11 @@ pub(crate) mod tests {
         let seen = SeenStore::default();
         let to_finish = ToFinish::default();
         let setup = Some(setup);
-        (prepare(tool, &seen, 0, racing, setup, fuel_only, to_finish, false).await).outcome
+        (prepare(
+            tool, &seen, 0, racing, setup, fuel_only, to_finish, false, None,
+        )
+        .await)
+            .outcome
     }
 
     #[tokio::test(start_paused = true)]
@@ -1031,6 +1191,7 @@ pub(crate) mod tests {
             false,
             ToFinish::default(),
             false,
+            None,
         )
         .await
         .outcome;
@@ -1054,7 +1215,18 @@ pub(crate) mod tests {
     async fn prepare_stop(tool: &PitTool, setup: PitSetup, press_anyway: bool) -> Prepared {
         let (seen, to_finish) = (SeenStore::default(), ToFinish::default());
         let setup = Some(setup);
-        prepare(tool, &seen, 0, true, setup, false, to_finish, press_anyway).await
+        prepare(
+            tool,
+            &seen,
+            0,
+            true,
+            setup,
+            false,
+            to_finish,
+            press_anyway,
+            None,
+        )
+        .await
     }
 
     #[tokio::test(start_paused = true)]

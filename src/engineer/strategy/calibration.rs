@@ -1295,9 +1295,14 @@ pub struct CalibrationSnapshot {
     /// Our fuel (L), or energy (%) when `uses_energy`, per lap at the current wetness
     pub use_per_lap: Estimate,
     pub uses_energy: bool,
-    /// Laps until our current set reaches [`WEAR_FLOOR_PCT`] at the current wetness; `None`
-    /// without a lap of ours to tell the compound
+    /// Laps until our first corner reaches [`WEAR_FLOOR_PCT`] at the current wetness; `None`
+    /// without a lap of ours to tell the compound, or without our tread
     pub tyre_laps_to_floor: Option<f64>,
+    /// That corner, FL FR RL RR
+    pub tyre_floor_corner: Option<usize>,
+    /// Each corner's pace weight and wear ratio ([`CornerModel`])
+    pub corner_weight: [f64; 4],
+    pub corner_wear_ratio: [f64; 4],
     /// Our recent laps' error against the fit (positive: slower), weighed towards the latest
     pub recent_residual_s: Option<f64>,
     /// Our bodywork damage's pace loss per lap, from the live sectors until a damaged lap completes
@@ -1549,7 +1554,11 @@ impl FittedCalibration {
     /// The reads for the analyst at the current wetness (0 to 1), with our current set's tread
     /// left (%). The wear and the laps it lasts are at the posterior mean of the log wear (its
     /// median)
-    pub fn snapshot(&self, current_wetness: f64, our_wear_left_pct: f64) -> CalibrationSnapshot {
+    pub fn snapshot(
+        &self,
+        current_wetness: f64,
+        our_wear_left_pct: [Option<f64>; 4],
+    ) -> CalibrationSnapshot {
         let step = step_of(current_wetness);
         let now = |compound| LapConditions {
             compound,
@@ -1600,17 +1609,25 @@ impl FittedCalibration {
             .compound
             .clone()
             .unwrap_or_else(|| generic(false));
-        let wear_left = Some(our_wear_left_pct).filter(|w| w.is_finite());
+        // The corner that reaches the floor first, each wearing at its ratio
+        let floor = self.our_last.compound.as_ref().and_then(|compound| {
+            let rate = self.wear_with(&self.mean, compound, current_wetness);
+            (0..4)
+                .filter_map(|c| {
+                    let left = our_wear_left_pct[c].filter(|w| w.is_finite())?;
+                    let laps = (left - WEAR_FLOOR_PCT) / (rate * self.corners.wear_ratio[c]);
+                    Some((c, laps.max(0.0)))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        });
         CalibrationSnapshot {
             pace,
             use_per_lap: self.over_draws(|p| self.use_with(p, None, ours.wet, current_wetness)),
             uses_energy: self.uses_energy,
-            tyre_laps_to_floor: self.our_last.compound.as_ref().zip(wear_left).map(
-                |(compound, left)| {
-                    let rate = self.wear_with(&self.mean, compound, current_wetness);
-                    ((left - WEAR_FLOOR_PCT) / rate).max(0.0)
-                },
-            ),
+            tyre_laps_to_floor: floor.map(|(_, laps)| laps),
+            tyre_floor_corner: floor.map(|(c, _)| c),
+            corner_weight: self.corners.weight,
+            corner_wear_ratio: self.corners.wear_ratio,
             recent_residual_s: self.our_vehicle_id.and_then(|v| self.recent_residual_s(v)),
             damage_residual_s: self.damage_residual_s,
             lap_noise_sd_s: self.lap_noise_sd * self.lap_time_with(&self.mean, None, &now(&ours)),
@@ -4387,7 +4404,7 @@ mod tests {
         assert!(wet_sd > 1.5 * dry_sd, "wet {wet_sd} dry {dry_sd}");
         assert!(!cal.low_confidence);
 
-        let snap = cal.snapshot(0.0, 60.0);
+        let snap = cal.snapshot(0.0, [Some(60.0); 4]);
         let pace = |c: &Compound| snap.pace.iter().find(|p| p.compound == *c).unwrap();
         assert_eq!(pace(&medium).source, PaceSource::Weekend);
         assert!(pace(&medium).own_laps > 40.0);
@@ -4509,14 +4526,14 @@ mod tests {
         let soft = Compound::from_name("Soft");
         assert!((at(&soft, 0.0) - 93.75).abs() < 0.01);
 
-        let snap = cal.snapshot(0.0, 80.0);
+        let snap = cal.snapshot(0.0, [Some(80.0); 4]);
         let medium_now = snap.pace.iter().find(|p| p.compound == medium).unwrap();
         assert!(
             (medium_now.lap_s.mean - 93.75).abs() < 0.01,
             "{medium_now:?}"
         );
         assert_eq!(snap.pace.len(), 2, "the generic compounds aren't listed");
-        let snap = cal.snapshot(0.4, 80.0);
+        let snap = cal.snapshot(0.4, [Some(80.0); 4]);
         assert!(snap.low_confidence && snap.tyre_laps_to_floor.is_none());
         assert!(
             snap.pace
@@ -4560,7 +4577,7 @@ mod tests {
                 passes.iter().any(|p| (p - passes[0]).abs() > 0.01),
                 "{passes:?}"
             );
-            let snap = cal.snapshot(0.0, 80.0);
+            let snap = cal.snapshot(0.0, [Some(80.0); 4]);
             assert!(snap.lap_noise_sd_s.is_finite() && snap.use_per_lap.sd.is_finite());
             for pace in &snap.pace {
                 assert!(pace.lap_s.mean.is_finite() && pace.lap_s.sd.is_finite());
@@ -4814,7 +4831,7 @@ mod tests {
             wears.iter().any(|w| (w - wears[0]).abs() > 0.01),
             "{wears:?}"
         );
-        let snap = cal.snapshot(0.0, 80.0);
+        let snap = cal.snapshot(0.0, [Some(80.0); 4]);
         assert_eq!(snap.pace.len(), 1);
     }
 
@@ -5010,7 +5027,7 @@ mod tests {
         // Faster than qualifying: nothing says the damage costs pace
         assert!(cal.damage_residual_s < 0.5, "{}", cal.damage_residual_s);
         assert!(!cal.low_confidence);
-        let snap = cal.snapshot(0.05, 60.0);
+        let snap = cal.snapshot(0.05, [Some(60.0); 4]);
         let pace = snap.pace.iter().find(|p| p.compound == medium).unwrap();
         assert_eq!(pace.source, PaceSource::Weekend);
         assert!(pace.own_laps >= 5.0, "{}", pace.own_laps);
@@ -5036,7 +5053,7 @@ mod tests {
         let medium = Compound::from_name("Medium");
         let clean = |cal: &FittedCalibration| mean_lap(cal, 1, &cond(&medium, 0.0, 15.0, 37.5));
         let ours = |cal: &FittedCalibration| {
-            let snap = cal.snapshot(0.0, 60.0);
+            let snap = cal.snapshot(0.0, [Some(60.0); 4]);
             snap.pace.iter().find(|p| p.compound == medium).unwrap().own_laps
         };
         // The damaged laps are fitted, with their own offset
@@ -5088,7 +5105,7 @@ mod tests {
         let cal = fit(&pool, &fit_ctx());
         let medium = Compound::from_name("Medium");
         let fresh = |wetness: f64| {
-            let snap = cal.snapshot(wetness, 60.0);
+            let snap = cal.snapshot(wetness, [Some(60.0); 4]);
             snap.pace.iter().find(|p| p.compound == medium).unwrap().lap_s.mean
         };
         let (dry, damp) = (fresh(0.0), fresh(0.05));
@@ -5149,7 +5166,7 @@ mod tests {
         let cal = fit(&pool, &fit_ctx());
         let (medium, wet) = (Compound::from_name("Medium"), Compound::from_name("Wet"));
         for wetness in [0.05, 0.125] {
-            let snap = cal.snapshot(wetness, 60.0);
+            let snap = cal.snapshot(wetness, [Some(60.0); 4]);
             let pace = |c: &Compound| snap.pace.iter().find(|p| p.compound == *c).unwrap();
             let medium = pace(&medium);
             assert_eq!(medium.source, PaceSource::OtherWetness { weekend: true });
@@ -5160,7 +5177,7 @@ mod tests {
             assert_eq!(wet.source, PaceSource::Prior);
             assert!(wet.own_laps_any_wetness.is_sign_positive());
         }
-        let snap = cal.snapshot(0.0, 60.0);
+        let snap = cal.snapshot(0.0, [Some(60.0); 4]);
         assert_eq!(snap.pace[0].source, PaceSource::Weekend);
     }
 
@@ -5169,6 +5186,31 @@ mod tests {
         weight: [0.24, 0.157, 0.326, 0.277],
         wear_ratio: [1.0, 0.456, 0.868, 0.763],
     };
+
+    #[test]
+    fn the_snapshot_names_the_corner_that_reaches_the_floor_first() {
+        let mut cal = fit(&our_pool(), &fit_ctx());
+        cal.set_corners(MONZA);
+        // Even treads: FL, which wears fastest
+        let snap = cal.snapshot(0.0, [Some(60.0); 4]);
+        assert_eq!(snap.tyre_floor_corner, Some(0));
+        assert_eq!(
+            (snap.corner_weight, snap.corner_wear_ratio),
+            (MONZA.weight, MONZA.wear_ratio)
+        );
+        let fl = snap.tyre_laps_to_floor.unwrap();
+        // A worn FR goes first, at its own rate: 20% at 0.456 of FL's wear, against FL's 50%
+        let snap = cal.snapshot(0.0, [Some(60.0), Some(30.0), Some(60.0), None]);
+        assert_eq!(snap.tyre_floor_corner, Some(1));
+        let fr = snap.tyre_laps_to_floor.unwrap();
+        assert!((fr / fl - 20.0 / 50.0 / 0.456).abs() < 1e-9, "{fr} {fl}");
+        // Without our tread, none
+        let snap = cal.snapshot(0.0, [None; 4]);
+        assert_eq!(
+            (snap.tyre_laps_to_floor, snap.tyre_floor_corner),
+            (None, None)
+        );
+    }
 
     /// Our clean dry Medium laps 2..=20
     fn our_pool() -> LapPool {

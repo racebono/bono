@@ -11320,6 +11320,7 @@ mod tests {
         let scored = engineer
             .score_custom_plan(CustomPlan::Move(Move::StayOut))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(scored.plan, CustomPlan::Move(Move::StayOut));
         // And Hard's, as its tool says it

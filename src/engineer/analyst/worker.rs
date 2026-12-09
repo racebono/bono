@@ -124,6 +124,12 @@ pub trait StrategyScorer: Send + Sync {
     /// The pit menu didn't take a stop: the engine reads it again for what can be fitted, and
     /// re-roots. Without waiting.
     fn pit_menu_changed(&self) {}
+
+    /// The new dry tyres left of the weekend's allocation, as the engine last read them; `None`
+    /// when unknown or unlimited
+    fn new_tyres_left(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Runs the analyst's `sql` (`Engineer::analyst_sql`)
@@ -661,6 +667,7 @@ impl Worker {
         let (deps, seen, to_self) = (self.deps.clone(), self.seen.clone(), self.to_self.clone());
         let pit_stops = race.our_pit_stops;
         let racing = matches!(race.phase.as_deref(), Some("green" | "full_course_yellow"));
+        let new_tyres_left = self.deps.scorer.new_tyres_left();
         tokio::spawn(async move {
             let to_finish = match &setup {
                 Some(setup) if setup.fuel_mode == PitFuelMode::ToFinish => {
@@ -682,6 +689,7 @@ impl Worker {
                 fuel_only,
                 to_finish,
                 press_anyway,
+                new_tyres_left,
             )
             .await;
             if let Some(to_self) = to_self.upgrade() {
@@ -3252,6 +3260,20 @@ mod tests {
             service: service(true, false),
         };
         assert_eq!(fixed_call_text(&mirror), None);
+    }
+
+    #[test]
+    fn fixed_call_names_a_partial_stop() {
+        use crate::engineer::strategy::{Compound, FuelTarget, PitServiceChoice};
+        let set = PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::Full);
+        let fronts = PitServiceChoice {
+            tyres: [set.tyres[0].clone(), set.tyres[1].clone(), None, None],
+            ..set
+        };
+        assert_eq!(
+            fixed_call_text(&Move::BoxNow(fronts)).as_deref(),
+            Some("Box this lap, box this lap, new Medium fronts, keep the rears.")
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -622,6 +622,10 @@ impl StrategyScorer for ToolDeps {
     fn pit_menu_changed(&self) {
         self.tool().pit_menu_changed();
     }
+
+    fn new_tyres_left(&self) -> Option<u32> {
+        self.tool().calibration()?.new_tyres_left
+    }
 }
 
 /// Scores `plan` with the strategy engine `tool` runs (also the benchmark's, on its recordings).
@@ -643,7 +647,8 @@ pub(super) async fn score_with_engine(
         })
         .map_err(anyhow::Error::msg)?;
     let result = (tool.score_custom_plan(plan).await)
-        .context("the strategy engine didn't score it: no race search yet, or no answer in time")?;
+        .context("the strategy engine didn't score it: no race search yet, or no answer in time")?
+        .map_err(|rule| anyhow::anyhow!("our tyres left can't cover this stop: {rule}"))?;
     Ok(custom_plan_text(&result))
 }
 

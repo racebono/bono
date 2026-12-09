@@ -67,8 +67,8 @@ pub struct LiveState {
     pub fit: FitContext,
     /// The compounds our class runs in the standings now, for when the pit menu can't be read
     pub standings_compounds: Vec<Compound>,
-    /// Our most-worn tyre's tread left (%), for the calibration's tyre life
-    pub our_wear_left_pct: Option<f64>,
+    /// Each of our tyres' tread left (%), FL FR RL RR, for the calibration's tyre life
+    pub our_wear_left_pct: [Option<f64>; 4],
     /// The weather now, with the forecast and model the search's races run on
     pub weather: Option<WeatherNow>,
     /// The search's root in a race: every car of our class at the end of its lap in progress.
@@ -101,11 +101,11 @@ pub enum WorkerMsg {
     /// The pit menu didn't take a stop the analyst called: it's read again for the compounds we
     /// can fit, and the search re-rooted
     PitMenuChanged,
-    /// An analyst's query, answered on `reply` against the current search; dropped unanswered
-    /// when there's no race search
+    /// An analyst's query, answered on `reply` against the current search (or with the rule its
+    /// stop breaks); dropped unanswered when there's no race search
     CustomPlan {
         plan: CustomPlan,
-        reply: oneshot::Sender<CustomPlanResult>,
+        reply: oneshot::Sender<Result<CustomPlanResult, String>>,
     },
     Shutdown,
 }
@@ -168,9 +168,12 @@ impl Handle {
     }
 
     /// Scores `plan` against the current race search, waiting up to [`QUERY_TIMEOUT`] without
-    /// holding a thread. `None` without a race search, when the worker has stopped, or when the
-    /// answer takes longer
-    pub async fn score_custom_plan(&self, plan: CustomPlan) -> Option<CustomPlanResult> {
+    /// holding a thread, or says which rule of our tyres left its stop breaks. `None` without a
+    /// race search, when the worker has stopped, or when the answer takes longer
+    pub async fn score_custom_plan(
+        &self,
+        plan: CustomPlan,
+    ) -> Option<Result<CustomPlanResult, String>> {
         let (reply, answer) = oneshot::channel();
         self.send.send(WorkerMsg::CustomPlan { plan, reply }).ok()?;
         tokio::time::timeout(QUERY_TIMEOUT, answer).await.ok()?.ok()
@@ -209,7 +212,10 @@ struct Inbox {
     /// Our stop finished, or the pit menu didn't take a stop, so the pit menu and the new tyres
     /// left are read again
     read_menu: bool,
-    queries: Vec<(CustomPlan, oneshot::Sender<CustomPlanResult>)>,
+    queries: Vec<(
+        CustomPlan,
+        oneshot::Sender<Result<CustomPlanResult, String>>,
+    )>,
     shutdown: bool,
 }
 
@@ -481,8 +487,8 @@ impl Worker {
     /// there, and no laps go by). Never on every live state: each read is a request LMU takes a
     /// third of a second over
     fn read_new_tyres(&mut self, started: bool, inbox: &Inbox) {
-        let us = (self.live.as_ref())
-            .and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
+        let us =
+            (self.live.as_ref()).and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
         let in_garage = us.is_some_and(|car| car.in_garage);
         let laps = us.map(|car| car.laps_completed);
         let lap_changed = self.our_laps.is_some() && laps != self.our_laps;
@@ -589,8 +595,7 @@ impl Worker {
         };
         let wetness = (live.weather.as_ref())
             .map_or(0.0, |weather| weather.state.wetness(&weather.model.water));
-        let wear_left = live.our_wear_left_pct.unwrap_or(f64::NAN);
-        let mut snapshot = fitted.snapshot(wetness, wear_left);
+        let mut snapshot = fitted.snapshot(wetness, live.our_wear_left_pct);
         snapshot.new_tyres_left = self.new_tyres_left;
         *lock(&self.published.calibration) = Some(snapshot);
     }
@@ -695,7 +700,11 @@ impl Worker {
 
     /// Answers a query on the search, once it has the races a first snapshot has; no answer
     /// without a search
-    fn answer(&mut self, plan: &CustomPlan, reply: oneshot::Sender<CustomPlanResult>) {
+    fn answer(
+        &mut self,
+        plan: &CustomPlan,
+        reply: oneshot::Sender<Result<CustomPlanResult, String>>,
+    ) {
         let Some(search) = &mut self.search else {
             return;
         };
@@ -859,8 +868,8 @@ mod tests {
     use crate::{
         engineer::{
             strategy::{
-                calibration::{CarNow, SessionId},
                 LeadDelta,
+                calibration::{CarNow, SessionId},
                 search::{Expected, PlanSummary, RivalStopSummary},
                 simulator::{
                     CarSimState, RaceLength, fuel_for_laps,
@@ -954,7 +963,7 @@ mod tests {
                 live_damage: None,
             },
             standings_compounds: vec![medium(), wet()],
-            our_wear_left_pct: Some(80.0),
+            our_wear_left_pct: [Some(80.0); 4],
             weather: Some(WeatherNow {
                 state: dry(),
                 forecast: dry_forecast(),
@@ -1437,7 +1446,7 @@ mod tests {
             service: new_set(wet()),
         };
         let res = handle.score_custom_plan(plan.clone()).await;
-        let res = res.expect("answered between batches");
+        let res = res.expect("answered between batches").unwrap();
         assert_eq!(res.plan, plan);
         assert_eq!(res.expected.races, 16);
         assert!(res.vs_leader.is_some());
@@ -1488,7 +1497,10 @@ mod tests {
         // Too few races, however clear
         assert!(!settled(&snap(SETTLE_RACES - 1, clear, 0.0), &config));
         // A close call refines on
-        assert!(!settled(&snap(SETTLE_RACES, Some(lead(1.0, 0.8)), 0.0), &config));
+        assert!(!settled(
+            &snap(SETTLE_RACES, Some(lead(1.0, 0.8)), 0.0),
+            &config
+        ));
         // No other call to make settles too
         assert!(settled(&snap(SETTLE_RACES, None, 0.0), &config));
         // Running dry near the cap could cross the ranking's gate
