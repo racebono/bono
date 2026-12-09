@@ -24,6 +24,8 @@ use std::{
 const MENU_URL: &str = "http://localhost:6397/rest/garage/PitMenu/receivePitMenu";
 const LOAD_URL: &str = "http://localhost:6397/rest/garage/PitMenu/loadPitMenu";
 const STANDINGS_URL: &str = "http://localhost:6397/rest/watch/standings";
+/// The garage's tyre screen, with the weekend's tyre allocation. LMU answers 404 outside a session
+const TYRES_URL: &str = "http://localhost:6397/rest/garage/UIScreen/TireManagement";
 
 /// How long each step of a web API request may take. It's on this PC: anything slower means it
 /// isn't answering.
@@ -145,6 +147,54 @@ impl PitService for LmuPit {
             }
         }
     }
+
+    /// One request, which takes LMU about a third of a second
+    fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
+        new_tyres_left(&self.get(TYRES_URL)?, in_garage)
+    }
+}
+
+/// The new dry tyres left, from the `TireManagement` screen: `tireInventory.newTires`, which counts
+/// a set once it's driven on (the race's starting set too), and wets not at all. In the garage the
+/// set selected to drive out on (`tireInvGarageOptions.selectedTires`) isn't counted yet, so its
+/// new dry tyres are taken off. The pit menu's choice doesn't change `newTires`. `None` when the
+/// allocation is unlimited, which this takes `maxAvailableTires` 0 to mean (not yet seen in the
+/// game). Err when it isn't shaped as expected
+pub fn new_tyres_left(screen: &Value, in_garage: bool) -> anyhow::Result<Option<u32>> {
+    let count = |key: &str| {
+        (screen.pointer(&format!("/tireInventory/{key}")))
+            .and_then(Value::as_u64)
+            .and_then(|count| u32::try_from(count).ok())
+            .with_context(|| format!("LMU's tyre screen has no tireInventory.{key} count"))
+    };
+    let new = count("newTires")?;
+    if count("maxAvailableTires")? == 0 {
+        return Ok(None);
+    }
+    if !in_garage {
+        return Ok(Some(new));
+    }
+    let selected = (screen.pointer("/tireInvGarageOptions/selectedTires"))
+        .and_then(Value::as_array)
+        .context("LMU's tyre screen has no selectedTires")?;
+    // `compoundIndex` is the compound's place in `optimalCompoundConditions` (LMU lists both in
+    // the pit menu's order): a tyre whose compound isn't found there is counted
+    let compounds = screen.pointer("/optimalCompoundConditions/compounds");
+    let wet = |tyre: &Value| {
+        let at = tyre.get("compoundIndex").and_then(Value::as_u64);
+        let name = at
+            .and_then(|at| compounds?.get(usize::try_from(at).ok()?)?.get("type")?.as_str());
+        name.is_some_and(|name| name.to_lowercase().contains("wet"))
+    };
+    let mut fitted = 0;
+    for tyre in selected {
+        let used = (tyre.get("isUsed").and_then(Value::as_bool))
+            .context("a tyre selected in LMU's tyre screen doesn't say whether it's used")?;
+        if !used && !wet(tyre) {
+            fitted += 1;
+        }
+    }
+    Ok(Some(new.saturating_sub(fitted)))
 }
 
 /// What a press came to, once LMU shows it: `None` while it doesn't (yet). A cancel only counts
@@ -970,6 +1020,67 @@ mod tests {
         assert_eq!(pit.request_stop(true).unwrap(), StopOutcome::AlreadyRequested);
         assert_eq!(pit.request_stop(false).unwrap(), StopOutcome::Cancelled);
         assert_eq!(pit.request_stop(false).unwrap(), StopOutcome::NotRequested);
+    }
+
+    fn tyre_screen(when: &str) -> Value {
+        fixture(&format!("tyre_management_{when}.json"))
+    }
+
+    #[test]
+    fn new_tyres_left_from_the_tyre_screen() {
+        // An 8-tyre allocation, as LMU showed it: 8 in the garage with a new set selected, 4 once
+        // driven out on it, 2 after a stop for new fronts
+        assert_eq!(new_tyres_left(&tyre_screen("garage"), true).unwrap(), Some(4));
+        assert_eq!(new_tyres_left(&tyre_screen("track"), false).unwrap(), Some(4));
+        assert_eq!(new_tyres_left(&tyre_screen("stop"), false).unwrap(), Some(2));
+        // On track the selection is the pit menu's, which takes nothing off
+        assert_eq!(new_tyres_left(&tyre_screen("garage"), false).unwrap(), Some(8));
+        // Used tyres selected in the garage take nothing off: two new fronts, two used rears
+        assert_eq!(new_tyres_left(&tyre_screen("stop"), true).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn new_wets_selected_in_the_garage_take_nothing_off() {
+        let mut screen = tyre_screen("garage");
+        let selected = &mut screen["tireInvGarageOptions"]["selectedTires"];
+        for tyre in selected.as_array_mut().unwrap() {
+            // The third compound, Wet
+            tyre["compoundIndex"] = 2.into();
+        }
+        assert_eq!(new_tyres_left(&screen, true).unwrap(), Some(8));
+    }
+
+    #[test]
+    fn an_unlimited_or_unreadable_allocation_is_unknown() {
+        let mut unlimited = tyre_screen("track");
+        unlimited["tireInventory"]["maxAvailableTires"] = 0.into();
+        assert_eq!(new_tyres_left(&unlimited, false).unwrap(), None);
+        assert!(new_tyres_left(&serde_json::json!({}), false).is_err());
+        let mut text = tyre_screen("track");
+        text["tireInventory"]["newTires"] = "4".into();
+        assert!(new_tyres_left(&text, false).is_err());
+        let mut unselected = tyre_screen("garage");
+        unselected["tireInvGarageOptions"] = serde_json::json!({});
+        assert!(new_tyres_left(&unselected, true).is_err());
+        assert_eq!(new_tyres_left(&unselected, false).unwrap(), Some(8));
+    }
+
+    #[test]
+    fn a_tyre_screen_not_found_is_an_error() {
+        // LMU answers 404 outside a session
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/rest/garage/UIScreen/TireManagement");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let pit = LmuPit::new(Game::fake(), Arc::new(AtomicBool::new(true)));
+        assert!(pit.get(&url).is_err());
+        server.join().unwrap();
     }
 
     #[test]

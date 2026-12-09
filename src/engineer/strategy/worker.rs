@@ -2,8 +2,8 @@
 //! threading" and "Wake-up events & re-rooting"). The derived thread sends it laps, stops, the
 //! live state and wake-ups; it refits the calibration as new rows arrive (see [`REFIT_EVERY`])
 //! and, in races, re-roots the search on each wake-up and refines it a small batch at a time
-//! until the next message, publishing both snapshots behind short locks. The pit menu is read
-//! here too, so its HTTP calls never run on the UI thread.
+//! until the next message, publishing both snapshots behind short locks. The pit menu and the
+//! new tyres left are read here too, so their HTTP calls never run on the UI thread.
 //!
 //! Between batches it drains every message waiting, so a burst of wake-ups re-roots once, on the
 //! newest live state, and an analyst's query is answered before the next batch.
@@ -47,10 +47,13 @@ pub(super) const PUBLISH_RACES: usize = 64;
 /// tracker needs (`ProactiveThresholds::flip_min_races`), so a settled root still fires a flip
 const SETTLE_RACES: usize = 512;
 /// How long [`Handle::score_custom_plan`] waits for its answer, over the worst case in release: a
-/// pit-menu read under way (LMU's two requests, each step of which may take 750 ms when LMU hangs,
-/// though a refused connection fails at once), the batch under way (under 0.5 s), the races up to
-/// [`PUBLISH_RACES`] after a re-root (about 2 s) and the query itself (about 1 s)
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// pit-menu read and a read of the new tyres left under way (LMU's three requests, each of whose
+/// four steps may take 750 ms when LMU hangs, though a refused connection fails at once), the
+/// batch under way (under 0.5 s), the races up to [`PUBLISH_RACES`] after a re-root (about 2 s)
+/// and the query itself (about 1 s)
+const QUERY_TIMEOUT: Duration = Duration::from_secs(13);
+/// The tyres a new set takes: with fewer new dry tyres left, only wets can be fitted
+const SET: u32 = 4;
 /// Rivals' laps refit the calibration at most this often: every car's lap would refit it a few
 /// times a second in a full field. Our own laps, any stop, a new session, new compounds and our
 /// damage refit it at once. A choice: the pace of the field moves little within a few seconds
@@ -178,8 +181,8 @@ impl Handle {
 
 impl Drop for Handle {
     /// Ends the worker and waits for it: at most the step under way, which can be a pit-menu read
-    /// (about 6 s at worst, when LMU hangs) and a batch. So drop it off the UI thread, as the
-    /// engineer drops its tools
+    /// and a read of the new tyres left (about 9 s at worst, when LMU hangs) and a batch. So drop
+    /// it off the UI thread, as the engineer drops its tools
     fn drop(&mut self) {
         let _ = self.send.send(WorkerMsg::Shutdown);
         if let Some(thread) = self.thread.take()
@@ -205,7 +208,8 @@ struct Inbox {
     wake: Option<WakeEvent>,
     /// Every rival's pit-state change, in order
     rival_pits: Vec<(i64, RivalPit)>,
-    /// Our stop finished, or the pit menu didn't take a stop, so the pit menu is read again
+    /// Our stop finished, or the pit menu didn't take a stop, so the pit menu and the new tyres
+    /// left are read again
     read_menu: bool,
     queries: Vec<(CustomPlan, oneshot::Sender<CustomPlanResult>)>,
     shutdown: bool,
@@ -240,6 +244,12 @@ struct Worker {
     /// The matched sets the pit menu offers, read at the session's start and after our stops;
     /// `None` when it couldn't be read
     menu_compounds: Option<Vec<Compound>>,
+    /// The new dry tyres left of the weekend's allocation (see [`Worker::read_new_tyres`]);
+    /// `None` when unknown or unlimited
+    new_tyres_left: Option<u32>,
+    /// The new tyres left are read again on our next lap: the set we start a session on, or
+    /// leave the garage on, is counted once it's driven
+    tyres_due_on_lap: bool,
     /// The last fit, and the compounds it was given, which the search mounts
     fitted: Option<Arc<FittedCalibration>>,
     fitted_compounds: Vec<Compound>,
@@ -271,6 +281,8 @@ impl Worker {
             lap_compounds: Vec::new(),
             live: None,
             menu_compounds: None,
+            new_tyres_left: None,
+            tyres_due_on_lap: false,
             fitted: None,
             fitted_compounds: Vec::new(),
             search: None,
@@ -391,12 +403,13 @@ impl Worker {
     }
 
     /// One step on the messages drained: a new session starts afresh and reads the pit menu, as
-    /// do our stop finishing and the menu not taking a stop; new rows refit the calibration (rivals' laps at most every
+    /// do our stop finishing and the menu not taking a stop; the new tyres left are read then too
+    /// (see [`Worker::read_new_tyres`]); new rows refit the calibration (rivals' laps at most every
     /// [`REFIT_EVERY`]), as do our damage and new compounds;
     /// rivals' pit-state changes are read on the search before it re-roots; a wake-up re-roots it,
     /// as does a live state while there's no search; then the queries are answered and the search
     /// refined by a batch
-    fn step(&mut self, inbox: Inbox) {
+    fn step(&mut self, mut inbox: Inbox) {
         let started = (inbox.live.as_ref()).is_some_and(|live| {
             (self.live.as_ref()).is_none_or(|old| old.fit.session != live.fit.session)
         });
@@ -410,7 +423,7 @@ impl Worker {
             self.stalled = false;
         }
         let live_came = inbox.live.is_some();
-        if let Some(live) = inbox.live {
+        if let Some(live) = inbox.live.take() {
             self.live = Some(live);
         }
         if self.live.is_none() || self.stalled {
@@ -419,6 +432,7 @@ impl Worker {
         if started || inbox.read_menu {
             self.menu_compounds = self.read_menu();
         }
+        self.read_new_tyres(started, &inbox);
         let compounds = self.mountable();
         self.unfitted |= inbox.new_rows;
         let rows_due = self.unfitted
@@ -464,9 +478,55 @@ impl Worker {
         }
     }
 
+    /// Reads the new tyres left, on this thread, when they may have changed: at the session's
+    /// start, after our stop, when the pit menu didn't take a stop, when the phase changes (a
+    /// restarted race goes green again), on any wake-up while our car is in its garage stall (the
+    /// pilot may pick another set there), and on our first lap after the start or the garage.
+    /// Never on every live state: each read is a request LMU takes a third of a second over
+    fn read_new_tyres(&mut self, started: bool, inbox: &Inbox) {
+        let in_garage = (self.live.as_ref())
+            .and_then(|live| live.fit.cars.iter().find(|car| car.is_player))
+            .is_some_and(|car| car.in_garage);
+        self.tyres_due_on_lap |= started || in_garage;
+        let lap_due = inbox.our_lap && self.tyres_due_on_lap;
+        let due = started
+            || inbox.read_menu
+            || lap_due
+            || inbox.wake == Some(WakeEvent::PhaseChanged)
+            || (in_garage && inbox.wake.is_some());
+        if !due {
+            return;
+        }
+        if lap_due {
+            self.tyres_due_on_lap = false;
+        }
+        let Some(pit) = &self.pit else {
+            return;
+        };
+        self.new_tyres_left = match pit.new_tyres_left(in_garage) {
+            Ok(left) => left,
+            Err(e) => {
+                log::debug!(
+                    "The strategy engine couldn't read the new tyres left, so it takes the pit \
+                     menu's: {e:#}"
+                );
+                None
+            }
+        };
+    }
+
     /// The compounds we can fit: the pit menu's, else those in the standings and on our class's
-    /// laps
+    /// laps; only wets when too few new dry tyres are left for a set
     fn mountable(&self) -> Vec<Compound> {
+        let mut found = self.offered();
+        if self.new_tyres_left.is_some_and(|left| left < SET) {
+            found.retain(|compound| compound.wet);
+        }
+        found
+    }
+
+    /// The compounds the pit menu offers, else those in the standings and on our class's laps
+    fn offered(&self) -> Vec<Compound> {
         if let Some(menu) = &self.menu_compounds {
             return menu.clone();
         }
@@ -508,7 +568,8 @@ impl Worker {
         let wetness = (live.weather.as_ref())
             .map_or(0.0, |weather| weather.state.wetness(&weather.model.water));
         let wear_left = live.our_wear_left_pct.unwrap_or(f64::NAN);
-        let snapshot = fitted.snapshot(wetness, wear_left);
+        let mut snapshot = fitted.snapshot(wetness, wear_left);
+        snapshot.new_tyres_left = self.new_tyres_left;
         *lock(&self.published.calibration) = Some(snapshot);
     }
 
@@ -1063,6 +1124,124 @@ mod tests {
         assert!(after.moves_evaluated < before.moves_evaluated);
         let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
         assert!(!after.plans.iter().any(|plan| mediums(&plan.r#move)));
+    }
+
+    /// New Mediums and Wets at every corner, with the new tyres left the test sets; records
+    /// whether the car was in the garage at each read of them
+    struct Allocation {
+        left: Mutex<Option<u32>>,
+        reads: Mutex<Vec<bool>>,
+    }
+
+    impl PitService for Allocation {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            Ok(crate::sim::pit::tests::menu())
+        }
+
+        fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+
+        fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
+            lock(&self.reads).push(in_garage);
+            Ok(*lock(&self.left))
+        }
+    }
+
+    #[test]
+    fn the_new_tyres_left_are_read_when_they_may_have_changed() {
+        let pit = Arc::new(Allocation {
+            left: Mutex::new(Some(2)),
+            reads: Mutex::new(Vec::new()),
+        });
+        let handle = spawn(Some(pit.clone()), config(16));
+        let state = |at_s, in_garage| {
+            let mut state = live("race", at_s, false);
+            state.fit.cars[0].in_garage = in_garage;
+            state
+        };
+        // Sent, then waited for: each re-roots on its own state
+        let step = |at_s, in_garage, wake| {
+            send_live(&handle, state(at_s, in_garage), vec![wake]);
+            strategy_at(&handle, at_s, 16)
+        };
+        let reads = || lock(&pit.reads).clone();
+        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
+
+        // The session's start reads them: 2 left, so no stop for new Mediums
+        send_live(&handle, state(1.0, false), Vec::new());
+        let two_left = strategy_at(&handle, 1.0, 16);
+        assert!(!two_left.plans.iter().any(|plan| mediums(&plan.r#move)));
+        assert_eq!(handle.calibration().unwrap().new_tyres_left, Some(2));
+        assert_eq!(reads(), [false]);
+        // A live state alone, or a wake-up on track, doesn't
+        send_live(&handle, state(2.0, false), Vec::new());
+        step(3.0, false, WakeEvent::WeatherChanged);
+        assert_eq!(reads(), [false]);
+        // Our first lap does, the next ones don't
+        step(4.0, false, WakeEvent::LapFinished);
+        step(5.0, false, WakeEvent::LapFinished);
+        assert_eq!(reads(), [false; 2]);
+        // Our stop, the pit menu not taking one, and a phase change do
+        step(6.0, false, WakeEvent::OurStopFinished);
+        handle.send(WorkerMsg::PitMenuChanged);
+        wait_for(|| (handle.strategy()).filter(|s| s.wake_event == WakeEvent::PitMenuChanged));
+        assert_eq!(reads(), [false; 4]);
+        // Unknown now: the menu's Mediums are back
+        *lock(&pit.left) = None;
+        let unknown = step(7.0, false, WakeEvent::PhaseChanged);
+        assert!(unknown.moves_evaluated > two_left.moves_evaluated);
+        assert_eq!(handle.calibration().unwrap().new_tyres_left, None);
+        // In the garage: not on a live state alone, but on any wake-up, then on the first lap out
+        send_live(&handle, state(8.0, true), Vec::new());
+        step(9.0, true, WakeEvent::WeatherChanged);
+        step(10.0, false, WakeEvent::LapFinished);
+        assert_eq!(reads(), [false, false, false, false, false, true, false]);
+    }
+
+    /// LMU's web API not answering the tyre screen, as outside a session
+    struct NoTyreScreen;
+
+    impl PitService for NoTyreScreen {
+        fn read(&self) -> anyhow::Result<PitMenu> {
+            anyhow::bail!("not in this test")
+        }
+
+        fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+
+        fn new_tyres_left(&self, _in_garage: bool) -> anyhow::Result<Option<u32>> {
+            anyhow::bail!("LMU's web API didn't answer (http status: 404)")
+        }
+    }
+
+    #[test]
+    fn a_failed_read_leaves_the_new_tyres_left_unknown() {
+        let mut worker = Worker::new(Some(Arc::new(NoTyreScreen)), config(16), Arc::default());
+        worker.live = Some(live("race", 1.0, false));
+        worker.new_tyres_left = Some(2);
+        worker.read_new_tyres(true, &Inbox::default());
+        assert_eq!(worker.new_tyres_left, None);
+    }
+
+    #[test]
+    fn too_few_new_tyres_for_a_set_leave_only_wets_to_fit() {
+        let mut worker = Worker::new(None, config(16), Arc::default());
+        worker.live = Some(live("race", 1.0, false));
+        let hard = Compound::from_name("Hard");
+        worker.menu_compounds = Some(vec![medium(), hard.clone(), wet()]);
+        worker.new_tyres_left = Some(2);
+        assert_eq!(worker.mountable(), [wet()]);
+        // Unknown or unlimited, or a set's worth left: the menu's, as without a count
+        for left in [None, Some(4), Some(8)] {
+            worker.new_tyres_left = left;
+            assert_eq!(worker.mountable(), [medium(), hard.clone(), wet()]);
+        }
+        // Without the menu, the standings' wets
+        worker.menu_compounds = None;
+        worker.new_tyres_left = Some(0);
+        assert_eq!(worker.mountable(), [wet()]);
     }
 
     #[test]

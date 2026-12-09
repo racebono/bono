@@ -647,6 +647,13 @@ pub trait PitService: Send + Sync {
         let _ = request;
         bail!("this game has no pit request: the pilot just drives into the pits")
     }
+    /// The new dry tyres left of the weekend's allocation, which the pit menu may still offer
+    /// past its end; `in_garage` when our car is in its garage stall. `None` when the game
+    /// doesn't limit them or doesn't say. Blocking, like `read`
+    fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
+        let _ = in_garage;
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

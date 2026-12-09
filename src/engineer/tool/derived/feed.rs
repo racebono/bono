@@ -1228,6 +1228,12 @@ fn write_calibration(conn: &Connection, cal: &CalibrationSnapshot) -> rusqlite::
     if cal.low_confidence {
         summary.push_str("; low confidence: our pace isn't from our own laps this weekend");
     }
+    if let Some(left) = cal.new_tyres_left {
+        summary.push_str(&format!(
+            "; {left} new dry tyres left of the weekend's allocation (a new set takes 4; wets \
+             don't count)"
+        ));
+    }
     strategy_row(
         conn,
         "calibration",
@@ -2219,8 +2225,20 @@ mod tests {
                 min_stop_s: None,
             },
             low_confidence: false,
+            new_tyres_left: Some(2),
         };
         write_calibration(&conn, &cal).unwrap();
+        let calibration: String = conn
+            .query_row(
+                "SELECT summary FROM strategy_now WHERE kind = 'calibration'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            calibration.contains("; 2 new dry tyres left of the weekend's allocation"),
+            "{calibration}"
+        );
         let summary: String = conn
             .query_row(
                 "SELECT summary FROM strategy_now WHERE kind = 'pace'",

@@ -1202,6 +1202,9 @@ pub struct CalibrationSnapshot {
     pub pit_costs: PitCosts,
     /// Our pace isn't from our own laps this weekend
     pub low_confidence: bool,
+    /// The new dry tyres left of the weekend's allocation, as the strategy worker last read them
+    /// (`PitService::new_tyres_left`); `None` when unknown or unlimited
+    pub new_tyres_left: Option<u32>,
 }
 
 /// One draw of every fitted parameter, for one simulated race
@@ -1431,6 +1434,8 @@ impl FittedCalibration {
             lap_noise_sd_s: self.lap_noise_sd * self.lap_time_with(&self.mean, None, &now(&ours)),
             pit_costs: self.pit_costs.clone(),
             low_confidence: self.low_confidence,
+            // The worker's to fill: the fit doesn't know
+            new_tyres_left: None,
         }
     }
 
