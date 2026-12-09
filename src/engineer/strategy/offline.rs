@@ -2904,7 +2904,9 @@ fn move_text(m: &Move) -> String {
 /// garage), its moves ranked with their chances of running dry and out of tyres, and the time to
 /// generate them. On
 /// `stops/02-lmp2-2h-dry`: the corner model, and the engine's tyre time against its 2- and
-/// 4-tyre stops. In release, a few minutes:
+/// 4-tyre stops, reported only: there the tyres changed go with the fill (which stop of the car
+/// it is, how much it added), so the stops can't tell a fixed tyre time from an error in the
+/// fill's. In release, about 15 minutes:
 /// `just test --release strategy::offline::mixed_tyres_on_v2_5 -- --ignored --nocapture`
 #[test]
 #[ignore = "reads D:\\LMUData\\v2-5 (minutes in release): run by hand"]
@@ -3113,7 +3115,9 @@ fn mixed_tyres_on_v2_5() {
         None,
         ShippedPriors::shipped(),
     );
-    let mut errors: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
+    // By tyres changed: each stop's error, fuel added, which stop of the car's it is, and its own
+    // four-tyre time (its time beyond the fill, scaled to four tyres)
+    let mut errors: BTreeMap<u8, Vec<(f64, f64, usize, f64)>> = BTreeMap::new();
     for stop in dry.stops.values().flat_map(BTreeMap::values) {
         let (Some(stationary_s), Some(&added)) = (
             stop.stationary_s.filter(|s| *s > 0.0),
@@ -3135,10 +3139,16 @@ fn mixed_tyres_on_v2_5() {
             costs.tyre_change_s,
             costs.tyres_after_fuel,
         );
+        let nth = dry.stops[&stop.vehicle_id]
+            .keys()
+            .position(|&lap| lap == stop.lap)
+            .map_or(0, |i| i + 1);
+        let own_s = (stationary_s - added / costs.refuel_rate_l_per_s) * 4.0
+            / f64::from(work.wheels.max(1));
         errors
             .entry(work.wheels)
             .or_default()
-            .push(stationary_s - model);
+            .push((stationary_s - model, added, nth, own_s));
     }
     println!(
         "{}: four tyres {:.2} s ({}), refuel {:.3} L/s",
@@ -3151,22 +3161,25 @@ fn mixed_tyres_on_v2_5() {
         },
         costs.refuel_rate_l_per_s
     );
-    for (wheels, e) in &errors {
+    for (wheels, stops) in &errors {
+        let n = stops.len() as f64;
+        let error: Vec<f64> = stops.iter().map(|s| s.0).collect();
+        let mut nth: Vec<usize> = stops.iter().map(|s| s.2).collect();
+        nth.sort_unstable();
+        nth.dedup();
+        let mut own: Vec<f64> = stops.iter().map(|s| s.3).collect();
         println!(
-            "  {wheels} tyres: {} stops, mean absolute error {:.2} s, mean {:+.2} s",
-            e.len(),
-            mae(e),
-            e.iter().sum::<f64>() / e.len() as f64
+            "  {wheels} tyres: {} stops (the car's stop {nth:?}), {:.1} L added on average; \
+             mean absolute error {:.2} s, mean {:+.2} s; own four-tyre time median {:.2} s",
+            stops.len(),
+            stops.iter().map(|s| s.1).sum::<f64>() / n,
+            mae(&error),
+            error.iter().sum::<f64>() / n,
+            median(&mut own).unwrap_or(f64::NAN),
         );
     }
-    match (errors.get(&2), errors.get(&4)) {
-        (Some(two), Some(four)) if mae(two) > mae(four) + 1.0 => failures.push(format!(
-            "2-tyre stops' error {:.2} s, over 4-tyre stops' {:.2} s by more than 1 s",
-            mae(two),
-            mae(four)
-        )),
-        (Some(_), Some(_)) => {}
-        _ => failures.push("no 2- or no 4-tyre stops to compare".to_string()),
+    if !errors.contains_key(&2) || !errors.contains_key(&4) {
+        failures.push("no 2- or no 4-tyre stops to compare".to_string());
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

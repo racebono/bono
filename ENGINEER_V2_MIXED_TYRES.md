@@ -407,7 +407,10 @@ returns an error naming the broken rule.
    exactly for arbitrary `w` (summing to 1) and `r`.
 2. **Existing tests unchanged:** the search, simulator and calibration tests pass as they are.
 3. **Stop time:** `tyre_change_s · n / 4` against `02-lmp2-2h-dry`'s 2- and 4-tyre stops in the
-   offline harness.
+   offline harness. Reported, not a pass/fail bar: there every 2-tyre stop is a car's first stop
+   (73.5 L added on average) and every 4-tyre stop its second (49.0 L), so the stops can't tell a
+   fixed tyre time from an error in the fill's. The 2-tyre stops ran a mean 1.71 s over the
+   model and a median about 0.4 s; a pit test without fuel would settle it.
 4. **Mixed-set pace:** on `v2-5`, our Hard/Medium stint and the laps after the lap-22 stop have lap
    time residuals no worse than our matched stints'. Report `w`, `r` for `v2-5` and one other track.
 5. **The motivating case:** on `v2-5` once `new_tyres_left` reaches 2, the root holds plans that fit
