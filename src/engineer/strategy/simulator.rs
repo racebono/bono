@@ -1261,8 +1261,11 @@ impl<'a> StopOptions<'a> {
             let fill = (target - left).max(0.0);
             load = left.max(target);
             let reach = to.saturating_add(laps_of(load, burn)).min(self.laps);
-            let Some(next) = self.fill(later, &set, to, reach, &stock) else {
-                return f64::INFINITY;
+            // Nothing to fit: a fuel stop on the tyres it has, when every corner runs on
+            let next = match self.fill(later, &set, to, reach, &stock) {
+                Some(next) => next,
+                None if set.iter().all(|c| c.floor > to && !c.off) => KEEP,
+                None => return f64::INFINITY,
             };
             time += stop_time_s(
                 &cal.pit_costs,
@@ -4257,6 +4260,39 @@ pub(super) mod tests {
         assert!(inventory.used[2].contains(&used(medium(), 60.0).unwrap()));
         assert_eq!(car.tyres[2].laps, cal.used_tyre_laps(&medium(), 70.0, 2));
         assert_eq!(inventory.new_dry_left, Some(2));
+    }
+
+    #[test]
+    fn a_later_stop_without_tyres_left_refuels_on_the_tyres_it_has() {
+        // No new dry tyre left and a race longer than a tank: the later fuel stop keeps the
+        // tyres, which last to the flag, rather than ending the race
+        let cal = calibration(1.0);
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 40);
+        let inventory = TyreInventory {
+            new_dry_left: Some(0),
+            per_corner: true,
+            ..TyreInventory::default()
+        };
+        let car = CarSimState {
+            fuel: 2.0,
+            ..treaded(us(medium()), Some(100.0))
+        };
+        let options = StopOptions::new(
+            &car,
+            LapContext {
+                inventory: &inventory,
+                ..ctx(&cal, &look, 40, 4)
+            },
+        );
+        assert!(
+            options.tank_laps < options.laps,
+            "{} {}",
+            options.tank_laps,
+            options.laps
+        );
+        assert!(options.wear_laps >= options.laps, "{}", options.wear_laps);
+        assert!(options.time_to_flag_s(0, &KEEP).is_finite());
+        assert!(options.best_now().0.is_finite());
     }
 
     /// Our race on Mediums at 15% tread, 30 laps to go, with `used` on every corner and no new

@@ -533,9 +533,9 @@ impl Worker {
         found
     }
 
-    /// Our tyres left as the pit menu lists them: per corner, the freshest used tyre of each
-    /// compound whose tread it gives, and the new dry tyres left. Without a menu that lists the
-    /// tyres, no per-corner stops
+    /// Our tyres left as the pit menu lists them: per corner, every used tyre whose tread it
+    /// gives, and the new dry tyres left. Without a menu that lists the tyres, no per-corner
+    /// stops
     fn inventory(&self) -> TyreInventory {
         let mut inventory = TyreInventory {
             new_dry_left: self.new_tyres_left,
@@ -554,20 +554,10 @@ impl Worker {
                 let Some(tread) = tyre.tread_pct.filter(|tread| tread.is_finite()) else {
                     continue;
                 };
-                let used = &mut inventory.used[c];
-                let same =
-                    |known: &&mut TyreFit| known.compound.name.eq_ignore_ascii_case(&tyre.compound);
-                match used.iter_mut().find(same) {
-                    Some(known) => {
-                        if known.used_tread_pct.is_none_or(|t| t < tread) {
-                            known.used_tread_pct = Some(tread);
-                        }
-                    }
-                    None => used.push(TyreFit {
-                        compound: Compound::from_name(&tyre.compound),
-                        used_tread_pct: Some(tread),
-                    }),
-                }
+                inventory.used[c].push(TyreFit {
+                    compound: Compound::from_name(&tyre.compound),
+                    used_tread_pct: Some(tread),
+                });
             }
         }
         inventory
@@ -1307,6 +1297,29 @@ mod tests {
                 new_dry_left: Some(2),
                 ..TyreInventory::default()
             }
+        );
+    }
+
+    #[test]
+    fn every_listed_used_tyre_can_be_fitted() {
+        let mut worker = Worker::new(None, config(16), Arc::default());
+        worker.live = Some(live("race", 1.0, false));
+        let mut menu = crate::sim::pit::tests::menu();
+        menu.corners.as_mut().unwrap()[2].tyres.push(Tyre {
+            compound: "Medium".into(),
+            used: true,
+            tread_pct: Some(60.0),
+        });
+        worker.menu = Some(menu);
+        let inventory = worker.inventory();
+        let used = |tread| TyreFit {
+            compound: medium(),
+            used_tread_pct: Some(tread),
+        };
+        assert_eq!(inventory.used[2], [used(99.0), used(60.0)]);
+        assert_eq!(
+            inventory.allows(&[None, None, Some(used(60.0)), None]),
+            Ok(())
         );
     }
 

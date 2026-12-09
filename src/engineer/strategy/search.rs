@@ -548,8 +548,8 @@ impl SearchSession {
     }
 
     /// Our stops now other than a matched new set, with a per-corner pit menu: each corner keeps
-    /// its tyre, takes a new one of a `fresh` compound or one of its used ones, as the inventory
-    /// allows, with no wet/dry mix on the car after it and every flat or detached corner
+    /// its tyre, takes a new one of a `fresh` compound or its freshest used one of a compound, as
+    /// the inventory allows, with no wet/dry mix on the car after it and every flat or detached corner
     /// changed. Timed to the flag in closed form ([`plan_times_s`]) at the mean draw on one
     /// look-ahead under the neutral scenario, the quickest first; empty without the menu
     fn screen_plans(
@@ -568,7 +568,19 @@ impl SearchSession {
                 compound: k.clone(),
                 used_tread_pct: None,
             });
-            let used = inventory.used[c].iter().cloned();
+            let mut used: Vec<TyreFit> = Vec::new();
+            for tyre in &inventory.used[c] {
+                match used
+                    .iter_mut()
+                    .find(|t| same_name(&t.compound, &tyre.compound))
+                {
+                    Some(known) if known.used_tread_pct < tyre.used_tread_pct => {
+                        *known = tyre.clone();
+                    }
+                    Some(_) => {}
+                    None => used.push(tyre.clone()),
+                }
+            }
             std::iter::once(None)
                 .chain(new.chain(used).map(Some))
                 .collect()
