@@ -247,9 +247,8 @@ struct Worker {
     /// The new dry tyres left of the weekend's allocation (see [`Worker::read_new_tyres`]);
     /// `None` when unknown or unlimited
     new_tyres_left: Option<u32>,
-    /// The new tyres left are read again on our next lap: the set we start a session on, or
-    /// leave the garage on, is counted once it's driven
-    tyres_due_on_lap: bool,
+    /// Our laps completed at the last live state, to read the new tyres left on each lap
+    our_laps: Option<i64>,
     /// The last fit, and the compounds it was given, which the search mounts
     fitted: Option<Arc<FittedCalibration>>,
     fitted_compounds: Vec<Compound>,
@@ -282,7 +281,7 @@ impl Worker {
             live: None,
             menu_compounds: None,
             new_tyres_left: None,
-            tyres_due_on_lap: false,
+            our_laps: None,
             fitted: None,
             fitted_compounds: Vec::new(),
             search: None,
@@ -478,27 +477,22 @@ impl Worker {
         }
     }
 
-    /// Reads the new tyres left, on this thread, when they may have changed: at the session's
-    /// start, after our stop, when the pit menu didn't take a stop, when the phase changes (a
-    /// restarted race goes green again), on any wake-up while our car is in its garage stall (the
-    /// pilot may pick another set there), and on our first lap after the start or the garage.
-    /// Never on every live state: each read is a request LMU takes a third of a second over
+    /// Reads the new tyres left, on this thread: at the session's start, each time our laps
+    /// completed change (a set is counted once it's driven, so the race start, a restart or a
+    /// drive out of the garage shows within a lap), after our stop or the pit menu not taking one,
+    /// and on any wake-up while our car is in its garage stall (the pilot may pick another set
+    /// there, and no laps go by). Never on every live state: each read is a request LMU takes a
+    /// third of a second over
     fn read_new_tyres(&mut self, started: bool, inbox: &Inbox) {
-        let in_garage = (self.live.as_ref())
-            .and_then(|live| live.fit.cars.iter().find(|car| car.is_player))
-            .is_some_and(|car| car.in_garage);
-        self.tyres_due_on_lap |= started || in_garage;
-        let lap_due = inbox.our_lap && self.tyres_due_on_lap;
-        let due = started
-            || inbox.read_menu
-            || lap_due
-            || inbox.wake == Some(WakeEvent::PhaseChanged)
-            || (in_garage && inbox.wake.is_some());
+        let us = (self.live.as_ref())
+            .and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
+        let in_garage = us.is_some_and(|car| car.in_garage);
+        let laps = us.map(|car| car.laps_completed);
+        let lap_changed = self.our_laps.is_some() && laps != self.our_laps;
+        self.our_laps = laps;
+        let due = started || lap_changed || inbox.read_menu || (in_garage && inbox.wake.is_some());
         if !due {
             return;
-        }
-        if lap_due {
-            self.tyres_due_on_lap = false;
         }
         let Some(pit) = &self.pit else {
             return;
@@ -1155,48 +1149,49 @@ mod tests {
             reads: Mutex::new(Vec::new()),
         });
         let handle = spawn(Some(pit.clone()), config(16));
-        let state = |at_s, in_garage| {
+        let state = |at_s, in_garage, laps| {
             let mut state = live("race", at_s, false);
             state.fit.cars[0].in_garage = in_garage;
+            state.fit.cars[0].laps_completed = laps;
             state
         };
         // Sent, then waited for: each re-roots on its own state
-        let step = |at_s, in_garage, wake| {
-            send_live(&handle, state(at_s, in_garage), vec![wake]);
+        let step = |at_s, in_garage, laps, wake| {
+            send_live(&handle, state(at_s, in_garage, laps), vec![wake]);
             strategy_at(&handle, at_s, 16)
         };
         let reads = || lock(&pit.reads).clone();
         let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
 
         // The session's start reads them: 2 left, so no stop for new Mediums
-        send_live(&handle, state(1.0, false), Vec::new());
+        send_live(&handle, state(1.0, false, 0), Vec::new());
         let two_left = strategy_at(&handle, 1.0, 16);
         assert!(!two_left.plans.iter().any(|plan| mediums(&plan.r#move)));
         assert_eq!(handle.calibration().unwrap().new_tyres_left, Some(2));
         assert_eq!(reads(), [false]);
-        // A live state alone, or a wake-up on track, doesn't
-        send_live(&handle, state(2.0, false), Vec::new());
-        step(3.0, false, WakeEvent::WeatherChanged);
+        // A live state alone, or a wake-up on track, on the same lap doesn't
+        send_live(&handle, state(2.0, false, 0), Vec::new());
+        step(3.0, false, 0, WakeEvent::WeatherChanged);
         assert_eq!(reads(), [false]);
-        // Our first lap does, the next ones don't
-        step(4.0, false, WakeEvent::LapFinished);
-        step(5.0, false, WakeEvent::LapFinished);
-        assert_eq!(reads(), [false; 2]);
-        // Our stop, the pit menu not taking one, and a phase change do
-        step(6.0, false, WakeEvent::OurStopFinished);
+        // Each lap does, the first one too (no `LapFinished` comes for it)
+        send_live(&handle, state(4.0, false, 1), Vec::new());
+        wait_for(|| (lock(&pit.reads).len() == 2).then_some(()));
+        step(5.0, false, 2, WakeEvent::LapFinished);
+        assert_eq!(reads(), [false; 3]);
+        // Our stop and the pit menu not taking one do
+        step(6.0, false, 2, WakeEvent::OurStopFinished);
         handle.send(WorkerMsg::PitMenuChanged);
         wait_for(|| (handle.strategy()).filter(|s| s.wake_event == WakeEvent::PitMenuChanged));
-        assert_eq!(reads(), [false; 4]);
+        assert_eq!(reads(), [false; 5]);
         // Unknown now: the menu's Mediums are back
         *lock(&pit.left) = None;
-        let unknown = step(7.0, false, WakeEvent::PhaseChanged);
+        let unknown = step(7.0, false, 3, WakeEvent::LapFinished);
         assert!(unknown.moves_evaluated > two_left.moves_evaluated);
         assert_eq!(handle.calibration().unwrap().new_tyres_left, None);
-        // In the garage: not on a live state alone, but on any wake-up, then on the first lap out
-        send_live(&handle, state(8.0, true), Vec::new());
-        step(9.0, true, WakeEvent::WeatherChanged);
-        step(10.0, false, WakeEvent::LapFinished);
-        assert_eq!(reads(), [false, false, false, false, false, true, false]);
+        // In the garage: not on a live state alone, but on any wake-up
+        send_live(&handle, state(8.0, true, 3), Vec::new());
+        step(9.0, true, 3, WakeEvent::WeatherChanged);
+        assert_eq!(reads(), [false, false, false, false, false, false, true]);
     }
 
     /// LMU's web API not answering the tyre screen, as outside a session
