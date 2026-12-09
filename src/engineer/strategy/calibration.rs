@@ -1088,7 +1088,7 @@ const CORNER_PSEUDO_LAPS: f64 = 5.0;
 /// Below this wetness (%) a lap's wear is a dry one, for a used tyre's laps in the lap-time fit
 const DRY_WEAR_WETNESS_PCT: f64 = 5.0;
 /// A wheel whose life starts the out lap at or above this (%) took a new tyre
-const NEW_TYRE_LIFE_PCT: f64 = 99.0;
+pub(crate) const NEW_TYRE_LIFE_PCT: f64 = 99.0;
 
 /// How a track uses each corner, FL FR RL RR, from our laps this weekend
 #[derive(Clone, Debug, PartialEq)]

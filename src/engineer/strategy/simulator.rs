@@ -5,6 +5,7 @@
 
 use super::{
     Compound, CornerTyre, FuelTarget, Move, PitServiceChoice, TyreFit, TyreInventory,
+    USED_TREAD_MATCH_PCT,
     calibration::{
         DRAWS, FittedCalibration, LapConditions, PitCosts, RivalStartingState, SetConditions,
         WEAR_FLOOR_PCT, hats,
@@ -150,6 +151,10 @@ pub struct RaceState {
     pub cars: Vec<CarSimState>,
     /// Our tyres left for the weekend
     pub inventory: TyreInventory,
+    /// At the root, per corner, the tread (%) of a used tyre our last stop fitted there; `None`
+    /// for a new one, or a corner not changed since the start. Its laps then count from that
+    /// stop, and the worker adds the laps the tread is worth (which only the fit knows)
+    pub our_fitted_used_pct: [Option<f64>; 4],
 }
 
 impl RaceState {
@@ -1368,6 +1373,40 @@ pub(crate) fn pays(car: &CarSimState, compound: &Compound) -> bool {
         .any(|owed| !same_name(compound, owed))
 }
 
+/// Seconds to the flag boxing at the end of this lap with each of `plans` (per corner, `None`
+/// keeps it), in closed form as the default policy times its stops, later stops filled in from
+/// `ctx.inventory`. Infinite for a plan whose compound isn't in the look-ahead, whose used tyre
+/// the inventory doesn't list, or that keeps a corner that can't run on
+pub(crate) fn plan_times_s(
+    car: &CarSimState,
+    ctx: LapContext,
+    plans: &[[Option<TyreFit>; 4]],
+) -> Vec<f64> {
+    let options = StopOptions::new(car, ctx);
+    let compounds = &ctx.lookahead.compounds;
+    let plan_of = |tyres: &[Option<TyreFit>; 4]| -> Option<Plan> {
+        let mut plan = KEEP;
+        for (c, tyre) in tyres.iter().enumerate() {
+            let Some(tyre) = tyre else { continue };
+            let compound = compounds
+                .iter()
+                .position(|k| same_name(k, &tyre.compound))?;
+            let used = match tyre.used_tread_pct {
+                None => None,
+                Some(tread) => Some(options.pool[c].iter().position(|used| {
+                    used.compound == compound && (used.tread - tread).abs() <= USED_TREAD_MATCH_PCT
+                })?),
+            };
+            plan[c] = Some(Fit { compound, used });
+        }
+        Some(plan)
+    };
+    plans
+        .iter()
+        .map(|tyres| plan_of(tyres).map_or(f64::INFINITY, |plan| options.time_to_flag_s(0, &plan)))
+        .collect()
+}
+
 /// Laps a set starting at `tread` runs from lap `from` (up to `to`) before its tread falls to
 /// [`WEAR_FLOOR_PCT`], at `wear` (% per lap at each wetness knot). Tread that isn't a number is
 /// already at the floor
@@ -2466,7 +2505,10 @@ pub(super) mod tests {
     }
 
     /// The same, able to fit `compounds`
-    fn calibration_with(tyre_wear_multiplier: f64, compounds: &[Compound]) -> FittedCalibration {
+    pub(crate) fn calibration_with(
+        tyre_wear_multiplier: f64,
+        compounds: &[Compound],
+    ) -> FittedCalibration {
         calibration_from(&LapPool::new(), tyre_wear_multiplier, compounds)
     }
 
@@ -3300,6 +3342,7 @@ pub(super) mod tests {
             weather,
             cars,
             inventory: TyreInventory::default(),
+            our_fitted_used_pct: [None; 4],
         }
     }
 

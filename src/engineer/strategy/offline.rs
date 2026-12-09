@@ -2603,6 +2603,7 @@ fn session_at(
         weather: weather.state.clone(),
         cars,
         inventory: TyreInventory::default(),
+        our_fitted_used_pct: [None; 4],
     };
     let session = SearchSession::new(
         root,

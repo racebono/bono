@@ -212,6 +212,7 @@ mod tests {
                 time_s_p10: 3700.1,
                 time_s_p90: 3725.0,
                 p_dry: 0.015,
+                p_out_of_tyres: 0.0,
             },
             vs_leader: Some((
                 Move::StayOut,

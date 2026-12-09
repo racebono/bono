@@ -947,6 +947,7 @@ mod tests {
             time_s_p10: 3590.0,
             time_s_p90: 3610.0,
             p_dry: 0.0,
+            p_out_of_tyres: 0.0,
         };
         let stop = StopForecast {
             share: 0.9,

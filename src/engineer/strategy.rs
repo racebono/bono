@@ -204,7 +204,7 @@ pub struct TyreInventory {
 
 /// A used tyre matches a listed one within this much tread (%): the text rounds it to a whole
 /// percent
-const USED_TREAD_MATCH_PCT: f64 = 0.5;
+pub(crate) const USED_TREAD_MATCH_PCT: f64 = 0.5;
 
 impl TyreInventory {
     /// Whether a stop may fit `tyres` (per corner, `None` keeps it), else the rule it breaks
