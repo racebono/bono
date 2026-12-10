@@ -284,9 +284,9 @@ pub struct SchedulerContext<'a> {
     pub epoch_crossed: bool,
     /// The leader has finished: the race analyst's calls are over
     pub race_over: bool,
-    /// The player's car has a flat tyre or a wheel off, parts detached or an engine overheating:
-    /// the commentary waiting is about a race that's gone
-    pub car_trouble: bool,
+    /// Session time when the player's car last developed a flat/detached tyre, detached parts, or
+    /// an overheating engine: commentary raised before it is stale
+    pub car_trouble_since_s: Option<f64>,
     /// Session time of the player's latest impact: the commentary written before it is stale
     pub last_impact_s: Option<f64>,
     /// The player has finished: so is the commentary, but for what it says about that
@@ -391,8 +391,10 @@ fn is_commentary_stale(
         track.epoch != remark.epoch
             || track.session_time_s >= remark.baseline_session_time_s + max_age_s
     });
-    let troubled = ctx.car_trouble
-        || (ctx.last_impact_s).is_some_and(|impact| impact > remark.baseline_session_time_s);
+    let troubled = [ctx.car_trouble_since_s, ctx.last_impact_s]
+        .into_iter()
+        .flatten()
+        .any(|at| at > remark.baseline_session_time_s);
     ctx.epoch_crossed
         || elsewhere
         || waited.as_secs_f64() >= max_age_s
@@ -965,7 +967,7 @@ mod tests {
             turn_active: false,
             epoch_crossed: false,
             race_over: false,
-            car_trouble: false,
+            car_trouble_since_s: None,
             last_impact_s: None,
             player_finished: false,
         }
@@ -1113,7 +1115,7 @@ mod tests {
         let track = track();
         let quiet = ctx(now, Some(&track));
         let hit = |at| SchedulerContext { last_impact_s: Some(at), ..quiet };
-        let trouble = SchedulerContext { car_trouble: true, ..quiet };
+        let trouble = |at| SchedulerContext { car_trouble_since_s: Some(at), ..quiet };
         let flag = |ctx: &SchedulerContext<'_>| {
             let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
             let flag = QueuedCommentary { allow_after_finish: true, ..remark(2) };
@@ -1122,17 +1124,20 @@ mod tests {
             remarked(&scheduler.step(ctx, never))
         };
 
-        // A flat, a part off or an engine too hot: the waiting remark is dropped, spotter or not
-        for ctx in [trouble, SchedulerContext { spotter_busy: true, ..trouble }] {
+        // A flat, a part off or an engine too hot after the moment (at 100 s): the waiting remark
+        // is dropped, spotter or not; ongoing trouble that started before the remark does not drop
+        // new commentary for the rest of the race
+        for ctx in [trouble(100.5), SchedulerContext { spotter_busy: true, ..trouble(100.5) }] {
             let out = commentary(now).step(&ctx, never);
             assert_eq!((remarked(&out), out.commentary_dropped), (None, Some(1)));
         }
+        assert_eq!(remarked(&commentary(now).step(&trouble(99.0), never)), Some(1));
         // A hit after the moment it was about (at 100 s) drops it, one before doesn't
         let out = commentary(now).step(&hit(100.5), never);
         assert_eq!((remarked(&out), out.commentary_dropped), (None, Some(1)));
         assert_eq!(remarked(&commentary(now).step(&hit(99.0), never)), Some(1));
         // The chequered flag is still said
-        assert_eq!(flag(&trouble), Some(2));
+        assert_eq!(flag(&trouble(100.5)), Some(2));
         assert_eq!(flag(&hit(100.5)), Some(2));
     }
 

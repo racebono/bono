@@ -208,6 +208,9 @@ pub enum AnalystEvent {
 enum Msg {
     Tick(Box<AnalystTick>),
     PilotRemark(PilotRemark),
+    /// The pilot just spoke about strategy; drop any in-flight wake now while the answer path
+    /// finishes so an older wake cannot publish or press Pit Request mid-turn
+    CancelWake,
     SpotterCall(SpotterNote),
     CallOutcome(CallOutcome),
     /// The pit menu was prepared for `setup`, with the call held with id `call`
@@ -278,13 +281,21 @@ impl RemarkSender {
         let _ = self.0.send(Msg::PilotRemark(remark));
     }
 
+    /// Cancels any wake in flight immediately, before the answer path finishes and sends the
+    /// remark, so an older wake cannot publish a stale call or pit menu change mid-turn
+    pub fn cancel_wake(&self) {
+        let _ = self.0.send(Msg::CancelWake);
+    }
+
     /// A sender whose remarks come out of the receiver, for tests without a worker
     #[cfg(test)]
     pub fn channel() -> (Self, impl FnMut() -> Option<PilotRemark>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let next = move || match rx.try_recv().ok()? {
-            Msg::PilotRemark(remark) => Some(remark),
-            _ => None,
+        let next = move || loop {
+            match rx.try_recv().ok()? {
+                Msg::PilotRemark(remark) => return Some(remark),
+                _ => continue,
+            }
         };
         (Self(tx), next)
     }
@@ -333,6 +344,7 @@ pub fn spawn_analyst_worker(
         auto_prepare: false,
         pit_setup: None,
         seen: SeenStore::default(),
+        last_damage: Damage::default(),
         held_call: None,
         pilot_lang: String::new(),
         replans: (0, 0),
@@ -444,6 +456,9 @@ struct Worker {
     pit_setup: Option<(PitSetup, u32)>,
     /// The pit menu as the session's prepares last saw it
     seen: SeenStore,
+    /// Our car's damage at the previous tick, so worsening damage triggers an immediate look-only
+    /// menu observe before the pilot can edit the MFD
+    last_damage: Damage,
     /// A proactive call waiting for its stop to be prepared, to say what was set
     held_call: Option<QueuedCall>,
     /// The latest tick's pilot language
@@ -476,6 +491,11 @@ impl Worker {
                     self.remarks.push_back(remark);
                     if self.remarks.len() > MAX_KEPT {
                         self.remarks.pop_front();
+                    }
+                }
+                Event::Msg(Some(Msg::CancelWake)) => {
+                    if self.wake.take().is_some() {
+                        self.gate.mark_finished();
                     }
                 }
                 Event::Msg(Some(Msg::CallOutcome(outcome))) => {
@@ -651,10 +671,15 @@ impl Worker {
         if !self.auto_prepare || stale || self.pit_setup.as_ref().is_some_and(stopped) {
             self.pit_setup = None;
         }
+        let damage = Damage::of(race);
+        let damage_worsened = prev.is_some() && damage.worse_than(&self.last_damage);
+        self.last_damage = damage;
         let lap_ended =
             prev.is_some_and(|(lap, stops)| race.lap > lap || race.our_pit_stops != stops);
-        if self.auto_prepare && lap_ended {
-            let setup = (self.pit_setup.as_ref())
+        if self.auto_prepare && (lap_ended || damage_worsened) {
+            let setup = lap_ended
+                .then(|| self.pit_setup.as_ref())
+                .flatten()
                 .map(|(setup, _)| setup.clone())
                 .filter(|setup| setup.fuel_mode == PitFuelMode::ToFinish);
             self.spawn_prepare(race, setup, true, None, false);
@@ -833,6 +858,7 @@ impl Worker {
         self.pending_prep_failed = false;
         // A prepare still under way keeps the menu it saw to itself
         self.seen = SeenStore::default();
+        self.last_damage = Damage::default();
     }
 
     /// The latest brief and whether it's stale at `now`, mirrored into `brief_now` if its stale
@@ -2479,6 +2505,85 @@ mod tests {
         // What the engineer said covers nothing of the box call: it's still said
         let call = next_call(&mut calls).expect("a call");
         assert_eq!(call.candidate.text, "Box this lap.");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_wake_drops_an_in_flight_wake_before_the_answer_finishes() {
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            Reply::Hang,
+            final_reply("Stay out, pilot cancelled."),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        let store = worker.brief_store();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        while calls.try_recv().is_ok() {}
+
+        // A wake starts and hangs mid-flight (e.g. about to propose a stop)
+        worker.push_state(tick(fcy(2, 200.0)));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 2);
+
+        // The pilot speaks to the engineer: cancel_wake drops the hanging wake immediately
+        worker.remark_sender().cancel_wake();
+        step().await;
+        assert_eq!(fakes.client.dropped(), 1);
+
+        // Once the engineer finishes answering, the remark wakes the analyst cleanly
+        worker.remark_sender().send(answered_remark(
+            2,
+            "stay out, I don't want to pit",
+            "Copy, staying out.",
+        ));
+        worker.push_state(tick(fcy(2, 205.0)));
+        step().await;
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 3);
+        assert_eq!(
+            brief_call(&store, &fcy(2, 206.0)).as_deref(),
+            Some("Stay out, pilot cancelled.")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pilot_mfd_edit_same_lap_after_damage_is_kept_because_damage_tick_observed_menu() {
+        let mut wets = autopit::tests::setup(PitFuelMode::ToFinish);
+        wets.tyres = Some("Wet".into());
+        let (fakes, game) = with_game(
+            vec![
+                final_reply("Stay out."),
+                final_reply("Stay out, light damage."),
+                prepared("Box for the yellow.", Some("Box this lap for wets."), wets),
+            ],
+            100.0,
+            autopit::tests::to_finish(60.0, 8.0),
+        );
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(auto(race(1, 100.0)));
+        settle().await;
+        worker.push_state(auto(race(2, 200.0)));
+        settle().await;
+        // Damage happens mid-lap 2; LMU auto-stages RL tyre, and the damage tick observes it
+        game.menu.lock().unwrap().corners.as_mut().unwrap()[2].fitted = Some(0);
+        let damaged = GateInput {
+            parts_detached: true,
+            ..race(2, 220.0)
+        };
+        worker.push_state(auto(damaged));
+        settle().await;
+        // Pilot edits FL tyre on the MFD later on the same lap (lap 2)
+        game.menu.lock().unwrap().corners.as_mut().unwrap()[0].fitted = Some(0);
+        // Analyst prepares a stop later on lap 2: because damage was already observed on the
+        // damage tick, the pilot's FL edit is detected and kept rather than overwritten
+        worker.push_state(auto(GateInput {
+            parts_detached: true,
+            ..fcy(2, 250.0)
+        }));
+        settle().await;
+        let menu = game.menu.lock().unwrap().clone();
+        assert_eq!(game.energy(), 60.0);
+        assert_eq!(menu.corners.unwrap().map(|c| c.fitted), [Some(0), None, Some(0), None]);
     }
 
     #[tokio::test(start_paused = true)]

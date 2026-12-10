@@ -227,6 +227,10 @@ pub struct Engineer {
     next_parked: u64,
     /// The recording crossed into another epoch since the scheduler last stepped
     epoch_crossed: bool,
+    /// Last seen `(tire_flat_or_detached, parts_detached, engine_overheating)` flags, and the
+    /// session time when any of them last rose from `false` to `true`
+    last_car_trouble: (bool, bool, bool),
+    car_trouble_since_s: Option<f64>,
     /// Proactive calls that played before the pilot's first question opened a cloud session,
     /// drained into the first [`SpokenTranscript`] so follow-ups like "Why box now?" see them
     played_before_session: VecDeque<String>,
@@ -896,6 +900,8 @@ impl Engineer {
             synthesizing: Vec::new(),
             next_parked: 0,
             epoch_crossed: false,
+            last_car_trouble: (false, false, false),
+            car_trouble_since_s: None,
             played_before_session: VecDeque::new(),
             cloud_lease: None,
             client,
@@ -1766,16 +1772,35 @@ impl Engineer {
         let race_over = (self.progress.as_ref())
             .and_then(|progress| progress.race.as_ref())
             .is_some_and(|race| race.phase.as_deref() == Some("over"));
-        let car_trouble = (self.progress.as_ref())
+        let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
+        if epoch_crossed {
+            self.last_car_trouble = (false, false, false);
+            self.car_trouble_since_s = None;
+        }
+        let trouble = (self.progress.as_ref())
             .and_then(|progress| progress.race.as_ref())
-            .is_some_and(|race| {
-                race.tire_flat_or_detached || race.parts_detached || race.engine_overheating
-            });
+            .map(|race| (race.tire_flat_or_detached, race.parts_detached, race.engine_overheating))
+            .unwrap_or((false, false, false));
+        let new_trouble = (trouble.0 && !self.last_car_trouble.0)
+            || (trouble.1 && !self.last_car_trouble.1)
+            || (trouble.2 && !self.last_car_trouble.2);
+        self.last_car_trouble = trouble;
+        if new_trouble {
+            self.car_trouble_since_s = track
+                .as_ref()
+                .map(|t| t.session_time_s)
+                .or_else(|| {
+                    (self.progress.as_ref())
+                        .and_then(|progress| progress.pulse.as_ref())
+                        .map(|pulse| pulse.session_time_s)
+                });
+        } else if trouble == (false, false, false) {
+            self.car_trouble_since_s = None;
+        }
         let last_impact_s = (self.progress.as_ref())
             .and_then(|progress| progress.pulse.as_ref())
             .and_then(|pulse| Some(pulse.session_time_s - pulse.last_impact_ago_s?));
         let now = self.now();
-        let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
         // A call already let go is checked until it starts, as one parked is
         self.drop_waiting_calls(|call, enqueued| {
             let track = track.as_ref();
@@ -1798,7 +1823,7 @@ impl Engineer {
             turn_active: self.turn.is_some(),
             epoch_crossed,
             race_over,
-            car_trouble,
+            car_trouble_since_s: self.car_trouble_since_s,
             last_impact_s,
             player_finished: (self.progress.as_ref())
                 .and_then(|progress| progress.pulse.as_ref())
@@ -2440,10 +2465,12 @@ impl Engineer {
                             ..
                         } => {
                             // Not sent yet: the engineer is yet to answer it, and the analyst
-                            // mustn't repeat what the answer says or does
+                            // mustn't repeat what the answer says or does. Cancel any older wake in
+                            // flight now so it can't finish mid-turn and fight the pilot's order.
                             if let Some(text) = wake_analyst
                                 && let Some((wake, lap, session_time_s)) = &analyst_wake
                             {
+                                wake.cancel_wake();
                                 *held.lock().unwrap() = Some(HeldRemark {
                                     to: wake.clone(),
                                     remark: PilotRemark {
@@ -2506,9 +2533,10 @@ impl Engineer {
             let mut acknowledgement = acknowledgement.into_inner().unwrap();
             say(acknowledgement.end());
             // The remark for the analyst goes with what the pilot heard of the answer (dropped
-            // here, it's sent; a turn that failed leaves it without)
+            // here, it's sent; a turn that failed or was refused leaves it without)
             if let Some(mut held) = held.into_inner().unwrap()
                 && let Ok((reply, ..)) = &result
+                && reply.stop != StopReason::Refusal
             {
                 let heard = acknowledgement.heard().unwrap_or(&reply.text);
                 held.remark.answered = Some(heard.to_owned()).filter(|h| !h.trim().is_empty());

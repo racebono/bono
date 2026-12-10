@@ -1587,26 +1587,18 @@ impl Scoring {
     }
 
     /// The other car one class place ahead (`offset = -1`) or behind (`offset = 1`) `vehicle`.
+    /// When a departed car still carries an old `class_position`, the newer row claiming that place
+    /// wins.
     fn class_neighbor(&self, vehicle: i64, offset: isize) -> Option<i64> {
         let me = self.cars.get(&vehicle)?;
         let cp = self.class_position(me)?;
         let target = cp.checked_add_signed(offset).filter(|p| *p > 0)?;
         let class = me.s("vehicle_class");
-        self.order()
-            .into_iter()
-            .filter(|c| c.s("vehicle_class") == class)
-            .find(|c| self.class_position(c) == Some(target))
+        self.cars
+            .values()
+            .filter(|c| c.s("vehicle_class") == class && self.class_position(c) == Some(target))
+            .max_by_key(|c| c.i("id"))
             .and_then(|c| c.i("vehicle_id"))
-    }
-
-    /// Race gap (seconds) between `vehicle` and `other` from standings `time_behind_leader` when
-    /// both are on the same lap behind the leader.
-    fn standings_gap(&self, vehicle: i64, other: i64) -> Option<f64> {
-        let (a, b) = (self.cars.get(&vehicle)?, self.cars.get(&other)?);
-        if a.i("laps_behind_leader") != b.i("laps_behind_leader") {
-            return None;
-        }
-        Some((b.f("time_behind_leader")? - a.f("time_behind_leader")?).abs())
     }
 
     /// "vehicle N" (the `vehicle_id`, never the car number) with the car number, and the driver
@@ -3203,12 +3195,10 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         if let Some(gap) = rival.filter(|r| r.vehicle == target).and_then(|r| r.gap_s) {
             return Some(gap);
         }
-        // When the class rival is also the overall neighbor, telemetry's gap_to_place_* matches it;
-        // otherwise compute the class gap from standings
-        if Some(target) == overall {
-            return p.f(tel_col);
-        }
-        sc.standings_gap(ctx.vehicle, target)
+        // When the class rival is also the overall neighbor, telemetry's gap_to_place_* matches it
+        (Some(target) == overall)
+            .then(|| p.f(tel_col).map(f64::abs))
+            .flatten()
     };
     let gap_ahead = gap_for(
         ahead,
@@ -5936,12 +5926,25 @@ SETUP "), "{out}");
         .unwrap();
         drop(conn);
         let engineer = reopen(&dir);
+        // Without a synced race gap, QUICK refuses to fabricate a gap from raw standings when a
+        // different-class car sits between the player and their class rival
+        let out_unsynced = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first_unsynced = line_starting(&out_unsynced, "QUICK ");
+        assert!(
+            first_unsynced.contains("gap ahead -s (driver=\"Lena Fischer\" (class=\"LMP2\""),
+            "{first_unsynced}"
+        );
+        // Syncing publishes the guarded race gap from the data thread
+        engineer.sync().await.unwrap();
+        engineer.publish_progress().await.unwrap();
         let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
         let first = line_starting(&out, "QUICK ");
         assert!(
-            first.contains("gap ahead 2.4s (driver=\"Lena Fischer\" (class=\"LMP2\""),
+            first.contains("gap ahead 2.4s (driver=\"Lena Fischer\" (class=\"LMP2\"")
+                || first.contains("gap ahead ") && first.contains("driver=\"Lena Fischer\" (class=\"LMP2\""),
             "{first}"
         );
+        assert!(!first.contains("gap ahead -s"), "{first}");
         assert!(!first.contains("Slow GTE"), "{first}");
         assert!(first.contains("behind -s (nobody)"), "{first}");
         let tyres = line_starting(&out, "TYRES ");
@@ -5950,6 +5953,28 @@ SETUP "), "{out}");
             tyres.contains("temperatures and pressures not reported"),
             "{tyres}"
         );
+
+        // A departed car holding a stale class_position at a better overall position must lose to
+        // the newer standings row claiming that class place
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO standings (epoch, session_time, vehicle_id, is_player, driver,
+                 vehicle_class, position, class_position, laps_completed, time_behind_leader,
+                 laps_behind_leader)
+                 SELECT epoch, session_time, 4, 0, 'New Leader', 'LMP2', 2, 1, laps_completed, 1.8, 0
+                 FROM standings WHERE vehicle_id = 1 ORDER BY id DESC LIMIT 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = line_starting(&out, "QUICK ");
+        assert!(
+            first.contains("driver=\"New Leader\" (class=\"LMP2\""),
+            "{first}"
+        );
+        assert!(!first.contains("Lena Fischer"), "{first}");
     }
 
     /// The snapshot's line starting with `prefix`

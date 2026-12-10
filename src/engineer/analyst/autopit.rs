@@ -41,7 +41,7 @@ impl Damage {
     }
 
     /// Whether the car was damaged, or a tyre went flat, since `last`
-    fn worse_than(&self, last: &Damage) -> bool {
+    pub fn worse_than(&self, last: &Damage) -> bool {
         self.max > last.max
             || (self.parts_detached && !last.parts_detached)
             || (self.tire_flat_or_detached && !last.tire_flat_or_detached)

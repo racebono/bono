@@ -3529,6 +3529,7 @@ fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
         let level = level.unwrap_or(laps.mean.default_level);
         (level + f.log_offset(&laps.layout, &laps.mean.shared, clear)).exp()
     };
+    let post_change_lap_done = ours.clone().any(|(f, _)| f.row.lap > damage.changed_lap);
     let mut lost: Vec<f64> = ours
         .clone()
         .filter(|(f, _)| {
@@ -3546,7 +3547,11 @@ fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
         .filter(|t| t.is_finite())
         .unwrap_or_else(|| damage.clean_sector_s.iter().sum());
     let loss = if lost.is_empty() {
-        sector_loss(damage, clean_lap_s)
+        if post_change_lap_done {
+            0.0
+        } else {
+            sector_loss(damage, clean_lap_s)
+        }
     } else {
         lost.push(0.0);
         median(&mut lost).unwrap_or(0.0)
@@ -5171,7 +5176,14 @@ mod tests {
                 ..lap(1, l)
             });
             let mut ctx = bodywork(1, false);
-            ctx.live_damage.as_mut().unwrap().changed_lap = if l < 3 { 1 } else { 3 };
+            let live = ctx.live_damage.as_mut().unwrap();
+            live.changed_lap = if l < 3 { 1 } else { 3 };
+            // Once a post-damage lap has completed (even if excluded for traffic), slow live
+            // sectors from the next lap must not fall back to unfiltered `sector_loss`
+            if l == 2 {
+                live.clean_sector_s = vec![34.0, 34.0, 34.0];
+                live.current_sector_s = vec![38.0, 38.0];
+            }
             losses.push(fit(&pool, &ctx).damage_residual_s);
         }
         // Laps 1 to 3 say nothing of the damage: a crash or traffic all round each
