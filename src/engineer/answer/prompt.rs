@@ -1,8 +1,11 @@
 //! The prompts and tools desktop sends Bono Cloud for a turn: the Orchestrator's routing rules,
 //! and Easy's and Hard's instructions and tools (`ENGINEER_V2_ANSWER_PATH.md`).
 
-use crate::engineer::{
-    self, pit::PitTool, schedule::tool::ScheduleTool, tool::Engineer as EngineerTool,
+use crate::{
+    config::EngineerStyle,
+    engineer::{
+        self, pit::PitTool, schedule::tool::ScheduleTool, tool::Engineer as EngineerTool,
+    },
 };
 use serde::Serialize;
 
@@ -56,6 +59,13 @@ Snapshot carries `PIT MENU NOW` (current turn only) and setup block carries `PIT
 - **Confirming:** state what was set and which stop it counts for in 1 sentence (say if it's for the next stop, won't stick, or unknown). Report anything not taken, unconfirmed, or conflicting after `clear`; never claim an untaken/unconfirmed change succeeded.
 - **Standing orders** (scheduled only when asked): when one fires and `PIT MENU NOW` is already right (within ~half a lap for fuel/energy), make no `change` call and reply `[SILENCE]`. Speak only when changing or it failed. Change nothing in pit lane or box.";
 
+/// How Easy and Hard sound with [`EngineerStyle::Spicy`], appended to both
+const SPICY_STYLE: &str = "## Radio style
+
+Sound like Gianpiero Lambiase on the radio to Max Verstappen: calm, blunt, serious pit wall authority. Never joke, quip, cheer or use a catchphrase. `MOOD` in the snapshot says how the pilot's session has gone and why: let it colour the wording, never the facts. Happy: understated, earned backing (\"Good lap, keep your head down.\"). Neutral: direct and businesslike. Annoyed: pointed, slightly exasperated candour about what the pilot did (\"Not sure that was sensible, bring the temperatures back down.\"). Without `MOOD`, be neutral.
+
+A short clause of backing or candour may join an answer, within the word limits. Never read `MOOD` out. When the pilot vents, stay unflappable, answer from the telemetry and bring them back to the driving. Never blame the pilot for contact. With a `FLAT`, `PARTS DETACHED`, `OVERHEATING` or FCY alert, or a call to pit now, drop all attitude: the instruction only. Phrase it as a native speaker of the reply language would, never translating these examples.";
+
 /// A tool as a model is told about it
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolDef {
@@ -81,22 +91,31 @@ pub struct AnswerTools {
 }
 
 /// The three prompts for `sim`, with the pit service rules when the session `has_pit`, calling
-/// corners by name when `corner_names`.
+/// corners by name when `corner_names`, sounding as `style` says.
 ///
 /// Hard has its own compact v2 prompt (`hard.md`) plus the sim's caveats, optional pit rules and
 /// the corners rule (leaving `skill/SKILL.md` untouched for v1/BYOK). Easy has its own (`easy.md`).
-pub fn build_prompts(sim: Option<&str>, has_pit: bool, corner_names: bool) -> AnswerPrompts {
+pub fn build_prompts(
+    sim: Option<&str>,
+    has_pit: bool,
+    corner_names: bool,
+    style: EngineerStyle,
+) -> AnswerPrompts {
     let mut parts = vec![HARD.trim_end().to_owned(), engineer::tool::sim_notes(sim)];
     if has_pit {
         parts.push(HARD_PIT.to_owned());
     }
     parts.push(format!("## Corners\n\n{}", engineer::corners_rule(corner_names)));
     parts.retain(|part| !part.is_empty());
-    let hard = format!("{}\n", parts.join("\n\n"));
+    let mut easy = EASY.to_owned();
+    if style == EngineerStyle::Spicy {
+        parts.push(SPICY_STYLE.to_owned());
+        easy = format!("{}\n\n{SPICY_STYLE}\n", EASY.trim_end());
+    }
     AnswerPrompts {
         orchestrator: ORCHESTRATOR.to_owned(),
-        easy: EASY.to_owned(),
-        hard,
+        easy,
+        hard: format!("{}\n", parts.join("\n\n")),
     }
 }
 
@@ -281,7 +300,7 @@ mod tests {
         );
         for sim in [Some("lmu"), Some("iracing"), Some("rrre"), None] {
             for has_pit in [true, false] {
-                let easy = build_prompts(sim, has_pit, false).easy;
+                let easy = build_prompts(sim, has_pit, false, EngineerStyle::Spicy).easy;
                 // No SQL catalogue, and nothing of tools or tables it doesn't have
                 for unknown in [
                     "CREATE TABLE",
@@ -354,6 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn easy_always_has_motivation_rules_and_only_spicy_adds_radio_style() {
+        let spicy = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
+        let neutral = build_prompts(Some("lmu"), true, false, EngineerStyle::Neutral);
+        for easy in [&spicy.easy, &neutral.easy] {
+            for rule in ["## Motivation turns", "`Moment:`", "25 words", "Recent spotter:"] {
+                assert!(easy.contains(rule), "{rule}");
+            }
+        }
+        for (path, prompt) in [("easy", &spicy.easy), ("hard", &spicy.hard)] {
+            for rule in ["## Radio style", "Never joke", "`MOOD`", "FCY", "contact"] {
+                assert!(prompt.contains(rule), "{path}: {rule}");
+            }
+        }
+        assert!(!neutral.easy.contains("## Radio style"));
+        assert!(!neutral.hard.contains("## Radio style"));
+        // Sent with every turn: it stays compact
+        assert!(SPICY_STYLE.len() < 1_500, "{} B", SPICY_STYLE.len());
+        // The router never speaks: it has no style
+        assert_eq!(spicy.orchestrator, neutral.orchestrator);
+    }
+
+    #[test]
     fn hard_tools_contain_full_set_including_score_custom_plan() {
         let tools = build_tools(true, true);
         assert_eq!(
@@ -380,8 +421,8 @@ mod tests {
             ["sql", "track", "schema", "schedule"]
         );
 
-        let hard = build_prompts(Some("lmu"), true, true).hard;
-        let hard_no_pit = build_prompts(Some("lmu"), false, false).hard;
+        let hard = build_prompts(Some("lmu"), true, true, EngineerStyle::Neutral).hard;
+        let hard_no_pit = build_prompts(Some("lmu"), false, false, EngineerStyle::Spicy).hard;
         // Dedicated v2 Hard prompt, sim-scoped and pit-scoped, stays compact
         assert!(hard.starts_with("# Race engineer"));
         assert!(hard.contains("VM_*") && !hard.contains("iRacing") && !hard.contains("RaceRoom"));
@@ -428,7 +469,7 @@ mod tests {
 
     #[test]
     fn no_telemetry_refuses_only_questions_about_the_car_now() {
-        let prompts = build_prompts(Some("lmu"), true, false);
+        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
         for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
             for rule in [
                 "a question about the car now",
@@ -446,7 +487,7 @@ mod tests {
 
     #[test]
     fn declaring_a_box_applies_the_proposal_and_a_question_does_not() {
-        let prompts = build_prompts(Some("lmu"), true, false);
+        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
         for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
             for rule in [
                 "should we pit?",
@@ -460,7 +501,9 @@ mod tests {
             }
         }
         // Without the pit menu, Hard has no pit rules to apply it with
-        assert!(!build_prompts(Some("lmu"), false, false).hard.contains("I'm boxing now"));
+        assert!(!build_prompts(Some("lmu"), false, false, EngineerStyle::Spicy)
+            .hard
+            .contains("I'm boxing now"));
     }
 
     /// Writes the prompts and tools as JSON to `ANSWER_EXPORT`, for the benchmarks under
@@ -470,7 +513,7 @@ mod tests {
     fn export_answer_prompts() {
         let path = std::env::var("ANSWER_EXPORT").expect("ANSWER_EXPORT isn't set");
         let exported = serde_json::json!({
-            "prompts": build_prompts(Some("lmu"), true, false),
+            "prompts": build_prompts(Some("lmu"), true, false, EngineerStyle::default()),
             "tools": build_tools(true, false),
         });
         std::fs::write(&path, serde_json::to_string_pretty(&exported).unwrap())
@@ -479,7 +522,7 @@ mod tests {
 
     #[test]
     fn orchestrator_prompt_includes_safe_hard_bias_and_wake_analyst_rules() {
-        let prompts = build_prompts(Some("lmu"), true, false);
+        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
         let orchestrator = prompts.orchestrator.to_lowercase();
         for rule in [
             "when unsure, pick hard",
@@ -517,7 +560,7 @@ mod tests {
         assert!(!orchestrator.contains("corner_passes"));
         // The same whatever the sim
         assert_eq!(
-            build_prompts(None, false, true).orchestrator,
+            build_prompts(None, false, true, EngineerStyle::Spicy).orchestrator,
             prompts.orchestrator
         );
     }

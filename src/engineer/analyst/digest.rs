@@ -127,6 +127,8 @@ pub struct WakeContext {
     pub pit_entry_in_s: Option<f64>,
     /// What the pit menu didn't take of the stop called for this lap, when the wake re-plans it
     pub pit_prep_failed: Vec<String>,
+    /// How the pilot's session has gone (`MoodNow::summary`), for the wording of a proactive call
+    pub mood: Option<String>,
 }
 
 /// The digest for `input` and `wake`, listing the `max_rivals` rivals nearest to us in the class
@@ -212,6 +214,9 @@ pub fn build_digest(input: &DigestInput, wake: &WakeContext, max_rivals: usize) 
             )
         });
     let _ = writeln!(out, "LAST_PROACTIVE_CALL: {last_call}");
+    if let Some(mood) = &wake.mood {
+        let _ = writeln!(out, "MOOD: {}", one_line(mood));
+    }
     let allowed = if wake.allow_proactive_call {
         "yes"
     } else {
@@ -237,7 +242,7 @@ fn car_for_digest(quick: &str) -> String {
             "STRATEGY_NOW" => {
                 (line.split_once(" | stint now: ")).map(|(_, stint)| format!("STRATEGY {stint}"))
             }
-            "BRIEF_NOW" | "WEATHER_NOW" | "TRAFFIC" | "TRACK" | "SETUP" => None,
+            "BRIEF_NOW" | "WEATHER_NOW" | "MOOD" | "TRAFFIC" | "TRACK" | "SETUP" => None,
             _ => Some(line.to_owned()),
         });
     lines.collect::<Vec<_>>().join("\n")
@@ -508,6 +513,7 @@ mod tests {
             allow_proactive_call: true,
             pit_entry_in_s: None,
             pit_prep_failed: Vec::new(),
+            mood: None,
         }
     }
 
@@ -525,6 +531,19 @@ mod tests {
 
     /// `count` rivals around us at P21, alternately ahead and behind: `Car P{n}` at P{n}, `k`
     /// places away and 0.5 + 4.5 * (k - 1) s, from 0.5 s to about 86 s
+    #[test]
+    fn digest_writes_the_mood_once_and_only_when_there_is_one() {
+        let mut input = sample_digest_input();
+        // `quick` has its own line of it
+        input.car_quick_text = "CAR fuel 42 l\nMOOD happy (+2): personal best L14".into();
+        let mut wake = sample_wake();
+        assert!(!build_digest(&input, &wake, 6).contains("MOOD"));
+        wake.mood = Some("happy (+2): personal best L14".into());
+        let digest = build_digest(&input, &wake, 6);
+        assert_eq!(digest.matches("MOOD").count(), 1);
+        assert!(digest.contains("\nMOOD: happy (+2): personal best L14\n"));
+    }
+
     fn digest_with_rivals(count: u32) -> DigestInput {
         let mut input = sample_digest_input();
         input.rivals = (0..count)

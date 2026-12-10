@@ -3,8 +3,9 @@
 //!
 //! The prompt and the tools are the same on every wake, so the server can cache them.
 
-use crate::engineer::answer::prompt::tyres_by_corner_schema;
+use crate::{config::EngineerStyle, engineer::answer::prompt::tyres_by_corner_schema};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// The analyst's rules, the derived tables its `sql` reads, and the output it must give. The
 /// catalog is a curated subset of `tool/derived.rs`'s tables and columns, those that bear on
@@ -126,6 +127,22 @@ pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop
 /// The analyst's system prompt
 pub fn analyst_system_prompt() -> &'static str {
     SYSTEM_PROMPT
+}
+
+/// How a proactive call sounds with [`EngineerStyle::Spicy`], appended to the analyst's rules
+const SPICY_STYLE: &str = "
+
+STYLE
+- A proactive_call with priority normal sounds like a calm, blunt, serious pit wall, never joking. MOOD in the digest says how the pilot's session has gone and why: let it colour the wording subtly, with no extra words and no precision lost.
+- With priority urgent, ignore MOOD: the stripped-down instruction only.
+- MOOD never bears on the brief, or on whether there's a call to make.";
+
+/// The analyst's system prompt, its proactive calls sounding as `style` says
+pub fn analyst_system_prompt_for(style: EngineerStyle) -> Cow<'static, str> {
+    match style {
+        EngineerStyle::Spicy => format!("{SYSTEM_PROMPT}{SPICY_STYLE}").into(),
+        EngineerStyle::Neutral => SYSTEM_PROMPT.into(),
+    }
 }
 
 /// The analyst's two tools, `score_custom_plan` and `sql`, each with its name, description and
@@ -253,6 +270,17 @@ mod tests {
         assert!(prompt.contains("score_custom_plan"));
         assert!(!prompt.contains("telemetry_wheel"));
         assert!(!prompt.contains("command=\"schema\""));
+    }
+
+    #[test]
+    fn spicy_prompt_adds_the_style_rules_and_neutral_is_unchanged() {
+        let spicy = analyst_system_prompt_for(EngineerStyle::Spicy);
+        let neutral = analyst_system_prompt_for(EngineerStyle::Neutral);
+        assert_eq!(neutral, analyst_system_prompt());
+        let style = spicy.strip_prefix(&*neutral).expect("the style comes last");
+        for rule in ["STYLE", "MOOD", "urgent", "normal"] {
+            assert!(style.contains(rule), "{rule}");
+        }
     }
 
     #[test]

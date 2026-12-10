@@ -114,6 +114,36 @@
         "es": "El ingeniero llama a las curvas por su nombre (Tertre Rouge) en vez de por su número (curva 5), cuando el circuito los tiene. A partir de la siguiente pregunta",
         "ca": "L'enginyer anomena els revolts pel seu nom (Tertre Rouge) en comptes del seu número (revolt 5), quan el circuit en té. A partir de la següent pregunta"
     },
+    "engineer.style": {
+        "en": "Style",
+        "es": "Estilo",
+        "ca": "Estil"
+    },
+    "engineer.style_spicy": {
+        "en": "Spicy",
+        "es": "Picante",
+        "ca": "Picant"
+    },
+    "engineer.style_neutral": {
+        "en": "Neutral",
+        "es": "Neutro",
+        "ca": "Neutre"
+    },
+    "engineer.style_hover": {
+        "en": "Spicy: calm and blunt, with praise when you've earned it and pushback when you haven't. Neutral: just the facts. From the next question",
+        "es": "Picante: tranquilo y directo, con elogios cuando te los ganas y críticas cuando no. Neutro: solo los datos. A partir de la siguiente pregunta",
+        "ca": "Picant: tranquil i directe, amb elogis quan te'ls guanyes i crítiques quan no. Neutre: només les dades. A partir de la següent pregunta"
+    },
+    "engineer.proactive_commentary": {
+        "en": "Race commentary",
+        "es": "Comentarios de carrera",
+        "ca": "Comentaris de cursa"
+    },
+    "engineer.proactive_commentary_hover": {
+        "en": "The engineer speaks up on the straights, without being asked, about your pace, your rivals, your tyres and your mistakes. In practice, qualifying and races, on Bono Cloud",
+        "es": "El ingeniero habla en las rectas, sin que le preguntes, sobre tu ritmo, tus rivales, tus neumáticos y tus errores. En entrenamientos, clasificación y carreras, con Bono Cloud",
+        "ca": "L'enginyer parla a les rectes, sense que li preguntis, sobre el teu ritme, els teus rivals, els teus pneumàtics i els teus errors. En entrenaments, classificació i curses, amb Bono Cloud"
+    },
     "engineer.race_analyst": {
         "en": "Race analyst",
         "es": "Analista de carrera",
@@ -1618,6 +1648,11 @@
         "en": "not said: its request was cancelled or dropped",
         "es": "no dicha: su petición se canceló o se descartó",
         "ca": "no dita: la seva petició es va cancel·lar o descartar"
+    },
+    "engineer.detail_commentary": {
+        "en": "race commentary",
+        "es": "comentario de carrera",
+        "ca": "comentari de cursa"
     },
     "engineer.detail_not_said_stale": {
         "en": "not said: out of date",

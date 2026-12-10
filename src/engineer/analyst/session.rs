@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     account::{Account, Status},
-    config::ArrayStr,
+    config::{ArrayStr, EngineerStyle},
     engineer::{
         game_session,
         pit::{self, PitLock, PitTool},
@@ -116,6 +116,8 @@ pub struct Race<'a> {
     pub lease: Option<&'a Lease>,
     /// The language the pilot speaks
     pub lang: ArrayStr<2>,
+    /// The setting (`engineer_style`): how the engineer sounds
+    pub style: EngineerStyle,
 }
 
 impl RaceAnalyst {
@@ -190,6 +192,7 @@ impl RaceAnalyst {
                 .is_some_and(|track| track.epoch == running.key.1 && track.in_pit_lane);
             tick.pilot_lang = race.lang.to_string();
             tick.auto_prepare_pit_stops = race.auto_prepare;
+            tick.style = race.style;
             running.handle.push_state(tick);
         }
         std::iter::from_fn(|| running.events.try_recv().ok()).collect()
@@ -484,6 +487,8 @@ fn next_tick(
         time_to_pit_entry_s: None,
         pilot_lang: String::new(),
         auto_prepare_pit_stops: false,
+        style: EngineerStyle::default(),
+        mood: None,
     })
 }
 
@@ -719,6 +724,7 @@ mod tests {
         progress: &'a Progress,
     ) -> Race<'a> {
         Race {
+            style: EngineerStyle::default(),
             enabled,
             account: Some(account),
             tool: Some(tool),

@@ -23,8 +23,9 @@ use super::{
     },
     gate::{GateInput, WakeConfig, WakeDecision, WakeGate, WakeReason},
     plan::CustomPlan,
-    prompt::{analyst_system_prompt, analyst_tool_schemas},
+    prompt::{analyst_system_prompt_for, analyst_tool_schemas},
 };
+use crate::config::EngineerStyle;
 use crate::engineer::{
     pit::PitTool,
     proactive::{
@@ -188,6 +189,10 @@ pub struct AnalystTick {
     pub pilot_lang: String,
     /// The setting (`auto_prepare_pit_stops`): the analyst's stops are prepared in the pit menu
     pub auto_prepare_pit_stops: bool,
+    /// How the engineer sounds
+    pub style: EngineerStyle,
+    /// How the pilot's session has gone, for the wording of a proactive call: none when neutral
+    pub mood: Option<String>,
 }
 
 /// What the worker hands the speech scheduler
@@ -333,6 +338,8 @@ pub fn spawn_analyst_worker(
         replans: (0, 0),
         prep_failed: Vec::new(),
         pending_prep_failed: false,
+        style: EngineerStyle::default(),
+        mood: None,
     };
     tokio::spawn(worker.run(rx));
     AnalystWorkerHandle { tx, store, halted }
@@ -447,6 +454,9 @@ struct Worker {
     prep_failed: Vec<String>,
     /// The re-plan's wake, for the next tick's gate input only
     pending_prep_failed: bool,
+    /// The latest tick's style and mood
+    style: EngineerStyle,
+    mood: Option<String>,
 }
 
 impl Worker {
@@ -564,6 +574,8 @@ impl Worker {
         self.epoch = tick.epoch;
         self.time_to_pit_entry_s = tick.time_to_pit_entry_s;
         self.pilot_lang.clone_from(&tick.pilot_lang);
+        self.style = tick.style;
+        self.mood.clone_from(&tick.mood);
         self.latest = Some(input.clone());
         let stale = current.as_ref().is_some_and(|(_, stale)| *stale);
         let prev = prev.filter(|_| !restarted && input.is_race);
@@ -866,6 +878,7 @@ impl Worker {
                 && !self.called_pit_entry,
             pit_entry_in_s: self.pit_entry_rush(&reasons),
             pit_prep_failed: self.prep_failed.clone(),
+            mood: self.mood.clone(),
         };
         let top = (self.strategy.as_ref()).and_then(|snap| snap.plans.first());
         let basis = WakeBasis {
@@ -883,7 +896,7 @@ impl Worker {
             epoch: self.epoch,
         };
         let wake_id = format!("wake-{:032x}", rand::random::<u128>());
-        let turns = AssertUnwindSafe(take_turns(self.deps.clone(), wake_id, context))
+        let turns = AssertUnwindSafe(take_turns(self.deps.clone(), wake_id, context, self.style))
             .catch_unwind()
             .boxed();
         self.wake = Some(Wake::Running { turns, basis });
@@ -1182,6 +1195,7 @@ pub(super) async fn take_turns(
     deps: Arc<WorkerDeps>,
     wake_id: String,
     context: WakeContext,
+    style: EngineerStyle,
 ) -> Result<AnalystOutput, AnalystError> {
     let race = (deps.digest.digest_input().await).map_err(AnalystError::Transport)?;
     // Pit entry is near: one turn, without tools, so the brief comes back at once
@@ -1195,7 +1209,7 @@ pub(super) async fn take_turns(
         let request = AnalystTurnRequest {
             request_id: format!("{wake_id}-turn-{turn}"),
             wake_id: wake_id.clone(),
-            system: analyst_system_prompt().into(),
+            system: analyst_system_prompt_for(style).into(),
             tools: match tools_left {
                 true => analyst_tool_schemas(),
                 false => json!([]),
@@ -1531,6 +1545,8 @@ mod tests {
             time_to_pit_entry_s: None,
             pilot_lang: "en".into(),
             auto_prepare_pit_stops: false,
+            style: EngineerStyle::Neutral,
+            mood: None,
         }
     }
 

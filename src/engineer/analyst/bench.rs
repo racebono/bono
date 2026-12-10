@@ -1244,6 +1244,7 @@ async fn run_case(
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
             pit_entry_in_s: None,
             pit_prep_failed: Vec::new(),
+            mood: None,
         };
         let digest = build_digest(race, &context, DEFAULT_MAX_RIVALS);
         // What grounds the brief's numbers: the digest without what an earlier wake's model wrote
@@ -1279,7 +1280,7 @@ async fn run_case(
         });
         let wake_id = format!("bench-{}-{index}-{repeat}", case.id);
         let start = Instant::now();
-        let result = take_turns(deps, wake_id, context).await;
+        let result = take_turns(deps, wake_id, context, Default::default()).await;
         let latency_ms = start.elapsed().as_millis() as u64;
 
         let (output, mut error) = match result {
@@ -1588,6 +1589,7 @@ fn print_digests(case: &Case, prepared: &[PreparedWake]) {
             allow_proactive_call: wake.reasons != [WakeReason::InitialBaseline],
             pit_entry_in_s: None,
             pit_prep_failed: Vec::new(),
+            mood: None,
         };
         println!(
             "===== {} wake {index} ({})\n{}",

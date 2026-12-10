@@ -5,7 +5,7 @@
 use crate::{
     account::{Account, Status},
     arrstr,
-    config::{ArrayStr, Config, ModelConfig, ModelProvider},
+    config::{ArrayStr, Config, EngineerStyle, ModelConfig, ModelProvider},
     language::{self, LanguageDetector},
     provider::{
         self, Model, Reply, Steer, StopReason, Streamed, Tools,
@@ -715,6 +715,8 @@ struct Session {
     /// Whether corners are called by their names: the system prompt says how, so changing it
     /// starts over too
     corner_names: bool,
+    /// How the engineer sounds: Bono Cloud's prompts say how, so changing it starts over too
+    style: EngineerStyle,
     /// The account's user id, when the conversation is the account's (Bono Cloud's): it ends
     /// once that account signs out
     user: Option<String>,
@@ -1455,6 +1457,7 @@ impl Engineer {
             auto_prepare: *config_now.auto_prepare_pit_stops(),
             lease: lease.as_ref(),
             lang,
+            style: *config_now.engineer_style(),
         };
         self.analyst.update(rt, race)
     }
@@ -2091,6 +2094,10 @@ impl Engineer {
             .session
             .as_ref()
             .is_some_and(|s| s.corner_names != *config.get().corner_names());
+        // Only Bono Cloud's prompts have a style
+        let style_changed = (self.session.as_ref()).is_some_and(|s| {
+            s.transcript.is_some() && s.style != *config.get().engineer_style()
+        });
         let sim_changed = self.session.as_ref().is_some_and(|s| s.sim != sim);
         let pit_changed = self.session.as_ref().is_some_and(|s| s.has_pit != has_pit);
         // Once for each change, though the new model may fail to start again and again
@@ -2104,6 +2111,7 @@ impl Engineer {
         if self.new_session
             || model_changed
             || corners_changed
+            || style_changed
             || sim_changed
             || pit_changed
             || self.session.as_ref().is_none_or(|s| s.db != db)
@@ -3079,17 +3087,19 @@ impl Engineer {
         transcript
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cloud(
         &mut self,
         lease: &Lease,
         sim: &'static str,
         has_pit: bool,
         corner_names: bool,
+        style: EngineerStyle,
         tool: &EngineerTool,
         mut tools: Tools,
     ) -> Cloud {
         let lease = HeldLease::new(lease.clone());
-        let prompts = build_prompts(Some(sim), has_pit, corner_names);
+        let prompts = build_prompts(Some(sim), has_pit, corner_names, style);
         let tool_defs = answer_tools(tool, has_pit, &mut tools);
         let client = AnswerClient::new(lease.lease().clone(), prompts, tool_defs);
         let transcript = self.take_spoken_transcript();
@@ -3116,6 +3126,7 @@ impl Engineer {
         let tools = session_tools(&tool, &schedule_tool, pit_tool.as_ref());
         let model = config.get().model.clone();
         let corner_names = *config.get().corner_names();
+        let style = *config.get().engineer_style();
         // Taken before the conversation: if the account signs out meanwhile, it ends next frame
         let (user, answerer) = match model.provider() {
             ModelProvider::BonoCloud => {
@@ -3128,7 +3139,7 @@ impl Engineer {
                 let Some(lease) = self.cloud_lease() else {
                     anyhow::bail!(t!("provider.bono_cloud_sign_in"));
                 };
-                let cloud = self.cloud(&lease, sim, has_pit, corner_names, &tool, tools);
+                let cloud = self.cloud(&lease, sim, has_pit, corner_names, style, &tool, tools);
                 (Some(user), Answerer::Cloud(cloud))
             }
             ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
@@ -3147,6 +3158,7 @@ impl Engineer {
             sim,
             has_pit,
             corner_names,
+            style,
             user,
             transcript: match &answerer {
                 Answerer::Cloud(cloud) => Some(cloud.transcript.clone()),
@@ -5184,6 +5196,7 @@ mod tests {
                 sim: "lmu",
                 has_pit: false,
                 corner_names: false,
+                style: EngineerStyle::default(),
                 user: None,
                 transcript: None,
                 state: Arc::new(Mutex::new(SessionState {
@@ -5266,6 +5279,7 @@ mod tests {
             sim: "lmu",
             has_pit: false,
             corner_names: false,
+            style: EngineerStyle::default(),
             user: None,
             transcript: None,
             state,
@@ -5610,6 +5624,7 @@ mod tests {
                 sim: "test",
                 has_pit: false,
                 corner_names: *config.get().corner_names(),
+                style: *config.get().engineer_style(),
                 user: None,
                 transcript,
                 state: Arc::new(Mutex::new(SessionState {

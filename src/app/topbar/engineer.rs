@@ -2,7 +2,7 @@
 
 use crate::{
     app::topbar::pick,
-    config::{ArrayStr, Config},
+    config::{ArrayStr, Config, EngineerStyle, ModelProvider},
     language,
 };
 use bono_i18n::t;
@@ -76,6 +76,33 @@ impl EngineerTopbar {
                     .changed()
             })
         });
+        // Only Bono Cloud's engineer has a style and speaks up on its own
+        if matches!(config.get().model.provider(), ModelProvider::BonoCloud) {
+            config.maybe_update(|raw| {
+                let name = |style: &EngineerStyle| match style {
+                    EngineerStyle::Spicy => t!("engineer.style_spicy"),
+                    EngineerStyle::Neutral => t!("engineer.style_neutral"),
+                };
+                pick(
+                    ui,
+                    t!("engineer.style"),
+                    *raw.engineer_style(),
+                    &mut raw.engineer_style,
+                    [EngineerStyle::Spicy, EngineerStyle::Neutral].map(|s| (s, name(&s).to_owned())),
+                    |style| name(style).into(),
+                )
+                .on_hover_text(t!("engineer.style_hover"))
+                .changed()
+            });
+            config.maybe_update(|raw| {
+                raw.proactive_commentary
+                    .edit(*raw.proactive_commentary(), |on| {
+                        ui.checkbox(on, t!("engineer.proactive_commentary"))
+                            .on_hover_text(t!("engineer.proactive_commentary_hover"))
+                            .changed()
+                    })
+            });
+        }
         if analyst_entitled {
             config.maybe_update(|raw| {
                 raw.race_analyst.edit(*raw.race_analyst(), |on| {

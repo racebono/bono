@@ -7689,7 +7689,7 @@ Not taken: {fields}"),
                                 "strategy_now_present": situation.strategy_now_present,
                                 "active_alerts": situation.active_alerts,
                             },
-                            "prompts": build_prompts(sim, has_pit, false),
+                            "prompts": build_prompts(sim, has_pit, false, Default::default()),
                             "tools": build_tools(has_pit, false),
                         })
                     }
