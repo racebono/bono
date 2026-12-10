@@ -61,6 +61,7 @@ use weather::learning::Learning;
 pub(crate) mod acknowledgement;
 pub(crate) mod analyst;
 pub(crate) mod answer;
+pub(crate) mod commentary;
 mod pit;
 pub(crate) mod proactive;
 pub(crate) mod scheduler;

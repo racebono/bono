@@ -954,7 +954,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // --------------------------------------------------------------------------- formatting
 
-fn fmt_lap(sec: Option<f64>) -> String {
+pub(super) fn fmt_lap(sec: Option<f64>) -> String {
     let Some(sec) = sec else {
         return "-".into();
     };
