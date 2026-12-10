@@ -137,6 +137,7 @@ fn wakes(before: &Signals, now: &Signals, us: i64, class: &BTreeSet<i64>) -> Vec
                 wakes.push(WakeEvent::OurStopFinished);
             }
         } else if class.contains(&vehicle_id)
+            && now.phase.0.as_deref() != Some("over")
             && let Some(pit) = rival_pit(old, state)
         {
             wakes.push(WakeEvent::RivalPitStateChanged { vehicle_id, pit });
@@ -1992,6 +1993,13 @@ mod tests {
         };
         assert!(ours("entering", "none") && ours("exiting", "none"));
         assert!(!ours("entering", "exiting") && !ours("requested", "none"));
+
+        // After the leader's flag (`over`), rival pit toggles don't re-root the strategy engine
+        let mut over_before = before.clone();
+        over_before.phase = (Some("over".into()), None);
+        let mut over_now = over_before.clone();
+        over_now.pit = pit(&[(1, "exiting"), (2, "requested"), (3, "none")]);
+        assert_eq!(wakes(&over_before, &over_now, 1, &class), []);
 
         // Damage wakes as it gets worse, not as it stays or mends
         let damaged = |body, steps| Signals {

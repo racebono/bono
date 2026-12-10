@@ -1586,6 +1586,29 @@ impl Scoring {
         classes.any(|class| Some(class) != first)
     }
 
+    /// The other car one class place ahead (`offset = -1`) or behind (`offset = 1`) `vehicle`.
+    fn class_neighbor(&self, vehicle: i64, offset: isize) -> Option<i64> {
+        let me = self.cars.get(&vehicle)?;
+        let cp = self.class_position(me)?;
+        let target = cp.checked_add_signed(offset).filter(|p| *p > 0)?;
+        let class = me.s("vehicle_class");
+        self.order()
+            .into_iter()
+            .filter(|c| c.s("vehicle_class") == class)
+            .find(|c| self.class_position(c) == Some(target))
+            .and_then(|c| c.i("vehicle_id"))
+    }
+
+    /// Race gap (seconds) between `vehicle` and `other` from standings `time_behind_leader` when
+    /// both are on the same lap behind the leader.
+    fn standings_gap(&self, vehicle: i64, other: i64) -> Option<f64> {
+        let (a, b) = (self.cars.get(&vehicle)?, self.cars.get(&other)?);
+        if a.i("laps_behind_leader") != b.i("laps_behind_leader") {
+            return None;
+        }
+        Some((b.f("time_behind_leader")? - a.f("time_behind_leader")?).abs())
+    }
+
     /// "vehicle N" (the `vehicle_id`, never the car number) with the car number, and the driver
     /// and class when scoring names a driver, all explicitly quoted.
     fn label(&self, vehicle: i64) -> String {
@@ -3146,20 +3169,62 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     let now = p.f("session_time");
     let frame = ctx.frame()?;
     let sc = ctx.scoring()?;
+    // As the data thread last published it, about once a second: nothing here waits for its
+    // tables. Copied, so its lock is only held for that.
+    let progress = lock(&ctx.shared.progress)
+        .clone()
+        .filter(|progress| progress.epoch == ctx.epoch.id);
+    let progress = progress.as_ref();
+
     let (ids, place, exact) = positions(ctx, &frame)?;
     let pos = place.get(&ctx.vehicle).copied();
-    let ahead = pos.and_then(|p| at_place(&ids, &place, p.checked_sub(1)?));
-    let behind = pos.and_then(|p| at_place(&ids, &place, p + 1));
+    let overall_ahead = pos.and_then(|p| at_place(&ids, &place, p.checked_sub(1)?));
+    let overall_behind = pos.and_then(|p| at_place(&ids, &place, p + 1));
+    // In multiclass, pair the gap lines with class rivals rather than overall neighbors
+    let multiclass = exact && sc.multiclass();
+    let ahead = match multiclass {
+        true => sc.class_neighbor(ctx.vehicle, -1),
+        false => overall_ahead,
+    };
+    let behind = match multiclass {
+        true => sc.class_neighbor(ctx.vehicle, 1),
+        false => overall_behind,
+    };
+    let pulse = progress.and_then(|pr| pr.pulse.as_ref());
+    let gap_for = |target: Option<i64>,
+                   overall: Option<i64>,
+                   tel_col: &str,
+                   rival: Option<&crate::engineer::commentary::pulse::Rival>| {
+        if !multiclass {
+            return p.f(tel_col);
+        }
+        let target = target?;
+        // Live class gap from the data thread when it names the same rival
+        if let Some(gap) = rival.filter(|r| r.vehicle == target).and_then(|r| r.gap_s) {
+            return Some(gap);
+        }
+        // When the class rival is also the overall neighbor, telemetry's gap_to_place_* matches it;
+        // otherwise compute the class gap from standings
+        if Some(target) == overall {
+            return p.f(tel_col);
+        }
+        sc.standings_gap(ctx.vehicle, target)
+    };
+    let gap_ahead = gap_for(
+        ahead,
+        overall_ahead,
+        "gap_to_place_ahead",
+        pulse.and_then(|ps| ps.rival_ahead.as_ref()),
+    );
+    let gap_behind = gap_for(
+        behind,
+        overall_behind,
+        "gap_to_place_behind",
+        pulse.and_then(|ps| ps.rival_behind.as_ref()),
+    );
     // A side with no gap to a place (outside races, before a place, first or last): the car that
     // way on track, if the sim gives the gap
-    let on_track = on_track_gaps(
-        ctx,
-        sc,
-        (
-            p.f("gap_to_place_ahead").is_none(),
-            p.f("gap_to_place_behind").is_none(),
-        ),
-    );
+    let on_track = on_track_gaps(ctx, sc, (gap_ahead.is_none(), gap_behind.is_none()));
 
     say!(
         out,
@@ -3175,9 +3240,9 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         place_text(sc, ctx.vehicle, &place, exact),
         // The field: the standings' cars, when an estimate can only order those with telemetry
         ids.len().max(sc.cars.len()),
-        fmt(p.f("gap_to_place_ahead"), 1, ""),
+        fmt(gap_ahead, 1, ""),
         ahead.map_or("nobody".into(), |v| sc.label(v)),
-        fmt(p.f("gap_to_place_behind"), 1, ""),
+        fmt(gap_behind, 1, ""),
         behind.map_or("nobody".into(), |v| sc.label(v)),
         on_track.unwrap_or_default(),
         data_age(&ctx.shared.path)
@@ -3185,12 +3250,6 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     if let Some(line) = sc.session_line(now, &frame) {
         say!(out, "SESSION {line}");
     }
-    // As the data thread last published it, about once a second: nothing here waits for its
-    // tables. Copied, so its lock is only held for that.
-    let progress = lock(&ctx.shared.progress)
-        .clone()
-        .filter(|progress| progress.epoch == ctx.epoch.id);
-    let progress = progress.as_ref();
     if let Some(line) = laps_line(ctx, sc, progress) {
         say!(out, "LAPS {line}");
     }
@@ -3348,14 +3407,14 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         .values()
         .find_map(|r| r.f("tire_optimal_temperature").filter(|o| *o != 0.0))
         .map(|o| if o > 200.0 { o - 273.15 } else { o });
+    let surface = |w: usize| {
+        wheels
+            .get(&w)?
+            .f("tire_surface_temperature_center")
+            .filter(|t| *t > NO_TEMPERATURE_C)
+    };
     let temps = (0..4)
-        .filter_map(|w| {
-            Some(format!(
-                "{} {}",
-                WHEELS[w],
-                fmt(wheels.get(&w)?.f("tire_surface_temperature_center"), 0, "")
-            ))
-        })
+        .filter_map(|w| Some(format!("{} {}", WHEELS[w], fmt(surface(w), 0, ""))))
         .collect::<Vec<_>>()
         .join(" ");
     let pressures = |column| {
@@ -3364,10 +3423,11 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             .collect::<Vec<_>>()
             .join("/")
     };
-    let live = wheels
-        .values()
-        .any(|r| r.f("tire_surface_temperature_center").is_some());
-    let reported = live || wheels.values().any(|r| r.f("tire_pressure").is_some());
+    let live = (0..4).any(|w| surface(w).is_some());
+    let reported = live
+        || wheels
+            .values()
+            .any(|r| r.f("tire_pressure").is_some_and(|p| p > 0.0));
     // Without live surface temperatures, the carcass and tread a simulator updates only now and
     // then (see the header's tire_reading_time) are what there is: aged by the newest wheel's,
     // which every wheel's is at least as old as
@@ -5849,6 +5909,47 @@ SETUP "), "{out}");
             let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
             assert!(line_starting(&out, "TYRES ").contains(told), "{out}");
         }
+    }
+
+    /// In multiclass, `QUICK` names the class neighbors (not a slower class in between), and LMU's
+    /// -273.15 C / 0 kPa garage values don't print as `-273`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_uses_class_neighbors_in_multiclass_and_filters_zero_kelvin_surface() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        // Player (vehicle 1, LMP2, P3 overall, P2 in class) behind a GTE (vehicle 3, P2 overall)
+        // and behind class rival (vehicle 2, LMP2, P1 overall, P1 in class)
+        conn.execute_batch(
+            "UPDATE standings SET vehicle_class = 'LMP2', position = 1, class_position = 1,
+                 time_behind_leader = 0.0, laps_behind_leader = 0 WHERE vehicle_id = 2;
+             UPDATE standings SET vehicle_class = 'LMP2', position = 3, class_position = 2,
+                 time_behind_leader = 2.4, laps_behind_leader = 0 WHERE vehicle_id = 1;
+             INSERT INTO standings (epoch, session_time, vehicle_id, is_player, driver,
+                 vehicle_class, position, class_position, laps_completed, time_behind_leader,
+                 laps_behind_leader)
+                 SELECT epoch, session_time, 3, 0, 'Slow GTE', 'GTE', 2, 1, laps_completed, 1.2, 0
+                 FROM standings WHERE vehicle_id = 1 ORDER BY id DESC LIMIT 1;
+             UPDATE telemetry_wheel SET tire_surface_temperature_center = -273.15,
+                 tire_carcass_temperature = -273.15, tire_pressure = 0.0;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = line_starting(&out, "QUICK ");
+        assert!(
+            first.contains("gap ahead 2.4s (driver=\"Lena Fischer\" (class=\"LMP2\""),
+            "{first}"
+        );
+        assert!(!first.contains("Slow GTE"), "{first}");
+        assert!(first.contains("behind -s (nobody)"), "{first}");
+        let tyres = line_starting(&out, "TYRES ");
+        assert!(!tyres.contains("-273"), "{tyres}");
+        assert!(
+            tyres.contains("temperatures and pressures not reported"),
+            "{tyres}"
+        );
     }
 
     /// The snapshot's line starting with `prefix`

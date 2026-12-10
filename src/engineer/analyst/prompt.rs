@@ -93,7 +93,7 @@ STRATEGY_NOW, by kind: calibration, pace (1 a compound), search, plan (by rank),
 rival)
 
 OUTPUT
-brief, always:
+brief, always (write in pilot_lang):
 - posture: trust_engine, override_engine or wait_and_see.
 - call: the decision, what we do and what we don't.
 - why: the reason, briefly.
@@ -350,6 +350,7 @@ mod tests {
             "don't set a lap timer just to check in",
             "a trust_engine brief takes no after_laps",
             "250 words",
+            "write in pilot_lang",
             "pilot_lang",
             "sql",
             "don't query lap_stats for that compound's pace",
