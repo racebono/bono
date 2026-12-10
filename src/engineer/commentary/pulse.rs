@@ -223,9 +223,10 @@ pub struct CommentaryThresholds {
     pub calm_gap_s: f64,
     pub incident_share: f64,
     pub incident_step: f64,
-    /// In practice RaceRoom's alone: LMU's surfaces stay far below the optimum it gives, and it
-    /// gives none for the brakes
+    /// Over the optimum, by the hotter of the surface and the carcass: LMU's surfaces cool on the
+    /// straights, so there it's the carcass that tells
     pub tyre_hot_c: f64,
+    /// RaceRoom's alone: LMU gives no optimum for the brakes
     pub brake_hot_c: f64,
     pub hot_laps: u32,
     pub ignored_after_laps: i64,
@@ -263,7 +264,7 @@ impl Default for CommentaryThresholds {
             best_lap_improvement_s: 0.15,
             laps_between_bests: 2,
             steady_laps: 4,
-            steady_spread_s: 0.30,
+            steady_spread_s: 0.50,
             steady_off_best_s: 0.5,
             mistake_loss_s: 1.5,
             blame_clear_s: 5.0,
@@ -457,6 +458,7 @@ struct SeenLap {
     time_s: Option<f64>,
     clean: bool,
     invalid: bool,
+    place: Option<i64>,
     /// The car ahead in class at its end, and the gap
     ahead: Option<(i64, f64)>,
 }
@@ -922,6 +924,7 @@ impl Session {
             time_s: lap.time_s,
             clean,
             invalid,
+            place: s.class_position,
             ahead,
         });
         if self.laps.len() > RECENT_LAPS {
@@ -1090,13 +1093,15 @@ impl Session {
         }
         let best = times.iter().copied().fold(f64::INFINITY, f64::min);
         let worst = times.iter().copied().fold(0.0, f64::max);
+        let (now, then) = (run[0], run[run.len() - 1]);
         let pace = match s.is_race() {
-            // Nobody ahead, or not losing to them
-            true => match (run.last().and_then(|lap| lap.ahead), run[0].ahead) {
-                (Some((then, before)), Some((now, gap))) => {
-                    then == now && gap <= before + t.steady_spread_s
+            // Nobody ahead, not losing to the same car, or another one for a place gained
+            true => match (then.ahead, now.ahead) {
+                (_, None) => true,
+                (Some((was, before)), Some((is, gap))) if was == is => {
+                    gap <= before + t.steady_spread_s
                 }
-                (_, ahead) => ahead.is_none(),
+                _ => (now.place.zip(then.place)).is_some_and(|(now, then)| now < then),
             },
             false => (s.best_lap_s).is_some_and(|pb| worst - pb <= t.steady_off_best_s),
         };
@@ -1695,6 +1700,61 @@ mod tests {
         run.played(&moment);
         run.end_lap(100.2, false);
         assert_eq!(run.wait(100), None, "once a stint");
+    }
+
+    #[test]
+    fn steady_run_in_a_race_survives_a_pass_but_not_a_fade() {
+        // Each lap's time, with the place and the car ahead at its end
+        let steady = |laps: [(f64, i64, Option<Rival>); 4]| {
+            let mut run = Run::new("lmu", "race");
+            run.s.best_lap_s = Some(99.0);
+            let mut kinds = Vec::new();
+            for (time, place, ahead) in laps {
+                run.s.class_position = Some(place);
+                run.s.rival_ahead = ahead;
+                let moment = run.end_lap(time, false).or_else(|| run.wait(3));
+                kinds.extend(moment.into_iter().flat_map(|moment| moment.kinds));
+            }
+            kinds.contains(&MomentKind::ConsistentStint)
+        };
+        let moreau = |gap| rival(7, "Moreau", gap);
+        let costa = |gap| rival(6, "Costa", gap);
+        let on_pace = [100.0, 100.42, 99.94, 100.40];
+        let with = |times: [f64; 4], ahead: [(i64, Option<Rival>); 4]| {
+            let mut ahead = ahead.into_iter();
+            steady(times.map(|time| {
+                let (place, rival) = ahead.next().unwrap();
+                (time, place, rival)
+            }))
+        };
+        let behind_moreau = |gaps: [f64; 4]| gaps.map(|gap| (5, moreau(gap)));
+
+        assert!(with(on_pace, behind_moreau([9.0; 4])));
+        let passed = || {
+            [
+                (5, moreau(0.5)),
+                (5, moreau(0.3)),
+                (4, costa(9.0)),
+                (4, costa(9.1)),
+            ]
+        };
+        assert!(with(on_pace, passed()), "a place gained");
+        let leading = [(2, moreau(0.5)), (2, moreau(0.3)), (1, None), (1, None)];
+        assert!(with(on_pace, leading), "nobody left ahead");
+
+        let lost = [
+            (4, costa(9.0)),
+            (4, costa(9.1)),
+            (5, moreau(0.3)),
+            (5, moreau(0.5)),
+        ];
+        assert!(!with(on_pace, lost), "a place lost");
+        let dropped = behind_moreau([9.0, 9.3, 9.6, 9.9]);
+        assert!(!with(on_pace, dropped), "losing to the car ahead");
+        let fading = [100.0, 100.2, 100.4, 100.6];
+        assert!(!with(fading, passed()), "fading");
+        let sloppy = [100.0, 100.9, 100.1, 100.7];
+        assert!(!with(sloppy, behind_moreau([9.0; 4])), "sloppy");
     }
 
     /// Off with `during` true of that second, the loss known a few seconds later

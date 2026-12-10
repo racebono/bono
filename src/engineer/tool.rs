@@ -3015,6 +3015,8 @@ struct WheelHeat {
     peak: Option<f64>,
     /// Surface strips: inner, middle, outer
     strips: [Option<f64>; 3],
+    /// Only where it's live (see the header's `tire_reading_time`)
+    carcass: Option<f64>,
     optimal: Option<f64>,
     pressure: Option<f64>,
     brake: Option<f64>,
@@ -3036,6 +3038,9 @@ fn inner_middle_outer(wheel: usize, [l, c, r]: [Option<f64>; 3]) -> [Option<f64>
     if wheel % 2 == 0 { [r, c, l] } else { [l, c, r] }
 }
 
+/// A temperature at or below this isn't one: LMU gives 0 K where it has none
+const NO_TEMPERATURE_C: f64 = -100.0;
+
 const SURFACE_MEAN: &str = "(w.tire_surface_temperature_left + w.tire_surface_temperature_center \
      + w.tire_surface_temperature_right) / 3.0";
 
@@ -3054,6 +3059,9 @@ fn lap_heat(
                     AVG(w.tire_surface_temperature_left) AS l, \
                     AVG(w.tire_surface_temperature_center) AS c, \
                     AVG(w.tire_surface_temperature_right) AS r, \
+                    AVG(CASE WHEN w.tire_reading_time IS NULL \
+                        AND w.tire_carcass_temperature > {NO_TEMPERATURE_C} \
+                        THEN NULLIF(w.tire_carcass_temperature, 0) END) AS carcass, \
                     AVG(w.tire_optimal_temperature) AS optimal, AVG(w.tire_pressure) AS pressure, \
                     AVG(w.brake_temperature) AS brake, MAX(w.brake_temperature) AS brake_peak \
              FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
@@ -3071,6 +3079,7 @@ fn lap_heat(
             surface: r.f("surface"),
             peak: r.f("peak"),
             strips: inner_middle_outer(wheel, [r.f("l"), r.f("c"), r.f("r")]),
+            carcass: r.f("carcass"),
             optimal: r.f("optimal"),
             pressure: r.f("pressure"),
             brake: r.f("brake"),
@@ -3407,6 +3416,17 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         };
         let tread = per_tyre(|w| w.life_left_pct, 1).map(|t| format!(" | tread left {t}"));
         let wear = per_tyre(|w| w.per_lap_pct, 2).map(|t| format!(" | wear/lap {t}"));
+        // What the tyres hold once the straights have cooled their surfaces (LMU)
+        let carcass = |w: usize| {
+            let r = wheels.get(&w).filter(|r| r.f("tire_reading_time").is_none())?;
+            (r.f("tire_carcass_temperature")).filter(|c| *c > NO_TEMPERATURE_C && *c != 0.0)
+        };
+        let carcass = (0..4).any(|w| carcass(w).is_some()).then(|| {
+            let tyres = (0..4)
+                .map(|w| format!("{} {}", WHEELS[w], fmt(carcass(w), 0, "")))
+                .collect::<Vec<_>>();
+            format!(" | carcass C {}", tyres.join(" "))
+        });
         // Each brake's own optimum, where the sim gives it (RaceRoom)
         let brakes = wheels
             .values()
@@ -3427,10 +3447,11 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             });
         say!(
             out,
-            "TYRES centre temp C: {temps}{} | pressure kPa FL/FR/RL/RR {}{}{}{}",
+            "TYRES centre temp C: {temps}{}{} | pressure kPa FL/FR/RL/RR {}{}{}{}",
             optimal
                 .map(|o| format!(" (optimal {o:.0})"))
                 .unwrap_or_default(),
+            carcass.unwrap_or_default(),
             pressures("tire_pressure"),
             tread.unwrap_or_default(),
             wear.unwrap_or_default(),
@@ -5804,6 +5825,30 @@ SETUP "), "{out}");
             "{out}"
         );
         assert!(!out.contains("centre temp"), "{out}");
+    }
+
+    /// A live carcass temperature is told next to the surfaces; LMU's 0 K in the garage isn't one
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_tells_live_carcass_temperatures() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        for (carcass, told) in [
+            (
+                "CASE WHEN wheel = 1 THEN -273.15 ELSE 100 + wheel END",
+                "(optimal 85) | carcass C FL 100 FR - RL 102 RR 103 | pressure kPa",
+            ),
+            ("-273.15", "(optimal 85) | pressure kPa"),
+        ] {
+            let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE telemetry_wheel SET tire_carcass_temperature = {carcass};"
+            ))
+            .unwrap();
+            drop(conn);
+            let engineer = reopen(&dir);
+            let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+            assert!(line_starting(&out, "TYRES ").contains(told), "{out}");
+        }
     }
 
     /// The snapshot's line starting with `prefix`

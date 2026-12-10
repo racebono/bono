@@ -56,7 +56,7 @@ pit, refuelled, contact, green, track_limit_steps, fuel_used_l, energy_used_pct,
 gap_behind_end_s, wetness_avg_pct, rain_avg_pct, front_compound, rear_compound): 1 row a car and \
 lap; green marks a clean, representative lap
 - lap_wheel_stats(vehicle_id, lap, wheel, wheel_name, life_start_pct, life_end_pct, \
-surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, optimal_c, \
+surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, carcass_avg_c, optimal_c, \
 pressure_avg_kpa, brake_avg_c, brake_peak_c, grip_force_avg_n)
 - lap_sector_stats(vehicle_id, lap, sector, time_s)
 - corner_passes(vehicle_id, lap, turn_index, turn_name, entry_s, apex_to_end_s, straight_s, \

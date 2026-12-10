@@ -272,7 +272,9 @@ fn follow_last_lap(
     Ok((Some(lap), tyres, corner))
 }
 
-/// The tyres and brakes over lap `lap`: none where the readings aren't live, as in iRacing
+/// The tyres and brakes over lap `lap`: none where the readings aren't live, as in iRacing. A tyre
+/// is as hot as the hotter of its surface and its carcass, where the simulator gives both: LMU's
+/// surfaces cool on the straights while the carcass stays hot.
 fn live_tyres(
     conn: &Connection,
     vehicle: i64,
@@ -280,7 +282,8 @@ fn live_tyres(
 ) -> rusqlite::Result<Option<LiveTyrePulse>> {
     let wheels = rows(
         conn,
-        "SELECT l.wheel, l.surface_avg_c - l.optimal_c AS tyre_over, \
+        "SELECT l.wheel, CASE WHEN l.carcass_avg_c > l.surface_avg_c THEN l.carcass_avg_c \
+         ELSE l.surface_avg_c END - l.optimal_c AS tyre_over, \
          l.brake_avg_c - n.brake_optimal_c AS brake_over, \
          l.life_start_pct - l.life_end_pct AS wear, \
          (SELECT AVG(b.life_start_pct - b.life_end_pct) FROM lap_wheel_stats b \
@@ -546,6 +549,14 @@ mod tests {
             (tyres.wear_pct, tyres.stint_wear_pct),
             (Some(3.0), Some(1.0))
         );
+
+        // A hot carcass under cooler surfaces counts, and a cooler one doesn't hide the surface
+        for (carcass, over) in [(110.0, 25.0), (80.0, 20.0)] {
+            conn.execute("UPDATE lap_wheel_stats SET carcass_avg_c = ?", [carcass])
+                .unwrap();
+            let tyres = sample(&conn, &mut PulseWatch::default()).live_tyres;
+            assert_eq!(tyres.unwrap().hot_tyre.unwrap().over_c, over);
+        }
 
         let corner = s.worst_repeated_corner.unwrap();
         assert_eq!((corner.turn, corner.name.as_str()), (2, "turn 2"));
