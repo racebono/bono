@@ -124,6 +124,39 @@ pub async fn analyst_enabled(account: &Account, client: &reqwest::Client) -> any
     }
 }
 
+/// How the account has Bono Cloud, for the engineer's unasked commentary
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentaryAccess {
+    /// Subscribed: it may run whenever they drive
+    Subscriber,
+    /// On the trial: only once they use Bono Cloud themselves, so it never starts the trial
+    Trial,
+    None,
+}
+
+/// What `account` has for the engineer's commentary, as the website says. Like [`authorized`], a
+/// `403` or `404` is a final no.
+pub async fn commentary_access(
+    account: &Account,
+    client: &reqwest::Client,
+) -> anyhow::Result<CommentaryAccess> {
+    match entitlement(Some(account), client).await {
+        Ok(entitlement) => Ok(match entitlement.status.as_str() {
+            "active" | "grace" => CommentaryAccess::Subscriber,
+            "trial" => CommentaryAccess::Trial,
+            _ => CommentaryAccess::None,
+        }),
+        Err(e)
+            if e.downcast_ref::<claude::ApiError>().is_some_and(|e| {
+                matches!(e.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+            }) =>
+        {
+            Ok(CommentaryAccess::None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// What an account may still use of Bono Cloud, as the website says (`/v1/entitlement`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,6 +270,11 @@ pub(crate) fn count_turn() {
 /// `request_id` (see [`Lease::post`]).
 pub(crate) fn attempts() -> claude::Attempts {
     claude::Attempts::new(MAX_RETRIES, true)
+}
+
+/// The tries of a request that isn't worth asking again (see [`attempts`])
+pub(crate) fn single_attempt() -> claude::Attempts {
+    claude::Attempts::new(0, true)
 }
 
 /// Sends the request `send` makes with the account's token, and once more with a new one if the
@@ -597,6 +635,27 @@ impl Lease {
         body: &T,
         attempts: &mut claude::Attempts,
     ) -> anyhow::Result<reqwest::Response> {
+        self.post_as(self, path, body, attempts).await
+    }
+
+    /// [`Self::post`], for a request that isn't the pilot's: it doesn't keep the website warm
+    pub(crate) async fn post_background<T: Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        attempts: &mut claude::Attempts,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.post_as(&BackgroundBearer(self), path, body, attempts)
+            .await
+    }
+
+    async fn post_as<T: Serialize>(
+        &self,
+        bearer: &dyn claude::BearerSource,
+        path: &str,
+        body: &T,
+        attempts: &mut claude::Attempts,
+    ) -> anyhow::Result<reqwest::Response> {
         #[derive(Serialize)]
         struct Leased<'a, T> {
             #[serde(flatten)]
@@ -610,7 +669,7 @@ impl Lease {
         let url = format!("{}{path}", keeper.base_url);
         let (resp, mut timing) = claude::send(
             attempts,
-            Some(self as &dyn claude::BearerSource),
+            Some(bearer),
             Some(self as &dyn claude::LeaseSource),
             |bearer, session_id, request_id| {
                 let request = keeper.client.post(&url).timeout(STREAM_TIMEOUT).json(&Leased {
@@ -775,6 +834,15 @@ impl Lease {
 impl claude::BearerSource for Lease {
     fn token<'a>(&'a self, rejected: Option<&'a str>) -> BoxFuture<'a, anyhow::Result<String>> {
         Box::pin(self.bearer_token(rejected))
+    }
+}
+
+/// The lease's token for requests that aren't the pilot's (see [`Lease::background_token`])
+struct BackgroundBearer<'a>(&'a Lease);
+
+impl claude::BearerSource for BackgroundBearer<'_> {
+    fn token<'a>(&'a self, rejected: Option<&'a str>) -> BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(self.0.background_token(rejected))
     }
 }
 
@@ -1834,6 +1902,56 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn post_background_attaches_lease_without_updating_last_request() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let (url, requests) = mock(vec![lease_body("only"), ok(), ok()]).await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.set_game(game("track|race|1"));
+        let body = json!({"question": "Moment"});
+        lease
+            .post_background("/v1/answer", &body, &mut single_attempt())
+            .await
+            .unwrap();
+        assert!(lease.state().last_request.is_none());
+        lease
+            .post("/v1/answer", &body, &mut single_attempt())
+            .await
+            .unwrap();
+        assert!(lease.state().last_request.is_some());
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (head, body) in &requests[1..] {
+            assert!(head.starts_with("post /api/cloud/v1/answer "), "{head}");
+            assert!(head.contains("authorization: bearer access-1"));
+            assert_eq!(body["session_id"], "only");
+            assert_eq!(body["question"], "Moment");
+        }
+    }
+
+    #[tokio::test]
+    async fn entitlement_commentary_access_classifies_active_grace_trial_and_none() {
+        for (status, access) in [
+            ("active", CommentaryAccess::Subscriber),
+            ("grace", CommentaryAccess::Subscriber),
+            ("trial", CommentaryAccess::Trial),
+            ("none", CommentaryAccess::None),
+            ("something_new", CommentaryAccess::None),
+        ] {
+            let (url, _) = mock(vec![(200, json!({"status": status}).to_string())]).await;
+            let account = signed_in(url, "access-1");
+            let found = commentary_access(&account, &reqwest::Client::new()).await;
+            assert_eq!(found.unwrap(), access, "{status}");
+        }
+        for (status, code) in [(403, "no_access"), (404, "not_found")] {
+            let (url, _) = mock(vec![cloud_error(status, code)]).await;
+            let account = signed_in(url, "access-1");
+            let found = commentary_access(&account, &reqwest::Client::new()).await;
+            assert_eq!(found.unwrap(), CommentaryAccess::None);
+        }
     }
 
     #[tokio::test]

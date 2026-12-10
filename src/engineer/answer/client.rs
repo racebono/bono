@@ -15,12 +15,13 @@ use crate::{
     provider::{
         Steer, StopReason, Tools, Usage,
         bono_cloud::{self, Lease},
-        claude::{ServerEvent, ServerEvents},
+        claude::{ApiError, ServerEvent, ServerEvents},
     },
 };
 use anyhow::{Context, bail};
 use bono_i18n::t;
 use futures::future::join_all;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Where the answer path is, under Bono Cloud's API
@@ -76,6 +77,37 @@ pub enum AnswerMode {
     Pilot,
     /// Requests the pilot scheduled earlier have fired
     Scheduled,
+    /// The engineer's own remark about a moment, unasked: one short reply from Easy, or none
+    Motivation,
+}
+
+/// Why there's no remark about a moment (see [`AnswerClient::send_motivation`])
+#[derive(Debug)]
+pub enum MotivationError {
+    /// What's left of the account's allowance isn't for unasked remarks
+    AllowanceExhausted,
+    /// The website doesn't know these turns
+    UnsupportedMode,
+    /// The account may not use Bono Cloud
+    Forbidden,
+    /// Passing trouble
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for MotivationError {
+    fn from(error: anyhow::Error) -> Self {
+        let Some(api) = error.downcast_ref::<ApiError>() else {
+            return Self::Other(error);
+        };
+        match (api.status, api.code.as_deref()) {
+            (_, Some("allowance_exhausted" | "daily_allowance_exhausted")) => {
+                Self::AllowanceExhausted
+            }
+            (StatusCode::BAD_REQUEST, _) => Self::UnsupportedMode,
+            (StatusCode::FORBIDDEN, _) => Self::Forbidden,
+            _ => Self::Other(error),
+        }
+    }
 }
 
 /// The language the reply is in
@@ -165,6 +197,42 @@ impl AnswerClient {
         reply
     }
 
+    /// What Easy says about a moment nobody asked about, `request.question` telling it: one
+    /// response, never asked for again, its prompt and tools those of the pilot's turns (so the
+    /// website finds them already read). `request.mode` is set here. Doesn't keep the website
+    /// warm.
+    pub async fn send_motivation(&self, request: AnswerRequest) -> Result<String, MotivationError> {
+        let body = Body {
+            turn_id: &request.turn_id,
+            mode: AnswerMode::Motivation,
+            reply_language: &request.reply_language,
+            situation: &Situation::new(&request.situation),
+            transcript: &request.transcript,
+            question: &request.question,
+            snapshot: Some(&request.snapshot),
+            prompts: Prompts {
+                orchestrator: None,
+                easy: &self.prompts.easy,
+                hard: &self.prompts.hard,
+            },
+            tools: ToolDefs {
+                easy: &self.tools.easy,
+                hard: &self.tools.hard,
+            },
+            turn_state: None,
+            tool_results: None,
+            steer: None,
+            last_round: false,
+        };
+        let mut attempts = bono_cloud::single_attempt();
+        let response = (self.lease)
+            .post_background(PATH, &body, &mut attempts)
+            .await?;
+        let mut turn = Turn::default();
+        turn.read(response, &mut |_| {}).await?;
+        Ok(turn.text)
+    }
+
     async fn run_turn(
         &self,
         request: AnswerRequest,
@@ -173,14 +241,7 @@ impl AnswerClient {
         on_event: &mut (dyn FnMut(AnswerEvent<'_>) + Send),
     ) -> anyhow::Result<AnswerReply> {
         let situation = Situation::new(&request.situation);
-        let mut turn = Turn {
-            route: None,
-            text: String::new(),
-            said: 0,
-            woke: false,
-            steered: Vec::new(),
-            usage: Usage::default(),
-        };
+        let mut turn = Turn::default();
         // What goes back after the first request: the turn's state, the tool results and the
         // pilot's new questions
         let mut continuation = None::<Continuation>;
@@ -327,6 +388,7 @@ fn easy_cant_schedule(input: &serde_json::Value) -> bool {
 }
 
 /// What a turn has said so far
+#[derive(Default)]
 struct Turn {
     /// The engineer answering, as the last `meta` said
     route: Option<Route>,
@@ -912,6 +974,67 @@ mod tests {
         // Any other end says nothing more
         assert_eq!(decline(StopReason::EndTurn, "it"), None);
         assert_eq!(decline(StopReason::Refusal, "it"), None);
+    }
+
+    /// The engineer's own remarks share what the website keeps of Easy's prompt with the pilot's
+    /// turns: the prompt and tools sent are the same, to the byte
+    #[tokio::test]
+    async fn motivation_sends_same_easy_prompt_and_tools_as_pilot_with_null_turn_state_and_no_orchestrator()
+     {
+        let answer = || sse(&[meta("easy", false, None), text("Good lap, "), text("keep it up."), done()]);
+        let (url, requests) = mock_headers(vec![answer(), answer()], "").await;
+        let (client, _) = client(url);
+        let recorder = Recorder::default();
+        let tools = tools(&recorder, &recorder, &recorder);
+        run(&client, &tools, None).await.0.unwrap();
+        let said = client
+            .send_motivation(AnswerRequest {
+                question: "Moment: personal best".into(),
+                ..request()
+            })
+            .await
+            .unwrap();
+        assert_eq!(said, "Good lap, keep it up.");
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let (pilot, motivation) = (&requests[0].1, &requests[1].1);
+        assert_eq!(motivation["mode"], "motivation");
+        assert_eq!(motivation["question"], "Moment: personal best");
+        assert!(motivation["prompts"].get("orchestrator").is_none());
+        assert_eq!(motivation["turn_state"], Value::Null);
+        assert!(motivation.as_object().unwrap().contains_key("turn_state"));
+        assert_eq!(motivation["last_round"], false);
+        assert!(motivation["snapshot"].as_str().unwrap().contains("QUICK"));
+        assert_eq!(motivation["prompts"]["easy"], pilot["prompts"]["easy"]);
+        assert_eq!(motivation["prompts"]["hard"], pilot["prompts"]["hard"]);
+        assert_eq!(motivation["tools"].to_string(), pilot["tools"].to_string());
+    }
+
+    #[tokio::test]
+    async fn motivation_maps_429_400_403_to_structured_errors_without_retrying() {
+        let answer = async |status, code| {
+            // Anything after the first would answer: it's never asked
+            let fine = sse(&[meta("easy", false, None), text("Hello"), done()]);
+            let (url, requests) = mock_headers(vec![cloud_error(status, code), fine], "").await;
+            let (client, _) = client(url);
+            let error = client.send_motivation(request()).await.unwrap_err();
+            assert_eq!(requests.lock().unwrap().len(), 1, "{status} {code}");
+            error
+        };
+        for code in ["allowance_exhausted", "daily_allowance_exhausted"] {
+            let error = answer(429, code).await;
+            assert!(matches!(error, MotivationError::AllowanceExhausted), "{error:?}");
+        }
+        let error = answer(403, "no_access").await;
+        assert!(matches!(error, MotivationError::Forbidden), "{error:?}");
+        let error = answer(400, "invalid_request").await;
+        assert!(matches!(error, MotivationError::UnsupportedMode), "{error:?}");
+        // Passing trouble
+        for (status, code) in [(429, "rate_limited"), (500, "internal"), (529, "overloaded")] {
+            let error = answer(status, code).await;
+            assert!(matches!(error, MotivationError::Other(_)), "{error:?}");
+        }
     }
 
     /// A `done` without `limit` (or `null`, or one added later) ends as its `stop_reason` says
