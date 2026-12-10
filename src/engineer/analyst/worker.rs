@@ -8,7 +8,7 @@
 //! the [`BriefStore`] directly, never through the task, so a reader never waits on a wake.
 
 use super::{
-    autopit::{self, Prepared, SeenStore},
+    autopit::{self, Damage, Prepared, SeenStore},
     brief::{
         AnalystOutput, BriefCheckState, BriefSnapshot, BriefStore, InvalidateTag, PitFuelMode,
         PitSetup, Posture,
@@ -677,7 +677,7 @@ impl Worker {
             return;
         };
         let (deps, seen, to_self) = (self.deps.clone(), self.seen.clone(), self.to_self.clone());
-        let pit_stops = race.our_pit_stops;
+        let (pit_stops, damage) = (race.our_pit_stops, Damage::of(race));
         let racing = matches!(race.phase.as_deref(), Some("green" | "full_course_yellow"));
         let new_tyres_left = self.deps.scorer.new_tyres_left();
         tokio::spawn(async move {
@@ -696,6 +696,7 @@ impl Worker {
                 &tool,
                 &seen,
                 pit_stops,
+                damage,
                 racing,
                 setup.clone(),
                 fuel_only,
@@ -2566,6 +2567,42 @@ mod tests {
             .unwrap()
             .map(|c| c.tyres[c.fitted.unwrap()].compound.clone());
         assert_eq!(fitted, ["Wet", "Wet", "Wet", "Wet"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_after_a_flat_replaces_the_tyres_the_game_staged() {
+        let wets = PitSetup {
+            tyres: Some("Wet".into()),
+            ..autopit::tests::setup(PitFuelMode::ToFinish)
+        };
+        let (fakes, game) = with_game(
+            vec![
+                final_reply("Stay out."),
+                prepared("Box for the flat.", Some("Box this lap for wets."), wets),
+            ],
+            100.0,
+            autopit::tests::to_finish(60.0, 8.0),
+        );
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(auto(race(1, 100.0)));
+        settle().await;
+        // The menu is looked at as the lap ends
+        worker.push_state(auto(race(2, 200.0)));
+        settle().await;
+        // A flat: the game stages that corner's tyre itself
+        game.menu.lock().unwrap().corners.as_mut().unwrap()[2].fitted = Some(0);
+        worker.push_state(auto(GateInput {
+            tire_flat_or_detached: true,
+            ..race(2, 230.0)
+        }));
+        settle().await;
+        assert_eq!(
+            next_call(&mut calls).unwrap().candidate.text,
+            "Box this lap for wets. Pit menu is set."
+        );
+        let menu = game.menu.lock().unwrap().clone();
+        assert_eq!(menu.corners.unwrap().map(|c| c.fitted), [Some(1); 4]);
+        assert_eq!(game.energy(), 60.0);
     }
 
     #[tokio::test(start_paused = true)]
