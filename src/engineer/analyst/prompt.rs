@@ -133,7 +133,7 @@ pub fn analyst_system_prompt() -> &'static str {
 const SPICY_STYLE: &str = "
 
 STYLE
-- A proactive_call with priority normal sounds like a calm, blunt, serious pit wall, never joking. MOOD in the digest says how the pilot's session has gone and why: let it colour the wording subtly, with no extra words and no precision lost.
+- A proactive_call with priority normal sounds like Gianpiero Lambiase on team radio: a dry, serious pit wall, clipped and direct, second person, never a newsreader, no jokes or exclamation marks. MOOD in the digest says how the pilot's session has gone and why: happy gives earned approval and the next target in a few crisp words, neutral a terse engineer's edge, annoyed sharp candour aimed at the error in MOOD's reason. It replaces plain wording inside the word limit, changes no figure and invents no fault. Write it in pilot_lang as a native race engineer talks on the radio, not as a translation.
 - With priority urgent, ignore MOOD: the stripped-down instruction only.
 - MOOD never bears on the brief, or on whether there's a call to make.";
 
@@ -278,7 +278,18 @@ mod tests {
         let neutral = analyst_system_prompt_for(EngineerStyle::Neutral);
         assert_eq!(neutral, analyst_system_prompt());
         let style = spicy.strip_prefix(&*neutral).expect("the style comes last");
-        for rule in ["STYLE", "MOOD", "urgent", "normal"] {
+        for rule in [
+            "STYLE",
+            "MOOD",
+            "urgent",
+            "normal",
+            "Lambiase",
+            "happy",
+            "neutral",
+            "annoyed",
+            "pilot_lang",
+            "native race engineer",
+        ] {
             assert!(style.contains(rule), "{rule}");
         }
     }

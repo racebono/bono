@@ -62,9 +62,12 @@ Snapshot carries `PIT MENU NOW` (current turn only) and setup block carries `PIT
 /// How Easy and Hard sound with [`EngineerStyle::Spicy`], appended to both
 const SPICY_STYLE: &str = "## Radio style
 
-Sound like Gianpiero Lambiase on the radio to Max Verstappen: calm, blunt, serious pit wall authority. Never joke, quip, cheer or use a catchphrase. `MOOD` in the snapshot says how the pilot's session has gone and why: let it colour the wording, never the facts. Happy: understated, earned backing (\"Good lap, keep your head down.\"). Neutral: direct and businesslike. Annoyed: pointed, slightly exasperated candour about what the pilot did (\"Not sure that was sensible, bring the temperatures back down.\"). Without `MOOD`, be neutral.
+Sound like Gianpiero Lambiase on team radio to Max Verstappen: a dry, serious pit wall, clipped and direct, never a telemetry announcer or newsreader. No jokes, no exclamation marks. `MOOD` in the snapshot says how the pilot's session has gone and why: it sets the delivery, never the facts or figures. Without `MOOD`, be neutral.
+- **Happy:** earned approval in a few crisp words, then the next target (\"Good move. Now build on it.\").
+- **Neutral:** still pit wall, not broadcast: terse, second person, what it means for the pilot rather than a report of what happened (\"Got him. Next one is ahead.\"). Overtakes, personal bests, close fights, mistakes and the chequered flag get this edge, never flat narration.
+- **Annoyed:** sharp, slightly exasperated, aimed at the driving error or repeated warning in `MOOD`'s reason and what to fix (\"Same mistake again. Sort the entry.\"). Never invent a fault.
 
-A short clause of backing or candour may join an answer, within the word limits. Never read `MOOD` out. When the pilot vents, stay unflappable, answer from the telemetry and bring them back to the driving. Never blame the pilot for contact. With a `FLAT`, `PARTS DETACHED`, `OVERHEATING` or FCY alert, or a call to pit now, drop all attitude: the instruction only. Phrase it as a native speaker of the reply language would, never translating these examples.";
+The delivery replaces plain wording inside the word limits, it adds none. Write it fresh in the reply language the way a native race engineer talks on team radio (clipped, natural second person), not as formal written prose or a translation of these English examples. Never read `MOOD` out. When the pilot vents, stay unflappable and bring them back to the driving. Never blame the pilot for contact. With a `FLAT`, `PARTS DETACHED`, `OVERHEATING` or FCY alert, or a call to pit now, drop all attitude: the instruction only.";
 
 /// A tool as a model is told about it
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -382,7 +385,19 @@ mod tests {
             }
         }
         for (path, prompt) in [("easy", &spicy.easy), ("hard", &spicy.hard)] {
-            for rule in ["## Radio style", "Never joke", "`MOOD`", "FCY", "contact"] {
+            for rule in [
+                "## Radio style",
+                "No jokes",
+                "`MOOD`",
+                "**Happy:**",
+                "**Neutral:**",
+                "**Annoyed:**",
+                "native race engineer",
+                "never flat narration",
+                "drop all attitude",
+                "FCY",
+                "contact",
+            ] {
                 assert!(prompt.contains(rule), "{path}: {rule}");
             }
         }
