@@ -6,6 +6,7 @@
 //! `strategy_now`, `weather_now` and telemetry alongside it.
 
 pub use crate::engineer::proactive::ProactiveCallCandidate;
+use crate::sim::pit::{CornerMap, Fit};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Write},
@@ -175,6 +176,10 @@ pub struct PitSetup {
     /// set
     #[serde(default)]
     pub tyres: Option<String>,
+    /// Per corner (`fl`, `fr`, `rl`, `rr`), the tyre to fit as PIT_MENU_AND_TYRES lists it, or
+    /// null to keep that corner's; when set it wins over `tyres`
+    #[serde(default)]
+    pub tyres_by_corner: Option<CornerMap<Fit>>,
     /// Exact repair option as listed under PIT_MENU_AND_TYRES's `repair:` line, or null to leave
     /// as set
     #[serde(default)]
@@ -741,6 +746,7 @@ mod tests {
                         fuel_leave_l: None,
                         energy_leave_pct: Some(62.5),
                         tyres: Some("Wet".into()),
+                        tyres_by_corner: None,
                         repair: repair.map(Into::into),
                         for_this_lap: true,
                     }
@@ -762,6 +768,32 @@ mod tests {
         let unknown =
             format!(r#"{{{brief}, "pit_setup": {{"fuel_mode": "half", "for_this_lap": false}}}}"#);
         assert!(serde_json::from_str::<AnalystOutput>(&unknown).is_err());
+    }
+
+    #[test]
+    fn pit_setup_reads_bono_webs_tyres_by_corner() {
+        let json = r#"{"fuel_mode": "keep", "fuel_leave_l": null, "energy_leave_pct": null,
+            "tyres": null, "tyres_by_corner": {"fl": {"compound": "Medium", "used": false,
+            "tread_pct": null}, "fr": null, "rl": null, "rr": null}, "repair": null,
+            "for_this_lap": true}"#;
+        let setup: PitSetup = serde_json::from_str(json).unwrap();
+        let corners = setup.tyres_by_corner.unwrap();
+        assert_eq!(
+            corners.fl,
+            Some(Fit {
+                compound: "Medium".into(),
+                used: false,
+                tread_pct: None,
+            })
+        );
+        assert_eq!((corners.fr, corners.rl, corners.rr), (None, None, None));
+        let none = json.replace(
+            r#"{"fl": {"compound": "Medium", "used": false,
+            "tread_pct": null}, "fr": null, "rl": null, "rr": null}"#,
+            "null",
+        );
+        let setup: PitSetup = serde_json::from_str(&none).unwrap();
+        assert_eq!(setup.tyres_by_corner, None);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! newest live state, and an analyst's query is answered before the next batch.
 
 use super::{
-    Compound, Move, RivalPit, WakeEvent,
+    Compound, Move, RivalPit, TyreFit, TyreInventory, WakeEvent,
     calibration::{
         CalibrationSnapshot, FitContext, FittedCalibration, LapDigest, LapPool, LapRow,
         PitStopRecord,
@@ -52,8 +52,6 @@ const SETTLE_RACES: usize = 512;
 /// batch under way (under 0.5 s), the races up to [`PUBLISH_RACES`] after a re-root (about 2 s)
 /// and the query itself (about 1 s)
 const QUERY_TIMEOUT: Duration = Duration::from_secs(13);
-/// The tyres a new set takes: with fewer new dry tyres left, only wets can be fitted
-const SET: u32 = 4;
 /// Rivals' laps refit the calibration at most this often: every car's lap would refit it a few
 /// times a second in a full field. Our own laps, any stop, a new session, new compounds and our
 /// damage refit it at once. A choice: the pace of the field moves little within a few seconds
@@ -69,8 +67,8 @@ pub struct LiveState {
     pub fit: FitContext,
     /// The compounds our class runs in the standings now, for when the pit menu can't be read
     pub standings_compounds: Vec<Compound>,
-    /// Our most-worn tyre's tread left (%), for the calibration's tyre life
-    pub our_wear_left_pct: Option<f64>,
+    /// Each of our tyres' tread left (%), FL FR RL RR, for the calibration's tyre life
+    pub our_wear_left_pct: [Option<f64>; 4],
     /// The weather now, with the forecast and model the search's races run on
     pub weather: Option<WeatherNow>,
     /// The search's root in a race: every car of our class at the end of its lap in progress.
@@ -103,11 +101,11 @@ pub enum WorkerMsg {
     /// The pit menu didn't take a stop the analyst called: it's read again for the compounds we
     /// can fit, and the search re-rooted
     PitMenuChanged,
-    /// An analyst's query, answered on `reply` against the current search; dropped unanswered
-    /// when there's no race search
+    /// An analyst's query, answered on `reply` against the current search (or with the rule its
+    /// stop breaks); dropped unanswered when there's no race search
     CustomPlan {
         plan: CustomPlan,
-        reply: oneshot::Sender<CustomPlanResult>,
+        reply: oneshot::Sender<Result<CustomPlanResult, String>>,
     },
     Shutdown,
 }
@@ -170,9 +168,12 @@ impl Handle {
     }
 
     /// Scores `plan` against the current race search, waiting up to [`QUERY_TIMEOUT`] without
-    /// holding a thread. `None` without a race search, when the worker has stopped, or when the
-    /// answer takes longer
-    pub async fn score_custom_plan(&self, plan: CustomPlan) -> Option<CustomPlanResult> {
+    /// holding a thread, or says which rule of our tyres left its stop breaks. `None` without a
+    /// race search, when the worker has stopped, or when the answer takes longer
+    pub async fn score_custom_plan(
+        &self,
+        plan: CustomPlan,
+    ) -> Option<Result<CustomPlanResult, String>> {
         let (reply, answer) = oneshot::channel();
         self.send.send(WorkerMsg::CustomPlan { plan, reply }).ok()?;
         tokio::time::timeout(QUERY_TIMEOUT, answer).await.ok()?.ok()
@@ -211,7 +212,10 @@ struct Inbox {
     /// Our stop finished, or the pit menu didn't take a stop, so the pit menu and the new tyres
     /// left are read again
     read_menu: bool,
-    queries: Vec<(CustomPlan, oneshot::Sender<CustomPlanResult>)>,
+    queries: Vec<(
+        CustomPlan,
+        oneshot::Sender<Result<CustomPlanResult, String>>,
+    )>,
     shutdown: bool,
 }
 
@@ -241,9 +245,9 @@ struct Worker {
     /// read
     lap_compounds: Vec<(String, Compound)>,
     live: Option<LiveState>,
-    /// The matched sets the pit menu offers, read at the session's start and after our stops;
-    /// `None` when it couldn't be read
-    menu_compounds: Option<Vec<Compound>>,
+    /// The pit menu, read at the session's start and after our stops; `None` when it couldn't be
+    /// read
+    menu: Option<PitMenu>,
     /// The new dry tyres left of the weekend's allocation (see [`Worker::read_new_tyres`]);
     /// `None` when unknown or unlimited
     new_tyres_left: Option<u32>,
@@ -279,7 +283,7 @@ impl Worker {
             pool: LapPool::new(),
             lap_compounds: Vec::new(),
             live: None,
-            menu_compounds: None,
+            menu: None,
             new_tyres_left: None,
             our_laps: None,
             fitted: None,
@@ -429,7 +433,7 @@ impl Worker {
             return;
         }
         if started || inbox.read_menu {
-            self.menu_compounds = self.read_menu();
+            self.menu = self.read_menu();
         }
         self.read_new_tyres(started, &inbox);
         let compounds = self.mountable();
@@ -462,11 +466,10 @@ impl Worker {
         self.refine();
     }
 
-    /// The matched sets the pit menu offers, read on this thread. `None` without a pit service,
-    /// when the read fails or the menu has no tyres
-    fn read_menu(&self) -> Option<Vec<Compound>> {
+    /// The pit menu, read on this thread. `None` without a pit service or when the read fails
+    fn read_menu(&self) -> Option<PitMenu> {
         match self.pit.as_ref()?.read() {
-            Ok(menu) => menu_compounds(&menu),
+            Ok(menu) => Some(menu),
             Err(e) => {
                 log::debug!(
                     "The strategy engine couldn't read the pit menu, so it takes the compounds \
@@ -484,8 +487,8 @@ impl Worker {
     /// there, and no laps go by). Never on every live state: each read is a request LMU takes a
     /// third of a second over
     fn read_new_tyres(&mut self, started: bool, inbox: &Inbox) {
-        let us = (self.live.as_ref())
-            .and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
+        let us =
+            (self.live.as_ref()).and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
         let in_garage = us.is_some_and(|car| car.in_garage);
         let laps = us.map(|car| car.laps_completed);
         let lap_changed = self.our_laps.is_some() && laps != self.our_laps;
@@ -509,20 +512,11 @@ impl Worker {
         };
     }
 
-    /// The compounds we can fit: the pit menu's, else those in the standings and on our class's
-    /// laps; only wets when too few new dry tyres are left for a set
+    /// The compounds we can fit: the pit menu's matched sets, else those in the standings and on
+    /// our class's laps. The inventory ([`Self::inventory`]) says which stops may fit them
     fn mountable(&self) -> Vec<Compound> {
-        let mut found = self.offered();
-        if self.new_tyres_left.is_some_and(|left| left < SET) {
-            found.retain(|compound| compound.wet);
-        }
-        found
-    }
-
-    /// The compounds the pit menu offers, else those in the standings and on our class's laps
-    fn offered(&self) -> Vec<Compound> {
-        if let Some(menu) = &self.menu_compounds {
-            return menu.clone();
+        if let Some(menu) = self.menu.as_ref().and_then(menu_compounds) {
+            return menu;
         }
         let Some(live) = &self.live else {
             return Vec::new();
@@ -537,6 +531,36 @@ impl Worker {
             }
         }
         found
+    }
+
+    /// Our tyres left as the pit menu lists them: per corner, every used tyre whose tread it
+    /// gives, and the new dry tyres left. Without a menu that lists the tyres, no per-corner
+    /// stops
+    fn inventory(&self) -> TyreInventory {
+        let mut inventory = TyreInventory {
+            new_dry_left: self.new_tyres_left,
+            ..TyreInventory::default()
+        };
+        let Some(menu) = &self.menu else {
+            return inventory;
+        };
+        let Some(corners) = &menu.corners else {
+            return inventory;
+        };
+        inventory.per_corner = true;
+        inventory.one_compound = menu.iracing_tyres;
+        for (c, corner) in corners.iter().enumerate() {
+            for tyre in corner.tyres.iter().filter(|tyre| tyre.used) {
+                let Some(tread) = tyre.tread_pct.filter(|tread| tread.is_finite()) else {
+                    continue;
+                };
+                inventory.used[c].push(TyreFit {
+                    compound: Compound::from_name(&tyre.compound),
+                    used_tread_pct: Some(tread),
+                });
+            }
+        }
+        inventory
     }
 
     /// Fits the pool for the live session, able to fit `compounds`. They're kept first, so a fit
@@ -561,8 +585,7 @@ impl Worker {
         };
         let wetness = (live.weather.as_ref())
             .map_or(0.0, |weather| weather.state.wetness(&weather.model.water));
-        let wear_left = live.our_wear_left_pct.unwrap_or(f64::NAN);
-        let mut snapshot = fitted.snapshot(wetness, wear_left);
+        let mut snapshot = fitted.snapshot(wetness, live.our_wear_left_pct);
         snapshot.new_tyres_left = self.new_tyres_left;
         *lock(&self.published.calibration) = Some(snapshot);
     }
@@ -621,9 +644,18 @@ impl Worker {
         // the burn the races draw ours around, so the moves are generated on the same
         let wetness = weather.state.wetness(&weather.model.water);
         let mut root = root.clone();
+        root.inventory = self.inventory();
+        let fitted_used = root.our_fitted_used_pct;
         for car in root.cars.iter_mut().filter(|car| car.is_us) {
+            // A used tyre fitted at our last stop started the stint with the laps its tread is
+            // worth, which only the fit knows
+            for (c, tyre) in car.tyres.iter_mut().enumerate() {
+                if let Some(tread) = fitted_used[c] {
+                    tyre.laps += fitted.used_tyre_laps(&tyre.compound, tread, c);
+                }
+            }
             car.damage_residual_s = fitted.damage_residual_s;
-            let burn = fitted.our_mean_use_per_lap(&car.compound, wetness);
+            let burn = fitted.our_mean_use_per_lap(car.compound(), wetness);
             if burn.is_finite() && burn > 0.0 {
                 car.burn_per_lap = burn;
             }
@@ -658,7 +690,11 @@ impl Worker {
 
     /// Answers a query on the search, once it has the races a first snapshot has; no answer
     /// without a search
-    fn answer(&mut self, plan: &CustomPlan, reply: oneshot::Sender<CustomPlanResult>) {
+    fn answer(
+        &mut self,
+        plan: &CustomPlan,
+        reply: oneshot::Sender<Result<CustomPlanResult, String>>,
+    ) {
         let Some(search) = &mut self.search else {
             return;
         };
@@ -822,8 +858,8 @@ mod tests {
     use crate::{
         engineer::{
             strategy::{
-                calibration::{CarNow, SessionId},
                 LeadDelta,
+                calibration::{CarNow, SessionId},
                 search::{Expected, PlanSummary, RivalStopSummary},
                 simulator::{
                     CarSimState, RaceLength, fuel_for_laps,
@@ -917,7 +953,7 @@ mod tests {
                 live_damage: None,
             },
             standings_compounds: vec![medium(), wet()],
-            our_wear_left_pct: Some(80.0),
+            our_wear_left_pct: [Some(80.0); 4],
             weather: Some(WeatherNow {
                 state: dry(),
                 forecast: dry_forecast(),
@@ -1114,10 +1150,14 @@ mod tests {
             })
         });
         assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
-        // Fewer moves: none boxes for Mediums
+        // Fewer moves: none boxes for new Mediums (a used one may still go on)
         assert!(after.moves_evaluated < before.moves_evaluated);
-        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
-        assert!(!after.plans.iter().any(|plan| mediums(&plan.r#move)));
+        let new_mediums = |m: &Move| {
+            matches!(m, Move::BoxNow(s) if s.tyres.iter().flatten().any(|t| {
+                same_name(&t.compound, &medium()) && t.used_tread_pct.is_none()
+            }))
+        };
+        assert!(!after.plans.iter().any(|plan| new_mediums(&plan.r#move)));
     }
 
     /// New Mediums and Wets at every corner, with the new tyres left the test sets; records
@@ -1161,12 +1201,17 @@ mod tests {
             strategy_at(&handle, at_s, 16)
         };
         let reads = || lock(&pit.reads).clone();
-        let mediums = |m: &Move| matches!(m, Move::BoxNow(s) if same_name(&s.compound, &medium()));
+        let new_dry = |m: &Move| match m {
+            Move::BoxNow(s) => (s.tyres.iter().flatten())
+                .filter(|t| !t.compound.wet && t.used_tread_pct.is_none())
+                .count(),
+            _ => 0,
+        };
 
-        // The session's start reads them: 2 left, so no stop for new Mediums
+        // The session's start reads them: 2 left, so no stop fits more new dry tyres
         send_live(&handle, state(1.0, false, 0), Vec::new());
         let two_left = strategy_at(&handle, 1.0, 16);
-        assert!(!two_left.plans.iter().any(|plan| mediums(&plan.r#move)));
+        assert!(two_left.plans.iter().all(|plan| new_dry(&plan.r#move) <= 2));
         assert_eq!(handle.calibration().unwrap().new_tyres_left, Some(2));
         assert_eq!(reads(), [false]);
         // A live state alone, or a wake-up on track, on the same lap doesn't
@@ -1221,22 +1266,61 @@ mod tests {
     }
 
     #[test]
-    fn too_few_new_tyres_for_a_set_leave_only_wets_to_fit() {
+    fn the_root_carries_the_menus_inventory() {
         let mut worker = Worker::new(None, config(16), Arc::default());
         worker.live = Some(live("race", 1.0, false));
-        let hard = Compound::from_name("Hard");
-        worker.menu_compounds = Some(vec![medium(), hard.clone(), wet()]);
+        worker.menu = Some(crate::sim::pit::tests::menu());
         worker.new_tyres_left = Some(2);
-        assert_eq!(worker.mountable(), [wet()]);
-        // Unknown or unlimited, or a set's worth left: the menu's, as without a count
-        for left in [None, Some(4), Some(8)] {
-            worker.new_tyres_left = left;
-            assert_eq!(worker.mountable(), [medium(), hard.clone(), wet()]);
-        }
-        // Without the menu, the standings' wets
-        worker.menu_compounds = None;
-        worker.new_tyres_left = Some(0);
-        assert_eq!(worker.mountable(), [wet()]);
+        // No longer filtered by the tyres left: the inventory says which stops fit them
+        assert_eq!(worker.mountable(), [medium(), wet()]);
+        let inventory = worker.inventory();
+        assert_eq!(
+            (
+                inventory.new_dry_left,
+                inventory.per_corner,
+                inventory.one_compound
+            ),
+            (Some(2), true, false)
+        );
+        let used = TyreFit {
+            compound: medium(),
+            used_tread_pct: Some(99.0),
+        };
+        assert_eq!(inventory.used, std::array::from_fn(|_| vec![used.clone()]));
+        // iRacing's menu fits one compound; without a menu, no per-corner stops
+        worker.menu = Some(crate::sim::pit::tests::iracing_menu());
+        assert!(worker.inventory().one_compound);
+        worker.menu = None;
+        assert_eq!(
+            worker.inventory(),
+            TyreInventory {
+                new_dry_left: Some(2),
+                ..TyreInventory::default()
+            }
+        );
+    }
+
+    #[test]
+    fn every_listed_used_tyre_can_be_fitted() {
+        let mut worker = Worker::new(None, config(16), Arc::default());
+        worker.live = Some(live("race", 1.0, false));
+        let mut menu = crate::sim::pit::tests::menu();
+        menu.corners.as_mut().unwrap()[2].tyres.push(Tyre {
+            compound: "Medium".into(),
+            used: true,
+            tread_pct: Some(60.0),
+        });
+        worker.menu = Some(menu);
+        let inventory = worker.inventory();
+        let used = |tread| TyreFit {
+            compound: medium(),
+            used_tread_pct: Some(tread),
+        };
+        assert_eq!(inventory.used[2], [used(99.0), used(60.0)]);
+        assert_eq!(
+            inventory.allows(&[None, None, Some(used(60.0)), None]),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1375,7 +1459,7 @@ mod tests {
             service: new_set(wet()),
         };
         let res = handle.score_custom_plan(plan.clone()).await;
-        let res = res.expect("answered between batches");
+        let res = res.expect("answered between batches").unwrap();
         assert_eq!(res.plan, plan);
         assert_eq!(res.expected.races, 16);
         assert!(res.vs_leader.is_some());
@@ -1404,6 +1488,7 @@ mod tests {
                     time_s_p10: 3590.0,
                     time_s_p90: 3610.0,
                     p_dry,
+                    p_out_of_tyres: 0.0,
                 },
                 lead_over_next: None,
                 lead_over_distinct_call: lead,
@@ -1425,7 +1510,10 @@ mod tests {
         // Too few races, however clear
         assert!(!settled(&snap(SETTLE_RACES - 1, clear, 0.0), &config));
         // A close call refines on
-        assert!(!settled(&snap(SETTLE_RACES, Some(lead(1.0, 0.8)), 0.0), &config));
+        assert!(!settled(
+            &snap(SETTLE_RACES, Some(lead(1.0, 0.8)), 0.0),
+            &config
+        ));
         // No other call to make settles too
         assert!(settled(&snap(SETTLE_RACES, None, 0.0), &config));
         // Running dry near the cap could cross the ranking's gate

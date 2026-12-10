@@ -8,15 +8,21 @@
 use std::sync::Arc;
 
 use super::{
-    Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, WakeEvent,
-    calibration::{DRAWS, FittedCalibration, LapConditions, WEAR_FLOOR_PCT},
+    Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, TyreFit, WakeEvent,
+    calibration::{DRAWS, FittedCalibration, LapConditions, MEAN_DRAW, WEAR_FLOOR_PCT},
+    math::{KeyedRng, RngPurpose},
     priors::{ShippedPriors, StopModelPrior},
     simulator::{
-        DecisionHook, KeepDefault, RaceOutcome, RaceSeedBundle, RaceState, Simulator,
-        car_ahead_of_us, fuel_for_laps, laps_of, race_gap_s, same_name,
+        CarSimState, DecisionHook, KeepDefault, LapContext, RaceOutcome, RaceSeedBundle, RaceState,
+        SharedLookahead, Simulator, car_ahead_of_us, fuel_for_laps, laps_of, pays, plan_times_s,
+        race_gap_s, same_name,
     },
 };
-use crate::engineer::weather::{Fitted as WeatherFitted, Forecast};
+use crate::engineer::weather::{Fitted as WeatherFitted, Forecast, scenario::Scenario};
+
+/// The most mixed stops (neither a matched new set nor keeping the set) at the root: the
+/// closed form's best for as many corners changed, the quickest first
+pub const MAX_MIXED_PLANS: usize = 2;
 
 /// A race we run dry in counts this many places below last in class
 const DNF_PENALTY_PLACES: usize = 10;
@@ -129,8 +135,10 @@ pub struct Expected {
     pub time_s_mean: f64,
     pub time_s_p10: f64,
     pub time_s_p90: f64,
-    /// The share of races we ran dry in
+    /// The share of races we ran dry in, out of tyres included
     pub p_dry: f64,
+    /// The share of races we ran out of tyres in
+    pub p_out_of_tyres: f64,
 }
 
 /// A pilot-visible trigger a plan's lead hinges on: its lead over the next move in the races
@@ -205,6 +213,8 @@ struct RaceRow {
     /// ranking reads (s)
     time_s: f64,
     dry: bool,
+    /// We ran out of tyres (`dry` too)
+    out_of_tyres: bool,
     /// As reported: last when we ran dry
     place: f64,
     laps: u32,
@@ -279,9 +289,9 @@ impl SearchSession {
         let us = root.cars.iter().find(|car| car.is_us);
         let ref_lap_s = us.map_or(0.0, |us| {
             let lap = LapConditions {
-                compound: &us.compound,
+                compound: us.compound(),
                 wetness: root.weather.wetness(&weather_model.water),
-                tyre_age: us.tyre_age_laps.max(0.0) * cal.tyre_wear_multiplier(),
+                tyre_age: us.tyres[0].laps.max(0.0) * cal.tyre_wear_multiplier(),
                 load: us.fuel.max(0.0),
                 lapped: false,
                 track_c: root.weather.track_c,
@@ -334,43 +344,52 @@ impl SearchSession {
     ///   the next lap, a wheel is flat or off, or a compound change the rules want is still owed
     ///   with one lap to go. Alone on the final lap, or while the pit window is closed and it's
     ///   legal;
-    /// - boxing now with each matched set we can fit (or our own compound when none is known; not
-    ///   our own while a change is owed), and keeping our set (no flat, not worn out, no change
-    ///   owed) when the stop still serves the fuel or a repair; fuel to the flag when the tank
-    ///   holds it, else full, and with two stops or more to go, short fills of half a tank and to
-    ///   the forecast's next change between rain and dry; with and without a repair when we have
-    ///   bodywork damage;
+    /// - boxing now with each matched set we can fit that our inventory allows (or our own
+    ///   compound when none is known; not our own while a change is owed), and keeping our set
+    ///   (no flat, not worn out, no change owed) when the stop still serves the fuel or a repair;
+    ///   fuel to the flag when the tank holds it, else full, and with two stops or more to go,
+    ///   short fills of half a tank and to the forecast's next change between rain and dry; with
+    ///   and without a repair when we have bodywork damage;
+    /// - with a per-corner pit menu, up to [`MAX_MIXED_PLANS`] mixed stops (see
+    ///   [`Self::screen_plans`]), each with the first fuel above and a repair when the damage
+    ///   to the flag outweighs it;
     /// - `box opposite` and `mirror` the class car directly ahead within the reaction gap, then
     ///   the closest within a pit loss whose stop is requested, up to
     ///   [`MAX_CONDITIONAL_TARGETS`] in all, each with a fuel stop keeping our set (when
     ///   that's legal and wanted), a new dry set and a new wet one (our own compound when it's of
-    ///   that kind and may be fitted). Never when staying out isn't legal: either may resolve to
-    ///   it.
+    ///   that kind and may be fitted; when the inventory allows no such dry set, the best mixed
+    ///   dry stop). Never when staying out isn't legal: either may resolve to it.
     ///
-    /// Typically 5 to 20 moves; at most `6 × (compounds + 1) + 1 + 6 × targets`, 43 with four
-    /// compounds, damage, two stops or more to go and every target
+    /// Typically 5 to 20 moves; at most `6 × (compounds + 1) + 1 + MAX_MIXED_PLANS + 6 ×
+    /// targets`, 45 with four compounds, damage, two stops or more to go and every target
     pub fn generate_root_moves(&self) -> Vec<Move> {
         let root = &self.root;
         let Some(us) = root.cars.iter().find(|car| car.is_us) else {
             return Vec::new();
         };
         let laps_left = root.laps_left(us, self.ref_lap_s);
-        let wheel_off = us.tire_flat || us.wheel_detached;
-        // The tread left after another lap at the wetness now, worn as the draws average
+        let wheel_off = us.tyres.iter().any(|t| t.flat || t.detached);
+        // Each corner's tread left after another lap at the wetness now, worn as the draws
+        // average
         let wetness = root.weather.wetness(&self.weather_model.water);
-        let worn = us.wear_left_pct.is_some_and(|tread| {
-            let wear: f64 = (0..DRAWS)
-                .map(|draw| self.cal.our_wear_pct_per_lap(draw, &us.compound, wetness))
-                .sum();
-            let left = tread - WEAR_FLOOR_PCT - (wear / DRAWS as f64).max(0.0);
-            left.is_nan() || left <= 0.0
+        let worn = us.tyres.iter().enumerate().any(|(c, tyre)| {
+            tyre.tread_pct.is_some_and(|tread| {
+                let wear: f64 = (0..DRAWS)
+                    .map(|draw| {
+                        self.cal
+                            .corner_wear_pct_per_lap(draw, &tyre.compound, wetness, c)
+                    })
+                    .sum();
+                let left = tread - WEAR_FLOOR_PCT - (wear / DRAWS as f64).max(0.0);
+                left.is_nan() || left <= 0.0
+            })
         });
         // A new set of another compound clears a change the rules still want
         let fresh = self.fresh_compounds();
-        let owes = us.must_change_compound && fresh.iter().any(|c| !same_name(c, &us.compound));
+        let owes = us.owes() && fresh.iter().any(|c| pays(us, c));
         let fresh = fresh
             .into_iter()
-            .filter(|c| !(owes && same_name(c, &us.compound)))
+            .filter(|c| !(owes && !pays(us, c)))
             .collect::<Vec<_>>();
         let keep_legal = !wheel_off && !worn && !owes;
         let fuel_laps = laps_of(us.fuel, us.burn_per_lap);
@@ -405,30 +424,54 @@ impl SearchSession {
             }
         }
 
-        // Tyres: each new set we can fit, then keeping ours
-        let mut sets = Vec::new();
-        for compound in &fresh {
-            sets.push((compound.clone(), true));
-        }
+        // Tyres: each new set we can fit and the inventory allows, then keeping ours (`None`)
+        let inventory = &root.inventory;
+        let allowed = fresh
+            .iter()
+            .filter(|&k| {
+                let set = PitServiceChoice::new_set(k.clone(), primary.clone());
+                inventory.allows(&set.tyres).is_ok()
+            })
+            .collect::<Vec<_>>();
+        let mut sets: Vec<Option<&Compound>> = allowed.iter().copied().map(Some).collect();
         if keep_legal {
-            sets.push((us.compound.clone(), false));
+            sets.push(None);
         }
         let damaged = us.damage_residual_s > 0.0 || us.heavy_damage;
         let repairs: &[bool] = if damaged { &[false, true] } else { &[false] };
-        for (compound, change_tyres) in &sets {
+        for set in &sets {
             for fuel in &fuels {
                 for &repair_bodywork in repairs {
                     // A stop that keeps the set must still be wanted for fuel or a repair
-                    if !change_tyres && !repair_bodywork && stops_left == 0 {
+                    if set.is_none() && !repair_bodywork && stops_left == 0 {
                         continue;
                     }
+                    let service = match set {
+                        Some(compound) => {
+                            PitServiceChoice::new_set((*compound).clone(), fuel.clone())
+                        }
+                        None => PitServiceChoice::keep(fuel.clone()),
+                    };
                     moves.push(Move::BoxNow(PitServiceChoice {
-                        compound: compound.clone(),
-                        change_tyres: *change_tyres,
-                        fuel: fuel.clone(),
                         repair_bodywork,
+                        ..service
                     }));
                 }
+            }
+        }
+        // Mixed stops: the best for each count of corners changed, the quickest first
+        let repair_bodywork = us.damage_residual_s * laps_left as f64 > us.repair_s;
+        let screened = self.screen_plans(us, &fresh, laps_left, tank_laps);
+        let mut counts = Vec::new();
+        for plan in &screened {
+            let count = plan.iter().flatten().count();
+            if counts.len() < MAX_MIXED_PLANS && !counts.contains(&count) {
+                counts.push(count);
+                moves.push(Move::BoxNow(PitServiceChoice {
+                    tyres: plan.clone(),
+                    fuel: primary.clone(),
+                    repair_bodywork,
+                }));
             }
         }
 
@@ -459,17 +502,21 @@ impl SearchSession {
         pitting.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let free = MAX_CONDITIONAL_TARGETS - targets.len();
         targets.extend(pitting.into_iter().take(free).map(|(_, id)| id));
-        let repair_bodywork = us.damage_residual_s * laps_left as f64 > us.repair_s;
+        let ours = us.compound();
         let services = [false, true].into_iter().filter_map(|wet| {
-            let compound =
-                if us.compound.wet == wet && fresh.iter().any(|c| same_name(c, &us.compound)) {
-                    us.compound.clone()
-                } else {
-                    fresh.iter().find(|c| c.wet == wet)?.clone()
-                };
+            let new_set = |k: &Compound| PitServiceChoice::new_set(k.clone(), primary.clone());
+            let tyres = if ours.wet == wet && allowed.iter().any(|c| same_name(c, ours)) {
+                new_set(ours).tyres
+            } else if let Some(k) = allowed.iter().find(|c| c.wet == wet) {
+                new_set(k).tyres
+            } else {
+                screened
+                    .iter()
+                    .find(|plan| plan.iter().flatten().all(|t| t.compound.wet == wet))?
+                    .clone()
+            };
             Some(PitServiceChoice {
-                compound,
-                change_tyres: true,
+                tyres,
                 fuel: primary.clone(),
                 repair_bodywork,
             })
@@ -480,10 +527,8 @@ impl SearchSession {
             services.insert(
                 0,
                 PitServiceChoice {
-                    compound: us.compound.clone(),
-                    change_tyres: false,
-                    fuel: primary.clone(),
                     repair_bodywork,
+                    ..PitServiceChoice::keep(primary.clone())
                 },
             );
         }
@@ -502,13 +547,127 @@ impl SearchSession {
         moves
     }
 
+    /// Our stops now other than a matched new set, with a per-corner pit menu: each corner keeps
+    /// its tyre, takes a new one of a `fresh` compound or its freshest used one of a compound, as
+    /// the inventory allows, with no wet/dry mix on the car after it and every flat or detached corner
+    /// changed. Timed to the flag in closed form ([`plan_times_s`]) at the mean draw on one
+    /// look-ahead under the neutral scenario, the quickest first; empty without the menu
+    fn screen_plans(
+        &self,
+        us: &CarSimState,
+        fresh: &[Compound],
+        laps_left: usize,
+        tank_laps: usize,
+    ) -> Vec<[Option<TyreFit>; 4]> {
+        let inventory = &self.root.inventory;
+        if !inventory.per_corner {
+            return Vec::new();
+        }
+        let options: [Vec<Option<TyreFit>>; 4] = std::array::from_fn(|c| {
+            let new = fresh.iter().map(|k| TyreFit {
+                compound: k.clone(),
+                used_tread_pct: None,
+            });
+            let mut used: Vec<TyreFit> = Vec::new();
+            for tyre in &inventory.used[c] {
+                match used
+                    .iter_mut()
+                    .find(|t| same_name(&t.compound, &tyre.compound))
+                {
+                    Some(known) if known.used_tread_pct < tyre.used_tread_pct => {
+                        *known = tyre.clone();
+                    }
+                    Some(_) => {}
+                    None => used.push(tyre.clone()),
+                }
+            }
+            std::iter::once(None)
+                .chain(new.chain(used).map(Some))
+                .collect()
+        });
+        let total: usize = options.iter().map(Vec::len).product();
+        let mut plans = Vec::new();
+        for i in 0..total {
+            let mut pick = i;
+            let plan: [Option<TyreFit>; 4] = std::array::from_fn(|c| {
+                let corner = &options[c];
+                let tyre = corner[pick % corner.len()].clone();
+                pick /= corner.len();
+                tyre
+            });
+            let wet = |c: usize| {
+                plan[c]
+                    .as_ref()
+                    .map_or(&us.tyres[c].compound, |t| &t.compound)
+                    .wet
+            };
+            let first = plan[0].as_ref();
+            let matched = plan.iter().all(|t| {
+                t.as_ref().is_some_and(|t| {
+                    t.used_tread_pct.is_none()
+                        && first.is_some_and(|first| same_name(&t.compound, &first.compound))
+                })
+            });
+            let off_kept =
+                (0..4).any(|c| (us.tyres[c].flat || us.tyres[c].detached) && plan[c].is_none());
+            if !matched
+                && !off_kept
+                && (1..4).all(|c| wet(c) == wet(0))
+                && inventory.allows(&plan).is_ok()
+            {
+                plans.push(plan);
+            }
+        }
+        if plans.is_empty() {
+            return plans;
+        }
+        let mut compounds: Vec<Compound> = fresh.to_vec();
+        let on = us.tyres.iter().map(|t| &t.compound);
+        for k in on.chain(inventory.used.iter().flatten().map(|t| &t.compound)) {
+            if !compounds.iter().any(|known| same_name(known, k)) {
+                compounds.push(k.clone());
+            }
+        }
+        let lookahead = SharedLookahead::compute(
+            &self.cal,
+            MEAN_DRAW,
+            us.vehicle_id,
+            &self.weather_model,
+            &self.forecast,
+            &Scenario {
+                inflow: 1.0,
+                drying: 1.0,
+                rain: 1.0,
+            },
+            &self.root.weather,
+            laps_left.max(1),
+            self.ref_lap_s,
+            tank_laps,
+            &compounds,
+            &mut KeyedRng::new(0, us.vehicle_id, 0, RngPurpose::Lookahead),
+        );
+        let ctx = LapContext {
+            cal: &self.cal,
+            draw_idx: MEAN_DRAW,
+            lookahead: &lookahead,
+            remaining_laps: laps_left,
+            lap_idx: 0,
+            pit_window_open: true,
+            inventory,
+        };
+        let times = plan_times_s(us, ctx, &plans);
+        let mut order = (0..plans.len()).collect::<Vec<_>>();
+        order.sort_by(|&a, &b| times[a].total_cmp(&times[b]));
+        order.into_iter().map(|i| plans[i].clone()).collect()
+    }
+
     /// The compounds a new set can be: the mountable ones, or our own when none is known
     fn fresh_compounds(&self) -> Vec<Compound> {
         let mut fresh: Vec<Compound> = Vec::new();
         let ours = self.root.cars.iter().filter(|car| car.is_us);
         let mut candidates = self.mountable.iter().collect::<Vec<_>>();
         if candidates.is_empty() {
-            candidates.extend(ours.map(|car| &car.compound));
+            candidates.extend(ours.map(|car| car.compound()));
         }
         for compound in candidates {
             if !fresh.iter().any(|known| same_name(known, compound)) {
@@ -559,6 +718,15 @@ impl SearchSession {
 
     pub fn moves(&self) -> &[Move] {
         &self.moves
+    }
+
+    /// Every move with what it did, best first: the whole ranking, for the offline reports
+    #[cfg(test)]
+    pub(crate) fn ranked(&self) -> Vec<(Move, Expected)> {
+        let rows = self.rows();
+        (self.ranking().into_iter())
+            .map(|m| (self.moves[m].clone(), Expected::of(rows[m])))
+            .collect()
     }
 
     /// The moves' indices, best first (see [`rank`])
@@ -691,8 +859,21 @@ impl SearchSession {
 
     /// Scores `plan` on the first of the races run (at most the config's `max_query_races`),
     /// against the leading move, which it runs again on them: the two are timed at their own
-    /// common lap (see [`common_lap_times`])
-    pub fn score_custom_plan(&self, plan: &CustomPlan) -> CustomPlanResult {
+    /// common lap (see [`common_lap_times`]). A stop our tyres left can't cover is refused, with
+    /// the rule it breaks
+    pub fn score_custom_plan(&self, plan: &CustomPlan) -> Result<CustomPlanResult, String> {
+        let service = match plan {
+            CustomPlan::Move(Move::StayOut) => None,
+            CustomPlan::Move(
+                Move::BoxNow(service)
+                | Move::BoxOpposite { service, .. }
+                | Move::Mirror { service, .. },
+            )
+            | CustomPlan::StopOnLap { service, .. } => Some(service),
+        };
+        if let Some(service) = service.filter(|service| service.corners_changed() > 0) {
+            self.root.inventory.allows(&service.tyres)?;
+        }
         struct FixedStop {
             lap_idx: usize,
             service: PitServiceChoice,
@@ -756,11 +937,11 @@ impl SearchSession {
             let delta = lead(&rows, &leader_rows, |_| true);
             (self.moves[leader].clone(), delta)
         });
-        CustomPlanResult {
+        Ok(CustomPlanResult {
             plan: plan.clone(),
             expected: Expected::of(&rows),
             vs_leader,
-        }
+        })
     }
 
     /// What the model gave a stop `vehicle_id` then made at the end of its lap in progress, its
@@ -796,6 +977,7 @@ impl SearchSession {
             pos: pos as f64,
             time_s,
             dry,
+            out_of_tyres: outcome.ran_out_of_tyres,
             place: outcome.class_position as f64,
             laps: outcome.laps_completed,
             total_time_s: outcome.total_time_s,
@@ -812,10 +994,8 @@ impl MoveRecord {
         self.rows.push(row);
         let reached = outcome.reached_flag;
         let ours = outcome.our_later_stops.first();
-        self.next_stop.add(
-            reached,
-            ours.map(|stop| (stop.lap_idx, &stop.service.compound)),
-        );
+        self.next_stop
+            .add(reached, ours.map(|stop| (stop.lap_idx, &stop.compound)));
         for (tally, &(id, _)) in self.rivals.iter_mut().zip(rivals) {
             let stop = outcome
                 .rival_first_stops
@@ -919,6 +1099,11 @@ impl Expected {
             time_s_p10: time.1,
             time_s_p90: time.2,
             p_dry: p_dry(rows),
+            p_out_of_tyres: if rows.is_empty() {
+                0.0
+            } else {
+                rows.iter().filter(|row| row.out_of_tyres).count() as f64 / rows.len() as f64
+            },
         }
     }
 }
@@ -1129,9 +1314,14 @@ fn distinct_call_lead(moves: &[Move], order: &[usize], rows: &[&[RaceRow]]) -> O
 /// whatever the fuel, as a short fill shrinks or a full tank becomes one to the flag
 fn same_call(a: &Move, b: &Move) -> bool {
     let same = |a: &PitServiceChoice, b: &PitServiceChoice| {
-        same_name(&a.compound, &b.compound)
-            && a.change_tyres == b.change_tyres
-            && a.repair_bodywork == b.repair_bodywork
+        let tyres = a.tyres.iter().zip(&b.tyres).all(|pair| match pair {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                same_name(&a.compound, &b.compound) && a.used_tread_pct == b.used_tread_pct
+            }
+            _ => false,
+        });
+        tyres && a.repair_bodywork == b.repair_bodywork
     };
     match (a, b) {
         (Move::StayOut, Move::StayOut) => true,
@@ -1176,13 +1366,14 @@ mod tests {
     use super::*;
     use crate::engineer::{
         strategy::{
+            TyreInventory,
             calibration::{CarAhead, LapPool, LapRow},
             priors::StopModelParams,
             simulator::{
                 CarSimState, RaceLength,
                 tests::{
-                    US, calibration, calibration_from, dry, dry_forecast, medium, new_set,
-                    pool_lap, race, rain_forecast, rival, us, wet,
+                    US, calibration, calibration_from, calibration_with, dry, dry_forecast, medium,
+                    new_set, new_set_of, pool_lap, race, rain_forecast, rival, treaded, us, wet,
                 },
             },
         },
@@ -1346,18 +1537,20 @@ mod tests {
             race_time_s: 1000.0,
             ..us(medium())
         };
-        let slow = CarSimState {
-            vehicle_id: SLOW,
-            is_us: false,
-            wear_left_pct: None,
-            race_time_s: 999.2,
-            ..ours.clone()
-        };
+        let slow = treaded(
+            CarSimState {
+                vehicle_id: SLOW,
+                is_us: false,
+                race_time_s: 999.2,
+                ..ours.clone()
+            },
+            None,
+        );
         let at = |draw: usize, car: &CarSimState| {
             let lap = LapConditions {
-                compound: &car.compound,
+                compound: car.compound(),
                 wetness: 0.0,
-                tyre_age: car.tyre_age_laps,
+                tyre_age: car.tyres[0].laps,
                 load: car.fuel,
                 lapped: false,
                 track_c: 25.0,
@@ -1428,7 +1621,7 @@ mod tests {
                 else {
                     panic!("{}", summary(&leader.r#move));
                 };
-                assert!(!service.compound.wet);
+                assert!(service.tyres.iter().flatten().all(|t| !t.compound.wet));
                 for u in [Move::StayOut, Move::BoxNow(service.clone())] {
                     let gain = lead(rows[at(&leader.r#move)], rows[at(&u)], |_| true);
                     assert!(
@@ -1451,10 +1644,7 @@ mod tests {
                 assert!(!conditional(&leader.r#move), "{}", summary(&leader.r#move));
                 if stop_chance > 0.05 {
                     let config = SearchConfig::default();
-                    let kept = PitServiceChoice {
-                        change_tyres: false,
-                        ..new_set(medium())
-                    };
+                    let kept = PitServiceChoice::keep(FuelTarget::ToFlag);
                     let opposite = Move::BoxOpposite {
                         target_vehicle_id: SLOW,
                         service: kept.clone(),
@@ -1646,12 +1836,14 @@ mod tests {
 
         // 3) A flat: no staying out, nor keeping the set, nor a move that may stay out
         let mut flat = alone(10, 12);
-        flat.cars[0].tire_flat = true;
+        for tyre in &mut flat.cars[0].tyres {
+            tyre.flat = true;
+        }
         let mut flat = session(flat, calibration(1.0), dry_forecast());
         assert!(
             flat.moves()
                 .iter()
-                .all(|m| matches!(m, Move::BoxNow(service) if service.change_tyres)),
+                .all(|m| matches!(m, Move::BoxNow(service) if service.corners_changed() == 4)),
             "{:?}",
             flat.moves()
         );
@@ -1670,6 +1862,186 @@ mod tests {
             snap.plans
                 .iter()
                 .any(|p| matches!(p.r#move, Move::BoxNow(_)))
+        );
+    }
+
+    /// Our set at 20 laps, treads FL FR RL RR 55 80 60 65, 10 laps of fuel and 20 to go, with
+    /// `inventory`
+    fn worn_root(inventory: TyreInventory) -> RaceState {
+        let mut root = alone(10, 20);
+        for (tyre, tread) in root.cars[0].tyres.iter_mut().zip([55.0, 80.0, 60.0, 65.0]) {
+            tyre.laps = 20.0;
+            tyre.tread_pct = Some(tread);
+        }
+        root.inventory = inventory;
+        root
+    }
+
+    fn used(compound: Compound, tread: f64) -> TyreFit {
+        TyreFit {
+            compound,
+            used_tread_pct: Some(tread),
+        }
+    }
+
+    fn hard() -> Compound {
+        Compound::from_name("Hard")
+    }
+
+    /// The root's stops now that are neither a matched new set nor keep the set
+    fn mixed(moves: &[Move]) -> Vec<&PitServiceChoice> {
+        moves
+            .iter()
+            .filter_map(|m| match m {
+                Move::BoxNow(service)
+                    if service.corners_changed() > 0 && new_set_of(service).is_none() =>
+                {
+                    Some(service)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn new_dry(service: &PitServiceChoice) -> usize {
+        service
+            .tyres
+            .iter()
+            .flatten()
+            .filter(|t| t.used_tread_pct.is_none() && !t.compound.wet)
+            .count()
+    }
+
+    #[test]
+    fn two_new_tyres_left_put_mixed_plans_at_the_root() {
+        let inventory = TyreInventory {
+            new_dry_left: Some(2),
+            used: [vec![], vec![], vec![], vec![used(medium(), 89.0)]],
+            per_corner: true,
+            one_compound: false,
+        };
+        let session = session(worn_root(inventory), calibration(1.0), dry_forecast());
+        let moves = session.moves();
+        assert!(
+            !moves
+                .iter()
+                .any(|m| matches!(m, Move::BoxNow(s) if new_set_of(s) == Some(&medium()))),
+            "{moves:?}"
+        );
+        let mixed = mixed(moves);
+        assert!((1..=MAX_MIXED_PLANS).contains(&mixed.len()), "{moves:?}");
+        assert!(mixed.iter().all(|s| new_dry(s) <= 2), "{mixed:?}");
+        assert_ne!(
+            mixed[0].corners_changed(),
+            mixed.get(1).map_or(0, |s| s.corners_changed())
+        );
+    }
+
+    #[test]
+    fn without_a_corner_menu_the_root_moves_are_todays() {
+        let today = session(
+            worn_root(TyreInventory::default()),
+            calibration(1.0),
+            dry_forecast(),
+        );
+        let listed = TyreInventory {
+            used: [vec![], vec![], vec![], vec![used(medium(), 89.0)]],
+            ..TyreInventory::default()
+        };
+        let menu = session(worn_root(listed), calibration(1.0), dry_forecast());
+        assert_eq!(menu.moves(), today.moves());
+        assert!(mixed(today.moves()).is_empty(), "{:?}", today.moves());
+    }
+
+    #[test]
+    fn iracing_mixed_plans_fit_one_compound() {
+        let inventory = TyreInventory {
+            new_dry_left: Some(2),
+            used: [vec![], vec![], vec![], vec![used(medium(), 89.0)]],
+            per_corner: true,
+            one_compound: true,
+        };
+        let compounds = vec![hard(), medium(), wet()];
+        let session = session_on(
+            worn_root(inventory),
+            calibration_with(1.0, &compounds),
+            dry_forecast(),
+            compounds,
+        );
+        let mixed = mixed(session.moves());
+        assert!(!mixed.is_empty(), "{:?}", session.moves());
+        for service in mixed {
+            let fitted: Vec<_> = service.tyres.iter().flatten().collect();
+            assert!(
+                fitted.iter().all(|t| t.compound == fitted[0].compound),
+                "{service:?}"
+            );
+            assert!(
+                fitted.iter().all(|t| t.used_tread_pct.is_none()),
+                "{service:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flat_corner_on_the_root_is_changed_in_every_stop() {
+        let mut root = worn_root(TyreInventory {
+            per_corner: true,
+            ..TyreInventory::default()
+        });
+        for (c, tyre) in root.cars[0].tyres.iter_mut().enumerate() {
+            tyre.compound = if c < 2 { hard() } else { medium() };
+        }
+        root.cars[0].tyres[3].flat = true;
+        let compounds = vec![hard(), medium(), wet()];
+        let session = session_on(
+            root,
+            calibration_with(1.0, &compounds),
+            dry_forecast(),
+            compounds,
+        );
+        let moves = session.moves();
+        assert!(!moves.contains(&Move::StayOut), "{moves:?}");
+        assert!(
+            moves
+                .iter()
+                .all(|m| matches!(m, Move::BoxNow(s) if s.tyres[3].is_some())),
+            "{moves:?}"
+        );
+        assert!(!mixed(moves).is_empty(), "{moves:?}");
+    }
+
+    #[test]
+    fn a_custom_plan_beyond_the_allocation_is_refused() {
+        let inventory = TyreInventory {
+            new_dry_left: Some(2),
+            per_corner: true,
+            ..TyreInventory::default()
+        };
+        let mut session = session(worn_root(inventory), calibration(1.0), dry_forecast());
+        session.run_batch(4);
+        let four = CustomPlan::Move(Move::BoxNow(new_set(medium())));
+        let err = session.score_custom_plan(&four).unwrap_err();
+        assert!(err.contains("only 2 new dry tyres are left"), "{err}");
+        // Two of them, or keeping the set, are scored
+        let fronts = PitServiceChoice {
+            tyres: [
+                new_set(medium()).tyres[0].clone(),
+                new_set(medium()).tyres[1].clone(),
+                None,
+                None,
+            ],
+            ..new_set(medium())
+        };
+        assert!(
+            session
+                .score_custom_plan(&CustomPlan::Move(Move::BoxNow(fronts)))
+                .is_ok()
+        );
+        assert!(
+            session
+                .score_custom_plan(&CustomPlan::Move(Move::StayOut))
+                .is_ok()
         );
     }
 
@@ -1697,21 +2069,25 @@ mod tests {
             lap: session.our_laps + 2,
             service: wets.clone(),
         };
-        let scored = session.score_custom_plan(&later);
-        assert_eq!(scored, session.score_custom_plan(&later));
+        let scored = session.score_custom_plan(&later).unwrap();
+        assert_eq!(scored, session.score_custom_plan(&later).unwrap());
         assert_eq!(scored.expected.races, 24);
         let (leader, delta) = scored.vs_leader.clone().unwrap();
         assert!(delta.time_s_mean.is_finite() && delta.time_s_se.is_finite());
         // The leading move replays its own races exactly...
-        let replay = session.score_custom_plan(&CustomPlan::Move(leader.clone()));
+        let replay = session
+            .score_custom_plan(&CustomPlan::Move(leader.clone()))
+            .unwrap();
         let (_, same) = replay.vs_leader.unwrap();
         assert_eq!((same.pos_mean, same.pos_se), (0.0, 0.0));
         assert_eq!((same.time_s_mean, same.time_s_se), (0.0, 0.0));
         // ...and boxing on this lap is the `box now` move's races
-        let now = session.score_custom_plan(&CustomPlan::StopOnLap {
-            lap: session.our_laps,
-            service: wets.clone(),
-        });
+        let now = session
+            .score_custom_plan(&CustomPlan::StopOnLap {
+                lap: session.our_laps,
+                service: wets.clone(),
+            })
+            .unwrap();
         let m = session
             .moves()
             .iter()
@@ -1733,17 +2109,21 @@ mod tests {
         // A query replays at most the config's cap of races, the first ones, the leader
         // alongside on the same races
         session.config.max_query_races = 8;
-        let capped = session.score_custom_plan(&later);
+        let capped = session.score_custom_plan(&later).unwrap();
         assert_eq!(capped.expected.races, 8);
-        let replay = session.score_custom_plan(&CustomPlan::Move(leader.clone()));
+        let replay = session
+            .score_custom_plan(&CustomPlan::Move(leader.clone()))
+            .unwrap();
         assert_eq!(replay.expected.races, 8);
         let (_, same) = replay.vs_leader.unwrap();
         assert_eq!((same.pos_mean, same.time_s_mean), (0.0, 0.0));
         let first = Expected::of(&session.records[m].rows[..8]);
-        let now = session.score_custom_plan(&CustomPlan::StopOnLap {
-            lap: session.our_laps,
-            service: wets,
-        });
+        let now = session
+            .score_custom_plan(&CustomPlan::StopOnLap {
+                lap: session.our_laps,
+                service: wets,
+            })
+            .unwrap();
         assert_eq!(now.expected, first);
     }
 
@@ -1756,6 +2136,7 @@ mod tests {
             total_time_s: *crossings_s.last().unwrap(),
             our_crossings_s: crossings_s.to_vec(),
             ran_dry,
+            ran_out_of_tyres: false,
             reached_flag: !ran_dry,
             rival_first_stops: Vec::new(),
             our_later_stops: Vec::new(),
@@ -1801,7 +2182,7 @@ mod tests {
         // Review: with the change owed and a lap to go, staying out led and finished without it,
         // and a new set of the same compound was offered as the change
         let mut last = alone(30, 1);
-        last.cars[0].must_change_compound = true;
+        last.cars[0].must_change_off = std::array::from_fn(|_| Some(medium()));
         let last = session(last, calibration(1.0), dry_forecast());
         assert_eq!(
             last.moves(),
@@ -1813,7 +2194,7 @@ mod tests {
         // With laps to go, staying out (and the moves that may) stay legal, but neither keeping
         // the set nor a new one of the same compound counts as the change
         let mut ahead = alone(10, 20).cars;
-        ahead[0].must_change_compound = true;
+        ahead[0].must_change_off = std::array::from_fn(|_| Some(medium()));
         ahead.push(CarSimState {
             vehicle_id: 2,
             race_time_s: 998.0,
@@ -1834,14 +2215,12 @@ mod tests {
         let services = services.collect::<Vec<_>>();
         assert!(!services.is_empty());
         assert!(
-            services
-                .iter()
-                .all(|s| s.change_tyres && s.compound == wet()),
+            services.iter().all(|s| new_set_of(s) == Some(&wet())),
             "{services:?}"
         );
         // Not owed when the only other compound can't be fitted
         let mut stuck = alone(30, 1);
-        stuck.cars[0].must_change_compound = true;
+        stuck.cars[0].must_change_off = std::array::from_fn(|_| Some(medium()));
         let stuck = session_on(stuck, calibration(1.0), dry_forecast(), vec![medium()]);
         assert!(stuck.moves().contains(&Move::StayOut));
     }
@@ -1866,10 +2245,7 @@ mod tests {
             &call(FuelTarget::Full),
             &Move::BoxNow(new_set(wet()))
         ));
-        let kept = PitServiceChoice {
-            change_tyres: false,
-            ..new_set(medium())
-        };
+        let kept = PitServiceChoice::keep(FuelTarget::ToFlag);
         assert!(!same_call(&call(FuelTarget::ToFlag), &Move::BoxNow(kept)));
         let opposite = |target_vehicle_id: i64, fuel: FuelTarget| Move::BoxOpposite {
             target_vehicle_id,

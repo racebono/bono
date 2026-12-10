@@ -622,6 +622,10 @@ impl StrategyScorer for ToolDeps {
     fn pit_menu_changed(&self) {
         self.tool().pit_menu_changed();
     }
+
+    fn new_tyres_left(&self) -> Option<u32> {
+        self.tool().calibration()?.new_tyres_left
+    }
 }
 
 /// Scores `plan` with the strategy engine `tool` runs (also the benchmark's, on its recordings).
@@ -643,7 +647,8 @@ pub(super) async fn score_with_engine(
         })
         .map_err(anyhow::Error::msg)?;
     let result = (tool.score_custom_plan(plan).await)
-        .context("the strategy engine didn't score it: no race search yet, or no answer in time")?;
+        .context("the strategy engine didn't score it: no race search yet, or no answer in time")?
+        .map_err(|rule| anyhow::anyhow!("our tyres left can't cover this stop: {rule}"))?;
     Ok(custom_plan_text(&result))
 }
 
@@ -947,6 +952,7 @@ mod tests {
             time_s_p10: 3590.0,
             time_s_p90: 3610.0,
             p_dry: 0.0,
+            p_out_of_tyres: 0.0,
         };
         let stop = StopForecast {
             share: 0.9,
@@ -1021,12 +1027,7 @@ mod tests {
         assert_eq!(next(Some(&unlikely)).race.projected_stop_lap, None);
 
         // Boxing leads: the stop is this lap's, so none is projected beyond it
-        let service = PitServiceChoice {
-            compound: Compound::from_name("Wet"),
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        };
+        let service = PitServiceChoice::new_set(Compound::from_name("Wet"), FuelTarget::ToFlag);
         let tick = next(Some(&strategy(260.0, Move::BoxNow(service), 1, None)));
         assert_eq!(tick.race.projected_stop_lap, None);
 

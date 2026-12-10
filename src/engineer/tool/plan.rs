@@ -36,8 +36,9 @@ impl ScorePlanTool {
             anyhow!(
                 "the strategy engine didn't score it: no race search yet (only in races, once \
                  STRATEGY_NOW is in the snapshot), or no answer in time"
-            )
-        })?;
+                )
+            })?
+            .map_err(|rule| anyhow!("our tyres left can't cover this stop: {rule}"))?;
         Ok(custom_plan_text(&result))
     }
 }
@@ -114,12 +115,7 @@ mod tests {
     use serde_json::json;
 
     fn medium() -> PitServiceChoice {
-        PitServiceChoice {
-            compound: Compound::from_name("Medium"),
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        }
+        PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::ToFlag)
     }
 
     #[test]
@@ -217,6 +213,7 @@ mod tests {
                 time_s_p10: 3700.1,
                 time_s_p90: 3725.0,
                 p_dry: 0.015,
+                p_out_of_tyres: 0.0,
             },
             vs_leader: Some((
                 Move::StayOut,

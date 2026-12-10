@@ -3,7 +3,7 @@
 //! into something a game can write. Each game reads and writes it through its [`PitService`].
 
 use anyhow::bail;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A car's corner, in the order `[T; 4]` arrays here are indexed by (`corner as usize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +167,7 @@ pub enum TyreRequest {
 }
 
 /// A tyre to fit: any other field is an error, not dropped.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fit {
     pub compound: String,
@@ -185,7 +185,7 @@ pub enum NoChangeTag {
 
 /// A value per corner, each optional. Any other key is an error: `"FL"` or `"all"` mustn't read
 /// as no corner at all.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CornerMap<T> {
     pub fl: Option<T>,
@@ -207,7 +207,7 @@ impl<T> Default for CornerMap<T> {
 
 impl<T> CornerMap<T> {
     /// Indexed by `Corner as usize`
-    fn by_corner(&self) -> [Option<&T>; 4] {
+    pub(crate) fn by_corner(&self) -> [Option<&T>; 4] {
         [
             self.fl.as_ref(),
             self.fr.as_ref(),

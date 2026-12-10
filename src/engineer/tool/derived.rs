@@ -108,6 +108,7 @@ CREATE TABLE lap_wheel_stats (
     life_start_pct REAL, life_end_pct REAL,
     surface_avg_c REAL, surface_peak_c REAL, inner_avg_c REAL, middle_avg_c REAL, outer_avg_c REAL,
     optimal_c REAL, pressure_avg_kpa REAL, brake_avg_c REAL, brake_peak_c REAL,
+    grip_force_avg_n REAL,
     PRIMARY KEY (vehicle_id, lap, wheel)
 ) WITHOUT ROWID;
 CREATE TABLE lap_sector_stats (
@@ -3701,6 +3702,7 @@ impl Writer<'_> {
                     ("pressure_avg_kpa", real(h.pressure)),
                     ("brake_avg_c", real(h.brake)),
                     ("brake_peak_c", real(h.brake_peak)),
+                    ("grip_force_avg_n", real(h.grip_force)),
                 ],
             )?;
         }
@@ -11318,6 +11320,7 @@ mod tests {
         let scored = engineer
             .score_custom_plan(CustomPlan::Move(Move::StayOut))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(scored.plan, CustomPlan::Move(Move::StayOut));
         // And Hard's, as its tool says it
@@ -11592,6 +11595,32 @@ mod tests {
         // The left edge is the hot one: outside on a left tyre, inside on a right tyre
         assert_eq!(rows[0], ["\"FL\"", "-8", "85", "100"]);
         assert_eq!(rows[3], ["\"RR\"", "8", "85", "100"]);
+    }
+
+    /// Each wheel's grip force is the lap's mean of its lateral and longitudinal forces combined;
+    /// a sim without them leaves it empty
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wheel_stats_carry_each_wheels_grip_force() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(
+            "UPDATE telemetry_wheel SET lateral_force = NULL, longitudinal_force = NULL;
+             UPDATE telemetry_wheel SET lateral_force = 3000, longitudinal_force = -4000 \
+                 WHERE wheel = 0;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let rows = query(
+            &engineer,
+            "SELECT wheel_name, ROUND(grip_force_avg_n) FROM lap_wheel_stats \
+             WHERE vehicle_id = 1 AND lap = 1 ORDER BY wheel",
+        )
+        .await;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], ["\"FL\"", "5000"]);
+        assert_eq!(rows[3], ["\"RR\"", "NULL"]);
     }
 
     /// Tread left and carcass temperatures from a reading the simulator updates now and then are

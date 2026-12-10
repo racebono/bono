@@ -124,6 +124,12 @@ pub trait StrategyScorer: Send + Sync {
     /// The pit menu didn't take a stop: the engine reads it again for what can be fitted, and
     /// re-roots. Without waiting.
     fn pit_menu_changed(&self) {}
+
+    /// The new dry tyres left of the weekend's allocation, as the engine last read them; `None`
+    /// when unknown or unlimited
+    fn new_tyres_left(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Runs the analyst's `sql` (`Engineer::analyst_sql`)
@@ -661,6 +667,7 @@ impl Worker {
         let (deps, seen, to_self) = (self.deps.clone(), self.seen.clone(), self.to_self.clone());
         let pit_stops = race.our_pit_stops;
         let racing = matches!(race.phase.as_deref(), Some("green" | "full_course_yellow"));
+        let new_tyres_left = self.deps.scorer.new_tyres_left();
         tokio::spawn(async move {
             let to_finish = match &setup {
                 Some(setup) if setup.fuel_mode == PitFuelMode::ToFinish => {
@@ -682,6 +689,7 @@ impl Worker {
                 fuel_only,
                 to_finish,
                 press_anyway,
+                new_tyres_left,
             )
             .await;
             if let Some(to_self) = to_self.upgrade() {
@@ -1126,10 +1134,7 @@ fn fixed_call_text(m: &Move) -> Option<String> {
     match m {
         Move::StayOut => Some("Stay out, stay out. Don't box this lap.".into()),
         Move::BoxNow(service) => {
-            let tyres = match service.change_tyres {
-                true => format!("new {} tyres", service.compound.name),
-                false => "keep the tyres".into(),
-            };
+            let tyres = service.tyres_text();
             let repair = if service.repair_bodywork {
                 ", repair"
             } else {
@@ -1579,6 +1584,7 @@ mod tests {
                 time_s_p10: 3590.0,
                 time_s_p90: 3610.0,
                 p_dry: 0.0,
+                p_out_of_tyres: 0.0,
             },
             lead_over_next: Some(lead),
             lead_over_distinct_call: Some(lead),
@@ -1603,12 +1609,10 @@ mod tests {
     }
 
     fn wets() -> Move {
-        Move::BoxNow(PitServiceChoice {
-            compound: Compound::from_name("Wet"),
-            change_tyres: true,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        })
+        Move::BoxNow(PitServiceChoice::new_set(
+            Compound::from_name("Wet"),
+            FuelTarget::ToFlag,
+        ))
     }
 
     /// The next proactive call sent, skipping the briefs' changes
@@ -3126,10 +3130,7 @@ mod tests {
             flip_near_pit_entry(Some(12.0), "en", Reply::Later(later)).await;
         // Said before the analyst answers
         let call = next_call(&mut events).unwrap();
-        assert_eq!(
-            call.candidate.text,
-            "Box this lap, box this lap, new Wet tyres."
-        );
+        assert_eq!(call.candidate.text, "Box this lap, box this lap, new Wet.");
         assert_eq!(call.candidate.priority, CallPriority::Urgent);
         assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
         assert_eq!(call.candidate.invalidate_when, [InvalidateTag::OurPitStop]);
@@ -3143,7 +3144,7 @@ mod tests {
         let digest = digest_of(&requests[1]);
         for expected in [
             "PIT_ENTRY: about 12s away this lap",
-            "LAST_PROACTIVE_CALL: L2 pending: Box this lap, box this lap, new Wet tyres.",
+            "LAST_PROACTIVE_CALL: L2 pending: Box this lap, box this lap, new Wet.",
             "PROACTIVE_CALL_ALLOWED: no",
         ] {
             assert!(digest.contains(expected), "{expected:?} missing: {digest}");
@@ -3232,11 +3233,15 @@ mod tests {
     #[test]
     fn fixed_call_words() {
         use crate::engineer::strategy::{Compound, FuelTarget, PitServiceChoice};
-        let service = |change_tyres, repair_bodywork| PitServiceChoice {
-            compound: Compound::from_name("Medium"),
-            change_tyres,
-            fuel: FuelTarget::Full,
-            repair_bodywork,
+        let service = |change_tyres, repair_bodywork| {
+            let tyres = match change_tyres {
+                true => PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::Full),
+                false => PitServiceChoice::keep(FuelTarget::Full),
+            };
+            PitServiceChoice {
+                repair_bodywork,
+                ..tyres
+            }
         };
         assert_eq!(
             fixed_call_text(&Move::StayOut).as_deref(),
@@ -3244,7 +3249,7 @@ mod tests {
         );
         assert_eq!(
             fixed_call_text(&Move::BoxNow(service(true, true))).as_deref(),
-            Some("Box this lap, box this lap, new Medium tyres, repair.")
+            Some("Box this lap, box this lap, new Medium, repair.")
         );
         assert_eq!(
             fixed_call_text(&Move::BoxNow(service(false, false))).as_deref(),
@@ -3255,6 +3260,20 @@ mod tests {
             service: service(true, false),
         };
         assert_eq!(fixed_call_text(&mirror), None);
+    }
+
+    #[test]
+    fn fixed_call_names_a_partial_stop() {
+        use crate::engineer::strategy::{Compound, FuelTarget, PitServiceChoice};
+        let set = PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::Full);
+        let fronts = PitServiceChoice {
+            tyres: [set.tyres[0].clone(), set.tyres[1].clone(), None, None],
+            ..set
+        };
+        assert_eq!(
+            fixed_call_text(&Move::BoxNow(fronts)).as_deref(),
+            Some("Box this lap, box this lap, new Medium fronts, keep the rears.")
+        );
     }
 
     #[tokio::test(start_paused = true)]

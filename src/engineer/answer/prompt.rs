@@ -172,6 +172,28 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
 /// current races: the strategy engine's `CustomPlan` (`ENGINEER_V2_STRATEGY.md`, "Outputs &
 /// connections"), read by [`crate::engineer::tool::ScorePlanTool`].
 ///
+/// A stop's `tyres_by_corner`, as bono-web's `pit_setup` has it: each of `fl`, `fr`, `rl`, `rr` a
+/// tyre to fit (`compound`, `used`, `tread_pct`) or null to keep that corner's
+pub fn tyres_by_corner_schema(description: &str) -> serde_json::Value {
+    let tyre = serde_json::json!({
+        "type": ["object", "null"],
+        "properties": {
+            "compound": {"type": "string"},
+            "used": {"type": "boolean"},
+            "tread_pct": {"type": ["number", "null"]}
+        },
+        "required": ["compound", "used", "tread_pct"],
+        "additionalProperties": false
+    });
+    serde_json::json!({
+        "type": "object",
+        "description": description,
+        "properties": {"fl": tyre, "fr": tyre, "rl": tyre, "rr": tyre},
+        "required": ["fl", "fr", "rl", "rr"],
+        "additionalProperties": false
+    })
+}
+
 /// The analyst's `score_custom_plan` (`ENGINEER_V2_ANALYST.md`) takes the same input but for
 /// naming the rival: the analyst's digest gives car numbers, while Hard's snapshot and
 /// `strategy_now` give vehicle ids (`vehicle N`), and LMU's recordings have no car numbers.
@@ -217,7 +239,11 @@ pub fn score_custom_plan_tool_def() -> ToolDef {
                             "minimum": 1,
                             "description": "Laps to fuel for when fuel=short_fill"
                         },
-                        "repair_bodywork": {"type": "boolean"}
+                        "repair_bodywork": {"type": "boolean"},
+                        "tyres_by_corner": tyres_by_corner_schema(
+                            "Per corner: tyre fitted as the pit menu lists it (used: give \
+                             tread_pct), null keeps it; wins over compound/change_tyres"
+                        )
                     },
                     "required": ["compound", "change_tyres", "fuel", "repair_bodywork"],
                     "additionalProperties": false
@@ -365,9 +391,10 @@ mod tests {
             "LMU+pit prompt.hard too large: {} B",
             hard.len()
         );
+        // About 900 B of it is score_custom_plan's tyres_by_corner
         let tools_json = serde_json::to_string(&tools.hard).unwrap();
         assert!(
-            tools_json.len() < 7_200,
+            tools_json.len() < 8_300,
             "6-tool tools.hard JSON too large: {} B",
             tools_json.len()
         );

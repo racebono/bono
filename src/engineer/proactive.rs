@@ -616,6 +616,7 @@ mod tests {
                 time_s_p10: 3590.0,
                 time_s_p90: 3610.0,
                 p_dry: 0.0,
+                p_out_of_tyres: 0.0,
             },
             lead_over_next: lead,
             lead_over_distinct_call: lead,
@@ -637,12 +638,10 @@ mod tests {
     }
 
     fn box_now(compound: &str, fuel: FuelTarget) -> Move {
-        Move::BoxNow(PitServiceChoice {
-            compound: Compound::from_name(compound),
-            change_tyres: true,
+        Move::BoxNow(PitServiceChoice::new_set(
+            Compound::from_name(compound),
             fuel,
-            repair_bodywork: false,
-        })
+        ))
     }
 
     fn wets() -> Move {

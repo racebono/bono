@@ -15,10 +15,11 @@
 //! `just test --release strategy::offline::back_test_recordings -- --ignored --nocapture`
 
 use super::{
-    Compound, Move, WakeEvent,
+    Compound, CornerTyre, Move, PitServiceChoice, TyreFit, TyreInventory, WakeEvent,
     calibration::{
         CarAhead, CarNow, DRAWS, Estimate, FitContext, FittedCalibration, LapDigest, LapPool,
-        LapRow, PitStopRecord, SessionId, hats,
+        LapRow, MEAN_DRAW, NEW_TYRE_LIFE_PCT, PitStopRecord, SessionId, SetConditions, fitted_life,
+        hats,
     },
     math::{KeyedRng, RngPurpose},
     priors::{KNOT_COUNT, KNOTS, ShippedPriors, StopModelParams},
@@ -352,20 +353,23 @@ impl Race {
     /// ours online), else all four on a compound change, else all four on an online rival (its
     /// wear hidden, taken as changed)
     fn wheels_changed(&self, stop: &PitStopRecord) -> u8 {
+        self.corners_changed(stop).iter().filter(|c| **c).count() as u8
+    }
+
+    /// Which tyres a stop changed, FL FR RL RR, as [`Self::wheels_changed`] counts them
+    fn corners_changed(&self, stop: &PitStopRecord) -> [bool; 4] {
         let seen = self
             .truth(stop.vehicle_id, stop.lap + 1)
-            .map_or(0, |t| t.wheels_changed);
+            .map_or([false; 4], |t| t.corners_changed);
         let compound = match (&stop.compound_before, &stop.compound_after) {
             (Some(a), Some(b)) => a.name != b.name,
             _ => false,
         };
         let hidden = self.src.online && !stop.is_player;
-        if seen > 0 {
+        if seen.contains(&true) {
             seen
-        } else if compound || hidden {
-            4
         } else {
-            0
+            [compound || hidden; 4]
         }
     }
 
@@ -417,7 +421,7 @@ impl Race {
                 Some(v) if stop.vehicle_id == v => {
                     let mut ours = stop.clone();
                     ours.is_player = true;
-                    ours.tyres_changed = Some(self.changed_tyres(stop));
+                    ours.corners_changed = Some(self.corners_changed(stop));
                     ours.fuel_added_l = self.r.stop_fuel_l.get(&(v, stop.lap)).copied();
                     pool.push_stop(ours);
                 }
@@ -1453,6 +1457,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
     };
     let class_burn = race.class_burn().unwrap_or(1.0);
     let cover_s = cal.pit_costs.lane_loss_s.max(0.0);
+    let unlimited = TyreInventory::default();
     let session = race.r.fit.session.clone();
     let mut rows = Vec::new();
     for &v in &race.cars {
@@ -1504,14 +1509,10 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
             let car = CarSimState {
                 vehicle_id: v,
                 is_us: false,
-                compound: compound.clone(),
-                tyre_age_laps: race.tyre_age(v, lap),
+                tyres: CornerTyre::matched(&compound, race.tyre_age(v, lap), None),
                 fuel,
                 burn_per_lap: burn,
                 tank,
-                wear_left_pct: None,
-                tire_flat: false,
-                wheel_detached: false,
                 // Online only: the offline AI drives on with heavy damage and never repairs it, so
                 // its flag says nothing of when a person stops to repair
                 heavy_damage: race.src.online
@@ -1520,7 +1521,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 repair_s: 0.0,
                 pit_requested: false,
                 pitted_this_lap: false,
-                must_change_compound: false,
+                must_change_off: [None, None, None, None],
                 race_time_s: t - race.r.green_s.unwrap_or(0.0),
                 laps: lap as u32,
             };
@@ -1548,6 +1549,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 remaining_laps: remaining,
                 lap_idx: 1,
                 pit_window_open: true,
+                inventory: &unlimited,
             };
             // A class car within one lane loss stopped at its previous lap's end
             let cover = race.stops.iter().any(|(&other, stops)| {
@@ -1564,7 +1566,14 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 terms,
                 stopped: stop.is_some(),
                 current_wet: compound.wet,
-                model_wet: service.map(|s| s.compound.wet),
+                // What it runs after the stop: the fitted compound, or its own kept
+                model_wet: service.map(|s| {
+                    s.tyres
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map_or(compound.wet, |fit| fit.compound.wet)
+                }),
                 actual_wet: stop.and_then(|s| s.compound_after.as_ref().map(|c| c.wet)),
             });
         }
@@ -2438,7 +2447,13 @@ fn search_moments(race: &Race, kind: Moment) -> Vec<String> {
         };
         let ok = match (&best.r#move, expect_box) {
             (Move::StayOut, false) => true,
-            (Move::BoxNow(service), true) => right_compound(&service.compound),
+            (Move::BoxNow(service), true) => match service.tyres.iter().flatten().next() {
+                Some(fit) => right_compound(&fit.compound),
+                // A kept set: the compound it runs on
+                None => race
+                    .compound_on(us, lap)
+                    .is_some_and(|c| right_compound(&c)),
+            },
             (Move::StayOut, true) => best.follows.as_ref().is_some_and(|f| {
                 right_compound(&f.compound)
                     && i64::from(f.lap_median) <= stop_lap + SWITCH_LAPS
@@ -2499,6 +2514,37 @@ fn session_at(
     lap: i64,
     config: SearchConfig,
 ) -> Result<(SearchSession, f64), String> {
+    let (root, cal, t) = root_at(race, us, lap)?;
+    Ok((search_from(race, root, cal, t, config)?, t))
+}
+
+/// A search from `root`, at session time `t`, under the weather as tracked then
+fn search_from(
+    race: &Race,
+    root: RaceState,
+    cal: Arc<FittedCalibration>,
+    t: f64,
+    config: SearchConfig,
+) -> Result<SearchSession, String> {
+    let weather = race.weather_at(t).ok_or("no weather")?;
+    Ok(SearchSession::new(
+        root,
+        cal,
+        weather.model.clone(),
+        weather.forecast.clone(),
+        race.compounds(),
+        None,
+        config,
+    ))
+}
+
+/// The root at our line after `lap` (see [`session_at`]), the calibration then and the line's
+/// session time
+fn root_at(
+    race: &Race,
+    us: i64,
+    lap: i64,
+) -> Result<(RaceState, Arc<FittedCalibration>, f64), String> {
     let t = race.end_s(us, lap).ok_or("no line time")?;
     let green = race.r.green_s.unwrap_or(0.0);
     let weather = race.weather_at(t).ok_or("no weather")?;
@@ -2542,13 +2588,14 @@ fn session_at(
         };
         let life = race.truth(v, done + 1).and_then(|tr| tr.life_start_pct);
         let wear = race.truth(v, done).and_then(|tr| tr.wear_pct).unwrap_or(0.0);
+        let compound = race
+            .compound_on(v, done)
+            .ok_or(format!("car {v}: no compound on lap {done}"))?;
+        let tread = is_us.then(|| life.map(|l| l - wear)).flatten();
         cars.push(CarSimState {
             vehicle_id: v,
             is_us,
-            compound: race
-                .compound_on(v, done)
-                .ok_or(format!("car {v}: no compound on lap {done}"))?,
-            tyre_age_laps: race.tyre_age(v, done + 1),
+            tyres: CornerTyre::matched(&compound, race.tyre_age(v, done + 1), tread),
             // A rival's are the seeds' to replace
             fuel: match is_us {
                 true => race.load_at_end(v, done).ok_or("no fuel of ours")? - our_burn,
@@ -2556,15 +2603,12 @@ fn session_at(
             },
             burn_per_lap: our_burn,
             tank,
-            wear_left_pct: is_us.then(|| life.map(|l| l - wear)).flatten(),
-            tire_flat: false,
-            wheel_detached: false,
             heavy_damage: false,
             damage_residual_s: 0.0,
             repair_s: 0.0,
             pit_requested: false,
             pitted_this_lap: false,
-            must_change_compound: false,
+            must_change_off: [None, None, None, None],
             race_time_s: race
                 .end_s(v, done)
                 .ok_or(format!("car {v}: no line time on lap {done}"))?
@@ -2590,17 +2634,10 @@ fn session_at(
         pit_window: None,
         weather: weather.state.clone(),
         cars,
+        inventory: TyreInventory::default(),
+        our_fitted_used_pct: [None; 4],
     };
-    let session = SearchSession::new(
-        root,
-        cal,
-        weather.model.clone(),
-        weather.forecast.clone(),
-        race.compounds(),
-        None,
-        config,
-    );
-    Ok((session, t))
+    Ok((root, cal, t))
 }
 
 /// What one root's search came to under one stopping rule
@@ -2795,6 +2832,356 @@ fn strategy_cpu_bench() {
             b.top, b.clear, a.top, a.clear, a.races, a.how
         );
     }
+}
+
+/// Our tyres by corner as `lap` starts, from the stops before it ([`Race::corners_changed`]):
+/// each corner's compound (the lap's front or rear), its laps since it was changed plus the laps
+/// a used tyre fitted then was worth at its corner's dry wear (`used_tyre_laps`), and its tread
+/// (the life left as the lap starts). Also each corner's life as its tyre went on, when used, as
+/// the fit reads it ([`fitted_life`])
+fn corners_at(
+    race: &Race,
+    cal: &FittedCalibration,
+    v: i64,
+    lap: i64,
+) -> Option<([CornerTyre; 4], [Option<f64>; 4])> {
+    let laps = race.laps.get(&v)?;
+    let row = laps.get(&lap)?;
+    let front = row.front_compound.as_ref()?;
+    let rear = row.rear_compound.as_ref().unwrap_or(front);
+    let changes: Vec<(i64, [bool; 4])> = (race.stops.get(&v).into_iter())
+        .flat_map(BTreeMap::values)
+        .filter(|stop| stop.lap < lap)
+        .map(|stop| (stop.lap, race.corners_changed(stop)))
+        .collect();
+    let life = |lap: i64, c: usize| laps.get(&lap).and_then(|row| row.wheel_life_start_pct[c]);
+    let mut fitted_used = [None; 4];
+    let tyres = std::array::from_fn(|c| {
+        let compound = if c < 2 { front } else { rear };
+        let last = (changes.iter().rev())
+            .find(|(_, changed)| changed[c])
+            .map(|(lap, _)| *lap);
+        let since = (lap - 1 - last.unwrap_or(0)).max(0) as f64;
+        let fitted = match last {
+            Some(stop_lap) => fitted_life(life(stop_lap + 1, c), life(stop_lap + 2, c)),
+            None => life(1, c),
+        };
+        fitted_used[c] = fitted.filter(|l| *l < NEW_TYRE_LIFE_PCT);
+        let used = fitted_used[c].map_or(0.0, |l| cal.used_tyre_laps(compound, l, c));
+        CornerTyre {
+            compound: compound.clone(),
+            laps: since + used,
+            tread_pct: life(lap, c),
+            flat: false,
+            detached: false,
+        }
+    });
+    Some((tyres, fitted_used))
+}
+
+/// A move as a line of the report
+fn move_text(m: &Move) -> String {
+    let service = |s: &PitServiceChoice| format!("{}, fuel {:?}", s.tyres_text(), s.fuel);
+    match m {
+        Move::StayOut => "stay out".into(),
+        Move::BoxNow(s) => format!("box now: {}", service(s)),
+        Move::BoxOpposite {
+            target_vehicle_id,
+            service: s,
+        } => format!("box opposite car {target_vehicle_id}: {}", service(s)),
+        Move::Mirror {
+            target_vehicle_id,
+            service: s,
+        } => format!("mirror car {target_vehicle_id}: {}", service(s)),
+    }
+}
+
+/// Mixed tyre stops against real races (`ENGINEER_V2_MIXED_TYRES.md`, Validation 3 to 5 and 7),
+/// an evaluation only: nothing is tuned against it. On `D:\LMUData\v2-5` (Monza, Hypercar: our
+/// stop with in lap 21, stationary in lap 22 as the box comes after the line, fitted 2 new Hard
+/// fronts and 2 used Medium rears): the corner model, our lap times by stint against the fit, and
+/// the root before that stop as it stood (2 new dry tyres left, the used Mediums it fitted in the
+/// garage), its moves ranked with their chances of running dry and out of tyres, and the time to
+/// generate them. On
+/// `stops/02-lmp2-2h-dry`: the corner model, and the engine's tyre time against its 2- and
+/// 4-tyre stops, reported only: there the tyres changed go with the fill (which stop of the car
+/// it is, how much it added), so the stops can't tell a fixed tyre time from an error in the
+/// fill's. In release, about 15 minutes:
+/// `just test --release strategy::offline::mixed_tyres_on_v2_5 -- --ignored --nocapture`
+#[test]
+#[ignore = "reads D:\\LMUData\\v2-5 (minutes in release): run by hand"]
+fn mixed_tyres_on_v2_5() {
+    use std::time::Instant;
+
+    /// The stop that fitted the used rears: its in lap
+    const STOP_LAP: i64 = 21;
+    static V2_5: Source = Source {
+        name: "v2-5",
+        path: r"D:\LMUData\v2-5\telemetry.db",
+        online: true,
+    };
+    let print_corners = |name: &str, v: i64, cal: &FittedCalibration| {
+        let corners = cal.corners();
+        println!(
+            "{name} car {v}: FL FR RL RR pace weight {:?}, wear ratio {:?}",
+            corners.weight.map(|w| sig(w, 3)),
+            corners.wear_ratio.map(|r| sig(r, 3)),
+        );
+    };
+    let mut failures = Vec::new();
+    let race = Race::new(&V2_5, replay(Path::new(V2_5.path)).unwrap());
+    let us = race.r.us;
+    let cal = race.calibration(None, Some(us), 0);
+    print_corners(V2_5.name, us, &cal);
+
+    for (lap, stop) in race.stops.get(&us).into_iter().flatten() {
+        println!(
+            "our stop, in lap {lap}: corners changed {:?}, {:?} to {:?}, stationary {:?} s",
+            race.corners_changed(stop),
+            stop.compound_before.as_ref().map(|c| &c.name),
+            stop.compound_after.as_ref().map(|c| &c.name),
+            stop.stationary_s
+        );
+    }
+
+    // Our clear-road lap times against the fit, by stint (from the last stop that changed a
+    // corner): matched when every lap's four are one compound and none went on used. Traffic is
+    // left in, alike for every stint
+    let mut stints: BTreeMap<i64, (bool, String, Vec<f64>)> = BTreeMap::new();
+    for row in race.laps[&us].values() {
+        if !clean_pace(row) || row.lap <= 1 {
+            continue;
+        }
+        let load = match race.uses_energy() {
+            true => row.energy_start_pct,
+            false => race.truth(us, row.lap).and_then(|t| t.fuel_start_l),
+        };
+        let (Some(time), Some(wetness), Some(track_c), Some(load), Some((tyres, used))) = (
+            row.time_s,
+            row.wetness_avg_pct,
+            row.track_temp_c,
+            load,
+            corners_at(&race, &cal, us, row.lap),
+        ) else {
+            continue;
+        };
+        let set = SetConditions {
+            tyres: &tyres,
+            wetness: (wetness / 100.0).clamp(0.0, 1.0),
+            load,
+            lapped: row.lapped_by_faster_class == Some(true),
+            track_c,
+        };
+        let model = cal.set_lap_time_s(MEAN_DRAW, us, &set);
+        let stint = (race.stops.get(&us).into_iter())
+            .flat_map(BTreeMap::values)
+            .filter(|stop| stop.lap < row.lap && race.changed_tyres(stop))
+            .map(|stop| stop.lap)
+            .max()
+            .unwrap_or(0);
+        let mixed = tyres
+            .iter()
+            .any(|t| t.compound.name != tyres[0].compound.name)
+            || used.iter().any(Option::is_some);
+        let entry = stints.entry(stint).or_insert_with(|| {
+            let corners: Vec<String> = (tyres.iter().zip(&used))
+                .map(|(t, used)| match used {
+                    Some(life) => format!("{} used {life:.0}%", t.compound.name),
+                    None => t.compound.name.clone(),
+                })
+                .collect();
+            (false, corners.join(" / "), Vec::new())
+        });
+        entry.0 |= mixed;
+        entry.2.push(100.0 * (time / model - 1.0));
+    }
+    let rms = |r: &[f64]| (r.iter().map(|r| r * r).sum::<f64>() / r.len().max(1) as f64).sqrt();
+    println!("our lap times against the fit (%), by stint, FL / FR / RL / RR:");
+    for (stint, (mixed, corners, residuals)) in &stints {
+        println!(
+            "  from lap {}: {} ({corners}), {} laps, mean {:+.2}, RMS {:.2}",
+            stint + 1,
+            if *mixed { "mixed" } else { "matched" },
+            residuals.len(),
+            residuals.iter().sum::<f64>() / residuals.len().max(1) as f64,
+            rms(residuals),
+        );
+    }
+    let matched: Vec<f64> = (stints.values().filter(|s| !s.0))
+        .flat_map(|s| s.2.iter().copied())
+        .collect();
+    let matched_rms = rms(&matched);
+    println!(
+        "  matched stints: {} laps, RMS {matched_rms:.2}",
+        matched.len()
+    );
+    if matched.is_empty() {
+        failures.push("no matched stint to compare the mixed ones with".to_string());
+    }
+    for (stint, (_, corners, residuals)) in stints.iter().filter(|s| s.1.0) {
+        if rms(residuals) > matched_rms {
+            failures.push(format!(
+                "the mixed stint from lap {} ({corners}): RMS {:.2}% over the matched {matched_rms:.2}%",
+                stint + 1,
+                rms(residuals)
+            ));
+        }
+    }
+
+    // The root that boxes at the end of the stop's in lap, at our line before it: 2 new dry tyres
+    // left, and in the garage the used Mediums it fitted (RL 88%, RR 89%)
+    let (mut root, cal, t) = root_at(&race, us, STOP_LAP - 1).unwrap();
+    let medium = (race.compounds().into_iter())
+        .find(|k| k.name.eq_ignore_ascii_case("medium"))
+        .expect("v2-5 ran Mediums");
+    let (tyres, fitted_used) = corners_at(&race, &cal, us, STOP_LAP).unwrap();
+    println!("the root after lap {}: {tyres:?}", STOP_LAP - 1);
+    let car = root.cars.iter_mut().find(|car| car.is_us).unwrap();
+    car.tyres = tyres;
+    root.our_fitted_used_pct = fitted_used;
+    let used = |tread: f64| {
+        vec![TyreFit {
+            compound: medium.clone(),
+            used_tread_pct: Some(tread),
+        }]
+    };
+    root.inventory = TyreInventory {
+        new_dry_left: Some(2),
+        used: [Vec::new(), Vec::new(), used(88.0), used(89.0)],
+        per_corner: true,
+        one_compound: false,
+    };
+    let config = SearchConfig::default();
+    let mut session = search_from(&race, root, cal, t, config.clone()).unwrap();
+    let started = Instant::now();
+    let moves = session.generate_root_moves();
+    let screen_ms = 1e3 * started.elapsed().as_secs_f64();
+    while session.races_done() < config.max_races {
+        let before = session.races_done();
+        session.run_batch(16);
+        if session.races_done() == before {
+            break;
+        }
+    }
+    println!(
+        "{} root moves, generated in {screen_ms:.1} ms; ranked over {} races:",
+        moves.len(),
+        session.races_done()
+    );
+    for (rank, (m, e)) in session.ranked().iter().enumerate() {
+        println!(
+            "  {}. {}: place {:.2}, {:.1} s, ran dry {:.1}%, out of tyres {:.1}%",
+            rank + 1,
+            move_text(m),
+            e.pos_mean,
+            e.time_s_mean,
+            100.0 * e.p_dry,
+            100.0 * e.p_out_of_tyres,
+        );
+    }
+    let new_dry = |s: &PitServiceChoice| {
+        (s.tyres.iter().flatten())
+            .filter(|fit| fit.used_tread_pct.is_none() && !fit.compound.wet)
+            .count()
+    };
+    let fits_two = moves.iter().any(|m| match m {
+        Move::StayOut => false,
+        Move::BoxNow(s)
+        | Move::BoxOpposite { service: s, .. }
+        | Move::Mirror { service: s, .. } => new_dry(s) == 2,
+    });
+    if !fits_two {
+        failures.push("no root move fits exactly the 2 new tyres left".to_string());
+    }
+    if !cfg!(debug_assertions) && screen_ms > 20.0 {
+        failures.push(format!("the root moves took {screen_ms:.1} ms, over 20 ms"));
+    }
+
+    // The tyre time against the dry race's stops by tyres changed, as the engine costs a stop
+    let src = (SOURCES.iter())
+        .find(|src| src.name == "stops/02-lmp2-2h-dry")
+        .unwrap();
+    let dry = Race::new(src, replay(Path::new(src.path)).unwrap());
+    let most_laps = *(dry.cars.iter()).max_by_key(|v| dry.last_lap[v]).unwrap();
+    print_corners(
+        src.name,
+        most_laps,
+        &dry.calibration(None, Some(most_laps), 0),
+    );
+    let costs = dry.pool(None, None).estimate_pit_costs(
+        &dry.r.fit.track,
+        &dry.class,
+        dry.uses_energy(),
+        None,
+        ShippedPriors::shipped(),
+    );
+    // By tyres changed: each stop's error, fuel added, which stop of the car's it is, and its own
+    // four-tyre time (its time beyond the fill, scaled to four tyres)
+    let mut errors: BTreeMap<u8, Vec<(f64, f64, usize, f64)>> = BTreeMap::new();
+    for stop in dry.stops.values().flat_map(BTreeMap::values) {
+        let (Some(stationary_s), Some(&added)) = (
+            stop.stationary_s.filter(|s| *s > 0.0),
+            dry.r.stop_fuel_l.get(&(stop.vehicle_id, stop.lap)),
+        ) else {
+            continue;
+        };
+        if stop.repaired == Some(true) {
+            continue;
+        }
+        let work = StopWork {
+            at: (src.name, stop.vehicle_id, stop.lap),
+            stationary_s,
+            added,
+            wheels: dry.wheels_changed(stop),
+        };
+        let model = work.model_s(
+            costs.refuel_rate_l_per_s,
+            costs.tyre_change_s,
+            costs.tyres_after_fuel,
+        );
+        let nth = dry.stops[&stop.vehicle_id]
+            .keys()
+            .position(|&lap| lap == stop.lap)
+            .map_or(0, |i| i + 1);
+        let own_s = (stationary_s - added / costs.refuel_rate_l_per_s) * 4.0
+            / f64::from(work.wheels.max(1));
+        errors
+            .entry(work.wheels)
+            .or_default()
+            .push((stationary_s - model, added, nth, own_s));
+    }
+    println!(
+        "{}: four tyres {:.2} s ({}), refuel {:.3} L/s",
+        src.name,
+        costs.tyre_change_s,
+        if costs.tyres_after_fuel {
+            "after the fill"
+        } else {
+            "during it"
+        },
+        costs.refuel_rate_l_per_s
+    );
+    for (wheels, stops) in &errors {
+        let n = stops.len() as f64;
+        let error: Vec<f64> = stops.iter().map(|s| s.0).collect();
+        let mut nth: Vec<usize> = stops.iter().map(|s| s.2).collect();
+        nth.sort_unstable();
+        nth.dedup();
+        let mut own: Vec<f64> = stops.iter().map(|s| s.3).collect();
+        println!(
+            "  {wheels} tyres: {} stops (the car's stop {nth:?}), {:.1} L added on average; \
+             mean absolute error {:.2} s, mean {:+.2} s; own four-tyre time median {:.2} s",
+            stops.len(),
+            stops.iter().map(|s| s.1).sum::<f64>() / n,
+            mae(&error),
+            error.iter().sum::<f64>() / n,
+            median(&mut own).unwrap_or(f64::NAN),
+        );
+    }
+    if !errors.contains_key(&2) || !errors.contains_key(&4) {
+        failures.push("no 2- or no 4-tyre stops to compare".to_string());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Processor time the calling thread has used (s), user and kernel; NaN off Windows
