@@ -11,6 +11,8 @@ use std::time::Instant;
 
 /// The oldest a commentary remark may be when it's said (s): what it's about is past by then
 const MAX_COMMENTARY_AGE_S: f64 = 35.0;
+/// The same for a remark about a gap, a pass or a stop, whose figures are out in seconds
+const MAX_TIME_SENSITIVE_COMMENTARY_AGE_S: f64 = 20.0;
 /// Seconds kept clear before each braking point: the pilot's headspace before the board
 pub const BRAKE_BUFFER_S: f64 = 1.5;
 /// Speed below which the car counts as stopped (m/s), free to talk to even inside a braking zone
@@ -282,6 +284,11 @@ pub struct SchedulerContext<'a> {
     pub epoch_crossed: bool,
     /// The leader has finished: the race analyst's calls are over
     pub race_over: bool,
+    /// The player's car has a flat tyre or a wheel off, parts detached or an engine overheating:
+    /// the commentary waiting is about a race that's gone
+    pub car_trouble: bool,
+    /// Session time of the player's latest impact: the commentary written before it is stale
+    pub last_impact_s: Option<f64>,
     /// The player has finished: so is the commentary, but for what it says about that
     pub player_finished: bool,
 }
@@ -367,22 +374,29 @@ pub fn is_proactive_stale(
 }
 
 /// Whether the commentary `remark`, waiting since `enqueued_wall`, is no longer worth saying: too
-/// old, or its session or the player's part in it is over
+/// old, the car in trouble or hit since it was written, or its session or the player's part in it
+/// is over
 fn is_commentary_stale(
     remark: &QueuedCommentary,
     enqueued_wall: Instant,
     ctx: &SchedulerContext<'_>,
 ) -> bool {
+    let max_age_s = match remark.time_sensitive {
+        true => MAX_TIME_SENSITIVE_COMMENTARY_AGE_S,
+        false => MAX_COMMENTARY_AGE_S,
+    };
     // Wall-clock too, for a sim paused with its clock frozen
     let waited = ctx.now_wall.saturating_duration_since(enqueued_wall);
     let elsewhere = ctx.track.is_some_and(|track| {
         track.epoch != remark.epoch
-            || track.session_time_s >= remark.baseline_session_time_s + MAX_COMMENTARY_AGE_S
+            || track.session_time_s >= remark.baseline_session_time_s + max_age_s
     });
+    let troubled = ctx.car_trouble
+        || (ctx.last_impact_s).is_some_and(|impact| impact > remark.baseline_session_time_s);
     ctx.epoch_crossed
         || elsewhere
-        || waited.as_secs_f64() >= MAX_COMMENTARY_AGE_S
-        || (ctx.player_finished && !remark.allow_after_finish)
+        || waited.as_secs_f64() >= max_age_s
+        || (!remark.allow_after_finish && (ctx.player_finished || troubled))
 }
 
 /// Whether speech of `duration_s` can start now without running into a braking zone
@@ -951,6 +965,8 @@ mod tests {
             turn_active: false,
             epoch_crossed: false,
             race_over: false,
+            car_trouble: false,
+            last_impact_s: None,
             player_finished: false,
         }
     }
@@ -971,6 +987,7 @@ mod tests {
             epoch: 1,
             baseline_session_time_s: 100.0,
             allow_after_finish: false,
+            time_sensitive: false,
         }
     }
 
@@ -1060,6 +1077,63 @@ mod tests {
             ..ctx(now, Some(&track))
         };
         assert!(dropped(&crossed));
+    }
+
+    #[test]
+    fn time_sensitive_commentary_ages_out_in_20s_while_the_rest_keeps_35s() {
+        let now = Instant::now();
+        let track = track();
+        let dropped = |sensitive: bool, ctx: &SchedulerContext<'_>| {
+            let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
+            let remark = QueuedCommentary {
+                time_sensitive: sensitive,
+                ..remark(1)
+            };
+            scheduler.enqueue_commentary(remark, now);
+            scheduler.set_commentary_ready(audio(3.0));
+            // Even while something else is heard
+            let busy = SchedulerContext { spotter_busy: true, ..*ctx };
+            scheduler.step(&busy, never).commentary_dropped == Some(1)
+        };
+        let later = |s| now + Duration::from_secs(s);
+        // Waited out in the scheduler
+        assert!(!dropped(true, &ctx(later(19), Some(&track))));
+        assert!(dropped(true, &ctx(later(20), Some(&track))));
+        assert!(!dropped(false, &ctx(later(34), Some(&track))));
+        // Or gone by on the session's clock
+        let at = |session_time_s| TrackNow { session_time_s, ..track.clone() };
+        assert!(!dropped(true, &ctx(now, Some(&at(119.0)))));
+        assert!(dropped(true, &ctx(now, Some(&at(120.0)))));
+        assert!(!dropped(false, &ctx(now, Some(&at(120.0)))));
+    }
+
+    #[test]
+    fn commentary_drops_at_once_on_car_trouble_or_a_newer_impact_but_not_the_flag() {
+        let now = Instant::now();
+        let track = track();
+        let quiet = ctx(now, Some(&track));
+        let hit = |at| SchedulerContext { last_impact_s: Some(at), ..quiet };
+        let trouble = SchedulerContext { car_trouble: true, ..quiet };
+        let flag = |ctx: &SchedulerContext<'_>| {
+            let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
+            let flag = QueuedCommentary { allow_after_finish: true, ..remark(2) };
+            scheduler.enqueue_commentary(flag, now);
+            scheduler.set_commentary_ready(audio(3.0));
+            remarked(&scheduler.step(ctx, never))
+        };
+
+        // A flat, a part off or an engine too hot: the waiting remark is dropped, spotter or not
+        for ctx in [trouble, SchedulerContext { spotter_busy: true, ..trouble }] {
+            let out = commentary(now).step(&ctx, never);
+            assert_eq!((remarked(&out), out.commentary_dropped), (None, Some(1)));
+        }
+        // A hit after the moment it was about (at 100 s) drops it, one before doesn't
+        let out = commentary(now).step(&hit(100.5), never);
+        assert_eq!((remarked(&out), out.commentary_dropped), (None, Some(1)));
+        assert_eq!(remarked(&commentary(now).step(&hit(99.0), never)), Some(1));
+        // The chequered flag is still said
+        assert_eq!(flag(&trouble), Some(2));
+        assert_eq!(flag(&hit(100.5)), Some(2));
     }
 
     #[test]

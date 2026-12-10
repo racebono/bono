@@ -353,6 +353,7 @@ impl Worker {
                             epoch: moment.epoch,
                             baseline_session_time_s: moment.session_time_s,
                             allow_after_finish: moment.allow_after_finish,
+                            time_sensitive: moment.time_sensitive,
                         });
                         // The engineer tells what becomes of it
                         return;
@@ -642,6 +643,8 @@ pub(crate) mod tests {
                 epoch: 1,
                 baseline_session_time_s: 1003.0,
                 allow_after_finish: false,
+                // A rival's stop is past within seconds
+                time_sensitive: true,
             }
         );
         // Heard: the next routine moment keeps quiet for a while

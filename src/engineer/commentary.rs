@@ -36,4 +36,6 @@ pub struct QueuedCommentary {
     pub baseline_session_time_s: f64,
     /// Still worth hearing once the player has finished
     pub allow_after_finish: bool,
+    /// About a gap, a pass or a stop that's past within seconds: it ages out sooner
+    pub time_sensitive: bool,
 }

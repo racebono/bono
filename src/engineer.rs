@@ -1749,6 +1749,14 @@ impl Engineer {
         let race_over = (self.progress.as_ref())
             .and_then(|progress| progress.race.as_ref())
             .is_some_and(|race| race.phase.as_deref() == Some("over"));
+        let car_trouble = (self.progress.as_ref())
+            .and_then(|progress| progress.race.as_ref())
+            .is_some_and(|race| {
+                race.tire_flat_or_detached || race.parts_detached || race.engine_overheating
+            });
+        let last_impact_s = (self.progress.as_ref())
+            .and_then(|progress| progress.pulse.as_ref())
+            .and_then(|pulse| Some(pulse.session_time_s - pulse.last_impact_ago_s?));
         let now = self.now();
         let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
         // A call already let go is checked until it starts, as one parked is
@@ -1773,6 +1781,8 @@ impl Engineer {
             turn_active: self.turn.is_some(),
             epoch_crossed,
             race_over,
+            car_trouble,
+            last_impact_s,
             player_finished: (self.progress.as_ref())
                 .and_then(|progress| progress.pulse.as_ref())
                 .is_some_and(|pulse| pulse.player_finished),
@@ -7842,6 +7852,7 @@ mod tests {
             epoch: 1,
             baseline_session_time_s: 100.0,
             allow_after_finish: false,
+            time_sensitive: false,
         }
     }
 
