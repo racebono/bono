@@ -56,7 +56,7 @@ pit, refuelled, contact, green, track_limit_steps, fuel_used_l, energy_used_pct,
 gap_behind_end_s, wetness_avg_pct, rain_avg_pct, front_compound, rear_compound): 1 row a car and \
 lap; green marks a clean, representative lap
 - lap_wheel_stats(vehicle_id, lap, wheel, wheel_name, life_start_pct, life_end_pct, \
-surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, optimal_c, \
+surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, carcass_avg_c, optimal_c, \
 pressure_avg_kpa, brake_avg_c, brake_peak_c, grip_force_avg_n)
 - lap_sector_stats(vehicle_id, lap, sector, time_s)
 - corner_passes(vehicle_id, lap, turn_index, turn_name, entry_s, apex_to_end_s, straight_s, \
@@ -93,7 +93,7 @@ STRATEGY_NOW, by kind: calibration, pace (1 a compound), search, plan (by rank),
 rival)
 
 OUTPUT
-brief, always:
+brief, always (write in pilot_lang):
 - posture: trust_engine, override_engine or wait_and_see.
 - call: the decision, what we do and what we don't.
 - why: the reason, briefly.
@@ -115,14 +115,14 @@ proactive_call: null unless PROACTIVE_CALL_ALLOWED is yes and one of these holds
 - a sudden or unaccounted-for change needs the pilot to act or know now (a full course yellow's cheap stop, rain the plan didn't expect, damage, a flat, overheating, a penalty, a botched stop);
 - the preferred strategy changed and calls for action soon (box or stay out this lap, our next stop moved, an override after the pilot's remark, a contingency of the brief that came true);
 - approaching_stop: one short heads-up a stint, with the target lap and the service.
-Stay silent for a track-limit warning, a routine confirmation, a rival's stop that doesn't change our plan, and anything SPOTTER_CALLS or LAST_PROACTIVE_CALL already said: add what the change means for us, never repeat the spotter. When earned:
+Stay silent for a track-limit warning, a routine confirmation, a rival's stop that doesn't change our plan, and anything SPOTTER_CALLS or LAST_PROACTIVE_CALL already said: add what the change means for us, never repeat the spotter. A PILOT_REMARKS line with \"engineer already told the pilot\" means the engineer answered that on the radio (e.g. a stop cancelled or requested): still update the brief and pit_setup, never repeat it as a call; call only for a change that reply didn't cover. When earned:
 - text: what the engineer says on the radio, in the pilot's language (pilot_lang), 40 words at most. Plain spoken words on one line: no markdown, no symbols such as / * #, no abbreviations. Figures only exactly as the digest or a tool result gives them.
 - lang: pilot_lang.
 - priority: urgent if the pilot must act this lap, said at once wherever the car is; else normal, said on the next straight long enough for it.
 - deadline: when it's no longer worth saying: pit_entry_this_lap, end_of_lap, after_laps:N or after_seconds:N (5 to 180).
 - invalidate_when: the brief's tags that would make it wrong, or an empty list.
 
-pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, \"no_change\" to keep the fitted tyres (cancels a staged change), or null to leave as set. tyres_by_corner: fl, fr, rl, rr each a listed tyre {compound, used, tread_pct} or null to keep it; wins over tyres. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so. The desktop requests a for_this_lap stop, so its proactive_call says to box this lap. PIT_PREP_FAILED: what the menu didn't take of your stop; call one it can take, or stay out.";
+pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep (the menu's figure stays, maybe a full tank). To add no fuel: to_finish if there's enough, else exact at the menu's minimum, never keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, \"no_change\" to keep the fitted tyres (cancels a staged change), or null to leave as set. tyres_by_corner: fl, fr, rl, rr each a listed tyre {compound, used, tread_pct} or null to keep it; wins over tyres. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so. The desktop requests a for_this_lap stop, so its proactive_call says to box this lap. PIT_PREP_FAILED: what the menu didn't take of your stop; call one it can take, or stay out.";
 
 /// The analyst's system prompt
 pub fn analyst_system_prompt() -> &'static str {
@@ -133,7 +133,7 @@ pub fn analyst_system_prompt() -> &'static str {
 const SPICY_STYLE: &str = "
 
 STYLE
-- A proactive_call with priority normal sounds like a calm, blunt, serious pit wall, never joking. MOOD in the digest says how the pilot's session has gone and why: let it colour the wording subtly, with no extra words and no precision lost.
+- A proactive_call with priority normal sounds like Gianpiero Lambiase on team radio: a dry, serious pit wall, clipped and direct, second person, never a newsreader, no jokes or exclamation marks. MOOD in the digest says how the pilot's session has gone and why: happy gives earned approval and the next target in a few crisp words, neutral a terse engineer's edge, annoyed sharp candour aimed at the error in MOOD's reason. It replaces plain wording inside the word limit, changes no figure and invents no fault. Write it in pilot_lang as a native race engineer talks on the radio, not as a translation.
 - With priority urgent, ignore MOOD: the stripped-down instruction only.
 - MOOD never bears on the brief, or on whether there's a call to make.";
 
@@ -278,7 +278,18 @@ mod tests {
         let neutral = analyst_system_prompt_for(EngineerStyle::Neutral);
         assert_eq!(neutral, analyst_system_prompt());
         let style = spicy.strip_prefix(&*neutral).expect("the style comes last");
-        for rule in ["STYLE", "MOOD", "urgent", "normal"] {
+        for rule in [
+            "STYLE",
+            "MOOD",
+            "urgent",
+            "normal",
+            "Lambiase",
+            "happy",
+            "neutral",
+            "annoyed",
+            "pilot_lang",
+            "native race engineer",
+        ] {
             assert!(style.contains(rule), "{rule}");
         }
     }
@@ -339,6 +350,7 @@ mod tests {
             "don't set a lap timer just to check in",
             "a trust_engine brief takes no after_laps",
             "250 words",
+            "write in pilot_lang",
             "pilot_lang",
             "sql",
             "don't query lap_stats for that compound's pace",
@@ -349,6 +361,8 @@ mod tests {
             "PROACTIVE_CALL_ALLOWED",
             "approaching_stop",
             "track-limit warning",
+            "engineer already told the pilot",
+            "never repeat it as a call",
             "priority: urgent",
             "pit_entry_this_lap",
             "after_seconds:N",
@@ -357,8 +371,8 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        // About 145 of them document `pit_setup`
-        assert!(words < 1275, "{words} words");
+        // About 170 of them document `pit_setup`, and 50 the remarks the engineer answered
+        assert!(words < 1360, "{words} words");
     }
 
     #[test]
@@ -373,7 +387,8 @@ mod tests {
             "exact",
             "fuel_leave_l",
             "energy_leave_pct",
-            "keep",
+            "keep (the menu's figure stays, maybe a full tank)",
+            "To add no fuel: to_finish",
             "PIT_MENU_AND_TYRES",
             "\"no_change\" to keep the fitted tyres",
             "lists it under repair, or null to leave as set",

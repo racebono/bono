@@ -5,10 +5,14 @@
 //! Bono never touches the menu with the car in the pit lane or stopped in its box, outside green
 //! or full course yellow running, or in a field the pilot changed since our last stop (on the
 //! radio or the MFD): a field that no longer reads as Bono last saw or set it is the pilot's
-//! until the stop. What reads or writes the game runs on the runtime, through a [`PitTool`] that
-//! takes turns with the conversation's.
+//! until the stop. LMU itself changes the tyres and the repair when the car is damaged: those
+//! aren't taken for the pilot's. What reads or writes the game runs on the runtime, through a
+//! [`PitTool`] that takes turns with the conversation's.
 
-use super::brief::{PitFuelMode, PitSetup};
+use super::{
+    brief::{PitFuelMode, PitSetup},
+    gate::GateInput,
+};
 use crate::{
     engineer::{pit::PitTool, strategy::Compound, tool::ToFinish},
     sim::pit::{
@@ -18,11 +22,39 @@ use crate::{
 };
 use std::{sync::Arc, time::Duration};
 
+/// Our car's damage, as the latest tick has it
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Damage {
+    /// The most damaged mechanical part (0-1)
+    max: f64,
+    parts_detached: bool,
+    tire_flat_or_detached: bool,
+}
+
+impl Damage {
+    pub fn of(race: &GateInput) -> Self {
+        Self {
+            max: race.max_damage,
+            parts_detached: race.parts_detached,
+            tire_flat_or_detached: race.tire_flat_or_detached,
+        }
+    }
+
+    /// Whether the car was damaged, or a tyre went flat, since `last`
+    pub fn worse_than(&self, last: &Damage) -> bool {
+        self.max > last.max
+            || (self.parts_detached && !last.parts_detached)
+            || (self.tire_flat_or_detached && !last.tire_flat_or_detached)
+    }
+}
+
 /// What Bono last saw set in the menu, or set itself, since our last stop
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seen {
     /// Our car's completed stops when it was seen
     pit_stops: u32,
+    /// Our car's damage when it was seen
+    damage: Damage,
     fuel: Option<f64>,
     tyres: Option<[Option<Tyre>; 4]>,
     repair: Option<usize>,
@@ -39,11 +71,14 @@ pub struct Edited {
 }
 
 impl Seen {
-    /// The menu now, after it was `last` seen, with our car's stops at `pit_stops`: a field that
-    /// reads otherwise was changed by the pilot. Another stop count starts over.
-    pub fn observe(last: Option<&Seen>, pit_stops: u32, menu: &PitMenu) -> Seen {
+    /// The menu now, after it was `last` seen, with our car's stops at `pit_stops` and its
+    /// `damage`: a field that reads otherwise was changed by the pilot, except the tyres and the
+    /// repair when the car was damaged in between, which LMU changes itself. Another stop count
+    /// starts over.
+    pub fn observe(last: Option<&Seen>, pit_stops: u32, damage: Damage, menu: &PitMenu) -> Seen {
         let mut now = Seen {
             pit_stops,
+            damage,
             fuel: fuel_now(menu),
             tyres: tyres_now(menu),
             repair: repair_now(menu),
@@ -53,14 +88,16 @@ impl Seen {
             let differs = |a: Option<f64>, b: Option<f64>| {
                 a.zip(b).is_some_and(|(a, b)| (a - b).abs() > 1e-6)
             };
+            let by_game = damage.worse_than(&last.damage);
             now.edited = Edited {
                 fuel: last.edited.fuel || differs(last.fuel, now.fuel),
                 tyres: last.edited.tyres
-                    || (last.tyres.as_ref())
-                        .zip(now.tyres.as_ref())
-                        .is_some_and(|(a, b)| a != b),
+                    || (!by_game
+                        && (last.tyres.as_ref())
+                            .zip(now.tyres.as_ref())
+                            .is_some_and(|(a, b)| a != b)),
                 repair: last.edited.repair
-                    || last.repair.zip(now.repair).is_some_and(|(a, b)| a != b),
+                    || (!by_game && last.repair.zip(now.repair).is_some_and(|(a, b)| a != b)),
             };
         }
         now
@@ -248,6 +285,8 @@ pub struct Plan {
     pub change: Option<PitChange>,
     /// What it asked for that this menu can't take, or that couldn't be worked out
     pub unavailable: Vec<&'static str>,
+    /// A field the pilot changed isn't as it asked for: left as the pilot set it
+    pub kept: bool,
 }
 
 /// What `setup` changes in `menu`, around the fields the pilot `edited`; only its fuel when
@@ -262,53 +301,53 @@ pub fn plan(
 ) -> Plan {
     let mut change = PitChange::default();
     let mut unavailable = Vec::new();
-    if !edited.fuel {
-        match fuel_target(setup, menu, to_finish) {
-            Ok(Some((field, target, band))) => {
-                let now = fuel_now(menu).unwrap_or(f64::NAN);
-                if !((target - now).abs() <= band) {
-                    match field {
-                        Level::Energy => change.energy_leave_pct = Some(target),
-                        Level::Fuel => change.fuel_leave_l = Some(target),
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(()) => unavailable.push("fuel"),
-        }
-    }
-    if !fuel_only && !edited.tyres {
-        let tyres = match (&setup.tyres_by_corner, setup.tyres.as_deref()) {
-            (Some(corners), _) => Some(corner_change(corners, menu, new_tyres_left)),
-            (None, Some(compound)) => Some(tyre_change(compound, menu)),
-            (None, None) => None,
-        };
-        match tyres {
-            Some(Ok(tyres)) => change.tyres = tyres.unwrap_or_default(),
-            Some(Err(())) => unavailable.push("tyres"),
-            None => {}
-        }
+    let mut kept = false;
+    let now = fuel_now(menu).unwrap_or(f64::NAN);
+    let fuel = fuel_target(setup, menu, to_finish)
+        .map(|target| target.filter(|(_, target, band)| !((target - now).abs() <= *band)));
+    match fuel {
+        Ok(None) => {}
+        _ if edited.fuel => kept = true,
+        Ok(Some((Level::Energy, target, _))) => change.energy_leave_pct = Some(target),
+        Ok(Some((Level::Fuel, target, _))) => change.fuel_leave_l = Some(target),
+        Err(()) => unavailable.push("fuel"),
     }
     if !fuel_only {
-        if let Some(option) = setup.repair.as_deref().filter(|_| !edited.repair) {
-            match repair_change(option, menu) {
-                Ok(repair) => change.repair = repair,
-                Err(()) => unavailable.push("repair"),
-            }
+        let tyres = match (&setup.tyres_by_corner, setup.tyres.as_deref()) {
+            (Some(corners), _) => corner_change(corners, menu, new_tyres_left),
+            (None, Some(compound)) => tyre_change(compound, menu),
+            (None, None) => Ok(None),
+        };
+        match tyres {
+            Ok(None) => {}
+            _ if edited.tyres => kept = true,
+            Ok(Some(tyres)) => change.tyres = tyres,
+            Err(()) => unavailable.push("tyres"),
+        }
+        let repair =
+            (setup.repair.as_deref()).map_or(Ok(None), |option| repair_change(option, menu));
+        match repair {
+            Ok(None) => {}
+            _ if edited.repair => kept = true,
+            Ok(repair) => change.repair = repair,
+            Err(()) => unavailable.push("repair"),
         }
     }
     Plan {
         change: (change != PitChange::default()).then_some(change),
         unavailable,
+        kept,
     }
 }
 
 /// What a prepare did, for the call it goes with
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Nothing written or requested: the menu had it already, it's the pilot's, or the car can't
-    /// be prepared where it is
+    /// Nothing written or requested: the menu had it already, or the car can't be prepared where
+    /// it is
     Unchanged,
+    /// A field the pilot changed isn't as asked for, and was left: the rest is as asked for
+    Kept,
     /// Written or the stop requested, and the menu shows all of it
     Set,
     /// Something asked for isn't done: not offered, not taken, or the change or the stop request
@@ -317,11 +356,11 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// A few words to add to the call, in the pilot's language `lang`: none when nothing changed,
-    /// or in a language without them
+    /// A few words to add to the call, in the pilot's language `lang`: none when nothing changed or
+    /// the pilot's own settings were left, or in a language without them
     pub fn words(self, lang: &str) -> Option<&'static str> {
         Some(match (self, lang) {
-            (Self::Unchanged, _) => return None,
+            (Self::Unchanged | Self::Kept, _) => return None,
             (Self::Set, "en") => "Pit menu is set.",
             (Self::Set, "es") => "Menú de boxes preparado.",
             (Self::Set, "fr") => "Menu des stands prêt.",
@@ -386,6 +425,7 @@ pub async fn prepare(
     tool: &PitTool,
     seen: &SeenStore,
     pit_stops: u32,
+    damage: Damage,
     racing: bool,
     setup: Option<PitSetup>,
     fuel_only: bool,
@@ -401,7 +441,7 @@ pub async fn prepare(
     let mut attempt = 0;
     let (mut outcome, failed, position) = loop {
         let (outcome, failed, position) = write_once(
-            tool, &mut seen, pit_stops, racing, &setup, fuel_only, &to_finish,
+            tool, &mut seen, pit_stops, damage, racing, &setup, fuel_only, &to_finish,
             new_tyres_left,
         )
         .await;
@@ -457,6 +497,7 @@ async fn write_once(
     tool: &PitTool,
     seen: &mut Option<Seen>,
     pit_stops: u32,
+    damage: Damage,
     racing: bool,
     setup: &Option<PitSetup>,
     fuel_only: bool,
@@ -467,7 +508,7 @@ async fn write_once(
     let (setup, to_finish) = (setup.clone(), to_finish.clone());
     let result = tool
         .change_with(move |menu| {
-            let now = Seen::observe(last.as_ref(), pit_stops, menu);
+            let now = Seen::observe(last.as_ref(), pit_stops, damage, menu);
             let plan = match setup.filter(|_| racing && may_change(menu)) {
                 Some(setup) => plan(
                     &setup,
@@ -479,10 +520,10 @@ async fn write_once(
                 ),
                 None => Plan::default(),
             };
-            ((now, plan.unavailable, menu.position), plan.change)
+            ((now, plan.unavailable, plan.kept, menu.position), plan.change)
         })
         .await;
-    let ((mut now, unavailable, mut position), applied) = match result {
+    let ((mut now, unavailable, kept, mut position), applied) = match result {
         Ok(result) => result,
         Err(e) => {
             log::warn!("Couldn't prepare the stop in the pit menu: {e:#}");
@@ -495,10 +536,12 @@ async fn write_once(
             unavailable.join(", ")
         );
     }
+    if kept {
+        log::info!("Left what the pilot set in the pit menu, though the stop asked for another");
+    }
     let mut failed: Vec<String> = unavailable.iter().map(|field| field.to_string()).collect();
-    let outcome = match applied {
-        None if failed.is_empty() => Outcome::Unchanged,
-        None => Outcome::Incomplete,
+    let done = match applied {
+        None => Outcome::Unchanged,
         Some(applied) => {
             now.set_by_us(&applied.menu);
             position = applied.menu.position;
@@ -509,11 +552,13 @@ async fn write_once(
                 );
             }
             failed.extend(applied.missing);
-            match failed.is_empty() {
-                true => Outcome::Set,
-                false => Outcome::Incomplete,
-            }
+            Outcome::Set
         }
+    };
+    let outcome = match (failed.is_empty(), kept) {
+        (false, _) => Outcome::Incomplete,
+        (true, true) => Outcome::Kept,
+        (true, false) => done,
     };
     *seen = Some(now);
     (outcome, failed, Some(position))
@@ -683,7 +728,10 @@ pub(crate) mod tests {
         };
         assert_eq!(
             plan(&wets, &menu, &to_finish(60.0, 8.0), edited, false, None),
-            Plan::default()
+            Plan {
+                kept: true,
+                ..Plan::default()
+            }
         );
         // The lap's sync touches the fuel only
         let synced = plan(
@@ -715,7 +763,8 @@ pub(crate) mod tests {
             missing,
             Plan {
                 change: None,
-                unavailable: vec!["tyres"]
+                unavailable: vec!["tyres"],
+                kept: false,
             }
         );
     }
@@ -823,7 +872,8 @@ pub(crate) mod tests {
                 tyres: true,
                 ..Edited::default()
             };
-            assert_eq!(planned(&menu, edited, false), Plan::default());
+            let left = planned(&menu, edited, false);
+            assert_eq!((left.change, left.kept), (None, true));
             assert_eq!(planned(&menu, Edited::default(), true), Plan::default());
         }
         let mut without = menu();
@@ -904,28 +954,28 @@ pub(crate) mod tests {
     #[test]
     fn edits_are_told_from_what_bono_saw_until_the_next_stop() {
         let menu = menu_at(80.0);
-        let first = Seen::observe(None, 1, &menu);
+        let first = Seen::observe(None, 1, Damage::default(), &menu);
         assert_eq!(first.edited, Edited::default());
         // The same menu: nothing edited
         assert_eq!(
-            Seen::observe(Some(&first), 1, &menu).edited,
+            Seen::observe(Some(&first), 1, Damage::default(), &menu).edited,
             Edited::default()
         );
         // The pilot changed the energy on the MFD
-        let edited = Seen::observe(Some(&first), 1, &menu_at(70.0));
+        let edited = Seen::observe(Some(&first), 1, Damage::default(), &menu_at(70.0));
         assert!(edited.edited.fuel && !edited.edited.tyres);
         // It stays the pilot's, even set back
-        assert!(Seen::observe(Some(&edited), 1, &menu).edited.fuel);
+        assert!(Seen::observe(Some(&edited), 1, Damage::default(), &menu).edited.fuel);
         // Until our next stop
         assert_eq!(
-            Seen::observe(Some(&edited), 2, &menu).edited,
+            Seen::observe(Some(&edited), 2, Damage::default(), &menu).edited,
             Edited::default()
         );
         // What Bono set isn't the pilot's
         let mut ours = first.clone();
         ours.set_by_us(&menu_at(60.0));
         assert_eq!(
-            Seen::observe(Some(&ours), 1, &menu_at(60.0)).edited,
+            Seen::observe(Some(&ours), 1, Damage::default(), &menu_at(60.0)).edited,
             Edited::default()
         );
     }
@@ -933,6 +983,7 @@ pub(crate) mod tests {
     #[test]
     fn words_say_what_happened_in_the_pilots_language() {
         assert_eq!(Outcome::Unchanged.words("en"), None);
+        assert_eq!(Outcome::Kept.words("en"), None);
         assert_eq!(Outcome::Set.words("en"), Some("Pit menu is set."));
         assert!(Outcome::Incomplete.words("es").unwrap().contains("no todo"));
         assert_eq!(Outcome::Set.words("ja"), None);
@@ -1058,7 +1109,7 @@ pub(crate) mod tests {
             let setup = Some(setup(PitFuelMode::Full));
             let to_finish = ToFinish::default();
             let prepared = prepare(
-                &tool, &seen, 0, racing, setup, false, to_finish, false, None,
+                &tool, &seen, 0, Damage::default(), racing, setup, false, to_finish, false, None,
             )
             .await;
             let outcome = prepared.outcome;
@@ -1078,6 +1129,7 @@ pub(crate) mod tests {
                 &tool,
                 &seen,
                 stops,
+                Damage::default(),
                 true,
                 to_finish_setup.clone(),
                 true,
@@ -1098,7 +1150,7 @@ pub(crate) mod tests {
         assert_eq!(game.energy(), 66.0);
         // The pilot sets it on the MFD: theirs until the stop
         game.pilot_sets(90.0);
-        assert_eq!(sync(50.0, 0).await, Outcome::Unchanged);
+        assert_eq!(sync(50.0, 0).await, Outcome::Kept);
         assert_eq!(game.energy(), 90.0);
         // After our stop, it's prepared again
         assert_eq!(sync(50.0, 1).await, Outcome::Set);
@@ -1117,7 +1169,7 @@ pub(crate) mod tests {
         let to_finish = ToFinish::default();
         let setup = Some(setup);
         (prepare(
-            tool, &seen, 0, racing, setup, fuel_only, to_finish, false, None,
+            tool, &seen, 0, Damage::default(), racing, setup, fuel_only, to_finish, false, None,
         )
         .await)
             .outcome
@@ -1186,6 +1238,7 @@ pub(crate) mod tests {
             &tool,
             &seen,
             0,
+            Damage::default(),
             true,
             Some(slicks),
             false,
@@ -1219,6 +1272,7 @@ pub(crate) mod tests {
             tool,
             &seen,
             0,
+            Damage::default(),
             true,
             setup,
             false,
@@ -1264,6 +1318,134 @@ pub(crate) mod tests {
         assert_eq!(prepared.outcome, Outcome::Incomplete);
         assert!(!prepared.held_back && prepared.pressed);
         assert_eq!(game.requests(), vec![true]);
+    }
+
+    /// A flat tyre, with the suspension damaged
+    const FLAT: Damage = Damage {
+        max: 0.3,
+        parts_detached: false,
+        tire_flat_or_detached: true,
+    };
+
+    /// `menu` with a new Medium staged on the rear left, and a repair: as LMU sets it on a flat
+    fn staged_rear_left(mut menu: PitMenu) -> PitMenu {
+        menu.corners.as_mut().unwrap()[2].fitted = Some(0);
+        menu.repair.as_mut().unwrap().current = 1;
+        menu
+    }
+
+    #[test]
+    fn what_the_game_changes_on_damage_is_not_the_pilots() {
+        let (clean, staged) = (menu(), staged_rear_left(menu()));
+        let first = Seen::observe(None, 0, Damage::default(), &clean);
+        let dented = Damage {
+            max: 0.1,
+            ..Damage::default()
+        };
+        let lost_parts = Damage {
+            parts_detached: true,
+            ..Damage::default()
+        };
+        for damage in [FLAT, dented, lost_parts] {
+            let hit = Seen::observe(Some(&first), 0, damage, &staged);
+            assert_eq!(hit.edited, Edited::default(), "{damage:?}");
+            // No new damage since: what changes next is the pilot's
+            let after = Seen::observe(Some(&hit), 0, damage, &clean);
+            assert!(after.edited.tyres && after.edited.repair, "{damage:?}");
+        }
+        // The same change on a car that wasn't damaged is the pilot's, and stays so when it is
+        let pilots = Seen::observe(Some(&first), 0, Damage::default(), &staged);
+        assert!(pilots.edited.tyres && pilots.edited.repair);
+        let hit = Seen::observe(Some(&pilots), 0, FLAT, &clean);
+        assert!(hit.edited.tyres && hit.edited.repair);
+        // The energy isn't the game's to change
+        let refuelled = Seen::observe(Some(&first), 0, FLAT, &menu_at(70.0));
+        assert!(refuelled.edited.fuel);
+    }
+
+    /// New Mediums on the rear axle only and the bodywork repaired, this lap
+    fn rears_and_repair(fuel_mode: PitFuelMode) -> PitSetup {
+        let new = Some(medium(false, None));
+        PitSetup {
+            fuel_mode,
+            repair: Some("Reparar carrocería".into()),
+            ..by_corner([None, None, new.clone(), new])
+        }
+    }
+
+    /// Looks at the menu, changes it to the game's on a flat, then prepares `setup` with the car's
+    /// `damage`
+    async fn prepare_after_change(
+        game: &Game,
+        tool: &PitTool,
+        setup: PitSetup,
+        damage: Damage,
+    ) -> Prepared {
+        let seen = SeenStore::default();
+        let to_finish = to_finish(60.0, 8.0);
+        prepare(
+            tool,
+            &seen,
+            0,
+            Damage::default(),
+            true,
+            None,
+            true,
+            to_finish,
+            false,
+            None,
+        )
+        .await;
+        let staged = staged_rear_left(game.menu.lock().unwrap().clone());
+        *game.menu.lock().unwrap() = staged;
+        prepare(
+            tool,
+            &seen,
+            0,
+            damage,
+            true,
+            Some(setup),
+            false,
+            to_finish,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_after_a_flat_is_set_over_the_games_own_changes() {
+        let (game, tool) = requesting(menu_at(100.0));
+        let setup = rears_and_repair(PitFuelMode::ToFinish);
+        let prepared = prepare_after_change(&game, &tool, setup, FLAT).await;
+        assert_eq!((prepared.outcome, prepared.pressed), (Outcome::Set, true));
+        let fitted = (game.menu.lock().unwrap().corners.as_ref().unwrap())
+            .each_ref()
+            .map(|c| c.fitted);
+        assert_eq!(fitted, [None, None, Some(0), Some(0)]);
+        // The full level the menu had is lowered to what reaching the flag takes
+        assert_eq!(game.energy(), 60.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_menu_left_as_the_pilot_set_it_is_not_said_to_be_set() {
+        // Nothing written, and the energy written around the pilot's tyres
+        for (fuel_mode, writes) in [(PitFuelMode::Keep, 0), (PitFuelMode::ToFinish, 1)] {
+            let (game, tool) = requesting(menu_at(100.0));
+            let setup = rears_and_repair(fuel_mode);
+            let prepared = prepare_after_change(&game, &tool, setup, Damage::default()).await;
+            // The stop is still requested
+            assert_eq!((prepared.outcome, prepared.pressed), (Outcome::Kept, true));
+            assert_eq!(game.writes(), writes, "{fuel_mode:?}");
+        }
+        // The pilot set what the stop asks for: the menu is as wanted
+        let (game, tool) = requesting(menu_at(100.0));
+        let setup = PitSetup {
+            repair: Some("Reparar carrocería".into()),
+            ..by_corner([None, None, Some(medium(false, None)), None])
+        };
+        let prepared = prepare_after_change(&game, &tool, setup, Damage::default()).await;
+        assert_eq!((prepared.outcome, game.writes()), (Outcome::Set, 0));
     }
 
     #[test]

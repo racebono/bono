@@ -274,6 +274,12 @@ impl Worker {
                 .on_outcome(moment.id, CommentaryOutcome::Dropped, self.now_s);
             return;
         }
+        log::debug!(
+            "Commentary moment {} sent to Easy: {} (mood: {})",
+            moment.id,
+            moment.summary,
+            (self.tracker.mood()).map_or_else(|| "none".to_owned(), |mood| mood.summary()),
+        );
         // The tracker only gives another while one is being written when it matters more
         self.writing = Some(Writing {
             reply: self.write(&moment, tick, known),
@@ -345,7 +351,7 @@ impl Worker {
             Ok(Reply { access, text }) => {
                 self.access = Some((moment.epoch, access));
                 match text.as_deref().map(spoken) {
-                    Some(Some(text)) => {
+                    Some(Ok(text)) => {
                         let _ = self.remarks.send(QueuedCommentary {
                             id: moment.id,
                             text,
@@ -353,12 +359,29 @@ impl Worker {
                             epoch: moment.epoch,
                             baseline_session_time_s: moment.session_time_s,
                             allow_after_finish: moment.allow_after_finish,
+                            time_sensitive: moment.time_sensitive,
                         });
                         // The engineer tells what becomes of it
                         return;
                     }
-                    Some(None) => CommentaryOutcome::Silenced,
-                    None => CommentaryOutcome::Dropped,
+                    Some(Err(unsaid)) => {
+                        match unsaid {
+                            Unsaid::Silence => {
+                                log::debug!("Commentary moment {}: Easy chose silence", moment.id)
+                            }
+                            reason => log::info!(
+                                "Commentary moment {}: Easy's reply isn't said ({reason:?}): \
+                                 {:?}",
+                                moment.id,
+                                text.as_deref().unwrap_or_default(),
+                            ),
+                        }
+                        CommentaryOutcome::Silenced
+                    }
+                    None => {
+                        log::debug!("Commentary moment {}: the account may not ask", moment.id);
+                        CommentaryOutcome::Dropped
+                    }
                 }
             }
             Err(error @ (MotivationError::AllowanceExhausted | MotivationError::Forbidden)) => {
@@ -405,13 +428,34 @@ fn question(summary: &str, spotter_calls: &VecDeque<(Instant, String)>) -> Strin
     )
 }
 
-/// What's said of Easy's `reply`: none if it has nothing to say, or isn't plain speech
-fn spoken(reply: &str) -> Option<String> {
+/// Why Easy's reply isn't said
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unsaid {
+    /// It replied [`SILENCE`]: the moment isn't worth a word
+    Silence,
+    Empty,
+    /// More than [`MAX_WORDS`] words or [`MAX_CHARS`] characters
+    TooLong,
+    /// Markdown, symbols or control characters: not plain speech
+    NotPlainSpeech,
+}
+
+/// What's said of Easy's `reply`, or why nothing is
+fn spoken(reply: &str) -> Result<String, Unsaid> {
     let text = reply.split_whitespace().collect::<Vec<_>>().join(" ");
     let words = text.split(' ').count();
     let written = |c: char| c.is_control() || "*#`/_[]<>|".contains(c);
-    let fits = words <= MAX_WORDS && text.chars().count() <= MAX_CHARS;
-    (!text.is_empty() && fits && !text.contains(written)).then_some(text)
+    if text.is_empty() {
+        Err(Unsaid::Empty)
+    } else if text.contains(SILENCE) {
+        Err(Unsaid::Silence)
+    } else if words > MAX_WORDS || text.chars().count() > MAX_CHARS {
+        Err(Unsaid::TooLong)
+    } else if text.contains(written) {
+        Err(Unsaid::NotPlainSpeech)
+    } else {
+        Ok(text)
+    }
 }
 
 #[cfg(test)]
@@ -580,26 +624,29 @@ pub(crate) mod tests {
         let says = |text: &str| spoken(text);
         assert_eq!(
             says(" Good lap.\nKeep it there. "),
-            Some("Good lap. Keep it there.".into())
+            Ok("Good lap. Keep it there.".into())
         );
-        assert_eq!(says("È a 2,1 secondi."), Some("È a 2,1 secondi.".into()));
-        for nothing in [
-            "",
-            "  ",
-            "[SILENCE]",
-            "[SILENCE].",
-            "**Good lap**",
-            "# Good",
-            "`good`",
-            "good/bad",
-            "good\u{7}",
+        assert_eq!(says("È a 2,1 secondi."), Ok("È a 2,1 secondi.".into()));
+        for (nothing, why) in [
+            ("", Unsaid::Empty),
+            ("  ", Unsaid::Empty),
+            ("[SILENCE]", Unsaid::Silence),
+            ("[SILENCE].", Unsaid::Silence),
+            ("**Good lap**", Unsaid::NotPlainSpeech),
+            ("# Good", Unsaid::NotPlainSpeech),
+            ("`good`", Unsaid::NotPlainSpeech),
+            ("good/bad", Unsaid::NotPlainSpeech),
+            ("good\u{7}", Unsaid::NotPlainSpeech),
         ] {
-            assert_eq!(says(nothing), None, "{nothing:?}");
+            assert_eq!(says(nothing), Err(why), "{nothing:?}");
         }
-        assert!(says(&["word"; 35].join(" ")).is_some());
-        assert!(says(&["word"; 36].join(" ")).is_none());
+        assert!(says(&["word"; 35].join(" ")).is_ok());
+        assert_eq!(says(&["word"; 36].join(" ")), Err(Unsaid::TooLong));
         // Without spaces
-        assert!(says(&"字".repeat(301)).is_none());
+        assert_eq!(says(&"字".repeat(301)), Err(Unsaid::TooLong));
+        // Too long wins over the symbols in it, so a regression in length is never mislabelled
+        let symbols_and_long = format!("**{}", ["word"; 40].join(" "));
+        assert_eq!(says(&symbols_and_long), Err(Unsaid::TooLong));
     }
 
     #[tokio::test]
@@ -642,6 +689,8 @@ pub(crate) mod tests {
                 epoch: 1,
                 baseline_session_time_s: 1003.0,
                 allow_after_finish: false,
+                // A rival's stop is past within seconds
+                time_sensitive: true,
             }
         );
         // Heard: the next routine moment keeps quiet for a while

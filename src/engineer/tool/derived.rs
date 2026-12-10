@@ -108,7 +108,7 @@ CREATE TABLE lap_wheel_stats (
     vehicle_id INTEGER NOT NULL, lap INTEGER NOT NULL, wheel INTEGER NOT NULL, wheel_name TEXT,
     life_start_pct REAL, life_end_pct REAL,
     surface_avg_c REAL, surface_peak_c REAL, inner_avg_c REAL, middle_avg_c REAL, outer_avg_c REAL,
-    optimal_c REAL, pressure_avg_kpa REAL, brake_avg_c REAL, brake_peak_c REAL,
+    carcass_avg_c REAL, optimal_c REAL, pressure_avg_kpa REAL, brake_avg_c REAL, brake_peak_c REAL,
     grip_force_avg_n REAL,
     PRIMARY KEY (vehicle_id, lap, wheel)
 ) WITHOUT ROWID;
@@ -3724,6 +3724,7 @@ impl Writer<'_> {
                     ("inner_avg_c", real(h.strips[0])),
                     ("middle_avg_c", real(h.strips[1])),
                     ("outer_avg_c", real(h.strips[2])),
+                    ("carcass_avg_c", real(h.carcass)),
                     ("optimal_c", real(celsius(h.optimal))),
                     ("pressure_avg_kpa", real(h.pressure)),
                     ("brake_avg_c", real(h.brake)),
@@ -11637,6 +11638,35 @@ mod tests {
         // The left edge is the hot one: outside on a left tyre, inside on a right tyre
         assert_eq!(rows[0], ["\"FL\"", "-8", "85", "100"]);
         assert_eq!(rows[3], ["\"RR\"", "8", "85", "100"]);
+    }
+
+    /// A lap's carcass temperature is the mean of its live readings: not the garage's 0 K, nor a
+    /// simulator's last reading
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wheel_stats_average_the_live_carcass_temperatures() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(
+            "UPDATE telemetry_wheel SET tire_carcass_temperature = 103;
+             UPDATE telemetry_wheel SET tire_carcass_temperature = -273.15 \
+                 WHERE wheel = 1 OR telemetry_id % 3 = 0;
+             UPDATE telemetry_wheel SET tire_carcass_temperature = 0 WHERE wheel = 2;
+             UPDATE telemetry_wheel SET tire_reading_time = 0 WHERE wheel = 3;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let rows = query(
+            &engineer,
+            "SELECT wheel_name, carcass_avg_c FROM lap_wheel_stats \
+             WHERE vehicle_id = 1 AND lap = 1 ORDER BY wheel",
+        )
+        .await;
+        assert_eq!(rows[0], ["\"FL\"", "103"]);
+        assert_eq!(rows[1], ["\"FR\"", "NULL"]);
+        assert_eq!(rows[2], ["\"RL\"", "NULL"]);
+        assert_eq!(rows[3], ["\"RR\"", "NULL"]);
     }
 
     /// Each wheel's grip force is the lap's mean of its lateral and longitudinal forces combined;
