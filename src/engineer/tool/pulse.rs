@@ -10,8 +10,6 @@ use crate::engineer::commentary::pulse::{
 };
 use crate::engineer::scheduler::STOPPED_SPEED_MPS;
 
-/// How much of the tyres' contact slides, on average, when the car is spinning
-const SPINNING: f64 = 0.6;
 /// An excursion whose corner isn't over by then is never timed: the car is parked, say
 const EXCURSION_WITHIN_S: f64 = 60.0;
 /// This far down on the best lap, it isn't a flying lap any more
@@ -59,7 +57,7 @@ pub fn pulse_sample(
          c.vehicle_id, c.vehicle_class, c.lap, c.laps_completed, c.class_position, c.position, \
          c.position_estimated, c.best_lap_s, c.track_limit_points_left, c.incident_points, \
          c.penalties, c.penalty_reason, c.last_impact_ago_s, c.in_pit_lane, c.in_garage, \
-         c.finish_status, c.speed_kmh, \
+         c.finish_status, c.speed_kmh, c.under_yellow, \
          MAX(COALESCE(c.engine_damage, 0), COALESCE(c.transmission_damage, 0), \
          COALESCE(c.aero_damage, 0), COALESCE(c.suspension_damage, 0)) AS damage, \
          (SELECT l.contact FROM lap_stats l WHERE l.vehicle_id = c.vehicle_id AND l.lap = c.lap) \
@@ -79,7 +77,8 @@ pub fn pulse_sample(
     let text = |name| r.text(name).map(str::to_owned);
     let class = text("vehicle_class");
     let under_fcy = r.b("under_fcy");
-    follow_excursion(conn, watch, vehicle, now, under_fcy || r.b("in_pit_lane"))?;
+    let excused = under_fcy || r.b("under_yellow") || r.b("in_pit_lane");
+    follow_excursion(conn, watch, vehicle, now, excused)?;
     follow_finish(watch, &r);
 
     let last_lap = match last_lap {
@@ -167,36 +166,37 @@ fn follow_excursion(
     excused: bool,
 ) -> rusqlite::Result<()> {
     if watch.off_since.is_none() {
-        // Grass, dirt or gravel under two wheels or more
+        // Grass, dirt or gravel under two wheels or more. Sliding tyres don't tell: some cars
+        // slide on every lap.
         let off = scalar::<bool>(
             conn,
             "SELECT COALESCE(SUM(surface_type IN (2, 3, 4)), 0) >= 2 \
-             OR COALESCE(AVG(sliding_fraction), 0) >= ?2 FROM wheels_now WHERE vehicle_id = ?1",
-            params![vehicle, SPINNING],
+             FROM wheels_now WHERE vehicle_id = ?",
+            [vehicle],
         )?;
         watch.off_since = (off == Some(true) && !excused).then_some(now);
         return Ok(());
     }
     let at_s = watch.off_since.unwrap_or(now);
-    let pass = row(
+    // The corner it happened in, and the one before, each with the player's usual time there
+    let passes = rows(
         conn,
-        "SELECT lap, turn_index, turn_name, total_s FROM corner_passes \
-         WHERE vehicle_id = ?1 AND entered_at_s <= ?2 AND entered_at_s + total_s >= ?2 \
-         ORDER BY entered_at_s DESC LIMIT 1",
+        "SELECT t.turn_name, t.total_s, (SELECT AVG(p.total_s) FROM corner_passes p \
+         JOIN lap_stats l ON l.vehicle_id = p.vehicle_id AND l.lap = p.lap \
+         WHERE p.vehicle_id = t.vehicle_id AND p.turn_index = t.turn_index AND p.lap <> t.lap \
+         AND l.green = 1 AND l.invalid = 0) AS usual_s, \
+         t.entered_at_s + t.total_s >= ?2 AS here \
+         FROM corner_passes t WHERE t.vehicle_id = ?1 AND t.entered_at_s <= ?2 \
+         AND t.total_s IS NOT NULL ORDER BY t.entered_at_s DESC LIMIT 2",
         params![vehicle, at_s],
     )?;
-    let (loss_s, corner) = match pass {
+    let time = |pass: &Row| pass.f("total_s").zip(pass.f("usual_s"));
+    let (loss_s, corner) = match passes.first().filter(|pass| pass.b("here")) {
         Some(pass) => {
-            let usual = scalar::<Option<f64>>(
-                conn,
-                "SELECT AVG(p.total_s) FROM corner_passes p \
-                 JOIN lap_stats l ON l.vehicle_id = p.vehicle_id AND l.lap = p.lap \
-                 WHERE p.vehicle_id = ? AND p.turn_index = ? AND p.lap <> ? \
-                 AND l.green = 1 AND l.invalid = 0",
-                params![vehicle, pass.i("turn_index"), pass.i("lap")],
-            )?
-            .flatten();
-            let loss = (pass.f("total_s").zip(usual)).map(|(total, usual)| total - usual);
+            // Cooling down or in the rain, they were as slow in the corner before
+            let pace = (passes.get(1).and_then(time))
+                .map_or(1.0, |(total, usual)| (total / usual).max(1.0));
+            let loss = time(pass).map(|(total, usual)| total - usual * pace);
             (
                 loss.filter(|_| !excused).unwrap_or(0.0),
                 corner_name(pass.text("turn_name")),
@@ -624,6 +624,44 @@ mod tests {
             sample(&conn, &mut watch).off_track_loss.unwrap().loss_s,
             0.0
         );
+    }
+
+    #[test]
+    fn sliding_tyres_or_a_yellow_are_no_excursion() {
+        let conn = tables();
+        let mut watch = PulseWatch::default();
+        // Some cars slide like that on every lap
+        conn.execute("UPDATE wheels_now SET sliding_fraction = 0.9", [])
+            .unwrap();
+        assert_eq!(sample(&conn, &mut watch).off_track_since_s, None);
+        conn.execute("UPDATE wheels_now SET surface_type = 2", [])
+            .unwrap();
+        conn.execute("UPDATE cars_now SET under_yellow = 1 WHERE is_player", [])
+            .unwrap();
+        assert_eq!(sample(&conn, &mut watch).off_track_since_s, None);
+        conn.execute("UPDATE cars_now SET under_yellow = 0 WHERE is_player", [])
+            .unwrap();
+        assert_eq!(sample(&conn, &mut watch).off_track_since_s, Some(600.0));
+    }
+
+    #[test]
+    fn excursion_on_a_slow_lap_costs_only_what_it_added() {
+        let conn = tables();
+        let mut watch = PulseWatch::default();
+        conn.execute("UPDATE wheels_now SET surface_type = 2", [])
+            .unwrap();
+        conn.execute("UPDATE race_state SET session_time_s = 620", [])
+            .unwrap();
+        sample(&conn, &mut watch);
+        // Cooling down, or in the rain: half as slow again in the corner before too
+        conn.execute(
+            "INSERT INTO corner_passes (vehicle_id, lap, turn_index, turn_name, entered_at_s, \
+             total_s) VALUES (1, 6, 1, 'Copse', 600, 15), (1, 6, 3, 'Stowe', 618, 15.5)",
+            [],
+        )
+        .unwrap();
+        let loss = sample(&conn, &mut watch).off_track_loss.unwrap();
+        assert!((loss.loss_s - 0.5).abs() < 1e-9, "{loss:?}");
     }
 
     #[test]

@@ -364,6 +364,15 @@ impl RawConfig {
             .clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
     }
 
+    /// The race analyst's style: it runs on Bono Cloud whoever answers, but the style is Bono
+    /// Cloud's alone.
+    pub fn analyst_style(&self) -> EngineerStyle {
+        match self.model.provider() {
+            ModelProvider::BonoCloud => *self.engineer_style(),
+            _ => EngineerStyle::Neutral,
+        }
+    }
+
     /// A fixed reply language is usable only while its voice is installed.
     pub fn engineer_reply_language(&self) -> Option<ArrayStr<2>> {
         self.spoken_language()
@@ -880,6 +889,17 @@ mod tests {
         assert_eq!(*config.engineer_style(), EngineerStyle::Neutral);
         assert!(!*config.proactive_commentary());
         assert_eq!(serde_json::to_string(&config).unwrap(), saved);
+    }
+
+    #[test]
+    fn race_analyst_is_neutral_when_another_provider_answers() {
+        let mut config: RawConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.analyst_style(), EngineerStyle::Spicy);
+        config.model.set_provider(ModelProvider::Claude);
+        assert_eq!(config.analyst_style(), EngineerStyle::Neutral);
+        config.model.set_provider(ModelProvider::BonoCloud);
+        config.engineer_style.set(EngineerStyle::Neutral);
+        assert_eq!(config.analyst_style(), EngineerStyle::Neutral);
     }
 
     #[test]

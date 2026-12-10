@@ -1493,7 +1493,7 @@ impl Engineer {
             auto_prepare: *config_now.auto_prepare_pit_stops(),
             lease: lease.as_ref(),
             lang,
-            style: *config_now.engineer_style(),
+            style: config_now.analyst_style(),
         };
         self.analyst.update(rt, race)
     }
