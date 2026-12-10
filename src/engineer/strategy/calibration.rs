@@ -98,6 +98,14 @@ pub struct LapRow {
     pub pit: bool,
     pub refuelled: bool,
     pub contact: bool,
+    /// Off the circuit for a second or more: at least two wheels on grass, dirt or gravel
+    /// (`telemetry_wheel.surface_type`). Ours only
+    pub off_track: bool,
+    /// A tyre flat or a wheel detached at any time on the lap (`telemetry_wheel`). Ours only
+    pub flat: bool,
+    /// Within [`TRAFFIC_CLOSE_S`] of the car ahead on track, of any class, for half the lap or
+    /// more (`telemetry.gap_to_car_ahead`). Ours only
+    pub held_up: bool,
     /// `lap_stats.front_compound` and `rear_compound`. v1 fits matched sets, so the front stands
     /// for both
     pub front_compound: Option<Compound>,
@@ -114,7 +122,8 @@ pub struct LapRow {
     /// `lap_stats.energy_start_pct` and `energy_used_pct`. A car without virtual energy reads 0
     pub energy_start_pct: Option<f64>,
     pub energy_used_pct: Option<f64>,
-    /// `lap_stats.gap_ahead_end_s`. The gap at the lap's start is the car's previous lap's
+    /// `lap_stats.gap_ahead_end_s`, negative in LMU's recordings and positive in other sims'. The
+    /// gap at the lap's start is the car's previous lap's
     pub gap_ahead_end_s: Option<f64>,
     /// `cars_now.in_garage` as the row is written. A car in the garage reads its start energy
     pub in_garage: bool,
@@ -982,6 +991,17 @@ fn clean_pace(row: &LapRow) -> bool {
     clean_use(row) && row.green && !row.invalid && row.time_s.is_some()
 }
 
+/// A lap without a knock, an excursion or a flat tyre, any of which costs time and tread that
+/// aren't the car's usual
+fn no_incident(row: &LapRow) -> bool {
+    !row.contact && !row.off_track && !row.flat
+}
+
+/// One of our laps whose tyre wear is the tyres' own: a puncture empties a tyre in one lap
+fn clean_wear(row: &LapRow) -> bool {
+    row.is_player && clean_use(row) && row.green && no_incident(row)
+}
+
 /// One car's rows of a session, by lap
 fn of_car<'a, T>(map: &'a BTreeMap<RowKey, T>, session: &SessionId, vehicle: i64) -> Vec<&'a T> {
     let key = |lap| (session.clone(), vehicle, lap);
@@ -1214,8 +1234,11 @@ pub struct LiveDamageInput {
     pub has_bodywork_damage: bool,
     /// `car_state.parts_detached`: our damaged laps are too far from our pace to fit
     pub parts_detached: bool,
-    /// The lap it happened on. Later complete laps are damaged laps; this one is only partly
+    /// The lap it began on. Later complete laps are damaged laps; this one is only partly
     pub since_lap: i64,
+    /// The lap it last got worse (or was partly repaired) on, `since_lap` until then: only laps
+    /// after it show what today's damage costs
+    pub changed_lap: i64,
     /// Our clean time in each sector of the lap (`sectors_now.best_s`)
     pub clean_sector_s: Vec<f64>,
     /// This lap's sectors completed so far (`standing_sector.current_lap`)
@@ -1857,10 +1880,9 @@ impl LapPool {
         }
     }
 
-    /// Our clean green laps of the class this weekend
+    /// Our clean green laps of the class this weekend, without an incident
     fn our_weekend_laps<'a>(&'a self, ctx: &'a FitContext) -> impl Iterator<Item = &'a LapRow> {
-        (self.weekend.laps.values())
-            .filter(|row| row.is_player && row.class == ctx.class && clean_use(row) && row.green)
+        (self.weekend.laps.values()).filter(|row| row.class == ctx.class && clean_wear(row))
     }
 
     /// How the track uses our corners, from this weekend's laps (see [`CornerModel`]). Pace
@@ -1951,7 +1973,7 @@ impl LapPool {
         let dry_wear = self.dry_wear(ctx);
         let close = |row: &LapRow| {
             row.gap_ahead_end_s
-                .is_some_and(|g| g.is_finite() && g < TRAFFIC_CLOSE_S)
+                .is_some_and(|g| g.is_finite() && g.abs() < TRAFFIC_CLOSE_S)
         };
         let rival_of: BTreeMap<i64, &RivalStartingState> =
             rivals.iter().map(|r| (r.vehicle_id, r)).collect();
@@ -2153,7 +2175,7 @@ impl LapPool {
         let rows: Vec<DesignRow> = self
             .batches()
             .flat_map(|batch| batch.laps.values())
-            .filter(|row| row.is_player && row.class == ctx.class && clean_use(row) && row.green)
+            .filter(|row| row.class == ctx.class && clean_wear(row))
             // A lap on two compounds can't say which one wore its most-worn tyre
             .filter(|row| one_compound(row))
             .filter_map(|row| {
@@ -2445,7 +2467,7 @@ const OUR_AGE_SD: f64 = 0.0005;
 /// still driven on, short of [`DAMAGE_MOST_SHARE`]
 const DAMAGE_SD: f64 = 0.03;
 /// Closer than this behind a car at both ends of a lap, it was held up
-const TRAFFIC_CLOSE_S: f64 = 1.0;
+pub(crate) const TRAFFIC_CLOSE_S: f64 = 1.0;
 /// Track temperature's reference, °C: its term is 0 here
 const TRACK_REF_C: f64 = 25.0;
 /// Similarity weights for another track's and another game build's laps. Guesses until tuned on
@@ -2459,9 +2481,8 @@ const UNREAD_TYRE_P: f64 = 0.5;
 const COLD_LEVEL_SD: f64 = 0.03;
 /// Without laps or an estimate. A guess
 const GUESSED_LAP_S: f64 = 100.0;
-/// How fast the recent and damage residuals follow the latest lap
+/// How fast the recent residual follows the latest lap
 const RECENT_ALPHA: f64 = 0.3;
-const DAMAGE_ALPHA: f64 = 0.5;
 /// The damage residual's most, as a share of our clean lap: a guess at the worst bodywork damage
 /// that's still driven on. It bounds a residual read from a lap or from the live sectors (a spin
 /// in a sector whose impact time isn't known would otherwise read as damage)
@@ -2631,9 +2652,9 @@ fn our_corners(
 }
 
 /// A changed tyre's life as it went on at a stop: the out lap's at its start, or, when the box
-/// comes after the line (as at Monza), the next lap's, the out lap having started on the old
-/// tyre. The higher of the two, as a tyre that went on has more life than the one that came off
-/// and wears on the out lap
+/// comes after the line (as at Monza), the next lap's (or the out lap's at its end), the out lap
+/// having started on the old tyre. The higher of the two, as a tyre that went on has more life than
+/// the one that came off and wears on the out lap
 pub(crate) fn fitted_life(out_lap: Option<f64>, next_lap: Option<f64>) -> Option<f64> {
     match (out_lap, next_lap) {
         (Some(out), Some(next)) => Some(out.max(next)),
@@ -3490,10 +3511,12 @@ fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTre
     recent
 }
 
-/// Our bodywork damage's loss per lap, from 0 to [`DAMAGE_MOST_SHARE`] of our clean lap: over the
-/// clean green laps completed since, against the fit without its damage offset, weighed towards
-/// the latest and never trimmed as outliers; before one completes, the live sectors' loss so far
-/// against our clean lap now
+/// Our bodywork damage's loss per lap, from 0 to [`DAMAGE_MOST_SHARE`] of our clean lap: the
+/// median, against the fit without its damage offset, of our clean green laps since the damage
+/// last changed, without an incident and not held up in traffic. Damage slows every lap, a
+/// mistake or a slower car only some. The median counts one more lap that lost nothing, so a first
+/// slow lap reads as half its loss and two that agree read in full. Before such a lap completes,
+/// the live sectors' loss so far against our clean lap now
 fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
     let Some(damage) = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage) else {
         return 0.0;
@@ -3506,9 +3529,14 @@ fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
         let level = level.unwrap_or(laps.mean.default_level);
         (level + f.log_offset(&laps.layout, &laps.mean.shared, clear)).exp()
     };
-    let lost: Vec<f64> = ours
+    let mut lost: Vec<f64> = ours
         .clone()
-        .filter(|(f, _)| f.row.lap > damage.since_lap && clean_pace(f.row))
+        .filter(|(f, _)| {
+            f.row.lap > damage.changed_lap
+                && clean_pace(f.row)
+                && no_incident(f.row)
+                && !f.row.held_up
+        })
         .map(|(f, level)| f.y.exp() - predicted(f, level, false))
         .collect();
     // Our clean lap now: at our last lap's conditions, else our best sectors'
@@ -3517,9 +3545,11 @@ fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
         .map(|(f, level)| predicted(f, level, true))
         .filter(|t| t.is_finite())
         .unwrap_or_else(|| damage.clean_sector_s.iter().sum());
-    let loss = match lost.split_first() {
-        Some((first, rest)) => rest.iter().fold(*first, |e, r| e + DAMAGE_ALPHA * (r - e)),
-        None => sector_loss(damage, clean_lap_s),
+    let loss = if lost.is_empty() {
+        sector_loss(damage, clean_lap_s)
+    } else {
+        lost.push(0.0);
+        median(&mut lost).unwrap_or(0.0)
     };
     let most = DAMAGE_MOST_SHARE * clean_lap_s;
     if loss.is_finite() && most.is_finite() && most > 0.0 {
@@ -3530,8 +3560,9 @@ fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
 }
 
 /// The loss over this lap's completed sectors started after the impact (all of them when its
-/// time isn't known), each against `clean_lap_s` split by our best sectors' shares, scaled up to
-/// the whole lap by their share of it
+/// time isn't known), each against `clean_lap_s` split by our best sectors' shares: averaged per
+/// lap over their share of one and one more lap that lost nothing, as [`damage_residual`] counts.
+/// So a whole lap's sectors read as half their loss, as that lap does once complete
 fn sector_loss(damage: &LiveDamageInput, clean_lap_s: f64) -> f64 {
     let best_lap_s: f64 = damage.clean_sector_s.iter().sum();
     let (mut started, mut lost, mut share) = (0.0, 0.0, 0.0);
@@ -3543,8 +3574,8 @@ fn sector_loss(damage: &LiveDamageInput, clean_lap_s: f64) -> f64 {
         }
         started += current;
     }
-    let scaled = lost / share;
-    if scaled.is_finite() { scaled } else { 0.0 }
+    let per_lap = lost / (share + 1.0);
+    if per_lap.is_finite() { per_lap } else { 0.0 }
 }
 
 /// A finite reading, else `or`
@@ -3617,6 +3648,9 @@ mod tests {
             pit: false,
             refuelled: false,
             contact: false,
+            off_track: false,
+            flat: false,
+            held_up: false,
             front_compound: Some(Compound::from_name("Medium")),
             rear_compound: Some(Compound::from_name("Medium")),
             wetness_avg_pct: Some(0.0),
@@ -4459,6 +4493,7 @@ mod tests {
             has_bodywork_damage: true,
             parts_detached: false,
             since_lap: 32,
+            changed_lap: 32,
             clean_sector_s: vec![31.3, 31.4, 31.3],
             current_sector_s: vec![33.1],
             impact_into_lap_s: None,
@@ -4473,8 +4508,13 @@ mod tests {
         assert!(noise_s < 1.2, "noise {noise_s}");
         let recent = cal.recent_residual_s(1).unwrap();
         assert!(recent.abs() < 0.5, "recent {recent}");
-        // Before a damaged lap completes, the sector seeds the loss: 1.8 s over a third of it
-        assert!(cal.damage_residual_s > 3.0, "{}", cal.damage_residual_s);
+        // Before a damaged lap completes, the sector seeds the loss: 1.8 s over a third of a lap,
+        // averaged with a whole lap that lost nothing
+        assert!(
+            (cal.damage_residual_s - 1.8 / (4.0 / 3.0)).abs() < 0.3,
+            "{}",
+            cal.damage_residual_s
+        );
 
         // The incident lap, then two damaged laps 4 s down (past the outlier threshold): they
         // count in full, and leave the clean pace alone
@@ -4730,23 +4770,25 @@ mod tests {
                 has_bodywork_damage: true,
                 parts_detached: false,
                 since_lap: 32,
+                changed_lap: 32,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
                 current_sector_s,
                 impact_into_lap_s,
             }),
             ..fit_ctx()
         };
-        // A spin 10 s into the lap costs 14 s in sector 1; sector 2, after it, is 0.9 s down
+        // A spin 10 s into the lap costs 14 s in sector 1; sector 2, after it, is 0.9 s down: over
+        // a third of a lap, averaged with a whole lap that lost nothing
         let spun = vec![45.3, 32.3];
         let cal = fit(&pool, &damaged(spun.clone(), Some(10.0)));
-        let after = (32.3 - 31.4) * 94.0 / 31.4;
+        let after = (32.3 - 31.4) / (1.0 + 31.4 / 94.0);
         assert!(
-            (cal.damage_residual_s - after).abs() < 0.4,
+            (cal.damage_residual_s - after).abs() < 0.2,
             "{} against {after}",
             cal.damage_residual_s
         );
         // Without the impact's time the spin counts, up to the cap
-        let cal = fit(&pool, &damaged(spun, None));
+        let cal = fit(&pool, &damaged(vec![55.3, 32.3], None));
         let most = DAMAGE_MOST_SHARE * 94.0;
         assert!(
             (cal.damage_residual_s - most).abs() < 0.2,
@@ -4757,7 +4799,8 @@ mod tests {
         let cal = fit(&pool, &damaged(vec![45.3], Some(10.0)));
         assert_eq!(cal.damage_residual_s, 0.0);
 
-        // The incident lap, a safety-car lap at 140 s, then a green lap 4 s down: only that
+        // The incident lap, a safety-car lap at 140 s, then a green lap 4 s down: only that, and
+        // as a first lap it reads as half its loss
         pool.push_lap(LapRow {
             is_player: true,
             time_s: Some(96.0),
@@ -4776,7 +4819,7 @@ mod tests {
         });
         let cal = fit(&pool, &damaged(Vec::new(), None));
         assert!(
-            (cal.damage_residual_s - 4.0).abs() < 0.5,
+            (cal.damage_residual_s - 2.0).abs() < 0.3,
             "{}",
             cal.damage_residual_s
         );
@@ -4795,7 +4838,7 @@ mod tests {
         let sector = 114.0 * 31.3 / 94.0 + 1.8;
         let cal = fit(&pool, &damaged(vec![sector], None));
         assert!(
-            cal.damage_residual_s > 3.5 && cal.damage_residual_s < 7.5,
+            cal.damage_residual_s > 0.9 && cal.damage_residual_s < 2.0,
             "{}",
             cal.damage_residual_s
         );
@@ -4994,6 +5037,7 @@ mod tests {
                 has_bodywork_damage: true,
                 parts_detached,
                 since_lap,
+                changed_lap: since_lap,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
                 current_sector_s: Vec::new(),
                 impact_into_lap_s: None,
@@ -5092,6 +5136,74 @@ mod tests {
             cal.damage_residual_s
         );
         assert!((ours(&cal) - 19.0).abs() < 0.5, "{}", ours(&cal));
+    }
+
+    #[test]
+    fn traffic_and_a_second_crash_are_not_read_as_the_damages_loss() {
+        // As recorded in an LMP2 race at Monza: three qualifying laps, light damage on lap 1, lap 2
+        // behind GTEs all round, a second and worse crash and a trip through the gravel on lap 3,
+        // two more laps catching traffic, then clean laps on our old pace, still damaged
+        let qualifying = SessionId {
+            session_type: "qualifying".into(),
+            number: 1,
+        };
+        let mut pool = LapPool::new();
+        for (l, time) in [(2, 103.96), (3, 102.62), (4, 101.79)] {
+            pool.push_lap(LapRow {
+                session: qualifying.clone(),
+                is_player: true,
+                time_s: Some(time),
+                ..lap(1, l)
+            });
+        }
+        let times = [
+            137.40, 106.56, 116.84, 105.83, 107.43, 103.71, 102.82, 103.25, 102.76, 103.22,
+        ];
+        let mut losses = Vec::new();
+        for (l, time) in (1..).zip(times) {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                contact: l == 1 || l == 3,
+                off_track: l == 1 || l == 3,
+                held_up: matches!(l, 1 | 2 | 3 | 5),
+                heavy_damage: Some(l >= 3),
+                ..lap(1, l)
+            });
+            let mut ctx = bodywork(1, false);
+            ctx.live_damage.as_mut().unwrap().changed_lap = if l < 3 { 1 } else { 3 };
+            losses.push(fit(&pool, &ctx).damage_residual_s);
+        }
+        // Laps 1 to 3 say nothing of the damage: a crash or traffic all round each
+        assert_eq!(losses[..3], [0.0; 3], "{losses:?}");
+        // Lap 4, slow but in traffic for less than half of it, reads as half its loss
+        assert!(losses.iter().all(|loss| *loss < 2.2), "{losses:?}");
+        // The clean laps bring it down at once
+        assert!(losses[6..].iter().all(|loss| *loss < 0.8), "{losses:?}");
+    }
+
+    #[test]
+    fn one_slow_lap_among_the_damaged_ones_leaves_the_loss_alone() {
+        // Damage on lap 21, then a first lap 12 s down for no reason the row shows, then laps
+        // that lose `loss_s`
+        let after = |slow_laps: i64, laps: i64, loss_s: f64| {
+            let mut pool = our_pool();
+            for l in 22..22 + laps {
+                let slow = l < 22 + slow_laps;
+                pool.push_lap(LapRow {
+                    is_player: true,
+                    time_s: Some(94.0 + if slow { 12.0 } else { loss_s }),
+                    ..lap(1, l)
+                });
+            }
+            fit(&pool, &bodywork(21, false)).damage_residual_s
+        };
+        // The next clean lap clears it
+        let cleared = after(1, 2, 0.0);
+        assert!(cleared < 0.3, "{cleared}");
+        // And a real loss still reads in full
+        let kept = after(1, 4, 3.0);
+        assert!((kept - 3.0).abs() < 0.4, "{kept}");
     }
 
     #[test]
@@ -5340,6 +5452,50 @@ mod tests {
         assert!(cal.corners().age_rate().iter().all(|r| r.is_finite()));
         let cal = fit(&our_pool(), &fit_ctx());
         assert_eq!(*cal.corners(), CornerModel::EVEN);
+    }
+
+    #[test]
+    fn a_puncture_a_crash_or_an_excursion_stays_out_of_the_wear_fits() {
+        // Our RL goes from 96.5% to 0 on a lap that ends on track, as no pit lap would count
+        let medium = Compound::from_name("Medium");
+        let worn = [0.3, 0.2, 0.3, 0.3];
+        let clean = corner_laps([Some(3000.0); 4], worn);
+        let incident = |row: LapRow| {
+            let mut pool = corner_laps([Some(3000.0); 4], worn);
+            pool.push_lap(LapRow {
+                is_player: true,
+                wear_pct: Some(96.5),
+                wheel_force_n: [Some(3000.0), Some(3000.0), Some(100.0), Some(3000.0)],
+                wheel_life_start_pct: [Some(96.8), Some(97.3), Some(96.5), Some(96.7)],
+                wheel_life_end_pct: [Some(89.4), Some(93.2), Some(0.0), Some(92.6)],
+                ..row
+            });
+            pool
+        };
+        let wear = |pool: &LapPool| {
+            let cal = fit(pool, &fit_ctx());
+            let rate = cal.our_wear_pct_per_lap(MEAN_DRAW, &medium, 0.0);
+            (rate, cal.corners().clone(), pool.dry_wear(&fit_ctx()))
+        };
+        let expected = wear(&clean);
+        for row in [
+            LapRow {
+                flat: true,
+                ..lap(1, 22)
+            },
+            LapRow {
+                contact: true,
+                ..lap(1, 22)
+            },
+            LapRow {
+                off_track: true,
+                ..lap(1, 22)
+            },
+        ] {
+            assert_eq!(wear(&incident(row)), expected);
+        }
+        // Unmarked, it would have passed for wear
+        assert_ne!(wear(&incident(lap(1, 22))), expected);
     }
 
     #[test]

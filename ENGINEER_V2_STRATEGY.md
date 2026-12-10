@@ -327,11 +327,16 @@ changed.
   - **Recent pace residual & live damage delta *(decided with the pilot, 2026-12-04)*:**
     - Exponentially weighted recent error per car on completed green laps (never fed back into
       regression terms). When our car has active bodywork damage (`parts_detached` or aero /
-      suspension / engine / transmission damage), damaged laps update this damage residual
-      **without** outlier trimming so genuine damage pace loss isn't discarded.
+      suspension / engine / transmission damage), damaged laps update this damage residual: the
+      median loss of our clean green laps since the damage last changed, counting one more lap
+      that lost nothing. Laps with contact, an excursion, a flat or at least half spent held up
+      behind a car are left out, as damage slows every lap but those only some. *(This replaces
+      the average without outlier trimming: one lap in traffic and one in the gravel read as 8 s a
+      lap of damage.)*
     - **On the incident lap itself (before a damaged lap completes):** compare live completed
       sector times (`standing_sector.current_lap` vs. our expected clean sector pace) to seed the
-      damage residual immediately rather than evaluating `0 s/lap` loss until crossing the line.
+      damage residual immediately rather than evaluating `0 s/lap` loss until crossing the line,
+      shrunk by the same one lap that lost nothing.
       *(Punctures and detached wheels are handled separately as a physical tyre-change constraint
       in Stage 2, clearing on tyre change rather than bodywork repair.)*
   - **Cold start with zero class/history laps:** fall back to `mEstimatedLapTime` for dry base
