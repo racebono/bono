@@ -843,6 +843,7 @@ mod tests {
             lap: 2,
             session_time_s: 1.0,
             text: "front left feels dead".into(),
+            answered: None,
         });
         assert!(analyst.remark_sender().is_none());
         assert_eq!(

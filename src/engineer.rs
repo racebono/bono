@@ -38,6 +38,7 @@ use acknowledgement::Acknowledgement;
 use analyst::{
     digest::PilotRemark,
     session::{AnalystEvent, Race, RaceAnalyst},
+    worker::RemarkSender,
 };
 use answer::{
     client::{
@@ -411,6 +412,22 @@ impl<T: Send + 'static> AbortedTurn for Task<T> {
 
     fn ended(self: Box<Self>) -> futures::future::BoxFuture<'static, ()> {
         Box::pin(Task::ended(*self))
+    }
+}
+
+/// A pilot remark held for the race analyst until the engineer has answered it, so the analyst
+/// hears what the engineer told the pilot and did about it (a stop cancelled, say) and doesn't
+/// call the same again. Sent when it's dropped with the turn's task, however the turn ends:
+/// answered, failed or aborted.
+struct HeldRemark {
+    to: RemarkSender,
+    remark: PilotRemark,
+}
+
+impl Drop for HeldRemark {
+    fn drop(&mut self) {
+        // Never waits: the analyst's worker takes it in its own time
+        self.to.send(self.remark.clone());
     }
 }
 
@@ -2377,6 +2394,8 @@ impl Engineer {
         let task = Task::spawn(async move {
             // Shared by the model's text and the timer, never locked across an await
             let acknowledgement = std::sync::Mutex::new(Acknowledgement::new());
+            // Bono Cloud's `wake_analyst`, sent once the turn is over (see `HeldRemark`)
+            let held = std::sync::Mutex::new(None::<HeldRemark>);
             let say = |text: Option<String>| {
                 let Some(text) = text else {
                     return;
@@ -2420,14 +2439,19 @@ impl Engineer {
                             wake_analyst,
                             ..
                         } => {
-                            // Never waits: the analyst's worker takes it in its own time
+                            // Not sent yet: the engineer is yet to answer it, and the analyst
+                            // mustn't repeat what the answer says or does
                             if let Some(text) = wake_analyst
                                 && let Some((wake, lap, session_time_s)) = &analyst_wake
                             {
-                                wake.send(PilotRemark {
-                                    lap: *lap,
-                                    session_time_s: *session_time_s,
-                                    text: text.to_owned(),
+                                *held.lock().unwrap() = Some(HeldRemark {
+                                    to: wake.clone(),
+                                    remark: PilotRemark {
+                                        lap: *lap,
+                                        session_time_s: *session_time_s,
+                                        text: text.to_owned(),
+                                        answered: None,
+                                    },
                                 });
                             }
                             // Easy handed the turn to Hard without a word: acknowledged now, as
@@ -2481,6 +2505,14 @@ impl Engineer {
             };
             let mut acknowledgement = acknowledgement.into_inner().unwrap();
             say(acknowledgement.end());
+            // The remark for the analyst goes with what the pilot heard of the answer (dropped
+            // here, it's sent; a turn that failed leaves it without)
+            if let Some(mut held) = held.into_inner().unwrap()
+                && let Ok((reply, ..)) = &result
+            {
+                let heard = acknowledgement.heard().unwrap_or(&reply.text);
+                held.remark.answered = Some(heard.to_owned()).filter(|h| !h.trim().is_empty());
+            }
             // Bono Cloud's next turns are told what the pilot heard, as a model's conversation
             // keeps the exchange: not one that failed or was refused. The questions Hard took
             // as it worked were asked with the first, and answered together
@@ -9427,13 +9459,19 @@ mod tests {
             scripted.acts.send(Act::Meta(Route::Easy, false, Some(REMARK))).unwrap();
             scripted.acts.send(Act::Write("Copy, I'll watch it.")).unwrap();
             scripted.until("said", |s| s.answer().is_some());
-            // Woken while the answer is still being said, only in a race
+            // Held while the engineer answers, so the analyst hears what was said
             assert!(scripted.engineer.is_thinking());
+            assert!(woken().is_none(), "race: {race}, {sim}");
+            scripted.finish(Act::Say("Copy, I'll watch it.".into()));
+            // Woken once the answer is done, only in a race, told what the pilot heard
             match race && sim == "lmu" {
-                true => assert_eq!(woken().unwrap().text, REMARK),
+                true => {
+                    let remark = woken().unwrap();
+                    assert_eq!(remark.text, REMARK);
+                    assert_eq!(remark.answered.as_deref(), Some("Copy, I'll watch it."));
+                }
                 false => assert!(woken().is_none(), "race: {race}, {sim}"),
             }
-            scripted.finish(Act::Reply);
             assert!(woken().is_none(), "race: {race}, {sim}");
             if !race {
                 // Nothing recorded to read: the engineer is told it has no telemetry
@@ -9447,6 +9485,22 @@ mod tests {
                 assert_eq!(request.situation, tool::SituationHeader::unknown());
             }
         }
+    }
+
+    #[test]
+    fn v2_wake_analyst_remark_still_sent_when_the_turn_fails() {
+        const REMARK: &str = "Pilot reports front left feels dead.";
+        let mut scripted = Scripted::cloud();
+        let session = scripted.engineer.session.as_ref().unwrap();
+        session.state.try_lock().unwrap().sim = "lmu";
+        let (wake, mut woken) = analyst::worker::RemarkSender::channel();
+        scripted.engineer.analyst.listen_for_remarks(wake);
+        scripted.ask("The front left feels dead.");
+        scripted.acts.send(Act::Meta(Route::Hard, false, Some(REMARK))).unwrap();
+        scripted.finish(Act::Fail);
+        // Nothing was said to the pilot, but what they told the analyst still reaches it
+        let remark = woken().unwrap();
+        assert_eq!((remark.text.as_str(), remark.answered), (REMARK, None));
     }
 
     #[test]

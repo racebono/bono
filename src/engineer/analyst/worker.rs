@@ -1655,6 +1655,7 @@ mod tests {
             lap,
             session_time_s: f64::from(lap) * 100.0,
             text: text.into(),
+            answered: None,
         }
     }
 
@@ -2392,6 +2393,92 @@ mod tests {
             brief_call(&store, &race(1, 54.0)).as_deref(),
             Some("Fresh start.")
         );
+    }
+
+    /// A remark the engineer answered on the radio, as the answer path sends it
+    fn answered_remark(lap: u32, text: &str, answered: &str) -> PilotRemark {
+        PilotRemark {
+            answered: Some(answered.into()),
+            ..remark(lap, text)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remark_the_engineer_answered_updates_the_brief_without_repeating_it() {
+        // The analyst, told the engineer cancelled the stop, writes the brief for staying out and
+        // makes no call (as its rules say)
+        let fakes = Fakes::new(vec![
+            final_reply("Box this lap."),
+            final_reply("Stay out, the pilot cancelled the stop."),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        let store = worker.brief_store();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        while calls.try_recv().is_ok() {}
+
+        worker.remark_sender().send(answered_remark(
+            2,
+            "forget the stop, the time loss is traffic",
+            "Stop cancelled, stay on track.",
+        ));
+        worker.push_state(tick(race(2, 200.0)));
+        step().await;
+        settle().await;
+
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        let digest = digest_of(&requests[1]);
+        for expected in [
+            "wake: pilot_radio",
+            "L2 at 200s: forget the stop, the time loss is traffic | engineer already told the \
+             pilot: Stop cancelled, stay on track.",
+        ] {
+            assert!(digest.contains(expected), "{expected:?} missing: {digest}");
+        }
+        // The brief follows the pilot, and the call that said otherwise is out of date
+        assert_eq!(
+            brief_call(&store, &race(2, 201.0)).as_deref(),
+            Some("Stay out, the pilot cancelled the stop.")
+        );
+        assert_eq!(
+            calls.try_recv().unwrap(),
+            AnalystEvent::BriefChanged {
+                call: "Stay out, the pilot cancelled the stop.".into()
+            }
+        );
+        assert!(next_call(&mut calls).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remark_the_engineer_only_acknowledged_can_still_start_a_call() {
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            final_with("Box now, the pilot's car is loose.", Some("Box this lap.")),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        while calls.try_recv().is_ok() {}
+
+        worker.remark_sender().send(answered_remark(
+            2,
+            "the rear is getting very loose",
+            "Copy, I'll watch it.",
+        ));
+        worker.push_state(tick(race(2, 200.0)));
+        step().await;
+        settle().await;
+
+        let requests = fakes.client.requests();
+        let digest = digest_of(&requests[1]);
+        assert!(
+            digest.contains("| engineer already told the pilot: Copy, I'll watch it."),
+            "{digest}"
+        );
+        // What the engineer said covers nothing of the box call: it's still said
+        let call = next_call(&mut calls).expect("a call");
+        assert_eq!(call.candidate.text, "Box this lap.");
     }
 
     #[tokio::test(start_paused = true)]
