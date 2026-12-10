@@ -9,6 +9,7 @@
 //! they arrive, a corner pass as soon as the car leaves the corner. The `*_now` tables are only worth anything when
 //! they're read, so they're written just before each query.
 
+use super::pulse::{FlyingLap, PulseWatch, pulse_sample};
 use super::*;
 use crate::engineer::{
     analyst::{brief::BriefSnapshot, digest::RivalDigestLine},
@@ -90,7 +91,7 @@ const LINE_APPROACH_SECONDS: f64 = 1.0;
 /// was observed. A recording joined later must retain its partial corner evidence.
 const START_OBSERVED_SECONDS: f64 = 0.1;
 
-const TABLES: &str = "
+pub(super) const TABLES: &str = "
 CREATE TABLE lap_stats (
     vehicle_id INTEGER NOT NULL, lap INTEGER NOT NULL, stint_id INTEGER, stint_boundary INTEGER,
     first_id INTEGER, last_id INTEGER, start_s REAL,
@@ -371,7 +372,7 @@ fn push_series(series: &mut Vec<(f64, Option<f64>)>, t: f64, value: Option<f64>)
 
 /// Combines front and rear compound names: a single name when they match (or only one is known),
 /// `front/rear` when mixed.
-fn compound_label(front: Option<&str>, rear: Option<&str>) -> Option<String> {
+pub(super) fn compound_label(front: Option<&str>, rear: Option<&str>) -> Option<String> {
     match (front, rear) {
         (Some(front), Some(rear)) if front != rear => Some(format!("{front}/{rear}")),
         (Some(front), _) => Some(front.to_owned()),
@@ -571,7 +572,7 @@ fn to_finish(conn: &Connection) -> rusqlite::Result<ToFinish> {
 }
 
 /// The most laps a race counts as having: LMU gives timed races a huge lap limit
-const MAX_RACE_LAPS: i64 = 10_000;
+pub(super) const MAX_RACE_LAPS: i64 = 10_000;
 
 /// The race for the analyst's digest
 fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
@@ -1004,6 +1005,7 @@ struct Watch {
     /// Why the race for the race analyst couldn't be read, while it can't: logged once, not at
     /// every snapshot
     race_error: Option<String>,
+    pulse: PulseWatch,
     /// Snapshots only when a test asks for them
     #[cfg(test)]
     manual: bool,
@@ -1281,6 +1283,27 @@ impl Data {
         let sessions = sessions_line(conn)?;
         // For `quick`, which can't read these tables
         let last_lap = last_lap(conn, stream)?;
+        let pulse = match stream.now_written {
+            true => {
+                let delta = scalar::<Option<f64>>(
+                    conn,
+                    "SELECT delta_best_s FROM cars_now WHERE is_player = 1",
+                    [],
+                )?;
+                stream.flying_lap.behind_best(delta.flatten());
+                let qualifying = session_type.as_deref() == Some("qualifying");
+                pulse_sample(
+                    conn,
+                    &mut watch.pulse,
+                    stream.epoch.id.unwrap_or(0),
+                    last_lap.as_ref(),
+                    qualifying && stream.on_flying_lap(),
+                )
+                .inspect_err(|e| log::debug!("Couldn't read the session for the commentary: {e}"))
+                .unwrap_or_default()
+            }
+            false => None,
+        };
         let leader_gaps = leader_gaps(conn)?;
         let tyre_wear = tyre_wear(conn)?;
         let epoch = stream.epoch.id;
@@ -1380,6 +1403,7 @@ impl Data {
                 .collect(),
             checked,
             race,
+            pulse,
         }))
     }
 }
@@ -1388,7 +1412,8 @@ impl Data {
 fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastLap>> {
     let lap = row(
         conn,
-        "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid \
+        "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid, \
+         l.green \
          FROM lap_stats l JOIN cars_now c ON c.vehicle_id = l.vehicle_id AND c.is_player = 1 \
          WHERE l.complete = 1 ORDER BY l.lap DESC LIMIT 1",
         [],
@@ -1400,6 +1425,7 @@ fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastL
             lap: r.i("lap")?,
             time_s: r.f("time_s"),
             invalid: (!stream.verdict_pending(vehicle)).then(|| r.b("invalid")),
+            green: r.b("green"),
         })
     }))
 }
@@ -3866,6 +3892,7 @@ pub(super) struct Stream {
     weather: Option<LiveWeather>,
     /// The player's newest row of the epoch
     player_row: Option<Sample>,
+    flying_lap: FlyingLap,
     /// The epoch's track length and the track description's pit entry, once the player's car is
     /// in the standings
     epoch_track: Option<EpochTrack>,
@@ -3918,11 +3945,15 @@ impl Stream {
         let lap = u32::try_from(row.lap?).ok()?;
         let lap_distance_m = row.lap_distance.unwrap_or(0.0);
         // The flags and stops as the race analyst was last told them, once a snapshot
-        let (under_fcy, pit_stops) = lock(&shared.progress)
+        let (under_fcy, pit_stops, qualifying) = lock(&shared.progress)
             .as_ref()
             .filter(|progress| progress.epoch == self.epoch.id)
-            .and_then(|progress| progress.race.as_ref())
-            .map_or((false, 0), |race| (race.under_fcy, race.pit_stops));
+            .map_or((false, 0, false), |progress| {
+                let (under_fcy, pit_stops) = (progress.race.as_ref())
+                    .map_or((false, 0), |race| (race.under_fcy, race.pit_stops));
+                let qualifying = progress.session_type.as_deref() == Some("qualifying");
+                (under_fcy, pit_stops, qualifying)
+            });
         let track = self.epoch_track.as_ref();
         let length = track.and_then(|track| track.length);
         // Only once the epoch's track and car are known to be the memory's
@@ -3942,6 +3973,7 @@ impl Stream {
                 .speed
                 .is_some_and(|speed| speed < scheduler::STOPPED_SPEED_MPS),
             in_pit_lane: row.in_pit,
+            in_quali_hot_lap: qualifying && self.on_flying_lap(),
             under_fcy,
             pit_stops,
             wetness_step: weather.map_or(0, |weather| weather.state.step),
@@ -3954,6 +3986,14 @@ impl Stream {
                 .map(|length| scheduler::pit_entry_m(length, known_pit_entry))
                 .or(known_pit_entry),
         })
+    }
+
+    /// Whether the player is on a flying lap that still counts
+    fn on_flying_lap(&self) -> bool {
+        self.flying_lap.is_flying()
+            && self.player_row.is_some_and(|row| {
+                !row.invalid && row.speed.is_none_or(|speed| speed >= scheduler::STOPPED_SPEED_MPS)
+            })
     }
 
     /// Keeps the player's newest row, and where they were first seen entering the pit lane
@@ -3972,6 +4012,7 @@ impl Stream {
                 memory.observed_pit_entry_m.get_or_insert(d);
             }
             self.player_row = Some(*sample);
+            (self.flying_lap).follow(sample.lap, sample.lap_distance, sample.in_pit);
         }
     }
 
@@ -4312,6 +4353,7 @@ impl Stream {
         self.timing = None;
         // The track and car the epoch's rows say, and the windows looked for with its laps
         self.player_row = None;
+        self.flying_lap = FlyingLap::default();
         self.epoch_track = None;
         self.windows_from = None;
         self.start_session(conn, start)
@@ -16624,6 +16666,7 @@ mod tests {
             weather: Mutex::new(None),
             track_now: Mutex::new(None),
             brief: Mutex::new(None),
+            mood: Mutex::new(None),
             follows_weather: false,
             learning: None,
             strategy: None,
@@ -17246,6 +17289,38 @@ mod tests {
         // 300 m to the braking point at 8 m/s, less the buffer
         let left = wet.time_to_next_brake_s.unwrap();
         assert!((left - 36.0).abs() < 0.2, "{wet:?}");
+    }
+
+    /// What the commentary follows comes with every snapshot, outside races too, and the track now
+    /// knows a flying lap in qualifying from the laps around it
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commentary_follows_every_session_and_flying_laps_are_qualifyings() {
+        for (session, invalidated, flying) in [
+            ("qualifying", false, true),
+            ("qualifying", true, false),
+            ("practice", false, false),
+        ] {
+            let (dir, engineer) = race();
+            drop(engineer);
+            edit_recording(
+                &dir,
+                &format!("UPDATE session SET session_type = '{session}'; UPDATE telemetry \
+                 SET delta_best = 0.2, lap_invalidated = {} WHERE is_player",
+                i64::from(invalidated)),
+            );
+            let engineer = reopen(&dir);
+            let pulse = tick(&engineer).await.pulse.expect("in every session");
+            assert_eq!(pulse.session_type.as_deref(), Some(session));
+            assert_eq!(pulse.last_lap.map(|lap| lap.lap + 1), Some(pulse.lap));
+            assert!(!pulse.player_finished);
+            assert_eq!(pulse.in_quali_hot_lap, flying, "{session} {invalidated}");
+            // The thread's next tick has it from the snapshot
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while engineer.track_now().unwrap().in_quali_hot_lap != flying {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

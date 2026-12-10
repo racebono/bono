@@ -2,6 +2,7 @@
 //! completes, added up across sessions, and the latest result of every condition.
 
 use super::*;
+use crate::engineer::commentary::pulse::PulseSample;
 use std::collections::BTreeSet;
 
 /// A scheduled request's condition, as the data thread knows it
@@ -38,6 +39,8 @@ pub struct LastLap {
     /// Whether it was invalid; none while the line may yet cancel it (see
     /// `derived::Stream::verdict_pending`)
     pub invalid: Option<bool>,
+    /// Driven whole, without a stop or a full course yellow
+    pub green: bool,
 }
 
 /// How far a leading car is ahead of the player in the race, as `cars_now` has it
@@ -102,6 +105,9 @@ pub struct Progress {
     /// The player's race now, for the race analyst's wake gate: none outside races, and while the
     /// tables of how things are now aren't written (see `derived::race_now`)
     pub race: Option<RaceNow>,
+    /// The session for the engineer's commentary, in every kind of session: none while the tables
+    /// of how things are now aren't written (see `pulse::pulse_sample`)
+    pub pulse: Option<PulseSample>,
 }
 
 /// The player's race as the race analyst's wake gate reads it, from `race_state`, `cars_now` and

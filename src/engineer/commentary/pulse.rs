@@ -13,8 +13,6 @@ use crate::engineer::{analyst::digest::unbracket, tool::fmt_lap};
 const RECENT_LAPS: usize = 8;
 /// The most things one remark is about: it's two sentences at most
 const MAX_KINDS: usize = 3;
-/// A lap limit at least this high is a timed race's, not one anybody races to
-const MAX_RACE_LAPS: i64 = 10_000;
 
 // ------------------------------------------------------------------------------------ the sample
 
@@ -33,6 +31,7 @@ pub struct PulseSample {
     pub laps_left: Option<i64>,
     /// How long the session is
     pub total_session_s: Option<f64>,
+    /// None in a timed race
     pub max_laps: Option<i64>,
     pub under_fcy: bool,
     pub in_pit_lane: bool,
@@ -60,9 +59,9 @@ pub struct PulseSample {
     pub max_incident_points: Option<f64>,
     pub penalties: i64,
     pub penalty_reason: Option<String>,
-    /// Off the circuit or spinning now
-    pub off_track: bool,
-    /// What the last time off the circuit cost, once the corner is behind
+    /// Since when the player has been off the circuit or spinning, until what it cost is known
+    pub off_track_since_s: Option<f64>,
+    /// What the last time off the circuit cost
     pub off_track_loss: Option<OffTrackLoss>,
     /// An impact during this lap
     pub contact: bool,
@@ -85,7 +84,7 @@ impl PulseSample {
     /// How much of the race is done (0-1), by laps or by time, whichever is further
     fn race_done(&self) -> Option<f64> {
         let laps = (self.max_laps)
-            .filter(|max| (1..MAX_RACE_LAPS).contains(max))
+            .filter(|max| *max > 0)
             .map(|max| self.laps_completed as f64 / max as f64);
         let time = (self.total_session_s.filter(|total| *total > 0.0))
             .zip(self.time_left_s)
@@ -126,8 +125,9 @@ pub struct Rival {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffTrackLoss {
-    /// When the player went off: the `session_time_s` of the sample that first had `off_track`
+    /// When the player went off: its `off_track_since_s`
     pub at_s: f64,
+    /// 0 when it can't be told
     pub loss_s: f64,
     pub corner: String,
 }
@@ -136,8 +136,9 @@ pub struct OffTrackLoss {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveTyrePulse {
     pub lap: i64,
-    /// What ran furthest over its optimum, if anything did
-    pub hottest: Option<HotSpot>,
+    /// The tyre and the brake furthest over their optimum, if any was
+    pub hot_tyre: Option<HotSpot>,
+    pub hot_brake: Option<HotSpot>,
     /// The fastest wearing tyre's wear over the lap, and its average over the stint's laps before
     pub wear_pct: Option<f64>,
     pub stint_wear_pct: Option<f64>,
@@ -147,7 +148,6 @@ pub struct LiveTyrePulse {
 pub struct HotSpot {
     /// e.g. `front left tyre`
     pub part: String,
-    pub brake: bool,
     pub over_c: f64,
 }
 
@@ -668,9 +668,11 @@ impl Session {
 
     fn follow_excursion(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
         let now = s.session_time_s;
-        if s.off_track && !s.in_pit_lane && !s.in_garage && self.excursion.is_none() {
+        if let Some(at_s) = s.off_track_since_s
+            && self.excursion.is_none_or(|known| known.at_s != at_s)
+        {
             self.excursion = Some(Excursion {
-                at_s: now,
+                at_s,
                 lap: s.lap,
                 alone: self.alone(now, t),
             });
@@ -678,12 +680,8 @@ impl Session {
         let Some(excursion) = self.excursion else {
             return;
         };
-        let timed = (s.off_track_loss.as_ref()).filter(|loss| loss.at_s >= excursion.at_s);
-        let Some(loss) = timed else {
-            // Never timed: they parked it, say
-            if now - excursion.at_s > t.keep_warning_s {
-                self.excursion = None;
-            }
+        let Some(loss) = (s.off_track_loss.as_ref()).filter(|loss| loss.at_s == excursion.at_s)
+        else {
             return;
         };
         self.excursion = None;
@@ -1192,10 +1190,9 @@ impl Session {
 /// What ran too hot over the last lap
 fn hot_spot<'a>(s: &'a PulseSample, lap: i64, t: &CommentaryThresholds) -> Option<&'a HotSpot> {
     let tyres = s.live_tyres.as_ref().filter(|tyres| tyres.lap == lap)?;
-    tyres.hottest.as_ref().filter(|hot| match hot.brake {
-        true => hot.over_c >= t.brake_hot_c,
-        false => hot.over_c >= t.tyre_hot_c,
-    })
+    let over =
+        |part: &'a Option<HotSpot>, limit_c| part.as_ref().filter(|hot| hot.over_c >= limit_c);
+    over(&tyres.hot_tyre, t.tyre_hot_c).or(over(&tyres.hot_brake, t.brake_hot_c))
 }
 
 /// The incident points, once they're near the ones that disqualify
@@ -1315,7 +1312,7 @@ mod tests {
         let mut run = Run::new("lmu", "race");
         run.s.rival_ahead = None;
         // Laps of no note of their own
-        let mut lap = |run: &mut Run, gap: f64, time: f64| {
+        let lap = |run: &mut Run, gap: f64, time: f64| {
             run.s.rival_behind = rival(7, "Moreau", gap);
             let moment = run.end_lap(time, false).or_else(|| run.wait(3));
             if let Some(moment) = &moment {
@@ -1512,22 +1509,20 @@ mod tests {
         assert_eq!(run.wait(100), None, "once a stint");
     }
 
-    /// Off for a second at `t`, the loss known a few seconds later
+    /// Off with `during` true of that second, the loss known a few seconds later
     fn go_off(run: &mut Run, during: impl Fn(&mut PulseSample)) -> Option<CommentaryMoment> {
-        let before = run.s.clone();
         run.s.session_time_s += 1.0;
-        run.s.off_track = true;
-        during(&mut run.s);
         let at_s = run.s.session_time_s;
-        let now = run.tick();
-        assert_eq!(now, None);
-        let damage = run.s.mech_damage_max;
+        run.s.off_track_since_s = Some(at_s);
+        let alone = run.s.clone();
+        during(&mut run.s);
+        assert_eq!(run.tick(), None);
         run.s = PulseSample {
-            session_time_s: at_s,
-            mech_damage_max: damage,
-            ..before
+            mech_damage_max: run.s.mech_damage_max,
+            ..alone
         };
-        run.wait(6);
+        assert_eq!(run.wait(6), None);
+        run.s.off_track_since_s = None;
         run.s.off_track_loss = Some(OffTrackLoss {
             at_s,
             loss_s: 2.5,
@@ -1628,9 +1623,8 @@ mod tests {
         let tyres = |lap: i64, over_c: f64| {
             Some(LiveTyrePulse {
                 lap,
-                hottest: Some(HotSpot {
+                hot_tyre: Some(HotSpot {
                     part: "front left tyre".into(),
-                    brake: false,
                     over_c,
                 }),
                 ..LiveTyrePulse::default()

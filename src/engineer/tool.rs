@@ -7,6 +7,7 @@
 use crate::{
     engineer::{
         analyst::brief::BriefStore,
+        commentary::mood::MoodNow,
         pit,
         scheduler::TrackNow,
         strategy::{
@@ -191,6 +192,8 @@ struct Shared {
     /// The race analyst's brief, while its worker runs on this recording: `quick`'s `BRIEF_NOW`.
     /// Locked only to copy or swap it.
     brief: Mutex<Option<BriefStore>>,
+    /// The engineer's mood, while he has one: `quick`'s `MOOD`. Locked only to copy or swap it.
+    mood: Mutex<Option<MoodNow>>,
     /// Whether the data thread follows the weather: LMU's only, as the model is LMU's
     follows_weather: bool,
     /// Where the weather model learns from the recording's finished sessions, and the numbers it
@@ -254,6 +257,7 @@ impl Engineer {
             weather: Mutex::new(None),
             track_now: Mutex::new(None),
             brief: Mutex::new(None),
+            mood: Mutex::new(None),
             follows_weather,
             learning,
             strategy,
@@ -280,6 +284,17 @@ impl Engineer {
     /// player's car has a row
     pub fn track_now(&self) -> Option<TrackNow> {
         lock(&self.inner.shared.track_now).clone()
+    }
+
+    /// Has `quick` tell the engineer's mood; none: he has none
+    pub fn set_mood(&self, mood: Option<MoodNow>) {
+        let replaced = std::mem::replace(&mut *lock(&self.inner.shared.mood), mood);
+        drop(replaced);
+    }
+
+    /// The engineer's mood in `epoch`, if he has one
+    pub fn mood(&self, epoch: i64) -> Option<MoodNow> {
+        (lock(&self.inner.shared.mood).clone()).filter(|mood| mood.epoch == epoch)
     }
 
     /// Has `quick` read the race analyst's brief from `store`, while its worker runs on this
@@ -831,6 +846,7 @@ macro_rules! say {
 mod derived;
 mod plan;
 mod progress;
+mod pulse;
 pub use derived::{AnalystRace, BriefRow, LeaveLevel, ToFinish};
 pub(crate) use derived::{call_text, custom_plan_text};
 #[cfg(test)]
@@ -3507,6 +3523,10 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             info.join("; ")
         }
     );
+    let mood = lock(&ctx.shared.mood).clone();
+    if let Some(mood) = mood.filter(|mood| Some(mood.epoch) == ctx.epoch.id) {
+        say!(out, "{}", mood.format_quick_line());
+    }
     let session = |column| {
         let text = sc.session.as_ref().and_then(|s| s.text(column));
         text.unwrap_or("unknown").to_owned()
@@ -3801,7 +3821,7 @@ fn weather_now_line(weather: &WeatherNow, now: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sqlite::Database;
+    use crate::{engineer::commentary::mood::MoodState, sqlite::Database};
     use bono_sim::{
         recorder::{DATABASE, Recorder},
         sys::{bono_session_info, bono_standing, bono_telemetry},
@@ -6101,6 +6121,32 @@ SETUP "), "{out}");
                 invalidate_note: None,
             },
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmd_quick_includes_mood_line_when_set_and_omits_when_cleared() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let epoch = engineer.progress().unwrap().epoch.unwrap();
+        let mood = |epoch| {
+            let mut mood = MoodState::default();
+            mood.reset(epoch);
+            mood.apply_delta(2.0, Some("personal best L14".into()));
+            Some(mood.snapshot())
+        };
+        assert!(!engineer.quick().await.unwrap().contains("MOOD"));
+        engineer.set_mood(mood(epoch));
+        let out = engineer.quick().await.unwrap();
+        let line = line_starting(&out, "MOOD ");
+        assert_eq!(line, "MOOD happy (+2): personal best L14");
+        assert!(engineer.mood(epoch).is_some());
+        // Another session's says nothing about this one
+        engineer.set_mood(mood(epoch + 1));
+        assert!(!engineer.quick().await.unwrap().contains("MOOD"));
+        assert_eq!(engineer.mood(epoch), None);
+        engineer.set_mood(mood(epoch));
+        engineer.set_mood(None);
+        assert!(!engineer.quick().await.unwrap().contains("MOOD"));
     }
 
     /// The strategy search's outlook replaces `STRATEGY` once it's the player's, and the race

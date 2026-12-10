@@ -7297,6 +7297,7 @@ mod tests {
             track_length_m: 5000.0,
             braking: false,
             stopped: false,
+            in_quali_hot_lap: false,
             in_pit_lane: false,
             under_fcy: false,
             pit_stops: 0,

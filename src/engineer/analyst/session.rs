@@ -193,6 +193,9 @@ impl RaceAnalyst {
             tick.pilot_lang = race.lang.to_string();
             tick.auto_prepare_pit_stops = race.auto_prepare;
             tick.style = race.style;
+            tick.mood = (running.deps.tool().mood(running.key.1))
+                .filter(|_| race.style == EngineerStyle::Spicy)
+                .map(|mood| mood.summary());
             running.handle.push_state(tick);
         }
         std::iter::from_fn(|| running.events.try_recv().ok()).collect()
@@ -886,6 +889,7 @@ mod tests {
             braking: false,
             stopped: false,
             in_pit_lane: false,
+            in_quali_hot_lap: false,
             under_fcy: false,
             pit_stops: 0,
             wetness_step: 0,
