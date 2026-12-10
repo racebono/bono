@@ -697,10 +697,10 @@ impl Spotter {
     }
 }
 
-/// Tells the race analyst the call that just started playing, if one did: it doesn't say it again
+/// Tells the engineer the call that just started playing, if one did: they don't say it again
 fn tell_said(saying: &Option<Saying>, engineer: &Engineer) {
     if let Some(Saying::Playing { call, .. }) = saying {
-        engineer.notify_spotter_call(call.words(arrstr!("en")));
+        engineer.notify_spotter_call(call.words(arrstr!("en")), call.traffic_sides() != 0);
     }
 }
 

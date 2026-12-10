@@ -167,7 +167,21 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
    - Gives way to the spotter (urgent and queued non-urgent), keeps pilot Q&A immediate, drops
      expired/invalidated/superseded calls, and feeds true `played`/`dropped` outcomes back to the
      Analyst and Answer Path's `SpokenTranscript`.
-6. **Evaluation.** It decides when the branch is fully implemented. It measures p90 and graded
+6. **Commentary and session mood.** Lives in `src/engineer/commentary/`. The engineer's unasked
+   remarks (rivals, pace, the car, the race's milestones), in every simulator and kind of session,
+   and the mood that colours how he talks with the `Spicy` style. Two settings, both on by default:
+   `proactive_commentary` and `engineer_style` (`Spicy` or `Neutral`). Bono Cloud only.
+   - `derived.rs` publishes a `PulseSample` with each progress snapshot. `PulseTracker` picks the
+     moments worth a word and keeps the mood, with no I/O: a routine remark at most every 90 s, none
+     on a race's first lap, under caution or on a qualifying flying lap. A mistake is only held
+     against the pilot when nobody else can have had a hand in it.
+   - A background worker has Easy write each moment through `POST /api/cloud/v1/answer` with
+     `mode: "motivation"`: one request, never retried, with the prompts and tools of a pilot's turn.
+     Easy may answer `[SILENCE]`. It shares the account's lease, and never starts a trial.
+   - It's the speech scheduler's last lane, behind the spotter, the pilot, the Analyst's calls and
+     scheduled turns. A remark waits for a straight for at most 35 s, an Analyst call drops it, and
+     one cut into doesn't resume. Played, it's in `SpokenTranscript` like a proactive call.
+7. **Evaluation.** It decides when the branch is fully implemented. It measures p90 and graded
    accuracy against today's engineer on recorded races and the synthetic fixtures, with the
    wrench scenarios held out.
 
@@ -261,6 +275,7 @@ Each one is owned by one thread and read by the others.
 | **Settled** ([ENGINEER_V2_ANALYST.md](ENGINEER_V2_ANALYST.md)). Race digest sent per stateless wake (untrusted-telemetry framed): header/wake triggers + since-last-wake diff, `strategy_now`, `weather_now`, live car/rules/pit-menu state (`cmd_quick` + `LmuPit::read()` + static `tires_in_garage`), previous brief, recent pilot remarks, recent spotter calls, and last emitted proactive call. Brief published behind a short lock and mirrored into 1-row derived table `brief_now` (`posture`: `trust_engine` \| `override_engine` \| `wait_and_see`, `call`, `why`, `pilot_context`, `contingencies`, machine-checkable `invalidate_when` tags + note; no volatile live figures). Expects a lightweight `wake_analyst` flag + 1-line remark summary from Answer Path when the pilot reports car feel, intent, or constraints | Analyst and brief | Answer path, proactive calls |
 | **Settled** ([ENGINEER_V2_ANSWER_PATH.md](ENGINEER_V2_ANSWER_PATH.md)). Answer Path contract (replaces Jev, compiled-analysis catalogue, and prepared answers): provider-neutral SSE `POST /api/cloud/v1/answer` running a parallel zero-thinking Orchestrator (`{ route, ack, wake_analyst }`) + buffered Speculative Easy; enriched v2 snapshot (`cmd_quick` + tyre wear/brakes, own/leader laps, damage/engine temps, `weather_now`, `strategy_now` with `STRATEGY` fallback, `brief_now`); Easy tools (`pit`, simple time/lap/session `schedule`, server-intercepted `escalate`); Hard tools (`score_custom_plan`, derived + raw 50 Hz `sql`, `track`, `schema`, `pit`, full `schedule`); `mode: "scheduled"` for fired requests; outgoing `wake_analyst` summary to Analyst; incoming actually-played proactive calls appended to the spoken transcript | Answer path | Evaluation, Analyst, Proactive calls |
 | **Settled** ([ENGINEER_V2_PROACTIVE.md](ENGINEER_V2_PROACTIVE.md)). `ProactiveCallCandidate`: `text` (single-line plain TTS, `<= 40` words), `lang`, `priority` (`urgent` \| `normal`), `deadline` (`pit_entry_this_lap` \| `end_of_lap` \| `after_laps:<N>` \| `after_seconds:<N>`), `invalidate_when` (reusing `InvalidateTag`). Desktop wraps in `QueuedCall` with `id`, `baseline` (`BriefCheckState` + time), `epoch`, and optional `strategy_move_id` (`TrustEngine` depth-1 flips only); reports `CallOutcome` (`pending` \| `played` \| `dropped`) back to the Analyst for `LAST_PROACTIVE_CALL`, and invokes the played-call hook only on `played` (for Answer Path's `SpokenTranscript`). Shared `ProactiveThresholds` read by `feed.rs`, `analyst/gate.rs`, and `analyst/worker.rs` | Proactive calls | Analyst, answer path, strategy engine |
+| **Settled and built**. Session mood: `MoodNow` (level, score, reasons and the epoch it's about) on the engineer tool, with the `Spicy` style only. `cmd_quick` has it as one `MOOD` line and the race digest as `MOOD:`. Urgent calls ignore it | Commentary | Answer path, analyst |
 | Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Strategy engine |
 
 ## Earlier findings to carry over

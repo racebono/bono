@@ -40,16 +40,16 @@ enum Said {
 
 /// The last exchanges and proactive calls said on the radio.
 ///
-/// A proactive call counts like an exchange against the limit, so the transcript stays bounded
-/// even when the pilot says nothing for a long time; calls stay in order between the exchanges and
-/// are trimmed with them, oldest first.
+/// Calls stay in order between the exchanges and are trimmed with them, oldest first. As many calls
+/// as exchanges are kept at most: the transcript stays bounded when the pilot says nothing for a
+/// long time, and an engineer who talks a lot doesn't forget what the pilot said.
 pub struct SpokenTranscript {
     max_exchanges: usize,
     said: VecDeque<Said>,
 }
 
 impl SpokenTranscript {
-    /// An empty transcript keeping `max_exchanges` exchanges and proactive calls (see
+    /// An empty transcript keeping `max_exchanges` exchanges, and as many proactive calls (see
     /// [`ANSWER_EXCHANGES`]).
     pub fn new(max_exchanges: usize) -> Self {
         Self {
@@ -71,8 +71,21 @@ impl SpokenTranscript {
 
     fn push(&mut self, said: Said) {
         self.said.push_back(said);
-        while self.said.len() > self.max_exchanges {
-            self.said.pop_front();
+        let is_call = |said: &Said| matches!(said, Said::ProactiveCall(_));
+        let calls = self.said.iter().filter(|said| is_call(said)).count();
+        if calls > self.max_exchanges
+            && let Some(oldest) = self.said.iter().position(is_call)
+        {
+            self.said.remove(oldest);
+        }
+        // The calls before the oldest exchange kept go with the exchanges before it
+        let mut exchanges = self.said.iter().filter(|said| !is_call(said)).count();
+        while exchanges > self.max_exchanges
+            || (exchanges == self.max_exchanges && self.said.front().is_some_and(is_call))
+        {
+            if self.said.pop_front().is_some_and(|said| !is_call(&said)) {
+                exchanges -= 1;
+            }
         }
     }
 
@@ -173,13 +186,28 @@ mod tests {
         assert_eq!(transcript.for_answer(), expected);
         assert_eq!(transcript.for_orchestrator(4), expected);
 
-        // A call counts like an exchange: trimmed with the oldest once it's that old
+        // Trimmed with the exchange it came after
         for i in 0..7 {
             transcript.push_exchange(format!("question {i}"), format!("answer {i}"));
         }
-        assert_eq!(transcript.for_answer()[0], call);
+        assert_eq!(transcript.for_answer()[2], call);
         transcript.push_exchange("question 7".into(), "answer 7".into());
         assert!(!transcript.for_answer().contains(&call));
+        assert_eq!(transcript.for_answer().len(), 16);
+    }
+
+    #[test]
+    fn many_calls_dont_push_out_what_the_pilot_said() {
+        let mut transcript = SpokenTranscript::new(8);
+        transcript.push_exchange("Front left feels dead.".into(), "Copy.".into());
+        for i in 0..20 {
+            transcript.push_proactive_call(format!("call {i}"));
+        }
+        let said = transcript.for_answer();
+        assert_eq!(said.len(), 10);
+        assert_eq!(said[0], entry(Role::User, "Front left feels dead."));
+        assert_eq!(said[2], entry(Role::Assistant, "[Proactive call] call 12"));
+        assert_eq!(said[9], entry(Role::Assistant, "[Proactive call] call 19"));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::{
     engineer::{
         game_session,
         pit::{self, PitLock, PitTool},
-        proactive::CallOutcome,
+        proactive::{CallOutcome, ProactiveThresholds},
         scheduler::TrackNow,
         strategy::{
             Move,
@@ -96,6 +96,8 @@ struct Running {
     ticked: Option<u64>,
     /// The class rivals whose stop under way the worker was told the chance of
     stops_told: BTreeSet<i64>,
+    /// When the worker was last told of a rival's stop it looks into (session time)
+    rival_stop_s: Option<f64>,
 }
 
 /// The engineer's side of the race, as the analyst needs it at each frame
@@ -196,6 +198,11 @@ impl RaceAnalyst {
             tick.mood = (running.deps.tool().mood(running.key.1))
                 .filter(|_| race.style == EngineerStyle::Spicy)
                 .map(|mood| mood.summary());
+            if (tick.rival_stop_chances.iter())
+                .any(|&chance| ProactiveThresholds::default().rival_stop_is_surprising(chance))
+            {
+                running.rival_stop_s = Some(tick.race.now_s);
+            }
             running.handle.push_state(tick);
         }
         std::iter::from_fn(|| running.events.try_recv().ok()).collect()
@@ -284,6 +291,11 @@ impl RaceAnalyst {
     /// Whether the worker is currently running
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// When the worker last had a rival's stop to look into, in the race's session time
+    pub fn last_rival_stop_s(&self) -> Option<f64> {
+        self.running.as_ref()?.rival_stop_s
     }
 
     /// Whether the worker runs and may still wake, drawing on the lease: once Bono Cloud refused
@@ -383,6 +395,7 @@ impl Running {
             released,
             ticked: None,
             stops_told: BTreeSet::new(),
+            rival_stop_s: None,
         }
     }
 }

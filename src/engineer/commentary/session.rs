@@ -170,6 +170,10 @@ impl CommentarySession {
         }
     }
 
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// What became of the remark `id`
     pub fn report_outcome(&self, id: u64, outcome: CommentaryOutcome) {
         self.tell(Message::Outcome(id, outcome));
