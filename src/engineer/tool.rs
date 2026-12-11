@@ -3156,6 +3156,20 @@ fn on_track_gaps(ctx: &Ctx, sc: &Scoring, (ahead, behind): (bool, bool)) -> Opti
     (!sides.is_empty()).then(|| format!(" | on track {}", sides.join(" ")))
 }
 
+/// Where the player is parked off track, if it is: in the garage, or in the pit lane once the
+/// session is over (cars stay where they stopped). Then the sim's gaps are frozen at the last
+/// racing values, or reversed, and the cars around are other parked cars: neither is traffic.
+fn parked_at(ctx: &Ctx, sc: &Scoring) -> Option<&'static str> {
+    let over = sc.session.as_ref().and_then(|s| s.text("phase")) == Some("over");
+    if sc.player.as_ref().is_some_and(|me| me.b("in_garage")) {
+        Some("in the garage")
+    } else if over && ctx.player.b("in_pit_lane") {
+        Some("in the pit lane, session over")
+    } else {
+        None
+    }
+}
+
 /// Everything urgent from the latest logger frame only: a handful of indexed lookups. Returns the
 /// situation as it read it, for the answer's prompt.
 fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
@@ -3202,21 +3216,25 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             .then(|| p.f(tel_col).map(f64::abs))
             .flatten()
     };
+    let parked = parked_at(ctx, sc);
     let gap_ahead = gap_for(
         ahead,
         overall_ahead,
         "gap_to_place_ahead",
         pulse.and_then(|ps| ps.rival_ahead.as_ref()),
-    );
+    )
+    .filter(|_| parked.is_none());
     let gap_behind = gap_for(
         behind,
         overall_behind,
         "gap_to_place_behind",
         pulse.and_then(|ps| ps.rival_behind.as_ref()),
-    );
+    )
+    .filter(|_| parked.is_none());
     // A side with no gap to a place (outside races, before a place, first or last): the car that
     // way on track, if the sim gives the gap
-    let on_track = on_track_gaps(ctx, sc, (gap_ahead.is_none(), gap_behind.is_none()));
+    let on_track = on_track_gaps(ctx, sc, (gap_ahead.is_none(), gap_behind.is_none()))
+        .filter(|_| parked.is_none());
 
     say!(
         out,
@@ -3295,8 +3313,10 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     say!(out, "SETUP {}", setup_line(ctx.conn, player)?);
 
     let (mut left, mut right, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    // Not the cars parked in the garage: they're beside the pit straight, not on the road
+    let in_garage = |vehicle| sc.cars.get(vehicle).is_some_and(|st| st.b("in_garage"));
     for (vehicle, r) in &frame {
-        if *vehicle == ctx.vehicle {
+        if *vehicle == ctx.vehicle || in_garage(vehicle) {
             continue;
         }
         let Some((forward, across)) = rel(p, r) else {
@@ -3339,7 +3359,12 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         true => "clear".into(),
         false => side.join(", "),
     };
-    if p.f("position_x").is_none() || p.f("position_z").is_none() {
+    if let Some(place) = parked {
+        say!(
+            out,
+            "TRAFFIC not on track ({place}): the cars around you aren't traffic"
+        );
+    } else if p.f("position_x").is_none() || p.f("position_z").is_none() {
         // No world position to place the cars around ours: the sim's own count alongside, and
         // its gaps on track either way
         let alongside = |cars: Option<i64>| match cars {
@@ -6602,6 +6627,107 @@ SETUP "), "{out}");
         );
         assert!(out.contains("SESSION race | green"), "{out}");
         assert!(out.contains("ALERTS (act now) none"), "{out}");
+    }
+
+    /// The sim's gaps, as `quick` first reads them in `race()`, and then with the player parked
+    /// the way LMU records it after the session is over: the place gaps frozen (ahead positive,
+    /// behind negative), and the other car in the next stall.
+    const PARKED_GAPS: &str = "UPDATE telemetry SET gap_to_place_ahead = 150.97,
+        gap_to_place_behind = -48.34, gap_to_car_ahead = -4.2, gap_to_car_behind = 4.2,
+        car_ahead_id = 2, car_behind_id = 2 WHERE vehicle_id = 1";
+
+    /// A car in the garage isn't racing: the sim's gaps and the cars in the next stalls aren't
+    /// traffic to tell it about.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_has_no_gaps_or_traffic_in_the_garage() {
+        let (dir, engineer) = race();
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(PARKED_GAPS).unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("gap ahead 151.0s"), "{out}");
+        assert!(first.contains("behind -48.3s"), "{out}");
+        assert!(out.contains("ALONGSIDE"), "{out}");
+
+        conn.execute_batch("UPDATE standings SET in_pits = 1, in_garage = 1 WHERE vehicle_id = 1")
+            .unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("gap ahead -s ("), "{out}");
+        assert!(first.contains("behind -s ("), "{out}");
+        assert!(!first.contains("151.0") && !first.contains("48.3"), "{out}");
+        assert!(!first.contains("on track"), "{out}");
+        assert!(
+            out.contains("TRAFFIC not on track (in the garage)"),
+            "{out}"
+        );
+        assert!(!out.contains("ALONGSIDE") && !out.contains(" m;"), "{out}");
+    }
+
+    /// Cars stay where they stopped once the session is over: in the pit lane then, the player is
+    /// parked. Mid-session the pit lane is a place on the track, and a car out on track after the
+    /// flag still has the traffic around it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_has_no_gaps_or_traffic_parked_in_the_pit_lane_after_the_session() {
+        let (dir, engineer) = race();
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(PARKED_GAPS).unwrap();
+        let quick = || run(&engineer, serde_json::json!({"command": "quick"}));
+
+        // In the pit lane, with the session still green: racing
+        conn.execute_batch("UPDATE telemetry SET in_pit_lane = 1 WHERE vehicle_id = 1")
+            .unwrap();
+        let out = quick().await;
+        assert!(
+            out.lines().next().unwrap().contains("gap ahead 151.0s"),
+            "{out}"
+        );
+        assert!(out.contains("ALONGSIDE"), "{out}");
+
+        // Over, but out on track
+        conn.execute_batch(
+            "UPDATE telemetry SET in_pit_lane = 0 WHERE vehicle_id = 1;
+             UPDATE session SET phase = 'over'",
+        )
+        .unwrap();
+        let out = quick().await;
+        assert!(
+            out.lines().next().unwrap().contains("gap ahead 151.0s"),
+            "{out}"
+        );
+        assert!(out.contains("ALONGSIDE"), "{out}");
+
+        // Over and in the pit lane
+        conn.execute_batch("UPDATE telemetry SET in_pit_lane = 1 WHERE vehicle_id = 1")
+            .unwrap();
+        let out = quick().await;
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("gap ahead -s ("), "{out}");
+        assert!(first.contains("behind -s ("), "{out}");
+        assert!(!first.contains("on track"), "{out}");
+        assert!(
+            out.contains("TRAFFIC not on track (in the pit lane, session over)"),
+            "{out}"
+        );
+        assert!(!out.contains("ALONGSIDE"), "{out}");
+    }
+
+    /// A car parked in a stall beside the pit straight isn't alongside a car out on track.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_ignores_cars_in_the_garage_in_the_traffic() {
+        let (dir, engineer) = race();
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(out.contains("right: driver=\"Lena Fischer\""), "{out}");
+
+        conn.execute_batch("UPDATE standings SET in_pits = 1, in_garage = 1 WHERE vehicle_id = 2")
+            .unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            out.contains("TRAFFIC left: clear | right: clear | nobody within 60 m"),
+            "{out}"
+        );
+        assert!(out.lines().next().unwrap().contains("gap ahead"), "{out}");
     }
 
     /// A `vehicle_id` is never named like a car number: "car 21" sent the model to car #21.
