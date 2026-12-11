@@ -489,6 +489,15 @@ pub async fn prepare(
     }
 }
 
+/// Cancels the stop Bono requested with `tool`, which the pilot won't be told of: left alone if
+/// they asked for it or cancelled it since, or are in the pits already
+pub async fn cancel_request(tool: PitTool) {
+    match tool.request_stop(false).await {
+        Ok(outcome) => log::info!("The pilot wasn't told of the stop requested: {outcome:?}"),
+        Err(e) => log::warn!("Couldn't cancel the stop the pilot wasn't told of: {e:#}"),
+    }
+}
+
 /// One try at writing `setup` in the menu, as `prepare` does: what it came to, what it asked for
 /// that the menu doesn't offer or didn't take, and where the car is (`None` if the menu couldn't
 /// be read or written)
@@ -1083,12 +1092,27 @@ pub(crate) mod tests {
         }
 
         fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
+            let mut menu = self.menu.lock().unwrap();
+            let requested = menu.position == Position::StopRequested;
+            match (request, requested) {
+                (true, true) => return Ok(StopOutcome::AlreadyRequested),
+                (false, false) => return Ok(StopOutcome::NotRequested),
+                _ => {}
+            }
             self.requests.lock().unwrap().push(request);
             if self.request_fails.load(Relaxed) {
                 anyhow::bail!("LMU hasn't shown the change");
             }
-            self.menu.lock().unwrap().position = Position::StopRequested;
-            Ok(StopOutcome::Requested)
+            Ok(match request {
+                true => {
+                    menu.position = Position::StopRequested;
+                    StopOutcome::Requested
+                }
+                false => {
+                    menu.position = Position::OnTrack;
+                    StopOutcome::Cancelled
+                }
+            })
         }
     }
 

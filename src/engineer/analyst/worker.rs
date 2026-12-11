@@ -185,6 +185,8 @@ pub struct AnalystTick {
     /// Driven seconds from our car to pit entry this lap, estimated: none past it, in the pit lane,
     /// or unknown
     pub time_to_pit_entry_s: Option<f64>,
+    /// Our car is past pit entry this lap, or in the pit lane: too late to call a stop this lap
+    pub past_pit_entry: bool,
     /// The language the pilot speaks (e.g. `en`)
     pub pilot_lang: String,
     /// The setting (`auto_prepare_pit_stops`): the analyst's stops are prepared in the pit menu
@@ -329,6 +331,7 @@ pub fn spawn_analyst_worker(
         flips: StrategyFlipTracker::new(ProactiveThresholds::default()),
         immediate_flip: false,
         time_to_pit_entry_s: None,
+        past_pit_entry: false,
         called_pit_entry: false,
         wake: None,
         latest: None,
@@ -346,6 +349,7 @@ pub fn spawn_analyst_worker(
         seen: SeenStore::default(),
         last_damage: Damage::default(),
         held_call: None,
+        untold_stop: None,
         pilot_lang: String::new(),
         replans: (0, 0),
         prep_failed: Vec::new(),
@@ -426,6 +430,8 @@ struct Worker {
     immediate_flip: bool,
     /// The latest tick's seconds to pit entry this lap
     time_to_pit_entry_s: Option<f64>,
+    /// The latest tick's `past_pit_entry`
+    past_pit_entry: bool,
     /// The wake last started follows a call already said in fixed words: it doesn't propose one
     called_pit_entry: bool,
     /// In flight exactly when the gate has a wake in flight
@@ -452,7 +458,8 @@ struct Worker {
     /// The latest tick's setting, in a game whose pit menu the engineer can change
     auto_prepare: bool,
     /// The stop the latest brief prepared in the pit menu, with our car's stops then: until the
-    /// stop, a brief without it or a stale one
+    /// stop, a brief without it or a stale one. `for_this_lap` only while it can still be made this
+    /// lap
     pit_setup: Option<(PitSetup, u32)>,
     /// The pit menu as the session's prepares last saw it
     seen: SeenStore,
@@ -461,6 +468,9 @@ struct Worker {
     last_damage: Damage,
     /// A proactive call waiting for its stop to be prepared, to say what was set
     held_call: Option<QueuedCall>,
+    /// The call that tells the pilot of the stop Bono requested, until it plays: dropped instead,
+    /// the request is cancelled
+    untold_stop: Option<u64>,
     /// The latest tick's pilot language
     pilot_lang: String,
     /// Our car's stops, and the re-plans of a stop the pit menu didn't take all of made then
@@ -505,6 +515,13 @@ impl Worker {
                     {
                         call.status = outcome.status.as_str();
                     }
+                    if self.untold_stop == Some(outcome.id) && outcome.status != CallStatus::Pending
+                    {
+                        self.untold_stop = None;
+                        if outcome.status == CallStatus::Dropped {
+                            self.cancel_request();
+                        }
+                    }
                 }
                 Event::Msg(Some(Msg::Prepared {
                     call,
@@ -521,6 +538,10 @@ impl Worker {
                     self.wake = None;
                     self.store.clear();
                     self.mirror(None);
+                    // The call waiting goes with the worker
+                    if self.untold_stop.is_some() {
+                        self.cancel_request();
+                    }
                     return;
                 }
                 Event::Settled => {
@@ -593,6 +614,11 @@ impl Worker {
         self.strategy = tick.strategy;
         self.epoch = tick.epoch;
         self.time_to_pit_entry_s = tick.time_to_pit_entry_s;
+        self.past_pit_entry = tick.past_pit_entry;
+        // Making the stop: nothing left to cancel
+        if input.in_pit_lane {
+            self.untold_stop = None;
+        }
         self.pilot_lang.clone_from(&tick.pilot_lang);
         self.style = tick.style;
         self.mood.clone_from(&tick.mood);
@@ -671,11 +697,14 @@ impl Worker {
         if !self.auto_prepare || stale || self.pit_setup.as_ref().is_some_and(stopped) {
             self.pit_setup = None;
         }
+        let lap_ended =
+            prev.is_some_and(|(lap, stops)| race.lap > lap || race.our_pit_stops != stops);
+        if let Some((setup, _)) = &mut self.pit_setup {
+            setup.for_this_lap &= !lap_ended && !self.past_pit_entry;
+        }
         let damage = Damage::of(race);
         let damage_worsened = prev.is_some() && damage.worse_than(&self.last_damage);
         self.last_damage = damage;
-        let lap_ended =
-            prev.is_some_and(|(lap, stops)| race.lap > lap || race.our_pit_stops != stops);
         if self.auto_prepare && (lap_ended || damage_worsened) {
             let setup = lap_ended
                 .then(|| self.pit_setup.as_ref())
@@ -730,12 +759,16 @@ impl Worker {
                 new_tyres_left,
             )
             .await;
-            if let Some(to_self) = to_self.upgrade() {
-                let _ = to_self.send(Msg::Prepared {
-                    call,
-                    setup,
-                    prepared,
-                });
+            let pressed = prepared.pressed;
+            let answer = Msg::Prepared {
+                call,
+                setup,
+                prepared,
+            };
+            let answered = (to_self.upgrade()).is_some_and(|to_self| to_self.send(answer).is_ok());
+            // The worker ended meanwhile: nothing will tell the pilot
+            if pressed && !answered {
+                autopit::cancel_request(tool).await;
             }
         });
     }
@@ -744,7 +777,8 @@ impl Worker {
     /// re-planned around what the menu didn't take, once a stop and with time left before pit
     /// entry; else it's requested as it is. Otherwise the call held with id `call` is said with
     /// what was set. A stop requested without that call has "box this lap" said: the call that
-    /// goes with a stop for this lap already says so (`pit_setup` in the analyst's prompt).
+    /// goes with a stop for this lap already says so (`pit_setup` in the analyst's prompt). Or, with
+    /// the brief no longer boxing this lap, it's cancelled.
     fn on_prepared(&mut self, call: Option<u64>, setup: Option<PitSetup>, prepared: Prepared) {
         // Only the call still held: a newer brief replaced or dropped any other
         let held = call.and_then(|id| self.held_call.take_if(|held| held.id == id));
@@ -764,10 +798,27 @@ impl Worker {
                 if let Some(words) = prepared.outcome.words(&held.candidate.lang) {
                     held.candidate.text = format!("{} {words}", held.candidate.text);
                 }
+                // Pressed for an older call's stop, it's this one that tells the pilot now
+                if prepared.pressed || (self.boxes_this_lap() && self.untold_stop.is_some()) {
+                    self.untold_stop = Some(held.id);
+                }
                 let _ = self.call_tx.send(AnalystEvent::Call(held));
             }
-            None if prepared.pressed => self.say_box_this_lap(&prepared),
+            None if prepared.pressed && self.boxes_this_lap() => self.say_box_this_lap(&prepared),
+            None if prepared.pressed => self.cancel_request(),
             None => {}
+        }
+    }
+
+    /// Whether the brief's stop is for this lap, and can still be made
+    fn boxes_this_lap(&self) -> bool {
+        (self.pit_setup.as_ref()).is_some_and(|(setup, _)| setup.for_this_lap)
+    }
+
+    /// Cancels the stop Bono requested, on the runtime (see `autopit::cancel_request`)
+    fn cancel_request(&self) {
+        if let Some(tool) = self.deps.pit.clone() {
+            tokio::spawn(autopit::cancel_request(tool));
         }
     }
 
@@ -830,7 +881,8 @@ impl Worker {
             invalidate_when: vec![InvalidateTag::OurPitStop],
         };
         let (held, epoch, baseline) = (self.held_call.take(), self.epoch, race.check_state());
-        self.send_call(candidate, baseline, race.now_s, None, epoch, false);
+        let id = self.send_call(candidate, baseline, race.now_s, None, epoch, false);
+        self.untold_stop = Some(id);
         self.held_call = held;
     }
 
@@ -842,6 +894,7 @@ impl Worker {
         self.flips.reset();
         self.immediate_flip = false;
         self.time_to_pit_entry_s = None;
+        self.past_pit_entry = false;
         self.called_pit_entry = false;
         self.store.clear();
         if self.mirrored.is_some() {
@@ -853,6 +906,7 @@ impl Worker {
         self.last_call = None;
         self.pit_setup = None;
         self.held_call = None;
+        self.untold_stop = None;
         self.replans = (0, 0);
         self.prep_failed.clear();
         self.pending_prep_failed = false;
@@ -972,7 +1026,12 @@ impl Worker {
             return;
         }
         let (baseline, epoch) = (race.check_state(), self.epoch);
-        self.send_call(candidate, baseline, race.now_s, Some(move_id), epoch, false);
+        let boxes = matches!(top.r#move, Move::BoxNow(_));
+        let id = self.send_call(candidate, baseline, race.now_s, Some(move_id), epoch, false);
+        // It replaces the call that was to tell the pilot of the stop requested
+        if boxes && self.untold_stop.is_some() {
+            self.untold_stop = Some(id);
+        }
         self.called_pit_entry = true;
     }
 
@@ -1105,7 +1164,11 @@ impl Worker {
             .map_or(basis.baseline.pit_stops, |race| race.our_pit_stops);
         self.pit_setup = (output.pit_setup)
             .filter(|_| self.auto_prepare && !stale && stops == basis.baseline.pit_stops)
-            .map(|setup| (setup, stops));
+            .map(|mut setup| {
+                // Too late for this lap: set in the menu, but not requested
+                setup.for_this_lap &= !self.past_pit_entry && now.lap == basis.baseline.lap;
+                (setup, stops)
+            });
         let prepare = (self.pit_setup.as_ref().map(|(setup, _)| setup.clone())).zip(race);
         let candidate = match output.proactive_call {
             Some(_) if !basis.allow_call => {
@@ -1127,7 +1190,10 @@ impl Worker {
             if let Some((setup, race)) = prepare {
                 self.spawn_prepare(&race, Some(setup), false, None, false);
             }
-            if previous_call.as_ref() != Some(&call) {
+            // The call waiting to tell the pilot of a stop requested this lap is still right while
+            // the brief boxes this lap
+            let still_telling = self.untold_stop.is_some() && self.boxes_this_lap();
+            if previous_call.as_ref() != Some(&call) && !still_telling {
                 self.held_call = None;
                 let _ = self.call_tx.send(AnalystEvent::BriefChanged { call });
             }
@@ -1313,6 +1379,7 @@ fn untrusted(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::engineer::analyst::autopit::tests::Game;
+    use crate::engineer::pit::PitInput;
     use crate::engineer::{
         analyst::brief::{Brief, InvalidateTag},
         proactive::{CallDeadline, CallPriority, ProactiveCallCandidate},
@@ -1322,6 +1389,7 @@ mod tests {
         },
         weather::surprise::Change,
     };
+    use crate::provider::ToolHandler;
     use crate::sim::pit::Position;
     use serde_json::Value;
     use std::{
@@ -1570,6 +1638,7 @@ mod tests {
             strategy: None,
             epoch: 7,
             time_to_pit_entry_s: None,
+            past_pit_entry: false,
             pilot_lang: "en".into(),
             auto_prepare_pit_stops: false,
             style: EngineerStyle::Neutral,
@@ -2999,6 +3068,209 @@ mod tests {
         assert_eq!(call.candidate.lang, "es");
         assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
         assert!(next_call(&mut calls).is_none());
+    }
+
+    /// A game taking stop requests whose menu has all the stop asks for, the analyst answering
+    /// with "stay out" on lap 1, then with `replies`
+    fn taking_requests(replies: Vec<Reply>) -> (Fakes, Arc<Game>) {
+        let replies = [final_reply("Stay out.")].into_iter().chain(replies);
+        let (fakes, game) = with_game(replies.collect(), 100.0, ToFinish::default());
+        game.takes_requests.store(true, Ordering::Relaxed);
+        (fakes, game)
+    }
+
+    /// A brief boxing this lap with a full tank, and its call
+    fn boxing(call: &str, proactive: Option<&str>) -> Reply {
+        prepared(call, proactive, autopit::tests::setup(PitFuelMode::Full))
+    }
+
+    /// Has the worker's second wake, on lap 2 under a yellow, answer and its stop prepared
+    async fn second_wake(worker: &AnalystWorkerHandle) {
+        worker.push_state(auto(race(1, 100.0)));
+        settle().await;
+        worker.push_state(auto(fcy(2, 200.0)));
+        settle().await;
+    }
+
+    /// The pilot says something on strategy at `now_s` on lap 2, which wakes the analyst at once
+    async fn pilot_speaks(worker: &AnalystWorkerHandle, now_s: f64) {
+        worker.remark_sender().send(remark(2, "What's the plan?"));
+        worker.push_state(auto(fcy(2, now_s)));
+        step().await;
+    }
+
+    async fn report(worker: &AnalystWorkerHandle, id: u64, status: CallStatus) {
+        worker.report_call_outcome(CallOutcome { id, status });
+        step().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_whose_call_is_dropped_unsaid_has_its_request_cancelled() {
+        // With the brief's call, and with Bono's own "box this lap"
+        for proactive in [Some("Box this lap."), None] {
+            let (fakes, game) = taking_requests(vec![boxing("Box.", proactive)]);
+            let (worker, mut calls) = fakes.spawn();
+            second_wake(&worker).await;
+            let call = next_call(&mut calls).unwrap();
+            assert_eq!(game.requests(), [true]);
+            // Another call's outcome isn't this one's
+            report(&worker, call.id + 1000, CallStatus::Dropped).await;
+            assert_eq!(game.requests(), [true]);
+            report(&worker, call.id, CallStatus::Dropped).await;
+            assert_eq!(game.requests(), [true, false], "{proactive:?}");
+            // Once
+            report(&worker, call.id, CallStatus::Dropped).await;
+            assert_eq!(game.requests(), [true, false]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_the_pilot_was_told_of_or_that_bono_did_not_request_stays_requested() {
+        let (fakes, game) = taking_requests(vec![boxing("Box.", Some("Box this lap."))]);
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        let call = next_call(&mut calls).unwrap();
+        report(&worker, call.id, CallStatus::Played).await;
+        worker.shutdown();
+        step().await;
+        assert_eq!(game.requests(), [true]);
+
+        // The pilot had requested it
+        let (fakes, game) = taking_requests(vec![boxing("Box.", Some("Box this lap."))]);
+        game.menu.lock().unwrap().position = Position::StopRequested;
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        let call = next_call(&mut calls).unwrap();
+        report(&worker, call.id, CallStatus::Dropped).await;
+        assert!(game.requests().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_the_pilot_took_over_or_is_in_the_pits_for_is_not_cancelled() {
+        let (fakes, game) = taking_requests(vec![boxing("Box.", Some("Box this lap."))]);
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        let call = next_call(&mut calls).unwrap();
+        // The pilot asks for the stop on the radio: it's theirs now
+        let radio = fakes.pit.clone().unwrap();
+        radio.handle(PitInput::RequestStop).await.unwrap();
+        report(&worker, call.id, CallStatus::Dropped).await;
+        assert_eq!(game.requests(), [true]);
+
+        let (fakes, game) = taking_requests(vec![boxing("Box.", Some("Box this lap."))]);
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        let call = next_call(&mut calls).unwrap();
+        worker.push_state(auto(GateInput {
+            in_pit_lane: true,
+            ..fcy(2, 210.0)
+        }));
+        report(&worker, call.id, CallStatus::Dropped).await;
+        assert_eq!(game.requests(), [true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_too_late_for_this_lap_is_set_in_the_menu_but_not_requested() {
+        let past = AnalystTick {
+            past_pit_entry: true,
+            ..auto(fcy(2, 205.0))
+        };
+        // Past pit entry, and on the next lap, as the brief arrives
+        for late in [past, auto(fcy(3, 205.0))] {
+            let (send, recv) = oneshot::channel();
+            let (fakes, game) = taking_requests(vec![Reply::Later(recv)]);
+            game.pilot_sets(30.0);
+            let (worker, mut calls) = fakes.spawn();
+            second_wake(&worker).await;
+            worker.push_state(late);
+            step().await;
+            let Reply::Answer(answer) = boxing("Box.", Some("Box this lap.")) else {
+                unreachable!()
+            };
+            let _ = send.send(answer);
+            step().await;
+            assert!(next_call(&mut calls).is_some());
+            assert_eq!((game.energy(), game.requests()), (100.0, vec![]));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_brief_takes_the_request_over_or_has_it_cancelled() {
+        // Still boxing this lap, with a call of its own: that one tells the pilot now
+        let (fakes, game) = taking_requests(vec![
+            boxing("Box.", Some("Box this lap.")),
+            boxing("Box now.", Some("Box now, box now.")),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        let first = next_call(&mut calls).unwrap();
+        pilot_speaks(&worker, 210.0).await;
+        let second = next_call(&mut calls).unwrap();
+        report(&worker, first.id, CallStatus::Dropped).await;
+        assert_eq!(game.requests(), [true]);
+        report(&worker, second.id, CallStatus::Dropped).await;
+        assert_eq!(game.requests(), [true, false]);
+
+        // Still boxing this lap, without a call: the one waiting stays in date
+        let (fakes, game) = taking_requests(vec![
+            boxing("Box.", Some("Box this lap.")),
+            boxing("Box now.", None),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        next_call(&mut calls).unwrap();
+        pilot_speaks(&worker, 210.0).await;
+        assert!(calls.try_recv().is_err());
+        assert_eq!(game.requests(), [true]);
+
+        // Staying out: its call replaces the one waiting
+        let (fakes, game) = taking_requests(vec![
+            boxing("Box.", Some("Box this lap.")),
+            final_with("Stay out.", Some("Stay out, stay out.")),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        let first = next_call(&mut calls).unwrap();
+        pilot_speaks(&worker, 210.0).await;
+        report(&worker, first.id, CallStatus::Dropped).await;
+        assert_eq!(game.requests(), [true, false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_requested_after_a_newer_brief_stays_out_is_cancelled() {
+        let wets = PitSetup {
+            tyres: Some("Wet".into()),
+            ..autopit::tests::setup(PitFuelMode::Full)
+        };
+        let (fakes, game) = taking_requests(vec![
+            prepared("Box.", Some("Box this lap."), wets),
+            final_reply("Stay out."),
+        ]);
+        // The menu takes the stop on its retry, after the newer brief
+        game.refuse_rears.store(1, Ordering::Relaxed);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(auto(race(1, 100.0)));
+        settle().await;
+        worker.push_state(auto(fcy(2, 200.0)));
+        // The menu shows half the stop until the tool's wait for it ends
+        tokio::time::sleep(SETTLE_WAIT + Duration::from_millis(100)).await;
+        assert_eq!(game.writes(), 1);
+        pilot_speaks(&worker, 205.0).await;
+        assert!(game.requests().is_empty());
+        tried().await;
+        assert_eq!(game.requests(), [true, false]);
+        assert!(next_call(&mut calls).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_ending_before_the_call_is_said_cancels_its_request() {
+        let (fakes, game) = taking_requests(vec![boxing("Box.", Some("Box this lap."))]);
+        let (worker, _calls) = fakes.spawn();
+        second_wake(&worker).await;
+        assert_eq!(game.requests(), [true]);
+        worker.shutdown();
+        step().await;
+        assert_eq!(game.requests(), [true, false]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -240,6 +240,11 @@ pub struct TrackNow {
 }
 
 impl TrackNow {
+    /// Whether the car is at pit entry or past it on this lap, where that's known
+    pub fn past_pit_entry(&self) -> bool {
+        (self.pit_entry_m).is_some_and(|entry| self.lap_distance_m >= entry)
+    }
+
     /// The parts of the race a call's invalidation tags are checked against
     pub fn check_state(&self) -> BriefCheckState {
         BriefCheckState {
@@ -357,10 +362,7 @@ pub fn is_proactive_stale(
         CallDeadline::PitEntryThisLap => {
             now.lap > base.lap
                 || now.in_pit_lane
-                || (now.lap == base.lap
-                    && now
-                        .pit_entry_m
-                        .is_some_and(|entry| now.lap_distance_m >= entry))
+                || (now.lap == base.lap && now.past_pit_entry())
         }
         CallDeadline::EndOfLap => now.lap > base.lap,
         CallDeadline::AfterLaps(laps) => now.lap >= base.lap + laps,

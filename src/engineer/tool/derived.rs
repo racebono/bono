@@ -3999,13 +3999,22 @@ impl Stream {
 
     /// Keeps the player's newest row, and where they were first seen entering the pit lane
     fn follow_player(&mut self, samples: &[Sample]) {
+        let length = self.epoch_track.as_ref().and_then(|track| track.length);
         for sample in samples.iter().filter(|sample| sample.is_player) {
-            // Driven in: a jump is a teleport (escape to the garage), not where the lane starts
+            // Driven in: moving, a step further on, late in the lap. Anything else is a teleport
+            // to the garage (a jump on escape, the same spot as LMU ends the session), not where
+            // the lane starts
             let entered = sample.in_pit
+                && (sample.speed).is_some_and(|speed| speed >= scheduler::STOPPED_SPEED_MPS)
                 && self.player_row.is_some_and(|before| {
-                    let jump = (before.lap_distance.zip(sample.lap_distance))
-                        .map(|(before, now)| (now - before).abs());
-                    !before.in_pit && jump.is_some_and(|jump| jump <= PIT_ENTRY_STEP_M)
+                    !before.in_pit
+                        && (before.lap_distance.zip(sample.lap_distance)).is_some_and(
+                            |(before, now)| {
+                                now > before
+                                    && now - before <= PIT_ENTRY_STEP_M
+                                    && length.is_none_or(|length| now >= length / 2.0)
+                            },
+                        )
                 });
             if entered
                 && let (Some(memory), Some(d)) = (&mut self.track_memory, sample.lap_distance)
@@ -10118,7 +10127,7 @@ mod tests {
 
     #[test]
     fn pit_entry_is_where_the_player_drove_into_the_pit_lane() {
-        let row = |d: f64, in_pit: bool| Sample {
+        let row = |d: f64, speed: f64, in_pit: bool| Sample {
             id: 0,
             vehicle: 1,
             is_player: true,
@@ -10128,7 +10137,7 @@ mod tests {
             lap_distance: Some(d),
             in_pit,
             invalid: false,
-            speed: None,
+            speed: Some(speed),
             brake: None,
             throttle: None,
             gear: None,
@@ -10139,14 +10148,35 @@ mod tests {
         };
         let mut stream = Stream {
             track_memory: Some(TrackMemory::default()),
+            epoch_track: Some(EpochTrack {
+                length: Some(4200.0),
+                pit_entry_m: None,
+            }),
             ..Stream::default()
         };
-        // Back to the garage from out on track (escape): not where the pit lane starts
-        stream.follow_player(&[row(2500.0, false), row(40.0, true)]);
         let entry = |stream: &Stream| stream.track_memory.as_ref().unwrap().observed_pit_entry_m;
-        assert_eq!(entry(&stream), None);
+        for teleport in [
+            // Back to the garage from out on track (escape): not where the pit lane starts
+            [row(2500.0, 60.0, false), row(40.0, 0.0, true)],
+            // LMU ending the session: the car is in the garage where it was on track, from speed...
+            [row(31.6, 66.0, false), row(31.6, 0.0, true)],
+            [row(4000.0, 66.0, false), row(4000.0, 0.0, true)],
+            // ...or already stopped there, settling on its wheels
+            [row(372.735, 0.009, false), row(372.736, 0.003, true)],
+            // Its speed not zeroed yet
+            [row(4000.0, 66.0, false), row(4000.0, 66.0, true)],
+            // Moving, but the lap has only begun
+            [row(31.0, 66.0, false), row(31.6, 66.0, true)],
+        ] {
+            stream.follow_player(&teleport);
+            assert_eq!(entry(&stream), None, "{teleport:?}");
+        }
         // Driven into it
-        stream.follow_player(&[row(4000.0, false), row(4008.0, false), row(4016.0, true)]);
+        stream.follow_player(&[
+            row(4000.0, 25.0, false),
+            row(4008.0, 22.0, false),
+            row(4016.0, 20.0, true),
+        ]);
         assert_eq!(entry(&stream), Some(4016.0));
     }
 
