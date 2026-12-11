@@ -1228,8 +1228,12 @@ fn hot_spot<'a>(s: &'a PulseSample, lap: i64, t: &CommentaryThresholds) -> Optio
     over(&tyres.hot_tyre, t.tyre_hot_c).or(over(&tyres.hot_brake, t.brake_hot_c))
 }
 
-/// The incident points, once they're near the ones that disqualify
+/// The incident points, once they're near the ones that disqualify. LMU has none: its points count
+/// track limit steps and their limit is a penalty, which `track_limit_points_left` warns of.
 fn near_incident_limit(s: &PulseSample, t: &CommentaryThresholds) -> Option<f64> {
+    if s.sim.as_deref() == Some("lmu") {
+        return None;
+    }
     let (points, limit) = s.incident_points.zip(s.max_incident_points)?;
     (limit > 0.0 && points >= limit * t.incident_share).then_some(points)
 }
@@ -1864,6 +1868,36 @@ mod tests {
             run.tick();
         }
         assert_eq!(run.score(), 0.0);
+    }
+
+    #[test]
+    fn lmu_track_limit_counter_never_warns_of_disqualification_but_other_sims_do() {
+        // LMU's points are track limit steps / 4 and 3 points is a penalty, not a disqualification
+        let mut run = Run::new("lmu", "race");
+        run.s.epoch = 2;
+        run.s.max_incident_points = Some(3.0);
+        run.s.incident_points = Some(0.0);
+        run.s.track_limit_points_left = Some(2);
+        run.tick();
+        run.s.incident_points = Some(2.25);
+        run.s.track_limit_points_left = Some(1);
+        let moment = run.wait(4).expect("the track limit warning");
+        assert_eq!(moment.kinds, [MomentKind::TrackLimitWarning]);
+        assert!(moment.summary.contains("track limit point left"));
+        assert!(!moment.summary.contains("disqualification"));
+        run.played(&moment);
+        assert_eq!(run.wait(100), None, "no second warning off the same counter");
+
+        for sim in ["iracing", "raceroom"] {
+            let mut run = Run::new(sim, "race");
+            run.s.epoch = 2;
+            run.s.max_incident_points = Some(3.0);
+            run.s.incident_points = Some(0.0);
+            run.tick();
+            run.s.incident_points = Some(2.25);
+            let moment = run.wait(4).unwrap_or_else(|| panic!("{sim} warns near the limit"));
+            assert!(moment.summary.contains("disqualification"), "{sim}");
+        }
     }
 
     #[test]
