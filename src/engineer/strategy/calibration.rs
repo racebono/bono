@@ -44,8 +44,14 @@ const OTHER_CAR_BURN_SD: f64 = 0.12;
 /// Without a use of ours: a tank lasting this many laps, with this relative spread. Guesses
 const GUESSED_LAPS_PER_TANK: f64 = 25.0;
 const GUESSED_BURN_SD: f64 = 0.3;
-/// Start fuel's spread around ours, or a full tank, as a share of the tank
+/// Start fuel's spread around a full tank, or around ours when we started near one, as a share of
+/// the tank: in a race with stops, a rival may start well short of full
 const START_FUEL_SD: f64 = 0.25;
+/// Starting under this share of the tank, we fuelled for the race's distance
+const PART_LOAD_SHARE: f64 = 0.85;
+/// Start fuel's spread around our part load, as a share of it: the class fuels for the same
+/// distance. Wider than the AI's, whose loads in 15-minute races were within about 3%
+const PART_LOAD_SD: f64 = 0.08;
 /// When LMU sends no tank for a car or for us. A guess: it sent rivals' at Spa
 pub(crate) const UNKNOWN_TANK_L: f64 = 100.0;
 /// Virtual energy's reading step: 1/255 (measured at Spa)
@@ -270,6 +276,8 @@ pub struct RivalStartingState {
     /// Its fuel is virtual energy (%), read directly, else litres, inferred
     pub uses_energy: bool,
     pub fuel: RivalFuelEstimate,
+    /// Its hidden fuel dates from the race's start: seen from lap 1, with no stop since
+    pub on_start_fuel: bool,
     pub tyres: RivalTyreAgeEstimate,
     /// Part of its state was never seen: Bono joined after its start, a stop's fill couldn't be
     /// read, or there's no burn to start from
@@ -509,10 +517,7 @@ impl LapPool {
                     let car_tank = tank(car.tank_capacity_l).or(our_tank);
                     let cap = car_tank.unwrap_or(UNKNOWN_TANK_L);
                     let (burn, guessed) = burn_prior(our_use, same_car, cap);
-                    let start = Estimate {
-                        mean: our_start.map_or(cap, |f| f.clamp(0.0, cap)),
-                        sd: START_FUEL_SD * cap,
-                    };
+                    let start = start_prior(our_start, cap);
                     let seen_from = if joined_late {
                         first_seen.map_or(now, |lap| lap - 1)
                     } else {
@@ -526,6 +531,7 @@ impl LapPool {
                     vehicle_id: car.vehicle_id,
                     uses_energy,
                     fuel,
+                    on_start_fuel: !uses_energy && !joined_late && stops.is_empty(),
                     tyres: tyre_ages(&stops, now, p_changed),
                     low_confidence: unsure || joined_late,
                 }
@@ -762,6 +768,20 @@ fn hidden_fuel(
         p_changed,
         from_unknown,
     }
+}
+
+/// A fuel car's start fuel before anything is seen of it: around ours, or a full tank when ours
+/// isn't known
+fn start_prior(our_start: Option<f64>, cap: f64) -> Estimate {
+    let mean = our_start.map_or(cap, |f| f.clamp(0.0, cap));
+    let sd = if mean < PART_LOAD_SHARE * cap {
+        // No narrower than half a step of the fuel grid, or a small load would snap to its
+        // nearest point
+        (PART_LOAD_SD * mean).max(cap / (FUEL_STEPS - 1) as f64 / 2.0)
+    } else {
+        START_FUEL_SD * cap
+    };
+    Estimate { mean, sd }
 }
 
 /// A start-fuel grid point's prior weight (log, less a constant shared by every point): the
@@ -3822,6 +3842,42 @@ mod tests {
         assert!(fuel.mean > 58.0 && fuel.mean <= 67.5, "fuel {fuel:?}");
     }
 
+    /// A rival's fuel one lap into a race we started with `our_start` litres of a 121 L tank, both
+    /// using 2.5 L a lap
+    fn rival_fuel_after_our_start(our_start: Option<f64>) -> Estimate {
+        let mut pool = LapPool::new();
+        pool.push_lap(LapRow {
+            is_player: true,
+            fuel_start_l: our_start,
+            fuel_used_l: Some(2.5),
+            ..lap(0, 1)
+        });
+        push_laps(&mut pool, 1, 1..=1);
+        let cars = [car(1, 1), CarNow { laps_completed: 1, ..us() }].map(|car| CarNow {
+            tank_capacity_l: Some(121.0),
+            ..car
+        });
+        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.5), &shipped_costs(), &cars);
+        state(&states, 1).fuel.now
+    }
+
+    #[test]
+    fn a_part_load_start_puts_rivals_near_ours_not_a_quarter_tank_off() {
+        // A sprint started on 67 L of a 121 L tank: the class fuels for the same distance, so
+        // rivals are a few litres off ours, not 30 L
+        let fuel = rival_fuel_after_our_start(Some(67.0));
+        assert!((fuel.mean - 64.5).abs() < 1.0, "{fuel:?}");
+        assert!(fuel.sd > 4.0 && fuel.sd < 7.0, "{fuel:?}");
+        // A load between two of the grid's fuels (14.5 and 19.4 L) still reads as it is
+        let fuel = rival_fuel_after_our_start(Some(17.0));
+        assert!((fuel.mean - 14.5).abs() < 0.5, "{fuel:?}");
+        // Near a full tank, or with our start unknown, a rival may have fuelled well short
+        for start in [Some(110.0), Some(121.0), None] {
+            let fuel = rival_fuel_after_our_start(start);
+            assert!(fuel.sd > 14.0, "{start:?}: {fuel:?}");
+        }
+    }
+
     #[test]
     fn hidden_fuel_rival_narrows_burn_rate_when_stint_exceeds_our_burn() {
         // 75 L tank and our burn 2.51 L/lap, which runs dry at lap 29.9. Car 1 ran 31 laps
@@ -3838,6 +3894,7 @@ mod tests {
         let (r1, r2) = (state(&states, 1), state(&states, 2));
 
         assert!(!r1.uses_energy && !r1.low_confidence);
+        assert!(!r1.on_start_fuel);
         let burn = r1.fuel.burn_per_lap.mean;
         assert!(burn <= 75.0 / 31.0 + 0.02 && burn > 2.2, "burn {burn}");
         assert!((r2.fuel.burn_per_lap.mean - 2.51).abs() < 0.05);
@@ -3923,6 +3980,8 @@ mod tests {
         // Its burn still comes from ours
         assert!((r.fuel.burn_per_lap.mean - 2.51).abs() < 0.1);
 
+        // Car 6's fuel is still what it started with; car 5's may not be
+        assert!(state(&states, 6).on_start_fuel && !r.on_start_fuel);
         assert!(!state(&states, 6).low_confidence);
         let unseen = state(&states, 7);
         assert!(unseen.low_confidence);
@@ -4009,7 +4068,7 @@ mod tests {
         assert_eq!(states.len(), 1);
         let r = state(&states, 10);
         // Read, not inferred: no use of ours is needed
-        assert!(r.uses_energy && !r.low_confidence);
+        assert!(r.uses_energy && !r.low_confidence && !r.on_start_fuel);
         let burn = r.fuel.burn_per_lap.mean;
         assert!((burn - 4.0).abs() < 0.05, "burn {burn}");
         // Lap 10 began at 92% and used 4

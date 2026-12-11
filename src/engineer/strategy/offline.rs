@@ -2834,6 +2834,66 @@ fn strategy_cpu_bench() {
     }
 }
 
+/// Rivals' fuel in two online 30-minute sprints nobody stopped for fuel in, every car on a part
+/// load (`D:\LMUData\v2-8` and `v2-9`): from our line after a few of our laps, our mean class
+/// position staying out against where we were then, and how many rivals the search expects to
+/// stop. In release, a few minutes:
+/// `just test --release strategy::offline::sprint_rival_fuel -- --ignored --nocapture`
+#[test]
+#[ignore = "reads D:\\LMUData\\v2-8 and v2-9 (minutes in release): run by hand"]
+fn sprint_rival_fuel() {
+    static SOURCES: [Source; 2] = [
+        Source {
+            name: "v2-8",
+            path: r"D:\LMUData\v2-8\telemetry.db",
+            online: true,
+        },
+        Source {
+            name: "v2-9",
+            path: r"D:\LMUData\v2-9\telemetry.db",
+            online: true,
+        },
+    ];
+    for src in &SOURCES {
+        let race = Race::new(src, replay(Path::new(src.path)).unwrap());
+        let us = race.r.us;
+        println!("{}: our last lap {}", src.name, race.last_lap[&us]);
+        for lap in [1, 4, 8, 12, 16, 19, 22, 25] {
+            let (root, cal, t) = match root_at(&race, us, lap) {
+                Ok(found) => found,
+                Err(why) => {
+                    println!("{} lap {lap}: no root: {why}", src.name);
+                    continue;
+                }
+            };
+            let ours = root.cars.iter().find(|car| car.is_us).unwrap();
+            let order = |car: &CarSimState| (std::cmp::Reverse(car.laps), car.race_time_s);
+            let place = 1 + root.cars.iter().filter(|car| order(car) < order(ours)).count();
+            let fuel = cal.rivals.first().map(|rival| rival.fuel.now);
+            let mut session = search_from(&race, root, cal, t, SearchConfig::default()).unwrap();
+            while session.races_done() < 512 {
+                session.run_batch(16);
+            }
+            let snapshot = session.snapshot(WakeEvent::LapFinished, t);
+            let stops: f64 = (snapshot.rivals.iter())
+                .filter_map(|rival| Some(rival.next_stop.as_ref()?.share))
+                .sum();
+            println!(
+                "{} lap {lap}: P{place}, {stops:.1} of {} rivals stop; a rival's fuel {fuel:?}",
+                src.name,
+                snapshot.rivals.len(),
+            );
+            for plan in snapshot.plans.iter().filter(|p| p.r#move == Move::StayOut) {
+                let e = &plan.expected;
+                println!(
+                    "    #{} staying out: P{:.1} (P{:.0}-P{:.0})",
+                    plan.rank, e.pos_mean, e.pos_p10, e.pos_p90
+                );
+            }
+        }
+    }
+}
+
 /// Our tyres by corner as `lap` starts, from the stops before it ([`Race::corners_changed`]):
 /// each corner's compound (the lap's front or rear), its laps since it was changed plus the laps
 /// a used tyre fitted then was worth at its corner's dry wear (`used_tyre_laps`), and its tread

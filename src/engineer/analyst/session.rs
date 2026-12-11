@@ -190,8 +190,10 @@ impl RaceAnalyst {
             let lap_s = progress.last_lap.as_ref().and_then(|lap| lap.time_s);
             let track = running.deps.tool().track_now();
             tick.time_to_pit_entry_s = time_to_pit_entry_s(track.as_ref(), running.key.1, lap_s);
-            tick.race.in_pit_lane = (track.as_ref())
-                .is_some_and(|track| track.epoch == running.key.1 && track.in_pit_lane);
+            let track = track.filter(|track| track.epoch == running.key.1);
+            tick.past_pit_entry =
+                (track.as_ref()).is_some_and(|track| track.in_pit_lane || track.past_pit_entry());
+            tick.race.in_pit_lane = track.is_some_and(|track| track.in_pit_lane);
             tick.pilot_lang = race.lang.to_string();
             tick.auto_prepare_pit_stops = race.auto_prepare;
             tick.style = race.style;
@@ -501,6 +503,7 @@ fn next_tick(
         epoch,
         // The caller's to set, from the track now, the pilot's language and the setting
         time_to_pit_entry_s: None,
+        past_pit_entry: false,
         pilot_lang: String::new(),
         auto_prepare_pit_stops: false,
         style: EngineerStyle::default(),
@@ -934,7 +937,9 @@ mod tests {
             },
         ] {
             assert_eq!(time_to_pit_entry_s(Some(&past), 7, Some(100.0)), None);
+            assert!(past.in_pit_lane || past.past_pit_entry());
         }
+        assert!(!track.past_pit_entry());
         // Unknown: no track now, another session's, no pit entry, track length or lap time
         let no_entry = TrackNow {
             pit_entry_m: None,
@@ -944,6 +949,7 @@ mod tests {
             track_length_m: 0.0,
             ..track.clone()
         };
+        assert!(!no_entry.past_pit_entry());
         assert_eq!(time_to_pit_entry_s(None, 7, Some(100.0)), None);
         assert_eq!(time_to_pit_entry_s(Some(&track), 8, Some(100.0)), None);
         assert_eq!(time_to_pit_entry_s(Some(&no_entry), 7, Some(100.0)), None);

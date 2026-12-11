@@ -41,6 +41,11 @@ pub struct LastLap {
     pub invalid: Option<bool>,
     /// Driven whole, without a stop or a full course yellow
     pub green: bool,
+    /// Litres it used, none when not measured
+    pub fuel_used_l: Option<f64>,
+    /// Percent of virtual energy it used, none when the car's isn't a fraction (see
+    /// `derived::Lap::energy_used_pct`)
+    pub energy_used_pct: Option<f64>,
 }
 
 /// How far a leading car is ahead of the player in the race, as `cars_now` has it
