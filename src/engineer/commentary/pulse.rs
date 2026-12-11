@@ -503,8 +503,10 @@ struct Session {
     rival_pit_laps: HashMap<i64, i64>,
     rival_pit_called: HashMap<i64, f64>,
     last_unsafe_s: Option<f64>,
-    /// The last lap with an impact or damage in it
+    /// The last two laps with an impact or damage in them (so a late-lap impact still within
+    /// `blame_clear_s` across start/finish doesn't overwrite the lap it happened on)
     last_hit_lap: Option<i64>,
+    prev_hit_lap: Option<i64>,
     excursion: Option<Excursion>,
     last_mistake_lap: Option<i64>,
     incidents_called: Option<f64>,
@@ -702,7 +704,8 @@ impl Session {
         if hit || car_near {
             self.last_unsafe_s = Some(s.session_time_s);
         }
-        if hit {
+        if hit && self.last_hit_lap != Some(s.lap) {
+            self.prev_hit_lap = self.last_hit_lap;
             self.last_hit_lap = Some(s.lap);
         }
         // A car coming past afterwards had no part in it, but an impact may be the reason
@@ -752,9 +755,10 @@ impl Session {
 
     fn follow_limits(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
         let now = s.session_time_s;
-        if s.track_limit_points_left == Some(1)
-            && (self.previous.track_limit_points_left).is_some_and(|left| left > 1)
-        {
+        let warned_one_left = s.track_limit_points_left == Some(1)
+            && (self.previous.track_limit_points_left).is_some_and(|left| left > 1);
+        if warned_one_left {
+            self.solo_incident_laps.clear();
             self.mood
                 .apply_delta(-1.0, Some(format!("one track limit point left L{}", s.lap)));
             self.waiting.push(Raised {
@@ -807,7 +811,7 @@ impl Session {
                         s.lap
                     )),
                 );
-            } else {
+            } else if !warned_one_left {
                 self.solo_incident_laps.push_back(s.lap);
                 self.solo_incident_laps.retain(|lap| s.lap - lap < 3);
                 if self.solo_incident_laps.len() >= 2 {
@@ -1010,7 +1014,8 @@ impl Session {
             && wear - usual >= t.wear_spike_min_delta_pct
         {
             // An impact on the lap could be somebody else's, however much it cost
-            if wear - usual >= t.heavy_wear_spike_delta_pct && self.last_hit_lap != Some(lap) {
+            let hit_on_lap = self.last_hit_lap == Some(lap) || self.prev_hit_lap == Some(lap);
+            if wear - usual >= t.heavy_wear_spike_delta_pct && !hit_on_lap {
                 self.mood
                     .apply_delta(-1.0, Some(format!("heavy tyre wear spike L{lap}")));
             }
@@ -2300,6 +2305,15 @@ mod tests {
         run.end_lap(100.0, false);
         assert_eq!(run.score(), 0.0);
 
+        // A final-corner impact still within `blame_clear_s` across start/finish keeps blaming nobody
+        let mut run = Run::new("lmu", "race");
+        run.s.last_impact_ago_s = Some(0.5);
+        run.tick();
+        run.s.last_impact_ago_s = Some(2.5);
+        wear(&mut run, 4.2, 1.4);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+
         // An impact on the next lap's first second doesn't spare this one's lockup
         let mut run = Run::new("lmu", "race");
         wear(&mut run, 4.2, 1.4);
@@ -2360,8 +2374,11 @@ mod tests {
         cut(&mut run, 0.5);
         assert_eq!(run.score(), 0.0);
 
-        // The cut that brings the warning is the warning's, and not a repeat
+        // The cut that brings the warning is the warning's, not a double-counted repeat even after a prior cut
         let mut run = start();
+        run.s.track_limit_points_left = Some(2);
+        cut(&mut run, 1.75);
+        assert_eq!(run.score(), 0.0);
         run.s.track_limit_points_left = Some(1);
         cut(&mut run, 2.25);
         assert_eq!(run.score(), -1.0);
