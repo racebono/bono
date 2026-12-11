@@ -538,12 +538,12 @@ impl Lease {
     }
 
     /// The lease for one turn's requests, all of them drawing on the one the first draws on.
-    /// Called within a Tokio runtime, where the lease ends if the turn is the last to need it.
+    /// Captures the current Tokio runtime, if any, so the lease can still end if dropped elsewhere.
     pub(crate) fn for_turn(&self) -> TurnLease {
         TurnLease {
             lease: self.clone(),
             drawn: Mutex::default(),
-            runtime: Handle::current(),
+            runtime: Handle::try_current().ok(),
         }
     }
 
@@ -909,7 +909,7 @@ pub(crate) struct TurnLease {
     /// What the turn draws on, once its first request asked: a lease's id, pinned, or none
     drawn: Mutex<Option<Option<String>>>,
     /// Where the lease ends, wherever the turn is dropped
-    runtime: Handle,
+    runtime: Option<Handle>,
 }
 
 impl TurnLease {
@@ -960,7 +960,7 @@ impl TurnLease {
         };
         let ended = self.lease.state().unpin(id);
         if let Some(id) = ended {
-            let _runtime = self.runtime.enter();
+            let _runtime = self.runtime.as_ref().map(Handle::enter);
             self.lease.end_in_background(id);
         }
     }
