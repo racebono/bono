@@ -3776,8 +3776,12 @@ fn just_finished_lap(ctx: &Ctx, progress: Option<&Progress>) -> Option<LastLap> 
 /// a refuel or a full course yellow changes it, and some sims don't measure it.
 fn last_lap_burn(lap: &LastLap) -> String {
     let used = [
-        lap.fuel_used_l.map(|l| format!("{l:.2} L")),
-        lap.energy_used_pct.map(|e| format!("{e:.1}% VE")),
+        lap.fuel_used_l
+            .filter(|l| *l > 0.0)
+            .map(|l| format!("{l:.2} L")),
+        lap.energy_used_pct
+            .filter(|e| *e > 0.0)
+            .map(|e| format!("{e:.1}% VE")),
     ];
     let used = used.into_iter().flatten().collect::<Vec<_>>();
     match lap.green && !used.is_empty() {
@@ -6139,9 +6143,10 @@ SETUP "), "{out}");
             "{line}"
         );
 
+        // Non-hybrid cars report 0% VE on every row (energy_used_pct = Some(0.0)): leave VE out
         let line = energy(&|lap| {
             lap.fuel_used_l = Some(2.41);
-            lap.energy_used_pct = None;
+            lap.energy_used_pct = Some(0.0);
         })
         .await;
         assert!(line.ends_with("| last lap (L3, green) used 2.41 L"), "{line}");
@@ -6153,7 +6158,15 @@ SETUP "), "{out}");
         assert!(!line.contains("2.41"), "{line}");
         let line = energy(&|lap| {
             lap.green = true;
+            lap.fuel_used_l = Some(0.0);
+            lap.energy_used_pct = Some(0.0);
+        })
+        .await;
+        assert!(line.ends_with(no_burn), "{line}");
+        let line = energy(&|lap| {
+            lap.green = true;
             lap.fuel_used_l = None;
+            lap.energy_used_pct = None;
         })
         .await;
         assert!(line.ends_with(no_burn), "{line}");

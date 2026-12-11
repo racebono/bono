@@ -1888,7 +1888,7 @@ mod tests {
         run.played(&moment);
         assert_eq!(run.wait(100), None, "no second warning off the same counter");
 
-        for sim in ["iracing", "raceroom"] {
+        for sim in ["iracing", "rrre"] {
             let mut run = Run::new(sim, "race");
             run.s.epoch = 2;
             run.s.max_incident_points = Some(3.0);
