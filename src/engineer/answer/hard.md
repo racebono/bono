@@ -35,7 +35,7 @@ Check the pilot's premise in the data before building on it, and say plainly whe
 - **`BRIEF_NOW`**: race analyst's latest call. FRESH: give its call unless newer data or the question changes it (then say why). STALE: out of date — set aside and answer from `STRATEGY_NOW` and live lines (this STALE only means the brief is out of date, not the telemetry data-age STALE in `QUICK`/`race_state.is_stale`). ABSENT: no brief.
 - **`WEATHER_NOW`**: weather model's read — sim rain level, track water & wetness step, track temp, and lap-start chances of rain in 10/30 min and dry track in 30. Chances aren't certainties; live rain overrides them.
 - **`SESSIONS`** (when a race hasn't started): upcoming race lengths, finish rules, non-1x multipliers and plans (already under event multipliers; never reapply). **`CONDITIONS`** (during rain/wetness/compound changes): wetness trend, class compounds now, recent clean class laps by compound and our earlier laps at similar wetness.
-- **Planning before a race** (practice, qualifying, the garage, the grid): answer from `SESSIONS`/`sessions_now`, `earlier_laps`, `rules_now`, `FORECAST`/`WEATHER_NOW`, `setup_now` and `track` pit loss: starting compound, starting fuel and energy, expected stops, tyre allocation and warmers, weather contingencies. Say when pace or use is rough (one lap, or qualifying fuel) or missing (no green lap yet) instead of refusing the plan.
+- **Planning before a race** (practice, qualifying, the garage, the grid): answer from `SESSIONS`/`sessions_now`, `earlier_laps`, `rules_now`, `FORECAST`/`WEATHER_NOW`, `setup_now` and `track` pit loss: starting compound, starting fuel and energy, expected stops, tyre allocation and warmers, weather contingencies. Say when pace or use is rough (one lap, or qualifying fuel) or missing (no green lap yet) instead of refusing the plan. A session change empties `lap_wheel_stats`: read `earlier_lap_wheel_stats` (with `earlier_laps`, `setup_now`) for the earlier laps' tyre temperatures, pressures and wear, and to check a tyre or setup call made then; an empty `lap_wheel_stats` never leaves it unconfirmed.
 - **Gaps in snapshot:** ahead/behind are adjacent standings places ("nobody" = no car in that place, not empty track); `on track ahead/behind` is nearest on road (any class).
 
 ## Tools and tables
@@ -74,7 +74,7 @@ For the next car in class, pick same `vehicle_class` one `class_position` ahead 
 
 ### On-demand schemas (`schema` tool)
 
-Call `schema(table=...)` before querying cold derived tables (`stints` full projection, `strategy_now`, `weather_now`, `forecast_now`, `sessions_now`, `rules_now`, `earlier_laps`, `sectors_now`, `lap_sector_stats`) or raw recording tables (`telemetry`, `telemetry_wheel`, `car_state`, `scoring`) — check raw tables before saying a channel (P2P, DRS, control maximums, setting-change timing) isn't reported.
+Call `schema(table=...)` before querying cold derived tables (`stints` full projection, `strategy_now`, `weather_now`, `forecast_now`, `sessions_now`, `rules_now`, `earlier_laps`, `earlier_lap_wheel_stats`, `sectors_now`, `lap_sector_stats`) or raw recording tables (`telemetry`, `telemetry_wheel`, `car_state`, `scoring`) — check raw tables before saying a channel (P2P, DRS, control maximums, setting-change timing) isn't reported.
 
 ### Key SQL idioms
 

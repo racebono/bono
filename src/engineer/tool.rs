@@ -408,8 +408,8 @@ impl Engineer {
                     "enum": [
                         "telemetry", "telemetry_wheel", "car_state", "scoring",
                         "stints", "strategy_now", "weather_now", "forecast_now",
-                        "sessions_now", "rules_now", "earlier_laps", "sectors_now",
-                        "lap_sector_stats"
+                        "sessions_now", "rules_now", "earlier_laps", "earlier_lap_wheel_stats",
+                        "sectors_now", "lap_sector_stats"
                     ],
                     "description": "schema: return one raw or derived table section (omit for all raw tables)."
                 }
@@ -724,6 +724,7 @@ pub enum SchemaTable {
     SessionsNow,
     RulesNow,
     EarlierLaps,
+    EarlierLapWheelStats,
     SectorsNow,
     LapSectorStats,
 }
@@ -742,6 +743,7 @@ impl SchemaTable {
             Self::SessionsNow => "sessions_now",
             Self::RulesNow => "rules_now",
             Self::EarlierLaps => "earlier_laps",
+            Self::EarlierLapWheelStats => "earlier_lap_wheel_stats",
             Self::SectorsNow => "sectors_now",
             Self::LapSectorStats => "lap_sector_stats",
         }
@@ -6888,6 +6890,7 @@ SETUP "), "{out}");
                 "sessions_now",
                 "rules_now",
                 "earlier_laps",
+                "earlier_lap_wheel_stats",
                 "sectors_now",
                 "lap_sector_stats"
             ])
@@ -6984,6 +6987,7 @@ SETUP "), "{out}");
             "sessions_now",
             "rules_now",
             "earlier_laps",
+            "earlier_lap_wheel_stats",
             "sectors_now",
             "lap_sector_stats",
         ];
@@ -7022,6 +7026,7 @@ SETUP "), "{out}");
             ("sessions_now", DERIVED_SCHEMA),
             ("rules_now", DERIVED_SCHEMA),
             ("earlier_laps", DERIVED_SCHEMA),
+            ("earlier_lap_wheel_stats", DERIVED_SCHEMA),
             ("sectors_now", DERIVED_SCHEMA),
             ("lap_sector_stats", DERIVED_SCHEMA),
         ] {

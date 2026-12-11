@@ -329,6 +329,7 @@ mod tests {
                     "strategy_now",
                     "brief_now",
                     "earlier_laps",
+                    "earlier_lap_wheel_stats",
                     "setup_now",
                     "setup_changes",
                     "lap_stats",
@@ -443,7 +444,7 @@ mod tests {
         assert!(hard.contains("VM_*") && !hard.contains("iRacing") && !hard.contains("RaceRoom"));
         assert!(hard.contains("## Pit service") && !hard_no_pit.contains("## Pit service"));
         assert!(
-            hard.len() < 25_000,
+            hard.len() < 25_500,
             "LMU+pit prompt.hard too large: {} B",
             hard.len()
         );
@@ -498,6 +499,16 @@ mod tests {
         }
         assert!(prompts.hard.contains("Planning before a race"));
         assert!(prompts.hard.contains("`earlier_laps`"));
+    }
+
+    #[test]
+    fn a_session_change_keeps_the_earlier_tyres_for_hard_to_check_its_calls() {
+        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
+        assert!(prompts.hard.contains("`earlier_lap_wheel_stats`"));
+        assert!(prompts.hard.contains("an empty `lap_wheel_stats`"));
+        // As cold as `earlier_laps`: Hard reads its schema before querying it, and Easy has none
+        assert!(!prompts.hard.contains("**`earlier_lap_wheel_stats`**"));
+        assert!(!prompts.easy.contains("earlier_lap_wheel_stats"));
     }
 
     #[test]

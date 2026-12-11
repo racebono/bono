@@ -32,6 +32,9 @@
 ## earlier_laps
 `earlier_laps` (player's complete laps from earlier sessions, oldest first; never in `lap_stats`): `session_type` `session_number` `this_session`(1=earlier part of current session before restart/replay/rejoin) `car`(plans use current car only) `lap` `time_s` `complete` `green` `invalid` `pit` `fuel_used_l` `energy_used_pct` `wetness_avg_pct` `track_c` `compound`.
 
+## earlier_lap_wheel_stats
+`earlier_lap_wheel_stats` (player's tyres, 1 row/wheel of each lap in `earlier_laps` that had tyre figures; `lap_wheel_stats` is the current session's alone and empty after a session change): `session_type` `session_number` `this_session` `car` `lap` (join `earlier_laps` on these) and `lap_wheel_stats`' `wheel` `wheel_name` `life_start_pct` `life_end_pct` `surface_avg_c` `surface_peak_c` `inner_avg_c` `middle_avg_c` `outer_avg_c` `carcass_avg_c` `optimal_c` `pressure_avg_kpa` `brake_avg_c` `brake_peak_c` `grip_force_avg_n`.
+
 ## sectors_now
 `sectors_now` (1 row/car/timing sector, individual sector times): `vehicle_id` `sector`(1..`sector_count`) `last_lap_s` `best_lap_s` `best_s`(best of any lap) `current_lap_s`.
 
