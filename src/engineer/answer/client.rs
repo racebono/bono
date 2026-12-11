@@ -241,6 +241,8 @@ impl AnswerClient {
         on_event: &mut (dyn FnMut(AnswerEvent<'_>) + Send),
     ) -> anyhow::Result<AnswerReply> {
         let situation = Situation::new(&request.situation);
+        // Every round draws on the first one's, whatever game session starts meanwhile
+        let lease = self.lease.for_turn();
         let mut turn = Turn::default();
         // What goes back after the first request: the turn's state, the tool results and the
         // pilot's new questions
@@ -274,7 +276,7 @@ impl AnswerClient {
             };
             let mut attempts = bono_cloud::attempts();
             let round = loop {
-                let response = self.lease.post(PATH, &body, &mut attempts).await?;
+                let response = lease.post(PATH, &body, &mut attempts).await?;
                 let said = turn.said;
                 match turn.read(response, on_event).await {
                     Ok(round) => break round,
@@ -725,12 +727,15 @@ mod tests {
         engineer::{answer::prompt::build_tools, pit::PitTool},
         provider::{
             ToolHandler,
-            bono_cloud::tests::{cloud_error, game, lease_body, mock_headers, rejected},
+            bono_cloud::tests::{cloud_error, game, lease_body, mock_headers, received, rejected},
         },
     };
     use reqwest::Url;
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     /// A tool that records each input it's called with, and pushes `steer`'s question to its
     /// slot as it runs.
@@ -752,6 +757,33 @@ mod tests {
                 steer.push((*question).into());
             }
             async { Ok("ok".into()) }
+        }
+    }
+
+    /// A tool during which the game session changes, and that then never ends if `hangs`.
+    #[derive(Clone)]
+    struct SessionChange {
+        lease: Lease,
+        hangs: bool,
+    }
+
+    impl ToolHandler for SessionChange {
+        type Input = Value;
+
+        fn handle(
+            &self,
+            _: Value,
+        ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
+            self.lease.set_game(game("track|race|2"));
+            let hangs = self.hangs;
+            async move {
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                // Time for the website to be told something it shouldn't be yet
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok("ok".into())
+            }
         }
     }
 
@@ -1412,5 +1444,120 @@ mod tests {
         assert!(error.contains("two rounds of tool calls"), "{error}");
         assert!(recorder.inputs.lock().unwrap().is_empty());
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    /// A Hard response calling `sql`
+    fn sql_call() -> (u16, String) {
+        sse(&[
+            meta("hard", false, None),
+            calls(
+                json!([{"id": "call-1", "name": "sql", "input": {"query": "SELECT 1"}}]),
+                "signed-1",
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_turn_stays_on_its_lease_when_the_game_session_changes() {
+        // While the first response is still read, or while its tools run
+        for while_read in [true, false] {
+            let answer = || sse(&[text("Fronts are fine."), done()]);
+            let (url, requests) = mock_headers(
+                vec![
+                    lease_body("old"),
+                    sql_call(),
+                    answer(),
+                    (200, json!({"ok": true}).to_string()),
+                    lease_body("new"),
+                    answer(),
+                ],
+                "",
+            )
+            .await;
+            let (client, lease) = client(url);
+            lease.set_game(game("track|qualifying|1"));
+            let mut tools = Tools::default();
+            let change = SessionChange {
+                lease: lease.clone(),
+                hangs: false,
+            };
+            tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+
+            let reply = client
+                .send_streaming(request(), &tools, None, &mut |event| {
+                    if while_read && matches!(event, AnswerEvent::Meta { .. }) {
+                        lease.set_game(game("track|race|2"));
+                    }
+                })
+                .await;
+            assert_eq!(reply.unwrap().text, "Fronts are fine.");
+            // Only now that the turn's over does its lease end
+            received(&requests, 4).await;
+            let (reply, _) = run(&client, &tools, None).await;
+            assert_eq!(reply.unwrap().text, "Fronts are fine.");
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 6);
+            assert_eq!(requests[1].1["session_id"], "old");
+            assert_eq!(requests[2].1["session_id"], "old");
+            assert_eq!(requests[2].1["turn_state"], "signed-1");
+            assert!((requests[3].0).starts_with("post /api/cloud/v1/sessions/old/end "));
+            assert!((requests[4].0).starts_with("post /api/cloud/v1/sessions "));
+            assert_eq!(requests[5].1["session_id"], "new");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_fails_or_is_dropped_ends_the_lease_it_kept() {
+        for dropped in [true, false] {
+            let mut responses = vec![lease_body("old"), sql_call()];
+            if !dropped {
+                responses.push(cloud_error(400, "invalid_request"));
+            }
+            responses.push((200, json!({"ok": true}).to_string()));
+            let sent = responses.len();
+            let (url, requests) = mock_headers(responses, "").await;
+            let (client, lease) = client(url);
+            lease.set_game(game("track|qualifying|1"));
+            let mut tools = Tools::default();
+            let change = SessionChange {
+                lease,
+                hangs: dropped,
+            };
+            tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+
+            let turn = run(&client, &tools, None);
+            match tokio::time::timeout(Duration::from_millis(500), turn).await {
+                Ok((reply, _)) => assert!(!dropped && reply.is_err()),
+                Err(_) => assert!(dropped),
+            }
+            received(&requests, sent).await;
+            let requests = requests.lock().unwrap();
+            let (last, before) = requests.split_last().unwrap();
+            assert!((last.0).starts_with("post /api/cloud/v1/sessions/old/end "));
+            assert!(before.iter().all(|(head, _)| !head.contains("/end ")));
+        }
+    }
+
+    /// The website takes a turn's state back only with the `session_id` it came with, or without
+    /// one if it came without
+    #[tokio::test]
+    async fn a_turn_started_without_a_lease_goes_on_without_one() {
+        let answer = sse(&[text("Fronts are fine."), done()]);
+        let (url, requests) = mock_headers(vec![sql_call(), answer], "").await;
+        let (client, lease) = client(url);
+        let mut tools = Tools::default();
+        let change = SessionChange {
+            lease,
+            hangs: false,
+        };
+        tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+
+        let (reply, _) = run(&client, &tools, None).await;
+        assert_eq!(reply.unwrap().text, "Fronts are fine.");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].1.get("session_id").is_none());
+        assert!(requests[1].1.get("session_id").is_none());
     }
 }
