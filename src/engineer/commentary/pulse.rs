@@ -231,6 +231,10 @@ pub struct CommentaryThresholds {
     pub hot_laps: u32,
     pub ignored_after_laps: i64,
     pub wear_spike: f64,
+    /// A wear spike is also this many points of tyre life more than usual: a lap's wobble isn't
+    pub wear_spike_min_delta_pct: f64,
+    /// A wear spike this many points over usual, on a lap without an impact, is the pilot's lockup
+    pub heavy_wear_spike_delta_pct: f64,
     pub margin_safe_laps: f64,
     pub margin_tight_laps: f64,
     pub settle_places: i64,
@@ -281,6 +285,8 @@ impl Default for CommentaryThresholds {
             hot_laps: 2,
             ignored_after_laps: 2,
             wear_spike: 1.35,
+            wear_spike_min_delta_pct: 1.0,
+            heavy_wear_spike_delta_pct: 1.5,
             margin_safe_laps: 0.5,
             margin_tight_laps: 0.1,
             settle_places: 2,
@@ -497,6 +503,8 @@ struct Session {
     rival_pit_laps: HashMap<i64, i64>,
     rival_pit_called: HashMap<i64, f64>,
     last_unsafe_s: Option<f64>,
+    /// The last lap with an impact or damage in it
+    last_hit_lap: Option<i64>,
     excursion: Option<Excursion>,
     last_mistake_lap: Option<i64>,
     incidents_called: Option<f64>,
@@ -694,6 +702,9 @@ impl Session {
         if hit || car_near {
             self.last_unsafe_s = Some(s.session_time_s);
         }
+        if hit {
+            self.last_hit_lap = Some(s.lap);
+        }
         // A car coming past afterwards had no part in it, but an impact may be the reason
         if hit && let Some(excursion) = &mut self.excursion {
             excursion.alone = false;
@@ -780,6 +791,29 @@ impl Session {
                 self.solo_incident_laps.clear();
                 self.mood
                     .apply_delta(-1.0, Some(format!("keeps running wide L{}", s.lap)));
+            }
+        }
+
+        // LMU counts a quarter point for each track limit step: the pilot's own, when alone
+        let cut = (self.previous.incident_points.zip(s.incident_points))
+            .is_some_and(|(before, now)| now > before);
+        if s.sim.as_deref() == Some("lmu") && cut && self.alone(now, t) {
+            if (self.previous.track_limit_points_left).is_some_and(|left| left <= 1) {
+                // Told, and one more would cost a penalty
+                self.mood.apply_delta(
+                    -1.5,
+                    Some(format!(
+                        "another track limit cut with one point left L{}",
+                        s.lap
+                    )),
+                );
+            } else {
+                self.solo_incident_laps.push_back(s.lap);
+                self.solo_incident_laps.retain(|lap| s.lap - lap < 3);
+                if self.solo_incident_laps.len() >= 2 {
+                    self.mood
+                        .apply_delta(-1.0, Some(format!("repeated track limit cuts L{}", s.lap)));
+                }
             }
         }
 
@@ -968,18 +1002,26 @@ impl Session {
         let Some(tyres) = s.live_tyres.as_ref().filter(|tyres| tyres.lap == lap) else {
             return;
         };
-        if !self.stint.wear_called
-            && green
+        if green
             && !s.in_pit_lane
             && let Some((wear, usual)) = tyres.wear_pct.zip(tyres.stint_wear_pct)
             && usual > 0.0
             && wear >= usual * t.wear_spike
+            && wear - usual >= t.wear_spike_min_delta_pct
         {
-            self.stint.wear_called = true;
-            let text = format!(
-                "Tyre wear jumped to {wear:.1} percent last lap, from {usual:.1} a lap this stint"
-            );
-            self.raise(MomentKind::TyreOrBrakeDrift, s, text);
+            // An impact on the lap could be somebody else's, however much it cost
+            if wear - usual >= t.heavy_wear_spike_delta_pct && self.last_hit_lap != Some(lap) {
+                self.mood
+                    .apply_delta(-1.0, Some(format!("heavy tyre wear spike L{lap}")));
+            }
+            if !self.stint.wear_called {
+                self.stint.wear_called = true;
+                let text = format!(
+                    "Tyre wear jumped to {wear:.1} percent last lap, from {usual:.1} a lap this \
+                     stint"
+                );
+                self.raise(MomentKind::TyreOrBrakeDrift, s, text);
+            }
         }
 
         let Some(hot) = hot_spot(s, lap, t) else {
@@ -2197,6 +2239,158 @@ mod tests {
         let moment = run.end_lap(100.0, false).or_else(|| run.wait(3)).unwrap();
         assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
         assert!(moment.summary.starts_with("Tyre wear jumped to 96.7 percent"));
+    }
+
+    fn wear(run: &mut Run, wear_pct: f64, stint_wear_pct: f64) {
+        run.s.live_tyres = Some(LiveTyrePulse {
+            lap: run.s.lap,
+            wear_pct: Some(wear_pct),
+            stint_wear_pct: Some(stint_wear_pct),
+            ..LiveTyrePulse::default()
+        });
+    }
+
+    #[test]
+    fn routine_wear_wobble_is_ignored_and_does_not_block_a_later_real_lockup() {
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 1.1, 0.8);
+        assert_eq!(run.end_lap(100.0, false).or_else(|| run.wait(3)), None);
+        wear(&mut run, 1.2, 0.9);
+        assert_eq!(run.end_lap(101.0, false).or_else(|| run.wait(3)), None);
+        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
+
+        // A lockup in the same stint is still heard
+        wear(&mut run, 2.0, 1.0);
+        let moment = run.end_lap(102.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
+        assert!(
+            moment.summary.contains("jumped to 2.0 percent"),
+            "{}",
+            moment.summary
+        );
+    }
+
+    #[test]
+    fn heavy_solo_wear_spike_annoys_the_engineer_but_a_lap_with_contact_does_not() {
+        // 4.2 % against 1.4 % a lap, on its own
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 4.2, 1.4);
+        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
+        assert_eq!(run.score(), -1.0);
+        let reasons = run.tracker.mood().unwrap().reasons;
+        assert_eq!(reasons, ["heavy tyre wear spike L5"]);
+
+        // The same jump on a lap with an impact in it, noticed mid-lap, is nobody's blame
+        let mut run = Run::new("lmu", "race");
+        run.s.contact = true;
+        run.wait(10);
+        run.s.contact = false;
+        wear(&mut run, 4.2, 1.4);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+
+        // And so is one with damage taken
+        let mut run = Run::new("lmu", "race");
+        run.s.mech_damage_max = Some(0.0);
+        run.tick();
+        run.s.mech_damage_max = Some(0.2);
+        run.wait(10);
+        wear(&mut run, 4.2, 1.4);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+
+        // An impact on the next lap's first second doesn't spare this one's lockup
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 4.2, 1.4);
+        run.s.contact = true;
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), -1.0);
+
+        // A jump that is big in ratio but small in points is not heavy
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 2.2, 1.0);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+    }
+
+    #[test]
+    fn lmu_repeated_solo_track_limit_cuts_reach_annoyed_but_one_cut_or_traffic_do_not() {
+        let start = || {
+            let mut run = Run::new("lmu", "race");
+            run.s.epoch = 2;
+            run.s.max_incident_points = Some(3.0);
+            run.s.incident_points = Some(0.0);
+            run.s.track_limit_points_left = Some(3);
+            run.s.nearest_car_track_gap_s = Some(20.0);
+            run.tick();
+            run
+        };
+        // A cut is another step of the counter, a quarter point, and the lap goes on
+        let cut = |run: &mut Run, points: f64| {
+            run.s.session_time_s += 30.0;
+            run.s.incident_points = Some(points);
+            run.tick();
+        };
+        let lap = |run: &mut Run| {
+            let time = 100.0 + run.s.lap as f64;
+            run.end_lap(time, false);
+        };
+
+        let mut run = start();
+        cut(&mut run, 0.25);
+        assert_eq!(run.score(), 0.0, "one cut is nothing");
+        lap(&mut run);
+        cut(&mut run, 0.5);
+        assert_eq!(run.score(), -1.0, "a second within 3 laps");
+        assert_eq!(
+            run.tracker.mood().unwrap().reasons,
+            ["repeated track limit cuts L6"]
+        );
+        lap(&mut run);
+        cut(&mut run, 0.75);
+        assert_eq!(run.tracker.mood().unwrap().level, MoodLevel::Annoyed);
+
+        // Spread over many laps, they're only a few cuts
+        let mut run = start();
+        cut(&mut run, 0.25);
+        for _ in 0..4 {
+            lap(&mut run);
+        }
+        cut(&mut run, 0.5);
+        assert_eq!(run.score(), 0.0);
+
+        // The cut that brings the warning is the warning's, and not a repeat
+        let mut run = start();
+        run.s.track_limit_points_left = Some(1);
+        cut(&mut run, 2.25);
+        assert_eq!(run.score(), -1.0);
+        // Another with one point left, however many clean laps later, is ignoring it
+        for _ in 0..6 {
+            lap(&mut run);
+        }
+        assert_eq!(run.score(), 0.0);
+        cut(&mut run, 2.5);
+        assert_eq!(run.tracker.mood().unwrap().level, MoodLevel::Annoyed);
+        assert_eq!(
+            run.tracker.mood().unwrap().reasons[0],
+            "another track limit cut with one point left L11"
+        );
+
+        // Traffic about may have pushed them wide, and so may an impact
+        for blamed_elsewhere in [
+            (|s: &mut PulseSample| s.nearest_car_track_gap_s = Some(0.5)) as fn(&mut PulseSample),
+            |s| s.contact = true,
+            |s| s.last_impact_ago_s = Some(1.0),
+        ] {
+            let mut run = start();
+            blamed_elsewhere(&mut run.s);
+            for points in [0.25, 0.5, 0.75] {
+                cut(&mut run, points);
+                lap(&mut run);
+            }
+            assert_eq!(run.score(), 0.0);
+        }
     }
 
     #[test]
