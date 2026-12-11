@@ -503,6 +503,8 @@ mod tests {
         time_s: Some(100.0),
         invalid: Some(false),
         green: true,
+        fuel_used_l: None,
+        energy_used_pct: None,
     };
 
     fn sample(conn: &Connection, watch: &mut PulseWatch) -> PulseSample {

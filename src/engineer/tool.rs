@@ -3378,9 +3378,12 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         Some(ve) if ve <= 1.0 => pct(Some(ve)),
         Some(ve) => format!("{ve:.2}"),
     };
+    let last_burn = just_finished_lap(ctx, progress).map_or(String::new(), |lap| {
+        format!(" | {}", last_lap_burn(&lap))
+    });
     say!(
         out,
-        "ENERGY VE {ve} | fuel {} | battery {}",
+        "ENERGY VE {ve} | fuel {} | battery {}{last_burn}",
         fmt(p.f("fuel"), 1, " L"),
         pct(p.f("battery_charge"))
     );
@@ -3762,6 +3765,30 @@ impl SituationHeader {
     }
 }
 
+/// The data thread's last complete lap of the player's car, when it's the lap before this one
+fn just_finished_lap(ctx: &Ctx, progress: Option<&Progress>) -> Option<LastLap> {
+    progress
+        .and_then(|p| p.last_lap)
+        .filter(|lap| lap.vehicle == ctx.vehicle && Some(lap.lap + 1) == ctx.player.i("lap"))
+}
+
+/// What the lap just finished used, for `ENERGY`. Only a clean green lap's burn is given: a stop,
+/// a refuel or a full course yellow changes it, and some sims don't measure it.
+fn last_lap_burn(lap: &LastLap) -> String {
+    let used = [
+        lap.fuel_used_l.map(|l| format!("{l:.2} L")),
+        lap.energy_used_pct.map(|e| format!("{e:.1}% VE")),
+    ];
+    let used = used.into_iter().flatten().collect::<Vec<_>>();
+    match lap.green && !used.is_empty() {
+        true => format!("last lap (L{}, green) used {}", lap.lap, used.join(", ")),
+        false => format!(
+            "last lap (L{}) no clean burn: stop, refuel, yellow or not measured",
+            lap.lap
+        ),
+    }
+}
+
 /// The player's last and best laps, and their class leader's: the overall leader's too, when
 /// that's another class's. None without the player's standings.
 fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<String> {
@@ -3770,9 +3797,7 @@ fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<Str
     let lap_time = |r: &Row, column| r.f(column).filter(|t| *t > 0.0);
     // The data thread's lap before this one, its time and verdict together. Else the
     // standings', with no verdict: their last lap time can still be the lap before's for a while
-    let (last, validity) = match progress.and_then(|p| p.last_lap).filter(|lap| {
-        lap.vehicle == ctx.vehicle && Some(lap.lap + 1) == ctx.player.i("lap")
-    }) {
+    let (last, validity) = match just_finished_lap(ctx, progress) {
         Some(lap) => (
             lap.time_s.filter(|t| *t > 0.0),
             match lap.invalid {
@@ -6090,6 +6115,52 @@ SETUP "), "{out}");
             line_starting(&out, "LAPS ").starts_with("LAPS last 1:40.000 | best 1:40.000 |"),
             "{out}"
         );
+    }
+
+    /// `ENERGY` gives what the lap just finished used, so a per-lap check of it can be answered
+    /// from the snapshot; only a clean green lap's burn is given, and never an older lap's
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_gives_the_last_laps_burn_only_when_it_was_clean() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let energy = async |change: &dyn Fn(&mut LastLap)| {
+            {
+                let mut progress = lock(&engineer.inner.shared.progress);
+                change(progress.as_mut().unwrap().last_lap.as_mut().unwrap());
+            }
+            let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+            line_starting(&out, "ENERGY ").to_owned()
+        };
+
+        // Straight from the recording: the fixture's car burns 2 L and 5% of its energy a lap
+        let line = energy(&|lap| assert_eq!((lap.lap, lap.green), (3, true))).await;
+        assert!(
+            line.ends_with("| last lap (L3, green) used 2.00 L, 5.0% VE"),
+            "{line}"
+        );
+
+        let line = energy(&|lap| {
+            lap.fuel_used_l = Some(2.41);
+            lap.energy_used_pct = None;
+        })
+        .await;
+        assert!(line.ends_with("| last lap (L3, green) used 2.41 L"), "{line}");
+
+        // A stop, a refuel or a full course yellow, or no measurement: no figure to compare
+        let no_burn = "| last lap (L3) no clean burn: stop, refuel, yellow or not measured";
+        let line = energy(&|lap| lap.green = false).await;
+        assert!(line.ends_with(no_burn), "{line}");
+        assert!(!line.contains("2.41"), "{line}");
+        let line = energy(&|lap| {
+            lap.green = true;
+            lap.fuel_used_l = None;
+        })
+        .await;
+        assert!(line.ends_with(no_burn), "{line}");
+
+        // Not yet the lap just finished
+        let line = energy(&|lap| lap.lap = 2).await;
+        assert!(!line.contains("last lap"), "{line}");
     }
 
     /// In races, a leader's gap is the data thread's, given only when it's known: never one

@@ -1413,7 +1413,7 @@ fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastL
     let lap = row(
         conn,
         "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid, \
-         l.green \
+         l.green, l.fuel_used_l, l.energy_used_pct \
          FROM lap_stats l JOIN cars_now c ON c.vehicle_id = l.vehicle_id AND c.is_player = 1 \
          WHERE l.complete = 1 ORDER BY l.lap DESC LIMIT 1",
         [],
@@ -1426,6 +1426,8 @@ fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastL
             time_s: r.f("time_s"),
             invalid: (!stream.verdict_pending(vehicle)).then(|| r.b("invalid")),
             green: r.b("green"),
+            fuel_used_l: r.f("fuel_used_l"),
+            energy_used_pct: r.f("energy_used_pct"),
         })
     }))
 }
