@@ -25,8 +25,13 @@ JUDGMENT
 energy, pit losses, rivals' stops, overtaking and the forecast. Trust it (trust_engine) unless the \
 digest shows what it doesn't model: a full course yellow, the pilot's remarks (car feel, risk \
 appetite, intent), damage or reliability risk beyond lost pace, penalties and track-limit margins, \
-finite or used tyre sets, rivals' habits, or plans more than one move deep. Then override it \
+finite or used tyre sets, rivals' habits, fuel saving, or plans more than one move deep. Then override it \
 (override_engine), or hold until something resolves (wait_and_see).
+- STRATEGY_NOW never saves fuel or energy (lift and coast), so it boxes a car that's barely \
+short. CAR's STRATEGY line then says \"or N% less use a lap\": that saving reaches the flag without \
+a stop. If N is a few percent over many laps, or PILOT_REMARKS shows the pilot already saving, \
+prefer staying out and saving (override_engine or wait_and_see) to a splash, with a contingency \
+to box if it falls behind.
 - Never compute figures yourself: fuel, laps, stops, positions, times. Take them from the digest \
 or a tool result. To weigh an option the digest doesn't score, call score_custom_plan.
 - Call sql only when a specific fact missing from the digest could flip your call, never to \
@@ -371,8 +376,25 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        // About 170 of them document `pit_setup`, and 50 the remarks the engineer answered
-        assert!(words < 1360, "{words} words");
+        // About 170 of them document `pit_setup`, 50 the remarks the engineer answered, and 65 fuel
+        // saving
+        assert!(words < 1425, "{words} words");
+    }
+
+    #[test]
+    fn prompt_weighs_fuel_saving_before_a_splash() {
+        let prompt = analyst_system_prompt();
+        for expected in [
+            "rivals' habits, fuel saving, or",
+            "STRATEGY_NOW never saves fuel or energy",
+            // As the stint outlook in the digest's CAR words it (`derived.rs`, `strategy_line`)
+            "\"or N% less use a lap\"",
+            "PILOT_REMARKS shows the pilot already saving",
+            "prefer staying out and saving",
+            "a contingency to box if it falls behind",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected:?}");
+        }
     }
 
     #[test]
