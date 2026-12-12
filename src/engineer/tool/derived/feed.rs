@@ -37,8 +37,9 @@ use crate::engineer::{
     weather::scenario::WeatherState,
 };
 
-/// Our worst mechanical damage (0–1) wakes the engine each time it rises past another step of this
-const DAMAGE_STEP: f64 = 0.1;
+/// Our worst mechanical damage (0–1) wakes the engine each time it rises past another step of this.
+/// In LMU recordings it moves only at impacts, a hard one adding 5–15%
+const DAMAGE_STEP: f64 = 0.05;
 /// A tyre's life rising by more than this (%) over two laps is a new set
 const NEW_SET_PCT: f64 = 1.0;
 /// A car in the pit lane below this speed (m/s) is stopped in its box. Its first and last rows
@@ -97,7 +98,8 @@ struct Damage {
     flat: bool,
     detached: bool,
     parts: bool,
-    /// The worst bodywork zone: 0 none, 1 some, 2 more
+    /// Our bodywork damage summed over the zones (see [`severity`]): a hit to another zone adds
+    /// to it, where the worst zone may already be at 2
     body: i64,
     /// Our worst mechanical damage, in whole [`DAMAGE_STEP`]s
     steps: i64,
@@ -159,6 +161,66 @@ fn rival_pit(old: &str, new: &str) -> Option<RivalPit> {
     }
 }
 
+/// A rival's pit request is woken for once it has stood this long. Rivals in LMU often toggle a
+/// request on and off, up to some 15 s apart, and every wake re-roots (and aborts) the search. A
+/// real stop is woken for at its entry whatever the request did, so holding the request back only
+/// delays the search seeing it
+const REQUEST_HOLD: Duration = Duration::from_secs(20);
+
+/// Holds rivals' pit requests back from the wakes until they have stood [`REQUEST_HOLD`], so a
+/// request cancelled before then wakes nothing, nor does its cancelling
+#[derive(Default)]
+struct RequestHold {
+    /// Rivals requesting that weren't woken for yet, and when each was first seen to
+    waiting: BTreeMap<i64, Instant>,
+}
+
+impl RequestHold {
+    /// `wakes` as they go on to the worker at `now`: every wake but a rival's request and its
+    /// cancelling, which go only once the request has stood [`REQUEST_HOLD`]. Entries and exits
+    /// go at once. `over`: the leader has finished, when rivals' pit changes wake nothing
+    fn filter(&mut self, wakes: Vec<WakeEvent>, now: Instant, over: bool) -> Vec<WakeEvent> {
+        let mut kept = Vec::with_capacity(wakes.len());
+        for wake in wakes {
+            let WakeEvent::RivalPitStateChanged { vehicle_id, pit } = wake else {
+                kept.push(wake);
+                continue;
+            };
+            match pit {
+                RivalPit::Requested => {
+                    self.waiting.insert(vehicle_id, now);
+                }
+                RivalPit::Entered => {
+                    self.waiting.remove(&vehicle_id);
+                    kept.push(wake);
+                }
+                // Out of a request not woken for, it's a cancelling nobody needs telling of; else
+                // the stop done, or a request cancelled that was woken for
+                RivalPit::Left => {
+                    if self.waiting.remove(&vehicle_id).is_none() {
+                        kept.push(wake);
+                    }
+                }
+            }
+        }
+        if over {
+            self.waiting.clear();
+        }
+        let due: Vec<i64> = (self.waiting.iter())
+            .filter(|(_, since)| now.saturating_duration_since(**since) >= REQUEST_HOLD)
+            .map(|(&vehicle_id, _)| vehicle_id)
+            .collect();
+        for vehicle_id in due {
+            self.waiting.remove(&vehicle_id);
+            kept.push(WakeEvent::RivalPitStateChanged {
+                vehicle_id,
+                pit: RivalPit::Requested,
+            });
+        }
+        kept
+    }
+}
+
 /// Whether a car with this `pit_state` is committed to a stop at the end of its lap: requested,
 /// or in the pit lane on the way to its box or in it
 fn pit_committed(state: Option<&str>) -> bool {
@@ -185,6 +247,8 @@ struct Followed {
     signals: Option<Signals>,
     /// Wake-ups not yet sent with a live state
     pending: Vec<WakeEvent>,
+    /// Rivals' pit requests not yet woken for
+    requests: RequestHold,
     /// When the last live state was sent
     sent_at: Option<Instant>,
     /// Stops sent, by car and out lap
@@ -258,7 +322,10 @@ impl Feed {
         f.read_rows(conn)?;
         let signals = f.signals(conn, stream, shared, us)?;
         if let Some(before) = &f.signals {
-            f.pending.extend(wakes(before, &signals, us, &f.class));
+            let over = f.phase.0.as_deref() == Some("over");
+            let woken = wakes(before, &signals, us, &f.class);
+            f.pending
+                .extend(f.requests.filter(woken, Instant::now(), over));
         }
         f.signals = Some(signals);
         // The tables of how things are now: refreshed for a wake-up, else the thread's own refresh
@@ -421,7 +488,7 @@ fn our_damage(conn: &Connection, us: i64, telemetry_from: i64) -> rusqlite::Resu
         flat: wheels.as_ref().is_some_and(|w| w.b("flat")),
         detached: wheels.as_ref().is_some_and(|w| w.b("detached")),
         parts: state.as_ref().is_some_and(|s| s.b("parts_detached")),
-        body: state.as_ref().map_or(0, |s| zones(s).max().unwrap_or(0)),
+        body: state.as_ref().map_or(0, severity),
         steps: (mechanical / DAMAGE_STEP).floor() as i64,
     })
 }
@@ -2013,6 +2080,8 @@ mod tests {
         let wake = |a: &Signals, b: &Signals| wakes(a, b, 1, &class) == [WakeEvent::Damage];
         assert!(wake(&damaged(0, 0), &damaged(1, 0)));
         assert!(wake(&damaged(1, 1), &damaged(1, 2)));
+        // A hit to another zone, with one already at 2
+        assert!(wake(&damaged(2, 0), &damaged(4, 0)));
         assert!(!wake(&damaged(2, 2), &damaged(2, 2)));
         assert!(!wake(&damaged(2, 2), &damaged(0, 0)));
         // The same surprise is woken for once
@@ -2021,6 +2090,98 @@ mod tests {
             ..Signals::default()
         };
         assert_eq!(wakes(&surprised, &surprised, 1, &class), []);
+    }
+
+    #[test]
+    fn a_rival_requesting_and_cancelling_within_the_hold_wakes_nothing() {
+        let rival = |vehicle_id, pit| WakeEvent::RivalPitStateChanged { vehicle_id, pit };
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut hold = RequestHold::default();
+        // Two rivals flapping `none` <-> `requested` over 15 s
+        for (s, pit) in [
+            (0, RivalPit::Requested),
+            (3, RivalPit::Left),
+            (5, RivalPit::Requested),
+            (14, RivalPit::Left),
+        ] {
+            assert_eq!(hold.filter(vec![rival(12, pit)], at(s), false), []);
+            assert_eq!(hold.filter(vec![rival(42, pit)], at(s), false), []);
+        }
+        // Nothing waiting, so nothing comes due later
+        assert_eq!(hold.filter(vec![], at(120), false), []);
+    }
+
+    #[test]
+    fn a_rival_requesting_past_the_hold_wakes_once_and_its_cancelling_wakes() {
+        let rival = |pit| WakeEvent::RivalPitStateChanged {
+            vehicle_id: 7,
+            pit,
+        };
+        let t0 = Instant::now();
+        let mut hold = RequestHold::default();
+        assert_eq!(hold.filter(vec![rival(RivalPit::Requested)], t0, false), []);
+        let before = t0 + REQUEST_HOLD - Duration::from_secs(1);
+        assert_eq!(hold.filter(vec![], before, false), []);
+        let due = t0 + REQUEST_HOLD;
+        assert_eq!(
+            hold.filter(vec![], due, false),
+            [rival(RivalPit::Requested)]
+        );
+        // Told once
+        assert_eq!(hold.filter(vec![], due + REQUEST_HOLD, false), []);
+        // A cancelling of a request that was woken for goes on, so the worker drops its stop
+        // surprise
+        assert_eq!(
+            hold.filter(vec![rival(RivalPit::Left)], due + REQUEST_HOLD, false),
+            [rival(RivalPit::Left)]
+        );
+    }
+
+    #[test]
+    fn a_rivals_stop_wakes_at_once_whether_or_not_its_request_was_held() {
+        let rival = |pit| WakeEvent::RivalPitStateChanged {
+            vehicle_id: 7,
+            pit,
+        };
+        let t0 = Instant::now();
+        let mut hold = RequestHold::default();
+        // The entry within the hold: it goes at once, and the request isn't woken for after it
+        assert_eq!(hold.filter(vec![rival(RivalPit::Requested)], t0, false), []);
+        let entry = t0 + Duration::from_secs(5);
+        assert_eq!(
+            hold.filter(vec![rival(RivalPit::Entered)], entry, false),
+            [rival(RivalPit::Entered)]
+        );
+        assert_eq!(hold.filter(vec![], t0 + REQUEST_HOLD * 2, false), []);
+        // Back on track from the lane: the stop done goes at once, and leaves nothing waiting
+        assert_eq!(
+            hold.filter(vec![rival(RivalPit::Left)], t0 + REQUEST_HOLD * 3, false),
+            [rival(RivalPit::Left)]
+        );
+        // A stop entered with no request seen
+        assert_eq!(
+            hold.filter(vec![rival(RivalPit::Entered)], t0, false),
+            [rival(RivalPit::Entered)]
+        );
+        // Other wakes pass through untouched
+        assert_eq!(
+            hold.filter(vec![WakeEvent::LapFinished], t0, false),
+            [WakeEvent::LapFinished]
+        );
+    }
+
+    #[test]
+    fn requests_held_when_the_race_is_over_are_dropped() {
+        let t0 = Instant::now();
+        let mut hold = RequestHold::default();
+        let request = WakeEvent::RivalPitStateChanged {
+            vehicle_id: 7,
+            pit: RivalPit::Requested,
+        };
+        assert_eq!(hold.filter(vec![request], t0, false), []);
+        assert_eq!(hold.filter(vec![], t0 + REQUEST_HOLD * 2, true), []);
+        assert_eq!(hold.filter(vec![], t0 + REQUEST_HOLD * 3, false), []);
     }
 
     #[test]
@@ -2150,6 +2311,40 @@ mod tests {
         assert_eq!(read(4, 0, 0, -0.8), (false, false, true));
         assert_eq!(read(4, 0, 0, 0.8), (false, false, true));
         assert_eq!(read(4, 0, 0, 0.0), (false, false, false));
+    }
+
+    #[test]
+    fn our_damage_counts_a_hit_to_another_zone_and_a_few_percent_of_aero() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE telemetry (id INTEGER PRIMARY KEY, vehicle_id INTEGER);
+             CREATE TABLE telemetry_wheel (telemetry_id INTEGER, tire_flat INTEGER, \
+                 wheel_detached INTEGER);
+             CREATE TABLE car_state (id INTEGER PRIMARY KEY, telemetry_id INTEGER, \
+                 vehicle_id INTEGER, body_damage_front INTEGER, body_damage_rear INTEGER, \
+                 aerodynamics_damage REAL, parts_detached INTEGER);",
+        )
+        .unwrap();
+        let damage = |id: i64, front: i64, rear: i64, aero: f64| {
+            conn.execute(
+                "INSERT INTO car_state (telemetry_id, vehicle_id, body_damage_front, \
+                 body_damage_rear, aerodynamics_damage, parts_detached) VALUES (?, 1, ?, ?, ?, 0)",
+                params![id, front, rear, aero],
+            )
+            .unwrap();
+            our_damage(&conn, 1, 0).unwrap()
+        };
+        // The rear hit early on, then a crash into the front: 2 more zone points, and 7.8% aero
+        let early = damage(1, 0, 2, 0.0);
+        let crash = damage(2, 2, 2, 0.0783);
+        assert_eq!((early.body, early.steps), (2, 0));
+        assert_eq!((crash.body, crash.steps), (4, 1));
+        let signals = |damage| Signals {
+            damage,
+            ..Signals::default()
+        };
+        let wakes = wakes(&signals(early), &signals(crash), 1, &BTreeSet::new());
+        assert_eq!(wakes, [WakeEvent::Damage]);
     }
 
     #[test]

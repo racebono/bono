@@ -296,6 +296,9 @@ pub struct SchedulerContext<'a> {
     pub last_impact_s: Option<f64>,
     /// The player has finished: so is the commentary, but for what it says about that
     pub player_finished: bool,
+    /// Session time of the pilot's latest question in this session: a normal proactive call
+    /// written before it is stale (see [`asked_since`])
+    pub pilot_asked_s: Option<f64>,
 }
 
 /// Speech the scheduler lets go onto the line
@@ -373,6 +376,14 @@ pub fn is_proactive_stale(
         || past_deadline
         || now.session_time_s >= call.baseline_session_time_s + MAX_CALL_AGE_S
         || (call.candidate.invalidate_when.iter()).any(|tag| tag.fired(base, &state))
+}
+
+/// Whether the pilot asked the engineer something after the normal `call` was written: the
+/// engineer answered from fresher data, and the call, written without knowing what it said, would
+/// only repeat or contradict it. An urgent call, for the pilot to act on this lap, still stands.
+pub fn asked_since(call: &QueuedCall, pilot_asked_s: Option<f64>) -> bool {
+    call.candidate.priority == CallPriority::Normal
+        && pilot_asked_s.is_some_and(|asked| asked > call.baseline_session_time_s)
 }
 
 /// Whether the commentary `remark`, waiting since `enqueued_wall`, is no longer worth saying: too
@@ -611,7 +622,7 @@ impl<S, P> SpeechScheduler<S, P> {
                 ctx.now_wall,
                 ctx.epoch_crossed,
                 ctx.race_over,
-            )
+            ) || asked_since(&parked.call, ctx.pilot_asked_s)
         });
         let mut out = StepOutput {
             release: None,
@@ -972,6 +983,7 @@ mod tests {
             car_trouble_since_s: None,
             last_impact_s: None,
             player_finished: false,
+            pilot_asked_s: None,
         }
     }
 
@@ -1216,6 +1228,39 @@ mod tests {
 
     fn never(_: &&'static str) -> bool {
         false
+    }
+
+    #[test]
+    fn the_pilots_question_drops_a_normal_call_written_before_it() {
+        let now = Instant::now();
+        let track = track();
+        // Asked before the call was written (at 100 s), or not at all: it plays
+        for asked in [None, Some(99.0)] {
+            let mut scheduler = parked(CallPriority::Normal, 2.0, now);
+            let ctx = SchedulerContext {
+                pilot_asked_s: asked,
+                ..ctx(now, Some(&track))
+            };
+            assert_eq!(released(&scheduler.step(&ctx, never)), Some(false), "{asked:?}");
+        }
+        // Asked after: the engineer's answer came from fresher data
+        let asked = SchedulerContext {
+            pilot_asked_s: Some(101.0),
+            ..ctx(now, Some(&track))
+        };
+        let mut scheduler = parked(CallPriority::Normal, 2.0, now);
+        let out = scheduler.step(&asked, never);
+        assert_eq!(released(&out), None);
+        assert_eq!(
+            out.proactive_dropped,
+            [CallOutcome {
+                id: 1,
+                status: CallStatus::Dropped
+            }]
+        );
+        // An urgent call still plays
+        let mut scheduler = parked(CallPriority::Urgent, 2.0, now);
+        assert_eq!(released(&scheduler.step(&asked, never)), Some(false));
     }
 
     #[test]

@@ -127,6 +127,8 @@ pub struct RaceNow {
     pub under_fcy: bool,
     /// The most damaged mechanical part (0-1)
     pub max_damage: f64,
+    /// Bodywork damage summed over the zones (1 some, 2 more a zone)
+    pub body_damage: u32,
     pub parts_detached: bool,
     /// A tyre flat or a wheel detached
     pub tire_flat_or_detached: bool,
@@ -146,7 +148,9 @@ const SMALL_REWIND_S: f64 = 1.0;
 /// adds how far the session clock and the lap count moved forward since the last one, only within
 /// one epoch: a new epoch, or a missing value, starts a new baseline instead of a jump, and a
 /// paused or rewound clock adds nothing. Laps count only past the most seen in the epoch, so a
-/// count that dips and recovers isn't counted twice.
+/// count that dips and recovers isn't counted twice. A lap added while the pilot is in the garage
+/// isn't a lap driven (the game adds one on returning to the garage after a lap), so it moves the
+/// baseline without counting.
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
     epoch: Option<i64>,
@@ -158,12 +162,14 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
-    /// Takes the newest values of the pilot's session clock and completed laps
+    /// Takes the newest values of the pilot's session clock and completed laps, and whether the
+    /// pilot is in the garage
     pub(crate) fn observe(
         &mut self,
         epoch: Option<i64>,
         session_time_s: Option<f64>,
         laps_completed: Option<i64>,
+        in_garage: bool,
     ) {
         let mut session_time_s = session_time_s;
         let mut laps_completed = laps_completed;
@@ -178,7 +184,7 @@ impl Counters {
                 }
             }
             if let (Some(most), Some(now)) = (self.laps_completed, laps_completed) {
-                if now > most {
+                if now > most && !in_garage {
                     self.laps += (now - most) as u64;
                 }
                 laps_completed = Some(now.max(most));
@@ -207,27 +213,27 @@ mod tests {
     #[test]
     fn clock_adds_forward_time_in_one_epoch() {
         let mut counters = Counters::default();
-        counters.observe(Some(1), Some(10.0), None);
-        counters.observe(Some(1), Some(12.5), None);
+        counters.observe(Some(1), Some(10.0), None, false);
+        counters.observe(Some(1), Some(12.5), None, false);
         assert_eq!(counters.clock_s(), 2.5);
     }
 
     #[test]
     fn paused_or_backwards_clock_adds_nothing() {
         let mut counters = Counters::default();
-        counters.observe(Some(1), Some(10.0), None);
-        counters.observe(Some(1), Some(10.0), None);
-        counters.observe(Some(1), Some(9.0), None);
+        counters.observe(Some(1), Some(10.0), None, false);
+        counters.observe(Some(1), Some(10.0), None, false);
+        counters.observe(Some(1), Some(9.0), None, false);
         assert_eq!(counters.clock_s(), 0.0);
     }
 
     #[test]
     fn new_epoch_restarts_the_baseline() {
         let mut counters = Counters::default();
-        counters.observe(Some(1), Some(100.0), None);
-        counters.observe(Some(1), Some(110.0), None);
-        counters.observe(Some(2), Some(0.0), None);
-        counters.observe(Some(2), Some(5.0), None);
+        counters.observe(Some(1), Some(100.0), None, false);
+        counters.observe(Some(1), Some(110.0), None, false);
+        counters.observe(Some(2), Some(0.0), None, false);
+        counters.observe(Some(2), Some(5.0), None, false);
         assert_eq!(counters.clock_s(), 15.0);
     }
 
@@ -235,32 +241,32 @@ mod tests {
     fn new_epoch_starting_higher_adds_nothing() {
         // The writer resuming: a new epoch that carries on from further along
         let mut counters = Counters::default();
-        counters.observe(Some(1), Some(100.0), Some(3));
-        counters.observe(Some(2), Some(400.0), Some(5));
+        counters.observe(Some(1), Some(100.0), Some(3), false);
+        counters.observe(Some(2), Some(400.0), Some(5), false);
         assert_eq!((counters.clock_s(), counters.laps()), (0.0, 0));
-        counters.observe(Some(2), Some(401.0), Some(6));
+        counters.observe(Some(2), Some(401.0), Some(6), false);
         assert_eq!((counters.clock_s(), counters.laps()), (1.0, 1));
     }
 
     #[test]
     fn epochless_recordings_keep_counting() {
         let mut counters = Counters::default();
-        counters.observe(None, Some(10.0), Some(1));
-        counters.observe(None, Some(12.0), Some(2));
+        counters.observe(None, Some(10.0), Some(1), false);
+        counters.observe(None, Some(12.0), Some(2), false);
         assert_eq!((counters.clock_s(), counters.laps()), (2.0, 1));
     }
 
     #[test]
     fn small_rewind_is_not_counted_twice() {
         let mut counters = Counters::default();
-        counters.observe(Some(1), Some(100.0), None);
-        counters.observe(Some(1), Some(99.2), None);
-        counters.observe(Some(1), Some(100.5), None);
+        counters.observe(Some(1), Some(100.0), None, false);
+        counters.observe(Some(1), Some(99.2), None, false);
+        counters.observe(Some(1), Some(100.5), None, false);
         assert!((counters.clock_s() - 0.5).abs() < 1e-9);
 
         // Further back is a new baseline, as the recorder would start a new epoch there
-        counters.observe(Some(1), Some(50.0), None);
-        counters.observe(Some(1), Some(51.0), None);
+        counters.observe(Some(1), Some(50.0), None, false);
+        counters.observe(Some(1), Some(51.0), None, false);
         assert!((counters.clock_s() - 1.5).abs() < 1e-9);
     }
 
@@ -268,10 +274,10 @@ mod tests {
     fn laps_count_completions_across_sessions() {
         let mut counters = Counters::default();
         for laps in [3, 4, 5] {
-            counters.observe(Some(1), None, Some(laps));
+            counters.observe(Some(1), None, Some(laps), false);
         }
         for laps in [0, 1] {
-            counters.observe(Some(2), None, Some(laps));
+            counters.observe(Some(2), None, Some(laps), false);
         }
         assert_eq!(counters.laps(), 3);
     }
@@ -281,7 +287,7 @@ mod tests {
         // A scoring row with an older lap count, between two newer ones
         let mut counters = Counters::default();
         for laps in [3, 4, 3, 4, 5] {
-            counters.observe(Some(1), None, Some(laps));
+            counters.observe(Some(1), None, Some(laps), false);
         }
         assert_eq!(counters.laps(), 2);
     }
@@ -289,15 +295,34 @@ mod tests {
     #[test]
     fn missing_values_add_nothing() {
         let mut counters = Counters::default();
-        counters.observe(Some(1), Some(10.0), Some(2));
-        counters.observe(Some(1), Some(11.0), Some(3));
-        counters.observe(Some(1), None, None);
+        counters.observe(Some(1), Some(10.0), Some(2), false);
+        counters.observe(Some(1), Some(11.0), Some(3), false);
+        counters.observe(Some(1), None, None, false);
         assert_eq!((counters.clock_s(), counters.laps()), (1.0, 1));
 
         // The values after the gap are a new baseline, not a jump from before it.
-        counters.observe(Some(1), Some(20.0), Some(6));
+        counters.observe(Some(1), Some(20.0), Some(6), false);
         assert_eq!((counters.clock_s(), counters.laps()), (1.0, 1));
-        counters.observe(Some(1), Some(21.5), Some(7));
+        counters.observe(Some(1), Some(21.5), Some(7), false);
         assert_eq!((counters.clock_s(), counters.laps()), (2.5, 2));
+    }
+
+    #[test]
+    fn laps_added_in_the_garage_are_not_counted() {
+        // The game adds a lap on returning to the garage after a lap: the lap was counted when the
+        // line was crossed
+        let mut counters = Counters::default();
+        counters.observe(Some(1), None, Some(6), false);
+        counters.observe(Some(1), None, Some(7), false);
+        assert_eq!(counters.laps(), 1);
+        counters.observe(Some(1), None, Some(8), true);
+        counters.observe(Some(1), None, Some(8), true);
+        assert_eq!(counters.laps(), 1);
+
+        // Leaving the garage doesn't count it afterwards, but the laps driven from there on do
+        counters.observe(Some(1), None, Some(8), false);
+        assert_eq!(counters.laps(), 1);
+        counters.observe(Some(1), None, Some(9), false);
+        assert_eq!(counters.laps(), 2);
     }
 }

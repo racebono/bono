@@ -54,7 +54,9 @@ use commentary::{
 };
 use futures::future::{BoxFuture, join_all};
 use proactive::{CallOutcome, CallPriority, CallStatus, QueuedCall};
-use scheduler::{Release, SchedulerContext, SpeechScheduler, TrackNow, is_proactive_stale};
+use scheduler::{
+    Release, SchedulerContext, SpeechScheduler, TrackNow, asked_since, is_proactive_stale,
+};
 use timeline::Timeline;
 use tokio::{
     runtime::Handle,
@@ -231,6 +233,9 @@ pub struct Engineer {
     /// session time when any of them last rose from `false` to `true`
     last_car_trouble: (bool, bool, bool),
     car_trouble_since_s: Option<f64>,
+    /// Session time of the pilot's latest question in this session's race: a normal proactive
+    /// call written before it goes unsaid (see [`asked_since`])
+    pilot_asked_s: Option<f64>,
     /// Proactive calls that played before the pilot's first question opened a cloud session,
     /// drained into the first [`SpokenTranscript`] so follow-ups like "Why box now?" see them
     played_before_session: VecDeque<String>,
@@ -902,6 +907,7 @@ impl Engineer {
             epoch_crossed: false,
             last_car_trouble: (false, false, false),
             car_trouble_since_s: None,
+            pilot_asked_s: None,
             played_before_session: VecDeque::new(),
             cloud_lease: None,
             client,
@@ -1538,8 +1544,12 @@ impl Engineer {
             self.incoming.iter().chain(&self.line).any(which)
         };
         let calling = self.scheduler.has_proactive() || on_air(|p| p.proactive.is_some());
-        // Answers, the pilot's or scheduled: the radio breathes from the last moment of them
-        if self.turn.is_some() || on_air(|p| p.proactive.is_none() && p.remark.is_none()) {
+        // The pilot's answers: the radio breathes from the last moment of them. A scheduled
+        // answer (a reminder the pilot set) isn't a conversation, and the line being busy already
+        // keeps the commentary from talking over it.
+        if self.turn.is_some()
+            || on_air(|p| p.proactive.is_none() && p.remark.is_none() && p.scheduled.is_none())
+        {
             self.quiet.last_qa_finished_s = now_s;
         }
         let quiet = QuietState {
@@ -1776,6 +1786,7 @@ impl Engineer {
         if epoch_crossed {
             self.last_car_trouble = (false, false, false);
             self.car_trouble_since_s = None;
+            self.pilot_asked_s = None;
         }
         let trouble = (self.progress.as_ref())
             .and_then(|progress| progress.race.as_ref())
@@ -1800,11 +1811,12 @@ impl Engineer {
         let last_impact_s = (self.progress.as_ref())
             .and_then(|progress| progress.pulse.as_ref())
             .and_then(|pulse| Some(pulse.session_time_s - pulse.last_impact_ago_s?));
-        let now = self.now();
+        let (now, pilot_asked_s) = (self.now(), self.pilot_asked_s);
         // A call already let go is checked until it starts, as one parked is
         self.drop_waiting_calls(|call, enqueued| {
             let track = track.as_ref();
             is_proactive_stale(call, enqueued, track, top.as_deref(), now, epoch_crossed, race_over)
+                || asked_since(call, pilot_asked_s)
         });
         // A gap once the answer at the front has waited long enough for `fill_gap` to move what
         // joins the line ahead of it, not a pause between its sentences (on `fill_gap`'s clock)
@@ -1828,6 +1840,7 @@ impl Engineer {
             player_finished: (self.progress.as_ref())
                 .and_then(|progress| progress.pulse.as_ref())
                 .is_some_and(|pulse| pulse.player_finished),
+            pilot_asked_s,
         };
         let (schedule, progress) = (&self.schedule, &self.progress);
         let out = self.scheduler.step(&ctx, |(answer, _)| {
@@ -2404,8 +2417,13 @@ impl Engineer {
         let acknowledge = phrase.zip(self.acknowledge_delay());
         // What the pilot tells that the telemetry can't show (Bono Cloud's `wake_analyst`, in
         // races) goes to the race analyst running now, if any, as of the race when they asked
+        let race = self.progress.as_ref().and_then(|p| p.race.as_ref());
+        // The analyst's normal call written before the question goes unsaid: the answer is the
+        // fresher word, and the call may only repeat it (as a damage call after "any damage?")
+        if let Some(race) = race {
+            self.pilot_asked_s = Some(race.session_time_s);
+        }
         let analyst_wake = self.analyst.remark_sender().map(|tx| {
-            let race = self.progress.as_ref().and_then(|p| p.race.as_ref());
             let (lap, session_time_s) = race.map_or((0, 0.0), |r| (r.lap, r.session_time_s));
             (tx, lap, session_time_s)
         });
@@ -7695,6 +7713,44 @@ mod tests {
     }
 
     #[test]
+    fn a_normal_call_written_before_the_pilots_question_goes_unsaid() {
+        use proactive::CallPriority::{Normal, Urgent};
+        use tool::{Progress, RaceNow};
+        // Asking in a race records the question's session time; a transient missing snapshot
+        // keeps it
+        let mut asked = Scripted::recorded_with(VOICES);
+        asked.engineer.progress = Some(Progress {
+            race: Some(RaceNow {
+                session_time_s: 105.0,
+                ..RaceNow::default()
+            }),
+            ..Progress::default()
+        });
+        asked.ask("Any damage?");
+        assert_eq!(asked.engineer.pilot_asked_s, Some(105.0));
+        asked.finish(Act::Reply);
+        asked.engineer.progress = Some(Progress::default());
+        asked.ask("Fuel left?");
+        assert_eq!(asked.engineer.pilot_asked_s, Some(105.0));
+        asked.finish(Act::Reply);
+
+        // The call was written at 100 s, the pilot asked at 105 s
+        for (priority, plays) in [(Normal, false), (Urgent, true)] {
+            let mut scripted = Scripted::recorded_with(VOICES);
+            scripted.engineer.track = Some(straight());
+            scripted.engineer.pilot_asked_s = Some(105.0);
+            scripted.analyst_says(AnalystEvent::Call(proactive_call(1, priority)));
+            scripted.synthesized(Ok(piece()));
+            let played = no_speaker(&scripted.engineer);
+            scripted.until("taken in", |s| s.engineer.synthesizing.is_empty());
+            scripted.frame();
+            // Played with no speaker to play on, it's dropped unheard too
+            assert_eq!(no_speaker(&scripted.engineer) > played, plays, "{priority:?}");
+            assert_eq!(scripted.engineer.outcomes, [dropped(1)], "{priority:?}");
+        }
+    }
+
+    #[test]
     fn stopping_the_game_or_a_new_session_drops_the_waiting_call() {
         for how in ["game stopped", "new session"] {
             // Waiting for a straight, or still being synthesized
@@ -8097,6 +8153,25 @@ mod tests {
         scripted.new_game_session();
         scripted.until("in the next session", |s| !s.engineer.pilot_asked);
         assert_eq!(scripted.engineer.quiet.last_analyst_played_s, None);
+    }
+
+    #[test]
+    fn the_commentary_does_not_breathe_after_scheduled_answers() {
+        let (mut scripted, _asked) = Scripted::commenting();
+        // A scheduled answer on the air: the line being busy keeps the commentary quiet, but the
+        // radio isn't left to breathe after it as it is after a conversation
+        let (_open, mut scheduled) = being_written();
+        scheduled.scheduled = Some(scheduled_answer("Class position: eighth."));
+        scripted.engineer.line.push_back(scheduled);
+        scripted.then(|pulse| pulse.session_time_s = 500.0);
+        assert_eq!(scripted.engineer.quiet.last_qa_finished_s, None);
+
+        // The pilot's answer on the air does
+        scripted.engineer.line.clear();
+        let (_open, asked) = being_written();
+        scripted.engineer.line.push_back(asked);
+        scripted.then(|pulse| pulse.session_time_s = 510.0);
+        assert_eq!(scripted.engineer.quiet.last_qa_finished_s, Some(510.0));
     }
 
     #[test]
