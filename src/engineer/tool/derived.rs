@@ -12033,66 +12033,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_improvement_query_prefers_clean_and_exposes_an_invalidated_fallback() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        conn.execute_batch(
-            "INSERT INTO corner_passes (vehicle_id, lap, turn_index, turn_name, total_s, \
-             lap_invalid, in_pit, contact, low_precision, brake_m_before_apex, min_speed_kmh, exit_speed_kmh) VALUES \
-             (1, 1, 1, 'T1', 9.0, 0, 0, 0, 0, 100, 80, 100), \
-             (1, 2, 1, 'T1', 10.5, 0, 0, 0, 0, 100, 80, 100), \
-             (1, 3, 1, 'T1', 10.0, 1, 0, 0, 0, 100, 80, 100), \
-             (1, 3, 11, 'T11', 0.5, 0, 0, 0, 0, 100, 80, 100);",
-        )
-        .unwrap();
-        let sql = SKILL
-            .split_once("```sql")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0
-            .split(';')
-            .nth(2)
-            .unwrap()
-            .replace(":P", "1")
-            .replace(":TURN_INDEX", "1")
-            .replace(":FROM_LAP", "2")
-            .replace(":TO_LAP", "3");
-        let selected = |observed: i64| {
-            let sql = sql.replace(":OBSERVED_LAP", &observed.to_string());
-            conn.query_row(&sql, [], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(6)?))
-            })
-            .unwrap()
-        };
-        assert_eq!(selected(4), (2, 0));
-        conn.execute("UPDATE corner_passes SET total_s = NULL WHERE lap = 2", [])
-            .unwrap();
-        // An older clean pass outside the requested window must not suppress the fallback.
-        assert_eq!(selected(4), (3, 1));
-        conn.execute(
-            "UPDATE corner_passes SET total_s = 10.5, brake_m_before_apex = NULL WHERE lap = 2",
-            [],
-        )
-        .unwrap();
-        assert_eq!(selected(4), (3, 1));
-        conn.execute(
-            "UPDATE corner_passes SET brake_m_before_apex = 100 WHERE lap = 2",
-            [],
-        )
-        .unwrap();
-        assert_eq!(selected(2), (3, 1));
-        // The same exact index also works for inferred braking-zone names.
-        conn.execute(
-            "UPDATE corner_passes SET turn_name = 'braking zone 1' WHERE turn_index = 1",
-            [],
-        )
-        .unwrap();
-        assert_eq!(selected(2), (3, 1));
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn clean_evidence_replaces_an_invalidated_braking_zone_layout_once() {
         let (dir, original) = race();
@@ -12143,157 +12083,6 @@ mod tests {
         // A clean-sourced layout stays stable after the rebuild.
         stream.find_braking_zones(&conn).unwrap();
         assert!(!stream.zones_from_fallback);
-    }
-
-    #[test]
-    fn informational_comparisons_do_not_compare_a_fast_invalid_lap_with_itself() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        conn.execute_batch("INSERT INTO lap_stats (vehicle_id, lap, complete, green, invalid, time_s) VALUES (1, 1, 1, 1, 0, 105), (1, 2, 1, 1, 1, 100);
-            INSERT INTO corner_passes (vehicle_id, lap, turn_index, turn_name, total_s, entry_s, lap_invalid) VALUES (1, 1, 1, 'T1', 10.5, 5.5, 0), (1, 2, 1, 'T1', 10, 5, 1);").unwrap();
-        let sql = SKILL
-            .split_once("```sql")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0
-            .split(';')
-            .next()
-            .unwrap()
-            .replace(":P", "1");
-        let (lost, observed, reference) = conn
-            .query_row(&sql, [], |r| {
-                Ok((
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                ))
-            })
-            .unwrap();
-        assert_eq!((lost, observed, reference), (-0.5, 1, 0));
-    }
-
-    #[test]
-    fn the_catching_query_follows_one_car_at_the_end_of_each_lap() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        let lap = |vehicle: i64, lap: i64, start: f64, time: Option<f64>, pit: bool| {
-            conn.execute(
-                "INSERT OR REPLACE INTO lap_stats (vehicle_id, lap, start_s, time_s, green, pit) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                params![vehicle, lap, start, time, time.is_some() && !pit, pit],
-            )
-            .unwrap();
-        };
-        // The player on lap 8 of 100 s laps. Car 2 does 99 s laps from 4 s behind, until a stop on
-        // lap 7, after which car 3 is the next ahead. Car 4 is a lap down, and car 5 left the race
-        // on lap 2
-        for n in 1..=8 {
-            let start = n as f64 * 100.0;
-            lap(1, n, start, (n < 8).then_some(100.0), false);
-            lap(2, n, start + 5.0 - n as f64, (n < 7).then_some(99.0), false);
-            lap(3, n, start - 1.5, (n < 8).then_some(100.0), false);
-            if n < 8 {
-                lap(4, n, start + 120.0, (n < 7).then_some(100.0), false);
-            }
-            if n < 3 {
-                lap(5, n, start + 1.0, (n < 2).then_some(100.0), false);
-            }
-        }
-        lap(2, 7, 698.0, Some(130.0), true);
-        lap(2, 8, 828.0, None, true);
-        let sql = SKILL
-            .split_once("```sql")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0
-            .split(';')
-            .find(|sql| sql.contains(":RIVAL"))
-            .unwrap()
-            .replace(":P", "1");
-        let gaps = |rival: i64| {
-            conn.prepare(&sql.replace(":RIVAL", &rival.to_string()))
-                .unwrap()
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, f64>(1)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(5)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-        };
-        // Outside a race the lap numbers of two cars say nothing
-        conn.execute(
-            "INSERT INTO race_state (session_type) VALUES ('practice')",
-            [],
-        )
-        .unwrap();
-        assert_eq!(gaps(3), []);
-        conn.execute("UPDATE race_state SET session_type = 'race'", [])
-            .unwrap();
-        assert_eq!(
-            gaps(2),
-            [
-                (7, -28.0, 0, 1),
-                (6, 2.0, 0, 0),
-                (5, 1.0, 0, 0),
-                (4, 0.0, 0, 0),
-                (3, -1.0, 0, 0)
-            ]
-        );
-        assert_eq!(gaps(3).len(), 5);
-        assert!(gaps(3).iter().all(|(_, gap, ..)| *gap == 1.5));
-        assert_eq!(gaps(4), []);
-        assert_eq!(gaps(5), []);
-        // A lap missing for either car is left out, as is one whose time isn't known
-        conn.execute("DELETE FROM lap_stats WHERE vehicle_id = 3 AND lap = 5", [])
-            .unwrap();
-        lap(1, 4, 400.0, None, false);
-        let laps = gaps(3).iter().map(|(lap, ..)| *lap).collect::<Vec<_>>();
-        assert_eq!(laps, [7, 6, 3]);
-    }
-
-    #[test]
-    fn the_incident_query_holds_its_20_seconds_with_the_biggest_field() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        bono_sim::sql::create_tables(&conn).unwrap();
-        // The player's rows of 30 s of 62 cars, every update of each recorded, 100 a second: the
-        // ids between them are the other cars'
-        conn.execute_batch(
-            "WITH RECURSIVE update_number(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM update_number WHERE n < 3000)
-             INSERT INTO telemetry (id, vehicle_id, session_time) SELECT n * 62, 1, n / 100.0 FROM update_number;
-             INSERT INTO race_state (session_first_id, latest_telemetry_id, session_time_s) VALUES (1, 186000, 30.0);",
-        )
-        .unwrap();
-        let sql = SKILL
-            .split_once("```sql")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0
-            .split(';')
-            .find(|sql| sql.contains("latest_telemetry_id"))
-            .unwrap()
-            .replace(":P", "1");
-        let times = conn
-            .prepare(&sql)
-            .unwrap()
-            .query_map([], |r| r.get::<_, f64>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(times.first(), Some(&10.0));
-        assert_eq!(times.last(), Some(&30.0));
-        assert_eq!(times.len(), 101);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -14913,7 +14702,6 @@ mod tests {
             now.contains(&vec!["\"VM_REAR_WING\"".to_owned(), "\"P5\"".to_owned()]),
             "{now:?}"
         );
-        assert_eq!(engineer.setup_names().await.unwrap(), ["VM_REAR_WING"]);
     }
 
     /// In the next session's garage, before the player drives there, their rows are still the
@@ -15821,14 +15609,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_skill_documents_every_column_and_its_queries_run() {
+    async fn hard_prompt_and_schemas_document_every_column() {
+        let hard = include_str!("../answer/hard.md");
+        let derived_docs = format!("{hard}\n{DERIVED_SCHEMA}");
         let (_dir, engineer) = race();
         for table in STREAM_TABLES.into_iter().chain(NOW_TABLES) {
             let columns = query(&engineer, &format!("PRAGMA table_info({table})")).await;
             assert!(!columns.is_empty(), "{table}");
             for column in columns {
                 let name = column[1].trim_matches('"');
-                assert!(SKILL.contains(&format!("`{name}`")), "{table}.{name}");
+                assert!(
+                    derived_docs.contains(&format!("`{name}`")),
+                    "{table}.{name}"
+                );
             }
         }
         for table in ["telemetry", "telemetry_wheel", "car_state"] {
@@ -15838,30 +15631,6 @@ mod tests {
                 let name = column[1].trim_matches('"');
                 assert!(RAW_SCHEMA.contains(&format!("`{name}`")), "{table}.{name}");
             }
-        }
-
-        let (_, block) = SKILL.split_once("```sql").unwrap();
-        let (block, _) = block.split_once("```").unwrap();
-        // As they're written, comments and all
-        let queries = block
-            .split(';')
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
-            .collect::<Vec<_>>();
-        assert_eq!(queries.len(), 6);
-        for sql in queries {
-            let sql = sql
-                .replace(":P", "1")
-                .replace(":RIVAL", "2")
-                .replace(":TURN_INDEX", "1")
-                .replace(":OBSERVED_LAP", "3")
-                .replace(":FROM_LAP", "0")
-                .replace(":TO_LAP", "1000");
-            run(
-                &engineer,
-                serde_json::json!({"command": "sql", "query": sql}),
-            )
-            .await;
         }
     }
 
