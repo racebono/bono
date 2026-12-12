@@ -20,11 +20,11 @@ use super::{
 };
 use crate::{
     account::{Account, Status},
-    config::ArrayStr,
+    config::{ArrayStr, EngineerStyle},
     engineer::{
         game_session,
         pit::{self, PitLock, PitTool},
-        proactive::CallOutcome,
+        proactive::{CallOutcome, ProactiveThresholds},
         scheduler::TrackNow,
         strategy::{
             Move,
@@ -96,6 +96,8 @@ struct Running {
     ticked: Option<u64>,
     /// The class rivals whose stop under way the worker was told the chance of
     stops_told: BTreeSet<i64>,
+    /// When the worker was last told of a rival's stop it looks into (session time)
+    rival_stop_s: Option<f64>,
 }
 
 /// The engineer's side of the race, as the analyst needs it at each frame
@@ -116,6 +118,8 @@ pub struct Race<'a> {
     pub lease: Option<&'a Lease>,
     /// The language the pilot speaks
     pub lang: ArrayStr<2>,
+    /// The setting (`engineer_style`): how the engineer sounds
+    pub style: EngineerStyle,
 }
 
 impl RaceAnalyst {
@@ -186,10 +190,21 @@ impl RaceAnalyst {
             let lap_s = progress.last_lap.as_ref().and_then(|lap| lap.time_s);
             let track = running.deps.tool().track_now();
             tick.time_to_pit_entry_s = time_to_pit_entry_s(track.as_ref(), running.key.1, lap_s);
-            tick.race.in_pit_lane = (track.as_ref())
-                .is_some_and(|track| track.epoch == running.key.1 && track.in_pit_lane);
+            let track = track.filter(|track| track.epoch == running.key.1);
+            tick.past_pit_entry =
+                (track.as_ref()).is_some_and(|track| track.in_pit_lane || track.past_pit_entry());
+            tick.race.in_pit_lane = track.is_some_and(|track| track.in_pit_lane);
             tick.pilot_lang = race.lang.to_string();
             tick.auto_prepare_pit_stops = race.auto_prepare;
+            tick.style = race.style;
+            tick.mood = (running.deps.tool().mood(running.key.1))
+                .filter(|_| race.style == EngineerStyle::Spicy)
+                .map(|mood| mood.summary());
+            if (tick.rival_stop_chances.iter())
+                .any(|&chance| ProactiveThresholds::default().rival_stop_is_surprising(chance))
+            {
+                running.rival_stop_s = Some(tick.race.now_s);
+            }
             running.handle.push_state(tick);
         }
         std::iter::from_fn(|| running.events.try_recv().ok()).collect()
@@ -278,6 +293,11 @@ impl RaceAnalyst {
     /// Whether the worker is currently running
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// When the worker last had a rival's stop to look into, in the race's session time
+    pub fn last_rival_stop_s(&self) -> Option<f64> {
+        self.running.as_ref()?.rival_stop_s
     }
 
     /// Whether the worker runs and may still wake, drawing on the lease: once Bono Cloud refused
@@ -377,6 +397,7 @@ impl Running {
             released,
             ticked: None,
             stops_told: BTreeSet::new(),
+            rival_stop_s: None,
         }
     }
 }
@@ -482,8 +503,11 @@ fn next_tick(
         epoch,
         // The caller's to set, from the track now, the pilot's language and the setting
         time_to_pit_entry_s: None,
+        past_pit_entry: false,
         pilot_lang: String::new(),
         auto_prepare_pit_stops: false,
+        style: EngineerStyle::default(),
+        mood: None,
     })
 }
 
@@ -719,6 +743,7 @@ mod tests {
         progress: &'a Progress,
     ) -> Race<'a> {
         Race {
+            style: EngineerStyle::default(),
             enabled,
             account: Some(account),
             tool: Some(tool),
@@ -821,6 +846,7 @@ mod tests {
             lap: 2,
             session_time_s: 1.0,
             text: "front left feels dead".into(),
+            answered: None,
         });
         assert!(analyst.remark_sender().is_none());
         assert_eq!(
@@ -880,6 +906,7 @@ mod tests {
             braking: false,
             stopped: false,
             in_pit_lane: false,
+            in_quali_hot_lap: false,
             under_fcy: false,
             pit_stops: 0,
             wetness_step: 0,
@@ -910,7 +937,9 @@ mod tests {
             },
         ] {
             assert_eq!(time_to_pit_entry_s(Some(&past), 7, Some(100.0)), None);
+            assert!(past.in_pit_lane || past.past_pit_entry());
         }
+        assert!(!track.past_pit_entry());
         // Unknown: no track now, another session's, no pit entry, track length or lap time
         let no_entry = TrackNow {
             pit_entry_m: None,
@@ -920,6 +949,7 @@ mod tests {
             track_length_m: 0.0,
             ..track.clone()
         };
+        assert!(!no_entry.past_pit_entry());
         assert_eq!(time_to_pit_entry_s(None, 7, Some(100.0)), None);
         assert_eq!(time_to_pit_entry_s(Some(&track), 8, Some(100.0)), None);
         assert_eq!(time_to_pit_entry_s(Some(&no_entry), 7, Some(100.0)), None);

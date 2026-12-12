@@ -7,6 +7,7 @@
 use crate::{
     engineer::{
         analyst::brief::BriefStore,
+        commentary::mood::MoodNow,
         pit,
         scheduler::TrackNow,
         strategy::{
@@ -191,6 +192,8 @@ struct Shared {
     /// The race analyst's brief, while its worker runs on this recording: `quick`'s `BRIEF_NOW`.
     /// Locked only to copy or swap it.
     brief: Mutex<Option<BriefStore>>,
+    /// The engineer's mood, while he has one: `quick`'s `MOOD`. Locked only to copy or swap it.
+    mood: Mutex<Option<MoodNow>>,
     /// Whether the data thread follows the weather: LMU's only, as the model is LMU's
     follows_weather: bool,
     /// Where the weather model learns from the recording's finished sessions, and the numbers it
@@ -254,6 +257,7 @@ impl Engineer {
             weather: Mutex::new(None),
             track_now: Mutex::new(None),
             brief: Mutex::new(None),
+            mood: Mutex::new(None),
             follows_weather,
             learning,
             strategy,
@@ -280,6 +284,17 @@ impl Engineer {
     /// player's car has a row
     pub fn track_now(&self) -> Option<TrackNow> {
         lock(&self.inner.shared.track_now).clone()
+    }
+
+    /// Has `quick` tell the engineer's mood; none: he has none
+    pub fn set_mood(&self, mood: Option<MoodNow>) {
+        let replaced = std::mem::replace(&mut *lock(&self.inner.shared.mood), mood);
+        drop(replaced);
+    }
+
+    /// The engineer's mood in `epoch`, if he has one
+    pub fn mood(&self, epoch: i64) -> Option<MoodNow> {
+        (lock(&self.inner.shared.mood).clone()).filter(|mood| mood.epoch == epoch)
     }
 
     /// Has `quick` read the race analyst's brief from `store`, while its worker runs on this
@@ -393,8 +408,8 @@ impl Engineer {
                     "enum": [
                         "telemetry", "telemetry_wheel", "car_state", "scoring",
                         "stints", "strategy_now", "weather_now", "forecast_now",
-                        "sessions_now", "rules_now", "earlier_laps", "sectors_now",
-                        "lap_sector_stats"
+                        "sessions_now", "rules_now", "earlier_laps", "earlier_lap_wheel_stats",
+                        "sectors_now", "lap_sector_stats"
                     ],
                     "description": "schema: return one raw or derived table section (omit for all raw tables)."
                 }
@@ -709,6 +724,7 @@ pub enum SchemaTable {
     SessionsNow,
     RulesNow,
     EarlierLaps,
+    EarlierLapWheelStats,
     SectorsNow,
     LapSectorStats,
 }
@@ -727,6 +743,7 @@ impl SchemaTable {
             Self::SessionsNow => "sessions_now",
             Self::RulesNow => "rules_now",
             Self::EarlierLaps => "earlier_laps",
+            Self::EarlierLapWheelStats => "earlier_lap_wheel_stats",
             Self::SectorsNow => "sectors_now",
             Self::LapSectorStats => "lap_sector_stats",
         }
@@ -831,6 +848,7 @@ macro_rules! say {
 mod derived;
 mod plan;
 mod progress;
+mod pulse;
 pub use derived::{AnalystRace, BriefRow, LeaveLevel, ToFinish};
 pub(crate) use derived::{call_text, custom_plan_text};
 #[cfg(test)]
@@ -954,7 +972,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // --------------------------------------------------------------------------- formatting
 
-fn fmt_lap(sec: Option<f64>) -> String {
+pub(super) fn fmt_lap(sec: Option<f64>) -> String {
     let Some(sec) = sec else {
         return "-".into();
     };
@@ -1568,6 +1586,21 @@ impl Scoring {
         let mut classes = self.cars.values().filter_map(|r| r.text("vehicle_class"));
         let first = classes.next();
         classes.any(|class| Some(class) != first)
+    }
+
+    /// The other car one class place ahead (`offset = -1`) or behind (`offset = 1`) `vehicle`.
+    /// When a departed car still carries an old `class_position`, the newer row claiming that place
+    /// wins.
+    fn class_neighbor(&self, vehicle: i64, offset: isize) -> Option<i64> {
+        let me = self.cars.get(&vehicle)?;
+        let cp = self.class_position(me)?;
+        let target = cp.checked_add_signed(offset).filter(|p| *p > 0)?;
+        let class = me.s("vehicle_class");
+        self.cars
+            .values()
+            .filter(|c| c.s("vehicle_class") == class && self.class_position(c) == Some(target))
+            .max_by_key(|c| c.i("id"))
+            .and_then(|c| c.i("vehicle_id"))
     }
 
     /// "vehicle N" (the `vehicle_id`, never the car number) with the car number, and the driver
@@ -2999,6 +3032,8 @@ struct WheelHeat {
     peak: Option<f64>,
     /// Surface strips: inner, middle, outer
     strips: [Option<f64>; 3],
+    /// Only where it's live (see the header's `tire_reading_time`)
+    carcass: Option<f64>,
     optimal: Option<f64>,
     pressure: Option<f64>,
     brake: Option<f64>,
@@ -3020,6 +3055,9 @@ fn inner_middle_outer(wheel: usize, [l, c, r]: [Option<f64>; 3]) -> [Option<f64>
     if wheel % 2 == 0 { [r, c, l] } else { [l, c, r] }
 }
 
+/// A temperature at or below this isn't one: LMU gives 0 K where it has none
+const NO_TEMPERATURE_C: f64 = -100.0;
+
 const SURFACE_MEAN: &str = "(w.tire_surface_temperature_left + w.tire_surface_temperature_center \
      + w.tire_surface_temperature_right) / 3.0";
 
@@ -3038,6 +3076,9 @@ fn lap_heat(
                     AVG(w.tire_surface_temperature_left) AS l, \
                     AVG(w.tire_surface_temperature_center) AS c, \
                     AVG(w.tire_surface_temperature_right) AS r, \
+                    AVG(CASE WHEN w.tire_reading_time IS NULL \
+                        AND w.tire_carcass_temperature > {NO_TEMPERATURE_C} \
+                        THEN NULLIF(w.tire_carcass_temperature, 0) END) AS carcass, \
                     AVG(w.tire_optimal_temperature) AS optimal, AVG(w.tire_pressure) AS pressure, \
                     AVG(w.brake_temperature) AS brake, MAX(w.brake_temperature) AS brake_peak \
              FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
@@ -3055,6 +3096,7 @@ fn lap_heat(
             surface: r.f("surface"),
             peak: r.f("peak"),
             strips: inner_middle_outer(wheel, [r.f("l"), r.f("c"), r.f("r")]),
+            carcass: r.f("carcass"),
             optimal: r.f("optimal"),
             pressure: r.f("pressure"),
             brake: r.f("brake"),
@@ -3114,6 +3156,20 @@ fn on_track_gaps(ctx: &Ctx, sc: &Scoring, (ahead, behind): (bool, bool)) -> Opti
     (!sides.is_empty()).then(|| format!(" | on track {}", sides.join(" ")))
 }
 
+/// Where the player is parked off track, if it is: in the garage, or in the pit lane once the
+/// session is over (cars stay where they stopped). Then the sim's gaps are frozen at the last
+/// racing values, or reversed, and the cars around are other parked cars: neither is traffic.
+fn parked_at(ctx: &Ctx, sc: &Scoring) -> Option<&'static str> {
+    let over = sc.session.as_ref().and_then(|s| s.text("phase")) == Some("over");
+    if sc.player.as_ref().is_some_and(|me| me.b("in_garage")) {
+        Some("in the garage")
+    } else if over && ctx.player.b("in_pit_lane") {
+        Some("in the pit lane, session over")
+    } else {
+        None
+    }
+}
+
 /// Everything urgent from the latest logger frame only: a handful of indexed lookups. Returns the
 /// situation as it read it, for the answer's prompt.
 fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
@@ -3121,20 +3177,64 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     let now = p.f("session_time");
     let frame = ctx.frame()?;
     let sc = ctx.scoring()?;
+    // As the data thread last published it, about once a second: nothing here waits for its
+    // tables. Copied, so its lock is only held for that.
+    let progress = lock(&ctx.shared.progress)
+        .clone()
+        .filter(|progress| progress.epoch == ctx.epoch.id);
+    let progress = progress.as_ref();
+
     let (ids, place, exact) = positions(ctx, &frame)?;
     let pos = place.get(&ctx.vehicle).copied();
-    let ahead = pos.and_then(|p| at_place(&ids, &place, p.checked_sub(1)?));
-    let behind = pos.and_then(|p| at_place(&ids, &place, p + 1));
+    let overall_ahead = pos.and_then(|p| at_place(&ids, &place, p.checked_sub(1)?));
+    let overall_behind = pos.and_then(|p| at_place(&ids, &place, p + 1));
+    // In multiclass, pair the gap lines with class rivals rather than overall neighbors
+    let multiclass = exact && sc.multiclass();
+    let ahead = match multiclass {
+        true => sc.class_neighbor(ctx.vehicle, -1),
+        false => overall_ahead,
+    };
+    let behind = match multiclass {
+        true => sc.class_neighbor(ctx.vehicle, 1),
+        false => overall_behind,
+    };
+    let pulse = progress.and_then(|pr| pr.pulse.as_ref());
+    let gap_for = |target: Option<i64>,
+                   overall: Option<i64>,
+                   tel_col: &str,
+                   rival: Option<&crate::engineer::commentary::pulse::Rival>| {
+        if !multiclass {
+            return p.f(tel_col);
+        }
+        let target = target?;
+        // Live class gap from the data thread when it names the same rival
+        if let Some(gap) = rival.filter(|r| r.vehicle == target).and_then(|r| r.gap_s) {
+            return Some(gap);
+        }
+        // When the class rival is also the overall neighbor, telemetry's gap_to_place_* matches it
+        (Some(target) == overall)
+            .then(|| p.f(tel_col).map(f64::abs))
+            .flatten()
+    };
+    let parked = parked_at(ctx, sc);
+    let gap_ahead = gap_for(
+        ahead,
+        overall_ahead,
+        "gap_to_place_ahead",
+        pulse.and_then(|ps| ps.rival_ahead.as_ref()),
+    )
+    .filter(|_| parked.is_none());
+    let gap_behind = gap_for(
+        behind,
+        overall_behind,
+        "gap_to_place_behind",
+        pulse.and_then(|ps| ps.rival_behind.as_ref()),
+    )
+    .filter(|_| parked.is_none());
     // A side with no gap to a place (outside races, before a place, first or last): the car that
     // way on track, if the sim gives the gap
-    let on_track = on_track_gaps(
-        ctx,
-        sc,
-        (
-            p.f("gap_to_place_ahead").is_none(),
-            p.f("gap_to_place_behind").is_none(),
-        ),
-    );
+    let on_track = on_track_gaps(ctx, sc, (gap_ahead.is_none(), gap_behind.is_none()))
+        .filter(|_| parked.is_none());
 
     say!(
         out,
@@ -3150,9 +3250,9 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         place_text(sc, ctx.vehicle, &place, exact),
         // The field: the standings' cars, when an estimate can only order those with telemetry
         ids.len().max(sc.cars.len()),
-        fmt(p.f("gap_to_place_ahead"), 1, ""),
+        fmt(gap_ahead, 1, ""),
         ahead.map_or("nobody".into(), |v| sc.label(v)),
-        fmt(p.f("gap_to_place_behind"), 1, ""),
+        fmt(gap_behind, 1, ""),
         behind.map_or("nobody".into(), |v| sc.label(v)),
         on_track.unwrap_or_default(),
         data_age(&ctx.shared.path)
@@ -3160,12 +3260,6 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     if let Some(line) = sc.session_line(now, &frame) {
         say!(out, "SESSION {line}");
     }
-    // As the data thread last published it, about once a second: nothing here waits for its
-    // tables. Copied, so its lock is only held for that.
-    let progress = lock(&ctx.shared.progress)
-        .clone()
-        .filter(|progress| progress.epoch == ctx.epoch.id);
-    let progress = progress.as_ref();
     if let Some(line) = laps_line(ctx, sc, progress) {
         say!(out, "LAPS {line}");
     }
@@ -3219,8 +3313,10 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     say!(out, "SETUP {}", setup_line(ctx.conn, player)?);
 
     let (mut left, mut right, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    // Not the cars parked in the garage: they're beside the pit straight, not on the road
+    let in_garage = |vehicle| sc.cars.get(vehicle).is_some_and(|st| st.b("in_garage"));
     for (vehicle, r) in &frame {
-        if *vehicle == ctx.vehicle {
+        if *vehicle == ctx.vehicle || in_garage(vehicle) {
             continue;
         }
         let Some((forward, across)) = rel(p, r) else {
@@ -3263,7 +3359,12 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         true => "clear".into(),
         false => side.join(", "),
     };
-    if p.f("position_x").is_none() || p.f("position_z").is_none() {
+    if let Some(place) = parked {
+        say!(
+            out,
+            "TRAFFIC not on track ({place}): the cars around you aren't traffic"
+        );
+    } else if p.f("position_x").is_none() || p.f("position_z").is_none() {
         // No world position to place the cars around ours: the sim's own count alongside, and
         // its gaps on track either way
         let alongside = |cars: Option<i64>| match cars {
@@ -3304,9 +3405,12 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         Some(ve) if ve <= 1.0 => pct(Some(ve)),
         Some(ve) => format!("{ve:.2}"),
     };
+    let last_burn = just_finished_lap(ctx, progress).map_or(String::new(), |lap| {
+        format!(" | {}", last_lap_burn(&lap))
+    });
     say!(
         out,
-        "ENERGY VE {ve} | fuel {} | battery {}",
+        "ENERGY VE {ve} | fuel {} | battery {}{last_burn}",
         fmt(p.f("fuel"), 1, " L"),
         pct(p.f("battery_charge"))
     );
@@ -3323,14 +3427,14 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         .values()
         .find_map(|r| r.f("tire_optimal_temperature").filter(|o| *o != 0.0))
         .map(|o| if o > 200.0 { o - 273.15 } else { o });
+    let surface = |w: usize| {
+        wheels
+            .get(&w)?
+            .f("tire_surface_temperature_center")
+            .filter(|t| *t > NO_TEMPERATURE_C)
+    };
     let temps = (0..4)
-        .filter_map(|w| {
-            Some(format!(
-                "{} {}",
-                WHEELS[w],
-                fmt(wheels.get(&w)?.f("tire_surface_temperature_center"), 0, "")
-            ))
-        })
+        .filter_map(|w| Some(format!("{} {}", WHEELS[w], fmt(surface(w), 0, ""))))
         .collect::<Vec<_>>()
         .join(" ");
     let pressures = |column| {
@@ -3339,10 +3443,11 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             .collect::<Vec<_>>()
             .join("/")
     };
-    let live = wheels
-        .values()
-        .any(|r| r.f("tire_surface_temperature_center").is_some());
-    let reported = live || wheels.values().any(|r| r.f("tire_pressure").is_some());
+    let live = (0..4).any(|w| surface(w).is_some());
+    let reported = live
+        || wheels
+            .values()
+            .any(|r| r.f("tire_pressure").is_some_and(|p| p > 0.0));
     // Without live surface temperatures, the carcass and tread a simulator updates only now and
     // then (see the header's tire_reading_time) are what there is: aged by the newest wheel's,
     // which every wheel's is at least as old as
@@ -3391,6 +3496,17 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         };
         let tread = per_tyre(|w| w.life_left_pct, 1).map(|t| format!(" | tread left {t}"));
         let wear = per_tyre(|w| w.per_lap_pct, 2).map(|t| format!(" | wear/lap {t}"));
+        // What the tyres hold once the straights have cooled their surfaces (LMU)
+        let carcass = |w: usize| {
+            let r = wheels.get(&w).filter(|r| r.f("tire_reading_time").is_none())?;
+            (r.f("tire_carcass_temperature")).filter(|c| *c > NO_TEMPERATURE_C && *c != 0.0)
+        };
+        let carcass = (0..4).any(|w| carcass(w).is_some()).then(|| {
+            let tyres = (0..4)
+                .map(|w| format!("{} {}", WHEELS[w], fmt(carcass(w), 0, "")))
+                .collect::<Vec<_>>();
+            format!(" | carcass C {}", tyres.join(" "))
+        });
         // Each brake's own optimum, where the sim gives it (RaceRoom)
         let brakes = wheels
             .values()
@@ -3411,10 +3527,11 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             });
         say!(
             out,
-            "TYRES centre temp C: {temps}{} | pressure kPa FL/FR/RL/RR {}{}{}{}",
+            "TYRES centre temp C: {temps}{}{} | pressure kPa FL/FR/RL/RR {}{}{}{}",
             optimal
                 .map(|o| format!(" (optimal {o:.0})"))
                 .unwrap_or_default(),
+            carcass.unwrap_or_default(),
             pressures("tire_pressure"),
             tread.unwrap_or_default(),
             wear.unwrap_or_default(),
@@ -3507,6 +3624,10 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             info.join("; ")
         }
     );
+    let mood = lock(&ctx.shared.mood).clone();
+    if let Some(mood) = mood.filter(|mood| Some(mood.epoch) == ctx.epoch.id) {
+        say!(out, "{}", mood.format_quick_line());
+    }
     let session = |column| {
         let text = sc.session.as_ref().and_then(|s| s.text(column));
         text.unwrap_or("unknown").to_owned()
@@ -3671,6 +3792,34 @@ impl SituationHeader {
     }
 }
 
+/// The data thread's last complete lap of the player's car, when it's the lap before this one
+fn just_finished_lap(ctx: &Ctx, progress: Option<&Progress>) -> Option<LastLap> {
+    progress
+        .and_then(|p| p.last_lap)
+        .filter(|lap| lap.vehicle == ctx.vehicle && Some(lap.lap + 1) == ctx.player.i("lap"))
+}
+
+/// What the lap just finished used, for `ENERGY`. Only a clean green lap's burn is given: a stop,
+/// a refuel or a full course yellow changes it, and some sims don't measure it.
+fn last_lap_burn(lap: &LastLap) -> String {
+    let used = [
+        lap.fuel_used_l
+            .filter(|l| *l > 0.0)
+            .map(|l| format!("{l:.2} L")),
+        lap.energy_used_pct
+            .filter(|e| *e > 0.0)
+            .map(|e| format!("{e:.1}% VE")),
+    ];
+    let used = used.into_iter().flatten().collect::<Vec<_>>();
+    match lap.green && !used.is_empty() {
+        true => format!("last lap (L{}, green) used {}", lap.lap, used.join(", ")),
+        false => format!(
+            "last lap (L{}) no clean burn: stop, refuel, yellow or not measured",
+            lap.lap
+        ),
+    }
+}
+
 /// The player's last and best laps, and their class leader's: the overall leader's too, when
 /// that's another class's. None without the player's standings.
 fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<String> {
@@ -3679,9 +3828,7 @@ fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<Str
     let lap_time = |r: &Row, column| r.f(column).filter(|t| *t > 0.0);
     // The data thread's lap before this one, its time and verdict together. Else the
     // standings', with no verdict: their last lap time can still be the lap before's for a while
-    let (last, validity) = match progress.and_then(|p| p.last_lap).filter(|lap| {
-        lap.vehicle == ctx.vehicle && Some(lap.lap + 1) == ctx.player.i("lap")
-    }) {
+    let (last, validity) = match just_finished_lap(ctx, progress) {
         Some(lap) => (
             lap.time_s.filter(|t| *t > 0.0),
             match lap.invalid {
@@ -3801,7 +3948,7 @@ fn weather_now_line(weather: &WeatherNow, now: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sqlite::Database;
+    use crate::{engineer::commentary::mood::MoodState, sqlite::Database};
     use bono_sim::{
         recorder::{DATABASE, Recorder},
         sys::{bono_session_info, bono_standing, bono_telemetry},
@@ -5786,6 +5933,106 @@ SETUP "), "{out}");
         assert!(!out.contains("centre temp"), "{out}");
     }
 
+    /// A live carcass temperature is told next to the surfaces; LMU's 0 K in the garage isn't one
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_tells_live_carcass_temperatures() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        for (carcass, told) in [
+            (
+                "CASE WHEN wheel = 1 THEN -273.15 ELSE 100 + wheel END",
+                "(optimal 85) | carcass C FL 100 FR - RL 102 RR 103 | pressure kPa",
+            ),
+            ("-273.15", "(optimal 85) | pressure kPa"),
+        ] {
+            let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE telemetry_wheel SET tire_carcass_temperature = {carcass};"
+            ))
+            .unwrap();
+            drop(conn);
+            let engineer = reopen(&dir);
+            let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+            assert!(line_starting(&out, "TYRES ").contains(told), "{out}");
+        }
+    }
+
+    /// In multiclass, `QUICK` names the class neighbors (not a slower class in between), and LMU's
+    /// -273.15 C / 0 kPa garage values don't print as `-273`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_uses_class_neighbors_in_multiclass_and_filters_zero_kelvin_surface() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        // Player (vehicle 1, LMP2, P3 overall, P2 in class) behind a GTE (vehicle 3, P2 overall)
+        // and behind class rival (vehicle 2, LMP2, P1 overall, P1 in class)
+        conn.execute_batch(
+            "UPDATE standings SET vehicle_class = 'LMP2', position = 1, class_position = 1,
+                 time_behind_leader = 0.0, laps_behind_leader = 0 WHERE vehicle_id = 2;
+             UPDATE standings SET vehicle_class = 'LMP2', position = 3, class_position = 2,
+                 time_behind_leader = 2.4, laps_behind_leader = 0 WHERE vehicle_id = 1;
+             INSERT INTO standings (epoch, session_time, vehicle_id, is_player, driver,
+                 vehicle_class, position, class_position, laps_completed, time_behind_leader,
+                 laps_behind_leader)
+                 SELECT epoch, session_time, 3, 0, 'Slow GTE', 'GTE', 2, 1, laps_completed, 1.2, 0
+                 FROM standings WHERE vehicle_id = 1 ORDER BY id DESC LIMIT 1;
+             UPDATE telemetry_wheel SET tire_surface_temperature_center = -273.15,
+                 tire_carcass_temperature = -273.15, tire_pressure = 0.0;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        // Without a synced race gap, QUICK refuses to fabricate a gap from raw standings when a
+        // different-class car sits between the player and their class rival
+        let out_unsynced = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first_unsynced = line_starting(&out_unsynced, "QUICK ");
+        assert!(
+            first_unsynced.contains("gap ahead -s (driver=\"Lena Fischer\" (class=\"LMP2\""),
+            "{first_unsynced}"
+        );
+        // Syncing publishes the guarded race gap from the data thread
+        engineer.sync().await.unwrap();
+        engineer.publish_progress().await.unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = line_starting(&out, "QUICK ");
+        assert!(
+            first.contains("gap ahead 2.4s (driver=\"Lena Fischer\" (class=\"LMP2\"")
+                || first.contains("gap ahead ") && first.contains("driver=\"Lena Fischer\" (class=\"LMP2\""),
+            "{first}"
+        );
+        assert!(!first.contains("gap ahead -s"), "{first}");
+        assert!(!first.contains("Slow GTE"), "{first}");
+        assert!(first.contains("behind -s (nobody)"), "{first}");
+        let tyres = line_starting(&out, "TYRES ");
+        assert!(!tyres.contains("-273"), "{tyres}");
+        assert!(
+            tyres.contains("temperatures and pressures not reported"),
+            "{tyres}"
+        );
+
+        // A departed car holding a stale class_position at a better overall position must lose to
+        // the newer standings row claiming that class place
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO standings (epoch, session_time, vehicle_id, is_player, driver,
+                 vehicle_class, position, class_position, laps_completed, time_behind_leader,
+                 laps_behind_leader)
+                 SELECT epoch, session_time, 4, 0, 'New Leader', 'LMP2', 2, 1, laps_completed, 1.8, 0
+                 FROM standings WHERE vehicle_id = 1 ORDER BY id DESC LIMIT 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = line_starting(&out, "QUICK ");
+        assert!(
+            first.contains("driver=\"New Leader\" (class=\"LMP2\""),
+            "{first}"
+        );
+        assert!(!first.contains("Lena Fischer"), "{first}");
+    }
+
     /// The snapshot's line starting with `prefix`
     fn line_starting<'a>(out: &'a str, prefix: &str) -> &'a str {
         out.lines()
@@ -5899,6 +6146,61 @@ SETUP "), "{out}");
             line_starting(&out, "LAPS ").starts_with("LAPS last 1:40.000 | best 1:40.000 |"),
             "{out}"
         );
+    }
+
+    /// `ENERGY` gives what the lap just finished used, so a per-lap check of it can be answered
+    /// from the snapshot; only a clean green lap's burn is given, and never an older lap's
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_gives_the_last_laps_burn_only_when_it_was_clean() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let energy = async |change: &dyn Fn(&mut LastLap)| {
+            {
+                let mut progress = lock(&engineer.inner.shared.progress);
+                change(progress.as_mut().unwrap().last_lap.as_mut().unwrap());
+            }
+            let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+            line_starting(&out, "ENERGY ").to_owned()
+        };
+
+        // Straight from the recording: the fixture's car burns 2 L and 5% of its energy a lap
+        let line = energy(&|lap| assert_eq!((lap.lap, lap.green), (3, true))).await;
+        assert!(
+            line.ends_with("| last lap (L3, green) used 2.00 L, 5.0% VE"),
+            "{line}"
+        );
+
+        // Non-hybrid cars report 0% VE on every row (energy_used_pct = Some(0.0)): leave VE out
+        let line = energy(&|lap| {
+            lap.fuel_used_l = Some(2.41);
+            lap.energy_used_pct = Some(0.0);
+        })
+        .await;
+        assert!(line.ends_with("| last lap (L3, green) used 2.41 L"), "{line}");
+
+        // A stop, a refuel or a full course yellow, or no measurement: no figure to compare
+        let no_burn = "| last lap (L3) no clean burn: stop, refuel, yellow or not measured";
+        let line = energy(&|lap| lap.green = false).await;
+        assert!(line.ends_with(no_burn), "{line}");
+        assert!(!line.contains("2.41"), "{line}");
+        let line = energy(&|lap| {
+            lap.green = true;
+            lap.fuel_used_l = Some(0.0);
+            lap.energy_used_pct = Some(0.0);
+        })
+        .await;
+        assert!(line.ends_with(no_burn), "{line}");
+        let line = energy(&|lap| {
+            lap.green = true;
+            lap.fuel_used_l = None;
+            lap.energy_used_pct = None;
+        })
+        .await;
+        assert!(line.ends_with(no_burn), "{line}");
+
+        // Not yet the lap just finished
+        let line = energy(&|lap| lap.lap = 2).await;
+        assert!(!line.contains("last lap"), "{line}");
     }
 
     /// In races, a leader's gap is the data thread's, given only when it's known: never one
@@ -6103,6 +6405,32 @@ SETUP "), "{out}");
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmd_quick_includes_mood_line_when_set_and_omits_when_cleared() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let epoch = engineer.progress().unwrap().epoch.unwrap();
+        let mood = |epoch| {
+            let mut mood = MoodState::default();
+            mood.reset(epoch);
+            mood.apply_delta(2.0, Some("personal best L14".into()));
+            Some(mood.snapshot())
+        };
+        assert!(!engineer.quick().await.unwrap().contains("MOOD"));
+        engineer.set_mood(mood(epoch));
+        let out = engineer.quick().await.unwrap();
+        let line = line_starting(&out, "MOOD ");
+        assert_eq!(line, "MOOD happy (+2): personal best L14");
+        assert!(engineer.mood(epoch).is_some());
+        // Another session's says nothing about this one
+        engineer.set_mood(mood(epoch + 1));
+        assert!(!engineer.quick().await.unwrap().contains("MOOD"));
+        assert_eq!(engineer.mood(epoch), None);
+        engineer.set_mood(mood(epoch));
+        engineer.set_mood(None);
+        assert!(!engineer.quick().await.unwrap().contains("MOOD"));
+    }
+
     /// The strategy search's outlook replaces `STRATEGY` once it's the player's, and the race
     /// analyst's live brief comes as `BRIEF_NOW`: fresh, stale once its worker found a tag fired,
     /// absent once cleared or detached, on one line whatever its text holds.
@@ -6299,6 +6627,107 @@ SETUP "), "{out}");
         );
         assert!(out.contains("SESSION race | green"), "{out}");
         assert!(out.contains("ALERTS (act now) none"), "{out}");
+    }
+
+    /// The sim's gaps, as `quick` first reads them in `race()`, and then with the player parked
+    /// the way LMU records it after the session is over: the place gaps frozen (ahead positive,
+    /// behind negative), and the other car in the next stall.
+    const PARKED_GAPS: &str = "UPDATE telemetry SET gap_to_place_ahead = 150.97,
+        gap_to_place_behind = -48.34, gap_to_car_ahead = -4.2, gap_to_car_behind = 4.2,
+        car_ahead_id = 2, car_behind_id = 2 WHERE vehicle_id = 1";
+
+    /// A car in the garage isn't racing: the sim's gaps and the cars in the next stalls aren't
+    /// traffic to tell it about.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_has_no_gaps_or_traffic_in_the_garage() {
+        let (dir, engineer) = race();
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(PARKED_GAPS).unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("gap ahead 151.0s"), "{out}");
+        assert!(first.contains("behind -48.3s"), "{out}");
+        assert!(out.contains("ALONGSIDE"), "{out}");
+
+        conn.execute_batch("UPDATE standings SET in_pits = 1, in_garage = 1 WHERE vehicle_id = 1")
+            .unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("gap ahead -s ("), "{out}");
+        assert!(first.contains("behind -s ("), "{out}");
+        assert!(!first.contains("151.0") && !first.contains("48.3"), "{out}");
+        assert!(!first.contains("on track"), "{out}");
+        assert!(
+            out.contains("TRAFFIC not on track (in the garage)"),
+            "{out}"
+        );
+        assert!(!out.contains("ALONGSIDE") && !out.contains(" m;"), "{out}");
+    }
+
+    /// Cars stay where they stopped once the session is over: in the pit lane then, the player is
+    /// parked. Mid-session the pit lane is a place on the track, and a car out on track after the
+    /// flag still has the traffic around it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_has_no_gaps_or_traffic_parked_in_the_pit_lane_after_the_session() {
+        let (dir, engineer) = race();
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(PARKED_GAPS).unwrap();
+        let quick = || run(&engineer, serde_json::json!({"command": "quick"}));
+
+        // In the pit lane, with the session still green: racing
+        conn.execute_batch("UPDATE telemetry SET in_pit_lane = 1 WHERE vehicle_id = 1")
+            .unwrap();
+        let out = quick().await;
+        assert!(
+            out.lines().next().unwrap().contains("gap ahead 151.0s"),
+            "{out}"
+        );
+        assert!(out.contains("ALONGSIDE"), "{out}");
+
+        // Over, but out on track
+        conn.execute_batch(
+            "UPDATE telemetry SET in_pit_lane = 0 WHERE vehicle_id = 1;
+             UPDATE session SET phase = 'over'",
+        )
+        .unwrap();
+        let out = quick().await;
+        assert!(
+            out.lines().next().unwrap().contains("gap ahead 151.0s"),
+            "{out}"
+        );
+        assert!(out.contains("ALONGSIDE"), "{out}");
+
+        // Over and in the pit lane
+        conn.execute_batch("UPDATE telemetry SET in_pit_lane = 1 WHERE vehicle_id = 1")
+            .unwrap();
+        let out = quick().await;
+        let first = out.lines().next().unwrap();
+        assert!(first.contains("gap ahead -s ("), "{out}");
+        assert!(first.contains("behind -s ("), "{out}");
+        assert!(!first.contains("on track"), "{out}");
+        assert!(
+            out.contains("TRAFFIC not on track (in the pit lane, session over)"),
+            "{out}"
+        );
+        assert!(!out.contains("ALONGSIDE"), "{out}");
+    }
+
+    /// A car parked in a stall beside the pit straight isn't alongside a car out on track.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_ignores_cars_in_the_garage_in_the_traffic() {
+        let (dir, engineer) = race();
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(out.contains("right: driver=\"Lena Fischer\""), "{out}");
+
+        conn.execute_batch("UPDATE standings SET in_pits = 1, in_garage = 1 WHERE vehicle_id = 2")
+            .unwrap();
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            out.contains("TRAFFIC left: clear | right: clear | nobody within 60 m"),
+            "{out}"
+        );
+        assert!(out.lines().next().unwrap().contains("gap ahead"), "{out}");
     }
 
     /// A `vehicle_id` is never named like a car number: "car 21" sent the model to car #21.
@@ -6587,6 +7016,7 @@ SETUP "), "{out}");
                 "sessions_now",
                 "rules_now",
                 "earlier_laps",
+                "earlier_lap_wheel_stats",
                 "sectors_now",
                 "lap_sector_stats"
             ])
@@ -6683,6 +7113,7 @@ SETUP "), "{out}");
             "sessions_now",
             "rules_now",
             "earlier_laps",
+            "earlier_lap_wheel_stats",
             "sectors_now",
             "lap_sector_stats",
         ];
@@ -6721,6 +7152,7 @@ SETUP "), "{out}");
             ("sessions_now", DERIVED_SCHEMA),
             ("rules_now", DERIVED_SCHEMA),
             ("earlier_laps", DERIVED_SCHEMA),
+            ("earlier_lap_wheel_stats", DERIVED_SCHEMA),
             ("sectors_now", DERIVED_SCHEMA),
             ("lap_sector_stats", DERIVED_SCHEMA),
         ] {
@@ -7689,7 +8121,7 @@ Not taken: {fields}"),
                                 "strategy_now_present": situation.strategy_now_present,
                                 "active_alerts": situation.active_alerts,
                             },
-                            "prompts": build_prompts(sim, has_pit, false),
+                            "prompts": build_prompts(sim, has_pit, false, Default::default()),
                             "tools": build_tools(has_pit, false),
                         })
                     }

@@ -35,8 +35,6 @@ const MAX_LAPS_AHEAD: usize = 1000;
 const FUEL_MARGIN_LAPS: f64 = 0.05;
 /// Slack (laps) on the fuel a load lasts, so a fill for `n` laps lasts `n` whatever the rounding
 const FUEL_ROUNDING_LAPS: f64 = 1e-9;
-/// The fast skip: fuel or energy for this many laps beyond the flag is far from the limit
-const SKIP_FUEL_MARGIN_LAPS: f64 = 2.0;
 /// The stop model reads `ln` of at least this many laps of fuel
 const MIN_LOG_FUEL_LAPS: f64 = 0.1;
 /// Laps of fuel when the burn is 0 or not a number: as good as endless
@@ -567,7 +565,7 @@ pub struct RivalDecision {
 /// A class rival's chance of stopping at the end of this lap, by score-and-react (2.2.3). Hard
 /// limits first: no stop at the flag; a stop requested at the root, a lap's fuel left, or a flat
 /// or detached wheel forces one; a closed pit window keeps it out; a compound owed to the rules
-/// forces a stop before the final lap. Then the fast skip: far from the fuel limit, with fresh
+/// forces a stop before the final lap. Then the fast skip: with fuel to the flag, with fresh
 /// tyres of no compound worth a lane loss to the flag, nothing to cover, no heavy damage and no
 /// compound owed, it stays out. Otherwise
 /// `sigmoid(λ·Δ + φ·ln(laps of fuel) + κ·cover + δ·damage + b)`, with Δ as `StopOptions` sets it
@@ -676,8 +674,8 @@ fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> StopTerms 
     if !ctx.pit_window_open {
         return StopTerms::Out;
     }
-    let fuel_laps = car.fuel_laps();
-    if fuel_laps > options.laps as f64 + SKIP_FUEL_MARGIN_LAPS
+    // A tank running down is no reason to stop when it reaches the flag
+    if options.max_stay >= options.laps
         && !cover
         && !car.heavy_damage
         && !options.owes
@@ -690,7 +688,7 @@ fn stop_terms(options: &StopOptions, cover: bool, with_gain: bool) -> StopTerms 
             true => options.gain_s(options.best_now().0),
             false => 0.0,
         },
-        ln_fuel_laps: fuel_laps.max(MIN_LOG_FUEL_LAPS).ln(),
+        ln_fuel_laps: car.fuel_laps().max(MIN_LOG_FUEL_LAPS).ln(),
         cover,
         damage: car.heavy_damage,
     }
@@ -1492,6 +1490,8 @@ pub struct RivalSeed {
     pub fuel_now: f64,
     /// Held at [`MIN_BURN_SHARE`] of its estimate or more
     pub burn_per_lap: f64,
+    /// See [`RivalStartingState::on_start_fuel`]
+    pub on_start_fuel: bool,
     /// Whether its last stop changed tyres
     pub tyres_changed: bool,
     /// Laps on its set at the start of its lap in progress
@@ -1565,14 +1565,16 @@ impl RivalSeed {
             vehicle_id: rival.vehicle_id,
             fuel_now,
             burn_per_lap: non_neg(burn_per_lap.max(MIN_BURN_SHARE * burn.mean)),
+            on_start_fuel: rival.on_start_fuel,
             tyres_changed,
             tyre_age_laps: laps.max(0) as f64,
         }
     }
 
     /// Sets the car's hidden state at the end of the root lap: one lap's burn and one lap on the
-    /// set on from the start of it
-    fn apply(&self, car: &mut CarSimState) {
+    /// set on from the start of it. A driver fuels for the distance when the tank holds it, so a
+    /// car still on its start fuel then has enough for the `laps_left` to the flag
+    fn apply(&self, car: &mut CarSimState, laps_left: usize) {
         let tank = non_neg(car.tank);
         let now = if tank > 0.0 {
             self.fuel_now.min(tank)
@@ -1581,6 +1583,10 @@ impl RivalSeed {
         };
         car.burn_per_lap = self.burn_per_lap;
         car.fuel = now - self.burn_per_lap;
+        let race_fuel = fuel_for_laps(car.laps as usize + laps_left, self.burn_per_lap);
+        if self.on_start_fuel && race_fuel <= tank {
+            car.fuel = car.fuel.max(fuel_for_laps(laps_left, self.burn_per_lap));
+        }
         for tyre in &mut car.tyres {
             tyre.laps = self.tyre_age_laps + 1.0;
         }
@@ -1948,18 +1954,20 @@ impl<'a> Simulator<'a> {
             return outcome;
         };
         let mut state = root.clone();
+        self.cache.start(&self.env, seed);
+        // A lap more than the clock gives the leader: a timed race can run one longer
+        let laps_left = root.leader_laps_left(self.cache.step_s) + 1;
         for rival in &seed.rivals {
             if let Some(car) = state
                 .cars
                 .iter_mut()
                 .find(|car| !car.is_us && car.vehicle_id == rival.vehicle_id)
             {
-                rival.apply(car);
+                rival.apply(car, laps_left);
             }
         }
         let ahead = car_ahead_of_us(&state);
         outcome.our_crossings_s.push(state.cars[us].race_time_s);
-        self.cache.start(&self.env, seed);
         if self.rain_level_at(seed, state.cars[us].race_time_s) >= 2 {
             outcome.rain_reached_level2_by_lap = Some(0);
         }
@@ -2891,6 +2899,16 @@ pub(super) mod tests {
             }
         );
 
+        // Just enough fuel for the flag is enough: it stays out to the last lap
+        for laps in [1, 5, 20] {
+            let enough = CarSimState {
+                fuel: fuel_for_laps(laps, 2.5),
+                ..rival(medium())
+            };
+            let out = rival_stop_chance(&model, &enough, ctx(&cal, &dry_look, laps, 3), false);
+            assert_eq!(out.pit_chance, 0.0, "{laps} laps");
+        }
+
         // 3) Review Focus #3: at the checkered flag nobody stops, not even a car that must
         let flag = rival_stop_chance(&model, &requested, ctx(&cal, &dry_look, 0, 0), false);
         assert_eq!(flag.pit_chance, 0.0);
@@ -3403,6 +3421,9 @@ pub(super) mod tests {
             pit: false,
             refuelled: false,
             contact: false,
+            off_track: false,
+            flat: false,
+            held_up: false,
             front_compound: Some(medium()),
             rear_compound: Some(medium()),
             wetness_avg_pct: Some(0.0),
@@ -3424,6 +3445,33 @@ pub(super) mod tests {
             wheel_life_end_pct: [None; 4],
             wheel_force_n: [None; 4],
         }
+    }
+
+    #[test]
+    fn a_rival_on_its_start_fuel_reaches_the_flag_when_a_tank_covers_the_race() {
+        // 10 laps into a race at 2.5 L a lap on a 75 L tank, the seed drawing 20 L: 7 laps' worth
+        // after the lap in progress
+        let fuel_after = |on_start_fuel, laps_left| {
+            let mut car = rival(medium());
+            let seed = RivalSeed {
+                vehicle_id: 2,
+                fuel_now: 20.0,
+                burn_per_lap: 2.5,
+                on_start_fuel,
+                tyres_changed: true,
+                tyre_age_laps: 10.0,
+            };
+            seed.apply(&mut car, laps_left);
+            car.fuel
+        };
+        // 25 laps in all fit the tank: it fuelled for them
+        assert_eq!(fuel_after(true, 15), fuel_for_laps(15, 2.5));
+        // A draw with more than it needs keeps it
+        assert_eq!(fuel_after(true, 3), 17.5);
+        // 40 laps don't fit, so it stops anyway; nor does a car that has stopped say what it
+        // started with
+        assert_eq!(fuel_after(true, 30), 17.5);
+        assert_eq!(fuel_after(false, 15), 17.5);
     }
 
     #[test]

@@ -4,10 +4,15 @@
 
 use crate::engineer::{
     analyst::brief::BriefCheckState,
+    commentary::QueuedCommentary,
     proactive::{CallDeadline, CallOutcome, CallPriority, CallStatus, MAX_CALL_AGE_S, QueuedCall},
 };
 use std::time::Instant;
 
+/// The oldest a commentary remark may be when it's said (s): what it's about is past by then
+const MAX_COMMENTARY_AGE_S: f64 = 35.0;
+/// The same for a remark about a gap, a pass or a stop, whose figures are out in seconds
+const MAX_TIME_SENSITIVE_COMMENTARY_AGE_S: f64 = 20.0;
 /// Seconds kept clear before each braking point: the pilot's headspace before the board
 pub const BRAKE_BUFFER_S: f64 = 1.5;
 /// Speed below which the car counts as stopped (m/s), free to talk to even inside a braking zone
@@ -214,6 +219,8 @@ pub struct TrackNow {
     pub braking: bool,
     pub stopped: bool,
     pub in_pit_lane: bool,
+    /// On a flying lap in qualifying: nothing that can wait disturbs it
+    pub in_quali_hot_lap: bool,
     pub under_fcy: bool,
     pub pit_stops: u32,
     pub wetness_step: u8,
@@ -233,6 +240,11 @@ pub struct TrackNow {
 }
 
 impl TrackNow {
+    /// Whether the car is at pit entry or past it on this lap, where that's known
+    pub fn past_pit_entry(&self) -> bool {
+        (self.pit_entry_m).is_some_and(|entry| self.lap_distance_m >= entry)
+    }
+
     /// The parts of the race a call's invalidation tags are checked against
     pub fn check_state(&self) -> BriefCheckState {
         BriefCheckState {
@@ -275,7 +287,15 @@ pub struct SchedulerContext<'a> {
     pub turn_active: bool,
     /// The recording crossed into another epoch (a session, the clock going back, a replay)
     pub epoch_crossed: bool,
+    /// The leader has finished: the race analyst's calls are over
     pub race_over: bool,
+    /// Session time when the player's car last developed a flat/detached tyre, detached parts, or
+    /// an overheating engine: commentary raised before it is stale
+    pub car_trouble_since_s: Option<f64>,
+    /// Session time of the player's latest impact: the commentary written before it is stale
+    pub last_impact_s: Option<f64>,
+    /// The player has finished: so is the commentary, but for what it says about that
+    pub player_finished: bool,
 }
 
 /// Speech the scheduler lets go onto the line
@@ -293,6 +313,10 @@ pub enum Release<S, P> {
         answer: S,
         audio: P,
     },
+    Commentary {
+        remark: QueuedCommentary,
+        audio: P,
+    },
 }
 
 /// What a step let go and what it dropped
@@ -301,6 +325,8 @@ pub struct StepOutput<S, P> {
     pub release: Option<Release<S, P>>,
     pub proactive_dropped: Vec<CallOutcome>,
     pub scheduled_dropped: Vec<S>,
+    /// The moment of the commentary remark dropped
+    pub commentary_dropped: Option<u64>,
 }
 
 /// Whether `call`, waiting since `enqueued_wall`, is no longer worth saying: past its deadline,
@@ -336,10 +362,7 @@ pub fn is_proactive_stale(
         CallDeadline::PitEntryThisLap => {
             now.lap > base.lap
                 || now.in_pit_lane
-                || (now.lap == base.lap
-                    && now
-                        .pit_entry_m
-                        .is_some_and(|entry| now.lap_distance_m >= entry))
+                || (now.lap == base.lap && now.past_pit_entry())
         }
         CallDeadline::EndOfLap => now.lap > base.lap,
         CallDeadline::AfterLaps(laps) => now.lap >= base.lap + laps,
@@ -350,6 +373,34 @@ pub fn is_proactive_stale(
         || past_deadline
         || now.session_time_s >= call.baseline_session_time_s + MAX_CALL_AGE_S
         || (call.candidate.invalidate_when.iter()).any(|tag| tag.fired(base, &state))
+}
+
+/// Whether the commentary `remark`, waiting since `enqueued_wall`, is no longer worth saying: too
+/// old, the car in trouble or hit since it was written, or its session or the player's part in it
+/// is over
+fn is_commentary_stale(
+    remark: &QueuedCommentary,
+    enqueued_wall: Instant,
+    ctx: &SchedulerContext<'_>,
+) -> bool {
+    let max_age_s = match remark.time_sensitive {
+        true => MAX_TIME_SENSITIVE_COMMENTARY_AGE_S,
+        false => MAX_COMMENTARY_AGE_S,
+    };
+    // Wall-clock too, for a sim paused with its clock frozen
+    let waited = ctx.now_wall.saturating_duration_since(enqueued_wall);
+    let elsewhere = ctx.track.is_some_and(|track| {
+        track.epoch != remark.epoch
+            || track.session_time_s >= remark.baseline_session_time_s + max_age_s
+    });
+    let troubled = [ctx.car_trouble_since_s, ctx.last_impact_s]
+        .into_iter()
+        .flatten()
+        .any(|at| at > remark.baseline_session_time_s);
+    ctx.epoch_crossed
+        || elsewhere
+        || waited.as_secs_f64() >= max_age_s
+        || (!remark.allow_after_finish && (ctx.player_finished || troubled))
 }
 
 /// Whether speech of `duration_s` can start now without running into a braking zone
@@ -384,14 +435,23 @@ struct ParkedAnswer<S, P> {
     audio: Option<ReadyAudio<P>>,
 }
 
-/// Holds the engineer's unprompted speech (a proactive call, the pilot's scheduled turns) until
-/// it can be said: after the spotter and the pilot, and for all but urgent calls on a straight
-/// long enough for it. Pure: the engineer synthesizes, plays and reports.
+/// The commentary remark waiting
+struct ParkedCommentary<P> {
+    remark: QueuedCommentary,
+    enqueued: Instant,
+    audio: Option<ReadyAudio<P>>,
+}
+
+/// Holds the engineer's unprompted speech (a proactive call, the pilot's scheduled turns, the
+/// commentary) until it can be said: after the spotter and the pilot, and for all but urgent calls
+/// on a straight long enough for it. Pure: the engineer synthesizes, plays and reports.
 pub struct SpeechScheduler<S, P> {
     /// One at a time: a newer call replaces it
     proactive: Option<ParkedCall<P>>,
     /// Oldest first
     scheduled: Vec<ParkedAnswer<S, P>>,
+    /// One at a time, after everything else: a newer remark replaces it
+    commentary: Option<ParkedCommentary<P>>,
 }
 
 impl<S, P> Default for SpeechScheduler<S, P> {
@@ -399,6 +459,7 @@ impl<S, P> Default for SpeechScheduler<S, P> {
         Self {
             proactive: None,
             scheduled: Vec::new(),
+            commentary: None,
         }
     }
 }
@@ -497,10 +558,44 @@ impl<S, P> SpeechScheduler<S, P> {
         })
     }
 
+    /// Whether a proactive call waits
+    pub fn has_proactive(&self) -> bool {
+        self.proactive.is_some()
+    }
+
+    /// Parks the commentary `remark` until its audio is ready and nothing else is to be said.
+    /// The moment of the one it replaces, which is dropped.
+    pub fn enqueue_commentary(
+        &mut self,
+        remark: QueuedCommentary,
+        now_wall: Instant,
+    ) -> Option<u64> {
+        let replaced = self.drop_commentary();
+        self.commentary = Some(ParkedCommentary {
+            remark,
+            enqueued: now_wall,
+            audio: None,
+        });
+        replaced
+    }
+
+    /// The waiting remark's audio
+    pub fn set_commentary_ready(&mut self, audio: ReadyAudio<P>) {
+        if let Some(parked) = &mut self.commentary {
+            parked.audio = Some(audio);
+        }
+    }
+
+    /// Drops the waiting remark: the moment it was about
+    pub fn drop_commentary(&mut self) -> Option<u64> {
+        self.commentary.take().map(|parked| parked.remark.id)
+    }
+
     /// Drops what's no longer worth saying, then lets go at most one thing that can be said now:
     /// an urgent call anywhere on track (into a pilot turn's silent gap if need be), else, with
-    /// the line quiet, a normal call, then the oldest scheduled turn, if it fits before the next
-    /// braking zone
+    /// the line quiet, a normal call, then the oldest scheduled turn, then the commentary, if it
+    /// fits before the next braking zone. The commentary doesn't wait behind a proactive call:
+    /// it's dropped.
     pub fn step(
         &mut self,
         ctx: &SchedulerContext<'_>,
@@ -525,7 +620,14 @@ impl<S, P> SpeechScheduler<S, P> {
                 false => Vec::new(),
             },
             scheduled_dropped: self.drop_scheduled_where(&is_scheduled_stale),
+            commentary_dropped: None,
         };
+        if self.proactive.is_some()
+            || (self.commentary.as_ref())
+                .is_some_and(|parked| is_commentary_stale(&parked.remark, parked.enqueued, ctx))
+        {
+            out.commentary_dropped = self.drop_commentary();
+        }
         if ctx.spotter_busy || ctx.held {
             return out;
         }
@@ -555,6 +657,20 @@ impl<S, P> SpeechScheduler<S, P> {
             let parked = self.scheduled.remove(0);
             out.release = Some(Release::Scheduled {
                 answer: parked.answer,
+                audio: parked.audio.unwrap().payload,
+            });
+            return out;
+        }
+        let flying = ctx.track.is_some_and(|track| track.in_quali_hot_lap);
+        let commentary = (self.commentary.as_ref()).and_then(|parked| parked.audio.as_ref());
+        if quiet
+            && !flying
+            && self.scheduled.is_empty()
+            && commentary.is_some_and(|audio| fits(ctx.track, audio.duration_s))
+            && let Some(parked) = self.commentary.take()
+        {
+            out.release = Some(Release::Commentary {
+                remark: parked.remark,
                 audio: parked.audio.unwrap().payload,
             });
         }
@@ -756,6 +872,7 @@ mod tests {
             track_length_m: 5000.0,
             braking: false,
             stopped: false,
+            in_quali_hot_lap: false,
             in_pit_lane: false,
             under_fcy: true,
             pit_stops: 1,
@@ -826,6 +943,7 @@ mod tests {
             braking: false,
             stopped: false,
             in_pit_lane: false,
+            in_quali_hot_lap: false,
             under_fcy: false,
             pit_stops: 0,
             wetness_step: 0,
@@ -851,7 +969,219 @@ mod tests {
             turn_active: false,
             epoch_crossed: false,
             race_over: false,
+            car_trouble_since_s: None,
+            last_impact_s: None,
+            player_finished: false,
         }
+    }
+
+    /// A remark about a moment at 100 s, ready and 3 s long
+    fn commentary(now: Instant) -> SpeechScheduler<&'static str, ()> {
+        let mut scheduler = SpeechScheduler::new();
+        assert_eq!(scheduler.enqueue_commentary(remark(1), now), None);
+        scheduler.set_commentary_ready(audio(3.0));
+        scheduler
+    }
+
+    fn remark(id: u64) -> QueuedCommentary {
+        QueuedCommentary {
+            id,
+            text: "Good lap.".into(),
+            lang: crate::arrstr!("en"),
+            epoch: 1,
+            baseline_session_time_s: 100.0,
+            allow_after_finish: false,
+            time_sensitive: false,
+        }
+    }
+
+    /// The remark a step let go of
+    fn remarked(out: &StepOutput<&'static str, ()>) -> Option<u64> {
+        match &out.release {
+            Some(Release::Commentary { remark, .. }) => Some(remark.id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn commentary_yields_to_spotter_proactive_and_scheduled_and_is_dropped_by_proactive() {
+        let now = Instant::now();
+        let track = track();
+        let quiet = ctx(now, Some(&track));
+        assert_eq!(remarked(&commentary(now).step(&quiet, never)), Some(1));
+
+        // It waits, kept, while anything else is heard or the car brakes
+        let braking = TrackNow {
+            braking: true,
+            time_to_next_brake_s: None,
+            ..track.clone()
+        };
+        for busy in [
+            SchedulerContext { spotter_busy: true, ..quiet },
+            SchedulerContext { held: true, ..quiet },
+            SchedulerContext { line_busy: true, ..quiet },
+            SchedulerContext { line_busy: true, can_fill_gap: true, ..quiet },
+            SchedulerContext { turn_active: true, ..quiet },
+            ctx(now, Some(&braking)),
+        ] {
+            let mut scheduler = commentary(now);
+            let out = scheduler.step(&busy, never);
+            assert_eq!((remarked(&out), out.commentary_dropped), (None, None));
+            assert_eq!(remarked(&scheduler.step(&quiet, never)), Some(1));
+        }
+
+        // The pilot's scheduled turn goes first, even while it's still being synthesized
+        let mut scheduler = commentary(now);
+        scheduler.enqueue_scheduled(7, "gap behind");
+        assert_eq!(scheduler.step(&quiet, never).release, None);
+        assert!(scheduler.set_scheduled_ready(7, audio(2.0)));
+        let out = scheduler.step(&quiet, never);
+        assert!(matches!(out.release, Some(Release::Scheduled { .. })));
+        assert_eq!(remarked(&scheduler.step(&quiet, never)), Some(1));
+
+        // The analyst's call never has it trailing behind
+        let mut scheduler = commentary(now);
+        scheduler.enqueue_proactive(call(2, CallPriority::Normal, CallDeadline::EndOfLap), now);
+        let out = scheduler.step(&quiet, never);
+        assert_eq!((out.release, out.commentary_dropped), (None, Some(1)));
+
+        // Nor a newer remark
+        let mut scheduler = commentary(now);
+        assert_eq!(scheduler.enqueue_commentary(remark(2), now), Some(1));
+        // Whose audio isn't ready
+        assert_eq!(scheduler.step(&quiet, never).release, None);
+    }
+
+    #[test]
+    fn commentary_drops_on_wall_clock_ttl_and_epoch_cross() {
+        let now = Instant::now();
+        let dropped = |ctx: &SchedulerContext<'_>| {
+            // Even while something else is heard
+            let busy = SchedulerContext { spotter_busy: true, ..*ctx };
+            commentary(now).step(&busy, never).commentary_dropped == Some(1)
+        };
+        let track = track();
+        // The sim is paused, its clock frozen
+        let later = |s| now + Duration::from_secs(s);
+        assert!(!dropped(&ctx(later(34), Some(&track))));
+        assert!(dropped(&ctx(later(35), Some(&track))));
+        assert!(dropped(&ctx(later(35), None)));
+        // Replayed fast: the session's clock
+        let at = |session_time_s, epoch| TrackNow {
+            session_time_s,
+            epoch,
+            ..track.clone()
+        };
+        assert!(!dropped(&ctx(now, Some(&at(134.0, 1)))));
+        assert!(dropped(&ctx(now, Some(&at(135.0, 1)))));
+        // Another session
+        assert!(dropped(&ctx(now, Some(&at(100.0, 2)))));
+        let crossed = SchedulerContext {
+            epoch_crossed: true,
+            ..ctx(now, Some(&track))
+        };
+        assert!(dropped(&crossed));
+    }
+
+    #[test]
+    fn time_sensitive_commentary_ages_out_in_20s_while_the_rest_keeps_35s() {
+        let now = Instant::now();
+        let track = track();
+        let dropped = |sensitive: bool, ctx: &SchedulerContext<'_>| {
+            let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
+            let remark = QueuedCommentary {
+                time_sensitive: sensitive,
+                ..remark(1)
+            };
+            scheduler.enqueue_commentary(remark, now);
+            scheduler.set_commentary_ready(audio(3.0));
+            // Even while something else is heard
+            let busy = SchedulerContext { spotter_busy: true, ..*ctx };
+            scheduler.step(&busy, never).commentary_dropped == Some(1)
+        };
+        let later = |s| now + Duration::from_secs(s);
+        // Waited out in the scheduler
+        assert!(!dropped(true, &ctx(later(19), Some(&track))));
+        assert!(dropped(true, &ctx(later(20), Some(&track))));
+        assert!(!dropped(false, &ctx(later(34), Some(&track))));
+        // Or gone by on the session's clock
+        let at = |session_time_s| TrackNow { session_time_s, ..track.clone() };
+        assert!(!dropped(true, &ctx(now, Some(&at(119.0)))));
+        assert!(dropped(true, &ctx(now, Some(&at(120.0)))));
+        assert!(!dropped(false, &ctx(now, Some(&at(120.0)))));
+    }
+
+    #[test]
+    fn commentary_drops_at_once_on_car_trouble_or_a_newer_impact_but_not_the_flag() {
+        let now = Instant::now();
+        let track = track();
+        let quiet = ctx(now, Some(&track));
+        let hit = |at| SchedulerContext { last_impact_s: Some(at), ..quiet };
+        let trouble = |at| SchedulerContext { car_trouble_since_s: Some(at), ..quiet };
+        let flag = |ctx: &SchedulerContext<'_>| {
+            let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
+            let flag = QueuedCommentary { allow_after_finish: true, ..remark(2) };
+            scheduler.enqueue_commentary(flag, now);
+            scheduler.set_commentary_ready(audio(3.0));
+            remarked(&scheduler.step(ctx, never))
+        };
+
+        // A flat, a part off or an engine too hot after the moment (at 100 s): the waiting remark
+        // is dropped, spotter or not; ongoing trouble that started before the remark does not drop
+        // new commentary for the rest of the race
+        for ctx in [trouble(100.5), SchedulerContext { spotter_busy: true, ..trouble(100.5) }] {
+            let out = commentary(now).step(&ctx, never);
+            assert_eq!((remarked(&out), out.commentary_dropped), (None, Some(1)));
+        }
+        assert_eq!(remarked(&commentary(now).step(&trouble(99.0), never)), Some(1));
+        // A hit after the moment it was about (at 100 s) drops it, one before doesn't
+        let out = commentary(now).step(&hit(100.5), never);
+        assert_eq!((remarked(&out), out.commentary_dropped), (None, Some(1)));
+        assert_eq!(remarked(&commentary(now).step(&hit(99.0), never)), Some(1));
+        // The chequered flag is still said
+        assert_eq!(flag(&trouble(100.5)), Some(2));
+        assert_eq!(flag(&hit(100.5)), Some(2));
+    }
+
+    #[test]
+    fn chequered_flag_plays_after_player_finished_while_other_commentary_drops() {
+        let now = Instant::now();
+        let track = track();
+        // The leader finishing doesn't end the player's race
+        let leader = SchedulerContext {
+            race_over: true,
+            ..ctx(now, Some(&track))
+        };
+        assert_eq!(remarked(&commentary(now).step(&leader, never)), Some(1));
+        let finished = SchedulerContext {
+            player_finished: true,
+            ..leader
+        };
+        let out = commentary(now).step(&finished, never);
+        assert_eq!((remarked(&out), out.commentary_dropped), (None, Some(1)));
+
+        let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
+        let flag = QueuedCommentary {
+            allow_after_finish: true,
+            ..remark(2)
+        };
+        scheduler.enqueue_commentary(flag, now);
+        scheduler.set_commentary_ready(audio(3.0));
+        assert_eq!(remarked(&scheduler.step(&finished, never)), Some(2));
+    }
+
+    #[test]
+    fn commentary_holds_during_quali_hot_lap_and_plays_once_clear() {
+        let now = Instant::now();
+        let mut scheduler = commentary(now);
+        let flying = TrackNow {
+            in_quali_hot_lap: true,
+            ..track()
+        };
+        let out = scheduler.step(&ctx(now, Some(&flying)), never);
+        assert_eq!((remarked(&out), out.commentary_dropped), (None, None));
+        let cooling = track();
+        assert_eq!(remarked(&scheduler.step(&ctx(now, Some(&cooling)), never)), Some(1));
     }
 
     fn audio(duration_s: f64) -> ReadyAudio<()> {
@@ -1020,6 +1350,7 @@ mod tests {
                 release: None,
                 proactive_dropped: vec![],
                 scheduled_dropped: vec![],
+                commentary_dropped: None,
             }
         );
         assert_eq!(

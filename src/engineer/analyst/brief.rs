@@ -159,7 +159,7 @@ pub enum PitFuelMode {
     Full,
     /// `fuel_leave_l` or `energy_leave_pct`
     Exact,
-    /// Left as set
+    /// Whatever level the menu has, left as set: it may be a full tank, so it doesn't mean no fuel
     Keep,
 }
 

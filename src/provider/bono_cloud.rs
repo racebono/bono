@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::Context;
 use bono_i18n::t;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +29,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::runtime::Handle;
 
 /// Where the API is, on the account's website
 const PATH: &str = "/api/cloud";
@@ -119,6 +120,39 @@ pub async fn analyst_enabled(account: &Account, client: &reqwest::Client) -> any
             }) =>
         {
             Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// How the account has Bono Cloud, for the engineer's unasked commentary
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentaryAccess {
+    /// Subscribed: it may run whenever they drive
+    Subscriber,
+    /// On the trial: only once they use Bono Cloud themselves, so it never starts the trial
+    Trial,
+    None,
+}
+
+/// What `account` has for the engineer's commentary, as the website says. Like [`authorized`], a
+/// `403` or `404` is a final no.
+pub async fn commentary_access(
+    account: &Account,
+    client: &reqwest::Client,
+) -> anyhow::Result<CommentaryAccess> {
+    match entitlement(Some(account), client).await {
+        Ok(entitlement) => Ok(match entitlement.status.as_str() {
+            "active" | "grace" => CommentaryAccess::Subscriber,
+            "trial" => CommentaryAccess::Trial,
+            _ => CommentaryAccess::None,
+        }),
+        Err(e)
+            if e.downcast_ref::<claude::ApiError>().is_some_and(|e| {
+                matches!(e.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+            }) =>
+        {
+            Ok(CommentaryAccess::None)
         }
         Err(e) => Err(e),
     }
@@ -234,9 +268,14 @@ pub(crate) fn count_turn() {
 }
 
 /// A new request's tries: retried as often as a conversation's, each inference with its own
-/// `request_id` (see [`Lease::post`]).
+/// `request_id` (see [`TurnLease::post`]).
 pub(crate) fn attempts() -> claude::Attempts {
     claude::Attempts::new(MAX_RETRIES, true)
+}
+
+/// The tries of a request that isn't worth asking again (see [`attempts`])
+pub(crate) fn single_attempt() -> claude::Attempts {
+    claude::Attempts::new(0, true)
 }
 
 /// Sends the request `send` makes with the account's token, and once more with a new one if the
@@ -337,7 +376,8 @@ impl GameSession {
 /// share of the week's allowance the website reserves for one game session, which their requests
 /// draw on (sent as their `session_id`) instead of the daily ceiling. Started before the session's
 /// first request, and ended when the session changes or by whoever holds it (the engineer) once
-/// it's not needed. One never ended expires on its own, and gives back what it held then.
+/// it's not needed, though not before the turns pinned to it are over (see [`TurnLease`]). One
+/// never ended expires on its own, and gives back what it held then.
 ///
 /// Clones share the lease: ending any ends it.
 #[derive(Clone)]
@@ -361,6 +401,10 @@ struct LeaseState {
     game: Option<GameSession>,
     /// The lease's id, once it's started
     id: Option<String>,
+    /// The leases turns under way are pinned to, once for each turn (see [`TurnLease`])
+    pinned: Vec<String>,
+    /// The pinned leases no new request draws on: each ends with the last turn pinned to it
+    pending_end: Vec<String>,
     /// How many leases were asked for, numbering the next `client_session_id`
     started: u64,
     /// After one failed to start, no other is tried before then
@@ -372,6 +416,41 @@ struct LeaseState {
     last_request: Option<Instant>,
     /// Ended for good (see [`Lease::close`]): no request starts another
     closed: bool,
+}
+
+impl LeaseState {
+    /// Lets go of the lease, if there's one: the next request starts another. Returns its id if
+    /// it's to end now, rather than with the last turn pinned to it.
+    fn let_go(&mut self) -> Option<String> {
+        let id = self.id.take()?;
+        if self.pinned.contains(&id) {
+            self.pending_end.push(id);
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Takes one turn's pin off `id`. Returns it if it's to end now: it was only kept for the
+    /// turn.
+    fn unpin(&mut self, id: String) -> Option<String> {
+        let pin = self.pinned.iter().position(|pinned| *pinned == id)?;
+        self.pinned.swap_remove(pin);
+        if self.pinned.contains(&id) {
+            return None;
+        }
+        let pending = self.pending_end.iter().position(|ended| *ended == id)?;
+        Some(self.pending_end.swap_remove(pending))
+    }
+
+    /// Closes the lease for good. Returns every lease to end now, whatever turns are pinned to
+    /// them.
+    fn close(&mut self) -> Vec<String> {
+        self.closed = true;
+        self.started += 1;
+        let mut ended = std::mem::take(&mut self.pending_end);
+        ended.extend(self.id.take());
+        ended
+    }
 }
 
 /// What the website answers a lease with.
@@ -408,8 +487,8 @@ impl Lease {
         &self.0.client
     }
 
-    /// The game session the requests are for now: another one ends the lease, and the next
-    /// request starts one for it.
+    /// The game session the requests are for now: another one ends the lease (once no turn is
+    /// pinned to it), and the next request starts one for it.
     pub fn set_game(&self, game: GameSession) {
         let ended = {
             let mut state = self.state();
@@ -419,7 +498,7 @@ impl Lease {
                 true => None,
                 false => {
                     state.retry_at = None;
-                    state.id.take()
+                    state.let_go()
                 }
             }
         };
@@ -429,42 +508,47 @@ impl Lease {
     }
 
     /// Ends the lease, if there's one, without waiting for the website: the next request starts
-    /// another.
+    /// another. Turns pinned to it finish first.
     pub fn end(&self) {
         let ended = {
             let mut state = self.state();
             state.started += 1;
             state.retry_at = None;
-            state.id.take()
+            state.let_go()
         };
         if let Some(id) = ended {
             self.end_in_background(id);
         }
     }
 
-    /// Ends the lease for good, without waiting for the website: no request starts another, so a
-    /// turn still under way on it can't start one nobody would end.
+    /// Ends the lease for good, without waiting for the website or for the turns pinned to it: no
+    /// request starts another, so a turn still under way on it can't start one nobody would end.
     pub fn close(&self) {
-        self.state().closed = true;
-        self.end();
+        let ended = self.state().close();
+        for id in ended {
+            self.end_in_background(id);
+        }
     }
 
     /// Ends the lease for good, as [`Lease::close`], and waits for the website to say so (e.g.
     /// as the app quits, when nothing would be left to wait for it).
     pub async fn close_and_wait(&self) {
-        let ended = {
-            let mut state = self.state();
-            state.closed = true;
-            state.started += 1;
-            state.id.take()
-        };
-        if let Some(id) = ended {
-            self.clone().end_lease(id).await;
+        let ended = self.state().close();
+        join_all(ended.into_iter().map(|id| self.clone().end_lease(id))).await;
+    }
+
+    /// The lease for one turn's requests, all of them drawing on the one the first draws on.
+    /// Captures the current Tokio runtime, if any, so the lease can still end if dropped elsewhere.
+    pub(crate) fn for_turn(&self) -> TurnLease {
+        TurnLease {
+            lease: self.clone(),
+            drawn: Mutex::default(),
+            runtime: Handle::try_current().ok(),
         }
     }
 
     fn end_in_background(&self, id: String) {
-        match tokio::runtime::Handle::try_current() {
+        match Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(self.clone().end_lease(id));
             }
@@ -585,14 +669,22 @@ impl Lease {
         }
     }
 
-    /// Posts `body` to `path` (under the API's, e.g. `/v1/answer`) as the account, with the
-    /// lease's `session_id` (if there's one) and a `request_id` for each inference added, and
-    /// returns the response once the website takes it, its body unread. A rejected token, an
-    /// invalid lease and failures are handled as for a conversation's requests (see
-    /// [`claude::send`]), counting against `attempts` (see [`attempts`]), which a response that
-    /// breaks off may retry too; errors are readable.
-    pub(crate) async fn post<T: Serialize>(
+    /// [`TurnLease::post`], for a request on its own (it's not pinned to the lease) that isn't the
+    /// pilot's: it doesn't keep the website warm
+    pub(crate) async fn post_background<T: Serialize>(
         &self,
+        path: &str,
+        body: &T,
+        attempts: &mut claude::Attempts,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.post_as(&BackgroundBearer(self), self, path, body, attempts)
+            .await
+    }
+
+    async fn post_as<T: Serialize>(
+        &self,
+        bearer: &dyn claude::BearerSource,
+        lease: &dyn claude::LeaseSource,
         path: &str,
         body: &T,
         attempts: &mut claude::Attempts,
@@ -610,8 +702,8 @@ impl Lease {
         let url = format!("{}{path}", keeper.base_url);
         let (resp, mut timing) = claude::send(
             attempts,
-            Some(self as &dyn claude::BearerSource),
-            Some(self as &dyn claude::LeaseSource),
+            Some(bearer),
+            Some(lease),
             |bearer, session_id, request_id| {
                 let request = keeper.client.post(&url).timeout(STREAM_TIMEOUT).json(&Leased {
                     body,
@@ -710,6 +802,12 @@ impl Lease {
         &self,
         rejected: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
+        self.acquire(rejected, false).await
+    }
+
+    /// [`Self::acquire_session_id`], pinning the lease it returns if `pin`: under the same lock, so
+    /// it can't end in between. Whoever asks unpins it (see [`LeaseState::unpin`]).
+    async fn acquire(&self, rejected: Option<&str>, pin: bool) -> anyhow::Result<Option<String>> {
         if rejected.is_some() {
             let mut state = self.state();
             if state.id.as_deref() == rejected {
@@ -726,8 +824,11 @@ impl Lease {
             let Some(game) = state.game.clone() else {
                 return Ok(None);
             };
-            if let Some(id) = &state.id {
-                return Ok(Some(id.clone()));
+            if let Some(id) = state.id.clone() {
+                if pin {
+                    state.pinned.push(id.clone());
+                }
+                return Ok(Some(id));
             }
             if state.retry_at.is_some_and(|at| Instant::now() < at) {
                 return Ok(None);
@@ -748,6 +849,9 @@ impl Lease {
                         game.expected_minutes
                     );
                     state.id = Some(id.clone());
+                    if pin {
+                        state.pinned.push(id.clone());
+                    }
                     return Ok(Some(id));
                 }
                 // The session changed meanwhile, or the lease was closed: it isn't this one's
@@ -778,12 +882,102 @@ impl claude::BearerSource for Lease {
     }
 }
 
+/// The lease's token for requests that aren't the pilot's (see [`Lease::background_token`])
+struct BackgroundBearer<'a>(&'a Lease);
+
+impl claude::BearerSource for BackgroundBearer<'_> {
+    fn token<'a>(&'a self, rejected: Option<&'a str>) -> BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(self.0.background_token(rejected))
+    }
+}
+
 impl claude::LeaseSource for Lease {
     fn lease<'a>(
         &'a self,
         rejected: Option<&'a str>,
     ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
         Box::pin(self.acquire_session_id(rejected))
+    }
+}
+
+/// The account's [`Lease`] for one turn of several requests: the website takes a turn's
+/// `turn_state` back only with the `session_id` it came with. They all draw on the lease the first
+/// one drew on (or on none, if there was none), even once the game session changes or the lease is
+/// ended meanwhile: it's then ended once the last turn pinned to it is dropped.
+pub(crate) struct TurnLease {
+    lease: Lease,
+    /// What the turn draws on, once its first request asked: a lease's id, pinned, or none
+    drawn: Mutex<Option<Option<String>>>,
+    /// Where the lease ends, wherever the turn is dropped
+    runtime: Option<Handle>,
+}
+
+impl TurnLease {
+    /// Posts `body` to `path` (under the API's, e.g. `/v1/answer`) as the account, with the
+    /// lease's `session_id` (if there's one) and a `request_id` for each inference added, and
+    /// returns the response once the website takes it, its body unread. A rejected token, an
+    /// invalid lease and failures are handled as for a conversation's requests (see
+    /// [`claude::send`]), counting against `attempts` (see [`attempts`]), which a response that
+    /// breaks off may retry too; errors are readable.
+    pub(crate) async fn post<T: Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        attempts: &mut claude::Attempts,
+    ) -> anyhow::Result<reqwest::Response> {
+        let lease = &self.lease;
+        lease.post_as(lease, self, path, body, attempts).await
+    }
+
+    fn drawn(&self) -> MutexGuard<'_, Option<Option<String>>> {
+        self.drawn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The `session_id` for the turn's next request, or another in place of `rejected` (see
+    /// [`Lease::acquire_session_id`]).
+    async fn session_id(&self, rejected: Option<&str>) -> anyhow::Result<Option<String>> {
+        if rejected.is_some() {
+            self.unpin();
+        }
+        let drawn = self.drawn().clone();
+        if let Some(id) = drawn {
+            anyhow::ensure!(
+                !self.lease.state().closed,
+                "the Cloud session lease was closed"
+            );
+            return Ok(id);
+        }
+        let id = self.lease.acquire(rejected, true).await?;
+        *self.drawn() = Some(id.clone());
+        Ok(id)
+    }
+
+    /// Lets go of the lease the turn is pinned to, if any, ending it if it was only kept for the
+    /// turn.
+    fn unpin(&self) {
+        let Some(id) = self.drawn().take().flatten() else {
+            return;
+        };
+        let ended = self.lease.state().unpin(id);
+        if let Some(id) = ended {
+            let _runtime = self.runtime.as_ref().map(Handle::enter);
+            self.lease.end_in_background(id);
+        }
+    }
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        self.unpin();
+    }
+}
+
+impl claude::LeaseSource for TurnLease {
+    fn lease<'a>(
+        &'a self,
+        rejected: Option<&'a str>,
+    ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+        Box::pin(self.session_id(rejected))
     }
 }
 
@@ -823,7 +1017,7 @@ impl HeldLease {
     pub fn set_game(&mut self, game: &GameSession) {
         self.lease.set_game(game.clone());
         if self.keep_warm.is_none()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
+            && let Ok(rt) = Handle::try_current()
         {
             self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
         }
@@ -1292,6 +1486,17 @@ pub(crate) mod tests {
         GameSession::new(key.into(), "lmu", "race", Some(5400.0))
     }
 
+    /// Waits until the mock website has had `count` requests.
+    pub(crate) async fn received(requests: &Mutex<Vec<(String, Value)>>, count: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while requests.lock().unwrap().len() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn leases_once_per_session_and_ends_before_the_next() {
         let (url, requests) = mock(vec![
@@ -1309,13 +1514,7 @@ pub(crate) mod tests {
         conversation.send("Pit?".into()).await.unwrap();
         conversation.send("Now?".into()).await.unwrap();
         conversation.set_game_session(&game("track|race|2"));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while requests.lock().unwrap().len() < 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        received(&requests, 4).await;
         conversation.send("Pit?".into()).await.unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 6);
@@ -1837,6 +2036,57 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn post_background_attaches_lease_without_updating_last_request() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let (url, requests) = mock(vec![lease_body("only"), ok(), ok()]).await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.set_game(game("track|race|1"));
+        let body = json!({"question": "Moment"});
+        lease
+            .post_background("/v1/answer", &body, &mut single_attempt())
+            .await
+            .unwrap();
+        assert!(lease.state().last_request.is_none());
+        lease
+            .for_turn()
+            .post("/v1/answer", &body, &mut single_attempt())
+            .await
+            .unwrap();
+        assert!(lease.state().last_request.is_some());
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (head, body) in &requests[1..] {
+            assert!(head.starts_with("post /api/cloud/v1/answer "), "{head}");
+            assert!(head.contains("authorization: bearer access-1"));
+            assert_eq!(body["session_id"], "only");
+            assert_eq!(body["question"], "Moment");
+        }
+    }
+
+    #[tokio::test]
+    async fn entitlement_commentary_access_classifies_active_grace_trial_and_none() {
+        for (status, access) in [
+            ("active", CommentaryAccess::Subscriber),
+            ("grace", CommentaryAccess::Subscriber),
+            ("trial", CommentaryAccess::Trial),
+            ("none", CommentaryAccess::None),
+            ("something_new", CommentaryAccess::None),
+        ] {
+            let (url, _) = mock(vec![(200, json!({"status": status}).to_string())]).await;
+            let account = signed_in(url, "access-1");
+            let found = commentary_access(&account, &reqwest::Client::new()).await;
+            assert_eq!(found.unwrap(), access, "{status}");
+        }
+        for (status, code) in [(403, "no_access"), (404, "not_found")] {
+            let (url, _) = mock(vec![cloud_error(status, code)]).await;
+            let account = signed_in(url, "access-1");
+            let found = commentary_access(&account, &reqwest::Client::new()).await;
+            assert_eq!(found.unwrap(), CommentaryAccess::None);
+        }
+    }
+
+    #[tokio::test]
     async fn a_closed_lease_starts_no_other_and_background_requests_dont_keep_it_warm() {
         let (url, requests) = mock(vec![
             lease_body("only"),
@@ -1864,6 +2114,90 @@ pub(crate) mod tests {
                 .0
                 .starts_with("post /api/cloud/v1/sessions/only/end ")
         );
+    }
+
+    #[tokio::test]
+    async fn a_lease_ends_with_the_last_turn_pinned_to_it() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        // Whatever ends the lease: another game session, or its owner
+        for next in ["track|race|2", "track|race|1"] {
+            let (url, requests) =
+                mock(vec![lease_body("old"), lease_body("new"), ok(), ok()]).await;
+            let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+            lease.set_game(game("track|race|1"));
+            let (first, second) = (lease.for_turn(), lease.for_turn());
+            for turn in [&first, &second] {
+                let id = turn.session_id(None).await.unwrap();
+                assert_eq!(id.as_deref(), Some("old"));
+            }
+            match next {
+                "track|race|1" => lease.end(),
+                next => lease.set_game(game(next)),
+            }
+
+            // New turns and other requests draw on a new one, those under way on theirs
+            let id = lease.acquire_session_id(None).await.unwrap();
+            assert_eq!(id.as_deref(), Some("new"));
+            let third = lease.for_turn();
+            let id = third.session_id(None).await.unwrap();
+            assert_eq!(id.as_deref(), Some("new"));
+            drop(first);
+            let id = second.session_id(None).await.unwrap();
+            assert_eq!(id.as_deref(), Some("old"));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(requests.lock().unwrap().len(), 2);
+
+            // Off the runtime's threads, too
+            std::thread::spawn(move || drop(second)).join().unwrap();
+            received(&requests, 3).await;
+            assert!(
+                (requests.lock().unwrap()[2].0).starts_with("post /api/cloud/v1/sessions/old/end ")
+            );
+            // One still in use goes on once its turn is over
+            drop(third);
+            lease.end();
+            received(&requests, 4).await;
+            assert!(
+                (requests.lock().unwrap()[3].0).starts_with("post /api/cloud/v1/sessions/new/end ")
+            );
+            let state = lease.state();
+            assert!(state.pinned.is_empty() && state.pending_end.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_ends_pinned_leases_at_once() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        for wait in [true, false] {
+            let (url, requests) =
+                mock(vec![lease_body("old"), lease_body("new"), ok(), ok()]).await;
+            let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+            lease.set_game(game("track|race|1"));
+            let old = lease.for_turn();
+            old.session_id(None).await.unwrap();
+            lease.set_game(game("track|race|2"));
+            let new = lease.for_turn();
+            new.session_id(None).await.unwrap();
+
+            match wait {
+                true => lease.close_and_wait().await,
+                false => {
+                    lease.close();
+                    received(&requests, 4).await;
+                }
+            }
+            for turn in [old, new] {
+                assert!(turn.session_id(None).await.is_err());
+            }
+            // Dropping them ends nothing again
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            for id in ["old", "new"] {
+                let end = format!("post /api/cloud/v1/sessions/{id}/end ");
+                assert!(requests[2..].iter().any(|(head, _)| head.starts_with(&end)));
+            }
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,2504 @@
+//! What's worth a remark: watches the session about once a second and raises a moment when
+//! something happens the pilot would want to hear about, or should. No I/O and no clock of its own.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use super::{
+    CommentaryOutcome,
+    mood::{MoodNow, MoodState},
+};
+use crate::engineer::{analyst::digest::unbracket, tool::fmt_lap};
+
+/// Laps kept to judge the pace by
+const RECENT_LAPS: usize = 8;
+/// The most things one remark is about: it's two sentences at most
+const MAX_KINDS: usize = 3;
+const CLASS_BEST: &str = "fastest lap in class";
+const PERSONAL_BEST: &str = "personal best";
+
+// ------------------------------------------------------------------------------------ the sample
+
+/// The session now, as the data thread reads it. What a simulator doesn't report is none, and
+/// nothing is said about it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PulseSample {
+    pub epoch: i64,
+    /// `lmu`, `iracing` or `rrre`
+    pub sim: Option<String>,
+    pub session_type: Option<String>,
+    pub phase: Option<String>,
+    pub session_time_s: f64,
+    pub time_left_s: Option<f64>,
+    /// Until the leader's flag, in a race of laps
+    pub laps_left: Option<i64>,
+    /// How long the session is
+    pub total_session_s: Option<f64>,
+    /// None in a timed race
+    pub max_laps: Option<i64>,
+    pub under_fcy: bool,
+    pub in_pit_lane: bool,
+    pub in_garage: bool,
+    pub in_quali_hot_lap: bool,
+    pub lap: i64,
+    pub laps_completed: i64,
+    /// The player's current stint
+    pub stint: Option<i64>,
+    /// Where they started the race in their class
+    pub grid_position: Option<i64>,
+    pub class_position: Option<i64>,
+    pub position_estimated: bool,
+    pub player_finished: bool,
+    pub last_lap: Option<LapPulse>,
+    /// The player's best lap, as the standings have it: only the simulator knows which laps count
+    pub best_lap_s: Option<f64>,
+    /// The best lap of the other cars in the class
+    pub class_best_lap_s: Option<f64>,
+    /// The cars next to the player in their class, in race order
+    pub rival_ahead: Option<Rival>,
+    pub rival_behind: Option<Rival>,
+    pub track_limit_points_left: Option<i64>,
+    pub incident_points: Option<f64>,
+    pub max_incident_points: Option<f64>,
+    pub penalties: i64,
+    pub penalty_reason: Option<String>,
+    /// Since when the player has been off the circuit, until what it cost is known
+    pub off_track_since_s: Option<f64>,
+    /// What the last time off the circuit cost
+    pub off_track_loss: Option<OffTrackLoss>,
+    /// An impact during this lap
+    pub contact: bool,
+    pub last_impact_ago_s: Option<f64>,
+    /// The nearest other car on track, whatever its place
+    pub nearest_car_track_gap_s: Option<f64>,
+    /// The most damaged mechanical part (0-1)
+    pub mech_damage_max: Option<f64>,
+    pub live_tyres: Option<LiveTyrePulse>,
+    /// Laps of fuel or energy left over at the flag
+    pub fuel_margin_laps: Option<f64>,
+    pub worst_repeated_corner: Option<CornerLoss>,
+}
+
+impl PulseSample {
+    fn is_race(&self) -> bool {
+        self.session_type.as_deref() == Some("race")
+    }
+
+    /// The leader has taken the flag
+    fn is_over(&self) -> bool {
+        self.phase.as_deref() == Some("over")
+    }
+
+    /// Enough of the race is left for a tip about a corner to be acted on: always outside races
+    fn race_left_for_tip(&self, t: &CommentaryThresholds) -> bool {
+        !self.is_race()
+            || (!self.is_over()
+                && self
+                    .laps_left
+                    .is_none_or(|laps| laps >= t.corner_tip_min_laps_left)
+                && self
+                    .time_left_s
+                    .is_none_or(|left| left > t.corner_tip_min_left_s))
+    }
+
+    /// How much of the race is done (0-1), by laps or by time, whichever is further
+    fn race_done(&self) -> Option<f64> {
+        let laps = (self.max_laps)
+            .filter(|max| *max > 0)
+            .map(|max| self.laps_completed as f64 / max as f64);
+        let time = (self.total_session_s.filter(|total| *total > 0.0))
+            .zip(self.time_left_s)
+            .map(|(total, left)| 1.0 - left / total);
+        laps.into_iter().chain(time).reduce(f64::max)
+    }
+
+    /// A rival this close for the place, ahead or behind
+    fn battle_within(&self, seconds: f64) -> bool {
+        (self.rival_ahead.iter().chain(&self.rival_behind))
+            .filter_map(|rival| rival.gap_s)
+            .any(|gap| gap <= seconds)
+    }
+}
+
+/// The player's last complete lap
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LapPulse {
+    pub lap: i64,
+    pub time_s: Option<f64>,
+    /// None while the line may yet cancel it
+    pub invalid: Option<bool>,
+    /// Driven whole, without a stop or a full course yellow
+    pub green: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rival {
+    pub vehicle: i64,
+    /// The driver's surname or the car's number
+    pub name: String,
+    /// Seconds between them and the player, whichever is ahead
+    pub gap_s: Option<f64>,
+    pub in_pit_lane: bool,
+    pub pit_stops: i64,
+    pub compound: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffTrackLoss {
+    /// When the player went off: its `off_track_since_s`
+    pub at_s: f64,
+    /// 0 when it can't be told
+    pub loss_s: f64,
+    pub corner: String,
+}
+
+/// The tyres and brakes over the player's last complete lap
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveTyrePulse {
+    pub lap: i64,
+    /// The tyre and the brake furthest over their optimum, if any was
+    pub hot_tyre: Option<HotSpot>,
+    pub hot_brake: Option<HotSpot>,
+    /// The fastest wearing tyre's wear over the lap, and its average over the stint's laps before
+    pub wear_pct: Option<f64>,
+    pub stint_wear_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HotSpot {
+    /// e.g. `front left tyre`
+    pub part: String,
+    pub over_c: f64,
+}
+
+/// A corner slower than the player's own usual pass on each of their last two clean laps
+#[derive(Clone, Debug, PartialEq)]
+pub struct CornerLoss {
+    pub turn: i64,
+    pub name: String,
+    /// On the better of the two laps
+    pub loss_s: f64,
+}
+
+// ----------------------------------------------------------------------------------- the moments
+
+/// What's known of the radio, from outside: session times, in seconds
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct QuietState {
+    /// The race analyst is looking after the strategy
+    pub analyst_running: bool,
+    /// One of its calls waits to be played, or plays
+    pub analyst_call_active: bool,
+    pub last_analyst_played_s: Option<f64>,
+    pub last_qa_finished_s: Option<f64>,
+    /// The analyst last looked at a rival's stop
+    pub recent_analyst_rival_stop_s: Option<f64>,
+}
+
+/// The starting values, to be tuned on recordings
+#[derive(Clone, Debug)]
+pub struct CommentaryThresholds {
+    pub closing_s_per_lap: f64,
+    pub closing_min_gap_s: f64,
+    pub closing_max_gap_s: f64,
+    /// Closer than this, a battle is worth another word
+    pub close_gap_s: f64,
+    pub position_hold_s: f64,
+    pub rival_stop_quiet_s: f64,
+    pub best_lap_improvement_s: f64,
+    pub laps_between_bests: i64,
+    pub steady_laps: usize,
+    pub steady_spread_s: f64,
+    pub steady_off_best_s: f64,
+    pub mistake_loss_s: f64,
+    /// No blame within this long of an impact or of traffic
+    pub blame_clear_s: f64,
+    /// No blame with another car this close on track
+    pub blame_car_gap_s: f64,
+    pub blame_damage: f64,
+    pub corner_loss_s: f64,
+    /// In a race, a corner tip needs this much of it left (s), or this many laps, to be of use
+    pub corner_tip_min_left_s: f64,
+    pub corner_tip_min_laps_left: i64,
+    /// A race is calm with no rival this close
+    pub calm_gap_s: f64,
+    pub incident_share: f64,
+    pub incident_step: f64,
+    /// Over the optimum, by the hotter of the surface and the carcass: LMU's surfaces cool on the
+    /// straights, so there it's the carcass that tells
+    pub tyre_hot_c: f64,
+    /// RaceRoom's alone: LMU gives no optimum for the brakes
+    pub brake_hot_c: f64,
+    pub hot_laps: u32,
+    pub ignored_after_laps: i64,
+    pub wear_spike: f64,
+    /// A wear spike is also this many points of tyre life more than usual: a lap's wobble isn't
+    pub wear_spike_min_delta_pct: f64,
+    /// A wear spike this many points over usual, on a lap without an impact, is the pilot's lockup
+    pub heavy_wear_spike_delta_pct: f64,
+    pub margin_safe_laps: f64,
+    pub margin_tight_laps: f64,
+    pub settle_places: i64,
+    pub settle_gap_s: f64,
+    pub closing_laps: i64,
+    pub closing_time_s: f64,
+    pub closing_battle_s: f64,
+    /// Moments raised this close together are one remark
+    pub batch_s: f64,
+    pub cooldown_s: f64,
+    /// After a remark nobody heard
+    pub retry_s: f64,
+    pub breathing_s: f64,
+    /// How long a moment waits for the radio to be free
+    pub keep_s: f64,
+    pub keep_warning_s: f64,
+    pub keep_qualifying_s: f64,
+    /// A remark whose outcome never came doesn't hold the next one longer than this
+    pub outcome_within_s: f64,
+}
+
+impl Default for CommentaryThresholds {
+    fn default() -> Self {
+        Self {
+            closing_s_per_lap: 0.3,
+            closing_min_gap_s: 0.8,
+            closing_max_gap_s: 8.0,
+            close_gap_s: 1.5,
+            position_hold_s: 12.0,
+            rival_stop_quiet_s: 30.0,
+            best_lap_improvement_s: 0.15,
+            laps_between_bests: 2,
+            steady_laps: 4,
+            steady_spread_s: 0.50,
+            steady_off_best_s: 0.5,
+            mistake_loss_s: 1.5,
+            blame_clear_s: 5.0,
+            blame_car_gap_s: 2.0,
+            blame_damage: 0.01,
+            corner_loss_s: 0.30,
+            corner_tip_min_left_s: 90.0,
+            corner_tip_min_laps_left: 2,
+            calm_gap_s: 2.0,
+            incident_share: 0.75,
+            incident_step: 2.0,
+            tyre_hot_c: 12.0,
+            brake_hot_c: 150.0,
+            hot_laps: 2,
+            ignored_after_laps: 2,
+            wear_spike: 1.35,
+            wear_spike_min_delta_pct: 1.0,
+            heavy_wear_spike_delta_pct: 1.5,
+            margin_safe_laps: 0.5,
+            margin_tight_laps: 0.1,
+            settle_places: 2,
+            settle_gap_s: 1.5,
+            closing_laps: 5,
+            closing_time_s: 600.0,
+            closing_battle_s: 5.0,
+            batch_s: 1.5,
+            cooldown_s: 90.0,
+            retry_s: 20.0,
+            breathing_s: 45.0,
+            keep_s: 30.0,
+            keep_warning_s: 120.0,
+            keep_qualifying_s: 240.0,
+            outcome_within_s: 90.0,
+        }
+    }
+}
+
+/// What a moment is about, the most worth saying first
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MomentKind {
+    ChequeredFlag,
+    TrackLimitWarning,
+    TyreIgnoredWarning,
+    SelfInflictedMistake,
+    PositionChange,
+    FuelMarginTight,
+    TyreOrBrakeDrift,
+    RivalClosing,
+    CatchingAhead,
+    RivalPitted,
+    ClassBest,
+    PersonalBest,
+    ClosingLaps,
+    Halfway,
+    EarlySettle,
+    RepeatedCornerLoss,
+    ConsistentStint,
+}
+
+impl MomentKind {
+    /// Still worth saying a while later
+    fn keeps(self) -> bool {
+        matches!(
+            self,
+            Self::ChequeredFlag
+                | Self::TrackLimitWarning
+                | Self::TyreIgnoredWarning
+                | Self::TyreOrBrakeDrift
+                | Self::FuelMarginTight
+                | Self::EarlySettle
+                | Self::Halfway
+                | Self::ClosingLaps
+        )
+    }
+
+    /// Takes the place of a remark being written
+    fn supersedes(self) -> bool {
+        matches!(self, Self::ChequeredFlag | Self::TrackLimitWarning)
+    }
+}
+
+/// Something to remark on, with the figures it rests on
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommentaryMoment {
+    pub id: u64,
+    pub epoch: i64,
+    pub session_time_s: f64,
+    pub kinds: Vec<MomentKind>,
+    /// The facts, in English
+    pub summary: String,
+    /// Not held back by the pause between remarks
+    pub bypasses_cooldown: bool,
+    /// Still worth hearing once the player has finished
+    pub allow_after_finish: bool,
+    /// About something that's past within seconds: not a kind that [`MomentKind::keeps`]
+    pub time_sensitive: bool,
+    /// Takes the place of a remark being written
+    pub priority_supersede: bool,
+}
+
+/// A moment waiting to be handed over
+#[derive(Clone, Debug)]
+struct Raised {
+    kind: MomentKind,
+    at_s: f64,
+    /// What to say, for [`told`] to complete
+    text: String,
+    /// The player's place, or the rival it's about: untrue once that has changed
+    about: Option<i64>,
+    bypasses: bool,
+}
+
+/// How the gap to a rival goes from one green lap to the next
+#[derive(Clone, Debug, Default)]
+struct Trend {
+    vehicle: Option<i64>,
+    pit_stops: i64,
+    gaps: Vec<f64>,
+    /// The gap when it was last remarked on
+    called: Option<f64>,
+    close_called: bool,
+}
+
+impl Trend {
+    /// Takes the gap at the end of a lap, and tells how fast it shrinks, in seconds a lap, when
+    /// that's news
+    fn follow(
+        &mut self,
+        rival: Option<&Rival>,
+        green: bool,
+        t: &CommentaryThresholds,
+    ) -> Option<f64> {
+        let Some((rival, gap)) = rival.and_then(|rival| Some((rival, rival.gap_s?))) else {
+            *self = Self::default();
+            return None;
+        };
+        if self.vehicle != Some(rival.vehicle) {
+            *self = Self {
+                vehicle: Some(rival.vehicle),
+                ..Self::default()
+            };
+        }
+        if !green || rival.in_pit_lane || rival.pit_stops != self.pit_stops {
+            self.gaps.clear();
+        }
+        self.pit_stops = rival.pit_stops;
+        if self.gaps.last().is_some_and(|last| gap >= *last) {
+            self.called = None;
+            self.close_called = false;
+        }
+        self.gaps.push(gap);
+        if self.gaps.len() > 3 {
+            self.gaps.remove(0);
+        }
+        let close = gap < t.close_gap_s;
+        let news =
+            self.called.is_none_or(|called| gap <= called / 2.0) || (close && !self.close_called);
+        let [a, b, c] = self.gaps[..] else {
+            return None;
+        };
+        let closing = a - b >= t.closing_s_per_lap && b - c >= t.closing_s_per_lap;
+        if !news || !closing || gap <= t.closing_min_gap_s || gap > t.closing_max_gap_s {
+            return None;
+        }
+        self.called = Some(gap);
+        self.close_called |= close;
+        Some((a - c) / 2.0)
+    }
+}
+
+/// A change of place, until it has held long enough to be one
+#[derive(Clone, Debug)]
+struct PlaceChange {
+    since_s: f64,
+    rival: String,
+    /// Every step of it was a pass on track
+    on_track: bool,
+    clean: bool,
+}
+
+/// The player off the circuit, until the corner's cost is known
+#[derive(Clone, Copy, Debug)]
+struct Excursion {
+    at_s: f64,
+    lap: i64,
+    /// Nobody else may have had a hand in it
+    alone: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SeenLap {
+    lap: i64,
+    time_s: Option<f64>,
+    clean: bool,
+    invalid: bool,
+    place: Option<i64>,
+    /// The car ahead in class at its end, and the gap
+    ahead: Option<(i64, f64)>,
+}
+
+/// What's been said and seen in the current stint
+#[derive(Clone, Debug, Default)]
+struct StintState {
+    stint: Option<i64>,
+    steady_called: bool,
+    corners: BTreeSet<i64>,
+    best_margin: Option<f64>,
+    margin_called: bool,
+    hot_laps: u32,
+    heat_called: bool,
+    /// The lap the pilot heard of it on
+    heat_warned_lap: Option<i64>,
+    heat_ignored: bool,
+    wear_called: bool,
+}
+
+/// Everything followed within one session: started over with each
+#[derive(Clone, Debug, Default)]
+struct Session {
+    previous: PulseSample,
+    mood: MoodState,
+    last_lap: Option<i64>,
+    laps: VecDeque<SeenLap>,
+    best_s: Option<f64>,
+    last_best_lap: Option<i64>,
+    ahead: Trend,
+    behind: Trend,
+    place: Option<i64>,
+    place_change: Option<PlaceChange>,
+    last_pit_lap: Option<i64>,
+    /// The player's lap when a neighbour was last seen in the pit lane
+    rival_pit_laps: HashMap<i64, i64>,
+    rival_pit_called: HashMap<i64, f64>,
+    last_unsafe_s: Option<f64>,
+    /// The last two laps with an impact or damage in them (so a late-lap impact still within
+    /// `blame_clear_s` across start/finish doesn't overwrite the lap it happened on)
+    last_hit_lap: Option<i64>,
+    prev_hit_lap: Option<i64>,
+    excursion: Option<Excursion>,
+    last_mistake_lap: Option<i64>,
+    incidents_called: Option<f64>,
+    solo_incident_laps: VecDeque<i64>,
+    invalid_laps_called: bool,
+    stint: StintState,
+    settle_called: bool,
+    closing_called: bool,
+    waiting: Vec<Raised>,
+    /// The remark handed over, until its outcome: its id, when, and whether it warned of heat
+    handed_over: Option<(u64, f64, bool)>,
+    /// No routine remark before this
+    quiet_until_s: f64,
+}
+
+/// Follows the session and raises the moments worth a remark, with the mood they leave
+#[derive(Debug)]
+pub struct PulseTracker {
+    thresholds: CommentaryThresholds,
+    next_id: u64,
+    session: Option<Session>,
+}
+
+impl PulseTracker {
+    pub fn new(thresholds: CommentaryThresholds) -> Self {
+        Self {
+            thresholds,
+            next_id: 0,
+            session: None,
+        }
+    }
+
+    /// The mood, once a session is followed
+    pub fn mood(&self) -> Option<MoodNow> {
+        self.session.as_ref().map(|session| session.mood.snapshot())
+    }
+
+    /// The spotter told of a car alongside: what happens around then may not be the pilot's doing
+    pub fn record_spotter_traffic(&mut self, session_time_s: f64) {
+        let clear_s = self.thresholds.blame_clear_s;
+        if let Some(session) = &mut self.session {
+            session.last_unsafe_s = Some(session_time_s);
+            if let Some(excursion) = &mut session.excursion
+                && (session_time_s - excursion.at_s).abs() <= clear_s
+            {
+                excursion.alone = false;
+            }
+        }
+    }
+
+    /// What became of a moment `tick` gave
+    pub fn on_outcome(&mut self, id: u64, outcome: CommentaryOutcome, session_time_s: f64) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let Some((_, _, heat)) = session.handed_over.take_if(|(handed, _, _)| *handed == id) else {
+            return;
+        };
+        let pause = match outcome {
+            CommentaryOutcome::Played => {
+                if heat {
+                    session.stint.heat_warned_lap = Some(session.previous.lap);
+                }
+                self.thresholds.cooldown_s
+            }
+            CommentaryOutcome::Dropped | CommentaryOutcome::Silenced => self.thresholds.retry_s,
+        };
+        session.quiet_until_s = session.quiet_until_s.max(session_time_s + pause);
+    }
+
+    /// Takes the session as it is now, and gives the moment to remark on, if there's one
+    pub fn tick(&mut self, sample: &PulseSample, quiet: QuietState) -> Option<CommentaryMoment> {
+        let t = &self.thresholds;
+        let Some(session) =
+            (self.session.as_mut()).filter(|session| session.previous.epoch == sample.epoch)
+        else {
+            self.session = Some(Session::start(sample, t));
+            return None;
+        };
+        session.follow(sample, quiet, t);
+        session.previous = sample.clone();
+        let raised = session.ready(sample, quiet, t)?;
+
+        let id = self.next_id;
+        self.next_id += 1;
+        let kinds = raised.iter().map(|raised| raised.kind).collect::<Vec<_>>();
+        let heat = kinds.contains(&MomentKind::TyreOrBrakeDrift) && session.stint.heat_called;
+        session.handed_over = Some((id, sample.session_time_s, heat));
+        let texts = raised.iter().map(|raised| raised.text.as_str());
+        Some(CommentaryMoment {
+            id,
+            epoch: sample.epoch,
+            session_time_s: sample.session_time_s,
+            summary: unbracket(&texts.collect::<Vec<_>>().join("; ")),
+            bypasses_cooldown: raised.iter().any(|raised| raised.bypasses),
+            allow_after_finish: kinds.contains(&MomentKind::ChequeredFlag),
+            time_sensitive: kinds.iter().any(|kind| !kind.keeps()),
+            priority_supersede: kinds.iter().any(|kind| kind.supersedes()),
+            kinds,
+        })
+    }
+}
+
+impl Session {
+    /// Follows the session from `sample` on: what it already shows isn't news
+    fn start(sample: &PulseSample, t: &CommentaryThresholds) -> Self {
+        let mut session = Self {
+            previous: sample.clone(),
+            last_lap: (sample.last_lap)
+                .filter(|lap| lap.invalid.is_some())
+                .map(|lap| lap.lap),
+            best_s: sample.best_lap_s,
+            place: sample.class_position,
+            incidents_called: near_incident_limit(sample, t),
+            last_pit_lap: sample.in_pit_lane.then_some(sample.lap),
+            ..Self::default()
+        };
+        session.mood.reset(sample.epoch);
+        session.stint.stint = sample.stint;
+        session
+    }
+
+    fn raise(&mut self, kind: MomentKind, s: &PulseSample, text: String) {
+        let vehicle = |rival: &Option<Rival>| rival.as_ref().map(|rival| rival.vehicle);
+        self.waiting.push(Raised {
+            kind,
+            at_s: s.session_time_s,
+            text,
+            about: match kind {
+                MomentKind::PositionChange => s.class_position,
+                MomentKind::CatchingAhead => vehicle(&s.rival_ahead),
+                MomentKind::RivalClosing => vehicle(&s.rival_behind),
+                _ => None,
+            },
+            bypasses: kind == MomentKind::ChequeredFlag,
+        });
+    }
+
+    fn follow(&mut self, s: &PulseSample, quiet: QuietState, t: &CommentaryThresholds) {
+        if self.previous.player_finished {
+            return;
+        }
+        if s.stint != self.stint.stint {
+            self.stint = StintState {
+                stint: s.stint,
+                ..StintState::default()
+            };
+        }
+        if s.in_pit_lane {
+            self.last_pit_lap = Some(s.lap);
+        }
+        for rival in s.rival_ahead.iter().chain(&s.rival_behind) {
+            if rival.in_pit_lane {
+                self.rival_pit_laps.insert(rival.vehicle, s.lap);
+            }
+        }
+
+        self.follow_safety(s, t);
+        self.follow_excursion(s, t);
+        self.follow_limits(s, t);
+        if s.is_race() {
+            self.follow_rival_stops(s, quiet, t);
+            self.follow_place(s, t);
+            self.follow_race_arc(s, t);
+        }
+        if let Some(lap) = s.last_lap
+            && let Some(invalid) = lap.invalid
+            && self.last_lap != Some(lap.lap)
+        {
+            self.last_lap = Some(lap.lap);
+            self.finish_lap(s, lap, invalid, quiet, t);
+        }
+        // The standings may have it before or after the lap
+        self.follow_best(s, t);
+        if s.player_finished && s.is_race() {
+            let place = s.class_position.map_or(String::new(), |place| {
+                let from = (s.grid_position)
+                    .map_or(String::new(), |grid| format!(", from P{grid} on the grid"));
+                format!(", P{place} in class{from}")
+            });
+            let text = format!("Chequered flag: the pilot has finished the race{place}");
+            self.raise(MomentKind::ChequeredFlag, s, text);
+        }
+    }
+
+    /// Notes when somebody else may have had a hand in what happens
+    fn follow_safety(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let damaged = (self.previous.mech_damage_max.zip(s.mech_damage_max))
+            .is_some_and(|(before, now)| now - before > t.blame_damage);
+        let hit = damaged
+            || s.contact
+            || s.last_impact_ago_s
+                .is_some_and(|ago| ago <= t.blame_clear_s);
+        let car_near = (s.nearest_car_track_gap_s).is_some_and(|gap| gap <= t.blame_car_gap_s);
+        if hit || car_near {
+            self.last_unsafe_s = Some(s.session_time_s);
+        }
+        if hit && self.last_hit_lap != Some(s.lap) {
+            self.prev_hit_lap = self.last_hit_lap;
+            self.last_hit_lap = Some(s.lap);
+        }
+        // A car coming past afterwards had no part in it, but an impact may be the reason
+        if hit && let Some(excursion) = &mut self.excursion {
+            excursion.alone = false;
+        }
+    }
+
+    /// Whether what happened just now was the player's doing alone, as far as can be told
+    fn alone(&self, now: f64, t: &CommentaryThresholds) -> bool {
+        self.last_unsafe_s
+            .is_none_or(|at| now - at > t.blame_clear_s)
+    }
+
+    fn follow_excursion(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let now = s.session_time_s;
+        if let Some(at_s) = s.off_track_since_s
+            && self.excursion.is_none_or(|known| known.at_s != at_s)
+        {
+            self.excursion = Some(Excursion {
+                at_s,
+                lap: s.lap,
+                alone: self.alone(now, t),
+            });
+        }
+        let Some(excursion) = self.excursion else {
+            return;
+        };
+        let Some(loss) = (s.off_track_loss.as_ref()).filter(|loss| loss.at_s == excursion.at_s)
+        else {
+            return;
+        };
+        self.excursion = None;
+        let lap = excursion.lap;
+        if excursion.alone && loss.loss_s >= t.mistake_loss_s && self.last_mistake_lap != Some(lap)
+        {
+            self.last_mistake_lap = Some(lap);
+            self.mood
+                .apply_delta(-1.0, Some(format!("off at {} L{lap}", loss.corner)));
+            let text = format!(
+                "The pilot went off on their own at {}, losing {:.1} s",
+                loss.corner, loss.loss_s
+            );
+            self.raise(MomentKind::SelfInflictedMistake, s, text);
+        }
+    }
+
+    fn follow_limits(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let now = s.session_time_s;
+        let warned_one_left = s.track_limit_points_left == Some(1)
+            && (self.previous.track_limit_points_left).is_some_and(|left| left > 1);
+        if warned_one_left {
+            self.solo_incident_laps.clear();
+            self.mood
+                .apply_delta(-1.0, Some(format!("one track limit point left L{}", s.lap)));
+            self.waiting.push(Raised {
+                kind: MomentKind::TrackLimitWarning,
+                at_s: now,
+                text: "One track limit point left before a penalty".into(),
+                about: None,
+                bypasses: true,
+            });
+        }
+
+        match near_incident_limit(s, t) {
+            Some(points)
+                if (self.incidents_called).is_none_or(|said| points >= said + t.incident_step) =>
+            {
+                self.incidents_called = Some(points);
+                let limit = s.max_incident_points.unwrap_or(0.0);
+                let text = format!(
+                    "{points:.0} incident points of the {limit:.0} that mean disqualification \
+                     (they may not all be the pilot's fault)"
+                );
+                self.raise(MomentKind::TrackLimitWarning, s, text);
+            }
+            Some(_) => {}
+            None => self.incidents_called = None,
+        }
+        // iRacing gives one point for running wide: the only sign of it there
+        let one_more = (self.previous.incident_points.zip(s.incident_points))
+            .is_some_and(|(before, now)| now - before == 1.0);
+        if s.sim.as_deref() == Some("iracing") && one_more && self.alone(now, t) {
+            self.solo_incident_laps.push_back(s.lap);
+            self.solo_incident_laps.retain(|lap| s.lap - lap < 3);
+            if self.solo_incident_laps.len() >= 2 {
+                self.solo_incident_laps.clear();
+                self.mood
+                    .apply_delta(-1.0, Some(format!("keeps running wide L{}", s.lap)));
+            }
+        }
+
+        // LMU counts a quarter point for each track limit step: the pilot's own, when alone
+        let cut = (self.previous.incident_points.zip(s.incident_points))
+            .is_some_and(|(before, now)| now > before);
+        if s.sim.as_deref() == Some("lmu") && cut && self.alone(now, t) {
+            if (self.previous.track_limit_points_left).is_some_and(|left| left <= 1) {
+                // Told, and one more would cost a penalty
+                self.mood.apply_delta(
+                    -1.5,
+                    Some(format!(
+                        "another track limit cut with one point left L{}",
+                        s.lap
+                    )),
+                );
+            } else if !warned_one_left {
+                self.solo_incident_laps.push_back(s.lap);
+                self.solo_incident_laps.retain(|lap| s.lap - lap < 3);
+                if self.solo_incident_laps.len() >= 2 {
+                    self.mood
+                        .apply_delta(-1.0, Some(format!("repeated track limit cuts L{}", s.lap)));
+                }
+            }
+        }
+
+        let avoidable = match s.penalty_reason.as_deref() {
+            Some("cut_track" | "cut_track_first" | "cut_track_multiple") => Some("track limits"),
+            Some("pit_speeding") => Some("pit speeding"),
+            // Perhaps not their fault
+            _ => None,
+        };
+        if s.penalties > self.previous.penalties
+            && let Some(why) = avoidable
+        {
+            self.mood
+                .apply_delta(-1.0, Some(format!("{why} penalty L{}", s.lap)));
+        }
+    }
+
+    fn follow_rival_stops(&mut self, s: &PulseSample, quiet: QuietState, t: &CommentaryThresholds) {
+        // After the leader's flag, a car in the pits is a car that finished
+        if s.is_over() {
+            return;
+        }
+        let now = s.session_time_s;
+        let sides = [
+            (self.previous.rival_ahead.clone(), &s.rival_ahead, "ahead"),
+            (
+                self.previous.rival_behind.clone(),
+                &s.rival_behind,
+                "behind",
+            ),
+        ];
+        for (before, rival, side) in sides {
+            let (Some(before), Some(rival)) = (before, rival) else {
+                continue;
+            };
+            let entered =
+                before.vehicle == rival.vehicle && !before.in_pit_lane && rival.in_pit_lane;
+            if !entered {
+                continue;
+            }
+            let again = (self.rival_pit_called.insert(rival.vehicle, now))
+                .is_some_and(|at| now - at < t.cooldown_s);
+            let told = quiet.analyst_running
+                && within(quiet.recent_analyst_rival_stop_s, now, t.rival_stop_quiet_s);
+            if s.lap > 1 && !again && !told {
+                let text = format!("{}, next car {side} in class, has just pitted", rival.name);
+                self.raise(MomentKind::RivalPitted, s, text);
+            }
+        }
+    }
+
+    fn follow_place(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let now = s.session_time_s;
+        let Some(place) = s.class_position else {
+            return;
+        };
+        if s.lap <= 1 || self.place.is_none() {
+            self.place = Some(place);
+            self.place_change = None;
+            return;
+        }
+        if let Some(before) = self.previous.class_position
+            && place != before
+        {
+            // On track, the car passed is the neighbour that was on the other side
+            let (was, is) = match place < before {
+                true => (&self.previous.rival_ahead, &s.rival_behind),
+                false => (&self.previous.rival_behind, &s.rival_ahead),
+            };
+            let passed = (was.as_ref().zip(is.as_ref()))
+                .filter(|(was, is)| was.vehicle == is.vehicle)
+                .map(|(_, is)| is);
+            let pitted = |lap: Option<i64>| lap.is_some_and(|lap| s.lap - lap <= 1);
+            let on_track = passed
+                .is_some_and(|rival| !pitted(self.rival_pit_laps.get(&rival.vehicle).copied()))
+                && !pitted(self.last_pit_lap)
+                && !s.position_estimated;
+            let earlier = self.place_change.take();
+            self.place_change = Some(PlaceChange {
+                since_s: now,
+                rival: passed.map_or(String::new(), |rival| rival.name.clone()),
+                on_track: on_track && earlier.is_none_or(|change| change.on_track),
+                clean: !s.contact,
+            });
+        }
+        if self.place == Some(place) {
+            self.place_change = None;
+            return;
+        }
+        let held = (self.place_change).take_if(|change| now - change.since_s >= t.position_hold_s);
+        let Some(change) = held else {
+            return;
+        };
+        let gained = self.place.is_some_and(|before| place < before);
+        self.place = Some(place);
+        if !change.on_track {
+            return;
+        }
+        let rival = &change.rival;
+        let text = match gained {
+            true => format!("The pilot passed {rival} on track, now P{place} in class"),
+            false => format!("{rival} got past on track, the pilot is now P{place} in class"),
+        };
+        if gained && change.clean {
+            self.mood
+                .apply_delta(1.0, Some(format!("clean pass on {rival} L{}", s.lap)));
+        }
+        self.raise(MomentKind::PositionChange, s, text);
+    }
+
+    fn follow_race_arc(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let (before, done) = (self.previous.race_done(), s.race_done());
+        if before.is_some_and(|before| before < 0.5) && done.is_some_and(|done| done >= 0.5) {
+            self.raise(MomentKind::Halfway, s, "Halfway through the race".into());
+        }
+
+        // A short race isn't in its closing laps from the start
+        let late = done.map_or(s.laps_completed >= 3, |done| done >= 0.5);
+        if !self.closing_called
+            && s.lap > 1
+            && to_go(s, t).is_some()
+            && late
+            && (s.battle_within(t.closing_battle_s) || fuel_tight(s, t))
+        {
+            self.closing_called = true;
+            self.raise(MomentKind::ClosingLaps, s, String::new());
+        }
+    }
+
+    fn finish_lap(
+        &mut self,
+        s: &PulseSample,
+        lap: LapPulse,
+        invalid: bool,
+        quiet: QuietState,
+        t: &CommentaryThresholds,
+    ) {
+        let clean = lap.green && !invalid;
+        let ahead = (s.rival_ahead.as_ref()).and_then(|rival| Some((rival.vehicle, rival.gap_s?)));
+        self.laps.push_back(SeenLap {
+            lap: lap.lap,
+            time_s: lap.time_s,
+            clean,
+            invalid,
+            place: s.class_position,
+            ahead,
+        });
+        if self.laps.len() > RECENT_LAPS {
+            self.laps.pop_front();
+        }
+
+        // Before what this lap adds
+        let hot = hot_spot(s, lap.lap, t).is_some();
+        if clean && !hot {
+            self.mood.on_clean_lap();
+        }
+        self.follow_tyres(s, lap.lap, lap.green, t);
+        self.follow_invalid_laps(s, lap.lap);
+        if clean {
+            self.follow_steady(s, t);
+            self.follow_corners(s, t);
+        }
+        if s.is_race() {
+            self.follow_gaps(s, lap.green, t);
+            if clean && !quiet.analyst_running {
+                self.follow_margin(s, t);
+            }
+            if lap.lap == 2 && !self.settle_called {
+                self.settle_called = true;
+                let moved = (s.grid_position.zip(s.class_position))
+                    .filter(|(grid, place)| (grid - place).abs() >= t.settle_places);
+                if moved.is_some() || s.battle_within(t.settle_gap_s) {
+                    let from = moved.map_or(String::new(), |(grid, _)| {
+                        format!(", from P{grid} on the grid")
+                    });
+                    let text = format!("Two laps in, the race is settling{from}");
+                    self.raise(MomentKind::EarlySettle, s, text);
+                }
+            }
+        }
+    }
+
+    /// The tyres and brakes over the last lap, `green` if it was driven whole: a lap with a stop in
+    /// it (a puncture, then the pit) says nothing of how the tyres wear
+    fn follow_tyres(&mut self, s: &PulseSample, lap: i64, green: bool, t: &CommentaryThresholds) {
+        let Some(tyres) = s.live_tyres.as_ref().filter(|tyres| tyres.lap == lap) else {
+            return;
+        };
+        if green
+            && !s.in_pit_lane
+            && let Some((wear, usual)) = tyres.wear_pct.zip(tyres.stint_wear_pct)
+            && usual > 0.0
+            && wear >= usual * t.wear_spike
+            && wear - usual >= t.wear_spike_min_delta_pct
+        {
+            // An impact on the lap could be somebody else's, however much it cost
+            let hit_on_lap = self.last_hit_lap == Some(lap) || self.prev_hit_lap == Some(lap);
+            if wear - usual >= t.heavy_wear_spike_delta_pct && !hit_on_lap {
+                self.mood
+                    .apply_delta(-1.0, Some(format!("heavy tyre wear spike L{lap}")));
+            }
+            if !self.stint.wear_called {
+                self.stint.wear_called = true;
+                let text = format!(
+                    "Tyre wear jumped to {wear:.1} percent last lap, from {usual:.1} a lap this \
+                     stint"
+                );
+                self.raise(MomentKind::TyreOrBrakeDrift, s, text);
+            }
+        }
+
+        let Some(hot) = hot_spot(s, lap, t) else {
+            self.stint.hot_laps = 0;
+            self.stint.heat_called = false;
+            if self.stint.heat_warned_lap.take().is_some() {
+                self.mood
+                    .apply_delta(0.5, Some(format!("temperatures back under control L{lap}")));
+            }
+            return;
+        };
+        self.stint.hot_laps += 1;
+        let (part, over) = (&hot.part, hot.over_c);
+        let ignored =
+            (self.stint.heat_warned_lap).is_some_and(|warned| lap >= warned + t.ignored_after_laps);
+        if ignored && !self.stint.heat_ignored {
+            self.stint.heat_ignored = true;
+            self.mood
+                .apply_delta(-1.0, Some(format!("{part} still hot after warning L{lap}")));
+            let text = format!(
+                "The pilot was told of the heat and the {part} is still {over:.0} degrees over \
+                 its optimum"
+            );
+            self.raise(MomentKind::TyreIgnoredWarning, s, text);
+        } else if self.stint.hot_laps >= t.hot_laps && !self.stint.heat_called {
+            self.stint.heat_called = true;
+            let text = format!(
+                "The {part} has run {over:.0} degrees over its optimum for {} laps",
+                self.stint.hot_laps
+            );
+            self.raise(MomentKind::TyreOrBrakeDrift, s, text);
+        }
+    }
+
+    fn follow_invalid_laps(&mut self, s: &PulseSample, lap: i64) {
+        let deleted = (self.laps.iter())
+            .filter(|seen| seen.invalid && lap - seen.lap < 3)
+            .count();
+        if deleted < 2 {
+            self.invalid_laps_called = false;
+        } else if !self.invalid_laps_called {
+            self.invalid_laps_called = true;
+            self.mood.apply_delta(
+                -1.0,
+                Some(format!("{deleted} deleted laps in last 3 L{lap}")),
+            );
+            let text = format!("{deleted} of the last 3 laps were deleted for track limits");
+            self.raise(MomentKind::TrackLimitWarning, s, text);
+        }
+    }
+
+    fn follow_best(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let Some(time) = s.best_lap_s else {
+            return;
+        };
+        let before = self.best_s;
+        if before.is_some_and(|best| time >= best) {
+            return;
+        }
+        self.best_s = Some(time);
+        let lap = s.lap - 1;
+        let Some(before) = before.filter(|_| lap >= 3) else {
+            return;
+        };
+        // One nobody has heard of yet gives way to this one
+        let waiting = self.waiting.len();
+        (self.waiting).retain(|raised| {
+            !matches!(
+                raised.kind,
+                MomentKind::ClassBest | MomentKind::PersonalBest
+            )
+        });
+        let unheard = self.waiting.len() < waiting;
+        let took_class_best =
+            (s.class_best_lap_s).is_some_and(|others| time <= others && before > others);
+        let (kind, name) = match took_class_best {
+            true => (MomentKind::ClassBest, CLASS_BEST),
+            false if unheard || before - time >= t.best_lap_improvement_s => {
+                (MomentKind::PersonalBest, PERSONAL_BEST)
+            }
+            false => return,
+        };
+        self.mood.apply_delta(1.0, Some(format!("{name} L{lap}")));
+        let soon = (self.last_best_lap).is_some_and(|last| lap - last <= t.laps_between_bests);
+        if kind == MomentKind::PersonalBest && soon && !unheard {
+            return;
+        }
+        self.last_best_lap = Some(lap);
+        let text = format!(
+            "{}, {:.2} s better than their best before",
+            fmt_lap(Some(time)),
+            before - time
+        );
+        self.raise(kind, s, text);
+    }
+
+    fn follow_steady(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let practice = s.session_type.as_deref() == Some("practice");
+        if self.stint.steady_called || !(practice || s.is_race()) {
+            return;
+        }
+        let run = (self.laps.iter().rev())
+            .take(t.steady_laps)
+            .collect::<Vec<_>>();
+        let times = (run.iter())
+            .filter(|lap| lap.clean)
+            .filter_map(|lap| lap.time_s)
+            .collect::<Vec<_>>();
+        if times.len() < t.steady_laps {
+            return;
+        }
+        let best = times.iter().copied().fold(f64::INFINITY, f64::min);
+        let worst = times.iter().copied().fold(0.0, f64::max);
+        let (now, then) = (run[0], run[run.len() - 1]);
+        let pace = match s.is_race() {
+            // Nobody ahead, not losing to the same car, or another one for a place gained
+            true => match (then.ahead, now.ahead) {
+                (_, None) => true,
+                (Some((was, before)), Some((is, gap))) if was == is => {
+                    gap <= before + t.steady_spread_s
+                }
+                _ => (now.place.zip(then.place)).is_some_and(|(now, then)| now < then),
+            },
+            false => (s.best_lap_s).is_some_and(|pb| worst - pb <= t.steady_off_best_s),
+        };
+        if worst - best > t.steady_spread_s || !pace {
+            return;
+        }
+        self.stint.steady_called = true;
+        let (laps, last) = (times.len(), run[0].lap);
+        self.mood
+            .apply_delta(0.5, Some(format!("{laps} steady laps L{last}")));
+        let text = format!(
+            "{laps} laps in a row within {:.2} s, the best {}",
+            worst - best,
+            fmt_lap(Some(best)),
+        );
+        self.raise(MomentKind::ConsistentStint, s, text);
+    }
+
+    fn follow_corners(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let calm = match s.session_type.as_deref() {
+            Some("practice") => true,
+            Some("race") => !s.battle_within(t.calm_gap_s),
+            _ => false,
+        };
+        if let Some(corner) = s.worst_repeated_corner.as_ref()
+            && calm
+            && s.race_left_for_tip(t)
+            && corner.loss_s >= t.corner_loss_s
+            && self.stint.corners.insert(corner.turn)
+        {
+            let text = format!(
+                "Losing {:.1} s at {} on each of the last two laps against the pilot's own \
+                 usual pass",
+                corner.loss_s, corner.name
+            );
+            self.raise(MomentKind::RepeatedCornerLoss, s, text);
+        }
+    }
+
+    fn follow_gaps(&mut self, s: &PulseSample, green: bool, t: &CommentaryThresholds) {
+        let ahead = self.ahead.follow(s.rival_ahead.as_ref(), green, t);
+        if let (Some(rate), Some(rival)) = (ahead, &s.rival_ahead) {
+            let text = format!(
+                "Catching {} ahead in class by {rate:.1} s a lap",
+                rival.name
+            );
+            self.raise(MomentKind::CatchingAhead, s, text);
+        }
+        let behind = self.behind.follow(s.rival_behind.as_ref(), green, t);
+        if let (Some(rate), Some(rival)) = (behind, &s.rival_behind) {
+            let text = format!(
+                "{} behind in class is closing by {rate:.1} s a lap",
+                rival.name
+            );
+            self.raise(MomentKind::RivalClosing, s, text);
+        }
+    }
+
+    fn follow_margin(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
+        let Some(margin) = s.fuel_margin_laps else {
+            return;
+        };
+        let best = (self.stint.best_margin).map_or(margin, |best| best.max(margin));
+        self.stint.best_margin = Some(best);
+        if !self.stint.margin_called && best >= t.margin_safe_laps && margin <= t.margin_tight_laps
+        {
+            self.stint.margin_called = true;
+            let text = format!(
+                "Fuel to the flag has gone from {best:.1} laps in hand to {margin:.1} this stint"
+            );
+            self.raise(MomentKind::FuelMarginTight, s, text);
+        }
+    }
+
+    /// The moments to remark on now: none while the radio should stay quiet
+    fn ready(
+        &mut self,
+        s: &PulseSample,
+        quiet: QuietState,
+        t: &CommentaryThresholds,
+    ) -> Option<Vec<Raised>> {
+        let now = s.session_time_s;
+        let qualifying = s.session_type.as_deref() == Some("qualifying");
+        self.waiting.retain(|raised| {
+            let keep = match raised.kind.keeps() {
+                _ if qualifying => t.keep_qualifying_s,
+                true => t.keep_warning_s,
+                false => t.keep_s,
+            };
+            let finished = s.player_finished && raised.kind != MomentKind::ChequeredFlag;
+            now - raised.at_s <= keep && !finished && told(raised, s, t).is_some()
+        });
+        let first = self.waiting.first()?.at_s;
+        let urgent = self.waiting.iter().any(|raised| raised.bypasses);
+        let supersedes = self.waiting.iter().any(|raised| raised.kind.supersedes());
+
+        let opening_lap = s.is_race() && s.lap <= 1;
+        let stopped = s.under_fcy || s.phase.as_deref() == Some("stopped");
+        let busy = opening_lap || stopped || s.in_garage || s.in_quali_hot_lap;
+        let breathing = quiet.analyst_call_active
+            || within(quiet.last_analyst_played_s, now, t.breathing_s)
+            || within(quiet.last_qa_finished_s, now, t.breathing_s);
+        let handed_over =
+            (self.handed_over).is_some_and(|(_, at, _)| within(Some(at), now, t.outcome_within_s));
+        let too_soon = now - first < t.batch_s || now < self.quiet_until_s;
+        if busy || breathing || (handed_over && !supersedes) || (too_soon && !urgent) {
+            return None;
+        }
+        let mut raised = std::mem::take(&mut self.waiting);
+        raised.sort_by_key(|raised| raised.kind);
+        raised.truncate(MAX_KINDS);
+        for raised in &mut raised {
+            raised.text = told(raised, s, t)?;
+        }
+        Some(raised)
+    }
+}
+
+/// What ran too hot over the last lap
+fn hot_spot<'a>(s: &'a PulseSample, lap: i64, t: &CommentaryThresholds) -> Option<&'a HotSpot> {
+    let tyres = s.live_tyres.as_ref().filter(|tyres| tyres.lap == lap)?;
+    let over =
+        |part: &'a Option<HotSpot>, limit_c| part.as_ref().filter(|hot| hot.over_c >= limit_c);
+    over(&tyres.hot_tyre, t.tyre_hot_c).or(over(&tyres.hot_brake, t.brake_hot_c))
+}
+
+/// The incident points, once they're near the ones that disqualify. LMU has none: its points count
+/// track limit steps and their limit is a penalty, which `track_limit_points_left` warns of.
+fn near_incident_limit(s: &PulseSample, t: &CommentaryThresholds) -> Option<f64> {
+    if s.sim.as_deref() == Some("lmu") {
+        return None;
+    }
+    let (points, limit) = s.incident_points.zip(s.max_incident_points)?;
+    (limit > 0.0 && points >= limit * t.incident_share).then_some(points)
+}
+
+/// Whether `at` was less than `seconds` ago
+fn within(at: Option<f64>, now: f64, seconds: f64) -> bool {
+    at.is_some_and(|at| (0.0..seconds).contains(&(now - at)))
+}
+
+/// What to say of a moment that may have waited, with how things are now: none once it's no longer
+/// true
+fn told(raised: &Raised, s: &PulseSample, t: &CommentaryThresholds) -> Option<String> {
+    let text = &raised.text;
+    let gap = |rival: &Option<Rival>| {
+        let rival = (rival.as_ref()).filter(|rival| raised.about == Some(rival.vehicle))?;
+        let on_tyres = (rival.compound.as_ref())
+            .map_or(String::new(), |compound| format!(", on {compound} tyres"));
+        Some(format!("{text}, gap now {:.1} s{on_tyres}", rival.gap_s?))
+    };
+    match raised.kind {
+        MomentKind::PositionChange => (s.class_position == raised.about).then(|| text.clone()),
+        MomentKind::CatchingAhead => gap(&s.rival_ahead),
+        MomentKind::RivalClosing => gap(&s.rival_behind),
+        // Nothing to act on once the leader has taken the flag
+        MomentKind::RivalPitted | MomentKind::RepeatedCornerLoss if s.is_over() => None,
+        MomentKind::ClassBest | MomentKind::PersonalBest => {
+            let fastest =
+                (s.best_lap_s.zip(s.class_best_lap_s)).is_some_and(|(mine, others)| mine <= others);
+            let name = if fastest { CLASS_BEST } else { PERSONAL_BEST };
+            let place = (s.class_position.filter(|_| !s.is_race()))
+                .map_or(String::new(), |place| format!(", P{place} in class"));
+            Some(format!("The pilot's {name}: {text}{place}"))
+        }
+        MomentKind::ClosingLaps => {
+            let fuel = match fuel_tight(s, t) {
+                true => ", fuel is tight to the flag",
+                false => "",
+            };
+            Some(format!("{}{}{fuel}", to_go(s, t)?, standing(s)))
+        }
+        MomentKind::ConsistentStint if !s.is_race() => Some(text.clone()),
+        MomentKind::EarlySettle | MomentKind::Halfway | MomentKind::ConsistentStint => {
+            Some(format!("{text}{}", standing(s)))
+        }
+        _ => Some(text.clone()),
+    }
+}
+
+/// What's left of the race, once that's little
+fn to_go(s: &PulseSample, t: &CommentaryThresholds) -> Option<String> {
+    let laps = s.laps_left.filter(|left| *left <= t.closing_laps);
+    let time = (s.time_left_s).filter(|left| *left > 0.0 && *left <= t.closing_time_s);
+    match (laps, time) {
+        (Some(laps), _) => Some(format!("{laps} laps to go")),
+        (None, Some(time)) => Some(format!("{:.0} minutes to go", (time / 60.0).ceil())),
+        (None, None) => None,
+    }
+}
+
+fn fuel_tight(s: &PulseSample, t: &CommentaryThresholds) -> bool {
+    (s.fuel_margin_laps).is_some_and(|margin| margin <= t.margin_tight_laps)
+}
+
+/// e.g. `, P4 in class, Moreau 2.1 s ahead, Fischer 4.0 s behind`
+fn standing(s: &PulseSample) -> String {
+    let mut text = (s.class_position).map_or(String::new(), |p| format!(", P{p} in class"));
+    for (rival, side) in [(&s.rival_ahead, "ahead"), (&s.rival_behind, "behind")] {
+        if let Some(rival) = rival
+            && let Some(gap) = rival.gap_s
+        {
+            text.push_str(&format!(", {} {gap:.1} s {side}", rival.name));
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engineer::commentary::mood::MoodLevel;
+
+    const LAP_S: f64 = 100.0;
+
+    /// A session driven a lap at a time
+    struct Run {
+        tracker: PulseTracker,
+        s: PulseSample,
+        quiet: QuietState,
+    }
+
+    fn rival(vehicle: i64, name: &str, gap_s: f64) -> Option<Rival> {
+        Some(Rival {
+            vehicle,
+            name: name.into(),
+            gap_s: Some(gap_s),
+            ..Rival::default()
+        })
+    }
+
+    impl Run {
+        fn new(sim: &str, session_type: &str) -> Self {
+            let mut run = Self {
+                tracker: PulseTracker::new(CommentaryThresholds::default()),
+                s: PulseSample {
+                    epoch: 1,
+                    sim: Some(sim.into()),
+                    session_type: Some(session_type.into()),
+                    phase: Some("green".into()),
+                    session_time_s: 1000.0,
+                    lap: 5,
+                    laps_completed: 4,
+                    stint: Some(1),
+                    class_position: Some(5),
+                    grid_position: Some(5),
+                    ..PulseSample::default()
+                },
+                quiet: QuietState::default(),
+            };
+            assert_eq!(run.tick(), None, "what's there at the start isn't news");
+            run
+        }
+
+        fn tick(&mut self) -> Option<CommentaryMoment> {
+            self.tracker.tick(&self.s, self.quiet)
+        }
+
+        /// A second at a time, until a moment
+        fn wait(&mut self, seconds: u32) -> Option<CommentaryMoment> {
+            (0..seconds).find_map(|_| {
+                self.s.session_time_s += 1.0;
+                self.tick()
+            })
+        }
+
+        /// The lap ends, in `time_s`, and the simulator counts it unless it's invalid
+        fn end_lap(&mut self, time_s: f64, invalid: bool) -> Option<CommentaryMoment> {
+            if !invalid {
+                let best = self.s.best_lap_s.map_or(time_s, |best| best.min(time_s));
+                self.s.best_lap_s = Some(best);
+            }
+            self.cross_line(time_s, invalid)
+        }
+
+        fn cross_line(&mut self, time_s: f64, invalid: bool) -> Option<CommentaryMoment> {
+            self.s.session_time_s += LAP_S;
+            self.s.last_lap = Some(LapPulse {
+                lap: self.s.lap,
+                time_s: Some(time_s),
+                invalid: Some(invalid),
+                green: true,
+            });
+            self.s.lap += 1;
+            self.s.laps_completed += 1;
+            self.tick()
+        }
+
+        /// The moment is heard
+        fn played(&mut self, moment: &CommentaryMoment) {
+            let now = self.s.session_time_s;
+            self.tracker
+                .on_outcome(moment.id, CommentaryOutcome::Played, now);
+        }
+
+        fn score(&self) -> f32 {
+            self.tracker.mood().unwrap().score
+        }
+    }
+
+    #[test]
+    fn rival_closing_requires_two_green_laps_and_rearms_only_on_halving_or_reversal() {
+        let mut run = Run::new("lmu", "race");
+        run.s.rival_ahead = None;
+        // Laps of no note of their own
+        let lap = |run: &mut Run, gap: f64, time: f64| {
+            run.s.rival_behind = rival(7, "Moreau", gap);
+            let moment = run.end_lap(time, false).or_else(|| run.wait(3));
+            if let Some(moment) = &moment {
+                run.played(moment);
+            }
+            moment.filter(|moment| moment.kinds.contains(&MomentKind::RivalClosing))
+        };
+        assert_eq!(lap(&mut run, 6.0, 110.0), None);
+        assert_eq!(
+            lap(&mut run, 5.5, 112.0),
+            None,
+            "one lap of it isn't a trend"
+        );
+        let moment = lap(&mut run, 5.0, 114.0).expect("two laps");
+        assert!(
+            moment
+                .summary
+                .contains("Moreau behind in class is closing by 0.5 s a lap, gap now 5.0 s"),
+            "{}",
+            moment.summary
+        );
+        assert_eq!(lap(&mut run, 4.5, 116.0), None, "told already");
+        assert_eq!(lap(&mut run, 3.5, 118.0), None);
+        assert!(lap(&mut run, 2.4, 120.0).is_some(), "the gap halved");
+        assert_eq!(lap(&mut run, 2.0, 122.0), None);
+        assert!(lap(&mut run, 1.4, 124.0).is_some(), "it's a battle now");
+        // Reversed, then closing again
+        assert_eq!(lap(&mut run, 3.0, 126.0), None);
+        assert_eq!(lap(&mut run, 2.6, 128.0), None);
+        assert!(lap(&mut run, 2.2, 130.0).is_some());
+
+        // Too slow a trend, too far away, and not green
+        let mut run = Run::new("lmu", "race");
+        for gap in [6.0, 5.8, 5.6, 5.4] {
+            assert_eq!(lap(&mut run, gap, 110.0 + gap), None);
+        }
+        let mut run = Run::new("lmu", "race");
+        for gap in [12.0, 11.0, 10.0, 9.0] {
+            assert_eq!(lap(&mut run, gap, 110.0 + gap), None);
+        }
+    }
+
+    #[test]
+    fn position_change_ignores_lap_1_pit_swaps_and_holds_12s() {
+        let start = || {
+            let mut run = Run::new("rrre", "race");
+            run.s.rival_ahead = rival(7, "Moreau", 0.4);
+            run.s.rival_behind = rival(8, "Fischer", 3.0);
+            assert_eq!(run.wait(2), None);
+            run
+        };
+        let pass = |run: &mut Run| {
+            run.s.class_position = Some(4);
+            run.s.rival_ahead = rival(6, "Costa", 5.0);
+            run.s.rival_behind = rival(7, "Moreau", 0.4);
+        };
+        let mut run = start();
+        pass(&mut run);
+        assert_eq!(run.wait(12), None, "it has to hold");
+        let moment = run.wait(4).expect("a pass");
+        assert_eq!(moment.kinds, [MomentKind::PositionChange]);
+        assert_eq!(
+            moment.summary,
+            "The pilot passed Moreau on track, now P4 in class"
+        );
+        assert_eq!(run.score(), 1.0);
+
+        // Given back before it held
+        let mut run = start();
+        pass(&mut run);
+        run.wait(5);
+        run.s.class_position = Some(5);
+        run.s.rival_ahead = rival(7, "Moreau", 0.4);
+        run.s.rival_behind = rival(8, "Fischer", 3.0);
+        assert_eq!(run.wait(40), None);
+
+        // They pitted, we pitted, or it's an estimate
+        for case in 0..3 {
+            let mut run = start();
+            if case == 0 {
+                run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+                run.tick();
+            }
+            run.s.in_pit_lane = case == 1;
+            run.tick();
+            pass(&mut run);
+            run.s.position_estimated = case == 2;
+            let moment = run.wait(40);
+            assert!(
+                moment.is_none_or(|moment| moment.kinds == [MomentKind::RivalPitted]),
+                "case {case}"
+            );
+            assert_eq!(run.score(), 0.0);
+        }
+
+        // The opening lap shuffles everybody
+        let mut run = start();
+        run.s.epoch = 2;
+        run.s.lap = 1;
+        run.tick();
+        pass(&mut run);
+        assert_eq!(run.wait(40), None);
+        run.s.lap = 2;
+        assert_eq!(run.wait(40), None);
+    }
+
+    #[test]
+    fn rival_pitted_is_told_once_and_left_to_the_analyst_when_it_looked() {
+        let mut run = Run::new("iracing", "race");
+        run.s.rival_ahead = rival(7, "Moreau", 2.0);
+        run.tick();
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        let moment = run.wait(4).expect("a stop");
+        assert_eq!(moment.kinds, [MomentKind::RivalPitted]);
+        assert!(
+            moment
+                .summary
+                .starts_with("Moreau, next car ahead in class")
+        );
+
+        let mut run = Run::new("lmu", "race");
+        run.s.rival_ahead = rival(7, "Moreau", 2.0);
+        run.tick();
+        run.quiet.analyst_running = true;
+        run.quiet.recent_analyst_rival_stop_s = Some(run.s.session_time_s);
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert_eq!(run.wait(10), None);
+    }
+
+    #[test]
+    fn pb_class_best_and_same_lap_batching_coalesce_within_1_5s() {
+        let mut run = Run::new("lmu", "race");
+        run.s.class_best_lap_s = Some(99.0);
+        run.s.rival_ahead = rival(7, "Moreau", 6.0);
+        assert_eq!(run.end_lap(101.0, false), None, "the first time is no best");
+        run.s.rival_ahead = rival(7, "Moreau", 5.5);
+        run.end_lap(102.0, false);
+        assert_eq!(run.wait(5), None);
+        run.s.rival_ahead = rival(7, "Moreau", 5.0);
+        assert_eq!(run.end_lap(100.8, false), None, "collected first");
+        let moment = run.wait(3).expect("both in one");
+        assert_eq!(
+            moment.kinds,
+            [MomentKind::CatchingAhead, MomentKind::PersonalBest]
+        );
+        assert!(
+            moment
+                .summary
+                .contains("personal best: 1:40.800, 0.20 s better"),
+            "{}",
+            moment.summary
+        );
+        assert_eq!(run.score(), 1.0);
+        run.played(&moment);
+
+        // Barely better isn't worth a word
+        assert_eq!(run.end_lap(100.7, false).or_else(|| run.wait(20)), None);
+        // Nor a deleted lap
+        assert_eq!(run.end_lap(98.0, true).or_else(|| run.wait(20)), None);
+        // The class's fastest is, by however little
+        run.s.class_best_lap_s = Some(100.69);
+        let moment = run.end_lap(100.65, false).or_else(|| run.wait(3));
+        assert_eq!(moment.unwrap().kinds, [MomentKind::ClassBest]);
+    }
+
+    #[test]
+    fn best_is_the_one_the_simulator_counts() {
+        let mut run = Run::new("iracing", "practice");
+        run.end_lap(101.0, false);
+        // Off track on it: iRacing doesn't count it, and doesn't say why
+        assert_eq!(run.cross_line(99.0, false).or_else(|| run.wait(5)), None);
+        assert_eq!(run.score(), 0.0);
+        // The standings may have it a little later than the lap
+        assert_eq!(run.cross_line(100.5, false).or_else(|| run.wait(2)), None);
+        run.s.best_lap_s = Some(100.5);
+        let moment = run.wait(4).expect("a best");
+        assert_eq!(moment.kinds, [MomentKind::PersonalBest]);
+        assert!(moment.summary.contains("1:40.500, 0.50 s better"));
+    }
+
+    #[test]
+    fn moment_kept_waiting_tells_how_things_are_by_then() {
+        // Passed, and passed back before the radio was free
+        let mut run = Run::new("rrre", "race");
+        run.s.rival_ahead = rival(7, "Moreau", 0.4);
+        run.s.rival_behind = rival(8, "Fischer", 3.0);
+        run.tick();
+        run.quiet.analyst_call_active = true;
+        run.s.class_position = Some(4);
+        run.s.rival_ahead = rival(6, "Costa", 5.0);
+        run.s.rival_behind = rival(7, "Moreau", 0.4);
+        assert_eq!(run.wait(14), None);
+        run.s.class_position = Some(5);
+        run.s.rival_ahead = rival(7, "Moreau", 0.4);
+        run.s.rival_behind = rival(8, "Fischer", 3.0);
+        run.quiet.analyst_call_active = false;
+        assert_eq!(run.wait(5), None);
+
+        // The car that was closing has gone, or is closer by now
+        for gone in [true, false] {
+            let mut run = Run::new("lmu", "race");
+            run.quiet.analyst_call_active = true;
+            for gap in [6.0, 5.5, 5.0] {
+                run.s.rival_behind = rival(8, "Fischer", gap);
+                run.end_lap(110.0 - gap, false);
+            }
+            run.s.rival_behind = match gone {
+                true => rival(9, "Costa", 20.0),
+                false => rival(8, "Fischer", 4.6),
+            };
+            run.quiet.analyst_call_active = false;
+            let moment = run.wait(4);
+            match gone {
+                true => assert_eq!(moment, None),
+                false => assert_eq!(
+                    moment.unwrap().summary,
+                    "Fischer behind in class is closing by 0.5 s a lap, gap now 4.6 s"
+                ),
+            }
+        }
+
+        // A best in qualifying, heard once the flying lap after it is over
+        let mut run = Run::new("lmu", "qualifying");
+        run.s.class_best_lap_s = Some(100.0);
+        run.end_lap(101.0, false);
+        run.s.in_quali_hot_lap = true;
+        run.end_lap(99.0, false);
+        run.s.class_best_lap_s = Some(98.9);
+        run.s.class_position = Some(2);
+        run.s.in_quali_hot_lap = false;
+        let moment = run.wait(4).expect("still a personal best");
+        assert_eq!(
+            moment.summary,
+            "The pilot's personal best: 1:39.000, 2.00 s better than their best before, \
+             P2 in class"
+        );
+
+        // Two in a row: only the last is told
+        let mut run = Run::new("lmu", "qualifying");
+        run.end_lap(101.0, false);
+        run.s.in_quali_hot_lap = true;
+        run.end_lap(100.0, false);
+        run.end_lap(99.0, false);
+        run.s.in_quali_hot_lap = false;
+        let moment = run.wait(4).expect("the last one");
+        assert!(moment.summary.contains("1:39.000"), "{}", moment.summary);
+        assert!(!moment.summary.contains("1:40.000"), "{}", moment.summary);
+
+        // The race's landmarks, with the standings and the laps left as they are
+        let mut run = Run::new("rrre", "race");
+        run.s.max_laps = Some(20);
+        run.s.laps_left = Some(6);
+        run.s.rival_ahead = rival(7, "Moreau", 4.0);
+        run.s.laps_completed = 13;
+        run.tick();
+        run.quiet.analyst_call_active = true;
+        run.s.laps_left = Some(5);
+        run.end_lap(110.0, false);
+        run.s.laps_left = Some(4);
+        run.s.rival_ahead = rival(7, "Moreau", 2.5);
+        run.quiet.analyst_call_active = false;
+        assert_eq!(
+            run.wait(4).expect("the closing laps").summary,
+            "4 laps to go, P5 in class, Moreau 2.5 s ahead"
+        );
+    }
+
+    #[test]
+    fn lap_still_to_be_judged_waits_for_its_verdict() {
+        let mut run = Run::new("lmu", "practice");
+        run.end_lap(101.0, false);
+        run.end_lap(99.0, false);
+        run.s.last_lap.as_mut().unwrap().invalid = None;
+        run.s.last_lap.as_mut().unwrap().lap += 1;
+        run.s.last_lap.as_mut().unwrap().time_s = Some(90.0);
+        let first = run.wait(5).expect("the lap before");
+        assert!(first.summary.contains("1:39.000"), "{}", first.summary);
+        run.s.last_lap.as_mut().unwrap().invalid = Some(true);
+        assert_eq!(run.wait(5), None);
+    }
+
+    #[test]
+    fn steady_run_lifts_the_mood_once_a_stint() {
+        let mut run = Run::new("iracing", "practice");
+        run.s.best_lap_s = Some(100.0);
+        run.s.epoch = 2;
+        run.tick();
+        for time in [100.2, 100.3, 100.1] {
+            assert_eq!(run.end_lap(time, false).or_else(|| run.wait(3)), None);
+        }
+        let moment = run.end_lap(100.25, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::ConsistentStint]);
+        assert_eq!(run.score(), 0.5);
+        run.played(&moment);
+        run.end_lap(100.2, false);
+        assert_eq!(run.wait(100), None, "once a stint");
+    }
+
+    #[test]
+    fn steady_run_in_a_race_survives_a_pass_but_not_a_fade() {
+        // Each lap's time, with the place and the car ahead at its end
+        let steady = |laps: [(f64, i64, Option<Rival>); 4]| {
+            let mut run = Run::new("lmu", "race");
+            run.s.best_lap_s = Some(99.0);
+            let mut kinds = Vec::new();
+            for (time, place, ahead) in laps {
+                run.s.class_position = Some(place);
+                run.s.rival_ahead = ahead;
+                let moment = run.end_lap(time, false).or_else(|| run.wait(3));
+                kinds.extend(moment.into_iter().flat_map(|moment| moment.kinds));
+            }
+            kinds.contains(&MomentKind::ConsistentStint)
+        };
+        let moreau = |gap| rival(7, "Moreau", gap);
+        let costa = |gap| rival(6, "Costa", gap);
+        let on_pace = [100.0, 100.42, 99.94, 100.40];
+        let with = |times: [f64; 4], ahead: [(i64, Option<Rival>); 4]| {
+            let mut ahead = ahead.into_iter();
+            steady(times.map(|time| {
+                let (place, rival) = ahead.next().unwrap();
+                (time, place, rival)
+            }))
+        };
+        let behind_moreau = |gaps: [f64; 4]| gaps.map(|gap| (5, moreau(gap)));
+
+        assert!(with(on_pace, behind_moreau([9.0; 4])));
+        let passed = || {
+            [
+                (5, moreau(0.5)),
+                (5, moreau(0.3)),
+                (4, costa(9.0)),
+                (4, costa(9.1)),
+            ]
+        };
+        assert!(with(on_pace, passed()), "a place gained");
+        let leading = [(2, moreau(0.5)), (2, moreau(0.3)), (1, None), (1, None)];
+        assert!(with(on_pace, leading), "nobody left ahead");
+
+        let lost = [
+            (4, costa(9.0)),
+            (4, costa(9.1)),
+            (5, moreau(0.3)),
+            (5, moreau(0.5)),
+        ];
+        assert!(!with(on_pace, lost), "a place lost");
+        let dropped = behind_moreau([9.0, 9.3, 9.6, 9.9]);
+        assert!(!with(on_pace, dropped), "losing to the car ahead");
+        let fading = [100.0, 100.2, 100.4, 100.6];
+        assert!(!with(fading, passed()), "fading");
+        let sloppy = [100.0, 100.9, 100.1, 100.7];
+        assert!(!with(sloppy, behind_moreau([9.0; 4])), "sloppy");
+    }
+
+    /// Off with `during` true of that second, the loss known a few seconds later
+    fn go_off(run: &mut Run, during: impl Fn(&mut PulseSample)) -> Option<CommentaryMoment> {
+        run.s.session_time_s += 1.0;
+        let at_s = run.s.session_time_s;
+        run.s.off_track_since_s = Some(at_s);
+        let alone = run.s.clone();
+        during(&mut run.s);
+        assert_eq!(run.tick(), None);
+        run.s = PulseSample {
+            mech_damage_max: run.s.mech_damage_max,
+            ..alone
+        };
+        assert_eq!(run.wait(6), None);
+        run.s.off_track_since_s = None;
+        run.s.off_track_loss = Some(OffTrackLoss {
+            at_s,
+            loss_s: 2.5,
+            corner: "Copse".into(),
+        });
+        run.tick().or_else(|| run.wait(4))
+    }
+
+    #[test]
+    fn rrre_off_track_with_nearby_car_or_damage_never_blames_even_without_spotter() {
+        // RaceRoom reports no impacts
+        let start = || {
+            let mut run = Run::new("rrre", "qualifying");
+            run.s.mech_damage_max = Some(0.0);
+            run.s.nearest_car_track_gap_s = Some(9.0);
+            run.tick();
+            run
+        };
+        let mut run = start();
+        let moment = go_off(&mut run, |_| {}).expect("alone, it's on the pilot");
+        assert_eq!(moment.kinds, [MomentKind::SelfInflictedMistake]);
+        assert_eq!(
+            moment.summary,
+            "The pilot went off on their own at Copse, losing 2.5 s"
+        );
+        assert_eq!(run.score(), -1.0);
+
+        let mut run = start();
+        assert_eq!(
+            go_off(&mut run, |s| s.nearest_car_track_gap_s = Some(1.2)),
+            None
+        );
+        assert_eq!(run.score(), 0.0);
+        let mut run = start();
+        assert_eq!(go_off(&mut run, |s| s.mech_damage_max = Some(0.2)), None);
+        assert_eq!(run.score(), 0.0);
+        // The other sims' signs of somebody else
+        let mut run = start();
+        assert_eq!(go_off(&mut run, |s| s.last_impact_ago_s = Some(0.5)), None);
+        let mut run = start();
+        assert_eq!(go_off(&mut run, |s| s.contact = true), None);
+        let mut run = start();
+        let now = run.s.session_time_s;
+        run.tracker.record_spotter_traffic(now);
+        assert_eq!(go_off(&mut run, |_| {}), None);
+        assert_eq!(run.score(), 0.0);
+    }
+
+    #[test]
+    fn iracing_skips_non_live_tyres_keeps_75pct_incidents_mood_neutral_and_drops_mood_only_on_solo_1x()
+     {
+        let start = |points: f64| {
+            let mut run = Run::new("iracing", "race");
+            run.s.epoch = 2;
+            run.s.max_incident_points = Some(16.0);
+            run.s.incident_points = Some(points);
+            run.s.live_tyres = None;
+            run.s.nearest_car_track_gap_s = Some(20.0);
+            run.tick();
+            run
+        };
+        let mut run = start(8.0);
+        run.s.incident_points = Some(12.0);
+        let moment = run.wait(4).expect("near the limit");
+        assert_eq!(moment.kinds, [MomentKind::TrackLimitWarning]);
+        assert!(moment.summary.contains("12 incident points of the 16"));
+        assert!(!moment.bypasses_cooldown);
+        assert_eq!(run.score(), 0.0, "four at once can be anybody's fault");
+        run.played(&moment);
+        assert_eq!(run.wait(100), None, "once at that count");
+        run.s.incident_points = Some(14.0);
+        assert!(run.wait(4).is_some(), "two more");
+
+        // One at a time and alone is running wide
+        let mut run = start(0.0);
+        run.s.incident_points = Some(1.0);
+        run.tick();
+        assert_eq!(run.score(), 0.0, "once is nothing");
+        run.s.lap += 1;
+        run.s.session_time_s += 100.0;
+        run.s.incident_points = Some(2.0);
+        run.tick();
+        assert_eq!(run.score(), -1.0);
+
+        // With a car next to it, it may have been pushed
+        let mut run = start(0.0);
+        run.s.nearest_car_track_gap_s = Some(0.5);
+        for points in 1..4 {
+            run.s.session_time_s += 30.0;
+            run.s.incident_points = Some(f64::from(points));
+            run.tick();
+        }
+        assert_eq!(run.score(), 0.0);
+    }
+
+    #[test]
+    fn lmu_track_limit_counter_never_warns_of_disqualification_but_other_sims_do() {
+        // LMU's points are track limit steps / 4 and 3 points is a penalty, not a disqualification
+        let mut run = Run::new("lmu", "race");
+        run.s.epoch = 2;
+        run.s.max_incident_points = Some(3.0);
+        run.s.incident_points = Some(0.0);
+        run.s.track_limit_points_left = Some(2);
+        run.tick();
+        run.s.incident_points = Some(2.25);
+        run.s.track_limit_points_left = Some(1);
+        let moment = run.wait(4).expect("the track limit warning");
+        assert_eq!(moment.kinds, [MomentKind::TrackLimitWarning]);
+        assert!(moment.summary.contains("track limit point left"));
+        assert!(!moment.summary.contains("disqualification"));
+        run.played(&moment);
+        assert_eq!(run.wait(100), None, "no second warning off the same counter");
+
+        for sim in ["iracing", "rrre"] {
+            let mut run = Run::new(sim, "race");
+            run.s.epoch = 2;
+            run.s.max_incident_points = Some(3.0);
+            run.s.incident_points = Some(0.0);
+            run.tick();
+            run.s.incident_points = Some(2.25);
+            let moment = run.wait(4).unwrap_or_else(|| panic!("{sim} warns near the limit"));
+            assert!(moment.summary.contains("disqualification"), "{sim}");
+        }
+    }
+
+    #[test]
+    fn tyre_overheat_nudges_once_then_escalates_mood_if_ignored_two_laps_later() {
+        let tyres = |lap: i64, over_c: f64| {
+            Some(LiveTyrePulse {
+                lap,
+                hot_tyre: Some(HotSpot {
+                    part: "front left tyre".into(),
+                    over_c,
+                }),
+                ..LiveTyrePulse::default()
+            })
+        };
+        let lap = |run: &mut Run, over_c: f64| {
+            run.s.live_tyres = tyres(run.s.lap, over_c);
+            // Slower and slower: no best, no steady run
+            let time = 100.0 + run.s.lap as f64;
+            run.end_lap(time, false).or_else(|| run.wait(3))
+        };
+        for heard in [true, false] {
+            let mut run = Run::new("lmu", "race");
+            assert_eq!(lap(&mut run, 18.0), None, "one lap isn't a drift");
+            let moment = lap(&mut run, 18.0).expect("two are");
+            assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
+            assert_eq!(run.score(), 0.0, "the first word is only a word");
+            let outcome = match heard {
+                true => CommentaryOutcome::Played,
+                false => CommentaryOutcome::Silenced,
+            };
+            let now = run.s.session_time_s;
+            run.tracker.on_outcome(moment.id, outcome, now);
+
+            assert_eq!(lap(&mut run, 18.0), None);
+            let second = lap(&mut run, 18.0);
+            let third = second.or_else(|| lap(&mut run, 18.0));
+            match heard {
+                true => {
+                    let moment = third.expect("ignored");
+                    assert_eq!(moment.kinds, [MomentKind::TyreIgnoredWarning]);
+                    assert_eq!(run.score(), -1.0);
+                    run.played(&moment);
+                    // Back where they belong
+                    lap(&mut run, 2.0);
+                    assert!(run.score() > -0.6 && run.score() < 0.0, "{}", run.score());
+                }
+                // Nobody told them
+                false => {
+                    assert_eq!(third, None);
+                    assert_eq!(run.score(), 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn global_cooldown_applies_only_after_played_while_chequered_and_last_track_limit_bypass() {
+        let start = || {
+            let mut run = Run::new("lmu", "race");
+            run.s.track_limit_points_left = Some(3);
+            run.s.rival_ahead = rival(7, "Moreau", 30.0);
+            run.tick();
+            run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+            let moment = run.wait(3).unwrap();
+            (run, moment)
+        };
+        let next = |run: &mut Run| {
+            run.s.rival_behind = rival(8, "Fischer", 30.0);
+            run.tick();
+            run.s.rival_behind.as_mut().unwrap().in_pit_lane = true;
+        };
+
+        let (mut run, moment) = start();
+        run.played(&moment);
+        next(&mut run);
+        assert_eq!(run.wait(60), None, "a minute is too soon");
+
+        let (mut run, moment) = start();
+        let now = run.s.session_time_s;
+        run.tracker
+            .on_outcome(moment.id, CommentaryOutcome::Silenced, now);
+        next(&mut run);
+        assert_eq!(run.wait(15), None);
+        assert!(run.wait(10).is_some(), "nothing was said");
+
+        let (mut run, moment) = start();
+        next(&mut run);
+        assert_eq!(run.wait(25), None, "one at a time");
+        run.played(&moment);
+        run.s.track_limit_points_left = Some(1);
+        let warning = run.wait(2).expect("no waiting with this");
+        assert!(warning.bypasses_cooldown && warning.priority_supersede);
+        assert!(warning.kinds.contains(&MomentKind::TrackLimitWarning));
+        assert_eq!(run.score(), -1.0);
+        run.played(&warning);
+        run.s.player_finished = true;
+        let flag = run.wait(2).expect("nor with the flag");
+        assert_eq!(flag.kinds, [MomentKind::ChequeredFlag]);
+        assert!(flag.bypasses_cooldown && flag.allow_after_finish && flag.priority_supersede);
+    }
+
+    #[test]
+    fn quali_hot_lap_shield_blocks_mid_flying_lap_and_releases_after_invalidation_or_line() {
+        let mut run = Run::new("rrre", "qualifying");
+        run.s.in_quali_hot_lap = true;
+        run.end_lap(101.0, false);
+        run.end_lap(100.0, false);
+        assert_eq!(run.wait(100), None, "another flying lap");
+        run.s.in_quali_hot_lap = false;
+        let moment = run.wait(2).expect("on the way back in");
+        assert_eq!(moment.kinds, [MomentKind::PersonalBest]);
+        assert!(moment.summary.contains("P5 in class"), "{}", moment.summary);
+    }
+
+    #[test]
+    fn deleted_laps_warn_once_and_annoy() {
+        let mut run = Run::new("rrre", "practice");
+        assert_eq!(run.end_lap(100.0, true).or_else(|| run.wait(3)), None);
+        let moment = run.end_lap(100.0, true).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TrackLimitWarning]);
+        assert_eq!(run.score(), -1.0);
+        run.played(&moment);
+        run.end_lap(100.0, true);
+        assert_eq!(run.score(), -1.0);
+        assert_eq!(run.tracker.mood().unwrap().level, MoodLevel::Neutral);
+    }
+
+    #[test]
+    fn only_avoidable_penalties_annoy() {
+        for (reason, score) in [
+            (Some("pit_speeding"), -1.0),
+            (Some("cut_track"), -1.0),
+            (Some("ignored_blue"), 0.0),
+            (None, 0.0),
+        ] {
+            let mut run = Run::new("rrre", "race");
+            run.s.penalties = 1;
+            run.s.penalty_reason = reason.map(str::to_owned);
+            run.tick();
+            assert_eq!(run.score(), score, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn analyst_hush_blocks_only_when_analyst_call_parked_playing_or_recent_45s() {
+        let start = || {
+            let mut run = Run::new("lmu", "race");
+            run.quiet.analyst_running = true;
+            run.s.rival_ahead = rival(7, "Moreau", 30.0);
+            run.tick();
+            run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+            run
+        };
+        assert!(start().wait(4).is_some(), "it only being there is fine");
+
+        let mut run = start();
+        run.quiet.analyst_call_active = true;
+        assert_eq!(run.wait(10), None);
+        run.quiet.analyst_call_active = false;
+        assert!(run.wait(1).is_some());
+
+        for analyst in [true, false] {
+            let mut run = start();
+            let ago = Some(run.s.session_time_s - 30.0);
+            match analyst {
+                true => run.quiet.last_analyst_played_s = ago,
+                false => run.quiet.last_qa_finished_s = ago,
+            }
+            assert_eq!(run.wait(14), None);
+            assert!(run.wait(3).is_some());
+        }
+    }
+
+    #[test]
+    fn full_course_yellow_garage_and_opening_lap_are_quiet() {
+        for case in 0..3 {
+            let mut run = Run::new("lmu", "race");
+            run.s.rival_ahead = rival(7, "Moreau", 30.0);
+            run.tick();
+            run.s.track_limit_points_left = Some(2);
+            run.tick();
+            run.s.track_limit_points_left = Some(1);
+            match case {
+                0 => run.s.under_fcy = true,
+                1 => run.s.phase = Some("stopped".into()),
+                _ => run.s.in_garage = true,
+            }
+            assert_eq!(run.wait(30), None, "case {case}");
+        }
+    }
+
+    #[test]
+    fn fuel_margin_tight_suppressed_when_race_analyst_running() {
+        for analyst in [false, true] {
+            let mut run = Run::new("lmu", "race");
+            run.quiet.analyst_running = analyst;
+            run.s.fuel_margin_laps = Some(0.8);
+            run.end_lap(101.0, false);
+            assert_eq!(run.wait(3), None);
+            run.s.fuel_margin_laps = Some(0.05);
+            let moment = run.end_lap(102.0, false).or_else(|| run.wait(3));
+            match analyst {
+                false => assert_eq!(moment.unwrap().kinds, [MomentKind::FuelMarginTight]),
+                true => assert_eq!(moment, None),
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_corner_loss_is_for_calm_laps_once_a_corner() {
+        let start = |session: &str| {
+            let mut run = Run::new("lmu", session);
+            run.s.worst_repeated_corner = Some(CornerLoss {
+                turn: 3,
+                name: "Tertre Rouge".into(),
+                loss_s: 0.4,
+            });
+            run
+        };
+        let mut run = start("practice");
+        let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::RepeatedCornerLoss]);
+        assert!(moment.summary.starts_with("Losing 0.4 s at Tertre Rouge"));
+        run.played(&moment);
+        assert_eq!(run.end_lap(103.0, false).or_else(|| run.wait(3)), None);
+
+        let mut run = start("race");
+        run.s.rival_behind = rival(7, "Moreau", 1.0);
+        assert_eq!(run.end_lap(101.0, false).or_else(|| run.wait(3)), None);
+        assert_eq!(start("qualifying").end_lap(101.0, false), None);
+    }
+
+    #[test]
+    fn repeated_corner_loss_in_a_race_needs_laps_and_time_left_to_act_on() {
+        let start = || {
+            let mut run = Run::new("lmu", "race");
+            run.s.worst_repeated_corner = Some(CornerLoss {
+                turn: 7,
+                name: "turn 7".into(),
+                loss_s: 0.3,
+            });
+            run
+        };
+        let silent = |change: &dyn Fn(&mut PulseSample)| {
+            let mut run = start();
+            change(&mut run.s);
+            assert_eq!(run.end_lap(101.0, false).or_else(|| run.wait(3)), None);
+        };
+        silent(&|s| s.time_left_s = Some(60.0));
+        silent(&|s| s.laps_left = Some(1));
+        silent(&|s| s.phase = Some("over".into()));
+
+        let mut run = start();
+        (run.s.time_left_s, run.s.laps_left) = (Some(600.0), Some(5));
+        let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::RepeatedCornerLoss]);
+        assert!(moment.time_sensitive);
+    }
+
+    #[test]
+    fn wear_spike_ignores_laps_with_a_stop_in_them_such_as_a_puncture_and_pit() {
+        let start = || {
+            let mut run = Run::new("lmu", "race");
+            // The tyre lost 96.7 % over the lap, against 0.3 % a lap before
+            let lap = run.s.lap;
+            run.s.live_tyres = Some(LiveTyrePulse {
+                lap,
+                wear_pct: Some(96.7),
+                stint_wear_pct: Some(0.3),
+                ..LiveTyrePulse::default()
+            });
+            run
+        };
+        // The puncture lap ends in the pit lane: not a green lap, the car on new tyres
+        let mut run = start();
+        run.s.session_time_s += LAP_S;
+        run.s.last_lap = Some(LapPulse {
+            lap: run.s.lap,
+            time_s: Some(180.0),
+            invalid: Some(false),
+            green: false,
+        });
+        run.s.in_pit_lane = true;
+        run.s.lap += 1;
+        run.s.laps_completed += 1;
+        assert_eq!(run.tick().or_else(|| run.wait(5)), None);
+        // Even on the next lap, still in the pit lane
+        run.s.last_lap.as_mut().unwrap().green = true;
+        run.s.last_lap.as_mut().unwrap().lap += 1;
+        run.s.live_tyres.as_mut().unwrap().lap += 1;
+        run.s.lap += 1;
+        run.s.laps_completed += 1;
+        assert_eq!(run.tick().or_else(|| run.wait(5)), None);
+
+        // Whereas a green lap on the track still says it
+        let mut run = start();
+        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
+        assert!(moment.summary.starts_with("Tyre wear jumped to 96.7 percent"));
+    }
+
+    fn wear(run: &mut Run, wear_pct: f64, stint_wear_pct: f64) {
+        run.s.live_tyres = Some(LiveTyrePulse {
+            lap: run.s.lap,
+            wear_pct: Some(wear_pct),
+            stint_wear_pct: Some(stint_wear_pct),
+            ..LiveTyrePulse::default()
+        });
+    }
+
+    #[test]
+    fn routine_wear_wobble_is_ignored_and_does_not_block_a_later_real_lockup() {
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 1.1, 0.8);
+        assert_eq!(run.end_lap(100.0, false).or_else(|| run.wait(3)), None);
+        wear(&mut run, 1.2, 0.9);
+        assert_eq!(run.end_lap(101.0, false).or_else(|| run.wait(3)), None);
+        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
+
+        // A lockup in the same stint is still heard
+        wear(&mut run, 2.0, 1.0);
+        let moment = run.end_lap(102.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
+        assert!(
+            moment.summary.contains("jumped to 2.0 percent"),
+            "{}",
+            moment.summary
+        );
+    }
+
+    #[test]
+    fn heavy_solo_wear_spike_annoys_the_engineer_but_a_lap_with_contact_does_not() {
+        // 4.2 % against 1.4 % a lap, on its own
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 4.2, 1.4);
+        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
+        assert_eq!(run.score(), -1.0);
+        let reasons = run.tracker.mood().unwrap().reasons;
+        assert_eq!(reasons, ["heavy tyre wear spike L5"]);
+
+        // The same jump on a lap with an impact in it, noticed mid-lap, is nobody's blame
+        let mut run = Run::new("lmu", "race");
+        run.s.contact = true;
+        run.wait(10);
+        run.s.contact = false;
+        wear(&mut run, 4.2, 1.4);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+
+        // And so is one with damage taken
+        let mut run = Run::new("lmu", "race");
+        run.s.mech_damage_max = Some(0.0);
+        run.tick();
+        run.s.mech_damage_max = Some(0.2);
+        run.wait(10);
+        wear(&mut run, 4.2, 1.4);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+
+        // A final-corner impact still within `blame_clear_s` across start/finish keeps blaming nobody
+        let mut run = Run::new("lmu", "race");
+        run.s.last_impact_ago_s = Some(0.5);
+        run.tick();
+        run.s.last_impact_ago_s = Some(2.5);
+        wear(&mut run, 4.2, 1.4);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+
+        // An impact on the next lap's first second doesn't spare this one's lockup
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 4.2, 1.4);
+        run.s.contact = true;
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), -1.0);
+
+        // A jump that is big in ratio but small in points is not heavy
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 2.2, 1.0);
+        run.end_lap(100.0, false);
+        assert_eq!(run.score(), 0.0);
+    }
+
+    #[test]
+    fn lmu_repeated_solo_track_limit_cuts_reach_annoyed_but_one_cut_or_traffic_do_not() {
+        let start = || {
+            let mut run = Run::new("lmu", "race");
+            run.s.epoch = 2;
+            run.s.max_incident_points = Some(3.0);
+            run.s.incident_points = Some(0.0);
+            run.s.track_limit_points_left = Some(3);
+            run.s.nearest_car_track_gap_s = Some(20.0);
+            run.tick();
+            run
+        };
+        // A cut is another step of the counter, a quarter point, and the lap goes on
+        let cut = |run: &mut Run, points: f64| {
+            run.s.session_time_s += 30.0;
+            run.s.incident_points = Some(points);
+            run.tick();
+        };
+        let lap = |run: &mut Run| {
+            let time = 100.0 + run.s.lap as f64;
+            run.end_lap(time, false);
+        };
+
+        let mut run = start();
+        cut(&mut run, 0.25);
+        assert_eq!(run.score(), 0.0, "one cut is nothing");
+        lap(&mut run);
+        cut(&mut run, 0.5);
+        assert_eq!(run.score(), -1.0, "a second within 3 laps");
+        assert_eq!(
+            run.tracker.mood().unwrap().reasons,
+            ["repeated track limit cuts L6"]
+        );
+        lap(&mut run);
+        cut(&mut run, 0.75);
+        assert_eq!(run.tracker.mood().unwrap().level, MoodLevel::Annoyed);
+
+        // Spread over many laps, they're only a few cuts
+        let mut run = start();
+        cut(&mut run, 0.25);
+        for _ in 0..4 {
+            lap(&mut run);
+        }
+        cut(&mut run, 0.5);
+        assert_eq!(run.score(), 0.0);
+
+        // The cut that brings the warning is the warning's, not a double-counted repeat even after a prior cut
+        let mut run = start();
+        run.s.track_limit_points_left = Some(2);
+        cut(&mut run, 1.75);
+        assert_eq!(run.score(), 0.0);
+        run.s.track_limit_points_left = Some(1);
+        cut(&mut run, 2.25);
+        assert_eq!(run.score(), -1.0);
+        // Another with one point left, however many clean laps later, is ignoring it
+        for _ in 0..6 {
+            lap(&mut run);
+        }
+        assert_eq!(run.score(), 0.0);
+        cut(&mut run, 2.5);
+        assert_eq!(run.tracker.mood().unwrap().level, MoodLevel::Annoyed);
+        assert_eq!(
+            run.tracker.mood().unwrap().reasons[0],
+            "another track limit cut with one point left L11"
+        );
+
+        // Traffic about may have pushed them wide, and so may an impact
+        for blamed_elsewhere in [
+            (|s: &mut PulseSample| s.nearest_car_track_gap_s = Some(0.5)) as fn(&mut PulseSample),
+            |s| s.contact = true,
+            |s| s.last_impact_ago_s = Some(1.0),
+        ] {
+            let mut run = start();
+            blamed_elsewhere(&mut run.s);
+            for points in [0.25, 0.5, 0.75] {
+                cut(&mut run, points);
+                lap(&mut run);
+            }
+            assert_eq!(run.score(), 0.0);
+        }
+    }
+
+    #[test]
+    fn rival_pit_entry_after_the_leaders_flag_is_not_news_even_when_it_was_waiting() {
+        let start = || {
+            let mut run = Run::new("lmu", "race");
+            run.s.rival_ahead = rival(7, "Radu", 2.0);
+            run.tick();
+            run
+        };
+        let mut run = start();
+        run.s.phase = Some("over".into());
+        run.tick();
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert_eq!(run.wait(10), None);
+
+        // Raised before the flag, held back by the analyst, still there when it falls
+        let mut run = start();
+        run.quiet.analyst_call_active = true;
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert_eq!(run.wait(3), None);
+        run.s.phase = Some("over".into());
+        run.quiet.analyst_call_active = false;
+        assert_eq!(run.wait(10), None);
+
+        // Before it, as ever
+        let mut run = start();
+        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
+        assert!(run.wait(4).is_some_and(|moment| moment.time_sensitive));
+    }
+
+    #[test]
+    fn milestones_fire_once_each_and_chequered_flag_sets_allow_after_finish() {
+        let mut run = Run::new("rrre", "race");
+        run.s.epoch = 2;
+        (run.s.lap, run.s.laps_completed) = (1, 0);
+        run.s.max_laps = Some(20);
+        run.s.laps_left = Some(20);
+        run.s.grid_position = Some(9);
+        run.s.rival_ahead = rival(7, "Moreau", 4.0);
+        run.tick();
+        let mut heard = Vec::new();
+        for lap in 1..=20 {
+            run.s.laps_left = Some(20 - lap);
+            // The same gap, slower laps: only the race's own landmarks
+            if let Some(moment) = (run.end_lap(100.0 + lap as f64, false)).or_else(|| run.wait(3)) {
+                run.played(&moment);
+                assert!(!moment.allow_after_finish);
+                heard.push((lap, moment));
+            }
+        }
+        let kinds = (heard.iter())
+            .map(|(lap, moment)| (*lap, moment.kinds.as_slice()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                (2, &[MomentKind::EarlySettle][..]),
+                (10, &[MomentKind::Halfway][..]),
+                (15, &[MomentKind::ClosingLaps][..]),
+            ]
+        );
+        assert_eq!(
+            heard[0].1.summary,
+            "Two laps in, the race is settling, from P9 on the grid, P5 in class, \
+             Moreau 4.0 s ahead"
+        );
+        run.s.player_finished = true;
+        let moment = run.tick().expect("the flag");
+        assert!(moment.allow_after_finish);
+        assert_eq!(
+            moment.summary,
+            "Chequered flag: the pilot has finished the race, P5 in class, from P9 on the grid"
+        );
+        run.played(&moment);
+        assert_eq!(run.wait(200), None);
+    }
+
+    #[test]
+    fn new_session_starts_over() {
+        let mut run = Run::new("lmu", "race");
+        run.s.track_limit_points_left = Some(2);
+        run.tick();
+        run.s.track_limit_points_left = Some(1);
+        run.quiet.analyst_call_active = true;
+        run.tick();
+        assert_eq!(run.score(), -1.0);
+        run.s.epoch = 2;
+        run.quiet.analyst_call_active = false;
+        assert_eq!(run.wait(30), None, "what waited is gone");
+        let mood = run.tracker.mood().unwrap();
+        assert_eq!((mood.epoch, mood.score), (2, 0.0));
+    }
+}

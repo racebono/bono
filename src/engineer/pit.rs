@@ -27,7 +27,15 @@ const SETTLE_POLL: Duration = Duration::from_millis(250);
 
 /// Held for a whole change or stop request, by every [`PitTool`] that shares it: two changes each
 /// writing back the menu they read would undo each other (two presses of a toggling key, too)
-pub type PitLock = Arc<tokio::sync::Mutex<()>>;
+pub type PitLock = Arc<tokio::sync::Mutex<PitTurn>>;
+
+/// What the tools sharing a [`PitLock`] know of each other
+#[derive(Default)]
+pub struct PitTurn {
+    /// The stop requested last was code's own idea ([`PitTool::request_stop`]), and the pilot
+    /// hasn't asked for or cancelled one since
+    own_stop: bool,
+}
 
 /// The tool, for one conversation (or the race analyst's prepared stops). Cheap to clone.
 #[derive(Clone)]
@@ -223,7 +231,10 @@ impl PitTool {
         let one = self.one_at_a_time.clone().lock_owned().await;
         let tool = self.clone();
         tokio::spawn(async move {
-            let _one = one;
+            let mut one = one;
+            if let PitInput::RequestStop | PitInput::CancelStop = input {
+                one.own_stop = false;
+            }
             match input {
                 PitInput::Change(change) => tool.change(turn, change).await,
                 PitInput::RequestStop => tool.stop(turn, true).await,
@@ -368,14 +379,24 @@ impl PitTool {
         self.service.takes_stop_requests()
     }
 
-    /// A stop request (or cancel) for code rather than the model, one at a time with every change
+    /// A stop request (or cancel) for code rather than the model, one at a time with every change.
+    /// It only cancels a stop requested here that the pilot hasn't asked for or cancelled since:
+    /// any other is `NotRequested`.
     pub async fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
-        let one = self.one_at_a_time.clone().lock_owned().await;
+        let mut one = self.one_at_a_time.clone().lock_owned().await;
+        if !request && !one.own_stop {
+            return Ok(StopOutcome::NotRequested);
+        }
         let service = self.service.clone();
         // The lock goes with the key press, which runs to the end even if the caller goes away
         tokio::task::spawn_blocking(move || {
-            let _one = one;
-            service.request_stop(request)
+            let outcome = service.request_stop(request)?;
+            match outcome {
+                StopOutcome::Requested => one.own_stop = true,
+                StopOutcome::Cancelled | StopOutcome::NotRequested => one.own_stop = false,
+                StopOutcome::AlreadyRequested => {}
+            }
+            Ok(outcome)
         })
         .await
         .context("the pit request stopped")?

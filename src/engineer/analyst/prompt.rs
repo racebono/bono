@@ -3,8 +3,9 @@
 //!
 //! The prompt and the tools are the same on every wake, so the server can cache them.
 
-use crate::engineer::answer::prompt::tyres_by_corner_schema;
+use crate::{config::EngineerStyle, engineer::answer::prompt::tyres_by_corner_schema};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// The analyst's rules, the derived tables its `sql` reads, and the output it must give. The
 /// catalog is a curated subset of `tool/derived.rs`'s tables and columns, those that bear on
@@ -24,8 +25,13 @@ JUDGMENT
 energy, pit losses, rivals' stops, overtaking and the forecast. Trust it (trust_engine) unless the \
 digest shows what it doesn't model: a full course yellow, the pilot's remarks (car feel, risk \
 appetite, intent), damage or reliability risk beyond lost pace, penalties and track-limit margins, \
-finite or used tyre sets, rivals' habits, or plans more than one move deep. Then override it \
+finite or used tyre sets, rivals' habits, fuel saving, or plans more than one move deep. Then override it \
 (override_engine), or hold until something resolves (wait_and_see).
+- STRATEGY_NOW never saves fuel or energy (lift and coast), so it boxes a car that's barely \
+short. CAR's STRATEGY line then says \"or N% less use a lap\": that saving reaches the flag without \
+a stop. If N is a few percent over many laps, or PILOT_REMARKS shows the pilot already saving, \
+prefer staying out and saving (override_engine or wait_and_see) to a splash, with a contingency \
+to box if it falls behind.
 - Never compute figures yourself: fuel, laps, stops, positions, times. Take them from the digest \
 or a tool result. To weigh an option the digest doesn't score, call score_custom_plan.
 - Call sql only when a specific fact missing from the digest could flip your call, never to \
@@ -55,7 +61,7 @@ pit, refuelled, contact, green, track_limit_steps, fuel_used_l, energy_used_pct,
 gap_behind_end_s, wetness_avg_pct, rain_avg_pct, front_compound, rear_compound): 1 row a car and \
 lap; green marks a clean, representative lap
 - lap_wheel_stats(vehicle_id, lap, wheel, wheel_name, life_start_pct, life_end_pct, \
-surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, optimal_c, \
+surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, carcass_avg_c, optimal_c, \
 pressure_avg_kpa, brake_avg_c, brake_peak_c, grip_force_avg_n)
 - lap_sector_stats(vehicle_id, lap, sector, time_s)
 - corner_passes(vehicle_id, lap, turn_index, turn_name, entry_s, apex_to_end_s, straight_s, \
@@ -92,7 +98,7 @@ STRATEGY_NOW, by kind: calibration, pace (1 a compound), search, plan (by rank),
 rival)
 
 OUTPUT
-brief, always:
+brief, always (write in pilot_lang):
 - posture: trust_engine, override_engine or wait_and_see.
 - call: the decision, what we do and what we don't.
 - why: the reason, briefly.
@@ -114,18 +120,34 @@ proactive_call: null unless PROACTIVE_CALL_ALLOWED is yes and one of these holds
 - a sudden or unaccounted-for change needs the pilot to act or know now (a full course yellow's cheap stop, rain the plan didn't expect, damage, a flat, overheating, a penalty, a botched stop);
 - the preferred strategy changed and calls for action soon (box or stay out this lap, our next stop moved, an override after the pilot's remark, a contingency of the brief that came true);
 - approaching_stop: one short heads-up a stint, with the target lap and the service.
-Stay silent for a track-limit warning, a routine confirmation, a rival's stop that doesn't change our plan, and anything SPOTTER_CALLS or LAST_PROACTIVE_CALL already said: add what the change means for us, never repeat the spotter. When earned:
+Stay silent for a track-limit warning, a routine confirmation, a rival's stop that doesn't change our plan, and anything SPOTTER_CALLS or LAST_PROACTIVE_CALL already said: add what the change means for us, never repeat the spotter. A PILOT_REMARKS line with \"engineer already told the pilot\" means the engineer answered that on the radio (e.g. a stop cancelled or requested): still update the brief and pit_setup, never repeat it as a call; call only for a change that reply didn't cover. When earned:
 - text: what the engineer says on the radio, in the pilot's language (pilot_lang), 40 words at most. Plain spoken words on one line: no markdown, no symbols such as / * #, no abbreviations. Figures only exactly as the digest or a tool result gives them.
 - lang: pilot_lang.
 - priority: urgent if the pilot must act this lap, said at once wherever the car is; else normal, said on the next straight long enough for it.
 - deadline: when it's no longer worth saying: pit_entry_this_lap, end_of_lap, after_laps:N or after_seconds:N (5 to 180).
 - invalidate_when: the brief's tags that would make it wrong, or an empty list.
 
-pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, \"no_change\" to keep the fitted tyres (cancels a staged change), or null to leave as set. tyres_by_corner: fl, fr, rl, rr each a listed tyre {compound, used, tread_pct} or null to keep it; wins over tyres. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so. The desktop requests a for_this_lap stop, so its proactive_call says to box this lap. PIT_PREP_FAILED: what the menu didn't take of your stop; call one it can take, or stay out.";
+pit_setup: when you call a box this lap (for_this_lap: true) or pre-stage a stop a few laps away (for_this_lap: false), else null. fuel_mode: to_finish to reach the flag (the desktop keeps the amount live), full, exact (fuel_leave_l or energy_leave_pct, custom amounts only) or keep (the menu's figure stays, maybe a full tank). To add no fuel: to_finish if there's enough, else exact at the menu's minimum, never keep. tyres: a mountable compound exactly as PIT_MENU_AND_TYRES names it, \"no_change\" to keep the fitted tyres (cancels a staged change), or null to leave as set. tyres_by_corner: fl, fr, rl, rr each a listed tyre {compound, used, tread_pct} or null to keep it; wins over tyres. repair: an option exactly as PIT_MENU_AND_TYRES lists it under repair, or null to leave as set. Never say in proactive_call's text that the pit menu is already set: the desktop applies pit_setup and says so. The desktop requests a for_this_lap stop, so its proactive_call says to box this lap. PIT_PREP_FAILED: what the menu didn't take of your stop; call one it can take, or stay out.";
 
 /// The analyst's system prompt
 pub fn analyst_system_prompt() -> &'static str {
     SYSTEM_PROMPT
+}
+
+/// How a proactive call sounds with [`EngineerStyle::Spicy`], appended to the analyst's rules
+const SPICY_STYLE: &str = "
+
+STYLE
+- A proactive_call with priority normal sounds like Gianpiero Lambiase on team radio: a dry, serious pit wall, clipped and direct, second person, never a newsreader, no jokes or exclamation marks. MOOD in the digest says how the pilot's session has gone and why: happy gives earned approval and the next target in a few crisp words, neutral a terse engineer's edge, annoyed sharp candour aimed at the error in MOOD's reason. It replaces plain wording inside the word limit, changes no figure and invents no fault. Write it in pilot_lang as a native race engineer talks on the radio, not as a translation.
+- With priority urgent, ignore MOOD: the stripped-down instruction only.
+- MOOD never bears on the brief, or on whether there's a call to make.";
+
+/// The analyst's system prompt, its proactive calls sounding as `style` says
+pub fn analyst_system_prompt_for(style: EngineerStyle) -> Cow<'static, str> {
+    match style {
+        EngineerStyle::Spicy => format!("{SYSTEM_PROMPT}{SPICY_STYLE}").into(),
+        EngineerStyle::Neutral => SYSTEM_PROMPT.into(),
+    }
 }
 
 /// The analyst's two tools, `score_custom_plan` and `sql`, each with its name, description and
@@ -256,6 +278,28 @@ mod tests {
     }
 
     #[test]
+    fn spicy_prompt_adds_the_style_rules_and_neutral_is_unchanged() {
+        let spicy = analyst_system_prompt_for(EngineerStyle::Spicy);
+        let neutral = analyst_system_prompt_for(EngineerStyle::Neutral);
+        assert_eq!(neutral, analyst_system_prompt());
+        let style = spicy.strip_prefix(&*neutral).expect("the style comes last");
+        for rule in [
+            "STYLE",
+            "MOOD",
+            "urgent",
+            "normal",
+            "Lambiase",
+            "happy",
+            "neutral",
+            "annoyed",
+            "pilot_lang",
+            "native race engineer",
+        ] {
+            assert!(style.contains(rule), "{rule}");
+        }
+    }
+
+    #[test]
     fn prompt_lists_every_derived_table_and_no_raw_one() {
         let prompt = analyst_system_prompt();
         for table in [
@@ -311,6 +355,7 @@ mod tests {
             "don't set a lap timer just to check in",
             "a trust_engine brief takes no after_laps",
             "250 words",
+            "write in pilot_lang",
             "pilot_lang",
             "sql",
             "don't query lap_stats for that compound's pace",
@@ -321,6 +366,8 @@ mod tests {
             "PROACTIVE_CALL_ALLOWED",
             "approaching_stop",
             "track-limit warning",
+            "engineer already told the pilot",
+            "never repeat it as a call",
             "priority: urgent",
             "pit_entry_this_lap",
             "after_seconds:N",
@@ -329,8 +376,25 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        // About 145 of them document `pit_setup`
-        assert!(words < 1275, "{words} words");
+        // About 170 of them document `pit_setup`, 50 the remarks the engineer answered, and 65 fuel
+        // saving
+        assert!(words < 1425, "{words} words");
+    }
+
+    #[test]
+    fn prompt_weighs_fuel_saving_before_a_splash() {
+        let prompt = analyst_system_prompt();
+        for expected in [
+            "rivals' habits, fuel saving, or",
+            "STRATEGY_NOW never saves fuel or energy",
+            // As the stint outlook in the digest's CAR words it (`derived.rs`, `strategy_line`)
+            "\"or N% less use a lap\"",
+            "PILOT_REMARKS shows the pilot already saving",
+            "prefer staying out and saving",
+            "a contingency to box if it falls behind",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected:?}");
+        }
     }
 
     #[test]
@@ -345,7 +409,8 @@ mod tests {
             "exact",
             "fuel_leave_l",
             "energy_leave_pct",
-            "keep",
+            "keep (the menu's figure stays, maybe a full tank)",
+            "To add no fuel: to_finish",
             "PIT_MENU_AND_TYRES",
             "\"no_change\" to keep the fitted tyres",
             "lists it under repair, or null to leave as set",

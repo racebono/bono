@@ -279,6 +279,17 @@ where
     }
 }
 
+/// How the engineer sounds on the radio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineerStyle {
+    /// Calm, blunt pit wall authority: praise when it's earned, pushback when it's due
+    #[default]
+    Spicy,
+    /// Strictly neutral
+    Neutral,
+}
+
 settings! {
     #[derive(Debug)]
     pub struct RawConfig {
@@ -304,6 +315,11 @@ settings! {
         /// Whether the engineer calls corners by their names (Tertre Rouge) rather than their
         /// numbers (turn 5)
         pub corner_names: bool = false,
+        /// How the engineer sounds on the radio, with Bono Cloud
+        pub engineer_style: EngineerStyle = EngineerStyle::Spicy,
+        /// Whether the engineer speaks up unasked about the session (pace, rivals, the car), with
+        /// Bono Cloud
+        pub proactive_commentary: bool = true,
         /// Whether the race analyst runs in races, for accounts whose Bono Cloud plan has it
         pub race_analyst: bool = true,
         /// Whether the race analyst's stops are prepared in the pit menu (LMU): fuel, tyres and
@@ -346,6 +362,15 @@ impl RawConfig {
     pub fn opponent_wheel_hz(&self) -> f64 {
         self.opponent_wheel_rate()
             .clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
+    }
+
+    /// The race analyst's style: it runs on Bono Cloud whoever answers, but the style is Bono
+    /// Cloud's alone.
+    pub fn analyst_style(&self) -> EngineerStyle {
+        match self.model.provider() {
+            ModelProvider::BonoCloud => *self.engineer_style(),
+            _ => EngineerStyle::Neutral,
+        }
     }
 
     /// A fixed reply language is usable only while its voice is installed.
@@ -852,6 +877,30 @@ settings! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engineer_style_and_commentary_default_to_spicy_and_on() {
+        let config: RawConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(*config.engineer_style(), EngineerStyle::Spicy);
+        assert!(*config.proactive_commentary());
+
+        let saved = r#"{"engineer_style":"neutral","proactive_commentary":false}"#;
+        let config: RawConfig = serde_json::from_str(saved).unwrap();
+        assert_eq!(*config.engineer_style(), EngineerStyle::Neutral);
+        assert!(!*config.proactive_commentary());
+        assert_eq!(serde_json::to_string(&config).unwrap(), saved);
+    }
+
+    #[test]
+    fn race_analyst_is_neutral_when_another_provider_answers() {
+        let mut config: RawConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.analyst_style(), EngineerStyle::Spicy);
+        config.model.set_provider(ModelProvider::Claude);
+        assert_eq!(config.analyst_style(), EngineerStyle::Neutral);
+        config.model.set_provider(ModelProvider::BonoCloud);
+        config.engineer_style.set(EngineerStyle::Neutral);
+        assert_eq!(config.analyst_style(), EngineerStyle::Neutral);
+    }
 
     #[test]
     fn engineer_languages_are_independent_and_survive_save() {

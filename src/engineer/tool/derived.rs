@@ -9,6 +9,7 @@
 //! they arrive, a corner pass as soon as the car leaves the corner. The `*_now` tables are only worth anything when
 //! they're read, so they're written just before each query.
 
+use super::pulse::{FlyingLap, PulseWatch, pulse_sample};
 use super::*;
 use crate::engineer::{
     analyst::{brief::BriefSnapshot, digest::RivalDigestLine},
@@ -90,7 +91,7 @@ const LINE_APPROACH_SECONDS: f64 = 1.0;
 /// was observed. A recording joined later must retain its partial corner evidence.
 const START_OBSERVED_SECONDS: f64 = 0.1;
 
-const TABLES: &str = "
+pub(super) const TABLES: &str = "
 CREATE TABLE lap_stats (
     vehicle_id INTEGER NOT NULL, lap INTEGER NOT NULL, stint_id INTEGER, stint_boundary INTEGER,
     first_id INTEGER, last_id INTEGER, start_s REAL,
@@ -107,7 +108,7 @@ CREATE TABLE lap_wheel_stats (
     vehicle_id INTEGER NOT NULL, lap INTEGER NOT NULL, wheel INTEGER NOT NULL, wheel_name TEXT,
     life_start_pct REAL, life_end_pct REAL,
     surface_avg_c REAL, surface_peak_c REAL, inner_avg_c REAL, middle_avg_c REAL, outer_avg_c REAL,
-    optimal_c REAL, pressure_avg_kpa REAL, brake_avg_c REAL, brake_peak_c REAL,
+    carcass_avg_c REAL, optimal_c REAL, pressure_avg_kpa REAL, brake_avg_c REAL, brake_peak_c REAL,
     grip_force_avg_n REAL,
     PRIMARY KEY (vehicle_id, lap, wheel)
 ) WITHOUT ROWID;
@@ -235,6 +236,13 @@ CREATE TABLE earlier_laps (
     time_s REAL, complete INTEGER, green INTEGER, invalid INTEGER, pit INTEGER, fuel_used_l REAL,
     energy_used_pct REAL, wetness_avg_pct REAL, track_c REAL, compound TEXT
 );
+CREATE TABLE earlier_lap_wheel_stats (
+    session_type TEXT, session_number INTEGER, this_session INTEGER, car TEXT, lap INTEGER,
+    wheel INTEGER, wheel_name TEXT, life_start_pct REAL, life_end_pct REAL,
+    surface_avg_c REAL, surface_peak_c REAL, inner_avg_c REAL, middle_avg_c REAL, outer_avg_c REAL,
+    carcass_avg_c REAL, optimal_c REAL, pressure_avg_kpa REAL, brake_avg_c REAL, brake_peak_c REAL,
+    grip_force_avg_n REAL
+);
 CREATE TABLE setup_now (
     name TEXT PRIMARY KEY, value TEXT, step INTEGER, min_step INTEGER, max_step INTEGER,
     saved_value TEXT, changed_lap INTEGER
@@ -266,7 +274,25 @@ const STREAM_TABLES: [&str; 5] = [
     "corner_passes",
     "corner_pass_wheels",
 ];
-const NOW_TABLES: [&str; 14] = [
+/// The columns `earlier_lap_wheel_stats` has of `lap_wheel_stats`, as one wheel's row has them
+const WHEEL_STATS_COLUMNS: [&str; 15] = [
+    "wheel",
+    "wheel_name",
+    "life_start_pct",
+    "life_end_pct",
+    "surface_avg_c",
+    "surface_peak_c",
+    "inner_avg_c",
+    "middle_avg_c",
+    "outer_avg_c",
+    "carcass_avg_c",
+    "optimal_c",
+    "pressure_avg_kpa",
+    "brake_avg_c",
+    "brake_peak_c",
+    "grip_force_avg_n",
+];
+const NOW_TABLES: [&str; 15] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -278,6 +304,7 @@ const NOW_TABLES: [&str; 14] = [
     "rules_now",
     "weather_now",
     "earlier_laps",
+    "earlier_lap_wheel_stats",
     "setup_now",
     "setup_changes",
     "strategy_now",
@@ -371,7 +398,7 @@ fn push_series(series: &mut Vec<(f64, Option<f64>)>, t: f64, value: Option<f64>)
 
 /// Combines front and rear compound names: a single name when they match (or only one is known),
 /// `front/rear` when mixed.
-fn compound_label(front: Option<&str>, rear: Option<&str>) -> Option<String> {
+pub(super) fn compound_label(front: Option<&str>, rear: Option<&str>) -> Option<String> {
     match (front, rear) {
         (Some(front), Some(rear)) if front != rear => Some(format!("{front}/{rear}")),
         (Some(front), _) => Some(front.to_owned()),
@@ -571,7 +598,7 @@ fn to_finish(conn: &Connection) -> rusqlite::Result<ToFinish> {
 }
 
 /// The most laps a race counts as having: LMU gives timed races a huge lap limit
-const MAX_RACE_LAPS: i64 = 10_000;
+pub(super) const MAX_RACE_LAPS: i64 = 10_000;
 
 /// The race for the analyst's digest
 fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
@@ -1004,6 +1031,7 @@ struct Watch {
     /// Why the race for the race analyst couldn't be read, while it can't: logged once, not at
     /// every snapshot
     race_error: Option<String>,
+    pulse: PulseWatch,
     /// Snapshots only when a test asks for them
     #[cfg(test)]
     manual: bool,
@@ -1281,6 +1309,27 @@ impl Data {
         let sessions = sessions_line(conn)?;
         // For `quick`, which can't read these tables
         let last_lap = last_lap(conn, stream)?;
+        let pulse = match stream.now_written {
+            true => {
+                let delta = scalar::<Option<f64>>(
+                    conn,
+                    "SELECT delta_best_s FROM cars_now WHERE is_player = 1",
+                    [],
+                )?;
+                stream.flying_lap.behind_best(delta.flatten());
+                let qualifying = session_type.as_deref() == Some("qualifying");
+                pulse_sample(
+                    conn,
+                    &mut watch.pulse,
+                    stream.epoch.id.unwrap_or(0),
+                    last_lap.as_ref(),
+                    qualifying && stream.on_flying_lap(),
+                )
+                .inspect_err(|e| log::debug!("Couldn't read the session for the commentary: {e}"))
+                .unwrap_or_default()
+            }
+            false => None,
+        };
         let leader_gaps = leader_gaps(conn)?;
         let tyre_wear = tyre_wear(conn)?;
         let epoch = stream.epoch.id;
@@ -1380,6 +1429,7 @@ impl Data {
                 .collect(),
             checked,
             race,
+            pulse,
         }))
     }
 }
@@ -1388,7 +1438,8 @@ impl Data {
 fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastLap>> {
     let lap = row(
         conn,
-        "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid \
+        "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid, \
+         l.green, l.fuel_used_l, l.energy_used_pct \
          FROM lap_stats l JOIN cars_now c ON c.vehicle_id = l.vehicle_id AND c.is_player = 1 \
          WHERE l.complete = 1 ORDER BY l.lap DESC LIMIT 1",
         [],
@@ -1400,6 +1451,9 @@ fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastL
             lap: r.i("lap")?,
             time_s: r.f("time_s"),
             invalid: (!stream.verdict_pending(vehicle)).then(|| r.b("invalid")),
+            green: r.b("green"),
+            fuel_used_l: r.f("fuel_used_l"),
+            energy_used_pct: r.f("energy_used_pct"),
         })
     }))
 }
@@ -1848,7 +1902,8 @@ impl Lap {
     }
 }
 
-/// One of the player's complete laps of an earlier epoch of the weekend, for `earlier_laps`.
+/// One of the player's complete laps of an earlier epoch of the weekend, for `earlier_laps` and
+/// `earlier_lap_wheel_stats`.
 pub(super) struct EarlierLap {
     pub session_type: Option<String>,
     pub session_number: Option<i64>,
@@ -1862,6 +1917,9 @@ pub(super) struct EarlierLap {
     pub tank_l: Option<f64>,
     /// Which epoch carried over it was of, counting those without laps (see `Stream::runs`)
     pub run: u64,
+    /// The player's tyres on it, a row per wheel as `lap_wheel_stats` had them
+    /// (`WHEEL_STATS_COLUMNS`), for `earlier_lap_wheel_stats`
+    pub wheels: Vec<Columns>,
 }
 
 /// An earlier session's green laps, for a baseline the current session hasn't the laps for.
@@ -1894,6 +1952,29 @@ impl EarlierLap {
                     && s.i("session_number") == self.session_number
             })
     }
+}
+
+/// `vehicle`'s rows of `lap_wheel_stats` as `earlier_lap_wheel_stats` has them, by lap. Only that
+/// car's: the table's key starts with the car.
+fn player_wheel_stats(
+    conn: &Connection,
+    vehicle: i64,
+) -> rusqlite::Result<HashMap<i64, Vec<Columns>>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT lap, {} FROM lap_wheel_stats WHERE vehicle_id = ? ORDER BY lap, wheel",
+        WHEEL_STATS_COLUMNS.join(", ")
+    ))?;
+    let mut rows = stmt.query([vehicle])?;
+    let mut laps = HashMap::<i64, Vec<Columns>>::new();
+    while let Some(row) = rows.next()? {
+        let columns = WHEEL_STATS_COLUMNS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Ok((*name, row.get::<_, Value>(i + 1)?)))
+            .collect::<rusqlite::Result<Columns>>()?;
+        laps.entry(row.get(0)?).or_default().push(columns);
+    }
+    Ok(laps)
 }
 
 /// The newest run of one session's laps in `earlier` with two green complete laps or more (else
@@ -3698,6 +3779,7 @@ impl Writer<'_> {
                     ("inner_avg_c", real(h.strips[0])),
                     ("middle_avg_c", real(h.strips[1])),
                     ("outer_avg_c", real(h.strips[2])),
+                    ("carcass_avg_c", real(h.carcass)),
                     ("optimal_c", real(celsius(h.optimal))),
                     ("pressure_avg_kpa", real(h.pressure)),
                     ("brake_avg_c", real(h.brake)),
@@ -3866,6 +3948,7 @@ pub(super) struct Stream {
     weather: Option<LiveWeather>,
     /// The player's newest row of the epoch
     player_row: Option<Sample>,
+    flying_lap: FlyingLap,
     /// The epoch's track length and the track description's pit entry, once the player's car is
     /// in the standings
     epoch_track: Option<EpochTrack>,
@@ -3918,11 +4001,15 @@ impl Stream {
         let lap = u32::try_from(row.lap?).ok()?;
         let lap_distance_m = row.lap_distance.unwrap_or(0.0);
         // The flags and stops as the race analyst was last told them, once a snapshot
-        let (under_fcy, pit_stops) = lock(&shared.progress)
+        let (under_fcy, pit_stops, qualifying) = lock(&shared.progress)
             .as_ref()
             .filter(|progress| progress.epoch == self.epoch.id)
-            .and_then(|progress| progress.race.as_ref())
-            .map_or((false, 0), |race| (race.under_fcy, race.pit_stops));
+            .map_or((false, 0, false), |progress| {
+                let (under_fcy, pit_stops) = (progress.race.as_ref())
+                    .map_or((false, 0), |race| (race.under_fcy, race.pit_stops));
+                let qualifying = progress.session_type.as_deref() == Some("qualifying");
+                (under_fcy, pit_stops, qualifying)
+            });
         let track = self.epoch_track.as_ref();
         let length = track.and_then(|track| track.length);
         // Only once the epoch's track and car are known to be the memory's
@@ -3942,6 +4029,7 @@ impl Stream {
                 .speed
                 .is_some_and(|speed| speed < scheduler::STOPPED_SPEED_MPS),
             in_pit_lane: row.in_pit,
+            in_quali_hot_lap: qualifying && self.on_flying_lap(),
             under_fcy,
             pit_stops,
             wetness_step: weather.map_or(0, |weather| weather.state.step),
@@ -3956,15 +4044,32 @@ impl Stream {
         })
     }
 
+    /// Whether the player is on a flying lap that still counts
+    fn on_flying_lap(&self) -> bool {
+        self.flying_lap.is_flying()
+            && self.player_row.is_some_and(|row| {
+                !row.invalid && row.speed.is_none_or(|speed| speed >= scheduler::STOPPED_SPEED_MPS)
+            })
+    }
+
     /// Keeps the player's newest row, and where they were first seen entering the pit lane
     fn follow_player(&mut self, samples: &[Sample]) {
+        let length = self.epoch_track.as_ref().and_then(|track| track.length);
         for sample in samples.iter().filter(|sample| sample.is_player) {
-            // Driven in: a jump is a teleport (escape to the garage), not where the lane starts
+            // Driven in: moving, a step further on, late in the lap. Anything else is a teleport
+            // to the garage (a jump on escape, the same spot as LMU ends the session), not where
+            // the lane starts
             let entered = sample.in_pit
+                && (sample.speed).is_some_and(|speed| speed >= scheduler::STOPPED_SPEED_MPS)
                 && self.player_row.is_some_and(|before| {
-                    let jump = (before.lap_distance.zip(sample.lap_distance))
-                        .map(|(before, now)| (now - before).abs());
-                    !before.in_pit && jump.is_some_and(|jump| jump <= PIT_ENTRY_STEP_M)
+                    !before.in_pit
+                        && (before.lap_distance.zip(sample.lap_distance)).is_some_and(
+                            |(before, now)| {
+                                now > before
+                                    && now - before <= PIT_ENTRY_STEP_M
+                                    && length.is_none_or(|length| now >= length / 2.0)
+                            },
+                        )
                 });
             if entered
                 && let (Some(memory), Some(d)) = (&mut self.track_memory, sample.lap_distance)
@@ -3972,6 +4077,7 @@ impl Stream {
                 memory.observed_pit_entry_m.get_or_insert(d);
             }
             self.player_row = Some(*sample);
+            (self.flying_lap).follow(sample.lap, sample.lap_distance, sample.in_pit);
         }
     }
 
@@ -4312,6 +4418,7 @@ impl Stream {
         self.timing = None;
         // The track and car the epoch's rows say, and the windows looked for with its laps
         self.player_row = None;
+        self.flying_lap = FlyingLap::default();
         self.epoch_track = None;
         self.windows_from = None;
         self.start_session(conn, start)
@@ -4356,6 +4463,8 @@ impl Stream {
                 session_cursor: old.session_from - 1,
                 ..Stream::default()
             };
+            // Without the last epoch's lap rows, whose laps are numbered again
+            past.clear_stream_tables(conn)?;
             // Its cautions, for which laps were green
             past.read_cautions(conn, next.session_from)?;
             // The player's rows alone: a weekend's are a fraction of every car's. Without an index
@@ -4383,7 +4492,8 @@ impl Stream {
         Ok(())
     }
 
-    /// The player's complete laps of the epoch being left for `epoch`, for `earlier_laps`; `None`
+    /// The player's complete laps of the epoch being left for `epoch`, for `earlier_laps` and
+    /// `earlier_lap_wheel_stats`; `None`
     /// when `epoch` is of another weekend (a new event, or the recording cleared), and those kept
     /// so far are the last one's. Only an epoch the stream followed adds laps: one it never read
     /// adds nothing, and one it was behind on only what it had read. Bono's recording starts
@@ -4496,6 +4606,9 @@ impl Stream {
         .map(|r| (r.i("telemetry_id").unwrap_or(0), r.f("fuel_capacity")))
         .collect::<Vec<_>>();
 
+        // The tyres the stream wrote for each of the player's laps, before the next epoch's
+        // session start clears them
+        let mut wheels = player_wheel_stats(conn, player)?;
         let mut laps = Vec::new();
         for lap in car.laps(conn, player)? {
             if !lap.complete {
@@ -4530,6 +4643,7 @@ impl Stream {
                 tank_l,
                 // As `enter_epoch` counts it
                 run: self.runs + 1,
+                wheels: wheels.remove(&lap.lap).unwrap_or_default(),
                 lap,
             });
         }
@@ -5576,7 +5690,7 @@ impl Stream {
         stints
     }
 
-    /// `earlier_laps`, in the order they were carried over.
+    /// `earlier_laps` and `earlier_lap_wheel_stats`, in the order they were carried over.
     fn write_earlier(&self, conn: &Connection) -> rusqlite::Result<()> {
         // As the scoring has it now: an epoch's first rows can come before its session's
         let session = row(
@@ -5588,30 +5702,36 @@ impl Stream {
         for earlier in &self.earlier {
             let lap = &earlier.lap;
             let this_session = earlier.this_session(session.as_ref(), self.runs);
-            insert(
-                conn,
-                "earlier_laps",
-                vec![
-                    (
-                        "session_type",
-                        text_or_null(earlier.session_type.as_deref()),
-                    ),
-                    ("session_number", integer(earlier.session_number)),
-                    ("this_session", flag(this_session)),
-                    ("car", text_or_null(earlier.car.as_deref())),
-                    ("lap", Value::Integer(lap.lap)),
-                    ("time_s", real(lap.time)),
-                    ("complete", flag(lap.complete)),
-                    ("green", flag(lap.green)),
-                    ("invalid", flag(lap.invalid)),
-                    ("pit", flag(lap.pit)),
-                    ("fuel_used_l", real(lap.fuel_used)),
-                    ("energy_used_pct", real(lap.energy_used_pct())),
-                    ("wetness_avg_pct", real(earlier.wetness_avg_pct)),
-                    ("track_c", real(earlier.track_c)),
-                    ("compound", text_or_null(earlier.compound.as_deref())),
-                ],
-            )?;
+            // What a lap is called in both tables
+            let identity: Columns = vec![
+                (
+                    "session_type",
+                    text_or_null(earlier.session_type.as_deref()),
+                ),
+                ("session_number", integer(earlier.session_number)),
+                ("this_session", flag(this_session)),
+                ("car", text_or_null(earlier.car.as_deref())),
+                ("lap", Value::Integer(lap.lap)),
+            ];
+            let mut columns = identity.clone();
+            columns.extend([
+                ("time_s", real(lap.time)),
+                ("complete", flag(lap.complete)),
+                ("green", flag(lap.green)),
+                ("invalid", flag(lap.invalid)),
+                ("pit", flag(lap.pit)),
+                ("fuel_used_l", real(lap.fuel_used)),
+                ("energy_used_pct", real(lap.energy_used_pct())),
+                ("wetness_avg_pct", real(earlier.wetness_avg_pct)),
+                ("track_c", real(earlier.track_c)),
+                ("compound", text_or_null(earlier.compound.as_deref())),
+            ]);
+            insert(conn, "earlier_laps", columns)?;
+            for wheel in &earlier.wheels {
+                let mut columns = identity.clone();
+                columns.extend(wheel.iter().cloned());
+                insert(conn, "earlier_lap_wheel_stats", columns)?;
+            }
         }
         Ok(())
     }
@@ -10075,7 +10195,7 @@ mod tests {
 
     #[test]
     fn pit_entry_is_where_the_player_drove_into_the_pit_lane() {
-        let row = |d: f64, in_pit: bool| Sample {
+        let row = |d: f64, speed: f64, in_pit: bool| Sample {
             id: 0,
             vehicle: 1,
             is_player: true,
@@ -10085,7 +10205,7 @@ mod tests {
             lap_distance: Some(d),
             in_pit,
             invalid: false,
-            speed: None,
+            speed: Some(speed),
             brake: None,
             throttle: None,
             gear: None,
@@ -10096,14 +10216,35 @@ mod tests {
         };
         let mut stream = Stream {
             track_memory: Some(TrackMemory::default()),
+            epoch_track: Some(EpochTrack {
+                length: Some(4200.0),
+                pit_entry_m: None,
+            }),
             ..Stream::default()
         };
-        // Back to the garage from out on track (escape): not where the pit lane starts
-        stream.follow_player(&[row(2500.0, false), row(40.0, true)]);
         let entry = |stream: &Stream| stream.track_memory.as_ref().unwrap().observed_pit_entry_m;
-        assert_eq!(entry(&stream), None);
+        for teleport in [
+            // Back to the garage from out on track (escape): not where the pit lane starts
+            [row(2500.0, 60.0, false), row(40.0, 0.0, true)],
+            // LMU ending the session: the car is in the garage where it was on track, from speed...
+            [row(31.6, 66.0, false), row(31.6, 0.0, true)],
+            [row(4000.0, 66.0, false), row(4000.0, 0.0, true)],
+            // ...or already stopped there, settling on its wheels
+            [row(372.735, 0.009, false), row(372.736, 0.003, true)],
+            // Its speed not zeroed yet
+            [row(4000.0, 66.0, false), row(4000.0, 66.0, true)],
+            // Moving, but the lap has only begun
+            [row(31.0, 66.0, false), row(31.6, 66.0, true)],
+        ] {
+            stream.follow_player(&teleport);
+            assert_eq!(entry(&stream), None, "{teleport:?}");
+        }
         // Driven into it
-        stream.follow_player(&[row(4000.0, false), row(4008.0, false), row(4016.0, true)]);
+        stream.follow_player(&[
+            row(4000.0, 25.0, false),
+            row(4008.0, 22.0, false),
+            row(4016.0, 20.0, true),
+        ]);
         assert_eq!(entry(&stream), Some(4016.0));
     }
 
@@ -11595,6 +11736,35 @@ mod tests {
         // The left edge is the hot one: outside on a left tyre, inside on a right tyre
         assert_eq!(rows[0], ["\"FL\"", "-8", "85", "100"]);
         assert_eq!(rows[3], ["\"RR\"", "8", "85", "100"]);
+    }
+
+    /// A lap's carcass temperature is the mean of its live readings: not the garage's 0 K, nor a
+    /// simulator's last reading
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wheel_stats_average_the_live_carcass_temperatures() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        conn.execute_batch(
+            "UPDATE telemetry_wheel SET tire_carcass_temperature = 103;
+             UPDATE telemetry_wheel SET tire_carcass_temperature = -273.15 \
+                 WHERE wheel = 1 OR telemetry_id % 3 = 0;
+             UPDATE telemetry_wheel SET tire_carcass_temperature = 0 WHERE wheel = 2;
+             UPDATE telemetry_wheel SET tire_reading_time = 0 WHERE wheel = 3;",
+        )
+        .unwrap();
+        drop(conn);
+        let engineer = reopen(&dir);
+        let rows = query(
+            &engineer,
+            "SELECT wheel_name, carcass_avg_c FROM lap_wheel_stats \
+             WHERE vehicle_id = 1 AND lap = 1 ORDER BY wheel",
+        )
+        .await;
+        assert_eq!(rows[0], ["\"FL\"", "103"]);
+        assert_eq!(rows[1], ["\"FR\"", "NULL"]);
+        assert_eq!(rows[2], ["\"RL\"", "NULL"]);
+        assert_eq!(rows[3], ["\"RR\"", "NULL"]);
     }
 
     /// Each wheel's grip force is the lap's mean of its lateral and longitudinal forces combined;
@@ -16624,6 +16794,7 @@ mod tests {
             weather: Mutex::new(None),
             track_now: Mutex::new(None),
             brief: Mutex::new(None),
+            mood: Mutex::new(None),
             follows_weather: false,
             learning: None,
             strategy: None,
@@ -17248,6 +17419,38 @@ mod tests {
         assert!((left - 36.0).abs() < 0.2, "{wet:?}");
     }
 
+    /// What the commentary follows comes with every snapshot, outside races too, and the track now
+    /// knows a flying lap in qualifying from the laps around it
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commentary_follows_every_session_and_flying_laps_are_qualifyings() {
+        for (session, invalidated, flying) in [
+            ("qualifying", false, true),
+            ("qualifying", true, false),
+            ("practice", false, false),
+        ] {
+            let (dir, engineer) = race();
+            drop(engineer);
+            edit_recording(
+                &dir,
+                &format!("UPDATE session SET session_type = '{session}'; UPDATE telemetry \
+                 SET delta_best = 0.2, lap_invalidated = {} WHERE is_player",
+                i64::from(invalidated)),
+            );
+            let engineer = reopen(&dir);
+            let pulse = tick(&engineer).await.pulse.expect("in every session");
+            assert_eq!(pulse.session_type.as_deref(), Some(session));
+            assert_eq!(pulse.last_lap.map(|lap| lap.lap + 1), Some(pulse.lap));
+            assert!(!pulse.player_finished);
+            assert_eq!(pulse.in_quali_hot_lap, flying, "{session} {invalidated}");
+            // The thread's next tick has it from the snapshot
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while engineer.track_now().unwrap().in_quali_hot_lap != flying {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn earlier_laps_weigh_the_wetness_and_take_the_tyres_before_the_line() {
         // As practice 1: the track 50% wet from 150 s, halfway through lap 2, and the player's
@@ -17370,6 +17573,136 @@ mod tests {
         session_rows(&conn, "practice");
         assert_eq!(
             number(&engineer, "SELECT COUNT(*) FROM earlier_laps").await,
+            0.0
+        );
+    }
+
+    /// The player's per-wheel lap stats of complete laps as `table` has them, in one comparable
+    /// projection.
+    async fn wheel_stats_of(engineer: &Engineer, table: &str) -> Vec<Vec<String>> {
+        let player = if table == "lap_wheel_stats" {
+            "WHERE vehicle_id = 1 AND lap IN (SELECT lap FROM lap_stats WHERE vehicle_id = 1 \
+             AND complete = 1)"
+        } else {
+            ""
+        };
+        query(
+            engineer,
+            &format!(
+                "SELECT lap, wheel, wheel_name, ROUND(life_start_pct, 3), ROUND(life_end_pct, 3), \
+                 ROUND(surface_avg_c, 3), ROUND(surface_peak_c, 3), ROUND(inner_avg_c, 3), \
+                 ROUND(middle_avg_c, 3), ROUND(outer_avg_c, 3), ROUND(carcass_avg_c, 3), \
+                 ROUND(optimal_c, 3), ROUND(pressure_avg_kpa, 3), ROUND(brake_avg_c, 3), \
+                 ROUND(brake_peak_c, 3), ROUND(grip_force_avg_n, 3) FROM {table} {player} \
+                 ORDER BY lap, wheel"
+            ),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_lap_wheel_stats_keep_the_players_tyres_of_the_laps_left() {
+        let (dir, engineer) = race();
+        edit_recording(&dir, PRACTICE);
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        let before = wheel_stats_of(&engineer, "lap_wheel_stats").await;
+        assert_eq!(before.len(), 12, "{before:?}");
+        // The lap in progress has tyre rows too, and the rival's laps are there: both left out
+        assert_eq!(
+            number(
+                &engineer,
+                "SELECT COUNT(*) FROM lap_wheel_stats WHERE vehicle_id = 1 AND lap = 4"
+            )
+            .await,
+            4.0
+        );
+        assert_ne!(
+            number(
+                &engineer,
+                "SELECT COUNT(*) FROM lap_wheel_stats WHERE vehicle_id <> 1"
+            )
+            .await,
+            0.0
+        );
+
+        next_epoch(
+            &dir,
+            i64::MAX,
+            bono_sim::sql::EpochReason::Session,
+            "qualifying",
+        );
+        // The same figures, kept for the epoch left; the session's own are empty again
+        assert_eq!(wheel_stats_of(&engineer, "earlier_lap_wheel_stats").await, before);
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM lap_wheel_stats").await,
+            0.0
+        );
+        // Each row is of one of `earlier_laps`' complete laps, whose identity it shares
+        assert_eq!(
+            query(
+                &engineer,
+                "SELECT session_type, session_number, this_session, car, COUNT(*), \
+                 COUNT(DISTINCT lap) FROM earlier_lap_wheel_stats GROUP BY 1, 2, 3, 4",
+            )
+            .await,
+            [["\"practice\"", "1", "0", "\"Oreca 07\"", "12", "3"]]
+        );
+        assert_eq!(
+            number(
+                &engineer,
+                "SELECT COUNT(*) FROM earlier_lap_wheel_stats w WHERE NOT EXISTS (SELECT 1 \
+                 FROM earlier_laps l WHERE l.complete = 1 AND (l.session_type, l.session_number, \
+                 l.this_session, l.car, l.lap) = (w.session_type, w.session_number, \
+                 w.this_session, w.car, w.lap))"
+            )
+            .await,
+            0.0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_lap_wheel_stats_are_read_again_after_a_restart_mid_weekend() {
+        let (dir, engineer) = race();
+        edit_recording(&dir, PRACTICE);
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        let practice = wheel_stats_of(&engineer, "lap_wheel_stats").await;
+        drop(engineer);
+        next_epoch(
+            &dir,
+            i64::MAX,
+            bono_sim::sql::EpochReason::Session,
+            "qualifying",
+        );
+        // Bono started again in qualifying: practice was never followed
+        let engineer = reopen(&dir);
+        assert_eq!(
+            wheel_stats_of(&engineer, "earlier_lap_wheel_stats").await,
+            practice
+        );
+        // What building them wrote is undone: the stream tables are qualifying's alone
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM lap_wheel_stats").await,
+            0.0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_event_forgets_the_earlier_lap_wheel_stats() {
+        use bono_sim::sql::{EpochReason, clear_tables};
+        let (dir, engineer) = race();
+        edit_recording(&dir, PRACTICE);
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+        next_epoch(&dir, i64::MAX - 1, EpochReason::Session, "qualifying");
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM earlier_lap_wheel_stats").await,
+            12.0
+        );
+
+        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        clear_tables(&conn, Some(i64::MAX)).unwrap();
+        session_rows(&conn, "practice");
+        assert_eq!(
+            number(&engineer, "SELECT COUNT(*) FROM earlier_lap_wheel_stats").await,
             0.0
         );
     }
@@ -17532,6 +17865,7 @@ mod tests {
                 compound: None,
                 tank_l: None,
                 run: 1,
+                wheels: Vec::new(),
             })
             .collect()
     }

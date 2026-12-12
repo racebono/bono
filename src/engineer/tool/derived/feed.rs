@@ -24,7 +24,7 @@ use crate::engineer::{
         RivalPit, TyreInventory, WakeEvent,
         calibration::{
             CalibrationSnapshot, CarNow, FitContext, LapRow, LiveDamageInput, NEW_TYRE_LIFE_PCT,
-            PaceSource, PitStopRecord, SessionId, UNKNOWN_TANK_L,
+            PaceSource, PitStopRecord, SessionId, TRAFFIC_CLOSE_S, UNKNOWN_TANK_L, fitted_life,
         },
         priors::ShippedPriors,
         search::{
@@ -45,6 +45,9 @@ const NEW_SET_PCT: f64 = 1.0;
 /// below it bound the stop: in LMU recordings the stop's span moves by under a second between 0.3
 /// and 3 m/s, while the speed jitters up to about 0.6 m/s on the jacks
 const STOPPED_MS: f64 = 1.0;
+/// Off the circuit this long over a lap (s), it was an excursion: running wide at an exit takes
+/// under a second
+const OFF_TRACK_S: f64 = 1.0;
 /// Each car's pairs of laps `i`, `o` (`o` the later) over which its tyres' life rose by more than
 /// `?2` ([`NEW_SET_PCT`]) from the start of `i` to the end of `o`: a new set fitted at a stop on
 /// `i`'s end. The box sits before the line on some tracks (Imola) and after it on others, so the
@@ -134,6 +137,7 @@ fn wakes(before: &Signals, now: &Signals, us: i64, class: &BTreeSet<i64>) -> Vec
                 wakes.push(WakeEvent::OurStopFinished);
             }
         } else if class.contains(&vehicle_id)
+            && now.phase.0.as_deref() != Some("over")
             && let Some(pit) = rival_pit(old, state)
         {
             wakes.push(WakeEvent::RivalPitStateChanged { vehicle_id, pit });
@@ -187,8 +191,17 @@ struct Followed {
     stops_sent: HashSet<(i64, i64)>,
     /// Our class rivals, as of the last live state
     class: BTreeSet<i64>,
-    /// The lap our bodywork damage began on, while we have some
-    damage_since_lap: Option<i64>,
+    /// Our bodywork damage, while we have some
+    body_damage: Option<BodyDamage>,
+}
+
+/// Our bodywork damage, as followed from one live state to the next
+struct BodyDamage {
+    /// The laps it began and last changed on
+    since_lap: i64,
+    changed_lap: i64,
+    /// Its [`severity`], and whether parts are off
+    level: (i64, bool),
 }
 
 /// Feeds the worker from the derived thread; created with the triggers it reads
@@ -669,6 +682,26 @@ fn lap_row(
         )?,
         false => None,
     };
+    // Whether we left the circuit, had a flat or were held up, from our own rows over the lap. The
+    // rows come evenly, so a share of them is a share of the lap's time. LMU's gaps ahead are
+    // negative, and 0 is no car
+    let incidents = match is_player {
+        true => row(
+            conn,
+            "SELECT MAX(flat) AS flat, AVG(off >= 2) AS off_share, AVG(close) AS close_share FROM \
+             (SELECT MAX(w.tire_flat OR w.wheel_detached) AS flat, \
+              SUM(w.surface_type IN (2, 3, 4)) AS off, \
+              COALESCE(ABS(NULLIF(t.gap_to_car_ahead, 0)) < ?4, 0) AS close \
+              FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
+              WHERE t.vehicle_id = ?1 AND t.id BETWEEN ?2 AND ?3 GROUP BY t.id)",
+            params![vehicle, first, last, TRAFFIC_CLOSE_S],
+        )?,
+        false => None,
+    };
+    let off_track = (incidents.as_ref())
+        .and_then(|i| i.f("off_share"))
+        .zip(l.f("time_s"))
+        .is_some_and(|(share, time)| share * time >= OFF_TRACK_S);
     // Each of our wheels' life and grip force; a rival's are hidden
     let (mut wheel_life_start_pct, mut wheel_life_end_pct, mut wheel_force_n) =
         ([None; 4], [None; 4], [None; 4]);
@@ -703,6 +736,11 @@ fn lap_row(
         pit: l.b("pit"),
         refuelled: l.b("refuelled"),
         contact: l.b("contact"),
+        off_track,
+        flat: incidents.as_ref().is_some_and(|i| i.b("flat")),
+        held_up: (incidents.as_ref())
+            .and_then(|i| i.f("close_share"))
+            .is_some_and(|share| share >= 0.5),
         front_compound: compound("front_compound"),
         rear_compound: compound("rear_compound"),
         wetness_avg_pct,
@@ -978,8 +1016,8 @@ impl Followed {
         })
     }
 
-    /// Our bodywork damage for the calibration's residual, from the lap it began on: by its
-    /// [`severity`], the damage a repair mends and is costed by
+    /// Our bodywork damage for the calibration's residual, with the laps it began and last changed
+    /// on: by its [`severity`], the damage a repair mends and is costed by
     fn live_damage(
         &mut self,
         conn: &Connection,
@@ -990,11 +1028,22 @@ impl Followed {
         };
         let telemetry_id = our.i("telemetry_id").unwrap_or(i64::MAX);
         let Some(state) = car_state(conn, now.us, telemetry_id)?.filter(|s| severity(s) > 0) else {
-            self.damage_since_lap = None;
+            self.body_damage = None;
             return Ok(None);
         };
         let lap = our.i("lap").unwrap_or(0);
-        let since_lap = *self.damage_since_lap.get_or_insert(lap);
+        let parts_detached = state.b("parts_detached");
+        let level = (severity(&state), parts_detached);
+        let damage = self.body_damage.get_or_insert(BodyDamage {
+            since_lap: lap,
+            changed_lap: lap,
+            level,
+        });
+        if damage.level != level {
+            damage.changed_lap = lap;
+            damage.level = level;
+        }
+        let (since_lap, changed_lap) = (damage.since_lap, damage.changed_lap);
         let sectors = rows(
             conn,
             "SELECT best_s, current_lap_s FROM sectors_now WHERE vehicle_id = ? ORDER BY sector",
@@ -1002,8 +1051,9 @@ impl Followed {
         )?;
         Ok(Some(LiveDamageInput {
             has_bodywork_damage: true,
-            parts_detached: state.b("parts_detached"),
+            parts_detached,
             since_lap,
+            changed_lap,
             clean_sector_s: sectors.iter().map_while(|s| s.f("best_s")).collect(),
             current_sector_s: sectors.iter().map_while(|s| s.f("current_lap_s")).collect(),
             impact_into_lap_s: our
@@ -1085,16 +1135,19 @@ fn race_root(
             our_first[c] = our_first[c].max(changed);
         }
     }
-    // A used tyre fitted at that change: its life started the out lap below a new one's
+    // A used tyre fitted at that change: its life on the out lap was below a new one's. With the
+    // box after the line (as at Monza) the out lap starts on the tyre that came off, at 0 after a
+    // puncture, and ends on the one that went on
     let mut our_fitted_used_pct = [None; 4];
     for (c, first) in our_first.iter().enumerate() {
         let Some(first) = first else { continue };
-        let life = scalar::<f64>(
+        let life = row(
             conn,
-            "SELECT life_start_pct FROM lap_wheel_stats \
+            "SELECT life_start_pct, life_end_pct FROM lap_wheel_stats \
              WHERE vehicle_id = ? AND lap = ? AND wheel = ?",
             params![now.us, first, c as i64],
-        )?;
+        )?
+        .and_then(|w| fitted_life(w.f("life_start_pct"), w.f("life_end_pct")));
         our_fitted_used_pct[c] = life.filter(|life| *life < NEW_TYRE_LIFE_PCT);
     }
     let compound_of = |car: &Row| -> rusqlite::Result<Option<String>> {
@@ -1754,9 +1807,11 @@ mod tests {
                  full_course_yellow TEXT, track_temperature REAL);
              CREATE TABLE telemetry (id INTEGER PRIMARY KEY, vehicle_id INTEGER, \
                  session_time REAL, lap_distance REAL, in_pit_lane INTEGER, speed REAL, fuel REAL, \
-                 virtual_energy REAL);
+                 virtual_energy REAL, gap_to_car_ahead REAL);
              CREATE TABLE car_state (id INTEGER PRIMARY KEY, telemetry_id INTEGER, \
                  vehicle_id INTEGER, body_damage_front INTEGER, parts_detached INTEGER);
+             CREATE TABLE telemetry_wheel (telemetry_id INTEGER, wheel INTEGER, tire_flat INTEGER, \
+                 wheel_detached INTEGER, surface_type INTEGER);
              INSERT INTO race_state (session_type, session_number, track, track_length_m, \
                  session_time_s, time_left_s, player_vehicle_id, track_c) \
                  VALUES ('race', 1, 'Test Ring', 1000, 300, 1500, 1, 30);
@@ -1939,6 +1994,13 @@ mod tests {
         assert!(ours("entering", "none") && ours("exiting", "none"));
         assert!(!ours("entering", "exiting") && !ours("requested", "none"));
 
+        // After the leader's flag (`over`), rival pit toggles don't re-root the strategy engine
+        let mut over_before = before.clone();
+        over_before.phase = (Some("over".into()), None);
+        let mut over_now = over_before.clone();
+        over_now.pit = pit(&[(1, "exiting"), (2, "requested"), (3, "none")]);
+        assert_eq!(wakes(&over_before, &over_now, 1, &class), []);
+
         // Damage wakes as it gets worse, not as it stays or mends
         let damaged = |body, steps| Signals {
             damage: Damage {
@@ -2044,6 +2106,78 @@ mod tests {
         .unwrap();
         let repaired_in_lap = lap_row(&conn, &now, 1, 4).unwrap().unwrap();
         assert_eq!(repaired_in_lap.heavy_damage, Some(true));
+    }
+
+    #[test]
+    fn our_lap_rows_mark_an_excursion_a_flat_and_traffic() {
+        // A 100 s lap of 100 rows, two wheels on `surface` and a flat RL for some of them, the car
+        // ahead `gap` away on the first half
+        let read = |surface: i64, off_rows: i64, flat_rows: i64, gap: f64| {
+            let conn = tables();
+            conn.execute_batch(
+                "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, \
+                     complete, green) VALUES (1, 2, 1, 100, 100, 100, 1, 1), \
+                     (2, 2, 1, 100, 100, 100, 1, 1);",
+            )
+            .unwrap();
+            for id in 1..=100 {
+                conn.execute(
+                    "INSERT INTO telemetry (id, vehicle_id, gap_to_car_ahead) VALUES (?, 1, ?)",
+                    params![id, if id <= 50 { gap } else { -20.0 }],
+                )
+                .unwrap();
+                for wheel in 0..4 {
+                    let off = wheel < 2 && id <= off_rows;
+                    conn.execute(
+                        "INSERT INTO telemetry_wheel VALUES (?, ?, ?, 0, ?)",
+                        params![id, wheel, wheel == 2 && id <= flat_rows, surface * i64::from(off)],
+                    )
+                    .unwrap();
+                }
+            }
+            let now = read_now(&conn);
+            let rival = lap_row(&conn, &now, 2, 2).unwrap().unwrap();
+            assert!(!rival.off_track && !rival.flat && !rival.held_up);
+            let ours = lap_row(&conn, &now, 1, 2).unwrap().unwrap();
+            (ours.off_track, ours.flat, ours.held_up)
+        };
+        assert_eq!(read(4, 0, 0, -3.0), (false, false, false));
+        assert_eq!(read(4, 9, 0, -3.0), (true, false, false));
+        // A kerb is the circuit's
+        assert_eq!(read(5, 9, 0, -3.0), (false, false, false));
+        assert_eq!(read(4, 0, 1, -3.0), (false, true, false));
+        // LMU's gaps are negative, other sims' positive, and 0 is to no car
+        assert_eq!(read(4, 0, 0, -0.8), (false, false, true));
+        assert_eq!(read(4, 0, 0, 0.8), (false, false, true));
+        assert_eq!(read(4, 0, 0, 0.0), (false, false, false));
+    }
+
+    #[test]
+    fn our_damage_notes_the_laps_it_began_and_last_changed_on() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        // Each lap's front bodywork zone, and the laps the damage began and last changed on
+        for (lap, zone, expected) in [
+            (4, 0, None),
+            (5, 1, Some((5, 5))),
+            (6, 1, Some((5, 5))),
+            (7, 2, Some((5, 7))),
+            (8, 2, Some((5, 7))),
+            (9, 0, None),
+            (10, 1, Some((10, 10))),
+        ] {
+            conn.execute("UPDATE cars_now SET lap = ? WHERE vehicle_id = 1", [lap])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO car_state (telemetry_id, vehicle_id, body_damage_front) \
+                 VALUES (?, 1, ?)",
+                [lap, zone],
+            )
+            .unwrap();
+            let damage = followed.live_damage(&conn, &read_now(&conn)).unwrap();
+            let laps = damage.map(|d| (d.since_lap, d.changed_lap));
+            assert_eq!(laps, expected, "lap {lap}");
+        }
     }
 
     #[test]
@@ -2339,6 +2473,25 @@ mod tests {
         assert_eq!(race.our_fitted_used_pct, [None, Some(89.0), None, None]);
         let flats = us.tyres.each_ref().map(|t| t.flat);
         assert_eq!(flats, [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_new_tyre_for_a_punctured_one_is_not_taken_as_used() {
+        // The box after the line, as at Monza: the RL punctured on lap 11, so the out lap (12)
+        // starts on it at 0 and ends on the new one. The FL went for a used one at 80%
+        let conn = tables();
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 13, laps_completed = 12 WHERE vehicle_id = 1;
+             INSERT INTO lap_wheel_stats (vehicle_id, lap, wheel, life_start_pct, life_end_pct) \
+                 VALUES (1, 11, 0, 60, 58), (1, 12, 0, 58, 79.7), \
+                 (1, 11, 2, 96.7, 0), (1, 12, 2, 0, 99.5);",
+        )
+        .unwrap();
+        let race = race_root(&conn, &read_now(&conn), weather_now(), None, 7.5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(race.our_fitted_used_pct, [Some(79.7), None, None, None]);
+        assert_eq!(race.cars[0].tyres[2].laps, 2.0);
     }
 
     #[test]
