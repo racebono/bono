@@ -66,9 +66,10 @@ reads out displayed channels also fails. Word and sentence limits exclude a brie
 acknowledgement before slow tool calls; they are evaluation bounds, not output truncation.
 
 `session` in each case identifies the required recording. Run race and practice separately
-with matching `EVAL_IDS`; running every case against one database gives invalid results.
-The ignored Rust harness records replies and transcripts but does not itself grade these
-behavioral assertions. Check API errors and grade the recorded answers explicitly.
+against matching recordings; running every case against one database gives invalid results.
+The ignored `answer_tools_stdio` test in `src/engineer/tool.rs` is a JSON-over-stdio tool bridge
+(reading `EVAL_DB` and optional `EVAL_SIM`) driven by an external eval script that invokes models
+and records replies; check API errors and grade the recorded answers explicitly.
 
 Also inspect streaming text and tool-call timestamps for responsiveness. For slow
 corner/history/SQL requests, the acknowledgement must be emitted as a separate text
@@ -99,13 +100,13 @@ stop on lap 7 for the other tyres and lap faster after, the pilot's fuel stop is
 two laps, and the clock leaves enough laps for the stop count to hinge on the pace. Their forecasts
 disagree with the live weather. The script asserts these as it writes them, and `fixture.json`
 records the fixture's stop count and pace sensitivity. Cases with a `fixture` field need that
-fixture; cases without one use the dry race. Run each fixture's cases separately:
+fixture; cases without one use the dry race. Generate each fixture separately and pass its
+`telemetry.db` via `EVAL_DB` to your eval driver running `answer_tools_stdio` (cases 63–64 for
+`rain`, 65–66 for `drying`):
 
 ```sh
 python scripts/generate_mock_telemetry.py <dir>/rain/race --weather rain
 python scripts/generate_mock_telemetry.py <dir>/drying/race --weather drying
-EVAL_DB=<dir>/rain/race/telemetry.db just test answer_tools_stdio -- --ignored --nocapture
-EVAL_DB=<dir>/drying/race/telemetry.db just test answer_tools_stdio -- --ignored --nocapture
 ```
 
 `<dir>` must be new: the script never overwrites a database.
