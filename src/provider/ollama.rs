@@ -143,7 +143,7 @@ impl Client {
             .client
             .post(format!("{}/api/show", self.base_url))
             .headers(self.headers.clone())
-            .timeout(self.timeout)
+            .timeout(Duration::from_secs(10))
             .json(&ShowRequest { model: &self.model })
             .send()
             .await
@@ -233,13 +233,19 @@ impl Client {
                 output_tokens: response.eval_count,
             };
             let calls = response.tool_calls;
+            let ctx = u64::from(self.context_length.get());
+            if response.done_reason.as_deref() == Some("stop") && response.prompt_eval_count >= ctx
+            {
+                log::warn!(
+                    "Ollama prompt ({} tokens) reached the {ctx}-token context window \
+                     (`num_ctx`): earlier messages may have been truncated",
+                    response.prompt_eval_count
+                );
+            }
             let stop = match response.done_reason.as_deref() {
                 Some("stop") if !calls.is_empty() => None,
                 Some("stop") => Some(StopReason::EndTurn),
-                Some("length")
-                    if response.prompt_eval_count + response.eval_count
-                        >= u64::from(self.context_length.get()) =>
-                {
+                Some("length") if response.prompt_eval_count + response.eval_count >= ctx => {
                     Some(StopReason::ContextWindowExceeded)
                 }
                 Some("length") => Some(StopReason::MaxTokens),

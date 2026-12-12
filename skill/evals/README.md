@@ -83,9 +83,9 @@ completion time, using the same model,
 effort and fixture for baseline and candidate. Record measured times; a transcript alone
 cannot establish improved latency.
 
-Use the same database, model and effort for the old and new skill, with multiple runs.
-Build both versions: the skill is compiled into the tool. Save distinct `EVAL_CONFIG`
-and `EVAL_RUN` values. The current model comparison uses Haiku 5.5 high and Sonnet 5.5 low.
+Use the same database, model and effort across baseline and candidate runs, with multiple runs.
+Build each version before running `answer_tools_stdio` in `src/engineer/tool.rs` so the compiled
+prompts and tool schemas match the version under test.
 
 `scripts/generate_mock_telemetry.py` at the repository root creates controlled race and
 practice fixtures for these cases. They are synthetic and cannot establish real-recording
@@ -104,8 +104,8 @@ fixture; cases without one use the dry race. Run each fixture's cases separately
 ```sh
 python scripts/generate_mock_telemetry.py <dir>/rain/race --weather rain
 python scripts/generate_mock_telemetry.py <dir>/drying/race --weather drying
-EVAL_DB=<dir>/rain/race/telemetry.db EVAL_OUT=<out> EVAL_IDS=63,64 just test skill_evals -- --ignored --nocapture
-EVAL_DB=<dir>/drying/race/telemetry.db EVAL_OUT=<out> EVAL_IDS=65,66 just test skill_evals -- --ignored --nocapture
+EVAL_DB=<dir>/rain/race/telemetry.db just test answer_tools_stdio -- --ignored --nocapture
+EVAL_DB=<dir>/drying/race/telemetry.db just test answer_tools_stdio -- --ignored --nocapture
 ```
 
 `<dir>` must be new: the script never overwrites a database.

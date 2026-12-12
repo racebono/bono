@@ -89,8 +89,6 @@ pub struct CommentaryInput<'a> {
     pub lang: ArrayStr<2>,
     /// The pilot asked something in this session
     pub pilot_asked: bool,
-    /// A pilot or scheduled answer turn is currently in flight
-    pub turn_active: bool,
     pub quiet: QuietState,
 }
 
@@ -162,10 +160,10 @@ impl CommentarySession {
         let Some(running) = &mut self.running else {
             return Vec::new();
         };
-        if input.turn_active && !running.turn_active {
+        if input.quiet.turn_active && !running.turn_active {
             let _ = running.worker.messages.send(Message::CancelWriting);
         }
-        running.turn_active = input.turn_active;
+        running.turn_active = input.quiet.turn_active;
         if let Some(progress) = input.progress.filter(|p| running.ticked != Some(p.seq)) {
             running.ticked = Some(progress.seq);
             if let Some(mut sample) = progress.pulse.clone() {
@@ -178,7 +176,6 @@ impl CommentarySession {
                         quiet: input.quiet,
                         remarks: input.enabled,
                         pilot_asked: input.pilot_asked,
-                        turn_active: input.turn_active,
                         style: input.style,
                         corner_names: input.corner_names,
                         has_pit: input.has_pit,
@@ -343,7 +340,6 @@ mod tests {
                 progress: Some(&self.progress),
                 lang: arrstr!("en"),
                 pilot_asked: self.pilot_asked,
-                turn_active: false,
                 quiet: QuietState::default(),
             };
             self.session.update(&Handle::current(), input, Vec::new)
@@ -504,7 +500,6 @@ mod tests {
                     progress: Some(progress),
                     lang: arrstr!("en"),
                     pilot_asked: false,
-                    turn_active: false,
                     quiet: QuietState::default(),
                 },
                 Vec::new,
@@ -584,8 +579,10 @@ mod tests {
             progress: Some(&run.progress),
             lang: arrstr!("en"),
             pilot_asked: run.pilot_asked,
-            turn_active: true,
-            quiet: QuietState::default(),
+            quiet: QuietState {
+                turn_active: true,
+                ..QuietState::default()
+            },
         };
         run.session.update(&Handle::current(), input, Vec::new);
 

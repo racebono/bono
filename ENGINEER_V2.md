@@ -289,8 +289,7 @@ Each one is owned by one thread and read by the others.
 - **Recorded questions for routing work:** 1,524, plus 776 audited production turns from PostHog
   (2026-11-04 to 2026-12-04), used to benchmark the v2 Orchestrator, Easy, and Hard models.
 - **Existing evaluation tools:**
-  - the `skill_evals` harness and the eval notes: `skill/evals/`, and `skill_evals` in
-    `src/engineer/tool.rs`;
+  - the eval cases/notes (`skill/evals/`) and `answer_tools_stdio` in `src/engineer/tool.rs`;
   - synthetic fixtures, including races that change between dry and wet:
     `scripts/generate_mock_telemetry.py`;
   - a tool that cuts a recording to a moment in it: `scripts/cut_recording.py`.

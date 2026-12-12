@@ -58,9 +58,6 @@ pub struct CommentaryTick {
     pub remarks: bool,
     /// The pilot asked something in this session: on the trial, nothing is said before
     pub pilot_asked: bool,
-    /// A pilot or scheduled answer turn is currently in flight: cancel any in-flight remark and
-    /// don't start a new one until the turn finishes.
-    pub turn_active: bool,
     pub style: EngineerStyle,
     pub corner_names: bool,
     /// The engineer can change the game's pit menu
@@ -338,7 +335,7 @@ impl Worker {
             self.recording.tool().set_mood(self.tracker.mood());
         }
         if let Some(writing) = &self.writing
-            && (!tick.remarks || tick.turn_active || writing.moment.epoch != epoch)
+            && (!tick.remarks || tick.quiet.turn_active || writing.moment.epoch != epoch)
         {
             self.drop_writing();
         }
@@ -349,7 +346,6 @@ impl Worker {
             .filter(|(asked_for, _)| *asked_for == epoch)
             .map(|(_, access)| *access);
         if !tick.remarks
-            || tick.turn_active
             || self.unsupported.load(Ordering::Relaxed)
             || known.is_some_and(|access| !may_speak(access, tick.pilot_asked))
         {
@@ -655,7 +651,6 @@ pub(crate) mod tests {
                     quiet: QuietState::default(),
                     remarks: true,
                     pilot_asked: false,
-                    turn_active: false,
                     style: EngineerStyle::Spicy,
                     corner_names: true,
                     has_pit: true,
@@ -954,18 +949,42 @@ pub(crate) mod tests {
         run.rival_stops(0.0);
         let (_, answer) = next(&mut run.requests).await;
 
-        run.tick.turn_active = true;
+        run.tick.quiet.turn_active = true;
         run.send();
         nothing(&mut run.worker.remarks).await;
         assert!(answer.send(Ok("Moreau stops.".into())).is_err());
 
         // Once the pilot turn finishes, the next moment is not blocked
-        run.tick.turn_active = false;
+        run.tick.quiet.turn_active = false;
         run.rival_stops(100.0);
         let (_, answer) = next(&mut run.requests).await;
         answer.send(Ok("Moreau pits again.".into())).unwrap();
         let remark = next(&mut run.worker.remarks).await;
         assert_eq!(remark.text, "Moreau pits again.");
+    }
+
+    #[tokio::test]
+    async fn one_shot_moment_during_scheduled_turn_is_buffered_and_delivered_after() {
+        let mut run = Run::new();
+        // Scheduled turn in flight: turn_active is true, last_qa_finished_s stays None
+        run.tick.quiet.turn_active = true;
+        run.finishes();
+        nothing(&mut run.requests).await;
+
+        // Once the scheduled turn finishes, the buffered chequered-flag moment fires immediately
+        run.tick.quiet.turn_active = false;
+        run.tick.sample.session_time_s += 2.0;
+        run.send();
+        let (asked, answer) = next(&mut run.requests).await;
+        assert!(
+            asked.request.question.contains("finish"),
+            "{}",
+            asked.request.question
+        );
+        answer.send(Ok("That's the flag.".into())).unwrap();
+        let remark = next(&mut run.worker.remarks).await;
+        assert_eq!(remark.text, "That's the flag.");
+        assert!(remark.allow_after_finish);
     }
 
     #[tokio::test]

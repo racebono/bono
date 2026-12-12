@@ -1462,6 +1462,7 @@ impl Engineer {
         let quiet = QuietState {
             analyst_running: self.analyst.is_running(),
             analyst_call_active: calling,
+            turn_active: self.turn.is_some() || self.scheduled.is_some(),
             recent_analyst_rival_stop_s: self.analyst.last_rival_stop_s(),
             ..self.quiet
         };
@@ -1489,7 +1490,6 @@ impl Engineer {
             progress: self.progress.as_ref(),
             lang: voice.unwrap_or(lang),
             pilot_asked: self.pilot_asked,
-            turn_active: self.turn.is_some() || self.scheduled.is_some(),
             quiet,
         };
         let (session, before) = (&self.session, &self.played_before_session);
