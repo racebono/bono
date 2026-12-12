@@ -1006,16 +1006,19 @@ impl Session {
         let Some(tyres) = s.live_tyres.as_ref().filter(|tyres| tyres.lap == lap) else {
             return;
         };
+        // An impact on the lap could be somebody else's, however much it cost, and the wear it
+        // took (a spin, a flat spot) says nothing of how the stint wears: no call, so a later
+        // spike of the stint's own is still called
+        let hit_on_lap = self.last_hit_lap == Some(lap) || self.prev_hit_lap == Some(lap);
         if green
             && !s.in_pit_lane
+            && !hit_on_lap
             && let Some((wear, usual)) = tyres.wear_pct.zip(tyres.stint_wear_pct)
             && usual > 0.0
             && wear >= usual * t.wear_spike
             && wear - usual >= t.wear_spike_min_delta_pct
         {
-            // An impact on the lap could be somebody else's, however much it cost
-            let hit_on_lap = self.last_hit_lap == Some(lap) || self.prev_hit_lap == Some(lap);
-            if wear - usual >= t.heavy_wear_spike_delta_pct && !hit_on_lap {
+            if wear - usual >= t.heavy_wear_spike_delta_pct {
                 self.mood
                     .apply_delta(-1.0, Some(format!("heavy tyre wear spike L{lap}")));
             }
@@ -2273,6 +2276,26 @@ mod tests {
             "{}",
             moment.summary
         );
+    }
+
+    #[test]
+    fn a_wear_spike_on_a_lap_with_an_impact_is_not_called_and_a_later_one_still_is() {
+        // 5.2 % against 0.6 % a lap, on the lap of a crash
+        let mut run = Run::new("lmu", "race");
+        run.s.contact = true;
+        run.wait(10);
+        run.s.contact = false;
+        wear(&mut run, 5.2, 0.6);
+        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3));
+        let kinds = moment.map(|moment| moment.kinds).unwrap_or_default();
+        assert!(!kinds.contains(&MomentKind::TyreOrBrakeDrift), "{kinds:?}");
+        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
+
+        // The stint's own spike, laps later, is heard
+        run.wait(30);
+        wear(&mut run, 2.0, 0.7);
+        let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
     }
 
     #[test]

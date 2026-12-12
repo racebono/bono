@@ -497,7 +497,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
          c.penalties, c.track_limit_points_left, c.engine_overheating, c.parts_detached, \
          MAX(COALESCE(c.engine_damage, 0), COALESCE(c.transmission_damage, 0), \
          COALESCE(c.aero_damage, 0), COALESCE(c.suspension_damage, 0)) AS max_damage, \
-         EXISTS (SELECT 1 FROM wheels_now w WHERE w.vehicle_id = c.vehicle_id \
+         c.body_damage, EXISTS (SELECT 1 FROM wheels_now w WHERE w.vehicle_id = c.vehicle_id \
          AND (w.flat OR w.detached)) AS tire_flat_or_detached \
          FROM race_state r JOIN cars_now c ON c.is_player = 1",
         [],
@@ -515,6 +515,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         phase: r.text("phase").map(str::to_owned),
         under_fcy: r.b("under_fcy"),
         max_damage: r.f("max_damage").unwrap_or(0.0),
+        body_damage: body_severity(r.text("body_damage")),
         parts_detached: r.b("parts_detached"),
         tire_flat_or_detached: r.b("tire_flat_or_detached"),
         engine_overheating: r.b("engine_overheating"),
@@ -523,6 +524,14 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         in_pit_window: r.b("in_pit_window"),
         pit_stops: count("pit_stops").unwrap_or(0),
     }))
+}
+
+/// Bodywork damage summed over the zones `cars_now.body_damage` names (`front 2, rear 1`): 0 for
+/// `none`, or when it isn't known
+fn body_severity(zones: Option<&str>) -> u32 {
+    (zones.into_iter().flat_map(|zones| zones.split(", ")))
+        .filter_map(|zone| zone.rsplit_once(' ')?.1.parse::<u32>().ok())
+        .sum()
 }
 
 /// The race as the analyst's digest reads it, from the tables of how things are now
@@ -1268,6 +1277,13 @@ impl Data {
             "SELECT laps_completed FROM cars_now WHERE is_player = 1",
             [],
         )?;
+        // The game adds a lap on the pilot's return to the garage, which `Counters` doesn't count
+        let in_garage = scalar::<i64>(
+            conn,
+            "SELECT in_garage FROM cars_now WHERE is_player = 1",
+            [],
+        )?
+        .is_some_and(|garaged| garaged != 0);
         let in_race = session_type.as_deref() == Some("race");
         let strategy = strategy_line(conn, in_race)?;
         // The strategy search's outlook in races, once it has one, with the stint's for the levels
@@ -1403,7 +1419,7 @@ impl Data {
         if now_written {
             watch
                 .counters
-                .observe(epoch, session_time_s, laps_completed);
+                .observe(epoch, session_time_s, laps_completed, in_garage);
         }
         watch.last_epoch = epoch;
         watch.seq += 1;
@@ -15649,6 +15665,14 @@ mod tests {
         let job = Job::SetBrief(Some(sample_brief_row(14, "our_pit_stop")));
         engineer.inner.data.send(Request { job, reply }).unwrap();
         assert_eq!(rows().await[0][..2], ["14", "\"our_pit_stop\""]);
+    }
+
+    #[test]
+    fn body_severity_sums_the_zones_named() {
+        assert_eq!(body_severity(Some("front 2, rear 2")), 4);
+        assert_eq!(body_severity(Some("front_left 1")), 1);
+        assert_eq!(body_severity(Some("none")), 0);
+        assert_eq!(body_severity(None), 0);
     }
 
     /// The race analyst reads the player's race from the tables of how things are now: its wake
