@@ -38,17 +38,23 @@ impl ToolHandler for SimpleScheduleTool {
         &self,
         input: serde_json::Value,
     ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
-        let tool = self.0.clone();
+        let prepared = if easy_cant_schedule(&input) {
+            Err(anyhow::anyhow!(
+                "conditions and replacing requests aren't supported here, so nothing was changed: \
+                 tell the pilot plainly (to change a simple request, cancel and add a new one)"
+            ))
+        } else {
+            // Parse and invoke `ScheduleTool::handle` synchronously so it captures the current
+            // turn number at call time, matching Bono Cloud's direct `ScheduleTool` handler.
+            serde_json::from_value::<ScheduleInput>(input)
+                .map_err(anyhow::Error::from)
+                .map(|parsed| self.0.handle(parsed))
+        };
         async move {
-            if easy_cant_schedule(&input) {
-                bail!(
-                    "conditions and replacing requests aren't supported here, so nothing was \
-                     changed: tell the pilot plainly (to change a simple request, cancel and add \
-                     a new one)"
-                );
+            match prepared {
+                Ok(fut) => fut.await,
+                Err(err) => Err(err),
             }
-            let parsed: ScheduleInput = serde_json::from_value(input)?;
-            tool.handle(parsed).await
         }
     }
 }
@@ -374,5 +380,77 @@ mod tests {
             assert!(matches!(err, MotivationError::Forbidden), "{status}: {err:?}");
             assert_eq!(requests.lock().unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn claude_and_ollama_send_motivation_map_auth_errors_and_skip_retries() {
+        let make_request = || AnswerRequest {
+            turn_id: "turn-m".into(),
+            mode: AnswerMode::Motivation,
+            reply_language: ReplyLanguage {
+                code: "en".into(),
+                name: "English".into(),
+                explicit: true,
+            },
+            situation: SituationHeader::unknown(),
+            transcript: Vec::new(),
+            question: "Moment: best lap".into(),
+            snapshot: "QUICK".into(),
+        };
+
+        // Claude: 401 -> Forbidden (1 request), 529 overloaded -> Other with 0 retries (1 request)
+        let (url, requests) = mock_openai(vec![
+            (
+                401,
+                json!({"type": "error", "error": {"type": "authentication_error", "message": "bad key"}})
+                    .to_string(),
+            ),
+            (
+                529,
+                json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+                    .to_string(),
+            ),
+        ])
+        .await;
+        let mut claude_cfg = crate::config::ClaudeConfig::default();
+        claude_cfg.api_key.set(Some("test".into()));
+        let claude_client = claude::Client::new(&claude_cfg, reqwest::Client::new())
+            .unwrap()
+            .with_base_url(url.trim_end_matches("/v1"));
+        let answers = ByokAnswers {
+            backend: ByokBackend::Claude(claude_client),
+            system: build_easy_prompt(EngineerStyle::Spicy, false).into(),
+            tool_defs: build_byok_tools(true),
+        };
+        let err = answers
+            .send_motivation(EngineerStyle::Spicy, true, make_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MotivationError::Forbidden), "{err:?}");
+        let err = answers
+            .send_motivation(EngineerStyle::Spicy, true, make_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MotivationError::Other(_)), "{err:?}");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // Ollama: 401 -> Forbidden (1 request)
+        let (url, requests) = mock_openai(vec![(
+            401,
+            json!({"error": "unauthorized"}).to_string(),
+        )])
+        .await;
+        let mut cfg = ModelConfig::default();
+        cfg.set_provider(ModelProvider::Ollama);
+        cfg.ollama.host.set(Some(url.trim_end_matches("/v1").to_owned()));
+        cfg.ollama.effort.set(String::new());
+        let answers =
+            ByokAnswers::new(&cfg, EngineerStyle::Spicy, false, reqwest::Client::new()).unwrap();
+        let err = answers
+            .send_motivation(EngineerStyle::Spicy, false, make_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MotivationError::Forbidden), "{err:?}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 }

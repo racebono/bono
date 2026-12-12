@@ -1489,7 +1489,7 @@ impl Engineer {
             progress: self.progress.as_ref(),
             lang: voice.unwrap_or(lang),
             pilot_asked: self.pilot_asked,
-            turn_active: self.turn.is_some(),
+            turn_active: self.turn.is_some() || self.scheduled.is_some(),
             quiet,
         };
         let (session, before) = (&self.session, &self.played_before_session);
@@ -2483,7 +2483,9 @@ impl Engineer {
                 let asked = std::iter::once(&asked).chain(steered);
                 let asked = asked.map(String::as_str).collect::<Vec<_>>().join("\n");
                 let heard = acknowledgement.heard().unwrap_or(&reply.text).to_owned();
-                lock(&transcript).push_exchange(asked, heard);
+                if !heard.trim().is_empty() {
+                    lock(&transcript).push_exchange(asked, heard);
+                }
             }
             result.map(|(reply, changes, _)| (reply, changes, acknowledgement))
             // The speech's text ends here, with the turn
@@ -7932,6 +7934,41 @@ mod tests {
         scripted.engineer.line.push_back(asked);
         scripted.then(|pulse| pulse.session_time_s = 510.0);
         assert_eq!(scripted.engineer.quiet.last_qa_finished_s, Some(510.0));
+    }
+
+    #[test]
+    fn empty_pilot_reply_is_not_recorded_in_transcript() {
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.message("Gap ahead?");
+        scripted.finish(Act::Say("   ".into()));
+        let session = scripted.engineer.session.as_ref().unwrap();
+        assert!(lock(&session.transcript).for_answer().is_empty());
+    }
+
+    #[test]
+    fn scheduled_turn_cancels_in_flight_commentary() {
+        let (mut scripted, mut asked) = Scripted::commenting();
+        let sample = commentary::worker::tests::sample("race");
+        scripted.then(|pulse| *pulse = sample);
+        scripted.then(|pulse| pulse.player_finished = true);
+        let (_, answer) = scripted
+            .runtime
+            .block_on(commentary::worker::tests::next(&mut asked));
+
+        // Start a scheduled turn without advancing progress.seq: commentary cancels immediately
+        scripted.scheduled_running();
+        scripted.frame();
+        scripted.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !answer.is_closed() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "scheduled turn did not cancel in-flight commentary"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(answer.send(Ok("Good race.".into())).is_err());
     }
 
     #[test]

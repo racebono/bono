@@ -1368,4 +1368,30 @@ mod tests {
         assert_eq!(reqs[1].1["tools"][0]["function"]["name"], "lookup");
         assert!(reqs[2].1.get("tools").is_none());
     }
+
+    #[tokio::test]
+    async fn doesnt_run_tool_calls_that_were_cut_off() {
+        let (url, _) = mock(vec![stream(vec![json!({
+            "model": "qwen",
+            "choices": [{
+                "delta": {
+                    "content": "Checking.",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "function": {"name": "lookup", "arguments": "{\"what\":\"gap\"}"}
+                    }]
+                },
+                "finish_reason": "length"
+            }]
+        })])])
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tools, defs) = lookup_tools(&calls);
+        let client = test_client(&url, None);
+        let (reply, _) = run_streaming(&client, &tools, &defs, "Gap?").await.unwrap();
+        assert_eq!(reply.stop, StopReason::MaxTokens);
+        assert_eq!(reply.text, "Checking.");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
 }

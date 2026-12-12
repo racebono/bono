@@ -215,6 +215,9 @@ pub struct WorkerHandle {
     pub remarks: mpsc::UnboundedReceiver<QueuedCommentary>,
     /// Told once the worker let go of the recording's tool
     pub released: oneshot::Receiver<()>,
+    /// Whether exiting clears the recording's mood; set to `false` when replaced by another
+    /// worker on the same recording while `Spicy` stays active.
+    pub clear_mood_on_exit: Arc<AtomicBool>,
 }
 
 /// Starts the worker for `tool`'s recording, on the current runtime. `unsupported` is set once the
@@ -227,6 +230,7 @@ pub fn spawn_commentary_worker(
     let (messages, inbox) = mpsc::unbounded_channel();
     let (send, remarks) = mpsc::unbounded_channel();
     let (released_tx, released) = oneshot::channel();
+    let clear_mood_on_exit = Arc::new(AtomicBool::new(true));
     let worker = Worker {
         recording: Arc::new(Recording {
             tool: Some(tool),
@@ -234,6 +238,7 @@ pub fn spawn_commentary_worker(
         }),
         client,
         unsupported,
+        clear_mood_on_exit: clear_mood_on_exit.clone(),
         remarks: send,
         tracker: PulseTracker::new(CommentaryThresholds::default()),
         now_s: 0.0,
@@ -246,6 +251,7 @@ pub fn spawn_commentary_worker(
         messages,
         remarks,
         released,
+        clear_mood_on_exit,
     }
 }
 
@@ -253,6 +259,7 @@ struct Worker {
     recording: Arc<Recording>,
     client: Arc<dyn CommentaryClient>,
     unsupported: Arc<AtomicBool>,
+    clear_mood_on_exit: Arc<AtomicBool>,
     remarks: mpsc::UnboundedSender<QueuedCommentary>,
     tracker: PulseTracker,
     /// The session's time at the last tick
@@ -294,7 +301,9 @@ impl Worker {
                 reply = written => self.written(reply),
             }
         }
-        self.recording.tool().set_mood(None);
+        if self.clear_mood_on_exit.load(Ordering::Acquire) {
+            self.recording.tool().set_mood(None);
+        }
     }
 
     fn take(&mut self, message: Message) {
@@ -1037,5 +1046,38 @@ pub(crate) mod tests {
         assert_eq!(msgs[2]["role"], "assistant");
         assert_eq!(msgs[2]["content"], "Two seconds.");
         assert!(recorded[0].1.get("tools").is_none());
+
+        // When no Claude credentials are configured, write returns Forbidden cleanly
+        let mut claude_model = ModelConfig::default();
+        claude_model.set_provider(ModelProvider::Claude);
+        if !claude::has_credentials(&claude_model.claude) {
+            let claude_client = ByokCommentaryClient::new(claude_model, reqwest::Client::new());
+            let err = claude_client.write(make_remark()).await.unwrap_err();
+            assert!(matches!(err, MotivationError::Forbidden), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_preserves_mood_on_exit_when_replaced_for_same_recording() {
+        let run = Run::new();
+        let mood = async {
+            while run.tool.mood(1).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), mood)
+            .await
+            .unwrap();
+        let WorkerHandle {
+            messages,
+            released,
+            clear_mood_on_exit,
+            ..
+        } = run.worker;
+        clear_mood_on_exit.store(false, Ordering::Release);
+        drop(messages);
+        let released = tokio::time::timeout(Duration::from_secs(10), released).await;
+        assert!(matches!(released, Ok(Ok(()))));
+        assert!(run.tool.mood(1).is_some());
     }
 }

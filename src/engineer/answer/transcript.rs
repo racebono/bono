@@ -152,7 +152,10 @@ pub fn normalize_messages(
     current_user: String,
 ) -> Vec<TranscriptEntry> {
     let mut leading = Vec::new();
-    let mut iter = transcript.iter().peekable();
+    let mut iter = transcript
+        .iter()
+        .filter(|entry| !entry.text.trim().is_empty())
+        .peekable();
     while let Some(entry) = iter.peek() {
         if entry.role != Role::Assistant {
             break;
@@ -306,6 +309,27 @@ mod tests {
                 ),
                 entry(Role::Assistant, "Two seconds.\n\n[Proactive call] Moreau pitted."),
                 entry(Role::User, "Fuel?"),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_messages_skips_empty_and_whitespace_entries() {
+        let raw = vec![
+            entry(Role::Assistant, "   "),
+            entry(Role::User, "Gap?"),
+            entry(Role::Assistant, ""),
+            entry(Role::User, "Fuel?"),
+            entry(Role::Assistant, "Ten laps."),
+            entry(Role::User, "Tyres?"),
+            entry(Role::Assistant, "\n\t "),
+        ];
+        assert_eq!(
+            normalize_messages(&raw, "Pit?".into()),
+            vec![
+                entry(Role::User, "Gap?\n\nFuel?"),
+                entry(Role::Assistant, "Ten laps."),
+                entry(Role::User, "Tyres?\n\nPit?"),
             ]
         );
     }

@@ -2089,4 +2089,44 @@ mod tests {
         assert_eq!(last_user[0]["type"], "tool_result");
         assert_eq!(last_user[1]["text"], "[Reply in Italian.]");
     }
+
+    #[tokio::test]
+    async fn maps_stop_reasons_and_doesnt_run_cut_off_tool_calls() {
+        let (url, _) = mock(vec![
+            message("stop_sequence", json!([{"type": "text", "text": "Stop."}])),
+            message("max_tokens", json!([{"type": "text", "text": "Cut off"}])),
+            message(
+                "model_context_window_exceeded",
+                json!([{"type": "text", "text": "Full"}]),
+            ),
+            message("refusal", json!([{"type": "text", "text": "No."}])),
+            message(
+                "max_tokens",
+                json!([{"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {"what": "gap"}}]),
+            ),
+        ])
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tools, defs) = lookup_tools(&calls);
+        let client = test_client(&url);
+
+        for expected in [
+            StopReason::StopSequence,
+            StopReason::MaxTokens,
+            StopReason::ContextWindowExceeded,
+            StopReason::Refusal,
+        ] {
+            let reply = run_streaming(&client, &tools, &defs, "Gap?", None)
+                .await
+                .0
+                .unwrap();
+            assert_eq!(reply.stop, expected);
+        }
+        let reply = run_streaming(&client, &tools, &defs, "Gap?", None)
+            .await
+            .0
+            .unwrap();
+        assert_eq!(reply.stop, StopReason::MaxTokens);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
 }

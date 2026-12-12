@@ -20,7 +20,10 @@ use crate::{
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{runtime::Handle, sync::oneshot};
 
@@ -140,9 +143,15 @@ impl CommentarySession {
             .map(|((backend_key, target), tool)| {
                 ((backend_key, tool.path().to_owned()), target, tool)
             });
-        if (self.running.as_ref())
-            .is_some_and(|running| wanted.as_ref().is_none_or(|(key, ..)| running.key != *key))
+        if let Some(running) = &self.running
+            && wanted.as_ref().is_none_or(|(key, ..)| running.key != *key)
         {
+            if spicy && wanted.as_ref().is_some_and(|(key, ..)| key.1 == running.key.1) {
+                running
+                    .worker
+                    .clear_mood_on_exit
+                    .store(false, Ordering::Release);
+            }
             self.running = None;
         }
         if self.running.is_none()
@@ -551,5 +560,42 @@ mod tests {
         let (asked, _) = next(&mut requests).await;
         assert!(asked.request.question.starts_with("Moment: "));
         assert_eq!(*website.access_asked.lock().unwrap(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rising_edge_turn_active_cancels_in_flight_commentary_without_new_progress() {
+        let mut run = Run::new(CommentaryAccess::Subscriber, "lmu", "practice");
+        run.frame();
+        run.best_lap();
+        run.best_lap();
+        let (_, answer) = next(&mut run.requests).await;
+
+        // Flip turn_active on the exact same progress.seq (no new progress snapshot)
+        let input = CommentaryInput {
+            enabled: run.enabled,
+            backend: CommentaryBackend::BonoCloud {
+                account: run.account.as_ref(),
+                lease: run.lease.as_ref(),
+            },
+            style: run.style,
+            corner_names: false,
+            has_pit: false,
+            tool: Some(&run.tool),
+            progress: Some(&run.progress),
+            lang: arrstr!("en"),
+            pilot_asked: run.pilot_asked,
+            turn_active: true,
+            quiet: QuietState::default(),
+        };
+        run.session.update(&Handle::current(), input, Vec::new);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !answer.is_closed() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(answer.send(Ok("Good lap.".into())).is_err());
     }
 }
