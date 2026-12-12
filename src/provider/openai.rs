@@ -3,10 +3,10 @@
 //! OpenAI itself...
 
 use super::{
-    Model, ModelOption, Reply, Steer, StopReason, Streamed, ToolHandler, Tools, Usage,
+    Model, ModelOption, Reply, Steer, StopReason, Streamed, ToolHandler, Tools, TurnRequest, Usage,
     steer_text, text::TextSink,
 };
-use crate::config::OpenAiConfig;
+use crate::{config::OpenAiConfig, engineer::answer::transcript::Role};
 use anyhow::{Context, bail};
 use bono_i18n::t;
 use futures::future::{BoxFuture, join_all};
@@ -89,6 +89,242 @@ fn supported_efforts(reasoning: &serde_json::Value) -> Option<Vec<String>> {
         .collect::<Option<Vec<_>>>()?;
     efforts.reverse();
     Some(efforts)
+}
+
+/// A stateless single-turn OpenAI-compatible client for BYOK Easy turns and commentary.
+pub struct Client {
+    client: reqwest::Client,
+    base_url: String,
+    headers: HeaderMap,
+    model: String,
+    max_tokens: MaxTokens,
+    reasoning_effort: Option<String>,
+    chat_template_kwargs: Option<serde_json::Value>,
+    stream_options: Option<StreamOptions>,
+    timeout: Duration,
+}
+
+impl Client {
+    pub fn new(config: &OpenAiConfig, client: reqwest::Client) -> anyhow::Result<Self> {
+        let base_url = base_url_or_default(config.base_url().as_deref());
+        let headers = headers(config.api_key().clone())?;
+        let (reasoning_effort, chat_template_kwargs) = match config.effort().trim() {
+            "" => (None, None),
+            "none" if !is_openai(&base_url) && !is_mistral(&base_url) => (
+                Some("none".to_owned()),
+                Some(serde_json::json!({"enable_thinking": false})),
+            ),
+            effort => (Some(effort.to_owned()), None),
+        };
+        let max_tokens = if is_openai(&base_url) {
+            MaxTokens::MaxCompletionTokens(*config.max_tokens())
+        } else {
+            MaxTokens::MaxTokens(*config.max_tokens())
+        };
+        let stream_options = (!is_mistral(&base_url)).then_some(StreamOptions {
+            include_usage: true,
+        });
+        Ok(Self {
+            client,
+            base_url,
+            headers,
+            model: config.model().clone(),
+            max_tokens,
+            reasoning_effort,
+            chat_template_kwargs,
+            stream_options,
+            timeout: Duration::from_mins(10),
+        })
+    }
+
+    /// Runs one stateless turn (up to `req.max_tool_rounds` tool rounds plus a final tool-less
+    /// round). Omits `tools` when `max_tool_rounds == 0` and on the final round.
+    pub async fn run_turn(
+        &self,
+        req: TurnRequest<'_>,
+        on_event: &mut (dyn FnMut(Streamed<'_>) + Send),
+    ) -> anyhow::Result<Reply> {
+        let mut messages = Vec::new();
+        if !req.system.trim().is_empty() {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": &*req.system,
+            }));
+        }
+        for entry in req.messages {
+            messages.push(serde_json::json!({
+                "role": match entry.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                },
+                "content": entry.text,
+            }));
+        }
+        let offered_tools: Vec<RequestTool> = req
+            .tool_defs
+            .iter()
+            .map(|tool| RequestTool {
+                r#type: "function",
+                function: RequestFunction {
+                    name: tool.name.clone(),
+                    description: Some(tool.description.clone()),
+                    parameters: tool.input_schema.clone(),
+                },
+            })
+            .collect();
+        let mut body = RequestBody {
+            model: self.model.clone(),
+            messages,
+            tools: Vec::new(),
+            stream: true,
+            stream_options: self.stream_options.clone(),
+            max_tokens: self.max_tokens,
+            reasoning_effort: self.reasoning_effort.clone(),
+            chat_template_kwargs: self.chat_template_kwargs.clone(),
+        };
+        let mut sink = TextSink::new(on_event);
+        let mut turn_usage = Usage::default();
+
+        for round in 0..=req.max_tool_rounds {
+            let last = round == req.max_tool_rounds;
+            body.tools = if last { Vec::new() } else { offered_tools.clone() };
+            sink.start_response();
+            let response = self.post(&body, &mut sink).await?;
+            sink.end_block();
+
+            let model = response.model.unwrap_or_else(|| body.model.clone());
+            turn_usage += response.usage;
+            let calls = response.tool_calls;
+            let stop = match response.finish_reason.as_deref() {
+                Some("tool_calls" | "function_call" | "stop") if !calls.is_empty() => None,
+                Some("tool_calls" | "function_call") => {
+                    bail!("The model stopped for tool calls, but made none")
+                }
+                Some("stop") => Some(StopReason::EndTurn),
+                Some("length") => Some(StopReason::MaxTokens),
+                Some("model_length") => Some(StopReason::ContextWindowExceeded),
+                Some("content_filter") => Some(StopReason::Refusal),
+                Some("error") => bail!("The model failed partway through its answer"),
+                other => bail!("Unexpected stop reason from the model: {other:?}"),
+            };
+            if let Some(stop) = stop {
+                return Ok(Reply {
+                    text: std::mem::take(&mut sink.text),
+                    stop,
+                    usage: turn_usage,
+                    model,
+                });
+            }
+            if last {
+                log::warn!("Model called tools on its final tool-less round: they don't run");
+                return Ok(Reply {
+                    text: std::mem::take(&mut sink.text),
+                    stop: StopReason::EndTurn,
+                    usage: turn_usage,
+                    model,
+                });
+            }
+
+            let mut message = serde_json::json!({
+                "role": "assistant",
+                "content": response.content,
+            });
+            message["tool_calls"] = calls
+                .iter()
+                .map(|call| {
+                    serde_json::json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments},
+                    })
+                })
+                .collect();
+            body.messages.push(message);
+
+            let inputs = calls
+                .iter()
+                .map(|call| match call.arguments.trim() {
+                    "" => Ok(serde_json::json!({})),
+                    json => serde_json::from_str::<serde_json::Value>(json),
+                })
+                .collect::<Vec<_>>();
+            let called = calls
+                .iter()
+                .zip(&inputs)
+                .map(|(call, input)| {
+                    let input = input.as_ref().unwrap_or(&serde_json::Value::Null);
+                    (call.name.as_str(), input)
+                })
+                .collect::<Vec<_>>();
+            sink.before_tools(&called);
+            let results = join_all(calls.iter().zip(inputs).map(|(call, input)| {
+                let handled = input.map(|input| req.tools.handle(&call.name, &input));
+                let id = call.id.clone();
+                async move {
+                    let content = match handled {
+                        Ok(handled) => match handled.await {
+                            Ok(content) => content,
+                            Err(e) => format!("Error: {e:#}"),
+                        },
+                        Err(e) => format!("Error: the arguments aren't valid JSON: {e}"),
+                    };
+                    serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": content,
+                    })
+                }
+            }))
+            .await;
+            body.messages.extend(results);
+        }
+        unreachable!("loop returns on final round")
+    }
+
+    async fn post(&self, body: &RequestBody, sink: &mut TextSink<'_>) -> anyhow::Result<Response> {
+        let mut resp = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .headers(self.headers.clone())
+            .timeout(self.timeout)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| t!("provider.openai_unreachable", url = self.base_url))?;
+        if !resp.status().is_success() {
+            let mut error = ApiError::read(resp).await;
+            if matches!(
+                error.status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ) {
+                error.effort = body.reasoning_effort.clone();
+            }
+            return Err(error.into());
+        }
+
+        let mut response = Response::default();
+        let mut line = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("The model's response stream failed")?
+        {
+            for &byte in chunk.iter() {
+                if byte != b'\n' {
+                    line.push(byte);
+                    continue;
+                }
+                if response.line(&line, sink)? {
+                    return response.finish();
+                }
+                line.clear();
+            }
+        }
+        if response.line(&line, sink)? || response.finish_reason.is_some() {
+            return response.finish();
+        }
+        bail!("The model's response stream ended before the message did")
+    }
 }
 
 /// A conversation with a model behind an OpenAI-compatible API.
@@ -770,7 +1006,7 @@ impl ConversationBuilder {
             .map(|tool| RequestTool {
                 r#type: "function",
                 function: RequestFunction {
-                    name: tool.name,
+                    name: tool.name.into(),
                     description: tool.description.map(str::to_owned),
                     parameters: tool.input_schema.clone(),
                 },
@@ -870,27 +1106,27 @@ struct RequestBody {
 }
 
 /// The most tokens in one response, under the name the server knows.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum MaxTokens {
     MaxTokens(NonZeroU32),
     MaxCompletionTokens(NonZeroU32),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct StreamOptions {
     include_usage: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct RequestTool {
     r#type: &'static str,
     function: RequestFunction,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct RequestFunction {
-    name: &'static str,
+    name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     parameters: serde_json::Value,
@@ -1581,5 +1817,97 @@ mod tests {
         println!("{reply:#?}\n{pieces:?}");
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert!(calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn stateless_client_omits_tools_when_zero_rounds_and_on_final_round() {
+        use crate::engineer::answer::{
+            prompt::ToolDef,
+            transcript::{Role, TranscriptEntry},
+        };
+
+        let (url, requests) = mock(vec![
+            stream(vec![json!({"choices": [{"delta": {"content": "Nice lap."}, "finish_reason": "stop"}]})]),
+            stream(vec![json!({
+                "choices": [{
+                    "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{\"what\":\"gap\"}"}}]},
+                    "finish_reason": "tool_calls"
+                }]
+            })]),
+            stream(vec![json!({
+                "choices": [{
+                    "delta": {
+                        "content": "Two seconds.",
+                        "tool_calls": [{"index": 0, "id": "c2", "type": "function", "function": {"name": "lookup", "arguments": "{\"what\":\"fuel\"}"}}]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })]),
+        ])
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tools = Tools::default();
+        tools.insert(
+            "lookup",
+            None,
+            json!({"type": "object"}),
+            Lookup(calls.clone()),
+        );
+        let tool_defs = vec![ToolDef {
+            name: "lookup".into(),
+            description: "Lookup".into(),
+            input_schema: json!({"type": "object"}),
+        }];
+        let mut cfg = OpenAiConfig::default();
+        cfg.base_url.set(Some(url));
+        cfg.model.set("test-model".into());
+        let client = Client::new(&cfg, reqwest::Client::new()).unwrap();
+        let messages = vec![TranscriptEntry {
+            role: Role::User,
+            text: "Gap?".into(),
+        }];
+
+        let empty = Tools::default();
+        let remark = client
+            .run_turn(
+                crate::provider::TurnRequest {
+                    system: "Easy".into(),
+                    messages: &messages,
+                    tool_defs: &tool_defs,
+                    tools: &empty,
+                    tool_result_note: None,
+                    max_tool_rounds: 0,
+                    max_retries: 0,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(remark.text, "Nice lap.");
+
+        let reply = client
+            .run_turn(
+                crate::provider::TurnRequest {
+                    system: "Easy".into(),
+                    messages: &messages,
+                    tool_defs: &tool_defs,
+                    tools: &tools,
+                    tool_result_note: None,
+                    max_tool_rounds: 1,
+                    max_retries: 0,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.stop, StopReason::EndTurn);
+        assert_eq!(reply.text, "Two seconds.");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].1.get("tools").is_none());
+        assert_eq!(reqs[1].1["tools"][0]["function"]["name"], "lookup");
+        assert!(reqs[2].1.get("tools").is_none());
     }
 }

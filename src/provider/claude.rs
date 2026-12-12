@@ -1,10 +1,13 @@
 //! Claude, through the Claude API.
 
 use super::{
-    Model, ModelOption, Reply, Steer, StopReason, Streamed, ToolHandler, Tools, Usage,
+    Model, ModelOption, Reply, Steer, StopReason, Streamed, ToolHandler, Tools, TurnRequest, Usage,
     steer_text, text::TextSink,
 };
-use crate::config::{ClaudeCacheTtl, ClaudeConfig};
+use crate::{
+    config::{ClaudeCacheTtl, ClaudeConfig},
+    engineer::answer::transcript::Role,
+};
 use anyhow::{Context, bail};
 use bono_i18n::t;
 use futures::future::{BoxFuture, join_all};
@@ -370,6 +373,235 @@ pub(super) async fn send(
 
         log::warn!("{error}, retrying");
         attempts.retry(retry_after).await;
+    }
+}
+
+/// A stateless single-turn Claude client for BYOK Easy turns and commentary.
+pub struct Client {
+    client: reqwest::Client,
+    base_url: String,
+    headers: HeaderMap,
+    model: String,
+    effort: String,
+    cache_ttl: ClaudeCacheTtl,
+    max_tokens: NonZeroU32,
+    timeout: Duration,
+}
+
+impl Client {
+    pub fn new(config: &ClaudeConfig, client: reqwest::Client) -> anyhow::Result<Self> {
+        let headers = headers(
+            config.api_key().clone(),
+            config.workspace_id().clone(),
+            String::from("server-side-fallback-2026-07-01"),
+        )?;
+        Ok(Self {
+            client,
+            base_url: BASE_URL.into(),
+            headers,
+            model: config.model().clone(),
+            effort: config.effort().clone(),
+            cache_ttl: *config.cache_ttl(),
+            max_tokens: *config.max_tokens(),
+            timeout: Duration::from_mins(10),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Runs one stateless turn (up to `req.max_tool_rounds` tool rounds plus a final tool-less
+    /// round). Only `system[0]` carries a cache breakpoint (`tools` + `system`); `tool_defs` are
+    /// kept even when `max_tool_rounds == 0` with `tool_choice: {"type": "none"}` so commentary
+    /// shares Q&A's prompt cache.
+    pub async fn run_turn(
+        &self,
+        req: TurnRequest<'_>,
+        on_event: &mut (dyn FnMut(Streamed<'_>) + Send),
+    ) -> anyhow::Result<Reply> {
+        let ttl = Some(self.cache_ttl.as_str());
+        let system = match req.system.trim().is_empty() {
+            true => Vec::new(),
+            false => vec![RequestSystemBlock {
+                r#type: "text",
+                text: req.system,
+                cache_control: RequestCacheControl {
+                    r#type: "ephemeral",
+                    ttl,
+                },
+            }],
+        };
+        let tools = req
+            .tool_defs
+            .iter()
+            .map(|tool| RequestTool {
+                r#type: None,
+                name: tool.name.clone(),
+                description: Some(tool.description.clone()),
+                input_schema: tool.input_schema.clone(),
+            })
+            .collect::<Vec<_>>();
+        let messages = req
+            .messages
+            .iter()
+            .map(|entry| RequestMessage {
+                role: match entry.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                },
+                content: serde_json::Value::String(entry.text.clone()),
+            })
+            .collect::<Vec<_>>();
+        let mut body = RequestBody {
+            #[cfg(test)]
+            thinking: None,
+            model: Some(self.model.clone()),
+            max_tokens: Some(self.max_tokens),
+            stream: true,
+            fallbacks: "default",
+            output_config: Some(RequestOutputConfig {
+                effort: self.effort.clone(),
+            }),
+            cache_control: None,
+            system,
+            messages,
+            tools,
+            tool_choice: None,
+            container: None,
+            context_management: None,
+        };
+        let mut sink = TextSink::new(on_event);
+        let mut turn_usage = Usage::default();
+
+        for round in 0..=req.max_tool_rounds {
+            let last = round == req.max_tool_rounds;
+            body.tool_choice = (last && !body.tools.is_empty())
+                .then(|| serde_json::json!({"type": "none"}));
+            let mut response = self.post(&body, req.max_retries, &mut sink).await?;
+            let model = response
+                .model
+                .or_else(|| body.model.clone())
+                .unwrap_or_default();
+            turn_usage += response.usage.total();
+            drop_declined(&mut response.content);
+
+            let calls = response
+                .content
+                .iter()
+                .filter(|block| block["type"] == "tool_use")
+                .cloned()
+                .collect::<Vec<_>>();
+            let stop = match response.stop_reason.as_deref() {
+                Some("tool_use") if !calls.is_empty() => None,
+                Some("tool_use") => bail!("Claude stopped for tool calls, but made none"),
+                Some("end_turn") => Some(StopReason::EndTurn),
+                Some("stop_sequence") => Some(StopReason::StopSequence),
+                Some("max_tokens") => Some(StopReason::MaxTokens),
+                Some("model_context_window_exceeded") => Some(StopReason::ContextWindowExceeded),
+                Some("refusal") => Some(StopReason::Refusal),
+                other => bail!("Unexpected stop reason from Claude: {other:?}"),
+            };
+            if let Some(stop) = stop {
+                return Ok(Reply {
+                    text: std::mem::take(&mut sink.text),
+                    stop,
+                    usage: turn_usage,
+                    model,
+                });
+            }
+            if last {
+                log::warn!("Claude called tools on its final tool-less round: they don't run");
+                return Ok(Reply {
+                    text: std::mem::take(&mut sink.text),
+                    stop: StopReason::EndTurn,
+                    usage: turn_usage,
+                    model,
+                });
+            }
+
+            if !response.content.is_empty() {
+                body.messages.push(RequestMessage {
+                    role: "assistant",
+                    content: serde_json::Value::Array(response.content),
+                });
+            }
+            let called = calls
+                .iter()
+                .map(|call| (call["name"].as_str().unwrap_or_default(), &call["input"]))
+                .collect::<Vec<_>>();
+            sink.before_tools(&called);
+            let results = join_all(calls.iter().map(|call| {
+                let name = call.get("name").and_then(serde_json::Value::as_str);
+                let input = call.get("input");
+                let handled = name
+                    .zip(input)
+                    .map(|(name, input)| req.tools.handle(name, input));
+                let tool_use_id = call["id"].clone();
+                async move {
+                    let (content, is_error) = match handled {
+                        Some(handled) => match handled.await {
+                            Ok(content) => (content, false),
+                            Err(e) => (format!("{e:#}"), true),
+                        },
+                        None => ("Invalid tool call request".into(), true),
+                    };
+                    ResultBody {
+                        r#type: "tool_result",
+                        tool_use_id,
+                        content,
+                        is_error,
+                    }
+                }
+            }))
+            .await;
+            body.messages.push(RequestMessage {
+                role: "user",
+                content: tool_results(&results, None, req.tool_result_note, None)?,
+            });
+        }
+        unreachable!("loop returns on final round")
+    }
+
+    async fn post(
+        &self,
+        body: &RequestBody,
+        max_retries: u32,
+        sink: &mut TextSink<'_>,
+    ) -> anyhow::Result<ResponseBody> {
+        let mut attempts = Attempts::new(max_retries, false);
+        let url = format!("{}/v1/messages", self.base_url);
+        loop {
+            sink.start_response();
+            let (resp, mut timing) = send(&mut attempts, None, None, |_, _, _| {
+                self.client
+                    .post(&url)
+                    .headers(self.headers.clone())
+                    .timeout(self.timeout)
+                    .json(body)
+            })
+            .await?;
+            let said = sink.text.len();
+            let parsed = read_response(resp, sink).await;
+            match &parsed {
+                Ok(parsed) => timing.log(format_args!("stopped by {:?}", parsed.stop_reason)),
+                Err(_) => timing.log("failed midway"),
+            }
+            match parsed {
+                Ok(parsed) => return Ok(parsed),
+                Err(e)
+                    if attempts.left()
+                        && sink.text.len() == said
+                        && retryable_stream_error(&e) =>
+                {
+                    log::warn!("Claude's response failed midway, retrying: {e:#}");
+                    attempts.retry(None).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -1482,7 +1714,7 @@ impl ConversationBuilder {
     pub fn server_tool(&mut self, r#type: &'static str, name: &'static str) -> &mut Self {
         self.server_tools.push(RequestTool {
             r#type: Some(r#type),
-            name,
+            name: name.into(),
             description: None,
             input_schema: serde_json::Value::Null,
         });
@@ -1583,7 +1815,7 @@ impl ConversationBuilder {
         let mut tools = self.server_tools;
         tools.extend(self.tools.definitions().map(|tool| RequestTool {
             r#type: None,
-            name: tool.name,
+            name: tool.name.into(),
             description: tool.description.map(str::to_owned),
             input_schema: tool.input_schema.clone(),
         }));
@@ -1716,7 +1948,7 @@ struct RequestMessage {
 struct RequestTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     r#type: Option<&'static str>,
-    name: &'static str,
+    name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
@@ -4625,5 +4857,131 @@ mod tests {
             }
             assert_eq!(events, expected, "chunks of {size}");
         }
+    }
+
+    #[tokio::test]
+    async fn stateless_client_caches_only_system_and_sends_tools_with_choice_none_when_zero_rounds()
+    {
+        use crate::engineer::answer::{
+            prompt::ToolDef,
+            transcript::{Role, TranscriptEntry},
+        };
+
+        let (url, requests) = mock(vec![message(
+            "end_turn",
+            json!([{"type": "text", "text": "Good pace."}]),
+        )])
+        .await;
+        let mut cfg = ClaudeConfig::default();
+        cfg.api_key.set(Some("test".into()));
+        cfg.cache_ttl.set(ClaudeCacheTtl::FiveMinutes);
+        let client = Client::new(&cfg, reqwest::Client::new())
+            .unwrap()
+            .with_base_url(url);
+        let tool_defs = vec![ToolDef {
+            name: "pit".into(),
+            description: "Pit menu".into(),
+            input_schema: json!({"type": "object"}),
+        }];
+        let messages = vec![TranscriptEntry {
+            role: Role::User,
+            text: "Moment: best lap".into(),
+        }];
+        let empty = Tools::default();
+        let reply = client
+            .run_turn(
+                crate::provider::TurnRequest {
+                    system: "Easy prompt".into(),
+                    messages: &messages,
+                    tool_defs: &tool_defs,
+                    tools: &empty,
+                    tool_result_note: None,
+                    max_tool_rounds: 0,
+                    max_retries: 0,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "Good pace.");
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].get("cache_control").is_none());
+        assert_eq!(
+            reqs[0]["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "5m"})
+        );
+        assert_eq!(reqs[0]["tools"][0]["name"], "pit");
+        assert_eq!(reqs[0]["tool_choice"], json!({"type": "none"}));
+    }
+
+    #[tokio::test]
+    async fn stateless_client_ignores_tool_calls_on_final_round_and_attaches_tool_result_note() {
+        use crate::engineer::answer::{
+            prompt::ToolDef,
+            transcript::{Role, TranscriptEntry},
+        };
+
+        let (url, requests) = mock(vec![
+            message(
+                "tool_use",
+                json!([{"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {"what": "gap"}}]),
+            ),
+            message(
+                "tool_use",
+                json!([
+                    {"type": "text", "text": "Due secondi."},
+                    {"type": "tool_use", "id": "tu_2", "name": "lookup", "input": {"what": "fuel"}}
+                ]),
+            ),
+        ])
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tools = Tools::default();
+        tools.insert(
+            "lookup",
+            None,
+            json!({"type": "object"}),
+            Lookup(calls.clone()),
+        );
+        let tool_defs = vec![ToolDef {
+            name: "lookup".into(),
+            description: "Lookup".into(),
+            input_schema: json!({"type": "object"}),
+        }];
+        let mut cfg = ClaudeConfig::default();
+        cfg.api_key.set(Some("test".into()));
+        let client = Client::new(&cfg, reqwest::Client::new())
+            .unwrap()
+            .with_base_url(url);
+        let messages = vec![TranscriptEntry {
+            role: Role::User,
+            text: "Distacco?".into(),
+        }];
+        let reply = client
+            .run_turn(
+                crate::provider::TurnRequest {
+                    system: "Easy prompt".into(),
+                    messages: &messages,
+                    tool_defs: &tool_defs,
+                    tools: &tools,
+                    tool_result_note: Some("[Reply in Italian.]"),
+                    max_tool_rounds: 1,
+                    max_retries: 0,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.stop, StopReason::EndTurn);
+        assert_eq!(reply.text, "Due secondi.");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].get("tool_choice").is_none());
+        assert_eq!(reqs[1]["tool_choice"], json!({"type": "none"}));
+        let last_user = &reqs[1]["messages"][2]["content"];
+        assert_eq!(last_user[0]["type"], "tool_result");
+        assert_eq!(last_user[1]["text"], "[Reply in Italian.]");
     }
 }

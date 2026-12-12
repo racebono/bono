@@ -6,6 +6,7 @@
 use crate::{
     account::Account,
     config::{ModelConfig, ModelProvider},
+    engineer::answer::{prompt::ToolDef, transcript::TranscriptEntry},
 };
 use futures::future::BoxFuture;
 pub use openai::DEFAULT_BASE_URL as OPENAI_DEFAULT_BASE_URL;
@@ -53,6 +54,17 @@ pub async fn models(
             .await
         }
     }
+}
+
+/// Input to a stateless single-turn BYOK provider call.
+pub struct TurnRequest<'a> {
+    pub system: Arc<str>,
+    pub messages: &'a [TranscriptEntry],
+    pub tool_defs: &'a [ToolDef],
+    pub tools: &'a Tools,
+    pub tool_result_note: Option<&'a str>,
+    pub max_tool_rounds: usize,
+    pub max_retries: u32,
 }
 
 /// What a turn hands out as it runs (see [`Model::send_streaming`]).

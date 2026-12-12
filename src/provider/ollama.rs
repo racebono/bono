@@ -1,10 +1,10 @@
 //! Models run by Ollama (<https://ollama.com>), on this PC or another, through its chat API.
 
 use super::{
-    Model, ModelOption, Reply, Steer, StopReason, Streamed, ToolHandler, Tools, Usage,
+    Model, ModelOption, Reply, Steer, StopReason, Streamed, ToolHandler, Tools, TurnRequest, Usage,
     steer_text, text::TextSink,
 };
-use crate::config::OllamaConfig;
+use crate::{config::OllamaConfig, engineer::answer::transcript::Role};
 use anyhow::{Context, bail};
 use futures::future::{BoxFuture, join_all};
 use bono_i18n::t;
@@ -85,6 +85,291 @@ pub async fn models(
         .collect::<Vec<_>>();
     models.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(models)
+}
+
+/// A stateless single-turn Ollama client for BYOK Easy turns and commentary.
+pub struct Client {
+    client: reqwest::Client,
+    base_url: String,
+    headers: HeaderMap,
+    model: String,
+    think: Option<serde_json::Value>,
+    can_think: tokio::sync::Mutex<Option<bool>>,
+    context_length: NonZeroU32,
+    max_tokens: NonZeroU32,
+    keep_alive: Option<f64>,
+    timeout: Duration,
+}
+
+impl Client {
+    pub fn new(config: &OllamaConfig, client: reqwest::Client) -> anyhow::Result<Self> {
+        let base_url = match config.host() {
+            Some(host) => host_url(host).trim_end_matches('/').to_owned(),
+            None => default_base_url()?,
+        };
+        let mut headers = HeaderMap::new();
+        if let Some(api_key) = env("OLLAMA_API_KEY")? {
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {api_key}"))?,
+            );
+        }
+        let think = match config.effort().trim() {
+            "" => None,
+            "none" | "off" | "false" => Some(false.into()),
+            "xhigh" | "max" => Some("high".into()),
+            effort => Some(effort.into()),
+        };
+        Ok(Self {
+            client,
+            base_url,
+            headers,
+            model: config.model().clone(),
+            think,
+            can_think: tokio::sync::Mutex::new(None),
+            context_length: *config.context_length(),
+            max_tokens: *config.max_tokens(),
+            keep_alive: *config.keep_alive(),
+            timeout: Duration::from_mins(10),
+        })
+    }
+
+    async fn can_think(&self) -> anyhow::Result<bool> {
+        if self.think.is_none() {
+            return Ok(false);
+        }
+        let mut cached = self.can_think.lock().await;
+        if let Some(can_think) = *cached {
+            return Ok(can_think);
+        }
+        #[derive(Serialize)]
+        struct ShowRequest<'a> {
+            model: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct ShowResponse {
+            #[serde(default)]
+            capabilities: Vec<String>,
+        }
+        let resp = self
+            .client
+            .post(format!("{}/api/show", self.base_url))
+            .headers(self.headers.clone())
+            .timeout(self.timeout)
+            .json(&ShowRequest { model: &self.model })
+            .send()
+            .await
+            .with_context(|| t!("provider.ollama_unreachable", url = self.base_url))?;
+        if !resp.status().is_success() {
+            return Err(ApiError::read(resp).await.into());
+        }
+        let show = resp
+            .json::<ShowResponse>()
+            .await
+            .context("Ollama sent a model description that couldn't be read")?;
+        let can_think = show.capabilities.iter().any(|c| c == "thinking");
+        if !can_think {
+            log::info!("{} can't think: it answers straight away", self.model);
+        }
+        *cached = Some(can_think);
+        Ok(can_think)
+    }
+
+    /// Runs one stateless turn (up to `req.max_tool_rounds` tool rounds plus a final tool-less
+    /// round). Omits `tools` when `max_tool_rounds == 0` and on the final round.
+    pub async fn run_turn(
+        &self,
+        req: TurnRequest<'_>,
+        on_event: &mut (dyn FnMut(Streamed<'_>) + Send),
+    ) -> anyhow::Result<Reply> {
+        let think = match self.can_think().await? {
+            true => self.think.clone(),
+            false => None,
+        };
+        let mut messages = Vec::new();
+        if !req.system.trim().is_empty() {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": &*req.system,
+            }));
+        }
+        for entry in req.messages {
+            messages.push(serde_json::json!({
+                "role": match entry.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                },
+                "content": entry.text,
+            }));
+        }
+        let offered_tools: Vec<RequestTool> = req
+            .tool_defs
+            .iter()
+            .map(|tool| RequestTool {
+                r#type: "function",
+                function: RequestFunction {
+                    name: tool.name.clone(),
+                    description: Some(tool.description.clone()),
+                    parameters: tool.input_schema.clone(),
+                },
+            })
+            .collect();
+        let mut body = RequestBody {
+            model: self.model.clone(),
+            messages,
+            tools: Vec::new(),
+            stream: true,
+            think,
+            options: RequestOptions {
+                num_ctx: self.context_length,
+                num_predict: self.max_tokens,
+            },
+            keep_alive: self.keep_alive,
+        };
+        let mut sink = TextSink::new(on_event);
+        let mut turn_usage = Usage::default();
+
+        for round in 0..=req.max_tool_rounds {
+            let last = round == req.max_tool_rounds;
+            body.tools = if last { Vec::new() } else { offered_tools.clone() };
+            sink.start_response();
+            let response = self.post(&body, &mut sink).await?;
+            sink.end_block();
+
+            let model = response.model.unwrap_or_else(|| body.model.clone());
+            let cached = response.prompt_eval_cached_count;
+            turn_usage += Usage {
+                input_tokens: response.prompt_eval_count.saturating_sub(cached),
+                cache_write_tokens: 0,
+                cache_read_tokens: cached,
+                output_tokens: response.eval_count,
+            };
+            let calls = response.tool_calls;
+            let stop = match response.done_reason.as_deref() {
+                Some("stop") if !calls.is_empty() => None,
+                Some("stop") => Some(StopReason::EndTurn),
+                Some("length")
+                    if response.prompt_eval_count + response.eval_count
+                        >= u64::from(self.context_length.get()) =>
+                {
+                    Some(StopReason::ContextWindowExceeded)
+                }
+                Some("length") => Some(StopReason::MaxTokens),
+                other => bail!("Unexpected stop reason from Ollama: {other:?}"),
+            };
+            if let Some(stop) = stop {
+                return Ok(Reply {
+                    text: std::mem::take(&mut sink.text),
+                    stop,
+                    usage: turn_usage,
+                    model,
+                });
+            }
+            if last {
+                log::warn!("Ollama called tools on its final tool-less round: they don't run");
+                return Ok(Reply {
+                    text: std::mem::take(&mut sink.text),
+                    stop: StopReason::EndTurn,
+                    usage: turn_usage,
+                    model,
+                });
+            }
+
+            let mut message = serde_json::json!({
+                "role": "assistant",
+                "content": response.content,
+            });
+            if !response.thinking.is_empty() {
+                message["thinking"] = response.thinking.into();
+            }
+            message["tool_calls"] = calls.clone().into();
+            body.messages.push(message);
+
+            let inputs = calls
+                .iter()
+                .map(|call| match &call["function"]["arguments"] {
+                    serde_json::Value::String(json) => {
+                        serde_json::from_str(json).unwrap_or(serde_json::Value::Null)
+                    }
+                    arguments => arguments.clone(),
+                })
+                .collect::<Vec<_>>();
+            let called = calls
+                .iter()
+                .zip(&inputs)
+                .map(|(call, input)| {
+                    (call["function"]["name"].as_str().unwrap_or_default(), input)
+                })
+                .collect::<Vec<_>>();
+            sink.before_tools(&called);
+            let results = join_all(calls.iter().zip(&inputs).map(|(call, input)| {
+                let name = call["function"]["name"].as_str().unwrap_or_default().to_owned();
+                let handled = req.tools.handle(&name, input);
+                let id = call.get("id").cloned();
+                async move {
+                    let content = match handled.await {
+                        Ok(content) => content,
+                        Err(e) => format!("Error: {e:#}"),
+                    };
+                    let mut result = serde_json::json!({
+                        "role": "tool",
+                        "tool_name": name,
+                        "content": content,
+                    });
+                    if let Some(id) = id {
+                        result["tool_call_id"] = id;
+                    }
+                    result
+                }
+            }))
+            .await;
+            body.messages.extend(results);
+        }
+        unreachable!("loop returns on final round")
+    }
+
+    async fn post(&self, body: &RequestBody, sink: &mut TextSink<'_>) -> anyhow::Result<Response> {
+        let raw = serde_json::to_vec(body)?;
+        let request_bytes = raw.len();
+        let mut resp = self
+            .client
+            .post(format!("{}/api/chat", self.base_url))
+            .headers(self.headers.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .timeout(self.timeout)
+            .body(raw)
+            .send()
+            .await
+            .with_context(|| t!("provider.ollama_unreachable", url = self.base_url))?;
+        if !resp.status().is_success() {
+            return Err(ApiError::read(resp).await.into());
+        }
+        let mut response = Response {
+            request_bytes,
+            ..Response::default()
+        };
+        let mut line = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("Ollama's response stream failed")?
+        {
+            for &byte in chunk.iter() {
+                if byte != b'\n' {
+                    line.push(byte);
+                    continue;
+                }
+                if response.chunk(&line, sink)? {
+                    return Ok(response);
+                }
+                line.clear();
+            }
+        }
+        if response.chunk(&line, sink)? {
+            return Ok(response);
+        }
+        bail!("Ollama's response stream ended before the message did")
+    }
 }
 
 /// A conversation with a model on Ollama.
@@ -771,7 +1056,7 @@ impl ConversationBuilder {
             .map(|tool| RequestTool {
                 r#type: "function",
                 function: RequestFunction {
-                    name: tool.name,
+                    name: tool.name.into(),
                     description: tool.description.map(str::to_owned),
                     parameters: tool.input_schema.clone(),
                 },
@@ -879,15 +1164,15 @@ struct RequestOptions {
     num_predict: NonZeroU32,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct RequestTool {
     r#type: &'static str,
     function: RequestFunction,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct RequestFunction {
-    name: &'static str,
+    name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     parameters: serde_json::Value,
@@ -1489,5 +1774,89 @@ mod tests {
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert!(calls.load(Ordering::Relaxed) > 0);
         assert_eq!(pieces.concat(), reply.text);
+    }
+
+    #[tokio::test]
+    async fn stateless_client_caches_thinking_check_and_omits_tools_when_zero_rounds() {
+        use crate::engineer::answer::{
+            prompt::ToolDef,
+            transcript::{Role, TranscriptEntry},
+        };
+
+        let (url, requests) = mock(vec![
+            (200, json!({"capabilities": ["thinking"]}).to_string()),
+            stream(&["Best lap."], Value::Null, "stop"),
+            stream(
+                &["Two seconds."],
+                json!([{"id": "c1", "function": {"name": "lookup", "arguments": {"what": "gap"}}}]),
+                "stop",
+            ),
+        ])
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tools = Tools::default();
+        tools.insert(
+            "lookup",
+            None,
+            json!({"type": "object"}),
+            Lookup(calls.clone()),
+        );
+        let tool_defs = vec![ToolDef {
+            name: "lookup".into(),
+            description: "Lookup".into(),
+            input_schema: json!({"type": "object"}),
+        }];
+        let mut cfg = OllamaConfig::default();
+        cfg.host.set(Some(url));
+        cfg.effort.set("low".into());
+        let client = Client::new(&cfg, reqwest::Client::new()).unwrap();
+        let messages = vec![TranscriptEntry {
+            role: Role::User,
+            text: "Gap?".into(),
+        }];
+
+        let first = client
+            .run_turn(
+                crate::provider::TurnRequest {
+                    system: "Easy".into(),
+                    messages: &messages,
+                    tool_defs: &tool_defs,
+                    tools: &tools,
+                    tool_result_note: None,
+                    max_tool_rounds: 0,
+                    max_retries: 0,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.text, "Best lap.");
+
+        let second = client
+            .run_turn(
+                crate::provider::TurnRequest {
+                    system: "Easy".into(),
+                    messages: &messages,
+                    tool_defs: &tool_defs,
+                    tools: &tools,
+                    tool_result_note: None,
+                    max_tool_rounds: 0,
+                    max_retries: 0,
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.stop, StopReason::EndTurn);
+        assert_eq!(second.text, "Two seconds.");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].0, "/api/show");
+        assert_eq!(reqs[1].0, "/api/chat");
+        assert_eq!(reqs[2].0, "/api/chat");
+        assert!(reqs[1].1.get("tools").is_none());
+        assert!(reqs[2].1.get("tools").is_none());
     }
 }
