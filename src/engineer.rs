@@ -51,7 +51,7 @@ use answer::{
 use commentary::{
     CommentaryOutcome, QueuedCommentary,
     pulse::QuietState,
-    session::{CommentaryInput, CommentarySession},
+    session::{CommentaryBackend, CommentaryInput, CommentarySession},
 };
 use futures::future::join_all;
 use proactive::{CallOutcome, CallPriority, CallStatus, QueuedCall};
@@ -1429,7 +1429,7 @@ impl Engineer {
             auto_prepare: *config_now.auto_prepare_pit_stops(),
             lease: lease.as_ref(),
             lang,
-            style: config_now.analyst_style(),
+            style: *config_now.engineer_style(),
         };
         self.analyst.update(rt, race)
     }
@@ -1472,18 +1472,24 @@ impl Engineer {
         let voice = self.voice(config, lang);
         // Without any voice, nothing could be said
         let enabled = *config_now.proactive_commentary() && voice.is_some();
+        let backend = match config_now.model.provider() {
+            ModelProvider::BonoCloud => CommentaryBackend::BonoCloud {
+                account: self.account.as_ref(),
+                lease: lease.as_ref(),
+            },
+            _ => CommentaryBackend::Byok(&config_now.model),
+        };
         let input = CommentaryInput {
             enabled,
-            is_bono_cloud: matches!(config_now.model.provider(), ModelProvider::BonoCloud),
+            backend,
             style: *config_now.engineer_style(),
             corner_names: *config_now.corner_names(),
             has_pit: sim.is_some_and(|sim| sim.pit().is_some()),
-            account: self.account.as_ref(),
             tool: self.tool.as_ref(),
             progress: self.progress.as_ref(),
-            lease: lease.as_ref(),
             lang: voice.unwrap_or(lang),
             pilot_asked: self.pilot_asked,
+            turn_active: self.turn.is_some(),
             quiet,
         };
         let (session, before) = (&self.session, &self.played_before_session);

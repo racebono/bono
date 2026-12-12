@@ -36,8 +36,9 @@ results and judge.
 
 ## Non-goals and rejected approaches
 
-- **Other providers:** v2 assumes Bono Cloud only, for now. Claude, Ollama and OpenAI-compatible
-  providers aren't supported.
+- **Other providers:** BYOK providers (Claude, Ollama, and OpenAI-compatible) run v2 Easy + Style
+  + Race commentary over the same stateless `SpokenTranscript` and enriched snapshot path, without
+  `escalate`. Orchestrator, Hard, and the Race Analyst remain Bono Cloud-only.
 - **Other sims:** the first version is LMU only, because it is the only sim with a forecast.
   iRacing and RaceRoom come later. Without a forecast, the strategy engine still plans fuel and
   tyre stops, but it has no weather to branch on.
@@ -170,14 +171,16 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
 6. **Commentary and session mood.** Lives in `src/engineer/commentary/`. The engineer's unasked
    remarks (rivals, pace, the car, the race's milestones), in every simulator and kind of session,
    and the mood that colours how he talks with the `Spicy` style. Two settings, both on by default:
-   `proactive_commentary` and `engineer_style` (`Spicy` or `Neutral`). Bono Cloud only.
+   `proactive_commentary` and `engineer_style` (`Spicy` or `Neutral`). Runs on Bono Cloud and BYOK
+   providers.
    - `derived.rs` publishes a `PulseSample` with each progress snapshot. `PulseTracker` picks the
      moments worth a word and keeps the mood, with no I/O: a routine remark at most every 90 s, none
      on a race's first lap, under caution or on a qualifying flying lap. A mistake is only held
      against the pilot when nobody else can have had a hand in it.
-   - A background worker has Easy write each moment through `POST /api/cloud/v1/answer` with
-     `mode: "motivation"`: one request, never retried, with the prompts and tools of a pilot's turn.
-     Easy may answer `[SILENCE]`. It shares the account's lease, and never starts a trial.
+   - A background worker has Easy write each moment: on Bono Cloud through `POST /api/cloud/v1/answer`
+     with `mode: "motivation"` (sharing the account's lease, never starting a trial), and on BYOK
+     through the provider's stateless Easy client with zero tool rounds and zero retries. Easy may
+     answer `[SILENCE]`, and an active pilot turn cancels any in-flight remark.
    - It's the speech scheduler's last lane, behind the spotter, the pilot, the Analyst's calls and
      scheduled turns. A remark waits for a straight for at most 35 s, an Analyst call drops it, and
      one cut into doesn't resume. Played, it's in `SpokenTranscript` like a proactive call.

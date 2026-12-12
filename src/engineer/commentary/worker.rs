@@ -1,5 +1,5 @@
 //! The commentary's worker, off the UI thread: it follows the session (its moments and its mood)
-//! and has Bono Cloud write a remark about each moment, one at a time.
+//! and has Easy write a remark about each moment, one at a time.
 
 use super::{
     CommentaryOutcome, QueuedCommentary,
@@ -7,9 +7,10 @@ use super::{
 };
 use crate::{
     account::Account,
-    config::{ArrayStr, EngineerStyle},
+    config::{ArrayStr, EngineerStyle, ModelConfig, ModelProvider},
     engineer::{
         answer::{
+            byok::ByokAnswers,
             client::{AnswerClient, AnswerMode, AnswerRequest, MotivationError, ReplyLanguage},
             prompt::{AnswerPrompts, AnswerTools, build_prompts, build_tools},
             transcript::TranscriptEntry,
@@ -18,7 +19,10 @@ use crate::{
         tool::Engineer as EngineerTool,
     },
     language,
-    provider::bono_cloud::{self, CommentaryAccess, GameSession, Lease},
+    provider::{
+        bono_cloud::{self, CommentaryAccess, GameSession, Lease},
+        claude,
+    },
 };
 use futures::future::BoxFuture;
 use std::{
@@ -50,10 +54,13 @@ pub struct CommentaryTick {
     pub sample: PulseSample,
     pub quiet: QuietState,
     /// The setting (`proactive_commentary`). Without it only the mood is followed: nothing is
-    /// asked of the website.
+    /// asked of the model.
     pub remarks: bool,
     /// The pilot asked something in this session: on the trial, nothing is said before
     pub pilot_asked: bool,
+    /// A pilot or scheduled answer turn is currently in flight: cancel any in-flight remark and
+    /// don't start a new one until the turn finishes.
+    pub turn_active: bool,
     pub style: EngineerStyle,
     pub corner_names: bool,
     /// The engineer can change the game's pit menu
@@ -65,6 +72,8 @@ pub struct CommentaryTick {
 
 pub enum Message {
     Tick(Box<CommentaryTick>),
+    /// A pilot turn started: drop any in-flight remark immediately so the provider isn't busy.
+    CancelWriting,
     /// What became of a remark
     Outcome(u64, CommentaryOutcome),
     Spotter {
@@ -78,12 +87,14 @@ pub enum Message {
 pub struct RemarkRequest {
     /// The game session it's for
     pub game: Option<GameSession>,
+    pub style: EngineerStyle,
+    pub has_pit: bool,
     pub prompts: AnswerPrompts,
     pub tools: AnswerTools,
     pub request: AnswerRequest,
 }
 
-/// What the worker asks of the website
+/// What the worker asks of the model backend
 pub trait CommentaryClient: Send + Sync {
     fn access(&self) -> BoxFuture<'_, anyhow::Result<CommentaryAccess>>;
     fn write(&self, remark: RemarkRequest) -> BoxFuture<'_, Result<String, MotivationError>>;
@@ -108,6 +119,62 @@ impl CommentaryClient for BonoCloudCommentaryClient {
             }
             AnswerClient::new(self.lease.clone(), remark.prompts, remark.tools)
                 .send_motivation(remark.request)
+                .await
+        })
+    }
+}
+
+/// Runs commentary remarks directly against a BYOK provider (`Claude`, `Ollama`, or `OpenAi`)
+/// through [`ByokAnswers`], initializing the client lazily off the UI thread so Ollama's
+/// thinking-capability check stays cached across remarks.
+pub struct ByokCommentaryClient {
+    model: ModelConfig,
+    client: reqwest::Client,
+    answers: tokio::sync::Mutex<Option<Arc<ByokAnswers>>>,
+}
+
+impl ByokCommentaryClient {
+    pub fn new(model: ModelConfig, client: reqwest::Client) -> Self {
+        Self {
+            model,
+            client,
+            answers: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl CommentaryClient for ByokCommentaryClient {
+    fn access(&self) -> BoxFuture<'_, anyhow::Result<CommentaryAccess>> {
+        Box::pin(async { Ok(CommentaryAccess::Subscriber) })
+    }
+
+    fn write(&self, remark: RemarkRequest) -> BoxFuture<'_, Result<String, MotivationError>> {
+        Box::pin(async move {
+            let answers = {
+                let mut slot = self.answers.lock().await;
+                if let Some(existing) = slot.as_ref() {
+                    existing.clone()
+                } else {
+                    if *self.model.provider() == ModelProvider::Claude
+                        && !claude::has_credentials(&self.model.claude)
+                    {
+                        return Err(MotivationError::Forbidden);
+                    }
+                    let built = Arc::new(
+                        ByokAnswers::new(
+                            &self.model,
+                            remark.style,
+                            remark.has_pit,
+                            self.client.clone(),
+                        )
+                        .map_err(MotivationError::Other)?,
+                    );
+                    *slot = Some(built.clone());
+                    built
+                }
+            };
+            answers
+                .send_motivation(remark.style, remark.has_pit, remark.request)
                 .await
         })
     }
@@ -233,6 +300,7 @@ impl Worker {
     fn take(&mut self, message: Message) {
         match message {
             Message::Tick(tick) => self.tick(&tick),
+            Message::CancelWriting => self.drop_writing(),
             Message::Outcome(id, outcome) => self.tracker.on_outcome(id, outcome, self.now_s),
             Message::Spotter { text, traffic } => {
                 if traffic {
@@ -246,6 +314,13 @@ impl Worker {
         }
     }
 
+    fn drop_writing(&mut self) {
+        if let Some(writing) = self.writing.take() {
+            self.tracker
+                .on_outcome(writing.moment.id, CommentaryOutcome::Dropped, self.now_s);
+        }
+    }
+
     fn tick(&mut self, tick: &CommentaryTick) {
         let epoch = tick.sample.epoch;
         self.now_s = tick.sample.session_time_s;
@@ -254,11 +329,9 @@ impl Worker {
             self.recording.tool().set_mood(self.tracker.mood());
         }
         if let Some(writing) = &self.writing
-            && (!tick.remarks || writing.moment.epoch != epoch)
+            && (!tick.remarks || tick.turn_active || writing.moment.epoch != epoch)
         {
-            self.tracker
-                .on_outcome(writing.moment.id, CommentaryOutcome::Dropped, self.now_s);
-            self.writing = None;
+            self.drop_writing();
         }
         let Some(moment) = moment else {
             return;
@@ -267,6 +340,7 @@ impl Worker {
             .filter(|(asked_for, _)| *asked_for == epoch)
             .map(|(_, access)| *access);
         if !tick.remarks
+            || tick.turn_active
             || self.unsupported.load(Ordering::Relaxed)
             || known.is_some_and(|access| !may_speak(access, tick.pilot_asked))
         {
@@ -319,6 +393,8 @@ impl Worker {
             let (snapshot, situation) = tool.answer_snapshot(None).await;
             let remark = RemarkRequest {
                 game,
+                style: tick.style,
+                has_pit: tick.has_pit,
                 prompts: build_prompts(Some(sim), tick.has_pit, tick.corner_names, tick.style),
                 tools: build_tools(tick.has_pit, tool.has_strategy_engine()),
                 request: AnswerRequest {
@@ -570,6 +646,7 @@ pub(crate) mod tests {
                     quiet: QuietState::default(),
                     remarks: true,
                     pilot_asked: false,
+                    turn_active: false,
                     style: EngineerStyle::Spicy,
                     corner_names: true,
                     has_pit: true,
@@ -720,6 +797,8 @@ pub(crate) mod tests {
                 "race",
                 None,
             )),
+            style: EngineerStyle::Spicy,
+            has_pit: false,
             prompts: build_prompts(Some("iracing"), false, false, EngineerStyle::Spicy),
             tools: build_tools(false, false),
             request: AnswerRequest {
@@ -858,5 +937,105 @@ pub(crate) mod tests {
         let released = tokio::time::timeout(Duration::from_secs(10), released).await;
         assert!(matches!(released, Ok(Ok(()))));
         assert!(run.tool.mood(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn pilot_turn_active_cancels_in_flight_commentary_and_reports_dropped() {
+        let mut run = Run::new();
+        run.rival_stops(0.0);
+        let (_, answer) = next(&mut run.requests).await;
+
+        run.tick.turn_active = true;
+        run.send();
+        nothing(&mut run.worker.remarks).await;
+        assert!(answer.send(Ok("Moreau stops.".into())).is_err());
+
+        // Once the pilot turn finishes, the next moment is not blocked
+        run.tick.turn_active = false;
+        run.rival_stops(100.0);
+        let (_, answer) = next(&mut run.requests).await;
+        answer.send(Ok("Moreau pits again.".into())).unwrap();
+        let remark = next(&mut run.worker.remarks).await;
+        assert_eq!(remark.text, "Moreau pits again.");
+    }
+
+    #[tokio::test]
+    async fn byok_commentary_client_access_is_subscriber_and_writes_via_byok_answers() {
+        use crate::{
+            config::{ModelConfig, ModelProvider},
+            engineer::answer::transcript::Role,
+        };
+        use serde_json::json;
+
+        let chunk = json!({
+            "model": "gpt-5-mini",
+            "choices": [{"delta": {"content": "Good lap, keep it there."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 8}
+        });
+        let ok_sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let (url, requests) = mock_headers(
+            vec![
+                (200, ok_sse),
+                (401, json!({"error": {"message": "bad key"}}).to_string()),
+            ],
+            "Content-Type: text/event-stream\r\n",
+        )
+        .await;
+
+        let mut model = ModelConfig::default();
+        model.set_provider(ModelProvider::OpenAi);
+        model.openai.base_url.set(Some(format!("{url}v1")));
+        model.openai.model.set("gpt-5-mini".into());
+
+        let client = ByokCommentaryClient::new(model, reqwest::Client::new());
+        assert_eq!(client.access().await.unwrap(), CommentaryAccess::Subscriber);
+
+        let make_remark = || RemarkRequest {
+            game: None,
+            style: EngineerStyle::Spicy,
+            has_pit: true,
+            prompts: build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy),
+            tools: build_tools(true, false),
+            request: AnswerRequest {
+                turn_id: "turn-m".into(),
+                mode: AnswerMode::Motivation,
+                reply_language: ReplyLanguage {
+                    code: "en".into(),
+                    name: "English".into(),
+                    explicit: true,
+                },
+                situation: SituationHeader::unknown(),
+                transcript: vec![
+                    TranscriptEntry {
+                        role: Role::User,
+                        text: "Gap ahead?".into(),
+                    },
+                    TranscriptEntry {
+                        role: Role::Assistant,
+                        text: "Two seconds.".into(),
+                    },
+                ],
+                question: "Moment: personal best".into(),
+                snapshot: "QUICK".into(),
+            },
+        };
+
+        let text = client.write(make_remark()).await.unwrap();
+        assert_eq!(text, "Good lap, keep it there.");
+
+        let err = client.write(make_remark()).await.unwrap_err();
+        assert!(matches!(err, MotivationError::Forbidden), "{err:?}");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let msgs = recorded[0].1["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        let system = msgs[0]["content"].as_str().unwrap();
+        assert!(!system.to_lowercase().contains("escalate"), "{system}");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"], "Gap ahead?");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "Two seconds.");
+        assert!(recorded[0].1.get("tools").is_none());
     }
 }

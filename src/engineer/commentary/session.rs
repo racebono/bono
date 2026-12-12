@@ -5,13 +5,13 @@ use super::{
     CommentaryOutcome, QueuedCommentary,
     pulse::QuietState,
     worker::{
-        BonoCloudCommentaryClient, CommentaryClient, CommentaryTick, Message, WorkerHandle,
-        spawn_commentary_worker,
+        BonoCloudCommentaryClient, ByokCommentaryClient, CommentaryClient, CommentaryTick, Message,
+        WorkerHandle, spawn_commentary_worker,
     },
 };
 use crate::{
     account::{Account, Status},
-    config::{ArrayStr, EngineerStyle},
+    config::{ArrayStr, EngineerStyle, ModelConfig},
     engineer::{
         answer::transcript::TranscriptEntry,
         tool::{Engineer as EngineerTool, Progress},
@@ -24,48 +24,70 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::oneshot};
 
-/// The commentary for the recording being followed. It runs for a signed-in account with Bono
-/// Cloud picked: for the remarks, with the setting on, and for the mood, with the Spicy style.
-/// Everything it does on the UI thread returns at once.
+/// The commentary for the recording being followed. It runs on Bono Cloud (for a signed-in
+/// account with a lease) and on BYOK providers: for the remarks, with the setting on, and for the
+/// mood, with the Spicy style. Everything it does on the UI thread returns at once.
 pub struct CommentarySession {
     client: reqwest::Client,
     running: Option<Running>,
-    /// Whether the website told this account (its user id) it doesn't know these requests
+    /// Whether the website told this Bono Cloud account (its user id) it doesn't know these
+    /// requests
     unsupported: Option<(String, Arc<AtomicBool>)>,
-    /// Stands in for the website, in tests
+    /// Stands in for the commentary backend, in tests
     #[cfg(test)]
     pub website: Option<Arc<dyn CommentaryClient>>,
 }
 
+/// Which provider backend commentary runs against.
+pub enum CommentaryBackend<'a> {
+    BonoCloud {
+        account: Option<&'a Account>,
+        lease: Option<&'a Lease>,
+    },
+    Byok(&'a ModelConfig),
+}
+
+#[derive(PartialEq)]
+enum BackendKey {
+    BonoCloud(String),
+    Byok(ModelConfig),
+}
+
+enum StartTarget<'a> {
+    BonoCloud(&'a Account, &'a Lease),
+    Byok(&'a ModelConfig),
+}
+
 struct Running {
-    /// The account's user id, and the recording
-    key: (String, PathBuf),
+    /// The backend identity and the recording
+    key: (BackendKey, PathBuf),
     worker: WorkerHandle,
     /// The progress snapshot it was last told about
     ticked: Option<u64>,
+    /// Whether a pilot turn was active on the previous frame
+    turn_active: bool,
 }
 
 /// The engineer's side of the session, as the commentary needs it at each frame
 pub struct CommentaryInput<'a> {
     /// The setting (`proactive_commentary`)
     pub enabled: bool,
-    /// Bono Cloud is the model picked
-    pub is_bono_cloud: bool,
+    /// Which provider backend to send remarks to
+    pub backend: CommentaryBackend<'a>,
     /// The setting (`engineer_style`)
     pub style: EngineerStyle,
     pub corner_names: bool,
     /// The engineer can change the game's pit menu
     pub has_pit: bool,
-    pub account: Option<&'a Account>,
     /// The followed recording's tool, and its newest progress snapshot
     pub tool: Option<&'a EngineerTool>,
     pub progress: Option<&'a Progress>,
-    /// The signed-in account's lease, which the conversation and the race analyst share
-    pub lease: Option<&'a Lease>,
     /// The language the pilot speaks
     pub lang: ArrayStr<2>,
     /// The pilot asked something in this session
     pub pilot_asked: bool,
+    /// A pilot or scheduled answer turn is currently in flight
+    pub turn_active: bool,
     pub quiet: QuietState,
 }
 
@@ -91,23 +113,32 @@ impl CommentarySession {
     ) -> Vec<QueuedCommentary> {
         // For the worker it starts
         let _entered = rt.enter();
-        let account = input.account.filter(|_| input.is_bono_cloud);
-        let user = account.and_then(|account| match account.status() {
-            Status::SignedIn(user) => Some((account, user.id)),
-            Status::SignedOut => None,
-        });
         let spicy = input.style == EngineerStyle::Spicy;
+        let ready = match input.backend {
+            CommentaryBackend::BonoCloud { account, lease } => {
+                let user = account.and_then(|account| match account.status() {
+                    Status::SignedIn(user) => Some((account, user.id)),
+                    Status::SignedOut => None,
+                });
+                user.zip(lease).map(|((account, user), lease)| {
+                    (BackendKey::BonoCloud(user), StartTarget::BonoCloud(account, lease))
+                })
+            }
+            CommentaryBackend::Byok(model) => Some((
+                BackendKey::Byok(model.clone()),
+                StartTarget::Byok(model),
+            )),
+        };
         if let Some(tool) = input.tool
-            && (!spicy || user.is_none())
+            && (!spicy || ready.is_none())
         {
             tool.set_mood(None);
         }
 
-        let wanted = (user.filter(|_| input.enabled || spicy))
+        let wanted = (ready.filter(|_| input.enabled || spicy))
             .zip(input.tool.filter(|tool| tool.sim().is_some()))
-            .zip(input.lease)
-            .map(|(((account, user), tool), lease)| {
-                ((user, tool.path().to_owned()), account, tool, lease)
+            .map(|((backend_key, target), tool)| {
+                ((backend_key, tool.path().to_owned()), target, tool)
             });
         if (self.running.as_ref())
             .is_some_and(|running| wanted.as_ref().is_none_or(|(key, ..)| running.key != *key))
@@ -115,13 +146,17 @@ impl CommentarySession {
             self.running = None;
         }
         if self.running.is_none()
-            && let Some((key, account, tool, lease)) = wanted
+            && let Some((key, target, tool)) = wanted
         {
-            self.running = Some(self.start(key, account, tool, lease));
+            self.running = Some(self.start(key, target, tool));
         }
         let Some(running) = &mut self.running else {
             return Vec::new();
         };
+        if input.turn_active && !running.turn_active {
+            let _ = running.worker.messages.send(Message::CancelWriting);
+        }
+        running.turn_active = input.turn_active;
         if let Some(progress) = input.progress.filter(|p| running.ticked != Some(p.seq)) {
             running.ticked = Some(progress.seq);
             if let Some(mut sample) = progress.pulse.clone() {
@@ -134,6 +169,7 @@ impl CommentarySession {
                         quiet: input.quiet,
                         remarks: input.enabled,
                         pilot_asked: input.pilot_asked,
+                        turn_active: input.turn_active,
                         style: input.style,
                         corner_names: input.corner_names,
                         has_pit: input.has_pit,
@@ -147,26 +183,41 @@ impl CommentarySession {
 
     fn start(
         &mut self,
-        key: (String, PathBuf),
-        account: &Account,
+        key: (BackendKey, PathBuf),
+        target: StartTarget<'_>,
         tool: &EngineerTool,
-        lease: &Lease,
     ) -> Running {
-        if (self.unsupported.as_ref()).is_none_or(|(user, _)| *user != key.0) {
-            self.unsupported = Some((key.0.clone(), Arc::default()));
-        }
-        let unsupported = (self.unsupported.as_ref()).map(|(_, flag)| flag.clone());
-        let client: Arc<dyn CommentaryClient> = Arc::new(BonoCloudCommentaryClient {
-            account: account.clone(),
-            client: self.client.clone(),
-            lease: lease.clone(),
-        });
+        let (client, unsupported): (Arc<dyn CommentaryClient>, Arc<AtomicBool>) = match target {
+            StartTarget::BonoCloud(account, lease) => {
+                let user_id = match &key.0 {
+                    BackendKey::BonoCloud(id) => id,
+                    BackendKey::Byok(_) => unreachable!(),
+                };
+                if (self.unsupported.as_ref()).is_none_or(|(user, _)| user != user_id) {
+                    self.unsupported = Some((user_id.clone(), Arc::default()));
+                }
+                let flag = (self.unsupported.as_ref())
+                    .map(|(_, flag)| flag.clone())
+                    .unwrap_or_default();
+                let client = Arc::new(BonoCloudCommentaryClient {
+                    account: account.clone(),
+                    client: self.client.clone(),
+                    lease: lease.clone(),
+                });
+                (client, flag)
+            }
+            StartTarget::Byok(model) => (
+                Arc::new(ByokCommentaryClient::new(model.clone(), self.client.clone())),
+                Arc::default(),
+            ),
+        };
         #[cfg(test)]
         let client = self.website.clone().unwrap_or(client);
         Running {
             key,
-            worker: spawn_commentary_worker(tool.clone(), client, unsupported.unwrap_or_default()),
+            worker: spawn_commentary_worker(tool.clone(), client, unsupported),
             ticked: None,
+            turn_active: false,
         }
     }
 
@@ -207,6 +258,7 @@ mod tests {
     use super::*;
     use crate::{
         arrstr,
+        config::ModelProvider,
         engineer::commentary::{
             pulse::PulseSample,
             worker::tests::{Asked, Website, next, nothing, sample, tool},
@@ -219,8 +271,9 @@ mod tests {
         session: CommentarySession,
         website: Arc<Website>,
         requests: Asked,
-        account: Account,
-        lease: Lease,
+        account: Option<Account>,
+        lease: Option<Lease>,
+        model: ModelConfig,
         tool: EngineerTool,
         progress: Progress,
         enabled: bool,
@@ -239,12 +292,15 @@ mod tests {
             let (website, requests) = Website::new(access);
             let mut session = CommentarySession::new(client.clone());
             session.website = Some(website.clone());
+            let mut model = ModelConfig::default();
+            model.set_provider(ModelProvider::OpenAi);
             Self {
                 session,
                 website,
                 requests,
-                lease: Lease::new(account.clone(), client),
-                account,
+                lease: Some(Lease::new(account.clone(), client)),
+                account: Some(account),
+                model,
                 tool: tool(&dir, sim),
                 progress: Progress {
                     seq: 1,
@@ -261,18 +317,24 @@ mod tests {
         }
 
         fn frame(&mut self) -> Vec<QueuedCommentary> {
+            let backend = match self.is_bono_cloud {
+                true => CommentaryBackend::BonoCloud {
+                    account: self.account.as_ref(),
+                    lease: self.lease.as_ref(),
+                },
+                false => CommentaryBackend::Byok(&self.model),
+            };
             let input = CommentaryInput {
                 enabled: self.enabled,
-                is_bono_cloud: self.is_bono_cloud,
+                backend,
                 style: self.style,
                 corner_names: false,
                 has_pit: false,
-                account: Some(&self.account),
                 tool: Some(&self.tool),
                 progress: Some(&self.progress),
-                lease: Some(&self.lease),
                 lang: arrstr!("en"),
                 pilot_asked: self.pilot_asked,
+                turn_active: false,
                 quiet: QuietState::default(),
             };
             self.session.update(&Handle::current(), input, Vec::new)
@@ -367,8 +429,15 @@ mod tests {
         run.style = EngineerStyle::Spicy;
         run.then(1.0, |_| {});
         run.mood(true).await;
-        // Another model is picked
+        // Switching to a BYOK provider keeps Spicy mood active
         run.is_bono_cloud = false;
+        run.then(1.0, |_| {});
+        run.mood(true).await;
+        assert!(run.session.running.is_some());
+        // Signing out on Bono Cloud clears mood and stops the worker
+        run.is_bono_cloud = true;
+        run.account = None;
+        run.lease = None;
         run.mood(false).await;
         assert!(run.session.running.is_none());
     }
@@ -390,5 +459,97 @@ mod tests {
         run.style = EngineerStyle::Neutral;
         run.mood(false).await;
         assert!(run.session.running.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn byok_runs_mood_and_commentary_without_account_and_restarts_on_model_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let (website, mut requests) = Website::new(CommentaryAccess::Subscriber);
+        let mut session = CommentarySession::new(client);
+        session.website = Some(website.clone());
+        let tool = tool(&dir, "lmu");
+        let mut progress = Progress {
+            seq: 1,
+            epoch: Some(1),
+            pulse: Some(sample("practice")),
+            ..Progress::default()
+        };
+        let mut model = ModelConfig::default();
+        model.set_provider(ModelProvider::OpenAi);
+        model.openai.model.set("gpt-4o-mini".into());
+
+        let frame = |session: &mut CommentarySession,
+                     model: &ModelConfig,
+                     progress: &Progress,
+                     enabled: bool| {
+            session.update(
+                &Handle::current(),
+                CommentaryInput {
+                    enabled,
+                    backend: CommentaryBackend::Byok(model),
+                    style: EngineerStyle::Spicy,
+                    corner_names: false,
+                    has_pit: false,
+                    tool: Some(&tool),
+                    progress: Some(progress),
+                    lang: arrstr!("en"),
+                    pilot_asked: false,
+                    turn_active: false,
+                    quiet: QuietState::default(),
+                },
+                Vec::new,
+            )
+        };
+
+        // Spicy sets mood on BYOK with no Account and no Lease, even when remarks are off
+        frame(&mut session, &model, &progress, false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while tool.mood(1).is_none() {
+                frame(&mut session, &model, &progress, false);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*website.access_asked.lock().unwrap(), 0);
+
+        // Enabling commentary dispatches Moment: without pilot_asked
+        let best_lap = |session: &mut CommentarySession,
+                        model: &ModelConfig,
+                        progress: &mut Progress| {
+            progress.seq += 1;
+            let s = progress.pulse.as_mut().unwrap();
+            s.session_time_s += 100.0;
+            let best = s.best_lap_s.unwrap_or(100.0) - 0.5;
+            s.last_lap = Some(super::super::pulse::LapPulse {
+                lap: s.lap,
+                time_s: Some(best),
+                invalid: Some(false),
+                green: true,
+            });
+            s.best_lap_s = Some(best);
+            s.lap += 1;
+            s.laps_completed += 1;
+            frame(session, model, progress, true);
+            progress.seq += 1;
+            progress.pulse.as_mut().unwrap().session_time_s += 2.0;
+            frame(session, model, progress, true);
+        };
+        best_lap(&mut session, &model, &mut progress);
+        best_lap(&mut session, &model, &mut progress);
+        let (asked, answer) = next(&mut requests).await;
+        assert!(asked.request.question.starts_with("Moment: "));
+        answer.send(Ok("Good lap.".into())).unwrap();
+        assert_eq!(*website.access_asked.lock().unwrap(), 1);
+
+        // Changing the BYOK model restarts the worker
+        model.openai.model.set("gpt-5-mini".into());
+        frame(&mut session, &model, &progress, true);
+        best_lap(&mut session, &model, &mut progress);
+        best_lap(&mut session, &model, &mut progress);
+        let (asked, _) = next(&mut requests).await;
+        assert!(asked.request.question.starts_with("Moment: "));
+        assert_eq!(*website.access_asked.lock().unwrap(), 2);
     }
 }
