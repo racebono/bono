@@ -708,12 +708,7 @@ mod tests {
     /// Calls the tool as the model would, through a conversation's tools
     async fn call(tool: &ScheduleTool, input: serde_json::Value) -> anyhow::Result<String> {
         let mut tools = Tools::default();
-        tools.insert(
-            ScheduleTool::NAME,
-            Some(ScheduleTool::description()),
-            ScheduleTool::input_schema(),
-            tool.clone(),
-        );
+        tools.insert(ScheduleTool::NAME, tool.clone());
         tools.handle(ScheduleTool::NAME, &input).await
     }
 

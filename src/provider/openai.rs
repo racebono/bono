@@ -2,25 +2,20 @@
 //! `llama-server` (started with `--jinja`, for tool calls), LM Studio, vLLM, LocalAI, OpenRouter,
 //! OpenAI itself...
 
-use super::{
-    Model, ModelOption, Reply, Steer, StopReason, Streamed, ToolHandler, Tools, TurnRequest, Usage,
-    steer_text, text::TextSink,
-};
+use super::{ModelOption, Reply, StopReason, Streamed, TurnRequest, Usage, text::TextSink};
 use crate::{config::OpenAiConfig, engineer::answer::transcript::Role};
 use anyhow::{Context, bail};
 use bono_i18n::t;
-use futures::future::{BoxFuture, join_all};
+use futures::future::join_all;
 use reqwest::{
     StatusCode,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     env::VarError,
     fmt::{self, Display, Formatter},
     num::NonZeroU32,
-    sync::Arc,
     time::Duration,
 };
 
@@ -327,276 +322,6 @@ impl Client {
     }
 }
 
-/// A conversation with a model behind an OpenAI-compatible API.
-pub struct Conversation {
-    client: reqwest::Client,
-    base_url: String,
-    headers: HeaderMap,
-    body: RequestBody,
-    /// The messages kept through a reset: the system prompt's
-    kept: usize,
-    timeout: Duration,
-    max_requests: NonZeroU32,
-    tools: Tools,
-    /// Every turn's tokens, by the model that answered it
-    usage: BTreeMap<String, Usage>,
-    /// Questions the pilot asks while a turn runs (see [`Model::set_steer`])
-    steer: Option<Steer>,
-}
-
-impl Model for Conversation {
-    fn send_streaming<'a>(
-        &'a mut self,
-        text: String,
-        on_event: &'a mut (dyn FnMut(Streamed<'_>) + Send),
-    ) -> BoxFuture<'a, anyhow::Result<Reply>> {
-        Box::pin(async move {
-            let mut turn = Turn {
-                start: self.body.messages.len(),
-                conversation: self,
-                keep: false,
-            };
-            let reply = turn
-                .conversation
-                .run_turn(text, &mut TextSink::new(on_event))
-                .await?;
-
-            turn.keep = reply.stop != StopReason::Refusal;
-            return Ok(reply);
-        })
-    }
-
-    fn reset(&mut self) {
-        self.body.messages.truncate(self.kept);
-    }
-
-    #[inline]
-    fn usage(&self) -> &BTreeMap<String, Usage> {
-        &self.usage
-    }
-
-    fn set_steer(&mut self, steer: Option<Steer>) {
-        self.steer = steer;
-    }
-}
-
-impl Conversation {
-    /// A conversation as `config` says, with the defaults for the rest.
-    pub fn new(
-        config: &OpenAiConfig,
-        system: Arc<str>,
-        tools: Tools,
-        client: reqwest::Client,
-    ) -> anyhow::Result<Self> {
-        let mut builder = ConversationBuilder::new();
-        if let Some(base_url) = config.base_url() {
-            builder.base_url(base_url);
-        }
-        if let Some(api_key) = config.api_key() {
-            builder.api_key(api_key);
-        }
-        builder
-            .model(config.model())
-            .effort(config.effort())
-            .max_tokens(*config.max_tokens())
-            .system(system)
-            .tools(tools);
-        builder.build(client)
-    }
-
-    async fn run_turn(&mut self, text: String, sink: &mut TextSink<'_>) -> anyhow::Result<Reply> {
-        self.body.messages.push(serde_json::json!({
-            "role": "user",
-            "content": text,
-        }));
-
-        let mut turn_usage = Usage::default();
-        // How many requests are left after this one
-        for left in (0..self.max_requests.get()).rev() {
-            sink.start_response();
-            let response = self.post(sink).await?;
-            sink.end_block();
-
-            let model = response.model.unwrap_or_else(|| self.body.model.clone());
-            turn_usage += response.usage;
-            *self.usage.entry(model.clone()).or_default() += response.usage;
-
-            let calls = response.tool_calls;
-            let stop = match response.finish_reason.as_deref() {
-                // Some servers say "stop" after tool calls
-                Some("tool_calls" | "function_call" | "stop") if !calls.is_empty() => None,
-                Some("tool_calls" | "function_call") => {
-                    bail!("The model stopped for tool calls, but made none")
-                }
-                Some("stop") => Some(StopReason::EndTurn),
-                Some("length") => Some(StopReason::MaxTokens),
-                // Mistral's: the model's context is full
-                Some("model_length") => Some(StopReason::ContextWindowExceeded),
-                Some("content_filter") => Some(StopReason::Refusal),
-                // Mistral's: the server failed while writing
-                Some("error") => bail!("The model failed partway through its answer"),
-                other => bail!("Unexpected stop reason from the model: {other:?}"),
-            };
-
-            // Keep the text, but omit calls that won't run: a call without its result makes
-            // every later request fail
-            let said = !response.content.is_empty() || (stop.is_none() && !calls.is_empty());
-            if said {
-                let mut message = serde_json::json!({
-                    "role": "assistant",
-                    "content": response.content,
-                });
-                if stop.is_none() && !calls.is_empty() {
-                    message["tool_calls"] = calls
-                        .iter()
-                        .map(|call| {
-                            serde_json::json!({
-                                "id": call.id,
-                                "type": "function",
-                                "function": {"name": call.name, "arguments": call.arguments},
-                            })
-                        })
-                        .collect();
-                }
-                self.body.messages.push(message);
-            }
-
-            if let Some(stop) = stop {
-                return Ok(Reply {
-                    text: std::mem::take(&mut sink.text),
-                    stop,
-                    usage: turn_usage,
-                    model,
-                });
-            }
-
-            // No request is left to take these calls' results back: they don't run
-            if left == 0 {
-                break;
-            }
-
-            let inputs = (calls.iter())
-                // The arguments are JSON text, empty for none
-                .map(|call| match call.arguments.trim() {
-                    "" => Ok(serde_json::json!({})),
-                    json => serde_json::from_str::<serde_json::Value>(json),
-                })
-                .collect::<Vec<_>>();
-            let called = (calls.iter().zip(&inputs))
-                .map(|(call, input)| {
-                    let input = input.as_ref().unwrap_or(&serde_json::Value::Null);
-                    (call.name.as_str(), input)
-                })
-                .collect::<Vec<_>>();
-            // The spoken text so far is all said before the tools run
-            sink.before_tools(&called);
-            let tools = &self.tools;
-            let mut results = join_all(calls.iter().zip(inputs).map(|(call, input)| {
-                let handled = input.map(|input| tools.handle(&call.name, &input));
-                let id = call.id.clone();
-
-                async move {
-                    let content = match handled {
-                        Ok(handled) => match handled.await {
-                            Ok(content) => content,
-                            Err(e) => format!("Error: {e:#}"),
-                        },
-                        Err(e) => format!("Error: the arguments aren't valid JSON: {e}"),
-                    };
-                    serde_json::json!({
-                        "role": "tool",
-                        "tool_call_id": id,
-                        "content": content,
-                    })
-                }
-            }))
-            .await;
-            // What the pilot asked while the tools ran, taken once: it goes back with the
-            // results, in the last one's content, as the API documents no user message after them
-            let questions = self.steer.as_ref().map(Steer::take).unwrap_or_default();
-            if let (Some(last), false) = (results.last_mut(), questions.is_empty()) {
-                let content = last["content"].as_str().unwrap_or_default();
-                last["content"] = format!("{content}\n\n{}", steer_text(&questions)).into();
-                sink.unanswered();
-            }
-            self.body.messages.extend(results);
-        }
-
-        bail!(
-            "{} didn't finish its turn within {} requests",
-            self.body.model,
-            self.max_requests
-        )
-    }
-
-    /// Sends the request and reads the streamed response (server-sent events), handing its text
-    /// to `sink` as it comes.
-    async fn post(&self, sink: &mut TextSink<'_>) -> anyhow::Result<Response> {
-        let mut resp = self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .headers(self.headers.clone())
-            .timeout(self.timeout)
-            .json(&self.body)
-            .send()
-            .await
-            .with_context(|| t!("provider.openai_unreachable", url = self.base_url))?;
-        if !resp.status().is_success() {
-            let mut error = ApiError::read(resp).await;
-            // Which levels a model takes differs by model, even on one server. Only a guess: an
-            // invalid request may be so for other reasons, and the error's text isn't read, as no
-            // server promises its wording
-            if matches!(
-                error.status,
-                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-            ) {
-                error.effort = self.body.reasoning_effort.clone();
-            }
-            return Err(error.into());
-        }
-
-        let mut response = Response::default();
-        let mut line = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .context("The model's response stream failed")?
-        {
-            for &byte in chunk.iter() {
-                if byte != b'\n' {
-                    line.push(byte);
-                    continue;
-                }
-                if response.line(&line, sink)? {
-                    return response.finish();
-                }
-                line.clear();
-            }
-        }
-        if response.line(&line, sink)? || response.finish_reason.is_some() {
-            return response.finish();
-        }
-
-        bail!("The model's response stream ended before the message did")
-    }
-}
-
-/// Undoes a turn's changes to the history unless it's kept: on an error, a refusal, or the
-/// future being dropped midway.
-struct Turn<'a> {
-    conversation: &'a mut Conversation,
-    start: usize,
-    keep: bool,
-}
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            self.conversation.body.messages.truncate(self.start);
-        }
-    }
-}
-
 /// A response put together from its stream.
 #[derive(Default)]
 struct Response {
@@ -870,173 +595,6 @@ impl Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-pub struct ConversationBuilder {
-    base_url: Option<String>,
-    api_key: Option<String>,
-    model: String,
-    effort: String,
-    system: Arc<str>,
-    tools: Tools,
-    max_tokens: NonZeroU32,
-    max_requests: NonZeroU32,
-    timeout: Duration,
-}
-
-impl ConversationBuilder {
-    pub fn new() -> Self {
-        Self {
-            base_url: None,
-            api_key: None,
-            model: String::new(),
-            effort: String::new(),
-            system: Arc::default(),
-            tools: Tools::default(),
-            max_tokens: NonZeroU32::new(16000).unwrap(),
-            max_requests: NonZeroU32::new(16).unwrap(),
-            timeout: Duration::from_mins(10),
-        }
-    }
-
-    /// The API's base, with its version, e.g. `http://127.0.0.1:8080/v1`. Defaults to
-    /// [`DEFAULT_BASE_URL`].
-    #[inline]
-    pub fn base_url(&mut self, base_url: impl Into<String>) -> &mut Self {
-        self.base_url = Some(base_url.into());
-        self
-    }
-
-    /// Sent as a bearer token. Defaults to `OPENAI_API_KEY`, if set: local servers need none.
-    #[inline]
-    pub fn api_key(&mut self, api_key: impl Into<String>) -> &mut Self {
-        self.api_key = Some(api_key.into());
-        self
-    }
-
-    /// The model, as the server names it. A server serving one model (`llama-server`) takes any.
-    #[inline]
-    pub fn model(&mut self, model: impl Into<String>) -> &mut Self {
-        self.model = model.into();
-        self
-    }
-
-    /// `reasoning_effort`, as the server names it (`low`, `medium`, `high`, `max`...: each model
-    /// takes its own), or `none` to not think at all (also turning thinking off in the chat
-    /// template of llama.cpp's thinking models). Left out when empty: the model's default.
-    #[inline]
-    pub fn effort(&mut self, effort: impl Into<String>) -> &mut Self {
-        self.effort = effort.into();
-        self
-    }
-
-    /// The system prompt. Defaults to none.
-    #[inline]
-    pub fn system(&mut self, system: impl Into<Arc<str>>) -> &mut Self {
-        self.system = system.into();
-        self
-    }
-
-    /// A tool that runs on this side: see [`Tools::insert`].
-    #[inline]
-    #[allow(dead_code)]
-    pub fn tool<H>(
-        &mut self,
-        name: &'static str,
-        description: Option<String>,
-        input_schema: serde_json::Value,
-        handler: H,
-    ) -> &mut Self
-    where
-        H: ToolHandler + 'static,
-    {
-        self.tools.insert(name, description, input_schema, handler);
-        self
-    }
-
-    /// The tools that run on this side, replacing any added before.
-    #[inline]
-    pub fn tools(&mut self, tools: Tools) -> &mut Self {
-        self.tools = tools;
-        self
-    }
-
-    /// The most tokens in one response, thinking included. Defaults to 16000.
-    #[inline]
-    pub fn max_tokens(&mut self, max_tokens: NonZeroU32) -> &mut Self {
-        self.max_tokens = max_tokens;
-        self
-    }
-
-    pub fn build(self, client: reqwest::Client) -> anyhow::Result<Conversation> {
-        let base_url = base_url_or_default(self.base_url.as_deref());
-        let headers = headers(self.api_key)?;
-
-        let (reasoning_effort, chat_template_kwargs) = match self.effort.trim() {
-            "" => (None, None),
-            // OpenAI and Mistral reject fields they don't know, and turn thinking off by
-            // `reasoning_effort` alone
-            "none" if !is_openai(&base_url) && !is_mistral(&base_url) => (
-                Some("none".to_owned()),
-                Some(serde_json::json!({"enable_thinking": false})),
-            ),
-            effort => (Some(effort.to_owned()), None),
-        };
-
-        let max_tokens = if is_openai(&base_url) {
-            MaxTokens::MaxCompletionTokens(self.max_tokens)
-        } else {
-            MaxTokens::MaxTokens(self.max_tokens)
-        };
-
-        // Mistral's chunks may carry the tokens unasked, and it rejects fields it doesn't know
-        let stream_options = (!is_mistral(&base_url)).then_some(StreamOptions {
-            include_usage: true,
-        });
-
-        let mut messages = Vec::new();
-        if !self.system.trim().is_empty() {
-            messages.push(serde_json::json!({
-                "role": "system",
-                "content": &*self.system,
-            }));
-        }
-
-        let tools = self
-            .tools
-            .definitions()
-            .map(|tool| RequestTool {
-                r#type: "function",
-                function: RequestFunction {
-                    name: tool.name.into(),
-                    description: tool.description.map(str::to_owned),
-                    parameters: tool.input_schema.clone(),
-                },
-            })
-            .collect();
-
-        return Ok(Conversation {
-            client,
-            base_url,
-            headers,
-            kept: messages.len(),
-            body: RequestBody {
-                model: self.model,
-                messages,
-                tools,
-                stream: true,
-                stream_options,
-                max_tokens,
-                reasoning_effort,
-                chat_template_kwargs,
-            },
-            timeout: self.timeout,
-            max_requests: self.max_requests,
-            tools: self.tools,
-            usage: BTreeMap::new(),
-            steer: None,
-        });
-    }
-}
-
 fn base_url_or_default(base_url: Option<&str>) -> String {
     base_url
         .map(str::trim)
@@ -1135,7 +693,10 @@ struct RequestFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::text::{around_tools, send_streaming_events};
+    use crate::{
+        engineer::answer::{prompt::ToolDef, transcript::TranscriptEntry},
+        provider::{ToolHandler, Tools, text::around_tools},
+    };
     use serde_json::{Value, json};
     use std::sync::{
         Arc, Mutex,
@@ -1236,34 +797,58 @@ mod tests {
         }
     }
 
-    fn builder(url: &str, calls: &Arc<AtomicUsize>) -> ConversationBuilder {
-        let mut builder = ConversationBuilder::new();
-        builder
-            .base_url(url)
-            .api_key("test")
-            .model("qwen3.5-9b")
-            .system("You are a race engineer.")
-            .tool(
-                "lookup",
-                Some("Looks things up".into()),
-                json!({"type": "object", "properties": {"what": {"type": "string"}}}),
-                Lookup(calls.clone()),
-            );
-        builder
+    fn test_client(url: &str, effort: Option<&str>) -> Client {
+        let mut cfg = OpenAiConfig::default();
+        cfg.base_url.set(Some(url.to_owned()));
+        cfg.api_key.set(Some("test".into()));
+        cfg.model.set("qwen3.5-9b".into());
+        if let Some(effort) = effort {
+            cfg.effort.set(effort.to_owned());
+        }
+        Client::new(&cfg, reqwest::Client::new()).unwrap()
     }
 
-    async fn send_streaming(
-        conversation: &mut Conversation,
-        text: &str,
+    fn lookup_tools(calls: &Arc<AtomicUsize>) -> (Tools, Vec<ToolDef>) {
+        let mut tools = Tools::default();
+        let schema = json!({"type": "object", "properties": {"what": {"type": "string"}}});
+        tools.insert("lookup", Lookup(calls.clone()));
+        let defs = vec![ToolDef {
+            name: "lookup".into(),
+            description: "Looks things up".into(),
+            input_schema: schema,
+        }];
+        (tools, defs)
+    }
+
+    async fn run_streaming(
+        client: &Client,
+        tools: &Tools,
+        tool_defs: &[ToolDef],
+        question: &str,
     ) -> anyhow::Result<(Reply, Vec<String>)> {
+        let messages = [TranscriptEntry {
+            role: Role::User,
+            text: question.into(),
+        }];
         let mut pieces = Vec::new();
         let reply = timeout(
             Duration::from_secs(5),
-            conversation.send_streaming(text.into(), &mut |event| {
-                if let Streamed::Text(piece) = event {
-                    pieces.push(piece.to_owned())
-                }
-            }),
+            client.run_turn(
+                TurnRequest {
+                    system: "You are a race engineer.".into(),
+                    messages: &messages,
+                    tool_defs,
+                    tools,
+                    tool_result_note: None,
+                    max_tool_rounds: 2,
+                    max_retries: 0,
+                },
+                &mut |event| {
+                    if let Streamed::Text(piece) = event {
+                        pieces.push(piece.to_owned())
+                    }
+                },
+            ),
         )
         .await
         .expect("timed out")?;
@@ -1370,10 +955,40 @@ mod tests {
         ])
         .await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut conversation = builder(&url, &calls).build(reqwest::Client::new()).unwrap();
-
-        let (reply, events) = send_streaming_events(&mut conversation, "Gap?").await;
-        let reply = reply.unwrap();
+        let (tools, defs) = lookup_tools(&calls);
+        let client = test_client(&url, None);
+        let messages = [TranscriptEntry {
+            role: Role::User,
+            text: "Gap?".into(),
+        }];
+        let mut events = Vec::new();
+        let reply = timeout(
+            Duration::from_secs(5),
+            client.run_turn(
+                TurnRequest {
+                    system: "You are a race engineer.".into(),
+                    messages: &messages,
+                    tool_defs: &defs,
+                    tools: &tools,
+                    tool_result_note: None,
+                    max_tool_rounds: 2,
+                    max_retries: 0,
+                },
+                &mut |event| {
+                    events.push(match event {
+                        Streamed::Text(piece) => Ok(piece.to_owned()),
+                        Streamed::Tools(calls) => Err(calls
+                            .iter()
+                            .map(|(name, input)| format!("{name} {input}"))
+                            .collect()),
+                        Streamed::Unanswered => Err(Vec::new()),
+                    });
+                },
+            ),
+        )
+        .await
+        .expect("timed out")
+        .unwrap();
         assert_eq!(
             around_tools(&events),
             (
@@ -1402,9 +1017,10 @@ mod tests {
         ])
         .await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut conversation = builder(&url, &calls).build(reqwest::Client::new()).unwrap();
+        let (tools, defs) = lookup_tools(&calls);
+        let client = test_client(&url, None);
 
-        let (reply, pieces) = send_streaming(&mut conversation, "Gap?").await.unwrap();
+        let (reply, pieces) = run_streaming(&client, &tools, &defs, "Gap?").await.unwrap();
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert_eq!(reply.text, "Let me check.\n\nThe gap is 1.2s.");
         assert_eq!(pieces.concat(), reply.text);
@@ -1443,113 +1059,15 @@ mod tests {
         assert_eq!(messages[3]["role"], "tool");
         assert_eq!(messages[3]["tool_call_id"], "call_1");
         assert_eq!(messages[3]["content"], "looked up \"gap\"");
-        drop(requests);
-
-        assert_eq!(conversation.body.messages.len(), 5);
-        conversation.reset();
-        assert_eq!(conversation.body.messages.len(), 1);
-    }
-
-    /// Pushes its question into the slot when it's called, as the pilot asking again while the
-    /// turn's tools run.
-    struct SteerOnCall(Steer, &'static str);
-
-    impl ToolHandler for SteerOnCall {
-        type Input = Value;
-
-        fn handle(
-            &self,
-            _: Value,
-        ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
-            self.0.push(self.1.into());
-            async { Ok("Fronts 80°C.".into()) }
-        }
-    }
-
-    /// A conversation with `lookup` and the `steer` tool, which asks `question` when called.
-    fn steered_conversation(url: &str, steer: &Steer, question: &'static str) -> Conversation {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut builder = builder(url, &calls);
-        builder.tool(
-            "steer",
-            None,
-            json!({"type": "object"}),
-            SteerOnCall(steer.clone(), question),
-        );
-        let mut conversation = builder.build(reqwest::Client::new()).unwrap();
-        conversation.set_steer(Some(steer.clone()));
-        conversation
-    }
-
-    #[tokio::test]
-    async fn steer_goes_after_tool_results() {
-        let call = |index: u32, id: &str, name: &str| {
-            json!({"choices": [{"index": 0, "delta": {"tool_calls": [
-                {"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": "{}"}}
-            ]}}]})
-        };
-        let (url, requests) = mock(vec![
-            stream(vec![
-                call(0, "call_1", "steer"),
-                call(1, "call_2", "lookup"),
-                finish("tool_calls"),
-            ]),
-            stream(vec![text("Fronts fine, rears too."), finish("stop")]),
-        ])
-        .await;
-        let steer = Steer::default();
-        let mut conversation = steered_conversation(&url, &steer, "And the rears?");
-
-        let (reply, events) = send_streaming_events(&mut conversation, "Tyres?").await;
-        reply.unwrap();
-        // It's told it took the question, once the tools ran
-        let called = vec!["steer {}".to_owned(), "lookup {}".to_owned()];
-        assert_eq!(
-            events,
-            [Err(called), Err(vec![]), Ok("Fronts fine, rears too.".to_owned())]
-        );
-        let requests = requests.lock().unwrap();
-        let messages = requests[1].1["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 5);
-        assert_eq!(messages[3]["content"], "Fronts 80°C.");
-        // In the last tool result: the API documents no user message after them
-        let steered = format!(
-            "looked up null\n\n{}",
-            steer_text(&["And the rears?".into()])
-        );
-        assert_eq!(
-            messages[4],
-            json!({"role": "tool", "tool_call_id": "call_2", "content": steered})
-        );
-        // Kept in the history, and taken from the slot
-        assert_eq!(conversation.body.messages[4], messages[4]);
-        assert!(steer.take().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_steer_during_the_final_request_stays_in_the_slot() {
-        let (url, requests) = mock(vec![stream(vec![text("Gap 2.1."), finish("stop")])]).await;
-        let steer = Steer::default();
-        let mut conversation = steered_conversation(&url, &steer, "unused");
-
-        steer.push("Fuel?".into());
-        send_streaming(&mut conversation, "Gap?").await.unwrap();
-        // No tool hand-back took it: it's left for the next turn
-        assert_eq!(steer.take(), ["Fuel?"]);
-        let steered = steer_text(&["Fuel?".into()]);
-        for (_, request) in requests.lock().unwrap().iter() {
-            assert!(!request.to_string().contains(&steered));
-        }
     }
 
     #[tokio::test]
     async fn turns_thinking_off_when_asked() {
         let (url, requests) = mock(vec![stream(vec![text("Box."), finish("stop")])]).await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut builder = builder(&url, &calls);
-        builder.effort("none");
-        let mut conversation = builder.build(reqwest::Client::new()).unwrap();
-        send_streaming(&mut conversation, "Pit?").await.unwrap();
+        let (tools, defs) = lookup_tools(&calls);
+        let client = test_client(&url, Some("none"));
+        run_streaming(&client, &tools, &defs, "Pit?").await.unwrap();
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests[0].1["reasoning_effort"], "none");
@@ -1566,16 +1084,12 @@ mod tests {
             "https://api.mistral.ai/v1",
             "https://codestral.mistral.ai/v1",
         ] {
-            let mut builder = ConversationBuilder::new();
-            builder.base_url(url).api_key("test").effort("none");
-            let conversation = builder.build(reqwest::Client::new()).unwrap();
-            let body = serde_json::to_value(&conversation.body).unwrap();
-
-            assert_eq!(body["reasoning_effort"], "none", "{url}");
-            assert!(body.get("chat_template_kwargs").is_none(), "{url}");
+            let client = test_client(url, Some("none"));
+            assert_eq!(client.reasoning_effort.as_deref(), Some("none"), "{url}");
+            assert!(client.chat_template_kwargs.is_none(), "{url}");
             // Mistral's API doesn't take `stream_options`
             assert_eq!(
-                body.get("stream_options").is_none(),
+                client.stream_options.is_none(),
                 url.contains("mistral.ai"),
                 "{url}"
             );
@@ -1584,17 +1098,16 @@ mod tests {
 
     #[test]
     fn limits_tokens_as_the_server_knows() {
-        let body = |url: &str| {
-            let mut builder = ConversationBuilder::new();
-            builder
-                .base_url(url)
-                .api_key("test")
-                .max_tokens(NonZeroU32::new(1024).unwrap());
-            let conversation = builder.build(reqwest::Client::new()).unwrap();
-            serde_json::to_value(&conversation.body).unwrap()
+        let max_tokens_json = |url: &str| {
+            let mut cfg = OpenAiConfig::default();
+            cfg.base_url.set(Some(url.to_owned()));
+            cfg.api_key.set(Some("test".into()));
+            cfg.max_tokens.set(NonZeroU32::new(1024).unwrap());
+            let client = Client::new(&cfg, reqwest::Client::new()).unwrap();
+            serde_json::to_value(client.max_tokens).unwrap()
         };
 
-        let openai = body("https://api.openai.com/v1/");
+        let openai = max_tokens_json("https://api.openai.com/v1/");
         assert_eq!(openai["max_completion_tokens"], 1024);
         assert!(openai.get("max_tokens").is_none());
 
@@ -1603,62 +1116,9 @@ mod tests {
             "http://localhost:1234/v1",
             "https://openrouter.ai/api/v1",
         ] {
-            let compatible = body(url);
+            let compatible = max_tokens_json(url);
             assert_eq!(compatible["max_tokens"], 1024, "{url}");
             assert!(compatible.get("max_completion_tokens").is_none(), "{url}");
-        }
-    }
-
-    #[tokio::test]
-    async fn calls_with_no_request_left_for_their_results_are_not_run() {
-        let call = || {
-            stream(vec![
-                json!({"choices": [{"delta": {"tool_calls": [
-                    {"index": 0, "id": "call_1", "function": {"name": "lookup", "arguments": "{}"}}
-                ]}}]}),
-                finish("tool_calls"),
-            ])
-        };
-        let (url, requests) = mock(vec![call(), call()]).await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut conversation = builder(&url, &calls).build(reqwest::Client::new()).unwrap();
-        conversation.max_requests = NonZeroU32::new(2).unwrap();
-        let error = send_streaming(&mut conversation, "Gap?").await.unwrap_err();
-        assert!(error.to_string().contains("didn't finish"), "{error}");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(requests.lock().unwrap().len(), 2);
-        assert_eq!(conversation.body.messages.len(), conversation.kept);
-    }
-
-    #[tokio::test]
-    async fn keeps_text_from_cut_off_tool_turns() {
-        for spoken in ["Checking the gap.", ""] {
-            let (url, requests) = mock(vec![
-                stream(vec![
-                    text(spoken),
-                    json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}}]}),
-                    finish("length"),
-                ]),
-                stream(vec![text("Done."), finish("stop")]),
-            ]).await;
-            let calls = Arc::new(AtomicUsize::new(0));
-            let mut conversation = builder(&url, &calls).build(reqwest::Client::new()).unwrap();
-            let (reply, _) = send_streaming(&mut conversation, "Gap?").await.unwrap();
-            assert_eq!(reply.stop, StopReason::MaxTokens);
-            assert_eq!(calls.load(Ordering::Relaxed), 0);
-            assert_eq!(
-                conversation.body.messages.len(),
-                if spoken.is_empty() { 2 } else { 3 }
-            );
-            send_streaming(&mut conversation, "And now?").await.unwrap();
-            let requests = requests.lock().unwrap();
-            let messages = requests[1].1["messages"].as_array().unwrap();
-            if !spoken.is_empty() {
-                assert_eq!(messages[2], json!({"role": "assistant", "content": spoken}));
-                assert_eq!(messages[3]["role"], "user");
-            } else {
-                assert_eq!(messages[2]["role"], "user");
-            }
         }
     }
 
@@ -1672,29 +1132,27 @@ mod tests {
         ])
         .await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut conversation = builder(&url, &calls).build(reqwest::Client::new()).unwrap();
+        let (tools, defs) = lookup_tools(&calls);
+        let client = test_client(&url, None);
 
-        let (reply, _) = send_streaming(&mut conversation, "Pit?").await.unwrap();
+        let (reply, _) = run_streaming(&client, &tools, &defs, "Pit?").await.unwrap();
         assert_eq!(reply.stop, StopReason::MaxTokens);
-        assert_eq!(conversation.body.messages.len(), 3);
 
-        // A refusal isn't kept
-        let (reply, _) = send_streaming(&mut conversation, "Pit?").await.unwrap();
+        let (reply, _) = run_streaming(&client, &tools, &defs, "Pit?").await.unwrap();
         assert_eq!(reply.stop, StopReason::Refusal);
-        assert_eq!(conversation.body.messages.len(), 3);
 
         // Mistral's: a full context, and a failure
-        let (reply, _) = send_streaming(&mut conversation, "Pit?").await.unwrap();
+        let (reply, _) = run_streaming(&client, &tools, &defs, "Pit?").await.unwrap();
         assert_eq!(reply.stop, StopReason::ContextWindowExceeded);
-        assert_eq!(conversation.body.messages.len(), 5);
 
-        let error = send_streaming(&mut conversation, "Pit?").await.unwrap_err();
+        let error = run_streaming(&client, &tools, &defs, "Pit?")
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("failed partway"), "{error:#}");
-        assert_eq!(conversation.body.messages.len(), 5);
     }
 
     #[tokio::test]
-    async fn reports_errors_and_forgets_the_exchange() {
+    async fn reports_errors() {
         let (url, _) = mock(vec![
             (
                 400,
@@ -1708,24 +1166,28 @@ mod tests {
         ])
         .await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut conversation = builder(&url, &calls).build(reqwest::Client::new()).unwrap();
+        let (tools, defs) = lookup_tools(&calls);
+        let client = test_client(&url, None);
 
-        let error = send_streaming(&mut conversation, "Pit?").await.unwrap_err();
+        let error = run_streaming(&client, &tools, &defs, "Pit?")
+            .await
+            .unwrap_err();
         let error = error.downcast_ref::<ApiError>().unwrap();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(
             error.message.as_deref(),
             Some("the request exceeds the available context size")
         );
-        assert_eq!(conversation.body.messages.len(), 1);
 
-        let error = send_streaming(&mut conversation, "Pit?").await.unwrap_err();
+        let error = run_streaming(&client, &tools, &defs, "Pit?")
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("out of memory"), "{error:#}");
-        assert_eq!(conversation.body.messages.len(), 1);
 
-        let error = send_streaming(&mut conversation, "Pit?").await.unwrap_err();
+        let error = run_streaming(&client, &tools, &defs, "Pit?")
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("ended before"), "{error:#}");
-        assert_eq!(conversation.body.messages.len(), 1);
     }
 
     #[tokio::test]
@@ -1733,18 +1195,21 @@ mod tests {
         let rejected = json!({"object": "error", "message": "reasoning_effort 'medium' is not supported for this model; supported values: ['low', 'high', 'max']", "type": "invalid_request_invalid_args", "code": "3051"}).to_string();
         let (url, _) = mock(vec![(400, rejected.clone()), (400, rejected)]).await;
         let calls = Arc::new(AtomicUsize::new(0));
+        let (tools, defs) = lookup_tools(&calls);
 
-        let mut medium = builder(&url, &calls);
-        medium.effort("medium");
-        let mut conversation = medium.build(reqwest::Client::new()).unwrap();
-        let error = send_streaming(&mut conversation, "Pit?").await.unwrap_err();
+        let medium = test_client(&url, Some("medium"));
+        let error = run_streaming(&medium, &tools, &defs, "Pit?")
+            .await
+            .unwrap_err();
         let error = error.downcast_ref::<ApiError>().unwrap();
         assert_eq!(error.effort.as_deref(), Some("medium"));
         assert!(error.to_string().contains("\"medium\""), "{error}");
 
         // Without one, there's none to point at
-        let mut conversation = builder(&url, &calls).build(reqwest::Client::new()).unwrap();
-        let error = send_streaming(&mut conversation, "Pit?").await.unwrap_err();
+        let default = test_client(&url, None);
+        let error = run_streaming(&default, &tools, &defs, "Pit?")
+            .await
+            .unwrap_err();
         assert_eq!(error.downcast_ref::<ApiError>().unwrap().effort, None);
     }
 
@@ -1794,26 +1259,24 @@ mod tests {
     #[ignore]
     async fn answers_from_a_local_server() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut builder = ConversationBuilder::new();
-        builder
-            .base_url(
-                std::env::var("OPENAI_BASE_URL")
-                    .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".to_owned()),
-            )
-            .model(std::env::var("OPENAI_MODEL").unwrap_or_default())
-            .effort("none")
-            .system("You are a race engineer. Use the lookup tool for anything about the car.")
-            .tool(
-                "lookup",
-                Some("Looks up the car's telemetry: `what` is e.g. `gap`".into()),
-                json!({"type": "object", "properties": {"what": {"type": "string"}}, "required": ["what"]}),
-                Lookup(calls.clone()),
-            );
-        let mut conversation = builder.build(reqwest::Client::new()).unwrap();
-        let (reply, pieces) =
-            send_streaming(&mut conversation, "Look up the gap, then tell me it.")
-                .await
-                .unwrap();
+        let (tools, defs) = lookup_tools(&calls);
+        let mut cfg = OpenAiConfig::default();
+        cfg.base_url.set(Some(
+            std::env::var("OPENAI_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".to_owned()),
+        ));
+        cfg.model
+            .set(std::env::var("OPENAI_MODEL").unwrap_or_default());
+        cfg.effort.set("none".into());
+        let client = Client::new(&cfg, reqwest::Client::new()).unwrap();
+        let (reply, pieces) = run_streaming(
+            &client,
+            &tools,
+            &defs,
+            "Look up the gap, then tell me it.",
+        )
+        .await
+        .unwrap();
         println!("{reply:#?}\n{pieces:?}");
         assert_eq!(reply.stop, StopReason::EndTurn);
         assert!(calls.load(Ordering::Relaxed) > 0);
@@ -1847,12 +1310,7 @@ mod tests {
         .await;
         let calls = Arc::new(AtomicUsize::new(0));
         let mut tools = Tools::default();
-        tools.insert(
-            "lookup",
-            None,
-            json!({"type": "object"}),
-            Lookup(calls.clone()),
-        );
+        tools.insert("lookup", Lookup(calls.clone()));
         let tool_defs = vec![ToolDef {
             name: "lookup".into(),
             description: "Lookup".into(),

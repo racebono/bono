@@ -85,6 +85,7 @@ impl LanguageDetector {
 /// What the model is told at the end of a question and after its tool results: the voice
 /// speaks the answer in the language with `code`, whatever the
 /// pilot, telemetry, the skill's examples or earlier answers are in.
+#[cfg(test)]
 pub fn reply_note(code: ArrayStr<2>) -> String {
     let language = name(code).unwrap_or_else(|| code.to_string());
     format!("[Reply in {language}.]")

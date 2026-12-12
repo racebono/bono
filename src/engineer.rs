@@ -8,7 +8,7 @@ use crate::{
     config::{ArrayStr, Config, EngineerStyle, ModelConfig, ModelProvider},
     language::{self, LanguageDetector},
     provider::{
-        self, Reply, Steer, StopReason, Tools,
+        Reply, Steer, StopReason, Tools,
         bono_cloud::{GameSession, HeldLease, Lease},
     },
     sim::{
@@ -45,7 +45,7 @@ use answer::{
     client::{
         AnswerClient, AnswerEvent, AnswerMode, AnswerRequest, Answers, ReplyLanguage, Route,
     },
-    prompt::{AnswerTools, build_prompts, build_tools, score_custom_plan_tool_def},
+    prompt::{AnswerTools, build_prompts, build_tools},
     transcript::{ANSWER_EXCHANGES, SpokenTranscript},
 };
 use commentary::{
@@ -3650,19 +3650,9 @@ impl SessionState {
 /// in a game the engineer can change it in.
 fn byok_tools(schedule_tool: &ScheduleTool, pit_tool: Option<&PitTool>) -> Tools {
     let mut tools = Tools::default();
-    tools.insert(
-        ScheduleTool::NAME,
-        Some(ScheduleTool::description()),
-        ScheduleTool::simple_input_schema(),
-        SimpleScheduleTool(schedule_tool.clone()),
-    );
+    tools.insert(ScheduleTool::NAME, SimpleScheduleTool(schedule_tool.clone()));
     if let Some(pit_tool) = pit_tool {
-        tools.insert(
-            PitTool::NAME,
-            Some(PitTool::description()),
-            PitTool::input_schema(),
-            pit_tool.clone(),
-        );
+        tools.insert(PitTool::NAME, pit_tool.clone());
     }
     tools
 }
@@ -3672,13 +3662,7 @@ fn byok_tools(schedule_tool: &ScheduleTool, pit_tool: Option<&PitTool>) -> Tools
 fn answer_tools(tool: &EngineerTool, has_pit: bool, tools: &mut Tools) -> AnswerTools {
     let has_strategy_engine = tool.has_strategy_engine();
     if has_strategy_engine {
-        let def = score_custom_plan_tool_def();
-        tools.insert(
-            ScorePlanTool::NAME,
-            Some(def.description),
-            def.input_schema,
-            ScorePlanTool::new(tool.clone()),
-        );
+        tools.insert(ScorePlanTool::NAME, ScorePlanTool::new(tool.clone()));
     }
     build_tools(has_pit, has_strategy_engine)
 }
@@ -3691,25 +3675,10 @@ fn session_tools(
     pit_tool: Option<&PitTool>,
 ) -> Tools {
     let mut tools = Tools::default();
-    tools.insert(
-        EngineerTool::NAME,
-        Some(EngineerTool::description()),
-        EngineerTool::input_schema(),
-        tool.clone(),
-    );
-    tools.insert(
-        ScheduleTool::NAME,
-        Some(ScheduleTool::description()),
-        ScheduleTool::input_schema(),
-        schedule_tool.clone(),
-    );
+    tools.insert(EngineerTool::NAME, tool.clone());
+    tools.insert(ScheduleTool::NAME, schedule_tool.clone());
     if let Some(pit_tool) = pit_tool {
-        tools.insert(
-            PitTool::NAME,
-            Some(PitTool::description()),
-            PitTool::input_schema(),
-            pit_tool.clone(),
-        );
+        tools.insert(PitTool::NAME, pit_tool.clone());
     }
     tools
 }
@@ -3764,7 +3733,7 @@ async fn game_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sqlite::Database;
+    use crate::{provider, sqlite::Database};
     use bono_sim::{
         recorder::{DATABASE, Recorder},
         sys::bono_session_info,
@@ -5142,8 +5111,8 @@ mod tests {
         let tool = engineer.tool_for(&rt, "lmu", &pool, None);
         let schedule_tool = ScheduleTool::new(tool.clone());
         let names = |pit: Option<&PitTool>| {
-            (session_tools(&tool, &schedule_tool, pit).definitions())
-                .map(|definition| definition.name)
+            session_tools(&tool, &schedule_tool, pit)
+                .names()
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(None), [EngineerTool::NAME, ScheduleTool::NAME]);
@@ -5177,7 +5146,7 @@ mod tests {
             };
             assert!(!offers(&answer.easy), "{sim}");
             assert_eq!(offers(&answer.hard), offered, "{sim}");
-            let runs = tools.definitions().any(|d| d.name == ScorePlanTool::NAME);
+            let runs = tools.names().any(|name| name == ScorePlanTool::NAME);
             assert_eq!(runs, offered, "{sim}");
             if offered {
                 // Before a race search, it says so rather than failing
@@ -5642,12 +5611,7 @@ mod tests {
             let tool = engineer.tool.clone().unwrap();
             let schedule_tool = ScheduleTool::new(tool.clone());
             let mut tools = Tools::default();
-            tools.insert(
-                ScheduleTool::NAME,
-                Some(ScheduleTool::description()),
-                ScheduleTool::input_schema(),
-                schedule_tool.clone(),
-            );
+            tools.insert(ScheduleTool::NAME, schedule_tool.clone());
             let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
                 ANSWER_EXCHANGES,
             )));
@@ -9909,7 +9873,7 @@ mod tests {
             .unwrap();
         {
             let state = byok_engineer.session.as_ref().unwrap().state.lock().await;
-            let names: Vec<_> = state.tools.definitions().map(|d| d.name).collect();
+            let names: Vec<_> = state.tools.names().collect();
             assert_eq!(names, [ScheduleTool::NAME, PitTool::NAME]);
 
             // SimpleScheduleTool rejects condition and replace
@@ -9958,7 +9922,7 @@ mod tests {
             .unwrap();
         {
             let state = cloud_engineer.session.as_ref().unwrap().state.lock().await;
-            let names: Vec<_> = state.tools.definitions().map(|d| d.name).collect();
+            let names: Vec<_> = state.tools.names().collect();
             assert_eq!(
                 names,
                 [

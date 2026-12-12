@@ -823,7 +823,7 @@ mod tests {
             (ScheduleTool::NAME, schedule),
             (PitTool::NAME, pit),
         ] {
-            tools.insert(name, None, json!({"type": "object"}), handler.clone());
+            tools.insert(name, handler.clone());
         }
         tools
     }
@@ -870,12 +870,7 @@ mod tests {
     async fn score_custom_plan_runs_only_on_hard_when_offered() {
         let scorer = Recorder::default();
         let mut tools = Tools::default();
-        tools.insert(
-            "score_custom_plan",
-            None,
-            json!({"type": "object"}),
-            scorer.clone(),
-        );
+        tools.insert("score_custom_plan", scorer.clone());
         let call = ToolCall {
             id: "call_1".into(),
             name: "score_custom_plan".into(),
@@ -1510,7 +1505,7 @@ mod tests {
                 lease: lease.clone(),
                 hangs: false,
             };
-            tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+            tools.insert(EngineerTool::NAME, change);
 
             let reply = client
                 .send_streaming(request(), &tools, None, &mut |event| {
@@ -1553,7 +1548,7 @@ mod tests {
                 lease,
                 hangs: dropped,
             };
-            tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+            tools.insert(EngineerTool::NAME, change);
 
             let turn = run(&client, &tools, None);
             match tokio::time::timeout(Duration::from_millis(500), turn).await {
@@ -1580,7 +1575,7 @@ mod tests {
             lease,
             hangs: false,
         };
-        tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+        tools.insert(EngineerTool::NAME, change);
 
         let (reply, _) = run(&client, &tools, None).await;
         assert_eq!(reply.unwrap().text, "Fronts are fine.");
