@@ -23,8 +23,9 @@ use crate::engineer::{
         CORNER_NAMES, Compound, CornerTyre, FuelTarget, LeadDelta, Move, PitServiceChoice,
         RivalPit, TyreInventory, WakeEvent,
         calibration::{
-            CalibrationSnapshot, CarNow, FitContext, LapRow, LiveDamageInput, NEW_TYRE_LIFE_PCT,
-            PaceSource, PitStopRecord, SessionId, TRAFFIC_CLOSE_S, UNKNOWN_TANK_L, fitted_life,
+            CalibrationSnapshot, CarAhead, CarNow, FitContext, LapRow, LiveDamageInput,
+            NEW_TYRE_LIFE_PCT, PaceSource, PitStopRecord, SessionId, TRAFFIC_CLOSE_S,
+            UNKNOWN_TANK_L, fitted_life,
         },
         priors::ShippedPriors,
         search::{
@@ -608,13 +609,54 @@ impl Now {
     }
 }
 
+/// Maximum start-of-lap S/F gap (s) to consider a same-class car directly ahead (matches
+/// `strategy::offline::car_ahead`)
+const CLASS_CAR_AHEAD_MAX_GAP_S: f64 = 3.0;
+
 /// The laps noted since the last send, as the pool takes them: complete laps of the cars in
-/// `cars_now`. The notes stay until the sender clears them
+/// `cars_now`. When a car completes `lap` in a race, any same-class car that started `lap` behind
+/// it and already finished `lap` is re-emitted too so its `class_car_ahead.passed` updates once
+/// the passed car crosses the line. The notes stay until the sender clears them
 fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
-    let keys = conn
+    let initial = conn
         .prepare_cached("SELECT vehicle_id, lap FROM temp.strategy_laps")?
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut keys: BTreeSet<(i64, i64)> = initial.iter().copied().collect();
+    if now.session_type == "race" {
+        for &(ahead, lap) in &initial {
+            if lap < 2 {
+                continue;
+            }
+            let Some(ahead_class) = now.car(ahead).and_then(|c| c.text("vehicle_class")) else {
+                continue;
+            };
+            let Some(crossed) = lap_end_s(conn, ahead, lap - 1)? else {
+                continue;
+            };
+            for r in rows(
+                conn,
+                "SELECT p.vehicle_id FROM lap_stats p JOIN lap_stats c \
+                 ON c.vehicle_id = p.vehicle_id AND c.lap = ?2 \
+                 WHERE p.lap = ?1 AND p.complete = 1 AND c.complete = 1 \
+                 AND p.vehicle_id <> ?3 AND p.start_s IS NOT NULL AND p.time_s IS NOT NULL \
+                 AND (p.start_s + p.time_s) BETWEEN ?4 AND ?5",
+                params![
+                    lap - 1,
+                    lap,
+                    ahead,
+                    crossed,
+                    crossed + CLASS_CAR_AHEAD_MAX_GAP_S
+                ],
+            )? {
+                if let Some(follower) = r.i("vehicle_id")
+                    && now.car(follower).and_then(|c| c.text("vehicle_class")) == Some(ahead_class)
+                {
+                    keys.insert((follower, lap));
+                }
+            }
+        }
+    }
     let mut laps = Vec::new();
     for (vehicle, lap) in keys {
         if let Some(row) = lap_row(conn, now, vehicle, lap)? {
@@ -622,6 +664,77 @@ fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
         }
     }
     Ok(laps)
+}
+
+/// Session time when `(vehicle, lap)` completed (`start_s + time_s`), if complete.
+fn lap_end_s(conn: &Connection, vehicle: i64, lap: i64) -> rusqlite::Result<Option<f64>> {
+    let Some(r) = row(
+        conn,
+        "SELECT start_s, time_s FROM lap_stats WHERE vehicle_id = ? AND lap = ? AND complete = 1",
+        params![vehicle, lap],
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(r.f("start_s")
+        .zip(r.f("time_s"))
+        .map(|(s, t)| s + t)
+        .filter(|t| t.is_finite()))
+}
+
+/// Same-lap, same-class car directly ahead at the start of `(vehicle, lap)` within
+/// [`CLASS_CAR_AHEAD_MAX_GAP_S`], and whether `vehicle` beat it to the line at the end of `lap`
+/// (matching `strategy::offline::car_ahead`). Restricted to same-lap same-class battles because
+/// `fit_passing` indexes clear lap times by `(ahead.vehicle_id, fact.row.lap)`.
+fn live_class_car_ahead(
+    conn: &Connection,
+    now: &Now,
+    vehicle: i64,
+    lap: i64,
+    class: Option<&str>,
+    ended: Option<f64>,
+) -> rusqlite::Result<Option<CarAhead>> {
+    if now.session_type != "race" || lap < 2 {
+        return Ok(None);
+    }
+    let (Some(class), Some(ended)) = (class, ended.filter(|t| t.is_finite())) else {
+        return Ok(None);
+    };
+    let Some(began) = lap_end_s(conn, vehicle, lap - 1)? else {
+        return Ok(None);
+    };
+    let mut best: Option<(i64, f64)> = None;
+    for r in rows(
+        conn,
+        "SELECT vehicle_id, start_s + time_s AS end_s FROM lap_stats \
+         WHERE lap = ?1 AND complete = 1 AND vehicle_id <> ?2 \
+         AND start_s IS NOT NULL AND time_s IS NOT NULL \
+         AND (start_s + time_s) <= ?3 AND (start_s + time_s) >= ?4",
+        params![lap - 1, vehicle, began, began - CLASS_CAR_AHEAD_MAX_GAP_S],
+    )? {
+        let (Some(other), Some(crossed)) = (r.i("vehicle_id"), r.f("end_s")) else {
+            continue;
+        };
+        if now.car(other).and_then(|c| c.text("vehicle_class")) != Some(class) {
+            continue;
+        }
+        if best.is_none_or(|(_, t)| crossed > t) {
+            best = Some((other, crossed));
+        }
+    }
+    let Some((ahead, crossed)) = best else {
+        return Ok(None);
+    };
+    let gap_s = began - crossed;
+    if !(gap_s.is_finite() && gap_s <= CLASS_CAR_AHEAD_MAX_GAP_S) {
+        return Ok(None);
+    }
+    let passed = lap_end_s(conn, ahead, lap)?.is_some_and(|t| ended < t);
+    Ok(Some(CarAhead {
+        vehicle_id: ahead,
+        gap_s,
+        passed,
+    }))
 }
 
 /// Car `vehicle`'s lap `lap` as the pool takes it, if it's complete and the car is in `cars_now`
@@ -684,13 +797,16 @@ fn lap_row(
     };
     // Whether we left the circuit, had a flat or were held up, from our own rows over the lap. The
     // rows come evenly, so a share of them is a share of the lap's time. LMU's gaps ahead are
-    // negative, and 0 is no car
+    // negative, and 0 is no car. Pit-lane samples are excluded from `close_share` so pit queuing
+    // never inflates `held_up`.
     let incidents = match is_player {
         true => row(
             conn,
-            "SELECT MAX(flat) AS flat, AVG(off >= 2) AS off_share, AVG(close) AS close_share FROM \
+            "SELECT MAX(flat) AS flat, AVG(off >= 2) AS off_share, \
+             AVG(CASE WHEN pit = 0 THEN close END) AS close_share FROM \
              (SELECT MAX(w.tire_flat OR w.wheel_detached) AS flat, \
               SUM(w.surface_type IN (2, 3, 4)) AS off, \
+              COALESCE(t.in_pit_lane, 0) <> 0 AS pit, \
               COALESCE(ABS(NULLIF(t.gap_to_car_ahead, 0)) < ?4, 0) AS close \
               FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
               WHERE t.vehicle_id = ?1 AND t.id BETWEEN ?2 AND ?3 GROUP BY t.id)",
@@ -698,6 +814,15 @@ fn lap_row(
         )?,
         false => None,
     };
+    let close_ahead_share = l
+        .f("close_ahead_share")
+        .or_else(|| incidents.as_ref().and_then(|i| i.f("close_share")));
+    let slower_passed = l.i("slower_cars_lapped").unwrap_or(0).max(0) as u32;
+    let faster_passed_by = l.i("faster_cars_passed_by").unwrap_or(0).max(0) as u32;
+    let lapped_by_faster_class = l.i("faster_cars_passed_by").map(|n| n > 0);
+    let same_class_close = l.b("same_class_close");
+    let class_car_ahead =
+        live_class_car_ahead(conn, now, vehicle, lap, car.text("vehicle_class"), end)?;
     let off_track = (incidents.as_ref())
         .and_then(|i| i.f("off_share"))
         .zip(l.f("time_s"))
@@ -738,9 +863,11 @@ fn lap_row(
         contact: l.b("contact"),
         off_track,
         flat: incidents.as_ref().is_some_and(|i| i.b("flat")),
-        held_up: (incidents.as_ref())
-            .and_then(|i| i.f("close_share"))
-            .is_some_and(|share| share >= 0.5),
+        held_up: close_ahead_share.is_some_and(|share| share >= 0.5),
+        close_ahead_share,
+        same_class_close,
+        slower_passed,
+        faster_passed_by,
         front_compound: compound("front_compound"),
         rear_compound: compound("rear_compound"),
         wetness_avg_pct,
@@ -756,9 +883,8 @@ fn lap_row(
         tyre_wear_multiplier: now.tyre_multiplier,
         game_build: now.game_build,
         heavy_damage,
-        // Neither is in the derived tables: both need each lap's track order
-        lapped_by_faster_class: None,
-        class_car_ahead: None,
+        lapped_by_faster_class,
+        class_car_ahead,
         wear_pct,
         wheel_life_start_pct,
         wheel_life_end_pct,
@@ -1388,9 +1514,14 @@ fn strategy_row(
 fn write_calibration(conn: &Connection, cal: &CalibrationSnapshot) -> rusqlite::Result<()> {
     let unit = if cal.uses_energy { "% energy" } else { " L" };
     let costs = &cal.pit_costs;
+    let lane_source = match costs.lane_loss_same_class_stops {
+        0 => "prior".to_owned(),
+        1 => "1 class stop observed".to_owned(),
+        n => format!("{n} class stops observed"),
+    };
     let mut summary = format!(
-        "use {:.2}{unit} a lap (±{:.2}); lap noise ±{:.2} s; pit lane loss {:.1} s (±{:.1}), \
-         four tyres {:.1} s",
+        "use {:.2}{unit} a lap (±{:.2}); lap noise ±{:.2} s; pit lane loss {:.1} s (±{:.1}, \
+         {lane_source}), four tyres {:.1} s",
         cal.use_per_lap.mean,
         cal.use_per_lap.sd,
         cal.lap_noise_sd_s,
@@ -2667,6 +2798,7 @@ mod tests {
             pit_costs: PitCosts {
                 lane_loss_s: 25.0,
                 lane_loss_sd_s: 2.0,
+                lane_loss_same_class_stops: 2,
                 refuel_rate_l_per_s: 2.0,
                 refuel_rate_sd_l_per_s: 0.1,
                 energy_rate_pct_per_s: 2.0,
@@ -2713,5 +2845,102 @@ mod tests {
             ),
             "{summary}"
         );
+        assert!(
+            calibration.contains("pit lane loss 25.0 s (±2.0, 2 class stops observed)"),
+            "{calibration}"
+        );
+    }
+
+    #[test]
+    fn pit_lane_queuing_does_not_inflate_held_up_and_rivals_read_lap_stats_traffic() {
+        let conn = tables();
+        // Player lap 2: 80 rows in pit lane at -0.2 s gap, 20 rows on track clear (-10 s)
+        conn.execute_batch(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, \
+                 complete, green, pit) VALUES (1, 2, 1, 100, 100, 100, 1, 0, 1);
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, \
+                 complete, green, close_ahead_share, slower_cars_lapped, faster_cars_passed_by, \
+                 same_class_close) VALUES (2, 2, 1, 100, 100, 100, 1, 1, 0.65, 2, 1, 1);",
+        )
+        .unwrap();
+        for id in 1..=100 {
+            let (in_pit, gap) = if id <= 80 { (1, -0.2) } else { (0, -10.0) };
+            conn.execute(
+                "INSERT INTO telemetry (id, vehicle_id, in_pit_lane, gap_to_car_ahead) \
+                 VALUES (?, 1, ?, ?)",
+                params![id, in_pit, gap],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO telemetry_wheel VALUES (?, 0, 0, 0, 0)",
+                [id],
+            )
+            .unwrap();
+        }
+        let now = read_now(&conn);
+        let ours = lap_row(&conn, &now, 1, 2).unwrap().unwrap();
+        assert!(!ours.held_up, "pit lane queuing must not set held_up");
+        assert_eq!(ours.close_ahead_share, Some(0.0));
+
+        // Rival reads non-pit `close_ahead_share` and multiclass traffic columns directly
+        let rival = lap_row(&conn, &now, 2, 2).unwrap().unwrap();
+        assert!(rival.held_up);
+        assert_eq!(rival.close_ahead_share, Some(0.65));
+        assert_eq!(rival.slower_passed, 2);
+        assert_eq!(rival.faster_passed_by, 1);
+        assert_eq!(rival.lapped_by_faster_class, Some(true));
+        assert!(rival.same_class_close);
+    }
+
+    #[test]
+    fn live_class_car_ahead_tracks_same_lap_same_class_battles_and_updates_on_pass() {
+        let conn = tables();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, vehicle, \
+                 vehicle_class, lap, laps_completed, lap_distance_m, lap_elapsed_s, last_lap_s, \
+                 energy_left_pct, front_compound, finish_status, pit_state, telemetry_id) VALUES \
+                 (3, 0, 3, 'GT3 Car', 'GT3', 4, 3, 200, 20, 110, 80, 'Medium', 'none', 'none', 1000), \
+                 (4, 0, 4, 'Lapped Hyper', 'Hypercar', 3, 2, 260, 26, 100, 70, 'Medium', 'none', 'none', 1000);
+             -- Lap 1 S/F crossings: car 2 (Hypercar) at 199.4, car 1 (Hypercar) at 200.0;
+             -- car 3 (GT3) at 199.8 (closer, different class -> ignored);
+             -- car 4 (Hypercar, 1 lap down: lap 1 ended at 299.6 -> not on lap 2 with car 1)
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green) VALUES \
+                 (1, 1, 1, 10, 100.0, 100.0, 1, 1), \
+                 (2, 1, 1, 10, 99.4, 100.0, 1, 1), \
+                 (3, 1, 1, 10, 99.8, 100.0, 1, 1), \
+                 (4, 1, 1, 10, 199.6, 100.0, 1, 1);
+             -- Lap 2: car 1 overtakes car 2 and crosses first at 299.0; car 2 finishes later at 299.8
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green) VALUES \
+                 (1, 2, 11, 20, 200.0, 99.0, 1, 1);",
+        )
+        .unwrap();
+        let _feed = Feed::new(&conn).unwrap();
+        let now = read_now(&conn);
+        // Before car 2 finishes lap 2: car 1 sees car 2 (not GT3 car 3, not lapped car 4)
+        let row_before = lap_row(&conn, &now, 1, 2).unwrap().unwrap();
+        let ahead = row_before.class_car_ahead.expect("same-class rival ahead");
+        assert_eq!(ahead.vehicle_id, 2);
+        assert!((ahead.gap_s - 0.6).abs() < 1e-9);
+        assert!(!ahead.passed);
+
+        // Once car 2 finishes lap 2 after car 1, `noted_laps` re-emits car 1's lap 2 with passed=true
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green) \
+             VALUES (2, 2, 11, 20, 199.4, 100.4, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let emitted = noted_laps(&conn, &now).unwrap();
+        let ours = emitted
+            .iter()
+            .find(|r| r.vehicle_id == 1 && r.lap == 2)
+            .expect("follower re-emitted once passed rival finished");
+        let after = ours
+            .class_car_ahead
+            .as_ref()
+            .expect("same-class rival ahead after pass");
+        assert_eq!(after.vehicle_id, 2);
+        assert!((after.gap_s - 0.6).abs() < 1e-9, "{after:?}");
+        assert!(after.passed);
     }
 }

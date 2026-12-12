@@ -46,6 +46,16 @@ pub struct LastLap {
     /// Percent of virtual energy it used, none when the car's isn't a fraction (see
     /// `derived::Lap::energy_used_pct`)
     pub energy_used_pct: Option<f64>,
+    /// Closest non-pit on-track gap ahead on the lap (s)
+    pub min_gap_ahead_s: Option<f64>,
+    /// Share of non-pit samples within 1 s of a car ahead (0–1)
+    pub close_ahead_share: Option<f64>,
+    /// Slower-class cars overtaken on track on the lap
+    pub slower_cars_lapped: i64,
+    /// Faster-class cars that lapped this car on the lap
+    pub faster_cars_passed_by: i64,
+    /// Whether this car closely followed a same-class car on the lap
+    pub same_class_close: bool,
 }
 
 /// How far a leading car is ahead of the player in the race, as `cars_now` has it

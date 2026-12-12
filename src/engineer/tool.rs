@@ -2735,6 +2735,8 @@ struct Trace {
     /// The telemetry row of each point
     id: Vec<i64>,
     pit: Vec<bool>,
+    car_gap_ahead: Vec<Option<f64>>,
+    car_ahead_id: Vec<Option<i64>>,
     has_pedals: bool,
     ok: bool,
     /// How many points are at the start of the lists before the one added for the lap's end
@@ -2797,6 +2799,8 @@ impl Trace {
             gear: vec![None],
             id: vec![rows.first().map_or(0, |s| s.id)],
             pit: vec![rows.first().is_some_and(|s| s.in_pit)],
+            car_gap_ahead: vec![None],
+            car_ahead_id: vec![None],
             has_pedals: false,
             ok: false,
             points: 1,
@@ -2824,6 +2828,8 @@ impl Trace {
             trace.gear.push(s.gear);
             trace.id.push(s.id);
             trace.pit.push(s.in_pit);
+            trace.car_gap_ahead.push(s.car_gap_ahead);
+            trace.car_ahead_id.push(s.car_ahead_id);
         }
 
         // Whether the car was seen all the way round, not just that the lap ended
@@ -2848,6 +2854,8 @@ impl Trace {
                 trace.gear.push(None);
                 trace.id.push(*trace.id.last().unwrap());
                 trace.pit.push(*trace.pit.last().unwrap());
+                trace.car_gap_ahead.push(None);
+                trace.car_ahead_id.push(None);
             } else {
                 *trace.t.last_mut().unwrap() = start + time;
             }
@@ -3359,6 +3367,9 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         true => "clear".into(),
         false => side.join(", "),
     };
+    let last_traffic = just_finished_lap(ctx, progress)
+        .map(|lap| last_lap_traffic(&lap))
+        .unwrap_or_default();
     if let Some(place) = parked {
         say!(
             out,
@@ -3374,7 +3385,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
         };
         say!(
             out,
-            "TRAFFIC left: {} | right: {}{} | no car positions from the sim: where other cars are isn't known",
+            "TRAFFIC left: {} | right: {}{} | no car positions from the sim: where other cars are isn't known{last_traffic}",
             alongside(p.i("cars_left")),
             alongside(p.i("cars_right")),
             on_track_gaps(ctx, sc, (true, true)).unwrap_or_default()
@@ -3382,7 +3393,7 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     } else {
         say!(
             out,
-            "TRAFFIC left: {} | right: {}{}",
+            "TRAFFIC left: {} | right: {}{}{last_traffic}",
             clear(&left),
             clear(&right),
             match others.is_empty() {
@@ -3817,6 +3828,32 @@ fn last_lap_burn(lap: &LastLap) -> String {
             "last lap (L{}) no clean burn: stop, refuel, yellow or not measured",
             lap.lap
         ),
+    }
+}
+
+/// Compact summary of traffic on the lap just finished, for `TRAFFIC`, or empty when clear.
+fn last_lap_traffic(lap: &LastLap) -> String {
+    let mut parts = Vec::new();
+    if lap.slower_cars_lapped > 0 {
+        parts.push(format!("lapped {} slower", lap.slower_cars_lapped));
+    }
+    if lap.faster_cars_passed_by > 0 {
+        parts.push(format!("passed by {} faster", lap.faster_cars_passed_by));
+    }
+    if lap.same_class_close {
+        parts.push("same-class close".into());
+    }
+    if let Some(share) = lap.close_ahead_share.filter(|s| *s >= 0.15) {
+        parts.push(format!("{:.0}% <1s", share * 100.0));
+    } else if parts.is_empty()
+        && let Some(gap) = lap.min_gap_ahead_s.filter(|g| *g < 1.5)
+    {
+        parts.push(format!("min gap {gap:.1}s"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" | last lap (L{}): {}", lap.lap, parts.join(", "))
     }
 }
 
@@ -4617,6 +4654,8 @@ mod tests {
             gear: vec![None; d.len()],
             id: vec![0; d.len()],
             pit: vec![false; d.len()],
+            car_gap_ahead: vec![None; d.len()],
+            car_ahead_id: vec![None; d.len()],
             d,
             has_pedals: true,
             ok: true,
@@ -7305,6 +7344,39 @@ SETUP "), "{out}");
         assert_eq!(part_of(0.0), "at the start");
         assert_eq!(part_of(0.75), "late");
         assert_eq!(part_of(1.0), "at the end");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_surfaces_last_lap_traffic_on_traffic_line_only_when_present() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        {
+            let mut progress = lock(&engineer.inner.shared.progress);
+            let lap = progress.as_mut().unwrap().last_lap.as_mut().unwrap();
+            lap.slower_cars_lapped = 2;
+            lap.faster_cars_passed_by = 0;
+            lap.same_class_close = false;
+            lap.close_ahead_share = Some(0.42);
+            lap.min_gap_ahead_s = Some(0.3);
+        }
+        let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            line_starting(&out, "TRAFFIC ").contains("| last lap (L3): lapped 2 slower, 42% <1s"),
+            "{out}"
+        );
+        // Clear lap omits the note
+        {
+            let mut progress = lock(&engineer.inner.shared.progress);
+            let lap = progress.as_mut().unwrap().last_lap.as_mut().unwrap();
+            lap.slower_cars_lapped = 0;
+            lap.close_ahead_share = Some(0.0);
+            lap.min_gap_ahead_s = Some(5.0);
+        }
+        let clear = run(&engineer, serde_json::json!({"command": "quick"})).await;
+        assert!(
+            !line_starting(&clear, "TRAFFIC ").contains("last lap"),
+            "{clear}"
+        );
     }
 }
 

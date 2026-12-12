@@ -3029,7 +3029,14 @@ fn mixed_tyres_on_v2_5() {
             tyres: &tyres,
             wetness: (wetness / 100.0).clamp(0.0, 1.0),
             load,
-            lapped: row.lapped_by_faster_class == Some(true),
+            faster_passed_by: if row.faster_passed_by > 0 {
+                f64::from(row.faster_passed_by)
+            } else if row.lapped_by_faster_class == Some(true) {
+                1.0
+            } else {
+                0.0
+            },
+            slower_passed: f64::from(row.slower_passed),
             track_c,
         };
         let model = cal.set_lap_time_s(MEAN_DRAW, us, &set);

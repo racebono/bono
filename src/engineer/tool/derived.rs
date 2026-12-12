@@ -90,6 +90,22 @@ const LINE_APPROACH_SECONDS: f64 = 1.0;
 /// Allow clock rounding and a delayed first telemetry frame when deciding whether the start
 /// was observed. A recording joined later must retain its partial corner evidence.
 const START_OBSERVED_SECONDS: f64 = 0.1;
+/// Gap ahead (s) below which a corner sample counts toward `corner_passes.traffic_share`
+const CORNER_TRAFFIC_S: f64 = 1.5;
+/// Gap ahead (s) below which `corner_passes.traffic_class` is looked up (via `car_ahead_id` or,
+/// on LMU, one read-only scan of other cars' `Trail`s)
+const TRAFFIC_CLASS_GAP_S: f64 = 2.0;
+/// Maximum allowed discrepancy (s) between LMU's `gap_to_car_ahead` and a moving `Trail`'s gap
+/// ahead when matching a car's class (prevents matching a car far ahead when dodging a spun car)
+const LMU_TRAIL_MATCH_TOL_S: f64 = 1.0;
+/// Distance (m) within which two cars side-by-side can match when `gap_to_car_ahead` is nearly 0
+const SIDE_BY_SIDE_M: f64 = 12.0;
+/// Maximum gap (s) searched backward on a car's `Trail` for the RaceRoom `gap_to_car_ahead` fallback
+const TRAIL_FALLBACK_MAX_GAP_S: f64 = 15.0;
+/// Share of a lap's non-pit corner samples behind a same-class car (< 1 s) that sets `same_class_close`
+const SAME_CLASS_CLOSE_SHARE: f64 = 0.20;
+/// Minimum relative median pace difference (1.5%) between two named classes to treat one as faster
+const CLASS_PACE_RATIO: f64 = 0.985;
 
 pub(super) const TABLES: &str = "
 CREATE TABLE lap_stats (
@@ -101,6 +117,8 @@ CREATE TABLE lap_stats (
     fuel_start_l REAL, fuel_end_l REAL, fuel_used_l REAL,
     energy_start_pct REAL, energy_end_pct REAL, energy_used_pct REAL,
     gap_ahead_end_s REAL, gap_behind_end_s REAL,
+    min_gap_ahead_s REAL, close_ahead_share REAL,
+    slower_cars_lapped INTEGER, faster_cars_passed_by INTEGER, same_class_close INTEGER,
     wetness_avg_pct REAL, rain_avg_pct REAL, front_compound TEXT, rear_compound TEXT,
     PRIMARY KEY (vehicle_id, lap)
 ) WITHOUT ROWID;
@@ -126,6 +144,7 @@ CREATE TABLE corner_passes (
     throttle_on_m_after_apex REAL, gear_at_min INTEGER,
     braking_source TEXT, sample_count INTEGER, low_precision INTEGER,
     lap_invalid INTEGER, in_pit INTEGER, contact INTEGER,
+    min_gap_ahead_s REAL, traffic_share REAL, traffic_class TEXT,
     PRIMARY KEY (vehicle_id, lap, turn_index)
 ) WITHOUT ROWID;
 CREATE TABLE corner_pass_wheels (
@@ -1439,7 +1458,8 @@ fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastL
     let lap = row(
         conn,
         "SELECT l.vehicle_id, l.lap, COALESCE(l.official_time_s, l.time_s) AS time_s, l.invalid, \
-         l.green, l.fuel_used_l, l.energy_used_pct \
+         l.green, l.fuel_used_l, l.energy_used_pct, l.min_gap_ahead_s, l.close_ahead_share, \
+         l.slower_cars_lapped, l.faster_cars_passed_by, l.same_class_close \
          FROM lap_stats l JOIN cars_now c ON c.vehicle_id = l.vehicle_id AND c.is_player = 1 \
          WHERE l.complete = 1 ORDER BY l.lap DESC LIMIT 1",
         [],
@@ -1454,6 +1474,11 @@ fn last_lap(conn: &Connection, stream: &Stream) -> rusqlite::Result<Option<LastL
             green: r.b("green"),
             fuel_used_l: r.f("fuel_used_l"),
             energy_used_pct: r.f("energy_used_pct"),
+            min_gap_ahead_s: r.f("min_gap_ahead_s"),
+            close_ahead_share: r.f("close_ahead_share"),
+            slower_cars_lapped: r.i("slower_cars_lapped").unwrap_or(0),
+            faster_cars_passed_by: r.i("faster_cars_passed_by").unwrap_or(0),
+            same_class_close: r.b("same_class_close"),
         })
     }))
 }
@@ -1799,7 +1824,7 @@ fn run_query(
 // --------------------------------------------------------------------------- following the recording
 
 /// One telemetry row, as far as laps and corners go.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Sample {
     pub id: i64,
     pub vehicle: i64,
@@ -1818,19 +1843,31 @@ pub(super) struct Sample {
     pub energy: Option<f64>,
     pub gap_ahead: Option<f64>,
     pub gap_behind: Option<f64>,
+    /// Whether `gap_to_car_ahead` was non-NULL (even 0.0, which LMU sends when no car is ahead)
+    pub has_car_gap: bool,
+    /// `ABS(NULLIF(gap_to_car_ahead, 0))` (s): positive gap to the car ahead on track
+    pub car_gap_ahead: Option<f64>,
+    /// `ABS(NULLIF(gap_to_car_behind, 0))` (s): positive gap to the car behind on track
+    pub car_gap_behind: Option<f64>,
+    pub car_ahead_id: Option<i64>,
+    pub car_behind_id: Option<i64>,
 }
 
 pub(super) const SAMPLE_COLUMNS: &str = "id, vehicle_id, is_player, session_time, lap, \
      lap_start_time, lap_distance, in_pit_lane, lap_invalidated, speed, brake, throttle, gear, \
-     fuel, virtual_energy, gap_to_place_ahead, gap_to_place_behind";
+     fuel, virtual_energy, gap_to_place_ahead, gap_to_place_behind, \
+     gap_to_car_ahead, gap_to_car_behind, car_ahead_id, car_behind_id";
 
 pub(super) fn sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
     let on = |value: Option<f64>| value.is_some_and(|value| value != 0.0);
     // A gap of exactly 0 is to no car (the leader's ahead, say), as the spotter takes it
-    let gap = |value: Option<f64>| value.filter(|value| *value != 0.0);
+    let gap = |value: Option<f64>| value.filter(|value| value.is_finite() && *value != 0.0);
+    let vehicle = row.get::<_, Option<i64>>(1)?.unwrap_or(-1);
+    let raw_car_ahead: Option<f64> = row.get(17)?;
+    let raw_car_behind: Option<f64> = row.get(18)?;
     Ok(Sample {
         id: row.get(0)?,
-        vehicle: row.get::<_, Option<i64>>(1)?.unwrap_or(-1),
+        vehicle,
         is_player: on(row.get(2)?),
         session_time: row.get(3)?,
         lap: row.get(4)?,
@@ -1846,6 +1883,11 @@ pub(super) fn sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
         energy: row.get(14)?,
         gap_ahead: gap(row.get(15)?),
         gap_behind: gap(row.get(16)?),
+        has_car_gap: raw_car_ahead.is_some_and(f64::is_finite),
+        car_gap_ahead: gap(raw_car_ahead).map(f64::abs),
+        car_gap_behind: gap(raw_car_behind).map(f64::abs),
+        car_ahead_id: row.get::<_, Option<i64>>(19)?.filter(|id| *id != vehicle),
+        car_behind_id: row.get::<_, Option<i64>>(20)?.filter(|id| *id != vehicle),
     })
 }
 
@@ -1876,6 +1918,14 @@ pub(super) struct Lap {
     pub energy_used: Option<f64>,
     pub gap_ahead_end: Option<f64>,
     pub gap_behind_end: Option<f64>,
+    pub min_gap_ahead: Option<f64>,
+    pub close_ahead_share: Option<f64>,
+    pub slower_cars_lapped: i64,
+    pub faster_cars_passed_by: i64,
+    pub same_class_close: bool,
+    /// Same-class close flag from corner/sample evidence (kept separate so S/F reconciliation
+    /// never clears it)
+    pub corner_same_class_close: bool,
     pub wear_start: [Option<f64>; 4],
     pub wear_end: [Option<f64>; 4],
 }
@@ -2183,6 +2233,19 @@ struct Rises {
     last: [Option<f64>; 2],
 }
 
+/// Traffic observed in one corner section (non-pit samples only).
+#[derive(Clone, Debug, Default)]
+struct CornerTraffic {
+    min_gap_ahead_s: Option<f64>,
+    /// Share of non-pit corner samples with gap < [`CORNER_TRAFFIC_S`]
+    traffic_share: Option<f64>,
+    /// Count of non-pit samples evaluated and those within [`TRAFFIC_CLOSE_S`] (1 s)
+    non_pit_samples: usize,
+    close_1s_samples: usize,
+    /// Class of the nearest non-pit car ahead when `min_gap_ahead_s < TRAFFIC_CLASS_GAP_S`
+    traffic_class: Option<String>,
+}
+
 /// A lap being recorded.
 struct LapBuild {
     lap: i64,
@@ -2200,6 +2263,11 @@ struct LapBuild {
     energy_end: Option<f64>,
     gap_ahead_end: Option<f64>,
     gap_behind_end: Option<f64>,
+    /// Non-pit-lane samples with a reported `gap_to_car_ahead`, and those < 1 s
+    car_gap_samples: usize,
+    close_ahead_samples: usize,
+    /// Closest non-pit-lane positive `gap_to_car_ahead` seen on the lap (s)
+    min_gap_ahead: Option<f64>,
     samples: Vec<Sample>,
     /// The observed opening crossing, once enough evidence distinguishes it from a late wrap.
     line_crossing: Option<f64>,
@@ -2227,6 +2295,8 @@ struct LapBuild {
     next_mark: f64,
     /// By corner, by wheel
     rises: Vec<[Rises; 4]>,
+    /// Per-corner traffic cached when passes are written (preserves class/gap if a rival later pits)
+    corner_traffic: Vec<Option<CornerTraffic>>,
 }
 
 impl LapBuild {
@@ -2247,6 +2317,9 @@ impl LapBuild {
             energy_end: None,
             gap_ahead_end: None,
             gap_behind_end: None,
+            car_gap_samples: 0,
+            close_ahead_samples: 0,
+            min_gap_ahead: None,
             samples: Vec::new(),
             line_crossing: None,
             top: 0.0,
@@ -2260,6 +2333,7 @@ impl LapBuild {
             marks_passed: vec![0; corners],
             next_mark: layout.map_or(f64::INFINITY, |layout| next_mark(layout, 0.0)),
             rises: vec![[Rises::default(); 4]; corners],
+            corner_traffic: vec![None; corners],
         }
     }
 
@@ -2287,6 +2361,15 @@ impl LapBuild {
         self.energy_end = sample.energy;
         self.gap_ahead_end = sample.gap_ahead;
         self.gap_behind_end = sample.gap_behind;
+        if !sample.in_pit && sample.has_car_gap {
+            self.car_gap_samples += 1;
+            if let Some(gap) = sample.car_gap_ahead {
+                self.min_gap_ahead = Some(self.min_gap_ahead.map_or(gap, |m| m.min(gap)));
+                if gap < crate::engineer::strategy::calibration::TRAFFIC_CLOSE_S {
+                    self.close_ahead_samples += 1;
+                }
+            }
+        }
         self.samples.push(*sample);
         if let Some(d) = sample.lap_distance {
             self.furthest = Some(self.furthest.map_or(d, |furthest| furthest.max(d)));
@@ -2336,6 +2419,19 @@ impl LapBuild {
                 self.top = 0.0;
                 self.rises.fill([Rises::default(); 4]);
                 self.marks_passed.fill(0);
+                self.corner_traffic.fill(None);
+                self.car_gap_samples = 0;
+                self.close_ahead_samples = 0;
+                self.min_gap_ahead = None;
+                if !sample.in_pit && sample.has_car_gap {
+                    self.car_gap_samples = 1;
+                    if let Some(gap) = sample.car_gap_ahead {
+                        self.min_gap_ahead = Some(gap);
+                        if gap < crate::engineer::strategy::calibration::TRAFFIC_CLOSE_S {
+                            self.close_ahead_samples = 1;
+                        }
+                    }
+                }
                 self.next_mark = 0.0;
             }
             if believable(self.top, d, length) {
@@ -2615,6 +2711,13 @@ impl LapBuild {
             energy_used,
             gap_ahead_end: self.gap_ahead_end,
             gap_behind_end: self.gap_behind_end,
+            min_gap_ahead: self.min_gap_ahead,
+            close_ahead_share: (self.car_gap_samples > 0)
+                .then(|| self.close_ahead_samples as f64 / self.car_gap_samples as f64),
+            slower_cars_lapped: 0,
+            faster_cars_passed_by: 0,
+            same_class_close: false,
+            corner_same_class_close: false,
             wear_start: wear(self.first_id, true)?,
             wear_end: wear(self.last_id, false)?,
         })
@@ -2639,11 +2742,19 @@ struct Car {
     trail: Trail,
 }
 
-/// Where a car has been lately: (session time, lap distance), oldest first, at most a row every
-/// `TRAIL_STEP` and going back `TRAIL_SPAN`; and whether a row since it was last cleared came
-/// without a speed (with one on every row, it was seen moving on every row).
+/// One point on a car's trail: session time, lap distance, and whether it was in the pit lane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrailPoint {
+    t: f64,
+    d: f64,
+    in_pit: bool,
+}
+
+/// Where a car has been lately: `(t, d, in_pit)`, oldest first, at most a row every `TRAIL_STEP`
+/// and going back `TRAIL_SPAN`; and whether a row since it was last cleared came without a speed
+/// (with one on every row, it was seen moving on every row).
 #[derive(Default)]
-struct Trail(std::collections::VecDeque<(f64, f64)>, bool);
+struct Trail(std::collections::VecDeque<TrailPoint>, bool);
 
 /// Seconds between the rows a trail keeps: enough to place a car to a few metres between them
 const TRAIL_STEP: f64 = 0.1;
@@ -2685,22 +2796,26 @@ impl Trail {
         }
         match self.0.back() {
             // Back in time: another session, or the file started over
-            Some(&(last, _)) if t < last - 1.0 => {
+            Some(last) if t < last.t - 1.0 => {
                 self.0.clear();
                 self.1 = false;
             }
-            Some(&(last, _)) if t < last + TRAIL_STEP => {
+            Some(last) if t < last.t + TRAIL_STEP => {
                 self.1 |= unclocked;
                 return;
             }
             _ => {}
         }
         self.1 |= unclocked;
-        self.0.push_back((t, d));
+        self.0.push_back(TrailPoint {
+            t,
+            d,
+            in_pit: sample.in_pit,
+        });
         while self
             .0
             .front()
-            .is_some_and(|(first, _)| *first < t - TRAIL_SPAN)
+            .is_some_and(|first| first.t < t - TRAIL_SPAN)
         {
             self.0.pop_front();
         }
@@ -2712,10 +2827,133 @@ impl Trail {
     fn since_at(&self, now: f64, at: f64, spot: f64, length: f64) -> Option<f64> {
         // Rows from well after now: the trail is of another session's clock, which the stream
         // hasn't caught up to the end of yet
-        if self.0.back().is_some_and(|(t, _)| *t > now + TRAIL_HOLE) {
+        if self.0.back().is_some_and(|p| p.t > now + TRAIL_HOLE) {
             return None;
         }
-        let mut newer = (now, at);
+        self.walk_back(
+            self.0.iter().rev().skip_while(|p| p.t > now).copied(),
+            now,
+            (now, at),
+            spot,
+            length,
+            false,
+            f64::INFINITY,
+        )
+    }
+
+    /// Seconds before `now` this car passed `spot` (up to `max_gap`), requiring the car to be on
+    /// track (`in_pit == false`) at `now` and along the path back to `spot`. Works at any `now`
+    /// still inside the trail, so corner-exit and lap-finish lookups agree.
+    fn gap_ahead_at(&self, now: f64, spot: f64, length: f64, max_gap: f64) -> Option<f64> {
+        if self.0.is_empty() || !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let idx = self.0.partition_point(|p| p.t <= now);
+        let (start_t, start_d, walk_from) = if idx > 0 && idx < self.0.len() {
+            let (lo, hi) = (self.0[idx - 1], self.0[idx]);
+            let dt = hi.t - lo.t;
+            if dt > TRAIL_HOLE || lo.in_pit || hi.in_pit {
+                return None;
+            }
+            let step = (hi.d - lo.d).rem_euclid(length);
+            let d = if dt <= 0.0 {
+                lo.d
+            } else if step <= length / 2.0 {
+                if step > TRAIL_TELEPORT * dt + TRAIL_JITTER {
+                    return None;
+                }
+                (lo.d + step * (now - lo.t) / dt).rem_euclid(length)
+            } else if length - step <= TRAIL_JITTER {
+                // Small distance jitter back: hold lo.d
+                lo.d
+            } else {
+                return None;
+            };
+            (now, d, idx)
+        } else if idx == self.0.len() {
+            let lo = self.0[idx - 1];
+            let dt = now - lo.t;
+            if dt > TRAIL_HOLE || lo.in_pit {
+                return None;
+            }
+            // If `now` is slightly ahead of this car's newest sample (frame interleaving), project
+            // gently forward over up to 0.25 s using the last segment's speed
+            let d = if dt > 0.0 && dt <= 0.25 && idx >= 2 {
+                let prev = self.0[idx - 2];
+                let pdt = lo.t - prev.t;
+                let step = (lo.d - prev.d).rem_euclid(length);
+                if pdt > 0.0 && pdt <= TRAIL_HOLE && step <= length / 2.0 && !prev.in_pit {
+                    let speed = (step / pdt).clamp(0.0, TRAIL_TELEPORT);
+                    (lo.d + speed * dt).rem_euclid(length)
+                } else {
+                    lo.d
+                }
+            } else {
+                lo.d
+            };
+            let start_t = if dt <= 0.25 { now } else { lo.t };
+            let walk_from = if dt <= 0.25 { idx } else { idx - 1 };
+            (start_t, d, walk_from)
+        } else {
+            return None;
+        };
+        // Quick early-out: car must be ahead of `spot` (within half a lap)
+        let ahead_m = (start_d - spot).rem_euclid(length);
+        if ahead_m > length / 2.0 {
+            return None;
+        }
+        // Almost level at `spot` (e.g. side-by-side nose ahead): 0 s gap
+        if ahead_m < 1e-6 && (now - start_t).abs() <= max_gap {
+            return Some((now - start_t).max(0.0));
+        }
+        let gap = self.walk_back(
+            self.0.range(..walk_from).rev().copied(),
+            now,
+            (start_t, start_d),
+            spot,
+            length,
+            true,
+            max_gap,
+        )?;
+        (gap >= 0.0 && gap <= max_gap).then_some(gap)
+    }
+
+    /// Whether this car was on track (`!in_pit`) within `SIDE_BY_SIDE_M` of `spot` at `now`
+    /// (handles distance jitter when two cars are side-by-side and `gap_to_car_ahead ≈ 0`).
+    fn side_by_side_at(&self, now: f64, spot: f64, length: f64) -> Option<f64> {
+        if self.0.is_empty() || !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let idx = self.0.partition_point(|p| p.t <= now);
+        let p = match (idx.checked_sub(1).and_then(|i| self.0.get(i)), self.0.get(idx)) {
+            (Some(lo), Some(hi)) if hi.t - lo.t <= TRAIL_HOLE && !lo.in_pit && !hi.in_pit => {
+                if (now - lo.t) <= (hi.t - now) {
+                    *lo
+                } else {
+                    *hi
+                }
+            }
+            (Some(lo), _) if now - lo.t <= 0.5 && !lo.in_pit => *lo,
+            (_, Some(hi)) if hi.t - now <= 0.5 && !hi.in_pit => *hi,
+            _ => return None,
+        };
+        let delta = (p.d - spot).rem_euclid(length);
+        let dist = delta.min(length - delta);
+        (dist <= SIDE_BY_SIDE_M).then_some(dist)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_back(
+        &self,
+        older_points: impl Iterator<Item = TrailPoint>,
+        now: f64,
+        start: (f64, f64),
+        spot: f64,
+        length: f64,
+        require_non_pit: bool,
+        max_gap: f64,
+    ) -> Option<f64> {
+        let mut newer = start;
         // Seconds back and metres on (back counting against) from now. Between any two rows a
         // car drives no further than `TRAIL_TELEPORT` a second, and moving no less than `MOVING`
         // a second, however small the steps between: further is a reset or a tow, and less a
@@ -2731,16 +2969,21 @@ impl Trail {
         // stop, however its distance jittered. A row's speed says it wasn't stopped
         let mut window = std::collections::VecDeque::new();
         let mut crawl = (0.0, 0.0);
-        // A rival's rows can be newer than the player's: they say nothing of before now
-        for &older in self.0.iter().rev().skip_while(|(t, _)| *t > now) {
-            let dt = newer.0 - older.0;
+        for older in older_points {
+            if require_non_pit && older.in_pit {
+                return None;
+            }
+            let dt = newer.0 - older.t;
             if dt > TRAIL_HOLE {
                 return None;
             }
             if dt <= 0.0 {
                 continue;
             }
-            let step = (newer.1 - older.1).rem_euclid(length);
+            if max_gap.is_finite() && now - newer.0 > max_gap {
+                return None;
+            }
+            let step = (newer.1 - older.d).rem_euclid(length);
             if step > length / 2.0 {
                 // A step back: the distance jittering passes nothing, a jump back breaks the trail
                 if length - step > TRAIL_JITTER {
@@ -2774,12 +3017,12 @@ impl Trail {
                 }
             }
             if step > 0.0 && step <= length / 2.0 {
-                let into = (spot - older.1).rem_euclid(length);
+                let into = (spot - older.d).rem_euclid(length);
                 if into <= step {
-                    return Some(now - (older.0 + dt * into / step));
+                    return Some(now - (older.t + dt * into / step));
                 }
             }
-            newer = older;
+            newer = (older.t, older.d);
         }
         None
     }
@@ -3432,6 +3675,311 @@ struct Writer<'a> {
     wetness: &'a [(f64, Option<f64>)],
     rain: &'a [(f64, Option<f64>)],
     compounds: &'a HashMap<i64, Vec<Fitted>>,
+    classes: &'a HashMap<i64, String>,
+}
+
+/// Closest non-pit car ahead of `(t, d)` within `max_gap` seconds, from the cars' in-memory trails.
+fn nearest_non_pit_car(
+    cars: &BTreeMap<i64, Car>,
+    vehicle: i64,
+    t: f64,
+    d: f64,
+    length: f64,
+    max_gap: f64,
+) -> Option<(f64, i64)> {
+    cars.iter()
+        .filter(|&(&other, _)| other != vehicle)
+        .filter_map(|(&other, car)| {
+            Some((car.trail.gap_ahead_at(t, d, length, max_gap)?, other))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// Class of the closest moving non-pit car ahead of `(t, d)` matching LMU's `reported_gap`.
+/// Returns `None` when no moving non-pit trail matches (e.g. dodging a spun/stopped car).
+fn nearest_non_pit_class(
+    cars: &BTreeMap<i64, Car>,
+    classes: &HashMap<i64, String>,
+    vehicle: i64,
+    t: f64,
+    d: f64,
+    length: f64,
+    reported_gap: f64,
+) -> Option<String> {
+    let max_gap = (reported_gap + LMU_TRAIL_MATCH_TOL_S)
+        .min(TRAFFIC_CLASS_GAP_S + LMU_TRAIL_MATCH_TOL_S);
+    let best = cars
+        .iter()
+        .filter(|&(&other, _)| other != vehicle)
+        .filter_map(|(&other, car)| {
+            let g = car.trail.gap_ahead_at(t, d, length, max_gap)?;
+            ((g - reported_gap).abs() <= LMU_TRAIL_MATCH_TOL_S).then_some((g, other))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, other)| other);
+    if let Some(other) = best {
+        return classes.get(&other).cloned();
+    }
+    // Side-by-side tie-breaker: distance jitter when `gap_to_car_ahead` is near zero
+    if reported_gap < 0.25 {
+        let alongside = cars
+            .iter()
+            .filter(|&(&other, _)| other != vehicle)
+            .filter_map(|(&other, car)| {
+                Some((car.trail.side_by_side_at(t, d, length)?, other))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, other)| other);
+        if let Some(other) = alongside {
+            return classes.get(&other).cloned();
+        }
+    }
+    None
+}
+
+/// Median of finite values.
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(match values.len() % 2 == 1 {
+        true => values[mid],
+        false => 0.5 * (values[mid - 1] + values[mid]),
+    })
+}
+
+/// Median lap time (s) per named `vehicle_class`, preferring green non-pit laps and falling back
+/// to all complete non-pit laps.
+fn class_paces<'a>(
+    cars: &BTreeMap<i64, Car>,
+    classes: &'a HashMap<i64, String>,
+) -> HashMap<&'a str, f64> {
+    let mut green: HashMap<&'a str, Vec<f64>> = HashMap::new();
+    let mut all: HashMap<&'a str, Vec<f64>> = HashMap::new();
+    for (&vehicle, car) in cars {
+        let Some(class) = classes.get(&vehicle).map(String::as_str) else {
+            continue;
+        };
+        for lap in &car.finished {
+            if !lap.complete || lap.pit {
+                continue;
+            }
+            let Some(t) = lap.time.filter(|t| t.is_finite() && *t > 0.0) else {
+                continue;
+            };
+            all.entry(class).or_default().push(t);
+            if lap.green && !lap.invalid {
+                green.entry(class).or_default().push(t);
+            }
+        }
+    }
+    let mut paces = HashMap::new();
+    for (class, mut times) in all {
+        let pace = green
+            .get_mut(class)
+            .and_then(|g| median_f64(g))
+            .or_else(|| median_f64(&mut times));
+        if let Some(pace) = pace {
+            paces.insert(class, pace);
+        }
+    }
+    paces
+}
+
+/// Relative class pace: `Less` when `a` is faster than `b`, `Greater` when `b` is faster,
+/// `Equal` when same class or within `CLASS_PACE_RATIO`.
+fn class_order(paces: &HashMap<&str, f64>, a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    match (paces.get(a), paces.get(b)) {
+        (Some(&pa), Some(&pb)) if pa < pb * CLASS_PACE_RATIO => Ordering::Less,
+        (Some(&pa), Some(&pb)) if pb < pa * CLASS_PACE_RATIO => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
+/// S/F crossing traffic facts for one completed non-pit lap of `vehicle`:
+/// `(slower_cars_lapped, faster_cars_passed_by, sf_same_class_close)`.
+fn lap_crossings(
+    cars: &BTreeMap<i64, Car>,
+    classes: &HashMap<i64, String>,
+    vehicle: i64,
+    lap: &Lap,
+    paces: &HashMap<&str, f64>,
+) -> (i64, i64, bool) {
+    if !lap.complete || lap.pit {
+        return (0, 0, false);
+    }
+    let (Some(s), Some(e)) = (lap.start, lap.end) else {
+        return (0, 0, false);
+    };
+    if !(s.is_finite() && e.is_finite() && e > s) {
+        return (0, 0, false);
+    }
+    let close_s = crate::engineer::strategy::calibration::TRAFFIC_CLOSE_S;
+    let own_class = classes.get(&vehicle).map(String::as_str);
+    let mut slower_lapped = 0i64;
+    let mut faster_passed_by = 0i64;
+    let mut close_at_start = false;
+    let mut close_at_end = false;
+
+    for (&other_id, other_car) in cars {
+        if other_id == vehicle {
+            continue;
+        }
+        let other_class = classes.get(&other_id).map(String::as_str);
+        // Same-class (or unclassed single-class) close at both S/F crossings of this lap
+        if own_class == other_class {
+            for ol in &other_car.finished {
+                if ol.pit {
+                    continue;
+                }
+                if let Some(t) = ol.start {
+                    if s >= t && s - t < close_s {
+                        close_at_start = true;
+                    }
+                    if e >= t && e - t < close_s {
+                        close_at_end = true;
+                    }
+                }
+                if let Some(t) = ol.end {
+                    if s >= t && s - t < close_s {
+                        close_at_start = true;
+                    }
+                    if e >= t && e - t < close_s {
+                        close_at_end = true;
+                    }
+                }
+            }
+            if let Some(cur) = &other_car.current
+                && !cur.pit
+                && let Some(t) = cur.start
+            {
+                if s >= t && s - t < close_s {
+                    close_at_start = true;
+                }
+                if e >= t && e - t < close_s {
+                    close_at_end = true;
+                }
+            }
+            continue;
+        }
+        let (Some(oc), Some(tc)) = (own_class, other_class) else {
+            continue;
+        };
+        match class_order(paces, oc, tc) {
+            Ordering::Less => {
+                // Own class is faster: did we overtake `other_id` during [s, e]?
+                let finished_overlap = other_car.finished.iter().any(|ol| {
+                    ol.complete
+                        && !ol.pit
+                        && ol.start.is_some_and(|os| os < s)
+                        && ol.end.is_some_and(|oe| oe > e)
+                });
+                if finished_overlap {
+                    slower_lapped += 1;
+                } else if other_car.waiting.is_none()
+                    && let Some(cur) = &other_car.current
+                    && !cur.pit
+                    && cur.start.is_some_and(|os| os < s)
+                    && cur.seen_at.is_some_and(|seen| {
+                        seen >= e
+                            || (seen >= e - 2.0
+                                && cur
+                                    .samples
+                                    .last()
+                                    .and_then(|x| x.lap_distance)
+                                    .zip(cur.length)
+                                    .is_none_or(|(d, len)| d < len * 0.97))
+                    })
+                {
+                    // Slower car started its lap before `s` and is still on track behind us at `e`
+                    slower_lapped += 1;
+                }
+            }
+            Ordering::Greater => {
+                // Other class is faster: did `other_id` lap us during [s, e]?
+                let passed = other_car.finished.iter().any(|ol| {
+                    ol.complete
+                        && !ol.pit
+                        && ol.start.is_some_and(|os| os > s)
+                        && ol.end.is_some_and(|oe| oe < e)
+                });
+                if passed {
+                    faster_passed_by += 1;
+                }
+            }
+            Ordering::Equal => {}
+        }
+    }
+    (
+        slower_lapped,
+        faster_passed_by,
+        close_at_start && close_at_end,
+    )
+}
+
+/// Reconciles S/F crossing counts on already-finished laps of other cars whose span overlaps
+/// `[s, e]` of a lap that just completed (so slower cars completing after faster cars finalize
+/// exact counts and trigger `feed` updates when needed).
+fn reconcile_overlapping_laps(
+    conn: &Connection,
+    cars: &mut BTreeMap<i64, Car>,
+    classes: &HashMap<i64, String>,
+    finished_vehicle: i64,
+    s: f64,
+    e: f64,
+) -> rusqlite::Result<()> {
+    let paces = class_paces(cars, classes);
+    let mut updates: Vec<(i64, usize, i64, i64, bool)> = Vec::new();
+    for (&other_id, other_car) in cars.iter() {
+        if other_id == finished_vehicle {
+            continue;
+        }
+        for (idx, ol) in other_car.finished.iter().enumerate().rev().take(4) {
+            if ol.pit || !ol.complete {
+                continue;
+            }
+            let Some((os, oe)) = ol.start.zip(ol.end) else {
+                continue;
+            };
+            // Overlap (with small margin for S/F close checks)
+            if oe < s - 2.0 || os > e + 2.0 {
+                continue;
+            }
+            let (slower, faster, sf_close) = lap_crossings(cars, classes, other_id, ol, &paces);
+            let same_class_close = ol.corner_same_class_close || sf_close;
+            if (slower, faster, same_class_close)
+                != (ol.slower_cars_lapped, ol.faster_cars_passed_by, ol.same_class_close)
+            {
+                updates.push((other_id, idx, slower, faster, same_class_close));
+            }
+        }
+    }
+    for (other_id, idx, slower, faster, same_class_close) in updates {
+        let lap_no = {
+            let lap = &mut cars.get_mut(&other_id).expect("car present").finished[idx];
+            lap.slower_cars_lapped = slower;
+            lap.faster_cars_passed_by = faster;
+            lap.same_class_close = same_class_close;
+            lap.lap
+        };
+        conn.prepare_cached(
+            "UPDATE lap_stats SET slower_cars_lapped = ?, faster_cars_passed_by = ?, \
+             same_class_close = ? WHERE vehicle_id = ? AND lap = ?",
+        )?
+        .execute(params![
+            slower,
+            faster,
+            flag(same_class_close),
+            other_id,
+            lap_no
+        ])?;
+    }
+    Ok(())
 }
 
 impl Writer<'_> {
@@ -3440,6 +3988,7 @@ impl Writer<'_> {
         vehicle: i64,
         build: &mut LapBuild,
         stints: &[Segment],
+        cars: &BTreeMap<i64, Car>,
     ) -> rusqlite::Result<()> {
         let Some(layout) = self.layout else {
             return Ok(());
@@ -3448,7 +3997,7 @@ impl Writer<'_> {
             return Ok(());
         }
         let trace = Trace::build(&build.samples, build.start, None, layout.length);
-        self.write_passes(vehicle, build, layout, &trace, true, false, stints)?;
+        self.write_passes(vehicle, build, layout, &trace, true, false, stints, cars)?;
         build.next_mark = next_mark(layout, build.top);
         Ok(())
     }
@@ -3464,6 +4013,7 @@ impl Writer<'_> {
         reliable: bool,
         all: bool,
         stints: &[Segment],
+        cars: &BTreeMap<i64, Car>,
     ) -> rusqlite::Result<()> {
         let top = trace.d.last().copied().unwrap_or(0.0);
         for (k, corner) in layout.corners.iter().enumerate() {
@@ -3475,21 +4025,154 @@ impl Writer<'_> {
                 continue;
             }
             build.marks_passed[k] = passed;
-            self.write_pass(vehicle, build, layout, k, trace, reliable, stints)?;
+            self.write_pass(vehicle, build, layout, k, trace, reliable, stints, cars)?;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_pass(
+    /// Computes traffic metrics for corner `k` over non-pit-lane samples in `seen`.
+    fn corner_traffic(
         &self,
         vehicle: i64,
         build: &LapBuild,
         layout: &Layout,
         k: usize,
         trace: &Trace,
+        seen: std::ops::Range<usize>,
+        cars: &BTreeMap<i64, Car>,
+    ) -> CornerTraffic {
+        let close_1s = crate::engineer::strategy::calibration::TRAFFIC_CLOSE_S;
+        let non_pit: Vec<usize> = seen.filter(|&i| !trace.pit[i]).collect();
+        if non_pit.is_empty() {
+            return CornerTraffic::default();
+        }
+        let cached = build.corner_traffic.get(k).and_then(|c| c.as_ref());
+        let has_raw_gap =
+            build.car_gap_samples > 0 || non_pit.iter().any(|&i| trace.car_gap_ahead[i].is_some());
+        if has_raw_gap {
+            let mut min: Option<(f64, usize)> = None;
+            let mut close_1s_count = 0usize;
+            let mut close_corner_count = 0usize;
+            for &i in &non_pit {
+                if let Some(g) = trace.car_gap_ahead[i] {
+                    if min.is_none_or(|(mg, _)| g < mg) {
+                        min = Some((g, i));
+                    }
+                    if g < close_1s {
+                        close_1s_count += 1;
+                    }
+                    if g < CORNER_TRAFFIC_S {
+                        close_corner_count += 1;
+                    }
+                }
+            }
+            let min_gap_ahead_s = min.map(|(g, _)| g);
+            let traffic_share = Some(close_corner_count as f64 / non_pit.len() as f64);
+            let traffic_class = min.filter(|(g, _)| *g < TRAFFIC_CLASS_GAP_S).and_then(
+                |(g, min_idx)| {
+                    if let Some(ahead_id) = trace.car_ahead_id[min_idx] {
+                        self.classes.get(&ahead_id).cloned()
+                    } else {
+                        nearest_non_pit_class(
+                            cars,
+                            self.classes,
+                            vehicle,
+                            trace.t[min_idx],
+                            trace.d[min_idx],
+                            layout.length,
+                            g,
+                        )
+                        .or_else(|| {
+                            cached.and_then(|prev| {
+                                prev.min_gap_ahead_s
+                                    .is_some_and(|pg| (pg - g).abs() < 1e-6)
+                                    .then(|| prev.traffic_class.clone())
+                                    .flatten()
+                            })
+                        })
+                    }
+                },
+            );
+            return CornerTraffic {
+                min_gap_ahead_s,
+                traffic_share,
+                non_pit_samples: non_pit.len(),
+                close_1s_samples: close_1s_count,
+                traffic_class,
+            };
+        }
+
+        // RaceRoom fallback: `gap_to_car_ahead` is NULL; measure via `Trail::gap_ahead_at`
+        let sampled: Vec<usize> = if non_pit.len() <= 40 {
+            non_pit.clone()
+        } else {
+            let mut out = Vec::with_capacity(42);
+            let mut last_t = f64::NEG_INFINITY;
+            for &i in &non_pit {
+                if trace.t[i] - last_t >= 0.25 {
+                    out.push(i);
+                    last_t = trace.t[i];
+                }
+            }
+            if out.last() != non_pit.last() {
+                out.push(*non_pit.last().unwrap());
+            }
+            out
+        };
+        let mut any_car_ahead_id = false;
+        let mut min: Option<(f64, i64)> = None;
+        let mut close_1s_count = 0usize;
+        let mut close_corner_count = 0usize;
+        for &i in &sampled {
+            let (t, d) = (trace.t[i], trace.d[i]);
+            let found = if let Some(ahead_id) = trace.car_ahead_id[i] {
+                any_car_ahead_id = true;
+                cars.get(&ahead_id)
+                    .and_then(|c| c.trail.gap_ahead_at(t, d, layout.length, TRAIL_FALLBACK_MAX_GAP_S))
+                    .map(|g| (g, ahead_id))
+            } else {
+                nearest_non_pit_car(cars, vehicle, t, d, layout.length, TRAIL_FALLBACK_MAX_GAP_S)
+            };
+            if let Some((g, ahead_id)) = found {
+                if min.is_none_or(|(mg, _)| g < mg) {
+                    min = Some((g, ahead_id));
+                }
+                if g < close_1s {
+                    close_1s_count += 1;
+                }
+                if g < CORNER_TRAFFIC_S {
+                    close_corner_count += 1;
+                }
+            }
+        }
+        if min.is_none()
+            && let Some(prev) = cached.filter(|p| p.min_gap_ahead_s.is_some())
+        {
+            return prev.clone();
+        }
+        CornerTraffic {
+            min_gap_ahead_s: min.map(|(g, _)| g),
+            traffic_share: (any_car_ahead_id || min.is_some())
+                .then(|| close_corner_count as f64 / sampled.len() as f64),
+            non_pit_samples: sampled.len(),
+            close_1s_samples: close_1s_count,
+            traffic_class: min
+                .filter(|(g, _)| *g < TRAFFIC_CLASS_GAP_S)
+                .and_then(|(_, id)| self.classes.get(&id).cloned()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_pass(
+        &self,
+        vehicle: i64,
+        build: &mut LapBuild,
+        layout: &Layout,
+        k: usize,
+        trace: &Trace,
         reliable: bool,
         stints: &[Segment],
+        cars: &BTreeMap<i64, Car>,
     ) -> rusqlite::Result<()> {
         let corner = &layout.corners[k];
         let top = trace.d.last().copied().unwrap_or(0.0);
@@ -3507,9 +4190,12 @@ impl Writer<'_> {
             trace.index(corner.next_boundary.min(top)),
         );
         let (first_id, last_id) = (trace.id[from], trace.id[to]);
-        let sample_count = trace
-            .seen(corner.boundary, corner.next_boundary.min(top))
-            .len();
+        let seen = trace.seen(corner.boundary, corner.next_boundary.min(top));
+        let sample_count = seen.len();
+        let traffic = self.corner_traffic(vehicle, build, layout, k, trace, seen, cars);
+        if let Some(slot) = build.corner_traffic.get_mut(k) {
+            *slot = Some(traffic.clone());
+        }
         // Back to the section's start: a car joining midway through it never saw its entry
         let widest = trace.d[from..=to]
             .windows(2)
@@ -3592,6 +4278,12 @@ impl Writer<'_> {
                 ("lap_invalid", flag(build.invalid)),
                 ("in_pit", flag(trace.pit[from..=to].iter().any(|pit| *pit))),
                 ("contact", flag(contact.is_some())),
+                ("min_gap_ahead_s", real(traffic.min_gap_ahead_s)),
+                ("traffic_share", real(traffic.traffic_share)),
+                (
+                    "traffic_class",
+                    text_or_null(traffic.traffic_class.as_deref()),
+                ),
             ],
         )?;
         if is_player {
@@ -3632,11 +4324,15 @@ impl Writer<'_> {
     fn finish(
         &self,
         vehicle: i64,
-        car: &mut Car,
+        cars: &mut BTreeMap<i64, Car>,
         mut build: LapBuild,
-        next: &LapBuild,
+        next: Option<&LapBuild>,
     ) -> rusqlite::Result<()> {
-        let mut lap = build.lap(self.conn, vehicle, Some(next), car.last_impact)?;
+        let mut lap = {
+            let car = cars.get(&vehicle).expect("car present");
+            let next_ref = next.or(car.waiting.as_ref());
+            build.lap(self.conn, vehicle, next_ref, car.last_impact)?
+        };
         // Or it ended without an official time (see `Stream::settle_untimed`)
         let untimed = lap.start.zip(lap.time).is_some_and(|(start, time)| {
             self.official.get(&vehicle).is_some_and(|entries| {
@@ -3649,21 +4345,8 @@ impl Writer<'_> {
             lap.invalid = true;
             build.invalid = true;
         }
-        if lap.impact.is_some_and(|impact| impact != 0.0) {
-            car.last_impact = lap.impact;
-        }
-        // Only finished laps settle what the wear means
-        car.finished.push(lap.clone());
-        if !car.wear_counts_up && !wear_remaining(&car.finished) {
-            car.wear_counts_up = true;
-            self.conn.execute(
-                "UPDATE lap_wheel_stats SET life_start_pct = 100 - life_start_pct, \
-                 life_end_pct = 100 - life_end_pct WHERE vehicle_id = ?",
-                [vehicle],
-            )?;
-        }
-        self.write_lap(vehicle, car, &lap, true)?;
-
+        // Write corner passes first so corner-level traffic (class & RRRE trail fallback) is
+        // finalized before rolling up into `lap_stats`.
         if let Some(layout) = self.layout {
             let trace = Trace::build(&build.samples, build.start, lap.time, layout.length);
             // Not always a lap to rely on (the car joined midway, say): what it did get to
@@ -3675,8 +4358,103 @@ impl Writer<'_> {
                 &trace,
                 reliable,
                 true,
-                &car.stints,
+                &cars[&vehicle].stints,
+                cars,
             )?;
+        }
+        // Roll up corner traffic into the lap (for RRRE gap fallback & LMU same-class close).
+        let own_class = self.classes.get(&vehicle).map(String::as_str);
+        if build.car_gap_samples == 0 {
+            let mut total = 0usize;
+            let mut close = 0usize;
+            let mut min_gap: Option<f64> = None;
+            let mut any_share = false;
+            for ct in build.corner_traffic.iter().flatten() {
+                if let Some(g) = ct.min_gap_ahead_s {
+                    min_gap = Some(min_gap.map_or(g, |m| m.min(g)));
+                }
+                if ct.traffic_share.is_some() {
+                    any_share = true;
+                    total += ct.non_pit_samples;
+                    close += ct.close_1s_samples;
+                }
+            }
+            lap.min_gap_ahead = min_gap;
+            lap.close_ahead_share = (any_share && total > 0).then(|| close as f64 / total as f64);
+        }
+        let close_1s = crate::engineer::strategy::calibration::TRAFFIC_CLOSE_S;
+        let sample_same_class_close = if let Some(own) = own_class
+            && build.car_gap_samples > 0
+            && build.samples.iter().any(|s| !s.in_pit && s.car_ahead_id.is_some())
+        {
+            let mut total = 0usize;
+            let mut same_close = 0usize;
+            for s in &build.samples {
+                if s.in_pit || !s.has_car_gap {
+                    continue;
+                }
+                total += 1;
+                if s.car_gap_ahead.is_some_and(|g| g < close_1s)
+                    && s.car_ahead_id
+                        .and_then(|id| self.classes.get(&id).map(String::as_str))
+                        == Some(own)
+                {
+                    same_close += 1;
+                }
+            }
+            total > 0 && (same_close as f64 / total as f64) >= SAME_CLASS_CLOSE_SHARE
+        } else if let Some(own) = own_class {
+            let mut total = 0usize;
+            let mut same_close = 0usize;
+            for ct in build.corner_traffic.iter().flatten() {
+                total += ct.non_pit_samples;
+                if ct.traffic_class.as_deref() == Some(own) {
+                    same_close += ct.close_1s_samples;
+                }
+            }
+            total > 0 && (same_close as f64 / total as f64) >= SAME_CLASS_CLOSE_SHARE
+        } else {
+            false
+        };
+        lap.corner_same_class_close = sample_same_class_close;
+
+        // Record the lap on `car`, then compute class-aware S/F crossings and write `lap_stats`.
+        {
+            let car = cars.get_mut(&vehicle).expect("car present");
+            if lap.impact.is_some_and(|impact| impact != 0.0) {
+                car.last_impact = lap.impact;
+            }
+            // Only finished laps settle what the wear means
+            car.finished.push(lap);
+            if !car.wear_counts_up && !wear_remaining(&car.finished) {
+                car.wear_counts_up = true;
+                self.conn.execute(
+                    "UPDATE lap_wheel_stats SET life_start_pct = 100 - life_start_pct, \
+                     life_end_pct = 100 - life_end_pct WHERE vehicle_id = ?",
+                    [vehicle],
+                )?;
+            }
+        }
+        let paces = class_paces(cars, self.classes);
+        let (slower, faster, sf_close) = {
+            let finished = cars[&vehicle].finished.last().expect("just pushed");
+            lap_crossings(cars, self.classes, vehicle, finished, &paces)
+        };
+        let (lap_start, lap_end) = {
+            let car = cars.get_mut(&vehicle).expect("car present");
+            let finished = car.finished.last_mut().expect("just pushed");
+            finished.slower_cars_lapped = slower;
+            finished.faster_cars_passed_by = faster;
+            finished.same_class_close = finished.corner_same_class_close || sf_close;
+            let span = (finished.start, finished.end);
+            let lap_copy = finished.clone();
+            self.write_lap(vehicle, car, &lap_copy, true)?;
+            span
+        };
+        if let (Some(s), Some(e)) = (lap_start, lap_end)
+            && e > s
+        {
+            reconcile_overlapping_laps(self.conn, cars, self.classes, vehicle, s, e)?;
         }
         Ok(())
     }
@@ -3734,6 +4512,14 @@ impl Writer<'_> {
                 ("energy_used_pct", real(lap.energy_used_pct())),
                 ("gap_ahead_end_s", real(lap.gap_ahead_end)),
                 ("gap_behind_end_s", real(lap.gap_behind_end)),
+                ("min_gap_ahead_s", real(lap.min_gap_ahead)),
+                ("close_ahead_share", real(lap.close_ahead_share)),
+                ("slower_cars_lapped", Value::Integer(lap.slower_cars_lapped)),
+                (
+                    "faster_cars_passed_by",
+                    Value::Integer(lap.faster_cars_passed_by),
+                ),
+                ("same_class_close", flag(lap.same_class_close)),
                 ("wetness_avg_pct", real(over_the_lap(self.wetness))),
                 ("rain_avg_pct", real(over_the_lap(self.rain))),
                 ("front_compound", text_or_null(front_compound)),
@@ -3918,6 +4704,8 @@ pub(super) struct Stream {
     standings_t: Option<f64>,
     /// Each car's tyres, as the standings give them at each change
     compounds: HashMap<i64, Vec<Fitted>>,
+    /// Each car's latest `vehicle_class`, as the standings name it
+    classes: HashMap<i64, String>,
     /// The standings' laps completed, by car, and when that last changed
     laps_completed: HashMap<i64, (i64, f64)>,
     /// Who's led the standings, as of each car's last row
@@ -4404,6 +5192,7 @@ impl Stream {
         self.standings_cursor = epoch.standings_from - 1;
         self.standings_t = None;
         self.compounds.clear();
+        self.classes.clear();
         self.laps_completed.clear();
         self.leaders = Leaders::default();
         self.official.clear();
@@ -4815,7 +5604,7 @@ impl Stream {
             conn,
             "SELECT id, vehicle_id, session_time, laps_completed, last_lap_time, driver, position, \
              lap_time_counts, phase, finish_status, lap_start_time, front_tire_compound_name, \
-             rear_tire_compound_name \
+             rear_tire_compound_name, vehicle_class \
              FROM standings WHERE id > ? ORDER BY id LIMIT ?",
             params![self.standings_cursor, CHUNK],
         )?;
@@ -4845,6 +5634,7 @@ impl Stream {
                 self.drivers = Drivers::default();
                 self.leaders = Leaders::default();
                 self.compounds.clear();
+                self.classes.clear();
                 everyone = true;
             }
             if let Some(t) = t {
@@ -4864,8 +5654,14 @@ impl Stream {
             {
                 self.drivers.replaced(vehicle, t);
                 self.compounds.remove(&vehicle);
+                self.classes.remove(&vehicle);
                 compounds_changed.insert(vehicle);
                 taken_over.insert(vehicle);
+            }
+            if let (Some(vehicle), Some(class)) = (r.i("vehicle_id"), r.text("vehicle_class")) {
+                if self.classes.get(&vehicle).map(String::as_str) != Some(class) {
+                    self.classes.insert(vehicle, class.to_owned());
+                }
             }
             if let (Some(vehicle), Some(t)) = (r.i("vehicle_id"), t) {
                 let front = r.text("front_tire_compound_name").map(str::to_owned);
@@ -5164,6 +5960,7 @@ impl Stream {
             wetness,
             rain,
             compounds,
+            classes,
             ..
         } = self;
         let writer = Writer {
@@ -5174,6 +5971,7 @@ impl Stream {
             wetness,
             rain,
             compounds,
+            classes,
         };
         let length = writer.layout.map(|layout| layout.length);
         for sample in samples {
@@ -5184,56 +5982,64 @@ impl Stream {
                 }
                 continue;
             };
-            let car = cars.entry(sample.vehicle).or_default();
+            let vehicle = sample.vehicle;
             // A lap's started or ended: its stints may have too
             let mut laps_changed = false;
-            if car
-                .current
-                .as_ref()
-                .is_some_and(|current| lap < current.lap)
+            let mut finish_prev: Option<LapBuild> = None;
             {
-                if car.is_late_row(sample, lap) {
-                    continue;
-                }
-                // Another car in the slot: nothing of the last one's is this one's
-                for table in STREAM_TABLES {
-                    conn.execute(
-                        &format!("DELETE FROM {table} WHERE vehicle_id = ?"),
-                        [sample.vehicle],
-                    )?;
-                }
-                // Its drivers the standings leave behind themselves: the telemetry can be in
-                // another session than they are
-                *car = Car::default();
-            }
-            car.trail.push(sample);
-            if car
-                .current
-                .as_ref()
-                .is_none_or(|current| current.lap != lap)
-            {
-                let mut current = car.current.take();
-                if let Some(ended) = &mut current {
-                    ended.caution = ended.overlaps(cautions);
-                }
-                // Its lap 1 over, nothing can replay it now: what it showed of the session's counting
-                // holds for good
-                if let Some(current) = current
+                let car = cars.entry(vehicle).or_default();
+                if car
+                    .current
                     .as_ref()
-                    .filter(|current| current.lap == 1 && lap == 2)
+                    .is_some_and(|current| lap < current.lap)
                 {
-                    opening_lap.run_and_circuit |= current.stayed_past_its_crossing();
-                    opening_lap.run_only |= current.only_a_run_to_the_line(sample.session_time);
+                    if car.is_late_row(sample, lap) {
+                        continue;
+                    }
+                    // Another car in the slot: nothing of the last one's is this one's
+                    for table in STREAM_TABLES {
+                        conn.execute(
+                            &format!("DELETE FROM {table} WHERE vehicle_id = ?"),
+                            [vehicle],
+                        )?;
+                    }
+                    // Its drivers the standings leave behind themselves: the telemetry can be in
+                    // another session than they are
+                    *car = Car::default();
                 }
-                // The lap after it is over too, without ever saying when it started
-                if let (Some(waiting), Some(next)) = (car.waiting.take(), &current) {
-                    writer.finish(sample.vehicle, car, waiting, next)?;
+                car.trail.push(sample);
+                if car
+                    .current
+                    .as_ref()
+                    .is_none_or(|current| current.lap != lap)
+                {
+                    let mut current = car.current.take();
+                    if let Some(ended) = &mut current {
+                        ended.caution = ended.overlaps(cautions);
+                    }
+                    // Its lap 1 over, nothing can replay it now: what it showed of the session's
+                    // counting holds for good
+                    if let Some(current) = current
+                        .as_ref()
+                        .filter(|current| current.lap == 1 && lap == 2)
+                    {
+                        opening_lap.run_and_circuit |= current.stayed_past_its_crossing();
+                        opening_lap.run_only |= current.only_a_run_to_the_line(sample.session_time);
+                    }
+                    // The lap after it is over too, without ever saying when it started
+                    let waiting = car.waiting.take();
+                    car.waiting = current;
+                    if car.waiting.is_some() {
+                        finish_prev = waiting;
+                    }
+                    car.current = Some(LapBuild::new(sample, lap, writer.layout));
+                    laps_changed = true;
                 }
-                car.waiting = current;
-                car.current = Some(LapBuild::new(sample, lap, writer.layout));
-                laps_changed = true;
             }
-            let Some(mut current) = car.current.take() else {
+            if let Some(waiting) = finish_prev {
+                writer.finish(vehicle, cars, waiting, None)?;
+            }
+            let Some(mut current) = cars.get_mut(&vehicle).and_then(|car| car.current.take()) else {
                 continue;
             };
             let was_invalid = current.invalid;
@@ -5256,7 +6062,7 @@ impl Stream {
                     conn.prepare_cached(&format!(
                         "DELETE FROM {table} WHERE vehicle_id = ? AND lap = ?"
                     ))?
-                    .execute(params![sample.vehicle, lap])?;
+                    .execute(params![vehicle, lap])?;
                 }
             }
             if replay {
@@ -5274,31 +6080,37 @@ impl Stream {
                 conn.prepare_cached(
                     "UPDATE corner_passes SET lap_invalid = 1 WHERE vehicle_id = ? AND lap = ?",
                 )?
-                .execute(params![sample.vehicle, lap])?;
+                .execute(params![vehicle, lap])?;
             }
             // The next lap's start says this one's time
-            if let Some(waiting) = car.waiting.take() {
-                let started = current
-                    .start
-                    .is_some_and(|start| !waiting.start.is_some_and(|before| before >= start));
-                match started {
-                    true => {
-                        writer.finish(sample.vehicle, car, waiting, &current)?;
-                        laps_changed = true;
+            let finish_waiting = {
+                let car = cars.get_mut(&vehicle).expect("car present");
+                if let Some(waiting) = car.waiting.take() {
+                    let started = current
+                        .start
+                        .is_some_and(|start| !waiting.start.is_some_and(|before| before >= start));
+                    match started {
+                        true => {
+                            laps_changed = true;
+                            Some(waiting)
+                        }
+                        false => {
+                            car.waiting = Some(waiting);
+                            None
+                        }
                     }
-                    false => car.waiting = Some(waiting),
+                } else {
+                    None
                 }
+            };
+            if let Some(waiting) = finish_waiting {
+                writer.finish(vehicle, cars, waiting, Some(&current))?;
             }
-            writer.sample_added(sample.vehicle, &mut current, &car.stints)?;
+            writer.sample_added(vehicle, &mut current, &cars[&vehicle].stints, cars)?;
+            let car = cars.get_mut(&vehicle).expect("car present");
             car.current = Some(current);
             if laps_changed {
-                resegment(
-                    conn,
-                    sample.vehicle,
-                    car,
-                    drivers.runs(sample.vehicle),
-                    stint_ids,
-                )?;
+                resegment(conn, vehicle, car, drivers.runs(vehicle), stint_ids)?;
             }
         }
 
@@ -6043,6 +6855,7 @@ impl Stream {
                 wetness: &self.wetness,
                 rain: &self.rain,
                 compounds: &self.compounds,
+                classes: &self.classes,
             };
             for lap in laps.iter().skip(car.finished.len()) {
                 writer.write_lap(vehicle, car, lap, vehicle == ctx.vehicle)?;
@@ -10024,7 +10837,16 @@ mod tests {
 
     /// A trail of `rows` without their speeds.
     fn unclocked(rows: std::collections::VecDeque<(f64, f64)>) -> Trail {
-        Trail(rows, true)
+        Trail(
+            rows.into_iter()
+                .map(|(t, d)| TrailPoint {
+                    t,
+                    d,
+                    in_pit: false,
+                })
+                .collect(),
+            true,
+        )
     }
 
     /// A car's trail, driving at `speed` m/s round a 1000 m lap from session time `from` to `to`,
@@ -10058,7 +10880,7 @@ mod tests {
         assert_eq!(short.since_at(420.0, 200.0, 500.0, 1000.0), None);
         // A hole in its rows where it passed: not a lap earlier instead
         let mut holed = trail_at(10.0, 300.0, 510.0);
-        holed.0.retain(|(t, _)| !(490.0..=500.0).contains(t));
+        holed.0.retain(|p| !(490.0..=500.0).contains(&p.t));
         assert_eq!(holed.since_at(510.0, 100.0, 950.0, 1000.0), None);
         // Its distance jittering back passes nothing, not the rest of the lap
         let jitter = unclocked([(100.0, 500.0), (100.5, 499.0), (101.0, 505.0)].into());
@@ -10128,7 +10950,16 @@ mod tests {
                 (t, if i == 52 { 490.0 } else { 400.0 + 20.0 * t })
             })
             .collect::<std::collections::VecDeque<_>>();
-        let clocked = Trail(rows.clone(), false);
+        let clocked = Trail(
+            rows.iter()
+                .map(|&(t, d)| TrailPoint {
+                    t,
+                    d,
+                    in_pit: false,
+                })
+                .collect(),
+            false,
+        );
         assert!(close(clocked.since_at(8.125, 562.5, 450.0, 1000.0), 5.625));
         assert_eq!(unclocked(rows).since_at(8.125, 562.5, 450.0, 1000.0), None);
         // A speed isn't a direction: past 100 m at 20 m/s, then backwards at 8 m/s for 10 s, it's
@@ -10137,7 +10968,11 @@ mod tests {
             (0..=200)
                 .map(|i| {
                     let t = f64::from(i) * 0.1;
-                    (t, 20.0 * t.min(10.0) - 8.0 * (t - 10.0).max(0.0))
+                    TrailPoint {
+                        t,
+                        d: 20.0 * t.min(10.0) - 8.0 * (t - 10.0).max(0.0),
+                        in_pit: false,
+                    }
                 })
                 .collect(),
             false,
@@ -10148,7 +10983,11 @@ mod tests {
             (0..=80)
                 .map(|i| {
                     let t = f64::from(i) * 0.5;
-                    (t, 40.0 * (t.min(5.0) + (t - 35.0).max(0.0)))
+                    TrailPoint {
+                        t,
+                        d: 40.0 * (t.min(5.0) + (t - 35.0).max(0.0)),
+                        in_pit: false,
+                    }
                 })
                 .collect(),
             false,
@@ -10196,23 +11035,13 @@ mod tests {
     #[test]
     fn pit_entry_is_where_the_player_drove_into_the_pit_lane() {
         let row = |d: f64, speed: f64, in_pit: bool| Sample {
-            id: 0,
             vehicle: 1,
             is_player: true,
-            session_time: None,
             lap: Some(3),
-            lap_start: None,
             lap_distance: Some(d),
             in_pit,
-            invalid: false,
             speed: Some(speed),
-            brake: None,
-            throttle: None,
-            gear: None,
-            fuel: None,
-            energy: None,
-            gap_ahead: None,
-            gap_behind: None,
+            ..Sample::default()
         };
         let mut stream = Stream {
             track_memory: Some(TrackMemory::default()),
@@ -10251,23 +11080,11 @@ mod tests {
     #[test]
     fn a_trail_keeps_a_row_every_step_for_its_span() {
         let sample = |t: f64, d: f64| Sample {
-            id: 0,
             vehicle: 1,
-            is_player: false,
             session_time: Some(t),
             lap: Some(1),
-            lap_start: None,
             lap_distance: Some(d),
-            in_pit: false,
-            invalid: false,
-            speed: None,
-            brake: None,
-            throttle: None,
-            gear: None,
-            fuel: None,
-            energy: None,
-            gap_ahead: None,
-            gap_behind: None,
+            ..Sample::default()
         };
         let mut trail = Trail::default();
         // A row every 1/16 s: every other one kept
@@ -10276,13 +11093,27 @@ mod tests {
         }
         assert_eq!(trail.0.len(), 9, "{:?}", trail.0);
         trail.push(&sample(TRAIL_SPAN + 0.5, 0.0));
-        assert_eq!(trail.0.front(), Some(&(0.5, 8.0)));
+        assert_eq!(
+            trail.0.front(),
+            Some(&TrailPoint {
+                t: 0.5,
+                d: 8.0,
+                in_pit: false,
+            })
+        );
         // Without a distance, nothing
         trail.push(&Sample {
             lap_distance: None,
             ..sample(TRAIL_SPAN + 1.0, 0.0)
         });
-        assert_eq!(trail.0.back(), Some(&(TRAIL_SPAN + 0.5, 0.0)));
+        assert_eq!(
+            trail.0.back(),
+            Some(&TrailPoint {
+                t: TRAIL_SPAN + 0.5,
+                d: 0.0,
+                in_pit: false,
+            })
+        );
         // Unless it's a stop: that counts without a distance too
         let mut stopped = unclocked([(1.0, 10.0), (2.0, 30.0)].into());
         stopped.push(&Sample {
@@ -10293,7 +11124,14 @@ mod tests {
         assert!(stopped.0.is_empty());
         // Back in time: started over
         trail.push(&sample(3.0, 30.0));
-        assert_eq!(trail.0, [(3.0, 30.0)]);
+        assert_eq!(
+            trail.0,
+            [TrailPoint {
+                t: 3.0,
+                d: 30.0,
+                in_pit: false,
+            }]
+        );
         // Stopped, on the grid or in its pit box: nothing before it counts
         for in_pit in [false, true] {
             trail.push(&Sample {
@@ -10310,7 +11148,14 @@ mod tests {
                 speed: Some(20.0),
                 ..sample(6.0, 40.0)
             });
-            assert_eq!(trail.0, [(6.0, 40.0)]);
+            assert_eq!(
+                trail.0,
+                [TrailPoint {
+                    t: 6.0,
+                    d: 40.0,
+                    in_pit: false,
+                }]
+            );
             // Seen moving on every row since, until a row without a speed (even one not kept)
             assert!(!trail.1);
             trail.push(&sample(6.05, 41.0));
@@ -11919,6 +12764,12 @@ mod tests {
             energy_used: None,
             gap_ahead_end: None,
             gap_behind_end: None,
+            min_gap_ahead: None,
+            close_ahead_share: None,
+            slower_cars_lapped: 0,
+            faster_cars_passed_by: 0,
+            same_class_close: false,
+            corner_same_class_close: false,
             wear_start: [Some(wear.0); 4],
             wear_end: [Some(wear.1); 4],
         }
@@ -13783,8 +14634,7 @@ mod tests {
                     gear: Some(3),
                     fuel: Some(50.0 - t * 0.02),
                     energy: None,
-                    gap_ahead: None,
-                    gap_behind: None,
+                    ..Sample::default()
                 }
             })
             .collect::<Vec<_>>();
@@ -14316,6 +15166,8 @@ mod tests {
         };
         let layout = layout(vec![turn(500.0), turn(1500.0)], 2000.0, TRACK_DATA);
         let official = HashMap::new();
+        let compounds = HashMap::new();
+        let classes = HashMap::new();
         let writer = Writer {
             conn: &conn,
             layout: Some(&layout),
@@ -14323,7 +15175,8 @@ mod tests {
             player: Some(1),
             wetness: &[],
             rain: &[],
-            compounds: &HashMap::new(),
+            compounds: &compounds,
+            classes: &classes,
         };
         let joined = partial(2000.0)
             .into_iter()
@@ -14336,7 +15189,8 @@ mod tests {
         build.start = Some(0.0);
         let mut next = LapBuild::new(&joined[0], 2, Some(&layout));
         next.start = Some(33.0);
-        writer.finish(1, &mut Car::default(), build, &next).unwrap();
+        let mut cars = BTreeMap::from([(1, Car::default())]);
+        writer.finish(1, &mut cars, build, Some(&next)).unwrap();
         let rows = conn
             .prepare("SELECT turn_index, low_precision FROM corner_passes")
             .unwrap()
@@ -14365,6 +15219,8 @@ mod tests {
             TRACK_DATA,
         );
         let official = HashMap::new();
+        let compounds = HashMap::new();
+        let classes = HashMap::new();
         let writer = Writer {
             conn: &conn,
             layout: Some(&layout),
@@ -14372,16 +15228,18 @@ mod tests {
             player: Some(1),
             wetness: &[],
             rain: &[],
-            compounds: &HashMap::new(),
+            compounds: &compounds,
+            classes: &classes,
         };
         let joined = partial(1650.0)
             .into_iter()
             .filter(|s| s.lap_distance.unwrap() >= 1200.0)
             .collect::<Vec<_>>();
         let mut build = LapBuild::new(&joined[0], 1, Some(&layout));
+        let cars = BTreeMap::new();
         for sample in &joined {
             build.add(sample, Some(2000.0));
-            writer.sample_added(1, &mut build, &[]).unwrap();
+            writer.sample_added(1, &mut build, &[], &cars).unwrap();
         }
         let low: i64 = conn
             .query_row("SELECT low_precision FROM corner_passes", [], |r| r.get(0))
@@ -14455,8 +15313,7 @@ mod tests {
                 gear: Some(5),
                 fuel: Some(50.0),
                 energy: Some(0.5),
-                gap_ahead: None,
-                gap_behind: None,
+                ..Sample::default()
             })
             .collect()
     }
@@ -14476,6 +15333,8 @@ mod tests {
         };
         let layout = layout(vec![turn(500.0), turn(1500.0)], 2000.0, TRACK_DATA);
         let official = HashMap::new();
+        let compounds = HashMap::new();
+        let classes = HashMap::new();
         let writer = Writer {
             conn: &conn,
             layout: Some(&layout),
@@ -14483,17 +15342,19 @@ mod tests {
             player: Some(1),
             wetness: &[],
             rain: &[],
-            compounds: &HashMap::new(),
+            compounds: &compounds,
+            classes: &classes,
         };
         let samples = partial(1990.0);
         let mut build = LapBuild::new(&samples[0], 1, Some(&layout));
+        let cars = BTreeMap::new();
         let pass = |conn: &Connection, column: &str| -> Option<Option<f64>> {
             let sql = format!("SELECT {column} FROM corner_passes WHERE turn_index = 1");
             conn.query_row(&sql, [], |r| r.get(0)).ok()
         };
         for sample in samples {
             build.add(&sample, Some(2000.0));
-            writer.sample_added(1, &mut build, &[]).unwrap();
+            writer.sample_added(1, &mut build, &[], &cars).unwrap();
             let d = sample.lap_distance.unwrap();
             let row = pass(&conn, "entry_s");
             // The boundary with the next turn is at 1000 m, and the throttle's search ends 300 m
@@ -19006,5 +19867,299 @@ mod tests {
         assert_ne!(lap_rows[0][0], "0");
         assert_eq!(lap_rows[0][1], lap_rows[0][0], "{lap_rows:?}");
         assert_eq!(lap_rows[0][2], lap_rows[0][0], "{lap_rows:?}");
+    }
+
+    #[test]
+    fn multiclass_traffic_columns_handle_lmu_trail_rrre_fallback_pit_filter_and_crossings() {
+        // 2000 m circuit with two corners (T1 at 500 m, T2 at 1500 m).
+        // Car 1: LMP2 (50 m/s -> 40 s lap), player.
+        // Car 2: GT3 (40 m/s -> 50 s lap), lapped by Car 1 on Lap 2 around T1 (min gap ~0.5 s).
+        // Car 3: GT3 in pit lane (`in_pit = true`) right beside Car 1 -> ignored by Trail lookup.
+        // Car 4: GT3 stopped/spun (`speed = 0`) -> trail cleared, leaves `traffic_class` NULL.
+        let conn = Connection::open_in_memory().unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let turn = |name: &str, apex: f64| Turn {
+            label: name.into(),
+            direction: None,
+            scale: None,
+            start: apex - 50.0,
+            apex,
+            end: apex + 50.0,
+        };
+        let layout = layout(vec![turn("T1", 500.0), turn("T2", 1500.0)], 2000.0, TRACK_DATA);
+        let mut stream = Stream {
+            layout: Some(layout),
+            classes: HashMap::from([
+                (1, "LMP2".into()),
+                (2, "GT3".into()),
+                (3, "GT3".into()),
+                (4, "GT3".into()),
+            ]),
+            ..Stream::default()
+        };
+
+        // Helper: drive a 1-second-stepbed / 0.25-second-stepped telemetry sequence
+        let mut samples = Vec::new();
+        let mut id = 1i64;
+        // Lap 1 (baseline to establish class paces: LMP2 40 s, GT3 50 s) + Lap 2 (LMP2 laps GT3)
+        // LMP2: lap 1 [0..40], lap 2 [40..80], lap 3 starts at 80
+        // GT3 #2: lap 1 [0..50] -> started lap 1 at 0 (< 40), finishes at 50? Wait: on lap 2 of LMP2
+        // [40..80], let GT3 #2 run lap 1 [0..38]? No, start GT3 #2 at t=38 (lap 2: [38..88])!
+        // Wait: give GT3 #2 lap 1 [-12..38] (50 s) and lap 2 [38..88] (50 s) — shift all times +20 s:
+        // LMP2 #1: lap 1 [20..60] (40 s), lap 2 [60..100] (40 s), lap 3 starts 100
+        // GT3  #2: lap 1 [8..58]  (50 s), lap 2 [58..108] (50 s), lap 3 starts 108
+        // On LMP2 lap 2 [60..100], GT3 #2 is at d = 40*(t-58), LMP2 #1 is at d = 50*(t-60):
+        // At t=68, LMP2 is at 400 m and GT3 #2 is at 400 m (overtakes right before T1 apex 500 m!).
+        // At t=67, LMP2 is at 350 m, GT3 #2 is at 360 m (0.25 s ahead!).
+        for step in 0..=440 {
+            let t = 8.0 + step as f64 * 0.25;
+            // Car 2 (GT3): lap 1 [8..58], lap 2 [58..108], lap 3 [108..]
+            let gt3_lap = if t < 58.0 {
+                (1, 8.0)
+            } else if t < 108.0 {
+                (2, 58.0)
+            } else {
+                (3, 108.0)
+            };
+            let gt3_d = ((t - gt3_lap.1) * 40.0).min(1999.0);
+            samples.push(Sample {
+                id,
+                vehicle: 2,
+                session_time: Some(t),
+                lap: Some(gt3_lap.0),
+                lap_start: Some(gt3_lap.1),
+                lap_distance: Some(gt3_d),
+                speed: Some(40.0),
+                has_car_gap: true,
+                ..Sample::default()
+            });
+            id += 1;
+
+            // Car 3 (GT3 in pit lane) stays right ahead of Car 1 around T2 (1500 m) on lap 2,
+            // moving at 20 m/s with `in_pit = true`: must never be matched as on-track traffic.
+            if (60.0..=105.0).contains(&t) {
+                samples.push(Sample {
+                    id,
+                    vehicle: 3,
+                    session_time: Some(t),
+                    lap: Some(2),
+                    lap_start: Some(60.0),
+                    lap_distance: Some((((t - 60.0) * 50.0) + 15.0).rem_euclid(2000.0)),
+                    in_pit: true,
+                    speed: Some(20.0),
+                    has_car_gap: true,
+                    ..Sample::default()
+                });
+                id += 1;
+            }
+
+            // Car 4 (GT3 stopped on track): speed = 0 clears its trail
+            if (60.0..=105.0).contains(&t) {
+                samples.push(Sample {
+                    id,
+                    vehicle: 4,
+                    session_time: Some(t),
+                    lap: Some(2),
+                    lap_start: Some(60.0),
+                    lap_distance: Some(1500.0),
+                    speed: Some(0.0),
+                    has_car_gap: true,
+                    ..Sample::default()
+                });
+                id += 1;
+            }
+
+            // Car 1 (LMP2, player): lap 1 [20..60], lap 2 [60..100], lap 3 [100..104]
+            if t >= 20.0 && t <= 104.0 {
+                let lmp_lap = if t < 60.0 {
+                    (1, 20.0)
+                } else if t < 100.0 {
+                    (2, 60.0)
+                } else {
+                    (3, 100.0)
+                };
+                let lmp_d = ((t - lmp_lap.1) * 50.0).min(1999.0);
+                // LMU-style signed gap_to_car_ahead (car_ahead_id = None):
+                // Around T1 on lap 2 (d in 100..450), gap to Car 2 closes from 1.5 s down to 0.25 s;
+                // around T2 on lap 2 (d in 1400..1600), report 0.4 s gap to stopped Car 4 (no moving
+                // trail matches, and Car 3 is in_pit -> traffic_class must stay NULL!).
+                let raw_gap = if lmp_lap.0 == 2 && (100.0..=450.0).contains(&lmp_d) {
+                    let ahead_m = gt3_d - lmp_d;
+                    if ahead_m > 0.0 {
+                        Some(ahead_m / 40.0)
+                    } else {
+                        None
+                    }
+                } else if lmp_lap.0 == 2 && (1450.0..=1550.0).contains(&lmp_d) {
+                    Some(0.4)
+                } else {
+                    None
+                };
+                samples.push(Sample {
+                    id,
+                    vehicle: 1,
+                    is_player: true,
+                    session_time: Some(t),
+                    lap: Some(lmp_lap.0),
+                    lap_start: Some(lmp_lap.1),
+                    lap_distance: Some(lmp_d),
+                    speed: Some(50.0),
+                    has_car_gap: true,
+                    car_gap_ahead: raw_gap,
+                    ..Sample::default()
+                });
+                id += 1;
+            }
+        }
+        stream.apply_telemetry(&conn, &samples).unwrap();
+
+        // T1 on Lap 2: matched Car 2's moving non-pit trail -> traffic_class = 'GT3'
+        let (t1_min, t1_share, t1_class): (Option<f64>, Option<f64>, Option<String>) = conn
+            .query_row(
+                "SELECT min_gap_ahead_s, traffic_share, traffic_class FROM corner_passes \
+                 WHERE vehicle_id = 1 AND lap = 2 AND turn_index = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(t1_min.is_some_and(|g| g < 0.5), "t1_min {t1_min:?}");
+        assert!(t1_share.is_some_and(|s| s > 0.2), "t1_share {t1_share:?}");
+        assert_eq!(t1_class.as_deref(), Some("GT3"));
+
+        // T2 on Lap 2: Car 3 is in_pit, Car 4 is stopped -> traffic_class stays NULL
+        let (t2_min, t2_class): (Option<f64>, Option<String>) = conn
+            .query_row(
+                "SELECT min_gap_ahead_s, traffic_class FROM corner_passes \
+                 WHERE vehicle_id = 1 AND lap = 2 AND turn_index = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(t2_min, Some(0.4));
+        assert_eq!(t2_class, None, "pit-lane and stopped cars must not match");
+
+        // S/F crossings: Car 1 lapped 1 slower car on Lap 2; Car 2 was passed by 1 faster car on Lap 2
+        let (lmp_slower, lmp_faster, lmp_same): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT slower_cars_lapped, faster_cars_passed_by, same_class_close \
+                 FROM lap_stats WHERE vehicle_id = 1 AND lap = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((lmp_slower, lmp_faster, lmp_same), (1, 0, 0));
+        let (gt3_slower, gt3_faster): (i64, i64) = conn
+            .query_row(
+                "SELECT slower_cars_lapped, faster_cars_passed_by \
+                 FROM lap_stats WHERE vehicle_id = 2 AND lap = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((gt3_slower, gt3_faster), (0, 1));
+    }
+
+    #[test]
+    fn raceroom_trail_fallback_and_pit_lane_filter_populate_corner_and_lap_traffic() {
+        // RaceRoom: `gap_to_car_ahead` is NULL (`has_car_gap = false`), `car_ahead_id = Some(2)`.
+        // Car 2 runs 0.5 s ahead of Car 1 at 50 m/s around T1 (500 m); Car 1 enters pit lane for T2.
+        let conn = Connection::open_in_memory().unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let turn = |name: &str, apex: f64| Turn {
+            label: name.into(),
+            direction: None,
+            scale: None,
+            start: apex - 50.0,
+            apex,
+            end: apex + 50.0,
+        };
+        let layout = layout(vec![turn("T1", 500.0), turn("T2", 1500.0)], 2000.0, TRACK_DATA);
+        let mut stream = Stream {
+            layout: Some(layout),
+            classes: HashMap::from([(1, "GT3".into()), (2, "GT3".into())]),
+            ..Stream::default()
+        };
+        let mut samples = Vec::new();
+        let mut id = 1i64;
+        // Pre-roll Car 2 across d = 0 before Car 1 starts lap 1 at t = 1.0, keeping 0.5 s gap
+        for step in 0..=174 {
+            let t = step as f64 * 0.25;
+            let raw2 = (t - 0.5) * 50.0;
+            let d2 = raw2.rem_euclid(2000.0);
+            let lap2 = (raw2 / 2000.0).floor() as i64 + 1;
+            samples.push(Sample {
+                id,
+                vehicle: 2,
+                session_time: Some(t),
+                lap: Some(lap2),
+                lap_start: Some((lap2 - 1) as f64 * 40.0 + 0.5),
+                lap_distance: Some(d2),
+                speed: Some(50.0),
+                ..Sample::default()
+            });
+            id += 1;
+
+            if t < 1.0 {
+                continue;
+            }
+            let raw1 = (t - 1.0) * 50.0;
+            let d1 = raw1.rem_euclid(2000.0);
+            let lap1 = (raw1 / 2000.0).floor() as i64 + 1;
+            let in_pit = lap1 == 1 && d1 >= 1000.0;
+            samples.push(Sample {
+                id,
+                vehicle: 1,
+                is_player: true,
+                session_time: Some(t),
+                lap: Some(lap1),
+                lap_start: Some((lap1 - 1) as f64 * 40.0 + 1.0),
+                lap_distance: Some(d1),
+                in_pit,
+                speed: Some(50.0),
+                car_ahead_id: Some(2),
+                ..Sample::default()
+            });
+            id += 1;
+        }
+        stream.apply_telemetry(&conn, &samples).unwrap();
+
+        // T1 (non-pit): Trail fallback measures ~0.5 s gap, 100% traffic share, class = 'GT3'
+        let (t1_min, t1_share, t1_class): (Option<f64>, Option<f64>, Option<String>) = conn
+            .query_row(
+                "SELECT min_gap_ahead_s, traffic_share, traffic_class FROM corner_passes \
+                 WHERE vehicle_id = 1 AND lap = 1 AND turn_index = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(t1_min.is_some_and(|g| (g - 0.5).abs() < 0.15), "{t1_min:?}");
+        assert_eq!(t1_share, Some(1.0));
+        assert_eq!(t1_class.as_deref(), Some("GT3"));
+
+        // T2 (all samples in pit lane): non-pit sample count is 0 -> traffic columns are NULL
+        let (t2_min, t2_share, t2_class): (Option<f64>, Option<f64>, Option<String>) = conn
+            .query_row(
+                "SELECT min_gap_ahead_s, traffic_share, traffic_class FROM corner_passes \
+                 WHERE vehicle_id = 1 AND lap = 1 AND turn_index = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((t2_min, t2_share, t2_class), (None, None, None));
+
+        // Lap 1 rolls up the Trail fallback from non-pit T1 onto `lap_stats`
+        let (lap_min, lap_share, same_close): (Option<f64>, Option<f64>, i64) = conn
+            .query_row(
+                "SELECT min_gap_ahead_s, close_ahead_share, same_class_close \
+                 FROM lap_stats WHERE vehicle_id = 1 AND lap = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(lap_min.is_some_and(|g| (g - 0.5).abs() < 0.15), "{lap_min:?}");
+        assert_eq!(lap_share, Some(1.0));
+        assert_eq!(same_close, 1);
     }
 }

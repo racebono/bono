@@ -374,7 +374,8 @@ impl SharedLookahead {
             wetness: KNOTS[step],
             tyre_age,
             load,
-            lapped: false,
+            faster_passed_by: 0.0,
+            slower_passed: 0.0,
             track_c: state.track_c,
         };
         let ours = compounds
@@ -1849,7 +1850,8 @@ impl Env<'_> {
                     wetness: weather.wetness(&self.weather_model.water),
                     tyre_age: 0.0,
                     load: 0.0,
-                    lapped: false,
+                    faster_passed_by: 0.0,
+                    slower_passed: 0.0,
                     track_c: weather.track_c,
                 };
                 self.cal.class_lap_time_s(draw_idx, &lap)
@@ -2257,7 +2259,8 @@ impl<'a> Simulator<'a> {
                 tyres: &car.tyres,
                 wetness: mid.wetness(&env.weather_model.water),
                 load: non_neg(car.fuel),
-                lapped: false,
+                faster_passed_by: 0.0,
+                slower_passed: 0.0,
                 track_c: mid.track_c,
             };
             let mut rng = KeyedRng::new(
@@ -2781,7 +2784,8 @@ pub(super) mod tests {
                     wetness: 0.0,
                     tyre_age: 0.0,
                     load: 0.0,
-                    lapped: false,
+                    faster_passed_by: 0.0,
+                    slower_passed: 0.0,
                     track_c: 25.0,
                 },
             );
@@ -3310,7 +3314,8 @@ pub(super) mod tests {
                 wetness: 0.0,
                 tyre_age: age,
                 load: 0.0,
-                lapped: false,
+                faster_passed_by: 0.0,
+                slower_passed: 0.0,
                 track_c: 25.0,
             };
             if us {
@@ -3424,6 +3429,10 @@ pub(super) mod tests {
             off_track: false,
             flat: false,
             held_up: false,
+            close_ahead_share: None,
+            same_class_close: false,
+            slower_passed: 0,
+            faster_passed_by: 0,
             front_compound: Some(medium()),
             rear_compound: Some(medium()),
             wetness_avg_pct: Some(0.0),
@@ -3596,7 +3605,8 @@ pub(super) mod tests {
                     wetness: 0.0,
                     tyre_age: car.tyres[0].laps,
                     load: car.fuel,
-                    lapped: false,
+                    faster_passed_by: 0.0,
+                    slower_passed: 0.0,
                     track_c: 25.0,
                 };
                 cal.lap_time_s(draw, car.vehicle_id, &lap)

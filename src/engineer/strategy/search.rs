@@ -293,7 +293,8 @@ impl SearchSession {
                 wetness: root.weather.wetness(&weather_model.water),
                 tyre_age: us.tyres[0].laps.max(0.0) * cal.tyre_wear_multiplier(),
                 load: us.fuel.max(0.0),
-                lapped: false,
+                faster_passed_by: 0.0,
+                slower_passed: 0.0,
                 track_c: root.weather.track_c,
             };
             let sum: f64 = (0..DRAWS)
@@ -1552,7 +1553,8 @@ mod tests {
                 wetness: 0.0,
                 tyre_age: car.tyres[0].laps,
                 load: car.fuel,
-                lapped: false,
+                faster_passed_by: 0.0,
+                slower_passed: 0.0,
                 track_c: 25.0,
             };
             cal.lap_time_s(draw, car.vehicle_id, &lap)

@@ -324,9 +324,13 @@ fn live_tyres(
     }))
 }
 
+/// Gap ahead (s) below which a corner pass is traffic-affected and excluded from repeated-corner
+/// coaching
+const CORNER_TRAFFIC_CLEAR_S: f64 = 1.5;
+
 /// The corner that stood out on both of the player's last two laps, clean ones in a row ending
 /// with `lap`, against their other clean laps. What every corner lost (rain, worn tyres) doesn't
-/// count.
+/// count, and traffic-affected passes are excluded.
 fn worst_repeated_corner(
     conn: &Connection,
     vehicle: i64,
@@ -336,14 +340,15 @@ fn worst_repeated_corner(
         conn,
         "WITH clean AS (SELECT p.turn_index, p.turn_name, p.total_s, p.lap FROM corner_passes p \
          JOIN lap_stats l ON l.vehicle_id = p.vehicle_id AND l.lap = p.lap \
-         WHERE p.vehicle_id = ?1 AND l.green = 1 AND l.invalid = 0 AND p.total_s IS NOT NULL) \
+         WHERE p.vehicle_id = ?1 AND l.green = 1 AND l.invalid = 0 AND p.total_s IS NOT NULL \
+         AND (p.min_gap_ahead_s IS NULL OR p.min_gap_ahead_s >= ?3)) \
          SELECT turn_index, MAX(turn_name) AS name, \
          MIN(CASE WHEN lap >= ?2 - 1 THEN total_s END) \
          - AVG(CASE WHEN lap < ?2 - 1 THEN total_s END) AS loss \
          FROM clean GROUP BY turn_index \
          HAVING COUNT(CASE WHEN lap >= ?2 - 1 THEN 1 END) = 2 \
          AND COUNT(CASE WHEN lap < ?2 - 1 THEN 1 END) >= 2",
-        params![vehicle, lap],
+        params![vehicle, lap, CORNER_TRAFFIC_CLEAR_S],
     )?;
     let losses = corners.iter().filter_map(|corner| corner.f("loss"));
     let everywhere = match corners.len() {
@@ -505,6 +510,11 @@ mod tests {
         green: true,
         fuel_used_l: None,
         energy_used_pct: None,
+        min_gap_ahead_s: None,
+        close_ahead_share: None,
+        slower_cars_lapped: 0,
+        faster_cars_passed_by: 0,
+        same_class_close: false,
     };
 
     fn sample(conn: &Connection, watch: &mut PulseWatch) -> PulseSample {
@@ -772,5 +782,52 @@ mod tests {
         lap.follow(Some(6), Some(5.0), false);
         lap.behind_best(Some(-0.1));
         assert!(lap.is_flying());
+    }
+
+    #[test]
+    fn worst_repeated_corner_skips_traffic_affected_passes() {
+        let conn = tables();
+        // Also make Turn 1 slightly slower (+0.2 s) on laps 4 and 5, still behind Turn 2 (+0.5 s)
+        conn.execute(
+            "UPDATE corner_passes SET total_s = total_s + 0.2 WHERE vehicle_id = 1 \
+             AND lap >= 4 AND turn_index = 1",
+            [],
+        )
+        .unwrap();
+        // Baseline fixture has Turn 2 half a second slower on laps 4 and 5 -> fires without traffic
+        assert_eq!(
+            worst_repeated_corner(&conn, 1, 5).unwrap().map(|c| c.turn),
+            Some(2)
+        );
+        // Marking lap 5's Turn 2 pass as close traffic (< 1.5 s) suppresses Turn 2; Turn 1 is next
+        conn.execute(
+            "UPDATE corner_passes SET min_gap_ahead_s = 0.6, traffic_share = 0.8, \
+             traffic_class = 'GT3' WHERE vehicle_id = 1 AND lap = 5 AND turn_index = 2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            worst_repeated_corner(&conn, 1, 5).unwrap().map(|c| c.turn),
+            Some(1)
+        );
+        // Marking Turn 1 on lap 4 and Turn 3 on lap 5 as traffic too leaves no repeated corner
+        conn.execute(
+            "UPDATE corner_passes SET min_gap_ahead_s = 1.2 WHERE vehicle_id = 1 \
+             AND ((lap = 4 AND turn_index = 1) OR (lap = 5 AND turn_index = 3))",
+            [],
+        )
+        .unwrap();
+        assert!(worst_repeated_corner(&conn, 1, 5).unwrap().is_none());
+        // Clear traffic (>= 1.5 s) keeps Turn 2 eligible
+        conn.execute(
+            "UPDATE corner_passes SET min_gap_ahead_s = 1.8 WHERE vehicle_id = 1 AND lap = 5 \
+             AND turn_index = 2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            worst_repeated_corner(&conn, 1, 5).unwrap().map(|c| c.turn),
+            Some(2)
+        );
     }
 }
