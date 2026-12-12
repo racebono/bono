@@ -141,6 +141,58 @@ fn entries<'a>(said: impl Iterator<Item = &'a Said>) -> Vec<TranscriptEntry> {
     entries
 }
 
+/// Normalizes `transcript` followed by `current_user` into a message sequence that always starts
+/// with `Role::User`, strictly alternates `User` and `Assistant`, and ends with `Role::User`.
+///
+/// Leading `Assistant` entries (proactive/commentary calls played before the pilot's first turn)
+/// are prefixed onto the first `User` entry (or onto `current_user` when `transcript` has no
+/// `User` entries), and consecutive entries with the same role are merged with `"\n\n"`.
+pub fn normalize_messages(
+    transcript: &[TranscriptEntry],
+    current_user: String,
+) -> Vec<TranscriptEntry> {
+    let mut leading = Vec::new();
+    let mut iter = transcript.iter().peekable();
+    while let Some(entry) = iter.peek() {
+        if entry.role != Role::Assistant {
+            break;
+        }
+        leading.push(entry.text.as_str());
+        iter.next();
+    }
+
+    let mut messages: Vec<TranscriptEntry> = Vec::new();
+    for entry in iter {
+        if let Some(last) = messages.last_mut()
+            && last.role == entry.role
+        {
+            last.text.push_str("\n\n");
+            last.text.push_str(&entry.text);
+        } else {
+            messages.push(entry.clone());
+        }
+    }
+
+    if let Some(last) = messages.last_mut()
+        && last.role == Role::User
+    {
+        last.text.push_str("\n\n");
+        last.text.push_str(&current_user);
+    } else {
+        messages.push(TranscriptEntry {
+            role: Role::User,
+            text: current_user,
+        });
+    }
+
+    if !leading.is_empty() {
+        let prefix = leading.join("\n\n");
+        let first = &mut messages[0];
+        first.text = format!("{prefix}\n\n{}", first.text);
+    }
+    messages
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +272,41 @@ mod tests {
 
         assert!(transcript.for_answer().is_empty());
         assert!(transcript.for_orchestrator(4).is_empty());
+    }
+
+    #[test]
+    fn normalize_messages_guarantees_alternating_user_first() {
+        // Empty transcript
+        assert_eq!(
+            normalize_messages(&[], "Fuel?".into()),
+            vec![entry(Role::User, "Fuel?")]
+        );
+        // Leading proactive calls before any pilot turn fold into current_user
+        assert_eq!(
+            normalize_messages(
+                &[entry(Role::Assistant, "[Proactive call] Best lap.")],
+                "Gap?".into()
+            ),
+            vec![entry(Role::User, "[Proactive call] Best lap.\n\nGap?")]
+        );
+        // Leading proactive calls + exchange + consecutive trailing proactive calls
+        let raw = vec![
+            entry(Role::Assistant, "[Proactive call] Best lap."),
+            entry(Role::Assistant, "[Proactive call] Clean exit."),
+            entry(Role::User, "Gap?"),
+            entry(Role::Assistant, "Two seconds."),
+            entry(Role::Assistant, "[Proactive call] Moreau pitted."),
+        ];
+        assert_eq!(
+            normalize_messages(&raw, "Fuel?".into()),
+            vec![
+                entry(
+                    Role::User,
+                    "[Proactive call] Best lap.\n\n[Proactive call] Clean exit.\n\nGap?"
+                ),
+                entry(Role::Assistant, "Two seconds.\n\n[Proactive call] Moreau pitted."),
+                entry(Role::User, "Fuel?"),
+            ]
+        );
     }
 }

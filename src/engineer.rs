@@ -42,7 +42,8 @@ use analyst::{
 };
 use answer::{
     client::{
-        AnswerClient, AnswerEvent, AnswerMode, AnswerReply, AnswerRequest, ReplyLanguage, Route,
+        AnswerClient, AnswerEvent, AnswerMode, AnswerReply, AnswerRequest, Answers, ReplyLanguage,
+        Route,
     },
     prompt::{AnswerTools, build_prompts, build_tools, score_custom_plan_tool_def},
     transcript::{ANSWER_EXCHANGES, SpokenTranscript},
@@ -52,7 +53,7 @@ use commentary::{
     pulse::QuietState,
     session::{CommentaryInput, CommentarySession},
 };
-use futures::future::{BoxFuture, join_all};
+use futures::future::join_all;
 use proactive::{CallOutcome, CallPriority, CallStatus, QueuedCall};
 use scheduler::{
     Release, SchedulerContext, SpeechScheduler, TrackNow, asked_since, is_proactive_stale,
@@ -794,31 +795,6 @@ struct Cloud {
     /// What was said on the radio, sent with each turn: locked only to read or push, never
     /// across a wait
     transcript: Arc<std::sync::Mutex<SpokenTranscript>>,
-}
-
-/// Bono Cloud's answer path, as a conversation's turns run on it: an [`AnswerClient`], or a test's
-/// stand-in for one.
-trait Answers: Send {
-    /// See [`AnswerClient::send_streaming`].
-    fn answer<'a>(
-        &'a mut self,
-        request: AnswerRequest,
-        tools: &'a Tools,
-        steer: Option<Steer>,
-        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
-    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>>;
-}
-
-impl Answers for AnswerClient {
-    fn answer<'a>(
-        &'a mut self,
-        request: AnswerRequest,
-        tools: &'a Tools,
-        steer: Option<Steer>,
-        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
-    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>> {
-        Box::pin(self.send_streaming(request, tools, steer, on_event))
-    }
 }
 
 impl Answerer {
@@ -5719,6 +5695,7 @@ mod tests {
                     text,
                     stop,
                     route: None,
+                    model: None,
                     steered,
                     usage: CLOUD_USAGE,
                 })

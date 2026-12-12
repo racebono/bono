@@ -92,7 +92,6 @@ impl ScheduleTool {
 
     /// [`input_schema`](Self::input_schema) without `condition` triggers or `replace`: for the
     /// v2 answer path's Easy route, which has no SQL to write conditions with
-    #[cfg_attr(not(test), allow(dead_code))] // read by the v2 answer path, still to be built
     pub fn simple_input_schema() -> serde_json::Value {
         input_schema(false)
     }
