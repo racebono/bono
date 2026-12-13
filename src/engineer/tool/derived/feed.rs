@@ -29,8 +29,8 @@ use crate::engineer::{
         },
         priors::ShippedPriors,
         search::{
-            CustomPlan, CustomPlanResult, Expected, PlanSummary, RivalStopSummary, StopForecast,
-            StrategySnapshot, Trigger,
+            CustomPlan, CustomPlanResult, DEFAULT_STAY_OUT_MIN_TIME_S, Expected, MIN_POS_DIFF,
+            PlanSummary, RivalStopSummary, StopForecast, StrategySnapshot, Trigger,
         },
         simulator::{CarSimState, RaceLength, RaceState},
         worker::{Handle, LiveState, WorkerMsg},
@@ -1707,7 +1707,20 @@ fn plan_text(plan: &PlanSummary) -> String {
         expected_text(&plan.expected)
     );
     if let Some(lead) = &plan.lead_over_next {
-        summary.push_str(&format!("; ahead of the next by {}", lead_text(lead)));
+        let stay_out_tie = plan.rank == 1
+            && plan.r#move == Move::StayOut
+            && lead.time_s_mean < 0.0
+            && lead.time_s_mean >= -DEFAULT_STAY_OUT_MIN_TIME_S
+            && lead.pos_mean.abs() <= lead.pos_se.max(MIN_POS_DIFF);
+        if stay_out_tie {
+            summary.push_str(&format!(
+                "; held over next within {:.1} s tie margin (next: {})",
+                DEFAULT_STAY_OUT_MIN_TIME_S,
+                lead_text(lead)
+            ));
+        } else {
+            summary.push_str(&format!("; ahead of the next by {}", lead_text(lead)));
+        }
     }
     if plan.held_for > 0 {
         summary.push_str(&format!("; has led {} restarts in a row", plan.held_for));
@@ -2942,5 +2955,73 @@ mod tests {
         assert_eq!(after.vehicle_id, 2);
         assert!((after.gap_s - 0.6).abs() < 1e-9, "{after:?}");
         assert!(after.passed);
+    }
+
+    #[test]
+    fn plan_text_formats_stay_out_tie_margin_without_negative_ahead_of_next() {
+        let make_plan = |rank: usize, lead: LeadDelta| PlanSummary {
+            r#move: Move::StayOut,
+            rank,
+            expected: Expected {
+                races: 64,
+                pos_mean: 3.0,
+                pos_p10: 2.0,
+                pos_p90: 4.0,
+                laps_mean: 40.0,
+                time_s_mean: 3600.0,
+                time_s_p10: 3590.0,
+                time_s_p90: 3610.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: Some(lead),
+            lead_over_distinct_call: None,
+            held_for: 1,
+            hinges_on: Vec::new(),
+            follows: None,
+        };
+
+        // #1 StayOut held within 0.5 s tie margin with tied positions
+        let tie = make_plan(
+            1,
+            LeadDelta {
+                pos_mean: 0.0,
+                pos_se: 0.02,
+                time_s_mean: -0.4,
+                time_s_se: 0.1,
+            },
+        );
+        let text = plan_text(&tie);
+        assert!(
+            text.contains("; held over next within 0.5 s tie margin (next: "),
+            "{text}"
+        );
+        assert!(!text.contains("ahead of the next by"), "{text}");
+
+        // #1 StayOut with conditional move dropped for large SE (-1.2 s outside 0.5 s margin)
+        let se_held = make_plan(
+            1,
+            LeadDelta {
+                pos_mean: 0.0,
+                pos_se: 0.02,
+                time_s_mean: -1.2,
+                time_s_se: 1.5,
+            },
+        );
+        let text = plan_text(&se_held);
+        assert!(text.contains("; ahead of the next by "), "{text}");
+
+        // #2 StayOut keeps standard phrasing
+        let second = make_plan(
+            2,
+            LeadDelta {
+                pos_mean: 0.0,
+                pos_se: 0.02,
+                time_s_mean: -0.2,
+                time_s_se: 0.1,
+            },
+        );
+        let text = plan_text(&second);
+        assert!(text.contains("; ahead of the next by "), "{text}");
     }
 }

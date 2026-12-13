@@ -29,7 +29,9 @@ const DNF_PENALTY_PLACES: usize = 10;
 /// ...and this long (s) behind the slowest move that didn't, at their common lap
 const DRY_PENALTY_S: f64 = 600.0;
 /// Two moves' paired positions differ only by more than this many places on average
-const MIN_POS_DIFF: f64 = 0.05;
+pub(crate) const MIN_POS_DIFF: f64 = 0.05;
+/// Default deterministic time margin (s) a `box now` must beat `stay out` by when positions tie
+pub(crate) const DEFAULT_STAY_OUT_MIN_TIME_S: f64 = 0.5;
 /// A trigger splits the races only when it happens in at least this share of them, and fails to
 /// in as many: for a hinge, and for the target of a conditional move to stop on its root lap
 /// before the move may be promoted. Below 10% a conditional move is rarely more than its plain
@@ -63,6 +65,10 @@ pub struct SearchConfig {
     /// A conditional move is promoted ahead of staying out and the best `box now` only on a
     /// paired gain over both of more than this (s), and a standard error, or on position
     pub conditional_min_time_s: f64,
+    /// When `stay out` is legal and within `max_run_dry_prob`, a `box now` with tied positions
+    /// must beat `stay out` by strictly more than this deterministic margin (s, no SE) to rank
+    /// above it
+    pub stay_out_min_time_s: f64,
     /// The class car directly ahead is a `box opposite` / `mirror` target within this gap (s)
     pub reaction_gap_s: f64,
     /// The most races an analyst's query replays (see [`SearchSession::score_custom_plan`])
@@ -77,6 +83,7 @@ impl Default for SearchConfig {
             max_run_dry_prob: 0.015,
             pos_tie_z: 1.0,
             conditional_min_time_s: 0.5,
+            stay_out_min_time_s: DEFAULT_STAY_OUT_MIN_TIME_S,
             reaction_gap_s: 5.0,
             max_query_races: MAX_QUERY_RACES,
         }
@@ -1195,6 +1202,21 @@ fn beats(a: &[RaceRow], b: &[RaceRow], config: &SearchConfig) -> bool {
     }
 }
 
+/// Whether a `box now` move clears the deterministic margin over `stay out`: the run-dry gate,
+/// a position gain beyond the noise, or a deterministic time gain strictly above
+/// `config.stay_out_min_time_s` (no SE)
+fn box_clears_stay_out(box_rows: &[RaceRow], stay_rows: &[RaceRow], config: &SearchConfig) -> bool {
+    if let Some(wins) = gate(box_rows, stay_rows, config) {
+        return wins;
+    }
+    let lead = lead(box_rows, stay_rows, |_| true);
+    if positions_differ(&lead, config) {
+        lead.pos_mean > 0.0
+    } else {
+        lead.time_s_mean > config.stay_out_min_time_s
+    }
+}
+
 /// The simplicity guard: conditional move `c` may rank above unconditional `u` only when it does
 /// meaningfully better: the run-dry gate, a position gain beyond the noise, or a time gain of
 /// more than the config's margin and a standard error with positions tied
@@ -1233,6 +1255,29 @@ fn rank(
             }
         }
         order.push(left.remove(best));
+    }
+
+    // StayOut tie-break (before the conditional simplicity guard): when StayOut is legal and
+    // within the run-dry cap, promote it ahead of any BoxNow that fails `box_clears_stay_out`
+    // while preserving the relative order among BoxNow moves.
+    if let Some(stay_pos) = order.iter().position(|&m| moves[m] == Move::StayOut)
+        && p_dry(rows[order[stay_pos]]) <= config.max_run_dry_prob
+    {
+        let stay_rows = rows[order[stay_pos]];
+        let is_box = |idx: usize| matches!(moves[order[idx]], Move::BoxNow(_));
+        let last_clearing = (0..stay_pos)
+            .rev()
+            .find(|&k| is_box(k) && box_clears_stay_out(rows[order[k]], stay_rows, config));
+        let insert_at = match last_clearing {
+            Some(k) => Some(k + 1),
+            None => (0..stay_pos).find(|&k| is_box(k)),
+        };
+        if let Some(target) = insert_at
+            && target < stay_pos
+        {
+            let stay_move = order.remove(stay_pos);
+            order.insert(target, stay_move);
+        }
     }
 
     let first = |f: fn(&Move) -> bool| order.iter().copied().find(|&m| f(&moves[m]));
@@ -1684,21 +1729,24 @@ mod tests {
                 .map(|i| row(3.0, 3000.0 + noise(i) - gain, false))
                 .collect::<Vec<_>>()
         };
+        // `boxed` is only 0.1 s ahead of `stay`, so the 0.5 s StayOut tie-break keeps `stay`
+        // ahead of `boxed`; the conditional guard still drops `BoxOpposite` below both when its
+        // gain or split share is too small and promotes it above both at +1.0 s with 50% split.
         let (stay, boxed) = (at(0.0), at(0.1));
         let split = [None, None, Some(0.5)];
         assert_eq!(
             rank(&moves, &[&stay, &boxed, &at(0.3)], &split, &config),
-            [1, 0, 2]
+            [0, 1, 2]
         );
         assert_eq!(
             rank(&moves, &[&stay, &boxed, &at(1.0)], &split, &config),
-            [2, 1, 0]
+            [2, 0, 1]
         );
         // Nor one well ahead whose target hardly ever stops (or always does)
         for share in [0.05, 0.95] {
             let shares = [None, None, Some(share)];
             let order = rank(&moves, &[&stay, &boxed, &at(1.0)], &shares, &config);
-            assert_eq!(order, [1, 0, 2]);
+            assert_eq!(order, [0, 1, 2]);
         }
 
         // 3) A car behind us is no target until its stop is requested, and then only within a
@@ -2365,6 +2413,119 @@ mod tests {
             snap.plans[1..]
                 .iter()
                 .all(|p| p.lead_over_distinct_call.is_none())
+        );
+    }
+
+    #[test]
+    fn stay_out_holds_first_over_near_tie_box_now_within_margin() {
+        let config = SearchConfig::default();
+        assert!((config.stay_out_min_time_s - 0.5).abs() < 1e-12);
+        let moves = [Move::StayOut, Move::BoxNow(new_set(medium()))];
+
+        // BoxNow leads by +0.4 s (within 0.5 s) with tied positions and zero SE -> StayOut stays #1
+        let stay_rows: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.4, false)).collect();
+        let box_rows: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.0, false)).collect();
+        assert_eq!(
+            rank(&moves, &[&stay_rows, &box_rows], &[None, None], &config),
+            [0, 1]
+        );
+
+        // BoxNow leads by +0.6 s (> 0.5 s) even with large paired SE (~2.0 s) -> BoxNow takes #1
+        let stay_noisy: Vec<RaceRow> = (0..64)
+            .map(|i| row(3.0, 3000.6 + if i % 2 == 0 { 16.0 } else { -16.0 }, false))
+            .collect();
+        let box_noisy: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.0, false)).collect();
+        let l = lead(&box_noisy, &stay_noisy, |_| true);
+        assert!(l.time_s_se > 1.5, "expected high SE, got {}", l.time_s_se);
+        assert_eq!(
+            rank(&moves, &[&stay_noisy, &box_noisy], &[None, None], &config),
+            [1, 0]
+        );
+
+        // BoxNow wins clearly on position with only +0.1 s time lead -> BoxNow takes #1
+        let stay_pos: Vec<RaceRow> = (0..64).map(|_| row(4.0, 3000.1, false)).collect();
+        let box_pos: Vec<RaceRow> = (0..64)
+            .map(|i| row(3.6 + if i % 2 == 0 { 0.1 } else { -0.1 }, 3000.0, false))
+            .collect();
+        assert_eq!(
+            rank(&moves, &[&stay_pos, &box_pos], &[None, None], &config),
+            [1, 0]
+        );
+    }
+
+    #[test]
+    fn stay_out_not_promoted_when_over_run_dry_cap_and_handles_multiple_box_moves() {
+        let config = SearchConfig::default();
+
+        // StayOut over run-dry cap -> BoxNow stays #1 even with 0.0 s time lead
+        let moves_dry = [Move::StayOut, Move::BoxNow(new_set(medium()))];
+        let stay_dry: Vec<RaceRow> = (0..64).map(|i| row(3.0, 3000.0, i < 4)).collect();
+        let box_safe: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.0, false)).collect();
+        assert_eq!(
+            rank(&moves_dry, &[&stay_dry, &box_safe], &[None, None], &config),
+            [1, 0]
+        );
+
+        // BoxNow(A) clears +0.8 s, BoxNow(B) only +0.2 s -> [BoxNow(A), StayOut, BoxNow(B)]
+        let box_a = Move::BoxNow(new_set(medium()));
+        let box_b = Move::BoxNow(new_set(wet()));
+        let moves = [box_a, box_b, Move::StayOut];
+        let rows_a: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.0, false)).collect();
+        let rows_b: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.6, false)).collect();
+        let rows_stay: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.8, false)).collect();
+        assert_eq!(
+            rank(
+                &moves,
+                &[&rows_a, &rows_b, &rows_stay],
+                &[None, None, None],
+                &config
+            ),
+            [0, 2, 1]
+        );
+
+        // Non-transitive triple where BoxNow(A) beats BoxNow(B) on position, BoxNow(B) clears
+        // StayOut by +0.6 s while BoxNow(A) only beats StayOut by +0.4 s: StayOut lands
+        // immediately after lowest-ranked clearing BoxNow (BoxNow(B)), keeping [A, B, StayOut].
+        let rows_a_cycle: Vec<RaceRow> = (0..64)
+            .map(|i| {
+                // Pos = 2.0 on first 48, 6.0 on last 16 (mean 3.0); time mean 3000.0
+                if i < 48 {
+                    row(2.0, 3000.0, false)
+                } else {
+                    row(6.0, 3000.0, false)
+                }
+            })
+            .collect();
+        let rows_b_cycle: Vec<RaceRow> = (0..64)
+            .map(|i| {
+                // Pos = 2.2 on first 48, 6.2 on last 16 (mean 3.2, loses to A with SE=0); time mean 2999.8
+                if i < 48 {
+                    row(2.2, 2999.8, false)
+                } else {
+                    row(6.2, 2999.8, false)
+                }
+            })
+            .collect();
+        let rows_s_cycle: Vec<RaceRow> = (0..64)
+            .map(|i| {
+                // Pos = 4.0 on first 32, 2.0 on last 32 (mean 3.0, high SE vs A & B so pos ties); time 3000.4
+                if i < 32 {
+                    row(4.0, 3000.4, false)
+                } else {
+                    row(2.0, 3000.4, false)
+                }
+            })
+            .collect();
+        // A beats B (pos_mean=+0.2, se=0), A leads S by +0.4 s (does not clear 0.5 s),
+        // B leads S by +0.6 s (clears 0.5 s) -> order stays [A, B, S]
+        assert_eq!(
+            rank(
+                &moves,
+                &[&rows_a_cycle, &rows_b_cycle, &rows_s_cycle],
+                &[None, None, None],
+                &config
+            ),
+            [0, 1, 2]
         );
     }
 }
