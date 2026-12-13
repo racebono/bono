@@ -528,9 +528,11 @@ impl LapPool {
             .weekend
             .laps
             .values()
-            .filter(|row| row.session == *session && row.is_player)
+            .filter(|row| row.session == *session && row.is_player && row.class == class)
             .collect();
-        let us = cars.iter().find(|car| car.is_player);
+        let us = cars
+            .iter()
+            .find(|car| car.is_player && car.class == class);
         let our_model = us
             .and_then(|car| car.car_model.clone())
             .or_else(|| ours.last().map(|row| row.car_model.clone()));
@@ -1583,6 +1585,9 @@ pub struct FittedCalibration {
     pub pit_costs: PitCosts,
     /// Our class rivals' hidden state, as [`LapPool::infer_rival_states`] reads it
     pub rivals: Vec<RivalStartingState>,
+    /// Dry per-lap use prior (L or %) passed into [`LapPool::infer_rival_states`] when this
+    /// calibration was fitted, kept so [`Self::refresh_rivals`] stays consistent with `fit`
+    rivals_use_prior: Option<f64>,
     /// By vehicle, seconds
     recent_residual_s: BTreeMap<i64, f64>,
     /// Our bodywork damage's pace loss per lap (s), never trimmed as an outlier. The simulator
@@ -1664,6 +1669,28 @@ impl FittedCalibration {
     /// faster, under draw `draw_idx`
     pub fn passing_chance(&self, draw_idx: usize, pace_delta_s: f64) -> f64 {
         self.passing_with(self.draw(draw_idx), pace_delta_s)
+    }
+
+    /// Log lap-time penalty per slower-class car overtaken on track under draw `draw_idx` (`>= 0`)
+    pub fn slower_pass_log_offset(&self, draw_idx: usize) -> f64 {
+        self.draw(draw_idx).lap.shared[self.layout.slower_passed()].max(0.0)
+    }
+
+    /// Log lap-time penalty per faster-class car lapping this car under draw `draw_idx` (`>= 0`)
+    pub fn faster_passed_by_log_offset(&self, draw_idx: usize) -> f64 {
+        self.draw(draw_idx).lap.shared[self.layout.faster_passed_by()].max(0.0)
+    }
+
+    /// Re-infers `rivals` from live `cars` and `pool` without re-running the ridge regressions
+    pub fn refresh_rivals(
+        &mut self,
+        pool: &LapPool,
+        session: &SessionId,
+        class: &str,
+        cars: &[CarNow],
+    ) {
+        self.rivals =
+            pool.infer_rival_states(session, class, self.rivals_use_prior, &self.pit_costs, cars);
     }
 
     /// The tyre-wear multiplier the wear is scaled by
@@ -1953,36 +1980,52 @@ impl LapPool {
         let uses_energy = self
             .batches()
             .flat_map(|batch| batch.laps.values())
-            .any(|row| row.class == ctx.class && row.energy_start_pct.is_some_and(|e| e > 0.0));
+            .any(|row| row.class == ctx.class && row.energy_start_pct.is_some_and(|e| e > 0.0))
+            || ctx
+                .cars
+                .iter()
+                .any(|car| car.class == ctx.class && car.energy_left_pct.is_some_and(|e| e > 0.0));
         let pit_costs =
             self.estimate_pit_costs(&ctx.track, &ctx.class, uses_energy, ctx.min_stop_s, priors);
-        let us = ctx.cars.iter().find(|car| car.is_player);
+        let us = ctx
+            .cars
+            .iter()
+            .find(|car| car.is_player && car.class == ctx.class);
         let our_vehicle_id = us.map(|car| car.vehicle_id).or_else(|| {
             self.weekend
                 .laps
                 .values()
-                .find(|row| row.session == ctx.session && row.is_player)
+                .find(|row| row.session == ctx.session && row.is_player && row.class == ctx.class)
                 .map(|row| row.vehicle_id)
         });
         let full = if uses_energy {
             100.0
         } else {
             us.and_then(|car| tank(car.tank_capacity_l))
+                .or_else(|| {
+                    ctx.cars
+                        .iter()
+                        .filter(|car| car.class == ctx.class)
+                        .find_map(|car| tank(car.tank_capacity_l))
+                })
                 .unwrap_or(UNKNOWN_TANK_L)
         };
         let fuel_use_multiplier = multiplier(ctx.fuel_use_multiplier);
 
         let (use_mean, use_draws) = self.fit_use(ctx, uses_energy, full, rng);
         // Ours, dry, for our rivals' burn prior and their hidden load. Read from our laps or the
-        // game, else a guess that Stage 1.2 makes itself
+        // game, or from the class's fitted energy burn for an energy other class, else a guess
+        // that Stage 1.2 makes itself
         let our_use =
             (use_mean.level(our_vehicle_id) + use_mean.shared[0]).exp() * fuel_use_multiplier;
         let our_use_read = our_vehicle_id.is_some_and(|v| use_mean.levels.contains_key(&v))
-            || valid(ctx.game_use_per_lap).is_some();
+            || valid(ctx.game_use_per_lap).is_some()
+            || (uses_energy && our_vehicle_id.is_none() && !use_mean.levels.is_empty());
+        let rivals_use_prior = our_use_read.then_some(our_use);
         let rivals = self.infer_rival_states(
             &ctx.session,
             &ctx.class,
-            our_use_read.then_some(our_use),
+            rivals_use_prior,
             &pit_costs,
             &ctx.cars,
         );
@@ -2053,6 +2096,7 @@ impl LapPool {
             passing,
             pit_costs,
             rivals,
+            rivals_use_prior,
             recent_residual_s,
             damage_residual_s,
             low_confidence,
@@ -6184,5 +6228,268 @@ mod tests {
             "wild 65 s spin must be trimmed while keeping 29 s cold-tyre stop: {}",
             costs.lane_loss_s
         );
+    }
+
+    #[test]
+    fn other_class_fit_isolates_player_telemetry_and_detects_live_energy() {
+        let mut pool = LapPool::new();
+        // Player drives fuel-only LMP2; zero completed GT3 laps yet (Lap 1)
+        for l in 1..=4 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "LMP2".into(),
+                time_s: Some(94.0),
+                fuel_start_l: Some(75.0 - 2.6 * (l - 1) as f64),
+                fuel_used_l: Some(2.6),
+                energy_start_pct: None,
+                energy_used_pct: None,
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            class: "GT3".into(),
+            cars: vec![
+                CarNow {
+                    vehicle_id: 1,
+                    is_player: true,
+                    class: "LMP2".into(),
+                    car_model: Some("Oreca 07".into()),
+                    laps_completed: 4,
+                    tank_capacity_l: Some(75.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                },
+                CarNow {
+                    vehicle_id: 20,
+                    is_player: false,
+                    class: "GT3".into(),
+                    car_model: Some("Ferrari 296".into()),
+                    laps_completed: 0,
+                    tank_capacity_l: Some(120.0),
+                    energy_left_pct: Some(92.0),
+                    in_garage: false,
+                    finish_status: None,
+                },
+                CarNow {
+                    vehicle_id: 21,
+                    is_player: false,
+                    class: "GT3".into(),
+                    car_model: Some("Porsche 911".into()),
+                    laps_completed: 0,
+                    tank_capacity_l: Some(120.0),
+                    energy_left_pct: Some(90.0),
+                    in_garage: false,
+                    finish_status: None,
+                },
+            ],
+            game_use_per_lap: None,
+            live_damage: None,
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert!(cal.uses_energy, "GT3 live energy_left_pct must set uses_energy");
+        assert_eq!(cal.our_vehicle_id, None);
+        assert_eq!(cal.damage_residual_s, 0.0);
+        assert_eq!(cal.rivals.len(), 2);
+        for r in &cal.rivals {
+            assert!(r.uses_energy);
+            // Must NOT inherit player LMP2's 2.6 L/lap fuel burn
+            assert!(
+                (r.fuel.burn_per_lap.mean - 2.6).abs() > 0.5,
+                "GT3 rival inherited LMP2 burn: {:?}",
+                r.fuel.burn_per_lap
+            );
+        }
+    }
+
+    #[test]
+    fn other_class_fuel_fit_uses_class_tank_and_energy_fit_uses_class_mean_burn() {
+        // 1) Fuel-only other class (LMP2, 75 L tank) alongside player GT3 (120 L tank)
+        let mut pool = LapPool::new();
+        for l in 1..=3 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "GT3".into(),
+                time_s: Some(109.0),
+                fuel_start_l: Some(120.0 - 4.0 * (l - 1) as f64),
+                fuel_used_l: Some(4.0),
+                ..lap(1, l)
+            });
+        }
+        let lmp2_ctx = FitContext {
+            class: "LMP2".into(),
+            cars: vec![
+                CarNow {
+                    vehicle_id: 1,
+                    is_player: true,
+                    class: "GT3".into(),
+                    car_model: Some("Ferrari 296".into()),
+                    laps_completed: 3,
+                    tank_capacity_l: Some(120.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                },
+                CarNow {
+                    vehicle_id: 10,
+                    is_player: false,
+                    class: "LMP2".into(),
+                    car_model: Some("Oreca 07".into()),
+                    laps_completed: 3,
+                    tank_capacity_l: Some(75.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                },
+            ],
+            ..fit_ctx()
+        };
+        let lmp2_cal = fit(&pool, &lmp2_ctx);
+        assert!(!lmp2_cal.uses_energy);
+        assert_eq!(lmp2_cal.our_vehicle_id, None);
+        assert_eq!(lmp2_cal.rivals.len(), 1);
+        // Must infer fuel from LMP2's 75 L tank (burn prior = 75 / 25 = 3.0 L/lap), NOT GT3's 4.0 or 120 L
+        assert!(
+            (lmp2_cal.rivals[0].fuel.burn_per_lap.mean - 3.0).abs() < 0.25,
+            "unexpected LMP2 burn prior: {:?}",
+            lmp2_cal.rivals[0].fuel.burn_per_lap
+        );
+
+        // 2) Energy other class (GT3) with 5 clean GT3 laps burning 3.5%/lap -> rivals use ~3.5%/lap
+        //    and `refresh_rivals` updates live energy while preserving the class-mean burn prior
+        let mut gt3_pool = LapPool::new();
+        for l in 2..=6 {
+            gt3_pool.push_lap(LapRow {
+                is_player: false,
+                class: "GT3".into(),
+                time_s: Some(109.0),
+                energy_start_pct: Some(100.0 - 3.5 * (l - 1) as f64),
+                energy_used_pct: Some(3.5),
+                ..lap(20, l)
+            });
+        }
+        let mut cars = vec![
+            CarNow {
+                vehicle_id: 1,
+                is_player: true,
+                class: "LMP2".into(),
+                car_model: Some("Oreca 07".into()),
+                laps_completed: 6,
+                tank_capacity_l: Some(75.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            },
+            CarNow {
+                vehicle_id: 20,
+                is_player: false,
+                class: "GT3".into(),
+                car_model: Some("Ferrari 296".into()),
+                laps_completed: 6,
+                tank_capacity_l: Some(120.0),
+                energy_left_pct: Some(79.0),
+                in_garage: false,
+                finish_status: None,
+            },
+            CarNow {
+                vehicle_id: 21,
+                is_player: false,
+                class: "GT3".into(),
+                car_model: Some("Porsche 911".into()),
+                laps_completed: 0,
+                tank_capacity_l: Some(120.0),
+                energy_left_pct: Some(85.0),
+                in_garage: false,
+                finish_status: None,
+            },
+        ];
+        let gt3_ctx = FitContext {
+            class: "GT3".into(),
+            cars: cars.clone(),
+            ..fit_ctx()
+        };
+        let mut gt3_cal = fit(&gt3_pool, &gt3_ctx);
+        assert!(gt3_cal.uses_energy);
+        let r21 = gt3_cal
+            .rivals
+            .iter()
+            .find(|r| r.vehicle_id == 21)
+            .expect("car 21");
+        assert!(
+            (r21.fuel.burn_per_lap.mean - 3.5).abs() < 0.25,
+            "car 21 should use fitted GT3 class-mean burn (~3.5%/lap), got {:?}",
+            r21.fuel.burn_per_lap
+        );
+
+        // Live mid-lap refuel on car 21 -> refresh_rivals updates live energy without full refit
+        cars[2].energy_left_pct = Some(99.0);
+        gt3_cal.refresh_rivals(&gt3_pool, &race(), "GT3", &cars);
+        let r21_after = gt3_cal
+            .rivals
+            .iter()
+            .find(|r| r.vehicle_id == 21)
+            .expect("car 21 refreshed");
+        assert!((r21_after.fuel.now.mean - 99.0).abs() < 1e-6);
+        assert!((r21_after.fuel.burn_per_lap.mean - 3.5).abs() < 0.25);
+    }
+
+    #[test]
+    fn traffic_log_offset_accessors_are_non_negative_and_match_linear_terms() {
+        let mut pool = LapPool::new();
+        for l in 2..=15 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(94.0),
+                slower_passed: 0,
+                faster_passed_by: 0,
+                ..lap(1, l)
+            });
+        }
+        for l in 16..=25 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(95.0),
+                slower_passed: 2,
+                faster_passed_by: 0,
+                ..lap(1, l)
+            });
+        }
+        for l in 26..=35 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(94.7),
+                slower_passed: 0,
+                faster_passed_by: 1,
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &fit_ctx());
+        let med = Compound::from_name("Medium");
+        for draw in 0..DRAWS {
+            let slow = cal.slower_pass_log_offset(draw);
+            let fast = cal.faster_passed_by_log_offset(draw);
+            assert!(slow >= 0.0 && slow.is_finite());
+            assert!(fast >= 0.0 && fast.is_finite());
+            let base = cal.lap_time_s(draw, 1, &cond(&med, 0.0, 5.0, 30.0));
+            let with_slow = cal.lap_time_s(
+                draw,
+                1,
+                &LapConditions {
+                    slower_passed: 2.0,
+                    ..cond(&med, 0.0, 5.0, 30.0)
+                },
+            );
+            let with_fast = cal.lap_time_s(
+                draw,
+                1,
+                &LapConditions {
+                    faster_passed_by: 3.0,
+                    ..cond(&med, 0.0, 5.0, 30.0)
+                },
+            );
+            assert!((with_slow - base * (2.0 * slow).exp()).abs() < 1e-9);
+            assert!((with_fast - base * (3.0 * fast).exp()).abs() < 1e-9);
+        }
     }
 }
