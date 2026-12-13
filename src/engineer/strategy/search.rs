@@ -2192,6 +2192,8 @@ mod tests {
             our_later_stops: Vec::new(),
             rain_reached_level2_by_lap: None,
             rival_ahead_pitted_lap1: false,
+            outlap_slower_passed: 0,
+            outlap_blocked_laps: 0,
         }
     }
 
