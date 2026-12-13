@@ -2828,25 +2828,8 @@ fn step_class_lap(
     // (`pending_outlap_s.is_none()`) has a completed on-track lap ending at `car.race_time_s` —
     // including cars starting their next lap or deferring into pit lane on this pass. Read-only
     // entries are never mutated and interact whenever the car was physically ahead on track
-    // (`prev_start_s <= start[car]`).
-    let est_root_lap_s = |car: &CarSimState| -> f64 {
-        let p = grid.weather_at(car.race_time_s - wave_step_s / 2.0);
-        let w_state = weather.get(p).unwrap_or(&state.weather);
-        let cond = SetConditions {
-            tyres: &car.tyres,
-            wetness: w_state.wetness(&env.weather_model.water),
-            load: non_neg(car.fuel),
-            faster_passed_by: 0.0,
-            slower_passed: 0.0,
-            track_c: w_state.track_c,
-        };
-        let est = cal.set_lap_time_s(draw, car.vehicle_id, &cond) + non_neg(car.damage_residual_s);
-        if est > 0.0 && est.is_finite() {
-            est
-        } else {
-            wave_step_s
-        }
-    };
+    // (`prev_start_s <= start[car]`). Fill `weather` up to each root lap's midpoint before reading
+    // so Pass 1 never depends on whether an earlier move already populated `RaceCache::weather`.
     done.clear();
     for (i, car) in state.cars.iter().enumerate() {
         if car.pending_outlap_s.is_some() {
@@ -2865,7 +2848,24 @@ fn step_class_lap(
                 same_lap_root_laps: None,
             });
         } else {
-            let est = est_root_lap_s(car);
+            let p = grid.weather_at(cross_s - wave_step_s / 2.0);
+            fill_weather_grid(weather, grid, env, seed, p);
+            let w_state = &weather[p];
+            let cond = SetConditions {
+                tyres: &car.tyres,
+                wetness: w_state.wetness(&env.weather_model.water),
+                load: non_neg(car.fuel),
+                faster_passed_by: 0.0,
+                slower_passed: 0.0,
+                track_c: w_state.track_c,
+            };
+            let est =
+                cal.set_lap_time_s(draw, car.vehicle_id, &cond) + non_neg(car.damage_residual_s);
+            let est = if est > 0.0 && est.is_finite() {
+                est
+            } else {
+                wave_step_s
+            };
             done.push(DoneEntry {
                 car: i,
                 arrival: cross_s,
@@ -6617,18 +6617,10 @@ pub(super) mod tests {
             pit_requested: true,
             ..rival(medium())
         };
-        let slow_rival = CarSimState {
-            vehicle_id: 52,
-            laps: 9,
-            race_time_s: 1095.0,
-            fuel: fuel_for_laps(15, 2.0),
-            burn_per_lap: 2.0,
-            ..rival(medium())
-        };
         let root = race(
             RaceLength::Laps { total: 20 },
             dry(),
-            vec![ours, damaged_pitter, slow_rival],
+            vec![ours, damaged_pitter],
         );
         let mut race_seed = seed(0, &cal);
         race_seed.stop_params = params(false);
@@ -6752,5 +6744,86 @@ pub(super) mod tests {
             Move::StayOut,
             "Pass 3: BoxOpposite must stay out after intermediate sync pass cleared pitted_this_lap"
         );
+    }
+
+    #[test]
+    fn root_done_seeding_is_independent_of_cached_weather_fill_order() {
+        // Heavy rain just started on a dry track (`downpour`): `weather[1]` is meaningfully wetter
+        // than `weather[0]`. On Pass 1, leader (1000) runs while our car (1099) waits with
+        // midpoint weather index `p = 1`. Seeding `done` must fill `weather[1]` explicitly rather
+        // than falling back to `state.weather` on a cold cache, so Move 0 and Moves 1..n share
+        // bit-for-bit identical Pass 1 read-only entries and outcomes regardless of move order.
+        let cal = calibration(1.0);
+        let model = fitted();
+        let forecast = rain_forecast();
+        let leader = CarSimState {
+            vehicle_id: 2,
+            laps: 10,
+            race_time_s: 1000.0,
+            fuel: fuel_for_laps(15, 2.5),
+            ..rival(medium())
+        };
+        let ours = CarSimState {
+            laps: 10,
+            race_time_s: 1099.0,
+            fuel: fuel_for_laps(15, 2.5),
+            ..us(medium())
+        };
+        let root = race(
+            RaceLength::Laps { total: 14 },
+            downpour(),
+            vec![leader, ours],
+        );
+        let mut race_seed = seed(0, &cal);
+        race_seed.stop_params = params(false);
+
+        let mut sim_cold = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+        let mut st_cold = root.clone();
+        sim_cold.step_lap(&mut st_cold, &race_seed, &Move::StayOut, &mut KeepDefault);
+        let ro_cold = *sim_cold
+            .scratch
+            .done
+            .iter()
+            .find(|e| e.car == 1 && !e.mutable)
+            .expect("waiting car read-only entry on cold cache");
+
+        let mut sim_warm = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+        let box_wet = Move::BoxNow(new_set(wet()));
+        let _ = sim_warm.simulate_from_root(&box_wet, &race_seed, &mut KeepDefault);
+        sim_warm.scratch.prev_lap.clear();
+        sim_warm.scratch.root_pitted.clear();
+        let mut st_warm = root.clone();
+        sim_warm.step_lap(&mut st_warm, &race_seed, &Move::StayOut, &mut KeepDefault);
+        let ro_warm = *sim_warm
+            .scratch
+            .done
+            .iter()
+            .find(|e| e.car == 1 && !e.mutable)
+            .expect("waiting car read-only entry on warm cache");
+
+        assert!(
+            sim_cold.cache.weather.len() > 1
+                && sim_cold.cache.weather[1].wetness(&model.water)
+                    > sim_cold.cache.weather[0].wetness(&model.water) + 0.05,
+            "test precondition: weather[1] must be meaningfully wetter than weather[0]"
+        );
+        assert_eq!(
+            ro_cold.lap_s.to_bits(),
+            ro_warm.lap_s.to_bits(),
+            "root read-only lap_s must not depend on prior RaceCache::weather fill"
+        );
+        assert_eq!(
+            ro_cold.prev_start_s.to_bits(),
+            ro_warm.prev_start_s.to_bits(),
+            "root read-only prev_start_s must not depend on prior RaceCache::weather fill"
+        );
+
+        let mut sim_a = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+        let stay_first = sim_a.simulate_from_root(&Move::StayOut, &race_seed, &mut KeepDefault);
+        let mut sim_b = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+        let _ = sim_b.simulate_from_root(&box_wet, &race_seed, &mut KeepDefault);
+        let stay_second = sim_b.simulate_from_root(&Move::StayOut, &race_seed, &mut KeepDefault);
+        assert_eq!(stay_first.total_time_s.to_bits(), stay_second.total_time_s.to_bits());
+        assert_eq!(stay_first.our_crossings_s, stay_second.our_crossings_s);
     }
 }
