@@ -1817,6 +1817,9 @@ struct Scratch {
     order: Vec<usize>,
     /// Processed, in ascending arrival order
     done: Vec<usize>,
+    /// Each car's last simulated on-track lap `(start_s, arrival_s, lap_s)` for physical straddle
+    /// checks and pace delta against waiting (`!runs_track`) cars
+    prev_lap: Vec<Option<(f64, f64, f64)>>,
 }
 
 /// What a simulator reads and never changes
@@ -2054,6 +2057,7 @@ fn fill_class_ahead(
     env: &Env,
     class_cal: &FittedCalibration,
     class_compounds: &[Compound],
+    class_step_s: f64,
     class_horizon: usize,
     our_id: Option<i64>,
     seed: &RaceSeedBundle,
@@ -2070,8 +2074,15 @@ fn fill_class_ahead(
         ahead.resize_with(step + 1, || None);
     }
     let w = &weather[2 * step];
+    let elapsed_class_steps = if our_id.is_some() || step == 0 {
+        step as f64
+    } else if class_step_s > 0.0 && class_step_s.is_finite() && grid.step_s.is_finite() {
+        step as f64 * grid.step_s / class_step_s
+    } else {
+        step as f64
+    };
     let laps = class_horizon
-        .saturating_sub((step as f64 / HORIZON_SHARE) as usize)
+        .saturating_sub((elapsed_class_steps / HORIZON_SHARE) as usize)
         .max(1)
         .min(MAX_LAPS_AHEAD);
     let (ref_lap_s, steps) = if our_id.is_some() {
@@ -2186,12 +2197,21 @@ impl RaceCache {
             let mut tracks = Vec::with_capacity(state.cars.len());
             for car in &mut state.cars {
                 if car.pending_outlap_s.is_some() {
-                    // Already completing a pit stop at root: ensure post-stop fuel so it won't
-                    // immediately double-pit on its out-lap, and emit no pre-exit on-track lap.
+                    // Already completing a pit stop at root: ensure post-stop fuel and fresh,
+                    // intact tyres so a car pitting for a puncture or worn set won't immediately
+                    // double-pit on its out-lap, and emit no pre-exit on-track lap.
                     let target = car
                         .tank
                         .min(fuel_for_laps(laps_left.max(1), car.burn_per_lap));
                     car.fuel = car.fuel.max(target);
+                    for tyre in &mut car.tyres {
+                        tyre.flat = false;
+                        tyre.detached = false;
+                        tyre.laps = 0.0;
+                        if tyre.tread_pct.is_some() {
+                            tyre.tread_pct = Some(100.0);
+                        }
+                    }
                     tracks.push(OtherCarTrack::default());
                 } else {
                     let cond = SetConditions {
@@ -2218,6 +2238,7 @@ impl RaceCache {
             }
 
             other_ahead.clear();
+            other_scratch.prev_lap.clear();
             let mut passes = 0;
             while passes < MAX_SIM_LAPS && !state.finished() {
                 step_class_lap(
@@ -2374,6 +2395,7 @@ impl<'a> Simulator<'a> {
             return outcome;
         };
         let mut state = root.clone();
+        self.scratch.prev_lap.clear();
         self.cache.start(&self.env, seed);
         // A lap more than the clock gives the leader: a timed race can run one longer
         let laps_left = root.leader_laps_left(self.cache.step_s) + 1;
@@ -2496,6 +2518,9 @@ impl<'a> Simulator<'a> {
         root_move: &Move,
         hook: &mut dyn DecisionHook,
     ) -> LapResult {
+        if self.cache.race_id != Some(seed.race_id) {
+            self.scratch.prev_lap.clear();
+        }
         self.cache.start(&self.env, seed);
         let grid = self.cache.grid();
         let Self {
@@ -2584,9 +2609,14 @@ fn step_class_lap(
         wetness,
         order,
         done,
+        prev_lap,
     } = scratch;
     let (race_id, draw) = (seed.race_id, seed.draw_idx);
     let n = state.cars.len();
+    if prev_lap.len() != n {
+        prev_lap.clear();
+        prev_lap.resize(n, None);
+    }
     let flag_s = state.flag_s();
     let until = state.until_s(class_step_s);
     let mid_lap = |t: f64| grid.weather_at(t + class_step_s / 2.0);
@@ -2615,6 +2645,7 @@ fn step_class_lap(
                 env,
                 cal,
                 class_compounds,
+                class_step_s,
                 class_horizon,
                 our_id,
                 seed,
@@ -2901,9 +2932,8 @@ fn step_class_lap(
     // Track order, front to back: waiting non-deferred cars where they crossed S/F, then cars
     // running on track in this wave by when they set off. All cars running in the same
     // chronological wave duel regardless of lap count (catching lapped cars on pit exit and on
-    // track); waiting (!runs_track) cars only interact on matching lap counts and are never
-    // mutated.
-    let laps_after = |i: usize| state.cars[i].laps + u32::from(runs_track[i]);
+    // track). Waiting (!runs_track) non-finished cars are never mutated, and interact whenever
+    // they were physically ahead on track (`prev_start_s <= start[car]`).
     done.clear();
     done.extend((0..n).filter(|&i| !runs_track[i] && state.cars[i].pending_outlap_s.is_none()));
     done.sort_unstable_by(|&a, &b| arrival[a].total_cmp(&arrival[b]));
@@ -2914,6 +2944,15 @@ fn step_class_lap(
     blocked.resize(n, false);
     let gap_s = non_neg(cal.passing.min_blocked_gap_s);
     let duel_s = non_neg(cal.passing.duel_loss_s);
+    let waiting_lap = |ahead: usize, ahead_arrival: f64| -> (f64, f64) {
+        if let Some((ps, pa, pl)) = prev_lap[ahead]
+            && (pa - ahead_arrival).abs() < 1e-6
+        {
+            (ps, pl)
+        } else {
+            (ahead_arrival - class_step_s, class_step_s)
+        }
+    };
     for &car in order.iter() {
         let mut place = done.len();
         let mut rng = None;
@@ -2926,21 +2965,21 @@ fn step_class_lap(
                 place -= 1;
                 continue;
             }
-            if !runs_track[ahead] && laps_after(ahead) != laps_after(car) {
-                place -= 1;
-                continue;
-            }
+            let pace_s = if runs_track[ahead] {
+                lap_s[ahead] - lap_s[car]
+            } else {
+                let (prev_start_s, prev_lap_s) = waiting_lap(ahead, arrival[ahead]);
+                if prev_start_s > start[car] {
+                    place -= 1;
+                    continue;
+                }
+                prev_lap_s - lap_s[car]
+            };
             if arrival[car] >= arrival[ahead] {
                 arrival[car] = arrival[ahead] + gap_s;
                 blocked[car] = true;
                 break;
             }
-            // A car waiting at the line is taken as on our pace
-            let pace_s = if runs_track[ahead] {
-                lap_s[ahead] - lap_s[car]
-            } else {
-                0.0
-            };
             let chance = cal.passing_chance(draw, pace_s);
             let rng = rng.get_or_insert_with(|| {
                 let id = state.cars[car].vehicle_id;
@@ -2959,8 +2998,10 @@ fn step_class_lap(
                         k += 1;
                     }
                 } else {
-                    // Never mutate a waiting car's S/F crossing time
-                    arrival[car] = (arrival[car] + duel_s).min(arrival[ahead] - 1e-3);
+                    // Never mutate a waiting car's S/F crossing time or move `car` backward
+                    arrival[car] = (arrival[car] + duel_s)
+                        .min(arrival[ahead] - 1e-3)
+                        .max(arrival[car]);
                     place -= 1;
                 }
             } else {
@@ -2980,6 +3021,7 @@ fn step_class_lap(
             continue;
         }
         car.race_time_s = arrival[i];
+        prev_lap[i] = Some((start[i], arrival[i], lap_s[i]));
         car.fuel -= non_neg(car.burn_per_lap);
         for (c, tyre) in car.tyres.iter_mut().enumerate() {
             tyre.laps = non_neg(tyre.laps) + 1.0;
@@ -5845,5 +5887,240 @@ pub(super) mod tests {
             total_blocked >= 6,
             "expected consecutive blocked laps behind lapped LMP2, got {total_blocked}"
         );
+    }
+
+    #[test]
+    fn leader_on_track_lapping_does_not_ghost_waiting_lapped_car() {
+        // Impossible-to-pass circuit so catching a lapped backmarker must block the leader instead
+        // of ghosting straight past when the backmarker waits on the catch pass.
+        let mut pool = LapPool::new();
+        for lap in 1..=60 {
+            pool.push_lap(pool_lap(50, lap, 94.0, None));
+            let ahead = CarAhead {
+                vehicle_id: 50,
+                gap_s: 0.5,
+                passed: false,
+            };
+            pool.push_lap(pool_lap(51, lap, 92.5, Some(ahead)));
+        }
+        let cal = calibration_from(&pool, 1.0, &[medium(), wet()]);
+        let model = never_rains();
+        let forecast = dry_forecast();
+
+        // Use fitted vehicle IDs (51 = ~92.5 s/lap leader, 50 = ~94 s/lap + 2 s damage = ~96 s/lap
+        // lapped backmarker) so Pass 1 reliably runs both (1000 -> ~1092.5, 1090 -> ~1186) and
+        // Pass 2 runs leader (~1092.5 -> ~1185) while backmarker waits at ~1186 (!runs_track).
+        let ours = CarSimState {
+            vehicle_id: 51,
+            laps: 10,
+            race_time_s: 1000.0,
+            fuel: fuel_for_laps(10, 2.5),
+            ..us(medium())
+        };
+        let backmarker = CarSimState {
+            vehicle_id: 50,
+            laps: 9,
+            race_time_s: 1090.0,
+            fuel: fuel_for_laps(10, 2.5),
+            damage_residual_s: 3.5,
+            ..rival(medium())
+        };
+        let root = race(RaceLength::Laps { total: 13 }, dry(), vec![ours, backmarker]);
+        let mut blocked_count = 0usize;
+        let mut waited_count = 0usize;
+        for race_id in 0..8 {
+            let mut race_seed = seed(race_id, &cal);
+            race_seed.stop_params = params(false);
+            let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+            let mut state = root.clone();
+            // Pass 1: both run
+            sim.step_lap(&mut state, &race_seed, &Move::StayOut, &mut KeepDefault);
+            assert!(sim.scratch.runs_track[0] && sim.scratch.runs_track[1]);
+            // Pass 2: leader catches waiting backmarker on track
+            sim.step_lap(&mut state, &race_seed, &Move::StayOut, &mut KeepDefault);
+            if !sim.scratch.runs_track[1] {
+                waited_count += 1;
+            }
+            if sim.scratch.blocked[0] {
+                blocked_count += 1;
+            }
+        }
+        assert_eq!(waited_count, 8, "backmarker should wait on Pass 2 in all 8 draws");
+        assert!(
+            blocked_count >= 7,
+            "leader must duel/block against waiting lapped car on catch pass, got {blocked_count}/8"
+        );
+    }
+
+    #[test]
+    fn midfield_deferred_pit_exit_does_not_ghost_waiting_lapped_car_near_wave_boundary() {
+        let mut pool = LapPool::new();
+        for lap in 1..=60 {
+            pool.push_lap(pool_lap(50, lap, 94.0, None));
+            let ahead = CarAhead {
+                vehicle_id: 50,
+                gap_s: 0.5,
+                passed: false,
+            };
+            pool.push_lap(pool_lap(51, lap, 92.5, Some(ahead)));
+        }
+        let cal = calibration_from(&pool, 1.0, &[medium(), wet()]);
+        let model = never_rains();
+        let forecast = dry_forecast();
+
+        // Pass 1 until_s is leader (2400) + step (~94) = ~2494. Blocker at 2491 (< until) runs
+        // Pass 1 to ~2589 and waits in Pass 2; our midfield car at 2458 pits (~35 s + fuel ->
+        // deferred exit around ~2495-2499, just behind blocker's 2491 start) and catches it on
+        // Pass 2 while the blocker is waiting (!runs_track) with a lower lap count.
+        let leader = CarSimState {
+            vehicle_id: 2,
+            laps: 24,
+            race_time_s: 2400.0,
+            fuel: fuel_for_laps(15, 2.5),
+            ..rival(medium())
+        };
+        let ours = CarSimState {
+            laps: 24,
+            race_time_s: 2458.0,
+            fuel: fuel_for_laps(3, 2.5),
+            ..us(medium())
+        };
+        let blocker = CarSimState {
+            vehicle_id: 3,
+            laps: 23,
+            race_time_s: 2491.0,
+            fuel: fuel_for_laps(15, 0.5),
+            burn_per_lap: 0.5,
+            damage_residual_s: 6.0,
+            ..rival(medium())
+        };
+        let root = race(
+            RaceLength::Laps { total: 30 },
+            dry(),
+            vec![leader, ours, blocker],
+        );
+        let mut total_blocked = 0u32;
+        for race_id in 0..8 {
+            let mut race_seed = seed(race_id, &cal);
+            race_seed.stop_params = params(false);
+            race_seed.pit_costs.lane_loss_s = 35.0;
+            let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+            let out = sim.simulate_from_root(&Move::BoxNow(keep()), &race_seed, &mut KeepDefault);
+            assert!(!out.ran_dry && out.reached_flag);
+            total_blocked += out.outlap_blocked_laps;
+        }
+        assert!(
+            total_blocked >= 6,
+            "deferred midfield pit exit must not ghost waiting wave-boundary blocker, got {total_blocked}"
+        );
+    }
+
+    #[test]
+    fn other_class_lookahead_horizon_scales_by_class_step_not_our_grid_step() {
+        let our_cal = class_cal("HYP", 80.0, 0.0, 0.0);
+        let gt3_cal = Arc::new(class_cal("GT3", 120.0, 0.0, 0.0));
+        let model = never_rains();
+        let forecast = dry_forecast();
+
+        let our_root = race(
+            RaceLength::Laps { total: 60 },
+            dry(),
+            vec![CarSimState {
+                laps: 1,
+                race_time_s: 80.0,
+                fuel: fuel_for_laps(65, 2.0),
+                ..us(medium())
+            }],
+        );
+        let sim = Simulator::new(&our_cal, &model, &forecast, &our_root, &[medium(), wet()]);
+        let race_seed = seed(1, &our_cal);
+        let grid = GridSpec {
+            step_s: 80.0,
+            start_s: 0.0,
+            horizon: 60,
+        };
+        let mut weather = vec![dry()];
+        let mut ahead_steps = Vec::new();
+        let mut other_ahead = Vec::new();
+        // At t = 4080 s (step = 51 in 80 s Hypercar grid), a 120 s GT3 class has done 34 laps
+        // and still has 6 laps left out of class_horizon = 41. Lookahead must cover >= 6 laps,
+        // not truncate to 1 by subtracting our 80 s grid step directly.
+        fill_class_ahead(
+            &mut weather,
+            &mut ahead_steps,
+            &mut other_ahead,
+            grid,
+            &sim.env,
+            &gt3_cal,
+            &[medium(), wet()],
+            120.0,
+            41,
+            None,
+            &race_seed,
+            51,
+        );
+        let look = &other_ahead[51].as_ref().expect("filled").lookahead;
+        assert!(
+            look.laps() >= 6,
+            "expected GT3 lookahead >= 6 laps at step 51, got {}",
+            look.laps()
+        );
+    }
+
+    #[test]
+    fn root_in_pit_lane_other_class_car_with_puncture_does_not_double_pit() {
+        let our_cal = class_cal("LMP2", 90.0, 0.005, 0.0);
+        let gt3_cal = Arc::new(class_cal("GT3", 110.0, 0.0, 0.0));
+        let model = never_rains();
+        let forecast = dry_forecast();
+
+        let our_root = race(
+            RaceLength::Laps { total: 10 },
+            dry(),
+            vec![CarSimState {
+                laps: 1,
+                race_time_s: 90.0,
+                fuel: fuel_for_laps(15, 2.5),
+                ..us(medium())
+            }],
+        );
+        let mut flat_tyres = rival(medium()).tyres;
+        flat_tyres[0].flat = true;
+        for t in &mut flat_tyres {
+            t.laps = 20.0;
+        }
+        let gt3_pitting = CarSimState {
+            vehicle_id: 201,
+            laps: 1,
+            race_time_s: 90.0,
+            pending_outlap_s: Some(115.0),
+            fuel: 1.0,
+            burn_per_lap: 2.0,
+            tank: 60.0,
+            tyres: flat_tyres,
+            ..rival(medium())
+        };
+        let gt3_model = OtherClassModel {
+            class: "GT3".into(),
+            root: race(RaceLength::Laps { total: 6 }, dry(), vec![gt3_pitting]),
+            cal: gt3_cal,
+            compounds: vec![medium(), wet()],
+        };
+        let mut race_seed = seed(0, &our_cal);
+        race_seed.stop_params = params(false);
+        let mut sim = Simulator::new(&our_cal, &model, &forecast, &our_root, &[medium(), wet()])
+            .with_other_classes(std::slice::from_ref(&gt3_model));
+        sim.cache.start(&sim.env, &race_seed);
+        let laps = &sim.cache.other_tracks[0].laps;
+        assert!(laps.len() >= 3, "expected post-exit laps, got {laps:?}");
+        // Must exit at ~115 s and run continuously with no immediate double-pit gap
+        assert!((laps[0].start_s - 115.0).abs() < 1e-6, "{laps:?}");
+        for pair in laps.windows(2) {
+            let gap = pair[1].start_s - pair[0].arrival_s;
+            assert!(
+                gap < 5.0,
+                "punctured root pit-lane car double-pitted (gap={gap:.1}s): {laps:?}"
+            );
+        }
     }
 }

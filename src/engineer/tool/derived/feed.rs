@@ -190,6 +190,11 @@ struct Followed {
     green_s: Option<f64>,
     /// Each car's latest `pit_state`
     pit: BTreeMap<i64, String>,
+    /// Each car's latest positive `estimated_lap_time` from `standings` (tracked incrementally to
+    /// avoid per-tick full-table scans on unindexed `standings`)
+    estimated_lap_time: BTreeMap<i64, f64>,
+    /// Whether this recording's `standings` table carries `estimated_lap_time`
+    has_estimated_lap_time: bool,
     /// The last tick's, `None` before the first
     signals: Option<Signals>,
     /// Wake-ups not yet sent with a live state
@@ -314,24 +319,38 @@ impl Followed {
     /// The feed on `epoch`'s session, as it is now: its session rows read to the end, and each
     /// car's latest pit state. Caught up at once, so what happened before isn't woken for
     fn start(conn: &Connection, epoch: Epoch) -> rusqlite::Result<Self> {
+        let has_estimated_lap_time =
+            rows(conn, "SELECT estimated_lap_time FROM standings LIMIT 0", []).is_ok();
         let mut f = Self {
             epoch: epoch.id,
             standings_from: epoch.standings_from,
             session_cursor: epoch.session_from - 1,
             standings_cursor: epoch.standings_from - 1,
+            has_estimated_lap_time,
             ..Self::default()
         };
         while f.read_session(conn)? == CHUNK as usize {}
         // The standings are written as they change, so a car's latest row can be far back
-        for r in rows(
-            conn,
+        let sql = if has_estimated_lap_time {
+            "SELECT id, vehicle_id, pit_state, estimated_lap_time FROM standings WHERE id IN \
+             (SELECT MAX(id) FROM standings WHERE id >= ? GROUP BY vehicle_id)"
+        } else {
             "SELECT id, vehicle_id, pit_state FROM standings WHERE id IN \
-             (SELECT MAX(id) FROM standings WHERE id >= ? GROUP BY vehicle_id)",
-            [epoch.standings_from],
-        )? {
+             (SELECT MAX(id) FROM standings WHERE id >= ? GROUP BY vehicle_id)"
+        };
+        for r in rows(conn, sql, [epoch.standings_from])? {
             f.standings_cursor = f.standings_cursor.max(r.i("id").unwrap_or(0));
-            if let (Some(vehicle), Some(state)) = (r.i("vehicle_id"), r.text("pit_state")) {
-                f.pit.insert(vehicle, state.to_owned());
+            if let Some(vehicle) = r.i("vehicle_id") {
+                if let Some(state) = r.text("pit_state") {
+                    f.pit.insert(vehicle, state.to_owned());
+                }
+                if has_estimated_lap_time
+                    && let Some(est) = r
+                        .f("estimated_lap_time")
+                        .filter(|t| t.is_finite() && *t > 0.0)
+                {
+                    f.estimated_lap_time.insert(vehicle, est);
+                }
             }
         }
         Ok(f)
@@ -340,14 +359,25 @@ impl Followed {
     /// The session's and the standings' rows since the last tick
     fn read_rows(&mut self, conn: &Connection) -> rusqlite::Result<()> {
         self.read_session(conn)?;
-        for r in rows(
-            conn,
-            "SELECT id, vehicle_id, pit_state FROM standings WHERE id > ? ORDER BY id LIMIT ?",
-            params![self.standings_cursor, CHUNK],
-        )? {
+        let sql = if self.has_estimated_lap_time {
+            "SELECT id, vehicle_id, pit_state, estimated_lap_time FROM standings WHERE id > ? \
+             ORDER BY id LIMIT ?"
+        } else {
+            "SELECT id, vehicle_id, pit_state FROM standings WHERE id > ? ORDER BY id LIMIT ?"
+        };
+        for r in rows(conn, sql, params![self.standings_cursor, CHUNK])? {
             self.standings_cursor = r.i("id").unwrap_or(self.standings_cursor);
-            if let (Some(vehicle), Some(state)) = (r.i("vehicle_id"), r.text("pit_state")) {
-                self.pit.insert(vehicle, state.to_owned());
+            if let Some(vehicle) = r.i("vehicle_id") {
+                if let Some(state) = r.text("pit_state") {
+                    self.pit.insert(vehicle, state.to_owned());
+                }
+                if self.has_estimated_lap_time
+                    && let Some(est) = r
+                        .f("estimated_lap_time")
+                        .filter(|t| t.is_finite() && *t > 0.0)
+                {
+                    self.estimated_lap_time.insert(vehicle, est);
+                }
             }
         }
         Ok(())
@@ -1149,8 +1179,7 @@ impl Followed {
         let (race, other_races) = match (now.session_type == "race", &weather) {
             (true, Some(weather)) => {
                 let axle_compounds = read_axle_compounds(conn)?;
-                let est_by_class = estimated_lap_times_by_class(conn, now, self.standings_from);
-                let overall_leader_pace = overall_leader_lap_s(now, &est_by_class, estimated);
+                let other_classes = now.other_classes();
                 let race = race_root_for_class(
                     conn,
                     now,
@@ -1159,13 +1188,22 @@ impl Followed {
                     &axle_compounds,
                     weather.state.clone(),
                     estimated,
-                    overall_leader_pace,
+                    None,
                     repair_s_per_severity,
                 )?;
                 let mut others = Vec::new();
-                if race.is_some() {
-                    for other_class in now.other_classes() {
-                        let other_est = est_by_class.get(&other_class).copied();
+                if race.is_some() && !other_classes.is_empty() {
+                    let est_by_class =
+                        estimated_lap_times_by_class(&self.estimated_lap_time, now);
+                    let overall_leader_pace =
+                        overall_leader_lap_s(now, &est_by_class, estimated);
+                    for other_class in other_classes {
+                        let other_cars = now.cars_of_class(&other_class);
+                        // Prefer observed median pace once any car in the class has completed a
+                        // lap: LMU can write the player's `estimated_lap_time` onto other-class
+                        // `standings` rows. Fall back to `standings` only on Lap 1.
+                        let other_est = median_class_pace(&other_cars)
+                            .or_else(|| est_by_class.get(&other_class).copied());
                         let Some(root) = race_root_for_class(
                             conn,
                             now,
@@ -1181,7 +1219,7 @@ impl Followed {
                             continue;
                         };
                         let mut compounds: Vec<Compound> = Vec::new();
-                        for car in now.cars_of_class(&other_class) {
+                        for car in other_cars {
                             for col in ["front_compound", "rear_compound"] {
                                 if let Some(name) = named(car.text(col))
                                     && !compounds
@@ -1303,58 +1341,42 @@ fn read_axle_compounds(conn: &Connection) -> rusqlite::Result<HashMap<i64, [i64;
     .collect())
 }
 
-/// Latest positive `estimated_lap_time` median per class from `standings` (empty if absent)
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    })
+}
+
+/// Latest positive `estimated_lap_time` median per class from incrementally cached `standings`
 fn estimated_lap_times_by_class(
-    conn: &Connection,
+    estimated_by_vehicle: &BTreeMap<i64, f64>,
     now: &Now,
-    standings_from: i64,
 ) -> HashMap<String, f64> {
-    let class_of: HashMap<i64, &str> = now
-        .cars
-        .iter()
-        .filter_map(|car| {
-            let vid = car.i("vehicle_id")?;
-            let class = car.text("vehicle_class").filter(|c| !c.is_empty())?;
-            Some((vid, class))
-        })
-        .collect();
-    let fetched = rows(
-        conn,
-        "SELECT s.vehicle_id, s.estimated_lap_time \
-         FROM standings s \
-         JOIN (SELECT vehicle_id, MAX(id) AS id FROM standings \
-               WHERE id >= ?1 AND estimated_lap_time > 0 GROUP BY vehicle_id) m \
-           ON m.id = s.id",
-        [standings_from],
-    )
-    .unwrap_or_default();
     let mut by_class: HashMap<String, Vec<f64>> = HashMap::new();
-    for r in fetched {
-        let (Some(vid), Some(est)) = (r.i("vehicle_id"), r.f("estimated_lap_time")) else {
+    for car in &now.cars {
+        let Some(vid) = car.i("vehicle_id") else {
             continue;
         };
-        if !(est.is_finite() && est > 0.0) {
+        let Some(class) = car.text("vehicle_class").filter(|c| !c.is_empty()) else {
             continue;
-        }
-        if let Some(&class) = class_of.get(&vid) {
+        };
+        if let Some(&est) = estimated_by_vehicle.get(&vid)
+            && est.is_finite()
+            && est > 0.0
+        {
             by_class.entry(class.to_owned()).or_default().push(est);
         }
     }
     by_class
         .into_iter()
-        .filter_map(|(class, mut times)| {
-            if times.is_empty() {
-                return None;
-            }
-            times.sort_unstable_by(f64::total_cmp);
-            let mid = times.len() / 2;
-            let med = if times.len() % 2 == 1 {
-                times[mid]
-            } else {
-                0.5 * (times[mid - 1] + times[mid])
-            };
-            Some((class, med))
-        })
+        .filter_map(|(class, times)| Some((class, median(times)?)))
         .collect()
 }
 
@@ -1364,6 +1386,10 @@ fn car_own_pace(car: &Row) -> Option<f64> {
         .filter(ok)
         .or(car.f("last_lap_s").filter(ok))
         .or(car.f("best_lap_s").filter(ok))
+}
+
+fn median_class_pace(cars: &[&Row]) -> Option<f64> {
+    median(cars.iter().filter_map(|car| car_own_pace(car)).collect())
 }
 
 /// Overall race leader's lap pace (s), used to scale `RaceLength::Laps` for slower classes
@@ -1387,12 +1413,12 @@ fn overall_leader_lap_s(
             })
         })?;
     let leader_class = leader.text("vehicle_class").unwrap_or("");
-    car_own_pace(leader)
-        .or_else(|| {
-            now.cars_of_class(leader_class)
-                .into_iter()
-                .find_map(car_own_pace)
-        })
+    let ok = |t: &f64| t.is_finite() && *t > 0.0;
+    leader
+        .f("avg_lap_s")
+        .filter(ok)
+        .or_else(|| median_class_pace(&now.cars_of_class(leader_class)))
+        .or_else(|| car_own_pace(leader))
         .or_else(|| est_by_class.get(leader_class).copied())
         .or(our_estimated)
 }
@@ -1474,10 +1500,7 @@ fn race_root_for_class(
     let class_tank = class_cars
         .iter()
         .find_map(|car| car.f("tank_capacity_l").filter(|t| t.is_finite() && *t > 0.0));
-    let class_pace = class_cars
-        .iter()
-        .find_map(|car| car_own_pace(car))
-        .or(estimated);
+    let class_pace = median_class_pace(&class_cars).or(estimated);
 
     let mut our_first = [None::<i64>; 4];
     let mut our_fitted_used_pct = [None; 4];
@@ -3361,7 +3384,8 @@ mod tests {
         assert_eq!(live.other_races.len(), 1);
         let gt3 = &live.other_races[0];
         assert_eq!(gt3.class, "GT3");
-        assert_eq!(gt3.estimated_lap_time_s, Some(110.0));
+        // Observed median of GT3 last_lap_s (110, 112) = 111.0 s
+        assert_eq!(gt3.estimated_lap_time_s, Some(111.0));
         assert_eq!(gt3.root.cars.len(), 2);
         let car20 = gt3
             .root
@@ -3379,8 +3403,8 @@ mod tests {
         assert!(!car21.pit_requested);
         assert!(car21.pending_outlap_s.is_some());
         assert_eq!(car21.laps, 2);
-        // RaceLength::Laps scaled from 30 LMP2 laps (90 s) to GT3 pace (110 s): round(30*90/110) = 25
-        assert_eq!(gt3.root.length, RaceLength::Laps { total: 25 });
+        // RaceLength::Laps scaled from 30 LMP2 laps (90 s) to GT3 median pace (111 s): round(30*90/111) = 24
+        assert_eq!(gt3.root.length, RaceLength::Laps { total: 24 });
     }
 
     #[test]
@@ -3422,5 +3446,96 @@ mod tests {
         assert!(!light.contains("out-lap traffic"), "{light}");
         let none = plan_text(&make(None));
         assert!(!none.contains("out-lap traffic"), "{none}");
+    }
+
+    #[test]
+    fn multiclass_estimated_lap_time_uses_followed_incrementally_and_prefers_median_observed_pace() {
+        let conn = tables();
+        conn.execute_batch(
+            "CREATE TABLE standings (id INTEGER PRIMARY KEY, vehicle_id INTEGER, \
+                 estimated_lap_time REAL, pit_state TEXT);
+             INSERT INTO session (id, session_time, phase, track_temperature) VALUES \
+                 (1, 0.0, 'green', 30.0);
+             UPDATE race_state SET max_laps = 30, time_left_s = NULL;
+             UPDATE cars_now SET vehicle_class = 'LMP2', energy_left_pct = NULL, \
+                 fuel_l = 50.0, last_lap_s = 90.0 WHERE vehicle_id IN (1, 2);
+             UPDATE stints SET energy_per_lap_pct = NULL, fuel_per_lap_l = 2.5 WHERE stint_id = 1;
+             INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, vehicle, \
+                 vehicle_class, lap, laps_completed, lap_distance_m, lap_elapsed_s, last_lap_s, \
+                 energy_left_pct, front_compound, finish_status, in_pit_lane, pit_state, \
+                 telemetry_id) VALUES \
+                 (20, 0, 20, 'Ferrari 296', 'GT3', 1, 0, 400, 44, NULL, 98, 'Medium', 'none', \
+                     0, 'none', 1000), \
+                 (21, 0, 21, 'Porsche 911', 'GT3', 1, 0, 380, 44, NULL, 98, 'Medium', 'none', \
+                     0, 'none', 1000), \
+                 (22, 0, 22, 'BMW M4', 'GT3', 1, 0, 360, 44, NULL, 98, 'Medium', 'none', \
+                     0, 'none', 1000);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, start_lap, \
+                 energy_per_lap_pct) VALUES \
+                 (20, 20, 1, 1, 3.5), (21, 21, 1, 1, 3.5), (22, 22, 1, 1, 3.5);
+             INSERT INTO standings (id, vehicle_id, estimated_lap_time, pit_state) VALUES \
+                 (1, 1, 90.0, 'none'), (2, 20, 108.0, 'none'), (3, 21, 112.0, 'none');",
+        )
+        .unwrap();
+        let weather = crate::engineer::weather::live::WeatherNow {
+            state: crate::engineer::weather::scenario::WeatherState {
+                t: 300.0,
+                level: 0,
+                water: 0.0,
+                step: 0,
+                track_c: 30.0,
+            },
+            forecast: crate::engineer::weather::test_model::flat_forecast(0.0, 1, 3600.0),
+            model: Arc::new(crate::engineer::weather::test_model::fitted()),
+            surprise: None,
+            outlook: None,
+            at: 300.0,
+        };
+        let epoch = Epoch {
+            id: Some(1),
+            session_from: 1,
+            standings_from: 1,
+            telemetry_from: 1,
+        };
+        let mut followed = Followed::start(&conn, epoch).unwrap();
+        // Incremental standings row read via read_rows
+        conn.execute(
+            "INSERT INTO standings (id, vehicle_id, estimated_lap_time, pit_state) VALUES \
+             (4, 22, 116.0, 'none')",
+            [],
+        )
+        .unwrap();
+        followed.read_rows(&conn).unwrap();
+        // Wipe standings rows after Followed cached them: live_state_with_weather must NOT rescan
+        // standings for other classes (proves O(1)/in-memory tracking, zero full-table scan).
+        conn.execute("DELETE FROM standings WHERE vehicle_id >= 20", [])
+            .unwrap();
+
+        // Lap 1 (no completed GT3 laps): falls back to Followed's cached standings median (112.0)
+        let now = read_now(&conn);
+        let lap1 = followed
+            .live_state_with_weather(&conn, &now, Some(weather.clone()), 5.0)
+            .unwrap();
+        assert_eq!(lap1.other_races[0].estimated_lap_time_s, Some(112.0));
+
+        // Lap 2+: LMU pollutes standings with player's 90.0 s while GT3 car 20 spun (180 s) and
+        // cars 21/22 ran 110/112 s. Must prefer observed median (112.0 s) over both polluted 90 s
+        // and spun lowest-ID car 180 s, scaling RaceLength::Laps to round(30*90/112) = 24.
+        conn.execute_batch(
+            "INSERT INTO standings (id, vehicle_id, estimated_lap_time, pit_state) VALUES \
+                 (5, 20, 90.0, 'none'), (6, 21, 90.0, 'none'), (7, 22, 90.0, 'none');
+             UPDATE cars_now SET lap = 2, laps_completed = 1, last_lap_s = 180.0 WHERE vehicle_id = 20;
+             UPDATE cars_now SET lap = 2, laps_completed = 1, last_lap_s = 110.0 WHERE vehicle_id = 21;
+             UPDATE cars_now SET lap = 2, laps_completed = 1, last_lap_s = 112.0 WHERE vehicle_id = 22;",
+        )
+        .unwrap();
+        followed.read_rows(&conn).unwrap();
+        let now2 = read_now(&conn);
+        let lap2 = followed
+            .live_state_with_weather(&conn, &now2, Some(weather), 5.0)
+            .unwrap();
+        let gt3 = &lap2.other_races[0];
+        assert_eq!(gt3.estimated_lap_time_s, Some(112.0));
+        assert_eq!(gt3.root.length, RaceLength::Laps { total: 24 });
     }
 }
