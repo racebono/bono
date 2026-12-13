@@ -30,13 +30,21 @@ use crate::engineer::{
         priors::ShippedPriors,
         search::{
             CustomPlan, CustomPlanResult, DEFAULT_STAY_OUT_MIN_TIME_S, Expected, MIN_POS_DIFF,
-            PlanSummary, RivalStopSummary, StopForecast, StrategySnapshot, Trigger,
+            OutlapTrafficSummary, PlanSummary, RivalStopSummary, StopForecast, StrategySnapshot,
+            Trigger,
         },
         simulator::{CarSimState, RaceLength, RaceState},
-        worker::{Handle, LiveState, WorkerMsg},
+        worker::{Handle, LiveState, OtherClassRoot, WorkerMsg},
     },
     weather::scenario::WeatherState,
 };
+
+/// Estimated remaining pit time (s) for an other-class car already entering/stopped/exiting its
+/// box at root (half an average ~50 s full stop)
+const ROOT_PIT_BOX_REMAINING_S: f64 = 25.0;
+/// Estimated remaining pit-lane exit time (s) for an other-class car with `in_pit_lane = 1` and
+/// `pit_state = NULL` / `"none"` (LMU pit-lane exit after leaving the box)
+const ROOT_PIT_EXIT_REMAINING_S: f64 = 10.0;
 
 /// Our worst mechanical damage (0–1) wakes the engine each time it rises past another step of this
 const DAMAGE_STEP: f64 = 0.1;
@@ -598,14 +606,36 @@ impl Now {
         percent(time_weighted(&self.water_wetness, start, end))
     }
 
-    /// Our class's cars still racing: not finished or out, nor in the garage
-    fn class_cars(&self) -> Vec<&Row> {
-        let class = self.our_class();
+    /// Cars of `class` still racing: not finished or out, nor in the garage
+    fn cars_of_class(&self, class: &str) -> Vec<&Row> {
         (self.cars.iter())
-            .filter(|car| class.is_some() && car.text("vehicle_class") == class)
+            .filter(|car| car.text("vehicle_class") == Some(class))
             .filter(|car| car.text("finish_status").is_none_or(|s| s == "none"))
             .filter(|car| !car.b("in_garage"))
             .collect()
+    }
+
+    /// Our class's cars still racing: not finished or out, nor in the garage
+    fn class_cars(&self) -> Vec<&Row> {
+        self.our_class()
+            .map_or_else(Vec::new, |class| self.cars_of_class(class))
+    }
+
+    /// Every distinct non-empty racing class other than ours, sorted deterministically
+    fn other_classes(&self) -> Vec<String> {
+        let our = self.our_class();
+        let mut classes = BTreeSet::new();
+        for car in &self.cars {
+            if car.b("in_garage") || car.text("finish_status").is_some_and(|s| s != "none") {
+                continue;
+            }
+            if let Some(c) = car.text("vehicle_class").filter(|c| !c.is_empty())
+                && Some(c) != our
+            {
+                classes.insert(c.to_owned());
+            }
+        }
+        classes.into_iter().collect()
     }
 }
 
@@ -1056,6 +1086,17 @@ impl Followed {
         shared: &Shared,
         repair_s_per_severity: f64,
     ) -> rusqlite::Result<LiveState> {
+        let weather = lock(&shared.weather).clone();
+        self.live_state_with_weather(conn, now, weather, repair_s_per_severity)
+    }
+
+    fn live_state_with_weather(
+        &mut self,
+        conn: &Connection,
+        now: &Now,
+        weather: Option<crate::engineer::weather::live::WeatherNow>,
+        repair_s_per_severity: f64,
+    ) -> rusqlite::Result<LiveState> {
         let class = now.our_class().unwrap_or("").to_owned();
         let our = now.our_car();
         let uses_energy = our.is_some_and(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0));
@@ -1103,14 +1144,65 @@ impl Followed {
             .filter_map(|car| car.i("vehicle_id"))
             .filter(|vehicle| *vehicle != now.us)
             .collect();
-        let weather = lock(&shared.weather).clone();
-        // The worker searches only with the weather to run its races in
-        let race = match (now.session_type == "race", &weather) {
+        // The worker searches only with the weather to run its races in; build `other_races`
+        // unconditionally alongside `race` so idle/coalesced ticks never drop other classes
+        let (race, other_races) = match (now.session_type == "race", &weather) {
             (true, Some(weather)) => {
-                let weather = weather.state.clone();
-                race_root(conn, now, weather, estimated, repair_s_per_severity)?
+                let axle_compounds = read_axle_compounds(conn)?;
+                let est_by_class = estimated_lap_times_by_class(conn, now, self.standings_from);
+                let overall_leader_pace = overall_leader_lap_s(now, &est_by_class, estimated);
+                let race = race_root_for_class(
+                    conn,
+                    now,
+                    &class,
+                    true,
+                    &axle_compounds,
+                    weather.state.clone(),
+                    estimated,
+                    overall_leader_pace,
+                    repair_s_per_severity,
+                )?;
+                let mut others = Vec::new();
+                if race.is_some() {
+                    for other_class in now.other_classes() {
+                        let other_est = est_by_class.get(&other_class).copied();
+                        let Some(root) = race_root_for_class(
+                            conn,
+                            now,
+                            &other_class,
+                            false,
+                            &axle_compounds,
+                            weather.state.clone(),
+                            other_est,
+                            overall_leader_pace,
+                            repair_s_per_severity,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let mut compounds: Vec<Compound> = Vec::new();
+                        for car in now.cars_of_class(&other_class) {
+                            for col in ["front_compound", "rear_compound"] {
+                                if let Some(name) = named(car.text(col))
+                                    && !compounds
+                                        .iter()
+                                        .any(|c| c.name.eq_ignore_ascii_case(name))
+                                {
+                                    compounds.push(Compound::from_name(name));
+                                }
+                            }
+                        }
+                        others.push(OtherClassRoot {
+                            class: other_class,
+                            root,
+                            compounds,
+                            estimated_lap_time_s: other_est,
+                        });
+                    }
+                }
+                (race, others)
             }
-            _ => None,
+            _ => (None, Vec::new()),
         };
         Ok(LiveState {
             fit: FitContext {
@@ -1138,6 +1230,7 @@ impl Followed {
             }),
             weather,
             race,
+            other_races,
             at_s: now.at_s,
         })
     }
@@ -1190,105 +1283,9 @@ impl Followed {
     }
 }
 
-/// The search's root in a race: each car of our class still racing as it crosses the line at the
-/// end of its lap in progress (see [`RaceState`]). Its time to the line is the rest of its lap at
-/// its pace, by distance, or by time when the two agree (as `race_need` reckons it); its fuel and
-/// our tread are taken on by a lap's use over that share. Each wheel is read on its own: its
-/// compound, flat or detached, and ours its tread and laps since it last changed. A rival's
-/// hidden fuel, burn and tyre age are placeholders the worker's seeds replace, as are our burn and
-/// damage residual by the fit's, and the laps a used tyre we fitted is worth. A repair costs
-/// `repair_s_per_severity` a level of bodywork damage. `None` without our car or its compound
-fn race_root(
-    conn: &Connection,
-    now: &Now,
-    weather: WeatherState,
-    estimated: Option<f64>,
-    repair_s_per_severity: f64,
-) -> rusqlite::Result<Option<RaceState>> {
-    let class_cars = now.class_cars();
-    let Some(our) = class_cars
-        .iter()
-        .find(|car| car.i("vehicle_id") == Some(now.us))
-    else {
-        return Ok(None);
-    };
-    let uses_energy = our.f("energy_left_pct").is_some_and(|e| e > 0.0);
-    let use_of = |car: &Row| match uses_energy {
-        true => car
-            .f("energy_per_lap_pct")
-            .or(car.f("game_energy_per_lap_pct")),
-        false => car.f("fuel_per_lap_l").or(car.f("game_fuel_per_lap_l")),
-    };
-    let our_burn = use_of(our).filter(|b| *b > 0.0).unwrap_or(0.0);
-    let our_tank = our.f("tank_capacity_l");
-    let lap_ok = |t: &f64| t.is_finite() && *t > 0.0;
-    let own_pace = |car: &Row| {
-        (car.f("avg_lap_s").filter(lap_ok))
-            .or(car.f("last_lap_s").filter(lap_ok))
-            .or(car.f("best_lap_s").filter(lap_ok))
-    };
-    let class_pace = class_cars
-        .iter()
-        .find_map(|car| own_pace(car))
-        .or(estimated);
-    // Our first lap on each corner's tyre: after the last stop its wheel's life rose across or its
-    // axle's compound changed, as a stop record reads a change
-    let mut our_first = [None::<i64>; 4];
-    for w in rows(
-        conn,
-        &format!(
-            "SELECT o.wheel, MAX(o.lap) AS lap {NEW_SET} \
-             AND o.life_end_pct > i.life_start_pct + ?2 GROUP BY o.wheel"
-        ),
-        params![now.us, NEW_SET_PCT],
-    )? {
-        if let Some(c) = wheel_of(&w) {
-            our_first[c] = w.i("lap");
-        }
-    }
-    for (corners, key) in [(0..2, "front_compound"), (2..4, "rear_compound")] {
-        let changed = scalar::<i64>(
-            conn,
-            &format!(
-                "SELECT MAX(o.lap) FROM lap_stats o JOIN lap_stats b \
-                 ON b.vehicle_id = o.vehicle_id AND b.lap = o.lap - 1 \
-                 WHERE o.vehicle_id = ?1 AND NULLIF(o.{key}, '') IS NOT NULL \
-                 AND NULLIF(b.{key}, '') IS NOT NULL AND o.{key} <> b.{key} COLLATE NOCASE"
-            ),
-            [now.us],
-        )?;
-        for c in corners {
-            our_first[c] = our_first[c].max(changed);
-        }
-    }
-    // A used tyre fitted at that change: its life on the out lap was below a new one's. With the
-    // box after the line (as at Monza) the out lap starts on the tyre that came off, at 0 after a
-    // puncture, and ends on the one that went on
-    let mut our_fitted_used_pct = [None; 4];
-    for (c, first) in our_first.iter().enumerate() {
-        let Some(first) = first else { continue };
-        let life = row(
-            conn,
-            "SELECT life_start_pct, life_end_pct FROM lap_wheel_stats \
-             WHERE vehicle_id = ? AND lap = ? AND wheel = ?",
-            params![now.us, first, c as i64],
-        )?
-        .and_then(|w| fitted_life(w.f("life_start_pct"), w.f("life_end_pct")));
-        our_fitted_used_pct[c] = life.filter(|life| *life < NEW_TYRE_LIFE_PCT);
-    }
-    let compound_of = |car: &Row| -> rusqlite::Result<Option<String>> {
-        match named(car.text("front_compound")) {
-            Some(name) => Ok(Some(name.to_owned())),
-            None => last_compound(conn, car.i("vehicle_id").unwrap_or(-1)),
-        }
-    };
-    // A rival without a compound read yet is taken to run ours
-    let Some(our_compound) = compound_of(our)? else {
-        return Ok(None);
-    };
-    // By car, the compounds each axle ran: one that ran a single compound still owes the change
-    // the rules want. An axle without names takes the other's
-    let axle_compounds: HashMap<i64, [i64; 2]> = rows(
+/// By car, the number of distinct compounds each axle has run in `lap_stats`
+fn read_axle_compounds(conn: &Connection) -> rusqlite::Result<HashMap<i64, [i64; 2]>> {
+    Ok(rows(
         conn,
         "SELECT vehicle_id, COUNT(DISTINCT NULLIF(front_compound, '')) AS fronts, \
          COUNT(DISTINCT NULLIF(rear_compound, '')) AS rears FROM lap_stats GROUP BY vehicle_id",
@@ -1303,7 +1300,254 @@ fn race_root(
         };
         Some((r.i("vehicle_id")?, [fronts, rears]))
     })
-    .collect();
+    .collect())
+}
+
+/// Latest positive `estimated_lap_time` median per class from `standings` (empty if absent)
+fn estimated_lap_times_by_class(
+    conn: &Connection,
+    now: &Now,
+    standings_from: i64,
+) -> HashMap<String, f64> {
+    let class_of: HashMap<i64, &str> = now
+        .cars
+        .iter()
+        .filter_map(|car| {
+            let vid = car.i("vehicle_id")?;
+            let class = car.text("vehicle_class").filter(|c| !c.is_empty())?;
+            Some((vid, class))
+        })
+        .collect();
+    let fetched = rows(
+        conn,
+        "SELECT s.vehicle_id, s.estimated_lap_time \
+         FROM standings s \
+         JOIN (SELECT vehicle_id, MAX(id) AS id FROM standings \
+               WHERE id >= ?1 AND estimated_lap_time > 0 GROUP BY vehicle_id) m \
+           ON m.id = s.id",
+        [standings_from],
+    )
+    .unwrap_or_default();
+    let mut by_class: HashMap<String, Vec<f64>> = HashMap::new();
+    for r in fetched {
+        let (Some(vid), Some(est)) = (r.i("vehicle_id"), r.f("estimated_lap_time")) else {
+            continue;
+        };
+        if !(est.is_finite() && est > 0.0) {
+            continue;
+        }
+        if let Some(&class) = class_of.get(&vid) {
+            by_class.entry(class.to_owned()).or_default().push(est);
+        }
+    }
+    by_class
+        .into_iter()
+        .filter_map(|(class, mut times)| {
+            if times.is_empty() {
+                return None;
+            }
+            times.sort_unstable_by(f64::total_cmp);
+            let mid = times.len() / 2;
+            let med = if times.len() % 2 == 1 {
+                times[mid]
+            } else {
+                0.5 * (times[mid - 1] + times[mid])
+            };
+            Some((class, med))
+        })
+        .collect()
+}
+
+fn car_own_pace(car: &Row) -> Option<f64> {
+    let ok = |t: &f64| t.is_finite() && *t > 0.0;
+    car.f("avg_lap_s")
+        .filter(ok)
+        .or(car.f("last_lap_s").filter(ok))
+        .or(car.f("best_lap_s").filter(ok))
+}
+
+/// Overall race leader's lap pace (s), used to scale `RaceLength::Laps` for slower classes
+fn overall_leader_lap_s(
+    now: &Now,
+    est_by_class: &HashMap<String, f64>,
+    our_estimated: Option<f64>,
+) -> Option<f64> {
+    let leader = now
+        .cars
+        .iter()
+        .filter(|car| !car.b("in_garage"))
+        .filter(|car| car.text("finish_status").is_none_or(|s| s == "none"))
+        .max_by(|a, b| {
+            let la = a.i("laps_completed").unwrap_or(0);
+            let lb = b.i("laps_completed").unwrap_or(0);
+            la.cmp(&lb).then_with(|| {
+                a.f("lap_distance_m")
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.f("lap_distance_m").unwrap_or(0.0))
+            })
+        })?;
+    let leader_class = leader.text("vehicle_class").unwrap_or("");
+    car_own_pace(leader)
+        .or_else(|| {
+            now.cars_of_class(leader_class)
+                .into_iter()
+                .find_map(car_own_pace)
+        })
+        .or_else(|| est_by_class.get(leader_class).copied())
+        .or(our_estimated)
+}
+
+/// The search's root in a race for our class (thin wrapper over [`race_root_for_class`])
+#[cfg(test)]
+fn race_root(
+    conn: &Connection,
+    now: &Now,
+    weather: WeatherState,
+    estimated: Option<f64>,
+    repair_s_per_severity: f64,
+) -> rusqlite::Result<Option<RaceState>> {
+    let Some(class) = now.our_class() else {
+        return Ok(None);
+    };
+    let axle_compounds = read_axle_compounds(conn)?;
+    race_root_for_class(
+        conn,
+        now,
+        class,
+        true,
+        &axle_compounds,
+        weather,
+        estimated,
+        estimated,
+        repair_s_per_severity,
+    )
+}
+
+/// Builds a [`RaceState`] root for `class` (either our class with `is_our_class == true` or
+/// another active class simulated for multiclass traffic). When `!is_our_class`, skips all
+/// player-only SQL queries and never falls back to our tank/burn/compound, and represents cars
+/// already `in_pit_lane` via `pending_outlap_s`.
+#[allow(clippy::too_many_arguments)]
+fn race_root_for_class(
+    conn: &Connection,
+    now: &Now,
+    class: &str,
+    is_our_class: bool,
+    axle_compounds: &HashMap<i64, [i64; 2]>,
+    weather: WeatherState,
+    estimated: Option<f64>,
+    overall_leader_pace_s: Option<f64>,
+    repair_s_per_severity: f64,
+) -> rusqlite::Result<Option<RaceState>> {
+    let class_cars = now.cars_of_class(class);
+    if class_cars.is_empty() {
+        return Ok(None);
+    }
+    let our = if is_our_class {
+        let Some(car) = class_cars
+            .iter()
+            .find(|car| car.i("vehicle_id") == Some(now.us))
+        else {
+            return Ok(None);
+        };
+        Some(*car)
+    } else {
+        None
+    };
+    let uses_energy = match our {
+        Some(car) => car.f("energy_left_pct").is_some_and(|e| e > 0.0),
+        None => class_cars
+            .iter()
+            .any(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0)),
+    };
+    let use_of = |car: &Row| match uses_energy {
+        true => car
+            .f("energy_per_lap_pct")
+            .or(car.f("game_energy_per_lap_pct")),
+        false => car.f("fuel_per_lap_l").or(car.f("game_fuel_per_lap_l")),
+    };
+    let our_burn = our
+        .and_then(use_of)
+        .filter(|b| *b > 0.0)
+        .unwrap_or(0.0);
+    let our_tank = our.and_then(|car| car.f("tank_capacity_l"));
+    let class_tank = class_cars
+        .iter()
+        .find_map(|car| car.f("tank_capacity_l").filter(|t| t.is_finite() && *t > 0.0));
+    let class_pace = class_cars
+        .iter()
+        .find_map(|car| car_own_pace(car))
+        .or(estimated);
+
+    let mut our_first = [None::<i64>; 4];
+    let mut our_fitted_used_pct = [None; 4];
+    if is_our_class {
+        // Our first lap on each corner's tyre: after the last stop its wheel's life rose across or its
+        // axle's compound changed, as a stop record reads a change
+        for w in rows(
+            conn,
+            &format!(
+                "SELECT o.wheel, MAX(o.lap) AS lap {NEW_SET} \
+                 AND o.life_end_pct > i.life_start_pct + ?2 GROUP BY o.wheel"
+            ),
+            params![now.us, NEW_SET_PCT],
+        )? {
+            if let Some(c) = wheel_of(&w) {
+                our_first[c] = w.i("lap");
+            }
+        }
+        for (corners, key) in [(0..2, "front_compound"), (2..4, "rear_compound")] {
+            let changed = scalar::<i64>(
+                conn,
+                &format!(
+                    "SELECT MAX(o.lap) FROM lap_stats o JOIN lap_stats b \
+                     ON b.vehicle_id = o.vehicle_id AND b.lap = o.lap - 1 \
+                     WHERE o.vehicle_id = ?1 AND NULLIF(o.{key}, '') IS NOT NULL \
+                     AND NULLIF(b.{key}, '') IS NOT NULL AND o.{key} <> b.{key} COLLATE NOCASE"
+                ),
+                [now.us],
+            )?;
+            for c in corners {
+                our_first[c] = our_first[c].max(changed);
+            }
+        }
+        // A used tyre fitted at that change: its life on the out lap was below a new one's. With the
+        // box after the line (as at Monza) the out lap starts on the tyre that came off, at 0 after a
+        // puncture, and ends on the one that went on
+        for (c, first) in our_first.iter().enumerate() {
+            let Some(first) = first else { continue };
+            let life = row(
+                conn,
+                "SELECT life_start_pct, life_end_pct FROM lap_wheel_stats \
+                 WHERE vehicle_id = ? AND lap = ? AND wheel = ?",
+                params![now.us, first, c as i64],
+            )?
+            .and_then(|w| fitted_life(w.f("life_start_pct"), w.f("life_end_pct")));
+            our_fitted_used_pct[c] = life.filter(|life| *life < NEW_TYRE_LIFE_PCT);
+        }
+    }
+
+    let compound_of = |car: &Row| -> rusqlite::Result<Option<String>> {
+        match named(car.text("front_compound")) {
+            Some(name) => Ok(Some(name.to_owned())),
+            None => last_compound(conn, car.i("vehicle_id").unwrap_or(-1)),
+        }
+    };
+    let default_compound = if let Some(our) = our {
+        let Some(our_compound) = compound_of(our)? else {
+            return Ok(None);
+        };
+        our_compound
+    } else {
+        let mut found = None;
+        for car in &class_cars {
+            if let Some(name) = compound_of(car)? {
+                found = Some(name);
+                break;
+            }
+        }
+        found.unwrap_or_else(|| "Dry".to_owned())
+    };
     let race_start = now.green_s.unwrap_or(0.0);
 
     let mut cars = Vec::new();
@@ -1311,15 +1555,37 @@ fn race_root(
         let Some(vehicle) = car.i("vehicle_id") else {
             continue;
         };
-        let is_us = vehicle == now.us;
-        let pace = own_pace(car).or(class_pace);
+        let is_us = is_our_class && vehicle == now.us;
+        let other_in_pit = !is_our_class && car.b("in_pit_lane");
+        let pace = car_own_pace(car).or(class_pace);
         let frac = into_lap(car, now.track_length_m, pace);
         let to_line_s = pace.map_or(0.0, |pace| to_line(car, frac, pace));
         // At the line, telemetry and the standings can be on different laps: it's on the later,
         // as `race_need` reckons it
         let counted = car.i("laps_completed").unwrap_or(0).max(0);
         let driven = car.i("lap").map_or(counted, |lap| lap - 1);
-        let laps = counted.max(driven) as u32 + 1;
+        let (laps, race_time_s, pending_outlap_s, pit_requested, left) = if other_in_pit {
+            let now_race_s = now.at_s - race_start;
+            let remaining = match car.text("pit_state") {
+                Some("entering" | "stopped" | "exiting") => ROOT_PIT_BOX_REMAINING_S,
+                _ => ROOT_PIT_EXIT_REMAINING_S,
+            };
+            (
+                counted.max(driven) as u32,
+                now_race_s,
+                Some(now_race_s + remaining),
+                false,
+                0.0,
+            )
+        } else {
+            (
+                counted.max(driven) as u32 + 1,
+                now.at_s + to_line_s - race_start,
+                None,
+                pit_committed(car.text("pit_state")),
+                1.0 - frac,
+            )
+        };
         let state = car_state(conn, vehicle, car.i("telemetry_id").unwrap_or(i64::MAX))?;
         let severity = state.as_ref().map_or(0, severity);
         let wheels = now.wheels.get(&vehicle).map_or(&[][..], Vec::as_slice);
@@ -1329,15 +1595,18 @@ fn race_root(
             true => energy,
             false => car.f("fuel_l"),
         };
-        let burn = match is_us {
-            true => our_burn,
-            false => use_of(car).filter(|b| *b > 0.0).unwrap_or(our_burn),
+        let burn = match (is_us, is_our_class) {
+            (true, _) => our_burn,
+            (false, true) => use_of(car).filter(|b| *b > 0.0).unwrap_or(our_burn),
+            (false, false) => use_of(car).filter(|b| *b > 0.0).unwrap_or(0.0),
         };
         let tank = match uses_energy {
             true => 100.0,
-            false => (car.f("tank_capacity_l").or(our_tank)).unwrap_or(UNKNOWN_TANK_L),
+            false => car
+                .f("tank_capacity_l")
+                .or(if is_our_class { our_tank } else { class_tank })
+                .unwrap_or(UNKNOWN_TANK_L),
         };
-        let left = 1.0 - frac;
         // Laps on a tyre at the line: ours since the lap after its corner last changed, a rival's
         // since its stint began (the worker's seeds replace it)
         let first_on = |c: usize| match is_us {
@@ -1348,7 +1617,7 @@ fn race_root(
             |c: usize| first_on(c).map_or(laps as f64, |first| (laps as i64 - first + 1) as f64);
         // Each wheel's compound index, named through the axles' names: the index on an axle's
         // first wheel is its name, and an index matching neither axle takes its own axle's
-        let front = compound_of(car)?.unwrap_or_else(|| our_compound.clone());
+        let front = compound_of(car)?.unwrap_or_else(|| default_compound.clone());
         let rear = named(car.text("rear_compound")).map_or_else(|| front.clone(), str::to_owned);
         let index = |c: usize| wheel(c).and_then(|w| w.i("compound"));
         let compound = |c: usize| {
@@ -1390,18 +1659,25 @@ fn race_root(
             // The worker sets ours from the calibration it fits
             damage_residual_s: 0.0,
             repair_s: severity as f64 * repair_s_per_severity,
-            // Requested, or on its way to its box or in it: stopping at the end of this lap
-            pit_requested: pit_committed(car.text("pit_state")),
+            pit_requested,
             pitted_this_lap: false,
             must_change_off,
-            race_time_s: now.at_s + to_line_s - race_start,
-            pending_outlap_s: None,
+            race_time_s,
+            pending_outlap_s,
             laps,
         });
     }
-    let Some(length) = race_length(now, &cars, class_pace) else {
+    let Some(mut length) = race_length(now, &cars, class_pace) else {
         return Ok(None);
     };
+    if !is_our_class
+        && let RaceLength::Laps { total } = &mut length
+        && let (Some(leader_lap_s), Some(other_lap_s)) = (overall_leader_pace_s, class_pace)
+        && leader_lap_s > 0.0
+        && other_lap_s > 0.0
+    {
+        *total = ((f64::from(*total) * leader_lap_s / other_lap_s).round()).max(1.0) as u32;
+    }
     Ok(Some(RaceState {
         length,
         pit_window: now.pit_window,
@@ -1744,6 +2020,14 @@ fn plan_text(plan: &PlanSummary) -> String {
     }
     if let Some(follows) = &plan.follows {
         summary.push_str(&format!("; then {}", stop_text("we stop", follows)));
+    }
+    if let Some(traffic) = &plan.outlap_traffic
+        && (traffic.slower_passed_mean >= 1.0 || traffic.blocked_laps_mean >= 0.2)
+    {
+        summary.push_str(&format!(
+            "; out-lap traffic ~{:.1} slower, {:.1} blocked laps (priced in)",
+            traffic.slower_passed_mean, traffic.blocked_laps_mean
+        ));
     }
     summary
 }
@@ -2737,6 +3021,7 @@ mod tests {
                     held_for: 2,
                     hinges_on: Vec::new(),
                     follows: Some(stop(31)),
+                    outlap_traffic: None,
                 },
                 PlanSummary {
                     r#move: Move::BoxNow(PitServiceChoice::new_set(
@@ -2750,6 +3035,7 @@ mod tests {
                     held_for: 0,
                     hinges_on: Vec::new(),
                     follows: None,
+                    outlap_traffic: None,
                 },
             ],
             rivals: vec![
@@ -2980,6 +3266,7 @@ mod tests {
             held_for: 1,
             hinges_on: Vec::new(),
             follows: None,
+            outlap_traffic: None,
         };
 
         // #1 StayOut held within 0.5 s tie margin with tied positions
@@ -3024,5 +3311,116 @@ mod tests {
         );
         let text = plan_text(&second);
         assert!(text.contains("; ahead of the next by "), "{text}");
+    }
+
+    #[test]
+    fn multiclass_live_state_builds_other_races_with_root_pit_state_and_scaled_laps() {
+        let conn = tables();
+        conn.execute_batch(
+            "CREATE TABLE standings (id INTEGER PRIMARY KEY, vehicle_id INTEGER, \
+                 estimated_lap_time REAL, pit_state TEXT);
+             UPDATE race_state SET max_laps = 30, time_left_s = NULL;
+             UPDATE cars_now SET vehicle_class = 'LMP2', energy_left_pct = NULL, \
+                 fuel_l = 50.0, last_lap_s = 90.0 WHERE vehicle_id IN (1, 2);
+             UPDATE stints SET energy_per_lap_pct = NULL, fuel_per_lap_l = 2.5 WHERE stint_id = 1;
+             INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, vehicle, \
+                 vehicle_class, lap, laps_completed, lap_distance_m, lap_elapsed_s, last_lap_s, \
+                 energy_left_pct, front_compound, finish_status, in_pit_lane, pit_state, \
+                 telemetry_id) VALUES \
+                 (20, 0, 20, 'Ferrari 296', 'GT3', 3, 2, 400, 44, 110, 82, 'Medium', 'none', \
+                     0, 'none', 1000), \
+                 (21, 0, 21, 'Porsche 911', 'GT3', 3, 2, 950, 105, 112, 3, 'Medium', 'none', \
+                     1, 'exiting', 1000);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, start_lap, \
+                 energy_per_lap_pct) VALUES (20, 20, 1, 1, 3.5), (21, 21, 1, 1, 3.6);
+             INSERT INTO standings (id, vehicle_id, estimated_lap_time, pit_state) VALUES \
+                 (1, 1, 90.0, 'none'), (2, 20, 108.0, 'none'), (3, 21, 112.0, 'exiting');",
+        )
+        .unwrap();
+        let mut feed = Feed::new(&conn).unwrap();
+        let weather = crate::engineer::weather::live::WeatherNow {
+            state: crate::engineer::weather::scenario::WeatherState {
+                t: 300.0,
+                level: 0,
+                water: 0.0,
+                step: 0,
+                track_c: 30.0,
+            },
+            forecast: crate::engineer::weather::test_model::flat_forecast(0.0, 1, 3600.0),
+            model: Arc::new(crate::engineer::weather::test_model::fitted()),
+            surprise: None,
+            outlook: None,
+            at: 300.0,
+        };
+        let now = read_now(&conn);
+        let live = feed
+            .followed
+            .live_state_with_weather(&conn, &now, Some(weather), 5.0)
+            .unwrap();
+        assert!(live.race.is_some());
+        assert_eq!(live.other_races.len(), 1);
+        let gt3 = &live.other_races[0];
+        assert_eq!(gt3.class, "GT3");
+        assert_eq!(gt3.estimated_lap_time_s, Some(110.0));
+        assert_eq!(gt3.root.cars.len(), 2);
+        let car20 = gt3
+            .root
+            .cars
+            .iter()
+            .find(|c| c.vehicle_id == 20)
+            .expect("on-track GT3");
+        assert!(car20.pending_outlap_s.is_none());
+        let car21 = gt3
+            .root
+            .cars
+            .iter()
+            .find(|c| c.vehicle_id == 21)
+            .expect("pit-lane GT3");
+        assert!(!car21.pit_requested);
+        assert!(car21.pending_outlap_s.is_some());
+        assert_eq!(car21.laps, 2);
+        // RaceLength::Laps scaled from 30 LMP2 laps (90 s) to GT3 pace (110 s): round(30*90/110) = 25
+        assert_eq!(gt3.root.length, RaceLength::Laps { total: 25 });
+    }
+
+    #[test]
+    fn plan_text_appends_outlap_traffic_only_above_threshold() {
+        let make = |outlap_traffic: Option<OutlapTrafficSummary>| PlanSummary {
+            r#move: Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag)),
+            rank: 2,
+            expected: Expected {
+                races: 64,
+                pos_mean: 3.0,
+                pos_p10: 2.0,
+                pos_p90: 4.0,
+                laps_mean: 40.0,
+                time_s_mean: 3600.0,
+                time_s_p10: 3590.0,
+                time_s_p90: 3610.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: None,
+            lead_over_distinct_call: None,
+            held_for: 0,
+            hinges_on: Vec::new(),
+            follows: None,
+            outlap_traffic,
+        };
+        let heavy = plan_text(&make(Some(OutlapTrafficSummary {
+            slower_passed_mean: 2.3,
+            blocked_laps_mean: 0.4,
+        })));
+        assert!(
+            heavy.contains("; out-lap traffic ~2.3 slower, 0.4 blocked laps (priced in)"),
+            "{heavy}"
+        );
+        let light = plan_text(&make(Some(OutlapTrafficSummary {
+            slower_passed_mean: 0.4,
+            blocked_laps_mean: 0.1,
+        })));
+        assert!(!light.contains("out-lap traffic"), "{light}");
+        let none = plan_text(&make(None));
+        assert!(!none.contains("out-lap traffic"), "{none}");
     }
 }

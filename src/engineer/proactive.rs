@@ -623,6 +623,7 @@ mod tests {
             held_for,
             hinges_on: vec![],
             follows,
+            outlap_traffic: None,
         }
     }
 

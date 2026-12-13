@@ -13,9 +13,9 @@ use super::{
     math::{KeyedRng, RngPurpose},
     priors::{ShippedPriors, StopModelPrior},
     simulator::{
-        CarSimState, DecisionHook, KeepDefault, LapContext, RaceOutcome, RaceSeedBundle, RaceState,
-        SharedLookahead, Simulator, car_ahead_of_us, fuel_for_laps, laps_of, pays, plan_times_s,
-        race_gap_s, same_name,
+        CarSimState, DecisionHook, KeepDefault, LapContext, OtherClassModel, RaceOutcome,
+        RaceSeedBundle, RaceState, SharedLookahead, Simulator, car_ahead_of_us, fuel_for_laps,
+        laps_of, pays, plan_times_s, race_gap_s, same_name,
     },
 };
 use crate::engineer::weather::{Fitted as WeatherFitted, Forecast, scenario::Scenario};
@@ -105,6 +105,15 @@ pub struct StrategySnapshot {
     pub rivals: Vec<RivalStopSummary>,
 }
 
+/// Mean out-lap traffic encountered after an immediate root pit stop (`BoxNow`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlapTrafficSummary {
+    /// Mean slower-class cars overtaken on our root-stop out-lap
+    pub slower_passed_mean: f64,
+    /// Mean consecutive laps starting from our root-stop out-lap blocked by same-class traffic
+    pub blocked_laps_mean: f64,
+}
+
 /// One move's results over the races simulated
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanSummary {
@@ -125,6 +134,8 @@ pub struct PlanSummary {
     pub hinges_on: Vec<Hinge>,
     /// Our next stop after it, as the default policy makes it
     pub follows: Option<StopForecast>,
+    /// Mean pit-exit traffic on immediate `BoxNow` moves (populated on `#1` and the best `BoxNow`)
+    pub outlap_traffic: Option<OutlapTrafficSummary>,
 }
 
 /// What one plan does over the races simulated
@@ -252,6 +263,10 @@ struct MoveRecord {
     next_stop: StopTally,
     /// Each rival's first stop, in [`SearchSession`]'s `rivals` order
     rivals: Vec<StopTally>,
+    /// Sum of slower-class cars passed on our root-stop out-lap across simulated races
+    outlap_slower_sum: u64,
+    /// Sum of consecutive blocked laps starting from our root-stop out-lap across simulated races
+    outlap_blocked_sum: u64,
 }
 
 /// The depth-1 search from one root: every legal move on the same races, a batch at a time.
@@ -281,6 +296,8 @@ pub struct SearchSession {
     /// By move
     records: Vec<MoveRecord>,
     races_done: usize,
+    /// Other active racing classes simulated once per race inside [`Simulator`]
+    other_classes: Vec<OtherClassModel>,
 }
 
 impl SearchSession {
@@ -335,6 +352,7 @@ impl SearchSession {
             moves: Vec::new(),
             records: Vec::new(),
             races_done: 0,
+            other_classes: Vec::new(),
         };
         session.moves = session.generate_root_moves();
         session.records = vec![
@@ -345,6 +363,13 @@ impl SearchSession {
             session.moves.len()
         ];
         session
+    }
+
+    /// Attaches other active racing classes simulated once per race in [`Self::run_batch`] and
+    /// [`Self::score_custom_plan`]
+    pub fn with_other_classes(mut self, other_classes: Vec<OtherClassModel>) -> Self {
+        self.other_classes = other_classes;
+        self
     }
 
     /// Our legal moves for the end of this lap (2.1), by the default policy's hard limits:
@@ -698,7 +723,8 @@ impl SearchSession {
             &self.forecast,
             &self.root,
             &self.mountable,
-        );
+        )
+        .with_other_classes(&self.other_classes);
         let mut outcomes = Vec::with_capacity(self.moves.len());
         for race_id in self.races_done..end {
             let seed = RaceSeedBundle::new(
@@ -805,6 +831,15 @@ impl SearchSession {
                     held_for: if at == 0 { held_for(m) } else { 0 },
                     hinges_on: next.map_or_else(Vec::new, |next| self.hinges(rows[m], next)),
                     follows: self.records[m].next_stop.forecast(self.our_laps),
+                    outlap_traffic: ((at == 0 || Some(at) == boxing)
+                        && matches!(self.moves[m], Move::BoxNow(_))
+                        && self.races_done > 0)
+                        .then(|| OutlapTrafficSummary {
+                            slower_passed_mean: self.records[m].outlap_slower_sum as f64
+                                / self.races_done as f64,
+                            blocked_laps_mean: self.records[m].outlap_blocked_sum as f64
+                                / self.races_done as f64,
+                        }),
                 }
             })
             .collect();
@@ -917,7 +952,8 @@ impl SearchSession {
             &self.forecast,
             &self.root,
             &self.mountable,
-        );
+        )
+        .with_other_classes(&self.other_classes);
         let leader = (self.races_done > 0)
             .then(|| self.ranking().first().copied())
             .flatten();
@@ -1000,6 +1036,8 @@ impl SearchSession {
 impl MoveRecord {
     fn add(&mut self, row: RaceRow, outcome: &RaceOutcome, rivals: &[(i64, u32)]) {
         self.rows.push(row);
+        self.outlap_slower_sum += u64::from(outcome.outlap_slower_passed);
+        self.outlap_blocked_sum += u64::from(outcome.outlap_blocked_laps);
         let reached = outcome.reached_flag;
         let ours = outcome.our_later_stops.first();
         self.next_stop
@@ -2529,5 +2567,140 @@ mod tests {
             ),
             [0, 1, 2]
         );
+    }
+
+    #[test]
+    fn search_session_with_other_classes_propagates_to_run_batch_snapshot_and_custom_plan() {
+        use super::super::calibration::{CarNow, FitContext, LapPool, SessionId};
+        use super::super::simulator::{OtherClassModel, tests::pool_lap};
+
+        let make_cal = |class: &str, lap_s: f64, slow_pen: f64| {
+            let mut pool = LapPool::new();
+            for l in 2..=12 {
+                let mut r = pool_lap(1, l, lap_s, None);
+                r.class = class.into();
+                r.is_player = class == "LMP2";
+                pool.push_lap(r);
+            }
+            if slow_pen > 0.0 {
+                for l in 13..=24 {
+                    let mut r = pool_lap(1, l, lap_s + 2.0 * slow_pen, None);
+                    r.class = class.into();
+                    r.is_player = class == "LMP2";
+                    r.slower_passed = 2;
+                    pool.push_lap(r);
+                }
+            }
+            let ctx = FitContext {
+                session: SessionId {
+                    session_type: "race".into(),
+                    number: 1,
+                },
+                track: "Imola".into(),
+                class: class.into(),
+                game_build: None,
+                cars: vec![CarNow {
+                    vehicle_id: 1,
+                    is_player: class == "LMP2",
+                    class: class.into(),
+                    car_model: Some("Car".into()),
+                    laps_completed: 10,
+                    tank_capacity_l: Some(75.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                }],
+                compounds: vec![medium(), wet()],
+                estimated_lap_time_s: Some(lap_s),
+                track_temp_c: Some(25.0),
+                game_use_per_lap: (class == "LMP2").then_some(2.5),
+                fuel_use_multiplier: Some(1.0),
+                tyre_wear_multiplier: Some(1.0),
+                min_stop_s: None,
+                live_damage: None,
+            };
+            let mut rng = KeyedRng::new(3, 0, 0, RngPurpose::ParamDraw);
+            Arc::new(pool.fit(&ctx, ShippedPriors::shipped(), &mut rng))
+        };
+
+        let lmp2_cal = make_cal("LMP2", 94.0, 0.5);
+        let gt3_cal = make_cal("GT3", 110.0, 0.0);
+        let ours = CarSimState {
+            laps: 10,
+            race_time_s: 1000.0,
+            fuel: fuel_for_laps(10, 2.5),
+            ..us(medium())
+        };
+        let root = race(
+            RaceLength::Timed {
+                time_left_s: 600.0,
+                extra_lap: false,
+            },
+            dry(),
+            vec![ours],
+        );
+        let gt3_cars: Vec<CarSimState> = (0..6)
+            .map(|k| CarSimState {
+                vehicle_id: 200 + k,
+                laps: 9,
+                race_time_s: 1152.0 + 2.0 * k as f64,
+                fuel: fuel_for_laps(12, 2.0),
+                burn_per_lap: 2.0,
+                ..rival(medium())
+            })
+            .collect();
+        let gt3_model = OtherClassModel {
+            class: "GT3".into(),
+            root: race(
+                RaceLength::Timed {
+                    time_left_s: 600.0,
+                    extra_lap: false,
+                },
+                dry(),
+                gt3_cars,
+            ),
+            cal: gt3_cal,
+            compounds: vec![medium(), wet()],
+        };
+
+        let mut sess = SearchSession::new(
+            root,
+            lmp2_cal,
+            Arc::new(fitted()),
+            dry_forecast(),
+            vec![medium(), wet()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_other_classes(vec![gt3_model]);
+        sess.run_batch(16);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 1000.0);
+
+        // StayOut never has outlap_traffic; best BoxNow does with >= 1.0 slower passed
+        let stay_plan = snap
+            .plans
+            .iter()
+            .find(|p| p.r#move == Move::StayOut)
+            .expect("StayOut published");
+        assert!(stay_plan.outlap_traffic.is_none());
+        let box_plan = snap
+            .plans
+            .iter()
+            .find(|p| matches!(p.r#move, Move::BoxNow(_)))
+            .expect("BoxNow published");
+        let traffic = box_plan
+            .outlap_traffic
+            .as_ref()
+            .expect("best BoxNow has outlap_traffic");
+        assert!(
+            traffic.slower_passed_mean >= 1.0,
+            "expected GT3 passes on best BoxNow out-lap, got {traffic:?}"
+        );
+
+        // score_custom_plan must replay with the exact same other_classes -> identical expected
+        let custom = sess
+            .score_custom_plan(&CustomPlan::Move(box_plan.r#move.clone()))
+            .unwrap();
+        assert!((custom.expected.time_s_mean - box_plan.expected.time_s_mean).abs() < 1e-9);
     }
 }
