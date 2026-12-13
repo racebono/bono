@@ -3772,6 +3772,22 @@ fn class_paces<'a>(
     cars: &BTreeMap<i64, Car>,
     classes: &'a HashMap<i64, String>,
 ) -> HashMap<&'a str, f64> {
+    // Fast path: single-class races never compare inter-class pace
+    let mut first_class: Option<&str> = None;
+    let mut multiclass = false;
+    for class in classes.values().map(String::as_str).filter(|c| !c.is_empty()) {
+        match first_class {
+            None => first_class = Some(class),
+            Some(first) if first != class => {
+                multiclass = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !multiclass {
+        return HashMap::new();
+    }
     let mut green: HashMap<&'a str, Vec<f64>> = HashMap::new();
     let mut all: HashMap<&'a str, Vec<f64>> = HashMap::new();
     for (&vehicle, car) in cars {
@@ -3825,6 +3841,7 @@ fn lap_crossings(
     vehicle: i64,
     lap: &Lap,
     paces: &HashMap<&str, f64>,
+    detached_current: Option<(i64, &LapBuild)>,
 ) -> (i64, i64, bool) {
     if !lap.complete || lap.pit {
         return (0, 0, false);
@@ -3847,9 +3864,18 @@ fn lap_crossings(
             continue;
         }
         let other_class = classes.get(&other_id).map(String::as_str);
+        let other_cur = match detached_current {
+            Some((id, cur)) if id == other_id => Some(cur),
+            _ => other_car.current.as_ref(),
+        };
         // Same-class (or unclassed single-class) close at both S/F crossings of this lap
         if own_class == other_class {
-            for ol in &other_car.finished {
+            for ol in other_car.finished.iter().rev() {
+                if ol.end.is_some_and(|oe| oe < s - 30.0)
+                    && ol.start.is_some_and(|os| os < s - 30.0)
+                {
+                    break;
+                }
                 if ol.pit {
                     continue;
                 }
@@ -3870,7 +3896,7 @@ fn lap_crossings(
                     }
                 }
             }
-            if let Some(cur) = &other_car.current
+            if let Some(cur) = other_cur
                 && !cur.pit
                 && let Some(t) = cur.start
             {
@@ -3889,16 +3915,24 @@ fn lap_crossings(
         match class_order(paces, oc, tc) {
             Ordering::Less => {
                 // Own class is faster: did we overtake `other_id` during [s, e]?
-                let finished_overlap = other_car.finished.iter().any(|ol| {
-                    ol.complete
+                let mut finished_overlap = false;
+                for ol in other_car.finished.iter().rev() {
+                    if ol.end.is_some_and(|oe| oe <= e - 30.0) {
+                        break;
+                    }
+                    if ol.complete
                         && !ol.pit
                         && ol.start.is_some_and(|os| os < s)
                         && ol.end.is_some_and(|oe| oe > e)
-                });
+                    {
+                        finished_overlap = true;
+                        break;
+                    }
+                }
                 if finished_overlap {
                     slower_lapped += 1;
                 } else if other_car.waiting.is_none()
-                    && let Some(cur) = &other_car.current
+                    && let Some(cur) = other_cur
                     && !cur.pit
                     && cur.start.is_some_and(|os| os < s)
                     && cur.seen_at.is_some_and(|seen| {
@@ -3918,12 +3952,20 @@ fn lap_crossings(
             }
             Ordering::Greater => {
                 // Other class is faster: did `other_id` lap us during [s, e]?
-                let passed = other_car.finished.iter().any(|ol| {
-                    ol.complete
+                let mut passed = false;
+                for ol in other_car.finished.iter().rev() {
+                    if ol.end.is_some_and(|oe| oe <= s - 30.0) {
+                        break;
+                    }
+                    if ol.complete
                         && !ol.pit
                         && ol.start.is_some_and(|os| os > s)
                         && ol.end.is_some_and(|oe| oe < e)
-                });
+                    {
+                        passed = true;
+                        break;
+                    }
+                }
                 if passed {
                     faster_passed_by += 1;
                 }
@@ -3941,15 +3983,17 @@ fn lap_crossings(
 /// Reconciles S/F crossing counts on already-finished laps of other cars whose span overlaps
 /// `[s, e]` of a lap that just completed (so slower cars completing after faster cars finalize
 /// exact counts and trigger `feed` updates when needed).
+#[allow(clippy::too_many_arguments)]
 fn reconcile_overlapping_laps(
     conn: &Connection,
     cars: &mut BTreeMap<i64, Car>,
     classes: &HashMap<i64, String>,
+    paces: &HashMap<&str, f64>,
     finished_vehicle: i64,
     s: f64,
     e: f64,
+    detached_current: Option<(i64, &LapBuild)>,
 ) -> rusqlite::Result<()> {
-    let paces = class_paces(cars, classes);
     let mut updates: Vec<(i64, usize, i64, i64, bool)> = Vec::new();
     for (&other_id, other_car) in cars.iter() {
         if other_id == finished_vehicle {
@@ -3966,7 +4010,8 @@ fn reconcile_overlapping_laps(
             if oe < s - 2.0 || os > e + 2.0 {
                 continue;
             }
-            let (slower, faster, sf_close) = lap_crossings(cars, classes, other_id, ol, &paces);
+            let (slower, faster, sf_close) =
+                lap_crossings(cars, classes, other_id, ol, paces, detached_current);
             let same_class_close = ol.corner_same_class_close || sf_close;
             if (slower, faster, same_class_close)
                 != (ol.slower_cars_lapped, ol.faster_cars_passed_by, ol.same_class_close)
@@ -4451,10 +4496,11 @@ impl Writer<'_> {
                 )?;
             }
         }
+        let detached_current = next.map(|cur| (vehicle, cur));
         let paces = class_paces(cars, self.classes);
         let (slower, faster, sf_close) = {
             let finished = cars[&vehicle].finished.last().expect("just pushed");
-            lap_crossings(cars, self.classes, vehicle, finished, &paces)
+            lap_crossings(cars, self.classes, vehicle, finished, &paces, detached_current)
         };
         let (lap_start, lap_end) = {
             let car = cars.get_mut(&vehicle).expect("car present");
@@ -4470,7 +4516,16 @@ impl Writer<'_> {
         if let (Some(s), Some(e)) = (lap_start, lap_end)
             && e > s
         {
-            reconcile_overlapping_laps(self.conn, cars, self.classes, vehicle, s, e)?;
+            reconcile_overlapping_laps(
+                self.conn,
+                cars,
+                self.classes,
+                &paces,
+                vehicle,
+                s,
+                e,
+                detached_current,
+            )?;
         }
         Ok(())
     }
@@ -20185,5 +20240,119 @@ mod tests {
         assert!(lap_min.is_some_and(|g| (g - 0.5).abs() < 0.15), "{lap_min:?}");
         assert_eq!(lap_share, Some(1.0));
         assert_eq!(same_close, 1);
+    }
+
+    #[test]
+    fn finish_waiting_preserves_detached_current_during_multiclass_reconcile() {
+        // Slower car S finishes an earlier waiting lap while its new `current` lap (which started
+        // before faster car F's lap `[102, 192]` and already reached `seen_at = 195`) is detached
+        // from `cars[&S].current`. Reconciling overlapping laps must keep F's `slower_cars_lapped
+        // == 1` instead of flickering it down to 0.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE car_state (id INTEGER PRIMARY KEY, telemetry_id INTEGER, \
+                 vehicle_id INTEGER, last_impact_time REAL);
+             CREATE TABLE telemetry_wheel (telemetry_id INTEGER, wheel INTEGER, tire_wear REAL, \
+                 tire_surface_temperature_center REAL, tire_inner_temperature_center REAL, \
+                 tire_carcass_temperature REAL, brake_temperature REAL, tire_pressure REAL, \
+                 lateral_force REAL, longitudinal_force REAL, surface_type INTEGER, \
+                 tire_flat INTEGER, wheel_detached INTEGER);
+             CREATE TABLE telemetry (id INTEGER PRIMARY KEY, vehicle_id INTEGER, session_time REAL, \
+                 lap_distance REAL, speed REAL, in_pit_lane INTEGER, fuel REAL, virtual_energy REAL);",
+        )
+        .unwrap();
+
+        let mut stream = Stream::default();
+        stream.classes.insert(1, "LMP2".into());
+        stream.classes.insert(2, "GT3".into());
+
+        let mut cars: BTreeMap<i64, Car> = BTreeMap::new();
+        let make_lap = |lap: i64, start: f64, end: f64| Lap {
+            lap,
+            first_id: lap * 10,
+            last_id: lap * 10 + 9,
+            start: Some(start),
+            end: Some(end),
+            time: Some(end - start),
+            complete: true,
+            invalid: false,
+            pit: false,
+            refuelled: false,
+            contact: false,
+            green: true,
+            impact: None,
+            track_limit_steps: None,
+            top_speed: None,
+            fuel_start: None,
+            fuel_end: None,
+            fuel_used: None,
+            energy_start: None,
+            energy_end: None,
+            energy_used: None,
+            gap_ahead_end: None,
+            gap_behind_end: None,
+            min_gap_ahead: None,
+            close_ahead_share: None,
+            slower_cars_lapped: 0,
+            faster_cars_passed_by: 0,
+            same_class_close: false,
+            corner_same_class_close: false,
+            wear_start: [None; 4],
+            wear_end: [None; 4],
+        };
+        let mut lmp2 = Car::default();
+        lmp2.finished.push(make_lap(1, 0.0, 90.0));
+        let mut lmp2_lap2 = make_lap(2, 111.0, 201.0);
+        lmp2_lap2.slower_cars_lapped = 1;
+        lmp2.finished.push(lmp2_lap2);
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, complete, green, slower_cars_lapped, \
+             faster_cars_passed_by, same_class_close) VALUES (1, 2, 1, 1, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        cars.insert(1, lmp2);
+
+        let mut gt3 = Car::default();
+        gt3.finished.push(make_lap(1, 0.0, 110.0));
+        // GT3 Lap 2 is detached from `gt3.current` (which is None during `finish_waiting`)!
+        let sample = Sample {
+            id: 100,
+            vehicle: 2,
+            session_time: Some(205.0),
+            lap: Some(2),
+            lap_start: Some(110.0),
+            lap_distance: Some(1700.0),
+            ..Sample::default()
+        };
+        let mut gt3_lap2_detached = LapBuild::new(&sample, 2, None);
+        gt3_lap2_detached.start = Some(110.0);
+        gt3_lap2_detached.seen_at = Some(205.0);
+        gt3_lap2_detached.length = Some(2000.0);
+        cars.insert(2, gt3);
+
+        let paces = class_paces(&cars, &stream.classes);
+        reconcile_overlapping_laps(
+            &conn,
+            &mut cars,
+            &stream.classes,
+            &paces,
+            2,
+            0.0,
+            110.0,
+            Some((2, &gt3_lap2_detached)),
+        )
+        .unwrap();
+        // LMP2 Lap 2 [111..201] is covered by GT3's detached Lap 2 [110..205+], so it must STAY 1
+        assert_eq!(cars[&1].finished[1].slower_cars_lapped, 1);
+        let db_slower: i64 = conn
+            .query_row(
+                "SELECT slower_cars_lapped FROM lap_stats WHERE vehicle_id = 1 AND lap = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_slower, 1);
     }
 }

@@ -398,24 +398,30 @@ impl Followed {
         };
         while f.read_session(conn)? == CHUNK as usize {}
         // The standings are written as they change, so a car's latest row can be far back
-        let sql = if has_estimated_lap_time {
-            "SELECT id, vehicle_id, pit_state, estimated_lap_time FROM standings WHERE id IN \
-             (SELECT MAX(id) FROM standings WHERE id >= ? GROUP BY vehicle_id)"
-        } else {
+        for r in rows(
+            conn,
             "SELECT id, vehicle_id, pit_state FROM standings WHERE id IN \
-             (SELECT MAX(id) FROM standings WHERE id >= ? GROUP BY vehicle_id)"
-        };
-        for r in rows(conn, sql, [epoch.standings_from])? {
+             (SELECT MAX(id) FROM standings WHERE id >= ? GROUP BY vehicle_id)",
+            [epoch.standings_from],
+        )? {
             f.standings_cursor = f.standings_cursor.max(r.i("id").unwrap_or(0));
-            if let Some(vehicle) = r.i("vehicle_id") {
-                if let Some(state) = r.text("pit_state") {
-                    f.pit.insert(vehicle, state.to_owned());
-                }
-                if has_estimated_lap_time
-                    && let Some(est) = r
-                        .f("estimated_lap_time")
-                        .filter(|t| t.is_finite() && *t > 0.0)
-                {
+            if let (Some(vehicle), Some(state)) = (r.i("vehicle_id"), r.text("pit_state")) {
+                f.pit.insert(vehicle, state.to_owned());
+            }
+        }
+        if has_estimated_lap_time {
+            for r in rows(
+                conn,
+                "SELECT vehicle_id, estimated_lap_time FROM standings WHERE id IN \
+                 (SELECT MAX(id) FROM standings WHERE id >= ? AND estimated_lap_time > 0 \
+                  GROUP BY vehicle_id)",
+                [epoch.standings_from],
+            )? {
+                if let (Some(vehicle), Some(est)) = (
+                    r.i("vehicle_id"),
+                    r.f("estimated_lap_time")
+                        .filter(|t| t.is_finite() && *t > 0.0),
+                ) {
                     f.estimated_lap_time.insert(vehicle, est);
                 }
             }
@@ -1766,7 +1772,9 @@ fn race_root_for_class(
         && leader_lap_s > 0.0
         && other_lap_s > 0.0
     {
-        *total = ((f64::from(*total) * leader_lap_s / other_lap_s).round()).max(1.0) as u32;
+        *total = (f64::from(*total) * leader_lap_s / other_lap_s)
+            .round()
+            .clamp(1.0, f64::from(*total)) as u32;
     }
     Ok(Some(RaceState {
         length,
@@ -3727,10 +3735,29 @@ mod tests {
         followed.read_rows(&conn).unwrap();
         let now2 = read_now(&conn);
         let lap2 = followed
-            .live_state_with_weather(&conn, &now2, Some(weather), 5.0)
+            .live_state_with_weather(&conn, &now2, Some(weather.clone()), 5.0)
             .unwrap();
         let gt3 = &lap2.other_races[0];
         assert_eq!(gt3.estimated_lap_time_s, Some(112.0));
         assert_eq!(gt3.root.length, RaceLength::Laps { total: 24 });
+
+        // If a slower GT3 momentarily leads on the road (e.g. faster class mid-pit-cycle),
+        // scaled `RaceLength::Laps` for another class must stay clamped <= `max_laps` (30).
+        conn.execute_batch(
+            "UPDATE cars_now SET laps_completed = 5, lap = 6 WHERE vehicle_id = 21;
+             UPDATE cars_now SET last_lap_s = 120.0 WHERE vehicle_id IN (20, 21, 22);
+             UPDATE cars_now SET vehicle_class = 'HYP', last_lap_s = 80.0 WHERE vehicle_id = 2;",
+        )
+        .unwrap();
+        let now3 = read_now(&conn);
+        let lap3 = followed
+            .live_state_with_weather(&conn, &now3, Some(weather), 5.0)
+            .unwrap();
+        let hyp = lap3
+            .other_races
+            .iter()
+            .find(|o| o.class == "HYP")
+            .expect("HYP class");
+        assert_eq!(hyp.root.length, RaceLength::Laps { total: 30 });
     }
 }

@@ -248,11 +248,13 @@ struct Search {
 }
 
 /// Cached other-class fit, refreshed lazily in [`Worker::reroot`] when that class's rows or
-/// compounds change
+/// compounds change (throttled by [`REFIT_EVERY`] for routine lap updates)
 struct CachedOtherFit {
     cal: Arc<FittedCalibration>,
     compounds: Vec<Compound>,
     version: u64,
+    estimated_lap_time_s: Option<f64>,
+    fitted_at: Instant,
 }
 
 struct Worker {
@@ -703,9 +705,11 @@ impl Worker {
         }
         // Build or lazily refresh each other active class's fit while always refreshing live
         // rival starting states from `live.fit.cars`
+        let wetness = weather.state.wetness(&weather.model.water);
+        let weather_model = weather.model.clone();
+        let weather_forecast = weather.forecast.clone();
         let other_roots = live.other_races.clone();
         let live_fit = live.fit.clone();
-        let weather = weather.clone();
         let mut root = root.clone();
         let fitted = fitted.clone();
         let at_s = live.at_s;
@@ -715,7 +719,9 @@ impl Worker {
             let compounds = self.other_class_compounds(&other);
             let version = self.class_version(&other.class);
             let needs_fit = self.other_fitted.get(&other.class).is_none_or(|entry| {
-                entry.version != version || !same_set(&entry.compounds, &compounds)
+                !same_set(&entry.compounds, &compounds)
+                    || (version == 0 && entry.estimated_lap_time_s != other.estimated_lap_time_s)
+                    || (entry.version != version && entry.fitted_at.elapsed() >= REFIT_EVERY)
             });
             let cal = if needs_fit {
                 let ctx = FitContext {
@@ -737,6 +743,8 @@ impl Worker {
                         cal: cal.clone(),
                         compounds: compounds.clone(),
                         version,
+                        estimated_lap_time_s: other.estimated_lap_time_s,
+                        fitted_at: Instant::now(),
                     },
                 );
                 cal
@@ -763,7 +771,6 @@ impl Worker {
 
         // Our damage's pace loss and our burn are the fit's, which the derived thread can't know:
         // the burn the races draw ours around, so the moves are generated on the same
-        let wetness = weather.state.wetness(&weather.model.water);
         root.inventory = self.inventory();
         let fitted_used = root.our_fitted_used_pct;
         for car in root.cars.iter_mut().filter(|car| car.is_us) {
@@ -783,8 +790,8 @@ impl Worker {
         let session = SearchSession::new(
             root.clone(),
             fitted,
-            weather.model.clone(),
-            weather.forecast.clone(),
+            weather_model,
+            weather_forecast,
             self.fitted_compounds.clone(),
             self.prev_best.clone(),
             self.config.clone(),
@@ -1764,6 +1771,69 @@ mod tests {
         let cached2 = worker.other_fitted.get("GT3").expect("GT3 still cached");
         assert_eq!(Arc::as_ptr(&cached2.cal), ptr_before);
         assert!((cached2.cal.rivals[0].fuel.now.mean - 98.0).abs() < 1e-6);
+
+        // Incoming GT3 lap within REFIT_EVERY is throttled (reuses cached fit & refreshes rivals)
+        let mut lap_inbox = Inbox::default();
+        worker.take(
+            WorkerMsg::Laps(vec![crate::engineer::strategy::calibration::LapRow {
+                session: state1.fit.session.clone(),
+                track: state1.fit.track.clone(),
+                vehicle_id: 20,
+                lap: 10,
+                is_player: false,
+                car_model: "Ferrari 296".into(),
+                class: "GT3".into(),
+                time_s: Some(110.0),
+                complete: true,
+                green: true,
+                invalid: false,
+                pit: false,
+                refuelled: false,
+                contact: false,
+                off_track: false,
+                flat: false,
+                held_up: false,
+                close_ahead_share: None,
+                same_class_close: false,
+                slower_passed: 0,
+                faster_passed_by: 0,
+                front_compound: Some(medium()),
+                rear_compound: Some(medium()),
+                wetness_avg_pct: Some(0.0),
+                track_temp_c: Some(30.0),
+                fuel_start_l: None,
+                fuel_used_l: None,
+                energy_start_pct: Some(98.0),
+                energy_used_pct: Some(3.5),
+                gap_ahead_end_s: None,
+                in_garage: false,
+                fuel_use_multiplier: None,
+                tyre_wear_multiplier: None,
+                game_build: None,
+                heavy_damage: None,
+                lapped_by_faster_class: None,
+                class_car_ahead: None,
+                wear_pct: None,
+                wheel_life_start_pct: [None; 4],
+                wheel_life_end_pct: [None; 4],
+                wheel_force_n: [None; 4],
+            }]),
+            &mut lap_inbox,
+        );
+        let mut state2b = state1.clone();
+        state2b.at_s = 152.0;
+        state2b.fit.cars[1].energy_left_pct = Some(94.5);
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(state2b),
+                wakes: vec![WakeEvent::LapFinished],
+            },
+            &mut lap_inbox,
+        );
+        worker.step(lap_inbox);
+        let cached2b = worker.other_fitted.get("GT3").expect("GT3 still cached");
+        assert_eq!(Arc::as_ptr(&cached2b.cal), ptr_before);
+        assert!((cached2b.cal.rivals[0].fuel.now.mean - 94.5).abs() < 1e-6);
 
         // Session change clears cached other-class fits
         let mut state3 = state1;

@@ -59,7 +59,8 @@ row a car
 pit, refuelled, contact, green, track_limit_steps, fuel_used_l, energy_used_pct, gap_ahead_end_s, \
 gap_behind_end_s, min_gap_ahead_s, close_ahead_share, slower_cars_lapped, faster_cars_passed_by, \
 same_class_close, wetness_avg_pct, rain_avg_pct, front_compound, rear_compound): 1 row/car/lap; \
-green = clean lap
+green = clean baseline (no pit/FCY); slower_cars_lapped/faster_cars_passed_by = multiclass \
+passes; same_class_close = close behind same-class car
 - lap_wheel_stats(vehicle_id, lap, wheel, wheel_name, life_start_pct, life_end_pct, \
 surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, carcass_avg_c, optimal_c, \
 pressure_avg_kpa, brake_avg_c, brake_peak_c, grip_force_avg_n)
