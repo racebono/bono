@@ -1395,6 +1395,7 @@ fn race_root(
             pitted_this_lap: false,
             must_change_off,
             race_time_s: now.at_s + to_line_s - race_start,
+            pending_outlap_s: None,
             laps,
         });
     }
