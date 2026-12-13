@@ -27,6 +27,8 @@ use std::{sync::Arc, time::Duration};
 pub struct Damage {
     /// The most damaged mechanical part (0-1)
     max: f64,
+    /// Bodywork damage summed over the zones (1 some, 2 more a zone)
+    body: u32,
     parts_detached: bool,
     tire_flat_or_detached: bool,
 }
@@ -35,6 +37,7 @@ impl Damage {
     pub fn of(race: &GateInput) -> Self {
         Self {
             max: race.max_damage,
+            body: race.body_damage,
             parts_detached: race.parts_detached,
             tire_flat_or_detached: race.tire_flat_or_detached,
         }
@@ -43,6 +46,7 @@ impl Damage {
     /// Whether the car was damaged, or a tyre went flat, since `last`
     pub fn worse_than(&self, last: &Damage) -> bool {
         self.max > last.max
+            || self.body > last.body
             || (self.parts_detached && !last.parts_detached)
             || (self.tire_flat_or_detached && !last.tire_flat_or_detached)
     }
@@ -1347,6 +1351,7 @@ pub(crate) mod tests {
     /// A flat tyre, with the suspension damaged
     const FLAT: Damage = Damage {
         max: 0.3,
+        body: 0,
         parts_detached: false,
         tire_flat_or_detached: true,
     };
@@ -1366,11 +1371,15 @@ pub(crate) mod tests {
             max: 0.1,
             ..Damage::default()
         };
+        let bodywork = Damage {
+            body: 2,
+            ..Damage::default()
+        };
         let lost_parts = Damage {
             parts_detached: true,
             ..Damage::default()
         };
-        for damage in [FLAT, dented, lost_parts] {
+        for damage in [FLAT, dented, bodywork, lost_parts] {
             let hit = Seen::observe(Some(&first), 0, damage, &staged);
             assert_eq!(hit.edited, Edited::default(), "{damage:?}");
             // No new damage since: what changes next is the pilot's

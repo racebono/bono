@@ -1604,6 +1604,7 @@ mod tests {
             under_fcy: false,
             phase: Some("green".into()),
             max_damage: 0.0,
+            body_damage: 0,
             parts_detached: false,
             tire_flat_or_detached: false,
             engine_overheating: false,

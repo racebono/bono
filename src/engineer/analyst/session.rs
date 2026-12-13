@@ -462,6 +462,7 @@ fn next_tick(
             under_fcy: race.under_fcy,
             phase: race.phase.clone(),
             max_damage: race.max_damage,
+            body_damage: race.body_damage,
             parts_detached: race.parts_detached,
             tire_flat_or_detached: race.tire_flat_or_detached,
             engine_overheating: race.engine_overheating,

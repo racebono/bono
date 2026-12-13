@@ -27,7 +27,8 @@ pub struct WakeConfig {
     /// Laps after a surprising rival stop woke the analyst in which only a nearby rival's wakes it
     /// again at the same wetness step, so a wave of stops doesn't wake it over and over
     pub rival_surprise_cooldown_laps: u32,
-    /// How much the most damaged part (0-1) must worsen to wake the analyst
+    /// How much the most damaged mechanical part (0-1) must worsen to wake the analyst. In LMU
+    /// recordings it moves only at impacts, a hard one adding 5–15%
     pub damage_delta_threshold: f64,
     /// How many laps before the projected stop to wake the analyst, once a stint
     pub pit_approach_laps: u32,
@@ -40,7 +41,7 @@ impl Default for WakeConfig {
             weather_cooldown: Duration::from_secs(15),
             thresholds: ProactiveThresholds::default(),
             rival_surprise_cooldown_laps: 3,
-            damage_delta_threshold: 0.10,
+            damage_delta_threshold: 0.05,
             pit_approach_laps: 3,
         }
     }
@@ -56,7 +57,8 @@ pub enum WakeReason {
     FcyChange,
     /// The session's phase changed
     PhaseChange,
-    /// The most damaged part worsened by `damage_delta_threshold`
+    /// The most damaged mechanical part worsened by `damage_delta_threshold`, or the bodywork
+    /// took a hit
     Damage,
     /// A tyre went flat, or a wheel or parts came off
     FlatOrDetached,
@@ -133,6 +135,9 @@ pub struct GateInput {
     pub phase: Option<String>,
     /// Our most damaged mechanical part (0-1)
     pub max_damage: f64,
+    /// Our bodywork damage summed over the zones (1 some, 2 more a zone): a hit to another zone
+    /// adds to it
+    pub body_damage: u32,
     pub parts_detached: bool,
     /// A tyre flat or a wheel detached
     pub tire_flat_or_detached: bool,
@@ -403,7 +408,9 @@ impl WakeGate {
                     reasons.push(WakeReason::FcyChange);
                 }
                 self.damage_seen = self.damage_seen.min(now.max_damage);
-                if now.max_damage >= self.damage_seen + self.config.damage_delta_threshold {
+                if now.max_damage >= self.damage_seen + self.config.damage_delta_threshold
+                    || now.body_damage > prev.body_damage
+                {
                     self.damage_seen = now.max_damage;
                     reasons.push(WakeReason::Damage);
                 }
@@ -564,6 +571,7 @@ mod tests {
             under_fcy: false,
             phase: Some("green".into()),
             max_damage: 0.0,
+            body_damage: 0,
             parts_detached: false,
             tire_flat_or_detached: false,
             engine_overheating: false,
@@ -1214,13 +1222,24 @@ mod tests {
             max_damage,
             ..base.clone()
         };
-        check(&mut gate, damaged(0.05), WakeDecision::None);
-        check(&mut gate, damaged(0.12), urgent(vec![WakeReason::Damage]));
-        check(&mut gate, damaged(0.2), WakeDecision::None);
-        check(&mut gate, damaged(0.25), urgent(vec![WakeReason::Damage]));
+        check(&mut gate, damaged(0.03), WakeDecision::None);
+        // A crash's few percent of aero
+        check(&mut gate, damaged(0.078), urgent(vec![WakeReason::Damage]));
+        check(&mut gate, damaged(0.1), WakeDecision::None);
+        check(&mut gate, damaged(0.13), urgent(vec![WakeReason::Damage]));
         // Repaired, then damaged again
         check(&mut gate, damaged(0.0), WakeDecision::None);
         check(&mut gate, damaged(0.1), urgent(vec![WakeReason::Damage]));
+        // Each hit to the bodywork wakes, another zone's with one already at 2 too; a repair
+        // doesn't
+        let hit = |body_damage| GateInput {
+            body_damage,
+            ..damaged(0.1)
+        };
+        check(&mut gate, hit(2), urgent(vec![WakeReason::Damage]));
+        check(&mut gate, hit(2), WakeDecision::None);
+        check(&mut gate, hit(4), urgent(vec![WakeReason::Damage]));
+        check(&mut gate, hit(0), WakeDecision::None);
         let base = damaged(0.1);
         check(
             &mut gate,
