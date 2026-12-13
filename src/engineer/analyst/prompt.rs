@@ -59,8 +59,9 @@ row a car
 pit, refuelled, contact, green, track_limit_steps, fuel_used_l, energy_used_pct, gap_ahead_end_s, \
 gap_behind_end_s, min_gap_ahead_s, close_ahead_share, slower_cars_lapped, faster_cars_passed_by, \
 same_class_close, wetness_avg_pct, rain_avg_pct, front_compound, rear_compound): 1 row/car/lap; \
-green = clean baseline (no pit/FCY); slower_cars_lapped/faster_cars_passed_by = multiclass \
-passes; same_class_close = close behind same-class car
+green = clean baseline (no pit/FCY); min_gap_ahead_s/close_ahead_share NULL=unmeasured; \
+slower_cars_lapped = slower-class overtakes; faster_cars_passed_by = lapped by faster class; \
+same_class_close = close behind same-class
 - lap_wheel_stats(vehicle_id, lap, wheel, wheel_name, life_start_pct, life_end_pct, \
 surface_avg_c, surface_peak_c, inner_avg_c, middle_avg_c, outer_avg_c, carcass_avg_c, optimal_c, \
 pressure_avg_kpa, brake_avg_c, brake_peak_c, grip_force_avg_n)
@@ -68,7 +69,8 @@ pressure_avg_kpa, brake_avg_c, brake_peak_c, grip_force_avg_n)
 - corner_passes(vehicle_id, lap, turn_index, turn_name, entry_s, apex_to_end_s, straight_s, \
 total_s, brake_m_before_apex, min_speed_kmh, exit_speed_kmh, throttle_on_m_after_apex, \
 gear_at_min, low_precision, lap_invalid, in_pit, contact, min_gap_ahead_s, traffic_share, \
-traffic_class): 1 row/car/lap/turn (turn_index from 1; name by turn_name)
+traffic_class): 1 row/car/lap/turn (turn_index from 1; name by turn_name; \
+min_gap_ahead_s/traffic_share NULL=unmeasured; traffic_class NULL=clear/unmeasured)
 - corner_pass_wheels(vehicle_id, lap, turn_index, wheel, surface_rise_c, surface_end_c, \
 brake_rise_c, brake_end_c)
 - wheels_now(vehicle_id, wheel, wheel_name, life_left_pct, stint_wear_pct_per_lap, compound, \
