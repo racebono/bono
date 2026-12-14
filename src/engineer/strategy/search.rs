@@ -121,8 +121,8 @@ pub struct PlanSummary {
     /// Its place in the ranking of every move, from 1
     pub rank: usize,
     pub expected: Expected,
-    /// Its paired lead over the move ranked next, after the simplicity guard's reorder, so it
-    /// can be negative when a conditional move was dropped below this one; `None` for the last
+    /// Its paired lead over the move ranked next; `None` for the last move or when the next move
+    /// is a conditional move demoted below this one by the simplicity guard
     pub lead_over_next: Option<LeadDelta>,
     /// On the leading plan only: its paired lead over the best plain move (staying out or a box
     /// now) that's a different call (see `same_call`), skipping fuel-only siblings and conditional
@@ -763,12 +763,18 @@ impl SearchSession {
             .collect()
     }
 
-    /// The moves' indices, best first (see [`rank`])
+    /// The moves' indices, best first (see [`rank_with_demoted`])
     fn ranking(&self) -> Vec<usize> {
+        self.ranking_with_demoted().0
+    }
+
+    /// The moves' indices, best first, and the index where conditional moves demoted by the
+    /// simplicity guard begin (if any)
+    fn ranking_with_demoted(&self) -> (Vec<usize>, Option<usize>) {
         let shares = (0..self.moves.len())
             .map(|m| self.target_stop_share(m))
             .collect::<Vec<_>>();
-        rank(&self.moves, &self.rows(), &shares, &self.config)
+        rank_with_demoted(&self.moves, &self.rows(), &shares, &self.config)
     }
 
     /// For a conditional move, the share of its races in which its target stopped at the end of
@@ -798,10 +804,10 @@ impl SearchSession {
     /// The search so far: the top 3 moves, staying out and the best `box now`, and each rival's
     /// next stop under the leading move. No plans before a race has run
     pub fn snapshot(&self, wake_event: WakeEvent, at_s: f64) -> StrategySnapshot {
-        let order = if self.races_done > 0 {
-            self.ranking()
+        let (order, demoted_at) = if self.races_done > 0 {
+            self.ranking_with_demoted()
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let rows = self.rows();
         // Places in the ranking
@@ -818,7 +824,11 @@ impl SearchSession {
         let plans = picked
             .map(|at| {
                 let m = order[at];
-                let next = order.get(at + 1).map(|&n| rows[n]);
+                // Don't report a lead or hinge against a conditional move that the simplicity
+                // guard demoted below this anchor (it typically beat the anchor in raw pace).
+                let next = (Some(at + 1) != demoted_at)
+                    .then(|| order.get(at + 1).map(|&n| rows[n]))
+                    .flatten();
                 PlanSummary {
                     r#move: self.moves[m].clone(),
                     rank: at + 1,
@@ -1277,12 +1287,22 @@ fn clearly_beats(c: &[RaceRow], u: &[RaceRow], config: &SearchConfig) -> bool {
 /// `box now` drops to just below the lower of them unless it clearly beats both and its target
 /// stopped on its root lap (`target_shares`, by move) in [`MIN_SPLIT_SHARE`] to
 /// `1 − MIN_SPLIT_SHARE` of its races
+#[cfg(test)]
 fn rank(
     moves: &[Move],
     rows: &[&[RaceRow]],
     target_shares: &[Option<f64>],
     config: &SearchConfig,
 ) -> Vec<usize> {
+    rank_with_demoted(moves, rows, target_shares, config).0
+}
+
+fn rank_with_demoted(
+    moves: &[Move],
+    rows: &[&[RaceRow]],
+    target_shares: &[Option<f64>],
+    config: &SearchConfig,
+) -> (Vec<usize>, Option<usize>) {
     let mut left = (0..moves.len()).collect::<Vec<_>>();
     let mut order = Vec::with_capacity(moves.len());
     while !left.is_empty() {
@@ -1325,10 +1345,11 @@ fn rank(
     ];
     let anchors = anchors.into_iter().flatten().collect::<Vec<_>>();
     let Some(last_anchor) = order.iter().rposition(|m| anchors.contains(m)) else {
-        return order;
+        return (order, None);
     };
     let conditional = |m: usize| matches!(moves[m], Move::BoxOpposite { .. } | Move::Mirror { .. });
     let (mut ranked, mut held) = (Vec::with_capacity(order.len()), Vec::new());
+    let mut demoted_at = None;
     for (at, &m) in order.iter().enumerate() {
         let splits = target_shares[m]
             .is_none_or(|share| (MIN_SPLIT_SHARE..=1.0 - MIN_SPLIT_SHARE).contains(&share));
@@ -1344,10 +1365,13 @@ fn rank(
         }
         ranked.push(m);
         if at == last_anchor {
+            if !held.is_empty() {
+                demoted_at = Some(ranked.len());
+            }
             ranked.append(&mut held);
         }
     }
-    ranked
+    (ranked, demoted_at)
 }
 
 /// Each outcome's race time (s) at the race's common lap: the most crossings of the line every
@@ -2702,5 +2726,83 @@ mod tests {
             .score_custom_plan(&CustomPlan::Move(box_plan.r#move.clone()))
             .unwrap();
         assert!((custom.expected.time_s_mean - box_plan.expected.time_s_mean).abs() < 1e-9);
+    }
+
+    #[test]
+    fn demoted_conditional_move_clears_lead_over_next_on_anchor_above_it() {
+        let config = SearchConfig::default();
+        let service = new_set(medium());
+        let moves = [
+            Move::StayOut,
+            Move::BoxNow(service.clone()),
+            Move::Mirror {
+                target_vehicle_id: 2,
+                service,
+            },
+        ];
+        // Conditional beats BoxNow (3000.5 vs 3010.0) so it gets demoted below BoxNow -> Some(2)
+        let stay = timed(0.0);
+        let boxed = timed(10.0);
+        let mirror_fast = timed(0.5);
+        assert_eq!(
+            rank_with_demoted(
+                &moves,
+                &[&stay, &boxed, &mirror_fast],
+                &[None, None, Some(0.05)],
+                &config,
+            ),
+            (vec![0, 1, 2], Some(2))
+        );
+        // Conditional is naturally slower than BoxNow (3020.0 vs 3010.0) -> not demoted -> None
+        let mirror_slow = timed(20.0);
+        assert_eq!(
+            rank_with_demoted(
+                &moves,
+                &[&stay, &boxed, &mirror_slow],
+                &[None, None, Some(0.5)],
+                &config,
+            ),
+            (vec![0, 1, 2], None)
+        );
+
+        // End-to-end snapshot: with fuel to the flag and a rival directly ahead who also has
+        // plenty of fuel, Mirror resolves almost identically to StayOut, beating #2 BoxNow in raw
+        // time and getting demoted to #3. #2 BoxNow must NOT report a negative lead or hinge
+        // against that demoted #3 conditional move.
+        let mut cars = alone(20, 12).cars;
+        cars.push(CarSimState {
+            vehicle_id: 2,
+            race_time_s: 998.0,
+            fuel: fuel_for_laps(20, 2.5),
+            ..rival(medium())
+        });
+        let root = race(RaceLength::Laps { total: 22 }, dry(), cars);
+        let mut sess = session(root, calibration(1.0), dry_forecast());
+        sess.run_batch(16);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 1000.0);
+        assert!(snap.plans.len() >= 3, "{:?}", snap.plans);
+        assert_eq!(snap.plans[0].r#move, Move::StayOut);
+        assert!(snap.plans[0].lead_over_next.is_some());
+        assert!(
+            matches!(snap.plans[1].r#move, Move::BoxNow(_)),
+            "expected #2 BoxNow, got {:?}",
+            snap.plans[1].r#move
+        );
+        assert!(
+            matches!(
+                snap.plans[2].r#move,
+                Move::Mirror { .. } | Move::BoxOpposite { .. }
+            ),
+            "expected demoted conditional at #3, got {:?}",
+            snap.plans[2].r#move
+        );
+        assert_eq!(
+            snap.plans[1].lead_over_next, None,
+            "#2 BoxNow must not report negative lead against demoted #3 conditional"
+        );
+        assert!(
+            snap.plans[1].hinges_on.is_empty(),
+            "#2 BoxNow must not report hinges against demoted #3 conditional"
+        );
     }
 }
