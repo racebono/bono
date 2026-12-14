@@ -3164,10 +3164,11 @@ fn step_class_lap(
     }
 }
 
-/// How far `a` runs behind `b` in the race (s): the time between their crossings of the line,
-/// less a lap of `lap_s` for each lap `a` has more
+/// How far `a` runs behind `b` in the race (s): the time between their crossings of the line
+/// (or deferred pit exit via [`CarSimState::wave_time_s`]), less a lap of `lap_s` for each lap
+/// `a` has more
 pub(super) fn race_gap_s(a: &CarSimState, b: &CarSimState, lap_s: f64) -> f64 {
-    let gap_s = a.race_time_s - b.race_time_s;
+    let gap_s = a.wave_time_s() - b.wave_time_s();
     if a.laps == b.laps {
         gap_s
     } else {
@@ -6825,5 +6826,82 @@ pub(super) mod tests {
         let stay_second = sim_b.simulate_from_root(&Move::StayOut, &race_seed, &mut KeepDefault);
         assert_eq!(stay_first.total_time_s.to_bits(), stay_second.total_time_s.to_bits());
         assert_eq!(stay_first.our_crossings_s, stay_second.our_crossings_s);
+    }
+
+    #[test]
+    fn deferred_pitter_race_gap_includes_pit_loss_and_does_not_trigger_cover_ahead() {
+        // Direct check: a deferred pitter (`laps = 12`, `race_time_s = 866`, `pending_outlap_s =
+        // Some(906)`) has the exact same race gap to a car ahead (`laps = 13`, `race_time_s = 910`)
+        // as if it had already run its 68 s out-lap (`laps = 13`, `race_time_s = 974`): +64 s,
+        // NOT the pre-pit +24 s that omits the 40 s pit stop.
+        let ahead = CarSimState {
+            vehicle_id: 2,
+            laps: 13,
+            race_time_s: 910.0,
+            ..rival(medium())
+        };
+        let deferred = CarSimState {
+            laps: 12,
+            race_time_s: 866.0,
+            pending_outlap_s: Some(906.0),
+            ..us(medium())
+        };
+        let non_deferred = CarSimState {
+            laps: 13,
+            race_time_s: 974.0,
+            pending_outlap_s: None,
+            ..us(medium())
+        };
+        assert!((race_gap_s(&deferred, &ahead, 68.0) - 64.0).abs() < 1e-9);
+        assert!(
+            (race_gap_s(&deferred, &ahead, 68.0) - race_gap_s(&non_deferred, &ahead, 68.0)).abs()
+                < 1e-9
+        );
+
+        // Full-field check: in a 0-stop dry sprint where our car sits ~24 s behind `ahead` on the
+        // pre-leader sync pass and boxes (deferring with ~35 s pit loss), `ahead` is now ~59 s
+        // ahead of our pit exit (>> cover_s = 35 s) and must NOT see `cover = true` and pit.
+        let cal = class_cal("Innovative", 68.0, 0.0, 0.0);
+        let model = never_rains();
+        let forecast = dry_forecast();
+        let leader = CarSimState {
+            vehicle_id: 3,
+            laps: 13,
+            race_time_s: 880.0,
+            fuel: fuel_for_laps(20, 2.5),
+            ..rival(medium())
+        };
+        let rival_ahead = CarSimState {
+            vehicle_id: 2,
+            laps: 13,
+            race_time_s: 910.0,
+            fuel: fuel_for_laps(20, 2.5),
+            ..rival(medium())
+        };
+        let ours = CarSimState {
+            laps: 12,
+            race_time_s: 866.0,
+            fuel: fuel_for_laps(20, 2.5),
+            ..us(medium())
+        };
+        let root = race(
+            RaceLength::Laps { total: 20 },
+            dry(),
+            vec![leader, rival_ahead, ours],
+        );
+        let mut race_seed = seed(0, &cal);
+        race_seed.pit_costs.lane_loss_s = 35.0;
+        // High kappa so any false `cover = true` immediately forces the rival to pit
+        race_seed.stop_params = StopModelParams {
+            kappa: 20.0,
+            ..params(true)
+        };
+        let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+        let out = sim.simulate_from_root(&Move::BoxNow(keep()), &race_seed, &mut KeepDefault);
+        assert!(
+            out.rival_first_stops.is_empty(),
+            "deferred backmarker pit must not trigger cover on rivals far ahead: {:?}",
+            out.rival_first_stops
+        );
     }
 }
