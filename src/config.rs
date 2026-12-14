@@ -315,10 +315,9 @@ settings! {
         /// Whether the engineer calls corners by their names (Tertre Rouge) rather than their
         /// numbers (turn 5)
         pub corner_names: bool = false,
-        /// How the engineer sounds on the radio, with Bono Cloud
+        /// How the engineer sounds on the radio
         pub engineer_style: EngineerStyle = EngineerStyle::Spicy,
-        /// Whether the engineer speaks up unasked about the session (pace, rivals, the car), with
-        /// Bono Cloud
+        /// Whether the engineer speaks up unasked about the session (pace, rivals, the car)
         pub proactive_commentary: bool = true,
         /// Whether the race analyst runs in races, for accounts whose Bono Cloud plan has it
         pub race_analyst: bool = true,
@@ -362,15 +361,6 @@ impl RawConfig {
     pub fn opponent_wheel_hz(&self) -> f64 {
         self.opponent_wheel_rate()
             .clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
-    }
-
-    /// The race analyst's style: it runs on Bono Cloud whoever answers, but the style is Bono
-    /// Cloud's alone.
-    pub fn analyst_style(&self) -> EngineerStyle {
-        match self.model.provider() {
-            ModelProvider::BonoCloud => *self.engineer_style(),
-            _ => EngineerStyle::Neutral,
-        }
     }
 
     /// A fixed reply language is usable only while its voice is installed.
@@ -810,7 +800,7 @@ settings! {
     }
 }
 
-/// How long Claude keeps both prompt-cache breakpoints.
+/// How long Claude keeps its system prompt-cache breakpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaudeCacheTtl {
     #[serde(rename = "5m")]
@@ -832,7 +822,7 @@ settings! {
     /// Claude, through the Claude API.
     #[derive(Debug, PartialEq)]
     pub struct ClaudeConfig {
-        /// Prompt-cache lifetime: `5m` or `1h`, shared by system and conversation caching.
+        /// Prompt-cache lifetime: `5m` or `1h`, for system and tool prompt caching.
         pub cache_ttl: ClaudeCacheTtl = ClaudeCacheTtl::OneHour,
         /// `ANTHROPIC_API_KEY` (or else `ANTHROPIC_AUTH_TOKEN`, as a bearer token) when `None`
         pub api_key: Option<String> = None,
@@ -844,9 +834,6 @@ settings! {
         pub effort: String = "high".into(),
         /// The most tokens in one response, thinking included
         pub max_tokens: NonZeroU32 = NonZeroU32::new(16000).unwrap(),
-        /// Has the API summarize the earlier conversation when it grows near the context window,
-        /// so a long session never runs out of room. Only on models that support it
-        pub compaction: bool = false,
     }
 }
 
@@ -892,14 +879,10 @@ mod tests {
     }
 
     #[test]
-    fn race_analyst_is_neutral_when_another_provider_answers() {
-        let mut config: RawConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.analyst_style(), EngineerStyle::Spicy);
-        config.model.set_provider(ModelProvider::Claude);
-        assert_eq!(config.analyst_style(), EngineerStyle::Neutral);
-        config.model.set_provider(ModelProvider::BonoCloud);
-        config.engineer_style.set(EngineerStyle::Neutral);
-        assert_eq!(config.analyst_style(), EngineerStyle::Neutral);
+    fn legacy_claude_compaction_field_deserializes_cleanly() {
+        let saved = r#"{"model":{"provider":"claude","claude":{"compaction":true,"model":"claude-sonnet-5-5"}}}"#;
+        let config: RawConfig = serde_json::from_str(saved).unwrap();
+        assert_eq!(config.model.claude.model(), "claude-sonnet-5-5");
     }
 
     #[test]

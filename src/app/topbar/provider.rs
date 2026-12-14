@@ -370,11 +370,6 @@ impl ProviderTopbar {
         )
         .on_hover_text(t!("provider.max_tokens_hover"))
         .changed();
-        changed |= config.compaction.edit(*config.compaction(), |compaction| {
-            ui.checkbox(compaction, t!("provider.compaction"))
-                .on_hover_text(t!("provider.compaction_hover"))
-                .changed()
-        });
         changed
     }
 

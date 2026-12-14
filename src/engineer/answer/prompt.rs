@@ -93,11 +93,54 @@ pub struct AnswerTools {
     pub hard: Vec<ToolDef>,
 }
 
+/// Easy's prompt for `style`, with `escalate` instructions only when `can_escalate` (Bono Cloud).
+/// BYOK providers have no Hard tier, so Easy declines out-of-snapshot questions plainly instead.
+pub fn build_easy_prompt(style: EngineerStyle, can_escalate: bool) -> String {
+    let (schedule_unsupported, scheduled_no_escalate, motivation_no_escalate, cant_answer) =
+        match can_escalate {
+            true => (
+                "A request needing a condition (\"tell me if it rains\"), or a change to an \
+                 existing request other than cancelling it (you can't `replace` one), goes to \
+                 `escalate`.",
+                ": never escalate a fired request",
+                "Call no tool and never escalate.",
+                "Call `escalate` with a short `reason`, before writing anything, whenever the \
+                 snapshot can't answer a pilot's question: corner or driving advice, car setup, \
+                 rivals' pace or stops over time, sector times or pace trends, strategy what-ifs, \
+                 incidents, the track layout, a tyre or stop call in rain or changing conditions, \
+                 or a scheduled request needing a condition or a change. Never guess instead.",
+            ),
+            false => (
+                "A request needing a condition (\"tell me if it rains\"), or a change to an \
+                 existing request other than cancelling it (you can't `replace` one), isn't \
+                 supported: tell the pilot plainly (to change a simple request, cancel it and add \
+                 a new one).",
+                "",
+                "Call no tool.",
+                "Tell the pilot plainly in one short sentence that you don't have that data on \
+                 the live snapshot whenever it can't answer their question: corner or driving \
+                 advice, car setup, rivals' pace or stops over time, sector times or pace trends, \
+                 strategy what-ifs, incidents, the track layout, a tyre or stop call in rain or \
+                 changing conditions without `STRATEGY_NOW` or `BRIEF_NOW`, or a scheduled \
+                 request needing a condition or a change. Never guess instead.",
+            ),
+        };
+    let easy = EASY
+        .replace("{{SCHEDULE_UNSUPPORTED}}", schedule_unsupported)
+        .replace("{{SCHEDULED_NO_ESCALATE}}", scheduled_no_escalate)
+        .replace("{{MOTIVATION_NO_ESCALATE}}", motivation_no_escalate)
+        .replace("{{CANT_ANSWER}}", cant_answer);
+    match style {
+        EngineerStyle::Spicy => format!("{}\n\n{SPICY_STYLE}\n", easy.trim_end()),
+        EngineerStyle::Neutral => easy,
+    }
+}
+
 /// The three prompts for `sim`, with the pit service rules when the session `has_pit`, calling
 /// corners by name when `corner_names`, sounding as `style` says.
 ///
 /// Hard has its own compact v2 prompt (`hard.md`) plus the sim's caveats, optional pit rules and
-/// the corners rule (leaving `skill/SKILL.md` untouched for v1/BYOK). Easy has its own (`easy.md`).
+/// the corners rule. Easy has its own (`easy.md`).
 pub fn build_prompts(
     sim: Option<&str>,
     has_pit: bool,
@@ -110,32 +153,46 @@ pub fn build_prompts(
     }
     parts.push(format!("## Corners\n\n{}", engineer::corners_rule(corner_names)));
     parts.retain(|part| !part.is_empty());
-    let mut easy = EASY.to_owned();
     if style == EngineerStyle::Spicy {
         parts.push(SPICY_STYLE.to_owned());
-        easy = format!("{}\n\n{SPICY_STYLE}\n", EASY.trim_end());
     }
     AnswerPrompts {
         orchestrator: ORCHESTRATOR.to_owned(),
-        easy,
+        easy: build_easy_prompt(style, true),
         hard: format!("{}\n", parts.join("\n\n")),
     }
+}
+
+fn pit_tool_def(has_pit: bool) -> Option<ToolDef> {
+    has_pit.then(|| ToolDef {
+        name: PitTool::NAME.into(),
+        description: PitTool::description(),
+        input_schema: PitTool::input_schema(),
+    })
+}
+
+fn schedule_tool_def(input_schema: serde_json::Value) -> ToolDef {
+    ToolDef {
+        name: ScheduleTool::NAME.into(),
+        description: ScheduleTool::description(),
+        input_schema,
+    }
+}
+
+/// Easy's local tools for BYOK providers: `pit` when the session `has_pit`, plus simple
+/// `schedule` (no `condition` triggers, no `replace`, no `escalate`).
+pub fn build_byok_tools(has_pit: bool) -> Vec<ToolDef> {
+    pit_tool_def(has_pit)
+        .into_iter()
+        .chain([schedule_tool_def(ScheduleTool::simple_input_schema())])
+        .collect()
 }
 
 /// The tools Easy and Hard get: `pit` only when the session `has_pit`, `score_custom_plan` only
 /// when the strategy engine runs. Easy's `schedule` has no `condition` triggers, and Easy's
 /// `escalate` is Bono Cloud's own: it hands the turn to Hard and never reaches desktop.
 pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
-    let pit = has_pit.then(|| ToolDef {
-        name: PitTool::NAME.into(),
-        description: PitTool::description(),
-        input_schema: PitTool::input_schema(),
-    });
-    let schedule = |input_schema| ToolDef {
-        name: ScheduleTool::NAME.into(),
-        description: ScheduleTool::description(),
-        input_schema,
-    };
+    let pit = pit_tool_def(has_pit);
     let escalate = ToolDef {
         name: "escalate".into(),
         description: "Hands this turn to a stronger engineer who can query every telemetry \
@@ -178,14 +235,15 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
             .into(),
         input_schema: input(&["table"], &[]),
     };
-    let easy = (pit.clone().into_iter())
-        .chain([schedule(ScheduleTool::simple_input_schema()), escalate])
+    let easy = build_byok_tools(has_pit)
+        .into_iter()
+        .chain([escalate])
         .collect();
     let score_custom_plan = has_strategy_engine.then(score_custom_plan_tool_def);
     let hard = (score_custom_plan.into_iter())
         .chain([sql, track, schema])
         .chain(pit)
-        .chain([schedule(ScheduleTool::input_schema())])
+        .chain([schedule_tool_def(ScheduleTool::input_schema())])
         .collect();
     AnswerTools { easy, hard }
 }
@@ -613,6 +671,43 @@ mod tests {
         assert_eq!(
             build_prompts(None, false, true, EngineerStyle::Spicy).orchestrator,
             prompts.orchestrator
+        );
+    }
+
+    #[test]
+    fn byok_easy_prompt_omits_escalate_and_tools_omit_escalate() {
+        for style in [EngineerStyle::Neutral, EngineerStyle::Spicy] {
+            let cloud = build_prompts(Some("lmu"), true, false, style).easy;
+            assert_eq!(cloud, build_easy_prompt(style, true));
+
+            let byok = build_easy_prompt(style, false);
+            assert!(
+                !byok.to_lowercase().contains("escalate"),
+                "{style:?}: {byok}"
+            );
+            for rule in [
+                "STRATEGY_NOW",
+                "BRIEF_NOW",
+                "WEATHER_NOW",
+                "[SILENCE]",
+                "Never guess instead.",
+                "live snapshot",
+                "cancel",
+            ] {
+                assert!(byok.contains(rule), "{style:?}: missing {rule}");
+            }
+            assert_eq!(
+                byok.contains("## Radio style"),
+                style == EngineerStyle::Spicy
+            );
+        }
+        assert_eq!(names(&build_byok_tools(true)), ["pit", "schedule"]);
+        assert_eq!(names(&build_byok_tools(false)), ["schedule"]);
+        assert!(
+            !build_byok_tools(false)[0]
+                .input_schema
+                .to_string()
+                .contains("condition")
         );
     }
 }

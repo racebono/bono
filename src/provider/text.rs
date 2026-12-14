@@ -77,6 +77,7 @@ impl<'a> TextSink<'a> {
     }
 
     /// Flushes the text, then tells it doesn't answer (see [`Streamed::Unanswered`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn unanswered(&mut self) {
         self.flush();
         (self.on_event)(Streamed::Unanswered);
@@ -99,33 +100,8 @@ impl<'a> TextSink<'a> {
     }
 }
 
-/// Runs `conversation`'s turn for `text`, keeping what it hands out: a piece of text, or the
-/// names and inputs of the tools it told were next (none of them: it told nothing answered).
-#[cfg(test)]
-pub(super) async fn send_streaming_events(
-    conversation: &mut dyn super::Model,
-    text: &str,
-) -> (anyhow::Result<super::Reply>, Vec<Result<String, Vec<String>>>) {
-    let mut events = Vec::new();
-    let reply = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        conversation.send_streaming(text.into(), &mut |event| {
-            events.push(match event {
-                Streamed::Text(piece) => Ok(piece.to_owned()),
-                Streamed::Tools(calls) => {
-                    Err(calls.iter().map(|(name, input)| format!("{name} {input}")).collect())
-                }
-                Streamed::Unanswered => Err(Vec::new()),
-            })
-        }),
-    )
-    .await
-    .expect("timed out");
-    (reply, events)
-}
-
-/// The text handed out before and after the one time `events` (see [`send_streaming_events`])
-/// told tools were next (or nothing answered), and which.
+/// The text handed out before and after the one time `events` told tools were next (or nothing
+/// answered), and which.
 #[cfg(test)]
 pub(super) fn around_tools(
     events: &[Result<String, Vec<String>>],

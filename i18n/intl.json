@@ -140,9 +140,9 @@
         "ca": "Comentaris de cursa"
     },
     "engineer.proactive_commentary_hover": {
-        "en": "The engineer speaks up on the straights, without being asked, about your pace, your rivals, your tyres and your mistakes. In practice, qualifying and races, on Bono Cloud",
-        "es": "El ingeniero habla en las rectas, sin que le preguntes, sobre tu ritmo, tus rivales, tus neumáticos y tus errores. En entrenamientos, clasificación y carreras, con Bono Cloud",
-        "ca": "L'enginyer parla a les rectes, sense que li preguntis, sobre el teu ritme, els teus rivals, els teus pneumàtics i els teus errors. En entrenaments, classificació i curses, amb Bono Cloud"
+        "en": "The engineer speaks up on the straights, without being asked, about your pace, your rivals, your tyres and your mistakes. In practice, qualifying and races",
+        "es": "El ingeniero habla en las rectas, sin que le preguntes, sobre tu ritmo, tus rivales, tus neumáticos y tus errores. En entrenamientos, clasificación y carreras",
+        "ca": "L'enginyer parla a les rectes, sense que li preguntis, sobre el teu ritme, els teus rivals, els teus pneumàtics i els teus errors. En entrenaments, classificació i curses"
     },
     "engineer.race_analyst": {
         "en": "Race analyst",
@@ -744,16 +744,6 @@
         "en": "The most it writes in one response, thinking included",
         "es": "Lo máximo que escribe en una respuesta, incluido lo que piensa",
         "ca": "El màxim que escriu en una resposta, incloent-hi el que pensa"
-    },
-    "provider.compaction": {
-        "en": "Compaction",
-        "es": "Compactación",
-        "ca": "Compactació"
-    },
-    "provider.compaction_hover": {
-        "en": "Summarizes the earlier conversation when it grows near the context window, so a long session never runs out of room. Only on models that support it",
-        "es": "Resume la conversación anterior cuando se acerca al límite de contexto, para que una sesión larga nunca se quede sin espacio. Solo en los modelos que lo admiten",
-        "ca": "Resumeix la conversa anterior quan s'acosta al límit de context, perquè una sessió llarga no es quedi mai sense espai. Només en els models que ho admeten"
     },
     "provider.context": {
         "en": "Context: ",
