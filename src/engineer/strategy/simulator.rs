@@ -35,6 +35,10 @@ const MAX_LAPS_AHEAD: usize = 1000;
 /// Fuel or energy a car keeps in hand, in laps: it doesn't start a lap with less than the lap's
 /// burn and this, so below 1.05 laps it must stop (see [`laps_of`])
 const FUEL_MARGIN_LAPS: f64 = 0.05;
+/// Fractional pace margin reserved by a [`FuelTarget::ToFlag`] stop in a timed race while the
+/// clock is running: covers faster-than-mean leader pace and lap-time noise near an integer lap
+/// boundary so a fill to the flag doesn't come up a lap short for a late splash-and-dash
+const TIMED_TO_FLAG_PACE_MARGIN: f64 = 0.02;
 /// Slack (laps) on the fuel a load lasts, so a fill for `n` laps lasts `n` whatever the rounding
 const FUEL_ROUNDING_LAPS: f64 = 1e-9;
 /// The stop model reads `ln` of at least this many laps of fuel
@@ -1994,9 +1998,11 @@ fn fill_ahead_steps<'a>(
     ahead_steps[step].as_ref().expect("steps just filled")
 }
 
-/// Fastest clear lap (s) of a class over `compounds` in `weather`, fresh and empty
-fn class_ref_lap_s(
+/// Fastest clear lap (s) of a class (when `vehicle_id` is `None`) or of `vehicle_id` over
+/// `compounds` in `weather`, fresh and empty
+fn fresh_ref_lap_s(
     cal: &FittedCalibration,
+    vehicle_id: Option<i64>,
     compounds: &[Compound],
     weather_model: &WeatherFitted,
     draw_idx: usize,
@@ -2014,9 +2020,23 @@ fn class_ref_lap_s(
                 slower_passed: 0.0,
                 track_c: weather.track_c,
             };
-            cal.class_lap_time_s(draw_idx, &lap)
+            match vehicle_id {
+                Some(id) => cal.lap_time_s(draw_idx, id, &lap),
+                None => cal.class_lap_time_s(draw_idx, &lap),
+            }
         })
         .fold(f64::INFINITY, f64::min)
+}
+
+/// Fastest clear lap (s) of a class over `compounds` in `weather`, fresh and empty
+fn class_ref_lap_s(
+    cal: &FittedCalibration,
+    compounds: &[Compound],
+    weather_model: &WeatherFitted,
+    draw_idx: usize,
+    weather: &WeatherState,
+) -> f64 {
+    fresh_ref_lap_s(cal, None, compounds, weather_model, draw_idx, weather)
 }
 
 /// Collects unique compounds across `extra` and every car's tyres on `root`
@@ -2878,6 +2898,44 @@ fn step_class_lap(
     }
     done.sort_unstable_by(|a, b| a.arrival.total_cmp(&b.arrival));
 
+    // For `FuelTarget::ToFlag` in a running timed race, size against the faster of the class
+    // reference lap and the leader's own fresh-empty lap (with `TIMED_TO_FLAG_PACE_MARGIN`) so
+    // faster leader draws near an integer lap boundary don't leave a car a lap short for a late
+    // splash-and-dash.
+    let timed_leader_lap_s = match state.length {
+        RaceLength::Timed { time_left_s, .. } if clock_running(time_left_s) => {
+            let any_to_flag = services.iter().enumerate().any(|(i, s)| {
+                decides(i)
+                    && matches!(
+                        s,
+                        Some(PitServiceChoice {
+                            fuel: FuelTarget::ToFlag,
+                            ..
+                        })
+                    )
+            });
+            any_to_flag.then(|| {
+                state
+                    .leader()
+                    .filter(|_| leader_s.is_finite())
+                    .map(|leader| {
+                        let lp = grid.weather_at(leader_s);
+                        fresh_ref_lap_s(
+                            cal,
+                            Some(leader.vehicle_id),
+                            class_compounds,
+                            env.weather_model,
+                            draw,
+                            &weather[lp],
+                        )
+                    })
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or(f64::INFINITY)
+            })
+        }
+        _ => None,
+    };
+
     // Each stop at the line, deferred pit exits, and when each running car sets off on track
     let mut ran_dry = false;
     runs_track.clear();
@@ -2898,8 +2956,15 @@ fn step_class_lap(
                 {
                     car.burn_per_lap = our_burn(car, &fit.compound, wetness);
                 }
+                let remaining = match (&service.fuel, timed_leader_lap_s) {
+                    (FuelTarget::ToFlag, Some(leader_lap_s)) => {
+                        let pace_s = ahead_at(car.race_time_s).ref_lap_s.min(leader_lap_s);
+                        to_flag_laps(&state.length, car.race_time_s, leader_s, left[i], pace_s)
+                    }
+                    _ => left[i],
+                };
                 let inventory = &mut state.inventory;
-                sets_off_s += pit(car, service, left[i], &seed.pit_costs, cal, inventory);
+                sets_off_s += pit(car, service, remaining, &seed.pit_costs, cal, inventory);
             }
             car.pitted_this_lap = services[i].is_some();
             if own_lap(i, car) == 0 && services[i].is_some() {
@@ -3191,6 +3256,38 @@ fn resolve(chosen: Move, stops: impl Fn(i64) -> bool) -> Move {
         Move::BoxOpposite { .. } | Move::Mirror { .. } => Move::StayOut,
         plain => plain,
     }
+}
+
+/// Laps a [`FuelTarget::ToFlag`] stop fuels for: `remaining` in a lap-limited race or once a
+/// timed race's clock has expired; while a timed clock is running, sizes against
+/// `pace_s * (1.0 - TIMED_TO_FLAG_PACE_MARGIN)` so faster leader draws or pace noise near an
+/// integer lap boundary don't leave a car a lap short for a late splash-and-dash
+fn to_flag_laps(
+    length: &RaceLength,
+    car_time_s: f64,
+    leader_time_s: f64,
+    remaining: usize,
+    pace_s: f64,
+) -> usize {
+    let RaceLength::Timed {
+        time_left_s,
+        extra_lap,
+    } = *length
+    else {
+        return remaining;
+    };
+    if !clock_running(time_left_s) {
+        return remaining;
+    }
+    let buffered_lap_s = pace_s * (1.0 - TIMED_TO_FLAG_PACE_MARGIN);
+    let laps = (time_left_s / buffered_lap_s).ceil();
+    let laps = if laps.is_finite() {
+        (laps as usize).clamp(1, MAX_SIM_LAPS)
+    } else {
+        1
+    };
+    let total = laps + usize::from(extra_lap) + usize::from(car_time_s < leader_time_s);
+    total.max(remaining)
 }
 
 /// Carries out `service` on `car` at the line with `remaining` laps to the flag: fuel, tyres per
@@ -6902,6 +6999,118 @@ pub(super) mod tests {
             out.rival_first_stops.is_empty(),
             "deferred backmarker pit must not trigger cover on rivals far ahead: {:?}",
             out.rival_first_stops
+        );
+    }
+
+    #[test]
+    fn timed_to_flag_stop_near_lap_boundary_avoids_late_splash_and_dash() {
+        // Direct boundary checks on `to_flag_laps`:
+        // - Lap-limited and expired-clock races stay exact.
+        assert_eq!(
+            to_flag_laps(&RaceLength::Laps { total: 20 }, 1000.0, 990.0, 15, 100.0),
+            15
+        );
+        assert_eq!(
+            to_flag_laps(
+                &RaceLength::Timed {
+                    time_left_s: -5.0,
+                    extra_lap: true,
+                },
+                1000.0,
+                990.0,
+                1,
+                100.0,
+            ),
+            1
+        );
+        // - Wide clock cushion (14.10 laps left -> 15 naive, 14.10 / 0.98 = 14.39 -> 15) adds no extra lap.
+        assert_eq!(
+            to_flag_laps(
+                &RaceLength::Timed {
+                    time_left_s: 1410.0,
+                    extra_lap: false,
+                },
+                1000.0,
+                990.0,
+                15,
+                100.0,
+            ),
+            15
+        );
+        // - Boundary straddler (14.85 laps left -> 15 naive, 14.85 / 0.98 = 15.15 -> 16) adds +1 lap.
+        assert_eq!(
+            to_flag_laps(
+                &RaceLength::Timed {
+                    time_left_s: 1485.0,
+                    extra_lap: false,
+                },
+                1000.0,
+                990.0,
+                15,
+                100.0,
+            ),
+            16
+        );
+
+        // End-to-end simulation: leader (vehicle 2) is ~2.5% faster than class mean (97.5 s vs
+        // 100.0 s), and remaining clock (1485 s = 14.85 class-mean laps) crosses into a 16th lap
+        // under the faster leader. Boxing at the root with `FuelTarget::ToFlag` must finish the
+        // extra lap without a late splash-and-dash or running dry.
+        let mut pool = LapPool::new();
+        for lap in 2..=12 {
+            pool.push_lap(pool_lap(US, lap, 100.0, None));
+            pool.push_lap(pool_lap(2, lap, 97.5, None));
+            for id in 3..=7 {
+                pool.push_lap(pool_lap(id, lap, 100.0, None));
+            }
+        }
+        let cal = calibration_from(&pool, 1.0, &[medium(), wet()]);
+        let model = never_rains();
+        let forecast = dry_forecast();
+        let leader = CarSimState {
+            vehicle_id: 2,
+            laps: 10,
+            race_time_s: 980.0,
+            fuel: fuel_for_laps(25, 2.5),
+            tank: 80.0,
+            ..rival(medium())
+        };
+        let ours = CarSimState {
+            laps: 10,
+            race_time_s: 1000.0,
+            fuel: fuel_for_laps(4, 2.5),
+            tank: 80.0,
+            ..us(medium())
+        };
+        let root = race(
+            RaceLength::Timed {
+                time_left_s: 1485.0,
+                extra_lap: false,
+            },
+            dry(),
+            vec![leader, ours],
+        );
+        let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[medium(), wet()]);
+        let mut saw_extra_lap = false;
+        for race_id in 0..16 {
+            let race_seed = seed(race_id, &cal);
+            let out = sim.simulate_from_root(&Move::BoxNow(keep()), &race_seed, &mut KeepDefault);
+            assert!(
+                out.reached_flag && !out.ran_dry,
+                "race {race_id} failed to finish cleanly: {out:?}"
+            );
+            assert!(
+                out.our_later_stops.is_empty(),
+                "race {race_id} took an unexpected splash-and-dash after ToFlag stop: {:?}",
+                out.our_later_stops
+            );
+            if out.laps_completed >= 26 {
+                saw_extra_lap = true;
+            }
+        }
+        assert!(
+            saw_extra_lap,
+            "expected faster leader to push at least one race past 15 remaining laps (>= 26 total)"
         );
     }
 }
