@@ -70,37 +70,37 @@ impl EngineerTopbar {
             changed
         });
         config.maybe_update(|raw| {
-            raw.corner_names.edit(*raw.corner_names(), |names| {
-                ui.checkbox(names, t!("engineer.corner_names"))
-                    .on_hover_text(t!("engineer.corner_names_hover"))
-                    .changed()
-            })
+            let name = |style: &EngineerStyle| match style {
+                EngineerStyle::Spicy => t!("engineer.style_spicy"),
+                EngineerStyle::Neutral => t!("engineer.style_neutral"),
+            };
+            pick(
+                ui,
+                t!("engineer.style"),
+                *raw.engineer_style(),
+                &mut raw.engineer_style,
+                [EngineerStyle::Spicy, EngineerStyle::Neutral].map(|s| (s, name(&s).to_owned())),
+                |style| name(style).into(),
+            )
+            .on_hover_text(t!("engineer.style_hover"))
+            .changed()
         });
-        // Only Bono Cloud's engineer has a style and speaks up on its own
+        config.maybe_update(|raw| {
+            raw.proactive_commentary
+                .edit(*raw.proactive_commentary(), |on| {
+                    ui.checkbox(on, t!("engineer.proactive_commentary"))
+                        .on_hover_text(t!("engineer.proactive_commentary_hover"))
+                        .changed()
+                })
+        });
+        // Only Bono Cloud's Hard engineer names corners
         if matches!(config.get().model.provider(), ModelProvider::BonoCloud) {
             config.maybe_update(|raw| {
-                let name = |style: &EngineerStyle| match style {
-                    EngineerStyle::Spicy => t!("engineer.style_spicy"),
-                    EngineerStyle::Neutral => t!("engineer.style_neutral"),
-                };
-                pick(
-                    ui,
-                    t!("engineer.style"),
-                    *raw.engineer_style(),
-                    &mut raw.engineer_style,
-                    [EngineerStyle::Spicy, EngineerStyle::Neutral].map(|s| (s, name(&s).to_owned())),
-                    |style| name(style).into(),
-                )
-                .on_hover_text(t!("engineer.style_hover"))
-                .changed()
-            });
-            config.maybe_update(|raw| {
-                raw.proactive_commentary
-                    .edit(*raw.proactive_commentary(), |on| {
-                        ui.checkbox(on, t!("engineer.proactive_commentary"))
-                            .on_hover_text(t!("engineer.proactive_commentary_hover"))
-                            .changed()
-                    })
+                raw.corner_names.edit(*raw.corner_names(), |names| {
+                    ui.checkbox(names, t!("engineer.corner_names"))
+                        .on_hover_text(t!("engineer.corner_names_hover"))
+                        .changed()
+                })
             });
         }
         if analyst_entitled {

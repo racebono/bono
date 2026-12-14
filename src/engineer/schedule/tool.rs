@@ -92,7 +92,6 @@ impl ScheduleTool {
 
     /// [`input_schema`](Self::input_schema) without `condition` triggers or `replace`: for the
     /// v2 answer path's Easy route, which has no SQL to write conditions with
-    #[cfg_attr(not(test), allow(dead_code))] // read by the v2 answer path, still to be built
     pub fn simple_input_schema() -> serde_json::Value {
         input_schema(false)
     }
@@ -709,12 +708,7 @@ mod tests {
     /// Calls the tool as the model would, through a conversation's tools
     async fn call(tool: &ScheduleTool, input: serde_json::Value) -> anyhow::Result<String> {
         let mut tools = Tools::default();
-        tools.insert(
-            ScheduleTool::NAME,
-            Some(ScheduleTool::description()),
-            ScheduleTool::input_schema(),
-            tool.clone(),
-        );
+        tools.insert(ScheduleTool::NAME, tool.clone());
         tools.handle(ScheduleTool::NAME, &input).await
     }
 

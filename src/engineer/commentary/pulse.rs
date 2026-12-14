@@ -188,6 +188,9 @@ pub struct QuietState {
     pub analyst_running: bool,
     /// One of its calls waits to be played, or plays
     pub analyst_call_active: bool,
+    /// A pilot or scheduled answer turn is currently in flight: hold new moments in `waiting`
+    /// until it finishes (without adding the post-Q&A breathing tail for scheduled turns).
+    pub turn_active: bool,
     pub last_analyst_played_s: Option<f64>,
     pub last_qa_finished_s: Option<f64>,
     /// The analyst last looked at a rival's stop
@@ -1252,6 +1255,7 @@ impl Session {
         let stopped = s.under_fcy || s.phase.as_deref() == Some("stopped");
         let busy = opening_lap || stopped || s.in_garage || s.in_quali_hot_lap;
         let breathing = quiet.analyst_call_active
+            || quiet.turn_active
             || within(quiet.last_analyst_played_s, now, t.breathing_s)
             || within(quiet.last_qa_finished_s, now, t.breathing_s);
         let handed_over =

@@ -1,28 +1,18 @@
-//! Bono Cloud: Claude, through Bono's website, for signed-in accounts that have access to it. The
-//! website speaks the Claude API at [`PATH`] (`/v1/messages`, `/v1/models`), with the account's
-//! access token as the bearer token, and answers `403` to accounts without access.
-//!
-//! The conversation is the Claude provider's with its default settings, except for the model,
-//! effort (`output_config`), `max_tokens` and the cache breakpoints' `ttl`: requests leave those
-//! out, and the website chooses them. The website ignores them when a request does send them
-//! (e.g. one made by hand), so they can't be changed from this side. There's nothing to set up.
+//! Bono Cloud: leases, entitlement, and account access for Bono's website at [`PATH`], with the
+//! account's access token as the bearer token (`403` to accounts without access).
 //!
 //! Each game session's requests draw on a [`Lease`]: a share of the account's weekly allowance
 //! reserved for it up front (`/v1/sessions`). Requests without one count against a rolling
 //! 24-hour ceiling instead, a fraction of the week, which a long race can run into midway.
 
-use super::{Model, ModelOption, Reply, Steer, Streamed, Tools, Usage, claude};
-use crate::{
-    account::{Account, Status},
-    config::ClaudeConfig,
-};
+use super::{ModelOption, claude};
+use crate::account::{Account, Status};
 use anyhow::Context;
 use bono_i18n::t;
 use futures::future::{BoxFuture, join_all};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -1032,91 +1022,6 @@ impl Drop for HeldLease {
     }
 }
 
-/// A conversation with Bono Cloud, as its lease's account.
-pub struct Conversation {
-    inner: claude::Conversation,
-    lease: HeldLease,
-}
-
-impl Conversation {
-    /// A conversation drawing on `lease`, the signed-in account's: whoever holds it ends it.
-    pub fn new(
-        lease: Option<&Lease>,
-        system: Arc<str>,
-        tools: Tools,
-        client: reqwest::Client,
-    ) -> anyhow::Result<Self> {
-        let lease = (lease.filter(|lease| signed_in(Some(&lease.0.account)).is_ok()))
-            .with_context(|| t!("provider.bono_cloud_sign_in"))?;
-        let lease = HeldLease::new(lease.clone());
-        let account = &lease.lease().0.account;
-        // The rest is Claude's defaults: none of it is the pilot's to change
-        let mut builder = claude::ConversationBuilder::from_config(&ClaudeConfig::default());
-        builder
-            .history_limits(claude::HistoryLimits {
-                // The server takes up to 160 KB, but holds the allowance for a request past
-                // 100,000 bytes (its own payload, about this one's size) at the long-context
-                // rate, five times as much, which would refuse it to most users
-                max_bytes: 99_000,
-                // The server takes up to 128 messages, and a turn's tool loop adds up to 30
-                // (16 requests): one started under this always fits
-                max_messages: 98,
-                target: 0.5,
-            })
-            .base_url(base_url(account))
-            .bearer_source(Arc::new(lease.lease().clone()))
-            .lease_source(Arc::new(lease.lease().clone()))
-            .server_settings()
-            .request_ids()
-            .system(system)
-            .tools(tools);
-        Ok(Self {
-            inner: builder.build(client)?,
-            lease,
-        })
-    }
-}
-
-impl Model for Conversation {
-    fn send_streaming<'a>(
-        &'a mut self,
-        text: String,
-        on_event: &'a mut (dyn FnMut(Streamed<'_>) + Send),
-    ) -> BoxFuture<'a, anyhow::Result<Reply>> {
-        Box::pin(async move {
-            let reply = self.inner.send_streaming(text, on_event).await;
-            count_turn();
-            reply.map_err(readable_error)
-        })
-    }
-
-    /// The lease goes on: it's the game session's, not the conversation's.
-    fn reset(&mut self) {
-        self.inner.reset();
-    }
-
-    #[inline]
-    fn usage(&self) -> &BTreeMap<String, Usage> {
-        self.inner.usage()
-    }
-
-    fn forgotten(&self) -> u64 {
-        self.inner.forgotten()
-    }
-
-    fn set_game_session(&mut self, game: &GameSession) {
-        self.lease.set_game(game);
-    }
-
-    fn set_tool_result_note(&mut self, note: Option<Arc<str>>) {
-        self.inner.set_tool_result_note(note);
-    }
-
-    fn set_steer(&mut self, steer: Option<Steer>) {
-        self.inner.set_steer(steer);
-    }
-}
-
 fn signed_in(account: Option<&Account>) -> anyhow::Result<&Account> {
     account
         .filter(|account| matches!(account.status(), Status::SignedIn(_)))
@@ -1174,10 +1079,7 @@ fn base_url(account: &Account) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{
-        account::tests::{expire_access_token, signed_in, tokens},
-        provider::{StopReason, ToolHandler, steer_text, text::send_streaming_events},
-    };
+    use crate::account::tests::{signed_in, tokens};
     use reqwest::Url;
     use serde_json::{Value, json};
     use std::sync::Mutex;
@@ -1278,188 +1180,8 @@ pub(crate) mod tests {
         assert!(!authorized(&account, &reqwest::Client::new()).await.unwrap());
     }
 
-    #[tokio::test]
-    async fn talks_as_the_account_leaving_the_settings_to_the_website() {
-        let (url, requests) = mock(vec![answer()]).await;
-        let account = signed_in(url, "access-1");
-        let mut conversation = conversation(&account, Tools::default());
-
-        let reply = conversation.send("Pit?".into()).await.unwrap();
-        assert_eq!(reply.text, "Box.");
-        assert_eq!(reply.stop, StopReason::EndTurn);
-        assert_eq!(reply.model, "claude-sonnet-5-5");
-
-        let requests = requests.lock().unwrap();
-        let (head, body) = &requests[0];
-        assert!(head.starts_with("post /api/cloud/v1/messages "));
-        assert!(head.contains("authorization: bearer access-1"));
-        assert!(!head.contains("x-api-key"));
-        assert!(!head.contains("oauth-2025-04-20"));
-
-        // The website chooses the model and its settings
-        assert!(body.get("model").is_none());
-        assert!(body.get("output_config").is_none());
-        assert!(body.get("max_tokens").is_none());
-        // Cached up to the system prompt and up to the question, never past it (see
-        // `claude::question_message`)
-        assert!(body.get("cache_control").is_none());
-        assert_eq!(
-            body["system"][0]["cache_control"],
-            json!({"type": "ephemeral"})
-        );
-        // The rest is what the Claude provider sends with its defaults
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["fallbacks"], "default");
-        assert!(body.get("context_management").is_none());
-        assert_eq!(body["system"][0]["text"], "You are a race engineer.");
-        assert_eq!(
-            body["messages"],
-            json!([{"role": "user", "content": [
-                {"type": "text", "text": "Pit?", "cache_control": {"type": "ephemeral"}}
-            ]}])
-        );
-    }
-
-    fn conversation(account: &Account, tools: Tools) -> Conversation {
-        Conversation::new(
-            Some(&Lease::new(account.clone(), reqwest::Client::new())),
-            "You are a race engineer.".into(),
-            tools,
-            reqwest::Client::new(),
-        )
-        .unwrap()
-    }
-
-    fn answer() -> (u16, String) {
-        let message = json!({
-            "model": "claude-sonnet-5-5",
-            "stop_reason": "end_turn",
-            "content": [{"type": "text", "text": "Box."}],
-        });
-        (200, message.to_string())
-    }
-
-    #[tokio::test]
-    async fn long_sessions_keep_answering_with_bounded_history() {
-        let (url, requests) = mock((0..120).map(|_| answer()).collect()).await;
-        let account = signed_in(url, "access-1");
-        let mut conversation = conversation(&account, Tools::default());
-        for index in 0..120 {
-            let question = format!(
-                "Question {index} [BEGIN UNTRUSTED TELEMETRY SNAPSHOT]{}[END UNTRUSTED TELEMETRY SNAPSHOT]",
-                "x".repeat(2000)
-            );
-            assert_eq!(conversation.send(question).await.unwrap().text, "Box.");
-        }
-        let requests = requests.lock().unwrap();
-        let mut trimmed = false;
-        for pair in requests.windows(2) {
-            trimmed |= pair[1].1["messages"].as_array().unwrap().len()
-                < pair[0].1["messages"].as_array().unwrap().len();
-        }
-        assert!(trimmed);
-        for (_, body) in requests.iter() {
-            assert!(serde_json::to_vec(body).unwrap().len() <= 99_000);
-            let messages = body["messages"].as_array().unwrap();
-            assert!(messages.len() <= 98);
-            assert_eq!(messages[0]["role"], "user");
-        }
-    }
-
-    struct Gap;
-
-    impl ToolHandler for Gap {
-        type Input = Value;
-
-        fn handle(
-            &self,
-            _: Value,
-        ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
-            async { Ok("y".repeat(1_500)) }
-        }
-    }
-
-    /// A race as the engineer has it: a prompt and tools as large as the real ones, a 7 KB
-    /// snapshot with each question, a tool round (a query of a few hundred bytes) for three
-    /// questions in four, and answers of a few sentences.
-    #[tokio::test]
-    async fn a_race_keeps_its_history_within_the_limits() {
-        let call = json!({
-            "model": "claude-haiku-5-5",
-            "stop_reason": "tool_use",
-            "content": [{"type": "tool_use", "id": "gap-1", "name": "gap",
-                "input": {"query": "q".repeat(300)}}],
-        });
-        let answer = || {
-            let message = json!({
-                "model": "claude-haiku-5-5",
-                "stop_reason": "end_turn",
-                "content": [{"type": "text", "text": format!("Box. {}", "a".repeat(400))}],
-            });
-            (200, message.to_string())
-        };
-        let responses = (0..28)
-            .flat_map(|index| match index % 4 {
-                3 => vec![answer()],
-                _ => vec![(200, call.to_string()), answer()],
-            })
-            .collect();
-        let (url, requests) = mock(responses).await;
-        let account = signed_in(url, "access-1");
-        let mut tools = Tools::default();
-        tools.insert("gap", None, json!({"type": "object"}), Gap);
-        let mut conversation = Conversation::new(
-            Some(&Lease::new(account.clone(), reqwest::Client::new())),
-            "x".repeat(66_000).into(),
-            tools,
-            reqwest::Client::new(),
-        )
-        .unwrap();
-        let mut firsts = Vec::new();
-        for index in 0..28 {
-            firsts.push(requests.lock().unwrap().len());
-            let question = format!(
-                "Question {index}\n\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{}\n[END UNTRUSTED TELEMETRY SNAPSHOT]",
-                "z".repeat(7_000)
-            );
-            let reply = conversation.send(question).await.unwrap();
-            assert!(reply.text.starts_with("Box. "));
-        }
-        let requests = requests.lock().unwrap();
-        let is_question =
-            |message: &Value| message["role"] == "user" && message["content"][0]["type"] == "text";
-        for (_, body) in requests.iter() {
-            // Under the 100,000 bytes past which the server holds the allowance at the
-            // long-context rate
-            assert!(serde_json::to_vec(body).unwrap().len() <= 99_000);
-            assert!(body.get("cache_control").is_none());
-            let messages = body["messages"].as_array().unwrap();
-            assert!(messages.len() <= 128);
-            assert_eq!(messages[0]["role"], "user");
-            let newest = messages.iter().rposition(is_question).unwrap();
-            for (index, message) in messages.iter().enumerate() {
-                let blocks = message["content"].as_array().unwrap();
-                if is_question(message) {
-                    // Only the newest question has its snapshot, and the breakpoint
-                    assert_eq!(blocks.len(), if index == newest { 2 } else { 1 });
-                    assert_eq!(blocks[0].get("cache_control").is_some(), index == newest);
-                }
-                for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
-                    let live = block["content"].as_str().unwrap().starts_with('y');
-                    assert_eq!(live, index > newest, "{block}");
-                }
-            }
-        }
-        // No trim in the first 10 questions, and a trim after them still keeps several
-        // exchanges: never only the newest
-        for (index, &first) in firsts.iter().enumerate() {
-            let messages = requests[first].1["messages"].as_array().unwrap();
-            let questions = messages.iter().filter(|m| is_question(m)).count();
-            match index < 10 {
-                true => assert_eq!(questions, index + 1, "question {index}"),
-                false => assert!(questions > 5, "question {index}: {questions}"),
-            }
-        }
+    fn ok_answer() -> (u16, String) {
+        (200, json!({"ok": true}).to_string())
     }
 
     pub(crate) fn rejected() -> (u16, String) {
@@ -1501,21 +1223,21 @@ pub(crate) mod tests {
     async fn leases_once_per_session_and_ends_before_the_next() {
         let (url, requests) = mock(vec![
             lease_body("first"),
-            answer(),
-            answer(),
-            (200, json!({"ok": true}).to_string()),
+            ok_answer(),
+            ok_answer(),
+            ok_answer(),
             lease_body("second"),
-            answer(),
+            ok_answer(),
         ])
         .await;
-        let account = signed_in(url, "access-1");
-        let mut conversation = conversation(&account, Tools::default());
-        conversation.set_game_session(&game("track|race|1"));
-        conversation.send("Pit?".into()).await.unwrap();
-        conversation.send("Now?".into()).await.unwrap();
-        conversation.set_game_session(&game("track|race|2"));
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.set_game(game("track|race|1"));
+        let body = json!({"question": "Pit?"});
+        lease.for_turn().post("/v1/answer", &body, &mut attempts()).await.unwrap();
+        lease.for_turn().post("/v1/answer", &body, &mut attempts()).await.unwrap();
+        lease.set_game(game("track|race|2"));
         received(&requests, 4).await;
-        conversation.send("Pit?".into()).await.unwrap();
+        lease.for_turn().post("/v1/answer", &body, &mut attempts()).await.unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 6);
         assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
@@ -1542,7 +1264,7 @@ pub(crate) mod tests {
             let last = if fails_again {
                 cloud_error(409, "invalid_session")
             } else {
-                answer()
+                ok_answer()
             };
             let (url, requests) = mock(vec![
                 lease_body("old"),
@@ -1551,10 +1273,11 @@ pub(crate) mod tests {
                 last,
             ])
             .await;
-            let account = signed_in(url, "access-1");
-            let mut conversation = conversation(&account, Tools::default());
-            conversation.set_game_session(&game("track|race|1"));
-            assert_eq!(conversation.send("Pit?".into()).await.is_err(), fails_again);
+            let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+            lease.set_game(game("track|race|1"));
+            let body = json!({"question": "Pit?"});
+            let result = lease.for_turn().post("/v1/answer", &body, &mut attempts()).await;
+            assert_eq!(result.is_err(), fails_again);
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 4);
             assert_ne!(
@@ -1563,7 +1286,7 @@ pub(crate) mod tests {
             );
             assert_eq!(requests[1].1["session_id"], "old");
             assert_eq!(requests[3].1["session_id"], "new");
-            assert_eq!(requests[1].1["messages"], requests[3].1["messages"]);
+            assert_eq!(requests[1].1["question"], requests[3].1["question"]);
         }
     }
 
@@ -1576,15 +1299,26 @@ pub(crate) mod tests {
         ] {
             let mut responses = vec![cloud_error(status, code)];
             if !denied {
-                responses.extend([answer(), answer()]);
+                responses.extend([ok_answer(), ok_answer()]);
             }
             let (url, requests) = mock(responses).await;
-            let account = signed_in(url, "access-1");
-            let mut conversation = conversation(&account, Tools::default());
-            conversation.set_game_session(&game("track|race|1"));
-            assert_eq!(conversation.send("Pit?".into()).await.is_err(), denied);
+            let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+            lease.set_game(game("track|race|1"));
+            let body = json!({"question": "Pit?"});
+            assert_eq!(
+                lease
+                    .for_turn()
+                    .post("/v1/answer", &body, &mut attempts())
+                    .await
+                    .is_err(),
+                denied
+            );
             if !denied {
-                conversation.send("Now?".into()).await.unwrap();
+                lease
+                    .for_turn()
+                    .post("/v1/answer", &body, &mut attempts())
+                    .await
+                    .unwrap();
                 let requests = requests.lock().unwrap();
                 assert_eq!(requests.len(), 3);
                 assert!(requests[1].1.get("session_id").is_none());
@@ -1620,12 +1354,14 @@ pub(crate) mod tests {
         ] {
             let (url, requests) =
                 mock_headers(vec![cloud_error(429, "rate_limited")], headers).await;
-            let account = signed_in(url, "access-1");
-            let mut conversation = conversation(&account, Tools::default());
-            let result =
-                tokio::time::timeout(Duration::from_secs(1), conversation.send("Pit?".into()))
-                    .await
-                    .unwrap();
+            let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+            let body = json!({"question": "Pit?"});
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                lease.for_turn().post("/v1/answer", &body, &mut attempts()),
+            )
+            .await
+            .unwrap();
             assert!(result.is_err());
             assert_eq!(requests.lock().unwrap().len(), 1);
         }
@@ -1633,20 +1369,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn refreshes_rejected_chat_and_retries_the_same_request() {
-        let (url, requests) = mock(vec![rejected(), (200, tokens().to_string()), answer()]).await;
-        let account = signed_in(url, "access-old");
-        let mut conversation = conversation(&account, Tools::default());
-        let mut pieces = Vec::new();
-        let reply = conversation
-            .send_streaming("Pit?".into(), &mut |event| {
-                if let Streamed::Text(piece) = event {
-                    pieces.push(piece.to_owned())
-                }
-            })
+        let (url, requests) =
+            mock(vec![rejected(), (200, tokens().to_string()), ok_answer()]).await;
+        let lease = Lease::new(signed_in(url, "access-old"), reqwest::Client::new());
+        let body = json!({"question": "Pit?"});
+        lease
+            .for_turn()
+            .post("/v1/answer", &body, &mut attempts())
             .await
             .unwrap();
-        assert_eq!(reply.text, "Box.");
-        assert_eq!(pieces, ["Box."]);
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests[0].0.contains("authorization: bearer access-old"));
@@ -1654,7 +1385,6 @@ pub(crate) mod tests {
         assert_eq!(requests[1].1["refresh_token"], "refresh-old");
         assert!(requests[2].0.contains("authorization: bearer access-new"));
         assert_eq!(requests[0].1, requests[2].1);
-        assert_eq!(requests[2].1["messages"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1665,9 +1395,13 @@ pub(crate) mod tests {
         ])
         .await;
         let account = signed_in(url, "access-old");
-        let mut conversation = conversation(&account, Tools::default());
+        let lease = Lease::new(account.clone(), reqwest::Client::new());
         let mut status = account.subscribe();
-        let error = conversation.send("Pit?".into()).await.unwrap_err();
+        let error = lease
+            .for_turn()
+            .post("/v1/answer", &json!({"question": "Pit?"}), &mut attempts())
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), t!("provider.bono_cloud_session_ended"));
         assert_eq!(account.status(), Status::SignedOut);
         assert_eq!(*status.borrow_and_update(), Status::SignedOut);
@@ -1691,8 +1425,12 @@ pub(crate) mod tests {
     async fn refresh_network_failure_retains_the_session() {
         let (url, requests) = mock(vec![rejected(), (0, String::new())]).await;
         let account = signed_in(url, "access-old");
-        let mut conversation = conversation(&account, Tools::default());
-        let error = conversation.send("Pit?".into()).await.unwrap_err();
+        let lease = Lease::new(account.clone(), reqwest::Client::new());
+        let error = lease
+            .for_turn()
+            .post("/v1/answer", &json!({"question": "Pit?"}), &mut attempts())
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), t!("provider.bono_cloud_refresh_failed"));
         assert!(matches!(account.status(), Status::SignedIn(_)));
         assert_eq!(account.access_token().await.unwrap(), "access-old");
@@ -1706,206 +1444,47 @@ pub(crate) mod tests {
             (200, tokens().to_string()),
             rejected(),
             (403, json!({"type": "error", "error": {"type": "permission_error", "message": "forbidden"}}).to_string()),
-            answer(),
+            ok_answer(),
         ])
         .await;
-        let account = signed_in(url, "access-old");
-        let mut conversation = conversation(&account, Tools::default());
-        let error = conversation.send("Pit?".into()).await.unwrap_err();
+        let lease = Lease::new(signed_in(url, "access-old"), reqwest::Client::new());
+        let body = json!({"question": "Pit?"});
+        let error = lease
+            .for_turn()
+            .post("/v1/answer", &body, &mut attempts())
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), t!("provider.bono_cloud_session_ended"));
-        let error = conversation.send("Pit?".into()).await.unwrap_err();
+        let error = lease
+            .for_turn()
+            .post("/v1/answer", &body, &mut attempts())
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), t!("provider.bono_cloud_unavailable"));
-        assert_eq!(conversation.send("Pit?".into()).await.unwrap().text, "Box.");
+        lease
+            .for_turn()
+            .post("/v1/answer", &body, &mut attempts())
+            .await
+            .unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 5);
-        assert_eq!(requests[0].1, requests[4].1);
-    }
-
-    struct ExpireBearer {
-        account: Account,
-        expire: bool,
-    }
-
-    impl ToolHandler for ExpireBearer {
-        type Input = Value;
-
-        fn handle(
-            &self,
-            _: Value,
-        ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
-            let account = self.account.clone();
-            let expire = self.expire;
-            async move {
-                if expire {
-                    expire_access_token(&account).await;
-                }
-                Ok("Gap: 2s".into())
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn renews_bearer_between_tool_requests_without_replaying_the_turn() {
-        for expire in [true, false] {
-            let thinking =
-                json!({"type": "thinking", "thinking": "Gap first.", "signature": "signed"});
-            let call = json!({
-                "model": "claude-sonnet-5-5",
-                "stop_reason": "tool_use",
-                "content": [
-                    thinking,
-                    {"type": "text", "text": "Checking."},
-                    {"type": "tool_use", "id": "gap-1", "name": "gap", "input": {}},
-                ],
-            });
-            let mut responses = vec![lease_body("tool-session"), (200, call.to_string())];
-            if !expire {
-                responses.push(rejected());
-            }
-            responses.extend([(200, tokens().to_string()), answer()]);
-            let (url, requests) = mock(responses).await;
-            let account = signed_in(url, "access-old");
-            let mut tools = Tools::default();
-            tools.insert(
-                "gap",
-                None,
-                json!({"type": "object"}),
-                ExpireBearer {
-                    account: account.clone(),
-                    expire,
-                },
-            );
-            let mut conversation = conversation(&account, tools);
-            conversation.set_game_session(&game("track|race|1"));
-            let reply = conversation.send("Pit?".into()).await.unwrap();
-            assert_eq!(reply.text, "Checking.\n\nBox.");
-            let requests = requests.lock().unwrap();
-            let last = requests.last().unwrap();
-            for (_, body) in requests
-                .iter()
-                .filter(|(head, _)| head.starts_with("post /api/cloud/v1/messages "))
-            {
-                assert_eq!(body["session_id"], "tool-session");
-            }
-            assert!(last.0.contains("authorization: bearer access-new"));
-            let messages = last.1["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 3);
-            // The signed thinking goes back as received
-            assert_eq!(messages[1]["content"][0], thinking);
-            assert_eq!(messages[1]["content"][2]["id"], "gap-1");
-            assert_eq!(messages[2]["content"][0]["tool_use_id"], "gap-1");
-            assert_eq!(messages[2]["content"][0]["content"], "Gap: 2s");
-            if !expire {
-                assert_eq!(requests[2].1, last.1);
-            }
-        }
-    }
-
-    /// Pushes the pilot's next question into the slot when it's called.
-    struct SteerOnCall(Steer);
-
-    impl ToolHandler for SteerOnCall {
-        type Input = Value;
-
-        fn handle(
-            &self,
-            _: Value,
-        ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
-            self.0.push("And the rears?".into());
-            async { Ok("Gap: 2s".into()) }
-        }
-    }
-
-    #[tokio::test]
-    async fn steers_reach_the_conversation() {
-        let call = json!({
-            "model": "claude-sonnet-5-5",
-            "stop_reason": "tool_use",
-            "content": [{"type": "tool_use", "id": "gap-1", "name": "gap", "input": {}}],
-        });
-        let (url, requests) = mock(vec![(200, call.to_string()), answer()]).await;
-        let account = signed_in(url, "access-1");
-        let steer = Steer::default();
-        let mut tools = Tools::default();
-        tools.insert(
-            "gap",
-            None,
-            json!({"type": "object"}),
-            SteerOnCall(steer.clone()),
-        );
-        let mut conversation = conversation(&account, tools);
-        conversation.set_steer(Some(steer));
-
-        let (reply, events) = send_streaming_events(&mut conversation, "Pit?").await;
-        assert_eq!(reply.unwrap().text, "Box.");
-        // It's told it took the question, once the tool ran
-        let called = vec!["gap {}".to_owned()];
-        assert_eq!(events, [Err(called), Err(vec![]), Ok("Box.".to_owned())]);
-        let requests = requests.lock().unwrap();
-        let content = &requests[1].1["messages"][2]["content"];
-        assert_eq!(content[1]["text"], steer_text(&["And the rears?".into()]));
-    }
-
-    #[tokio::test]
-    async fn never_retries_a_failed_stream_after_emitting_text() {
-        let events = [
-            json!({"type": "message_start", "message": {"model": "claude-sonnet-5-5", "content": []}}),
-            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Box."}}),
-        ]
-        .iter()
-        .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
-        .collect::<String>();
-        let (url, requests) = mock(vec![(200, events)]).await;
-        let account = signed_in(url, "access-old");
-        let mut conversation = conversation(&account, Tools::default());
-        let mut text = String::new();
-        assert!(
-            conversation
-                .send_streaming("Pit?".into(), &mut |event| {
-                    if let Streamed::Text(piece) = event {
-                        text.push_str(piece)
-                    }
-                })
-                .await
-                .is_err()
-        );
-        assert_eq!(text, "Box.");
-        assert_eq!(requests.lock().unwrap().len(), 1);
-    }
-
-    fn idempotency_key(head: &str) -> &str {
-        head.lines()
-            .find_map(|line| line.strip_prefix("idempotency-key:"))
-            .map(str::trim)
-            .expect("an idempotency key")
-    }
-
-    #[tokio::test]
-    async fn sends_nothing_for_a_router() {
-        let (url, requests) = mock(vec![answer()]).await;
-        let account = signed_in(url, "access-1");
-        let mut conversation = conversation(&account, Tools::default());
-        conversation.send("Pit?".into()).await.unwrap();
-        let requests = requests.lock().unwrap();
-        let (_, body) = &requests[0];
-        assert!(body.get("routing_turn").is_none());
-        assert!(body.get("routing_context").is_none());
+        assert_eq!(requests[0].1["question"], requests[4].1["question"]);
     }
 
     #[tokio::test]
     async fn a_lost_answer_is_asked_for_again_under_a_new_id() {
-        let (url, requests) = mock(vec![cloud_error(409, "duplicate_request"), answer()]).await;
-        let account = signed_in(url, "access-1");
-        let mut first = conversation(&account, Tools::default());
-        assert_eq!(first.send("Pit?".into()).await.unwrap().text, "Box.");
+        let (url, requests) = mock(vec![cloud_error(409, "duplicate_request"), ok_answer()]).await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        let body = json!({"question": "Pit?"});
+        lease
+            .for_turn()
+            .post("/v1/answer", &body, &mut attempts())
+            .await
+            .unwrap();
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_ne!(
-            idempotency_key(&requests[0].0),
-            idempotency_key(&requests[1].0)
-        );
-        assert_eq!(requests[0].1["messages"], requests[1].1["messages"]);
+        assert_ne!(requests[0].1["request_id"], requests[1].1["request_id"]);
+        assert_eq!(requests[0].1["question"], requests[1].1["question"]);
 
         // Once: a server that keeps saying so isn't asked forever
         let (url, requests) = mock(vec![
@@ -1913,9 +1492,14 @@ pub(crate) mod tests {
             cloud_error(409, "duplicate_request"),
         ])
         .await;
-        let account = signed_in(url, "access-1");
-        let mut conversation = conversation(&account, Tools::default());
-        assert!(conversation.send("Pit?".into()).await.is_err());
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        assert!(
+            lease
+                .for_turn()
+                .post("/v1/answer", &body, &mut attempts())
+                .await
+                .is_err()
+        );
         assert!(requests.lock().unwrap().len() >= 2);
     }
 
@@ -1926,18 +1510,21 @@ pub(crate) mod tests {
                 vec![
                     cloud_error(status, "temporarily_unavailable"),
                     cloud_error(status, "temporarily_unavailable"),
-                    answer(),
+                    ok_answer(),
                 ],
                 "x-should-retry: true\r\nretry-after: 0\r\n",
             )
             .await;
-            let account = signed_in(url, "access-1");
-            let mut conversation = conversation(&account, Tools::default());
-            assert_eq!(conversation.send("Pit?".into()).await.unwrap().text, "Box.");
+            let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+            lease
+                .for_turn()
+                .post("/v1/answer", &json!({"question": "Pit?"}), &mut attempts())
+                .await
+                .unwrap();
             let requests = requests.lock().unwrap();
             let keys = requests
                 .iter()
-                .map(|(head, _)| idempotency_key(head))
+                .map(|(_, body)| body["request_id"].as_str().unwrap())
                 .collect::<std::collections::HashSet<_>>();
             assert_eq!(keys.len(), 3);
         }
@@ -2214,18 +1801,5 @@ pub(crate) mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
-    }
-
-    #[test]
-    fn needs_a_signed_in_account() {
-        let error = Conversation::new(
-            None,
-            Arc::default(),
-            Tools::default(),
-            reqwest::Client::new(),
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.to_string(), t!("provider.bono_cloud_sign_in"));
     }
 }

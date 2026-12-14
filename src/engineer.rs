@@ -8,7 +8,7 @@ use crate::{
     config::{ArrayStr, Config, EngineerStyle, ModelConfig, ModelProvider},
     language::{self, LanguageDetector},
     provider::{
-        self, Model, Reply, Steer, StopReason, Streamed, Tools,
+        Reply, Steer, StopReason, Tools,
         bono_cloud::{GameSession, HeldLease, Lease},
     },
     sim::{
@@ -41,18 +41,19 @@ use analyst::{
     worker::RemarkSender,
 };
 use answer::{
+    byok::{ByokAnswers, SimpleScheduleTool},
     client::{
-        AnswerClient, AnswerEvent, AnswerMode, AnswerReply, AnswerRequest, ReplyLanguage, Route,
+        AnswerClient, AnswerEvent, AnswerMode, AnswerRequest, Answers, ReplyLanguage, Route,
     },
-    prompt::{AnswerTools, build_prompts, build_tools, score_custom_plan_tool_def},
+    prompt::{AnswerTools, build_prompts, build_tools},
     transcript::{ANSWER_EXCHANGES, SpokenTranscript},
 };
 use commentary::{
     CommentaryOutcome, QueuedCommentary,
     pulse::QuietState,
-    session::{CommentaryInput, CommentarySession},
+    session::{CommentaryBackend, CommentaryInput, CommentarySession},
 };
-use futures::future::{BoxFuture, join_all};
+use futures::future::join_all;
 use proactive::{CallOutcome, CallPriority, CallStatus, QueuedCall};
 use scheduler::{
     Release, SchedulerContext, SpeechScheduler, TrackNow, asked_since, is_proactive_stale,
@@ -236,7 +237,7 @@ pub struct Engineer {
     /// Session time of the pilot's latest question in this session's race: a normal proactive
     /// call written before it goes unsaid (see [`asked_since`])
     pilot_asked_s: Option<f64>,
-    /// Proactive calls that played before the pilot's first question opened a cloud session,
+    /// Proactive calls that played before the pilot's first question opened a session,
     /// drained into the first [`SpokenTranscript`] so follow-ups like "Why box now?" see them
     played_before_session: VecDeque<String>,
     /// Bono Cloud's session lease for the signed-in account (its user id), which the
@@ -256,9 +257,9 @@ pub struct Engineer {
     /// comes when the test sends it
     #[cfg(test)]
     synthesis: Option<Vec<Synthesis>>,
-    /// Makes the conversations started, when a test stands in for the model's provider
+    /// Makes the answer clients started, when a test stands in for the model's provider
     #[cfg(test)]
-    conversations: Option<Conversations>,
+    answers_factory: Option<AnswersFactory>,
     /// What became of the proactive calls, for a test to look at
     #[cfg(test)]
     outcomes: Vec<CallOutcome>,
@@ -280,9 +281,9 @@ enum Parked {
     Remark,
 }
 
-/// Makes a conversation with the tools given, standing in for the model's provider in a test.
+/// Makes an [`Answers`] client standing in for the model's provider in a test.
 #[cfg(test)]
-type Conversations = Box<dyn Fn(Tools) -> Box<dyn Model> + Send>;
+type AnswersFactory = Box<dyn Fn() -> Box<dyn Answers> + Send>;
 
 /// A scheduled answer given to the stand-in for the synthesizer, in a test.
 #[cfg(test)]
@@ -329,9 +330,8 @@ struct Briefing {
     notes: Vec<Note>,
     /// The conversation the turn runs on
     state: Weak<Mutex<SessionState>>,
-    /// Which language to reply in, and whether it's told (see [`Engineer::ask`]): a model's
-    /// conversation is told last, and after each tool result; Bono Cloud by the request's
-    /// `reply_language`, `explicit` if told
+    /// Which language to reply in, and whether it's told (see [`Engineer::ask`]): carried in
+    /// [`AnswerRequest::reply_language`] (`explicit` if told)
     lang: ArrayStr<2>,
     told_lang: bool,
     /// The [`Told`] flag, set if the conversation starts over first
@@ -758,10 +758,10 @@ struct Session {
     sim: &'static str,
     /// Whether the `pit` tool (and its prompt instructions) was enabled: changing it starts over
     has_pit: bool,
-    /// Whether corners are called by their names: the system prompt says how, so changing it
-    /// starts over too
+    /// Whether corners are called by their names: Bono Cloud's Hard prompt says how, so changing
+    /// it starts over on Bono Cloud
     corner_names: bool,
-    /// How the engineer sounds: Bono Cloud's prompts say how, so changing it starts over too
+    /// How the engineer sounds: Easy/Hard prompts say how, so changing it starts over too
     style: EngineerStyle,
     /// The account's user id, when the conversation is the account's (Bono Cloud's): it ends
     /// once that account signs out
@@ -769,88 +769,8 @@ struct Session {
     state: Arc<Mutex<SessionState>>,
     /// [`SessionState::starts`], read without waiting for the conversation
     starts: Arc<AtomicU32>,
-    /// Bono Cloud's spoken transcript ([`Cloud::transcript`]), pushed to without waiting for the
-    /// conversation. `None` for a model's conversation, which keeps its own history
-    transcript: Option<Arc<std::sync::Mutex<SpokenTranscript>>>,
-}
-
-/// What answers a conversation's turns.
-enum Answerer {
-    /// A conversation with the model, which keeps its own history: every provider but Bono
-    /// Cloud's
-    Model(Box<dyn Model>),
-    /// Bono Cloud's answer path, which routes each turn to Easy or Hard (see [`answer`])
-    Cloud(Cloud),
-}
-
-/// Bono Cloud's answer path, for one conversation.
-struct Cloud {
-    client: Box<dyn Answers>,
-    /// What its tool calls run on: the `engineer` tool's, the `schedule` tool's, the `pit`
-    /// tool's and, with the strategy engine, `score_custom_plan`
-    tools: Tools,
-    /// Its requests' lease. `None` in tests
-    lease: Option<HeldLease>,
-    /// What was said on the radio, sent with each turn: locked only to read or push, never
-    /// across a wait
+    /// What was said on the radio, pushed to without waiting for the conversation
     transcript: Arc<std::sync::Mutex<SpokenTranscript>>,
-}
-
-/// Bono Cloud's answer path, as a conversation's turns run on it: an [`AnswerClient`], or a test's
-/// stand-in for one.
-trait Answers: Send {
-    /// See [`AnswerClient::send_streaming`].
-    fn answer<'a>(
-        &'a mut self,
-        request: AnswerRequest,
-        tools: &'a Tools,
-        steer: Option<Steer>,
-        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
-    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>>;
-}
-
-impl Answers for AnswerClient {
-    fn answer<'a>(
-        &'a mut self,
-        request: AnswerRequest,
-        tools: &'a Tools,
-        steer: Option<Steer>,
-        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
-    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>> {
-        Box::pin(self.send_streaming(request, tools, steer, on_event))
-    }
-}
-
-impl Answerer {
-    /// Starts the conversation over: forgets what was said. Bono Cloud's lease goes on: it's the
-    /// game session's (see `Engineer::cloud_lease`).
-    fn reset(&mut self) {
-        match self {
-            Answerer::Model(model) => model.reset(),
-            Answerer::Cloud(cloud) => lock(&cloud.transcript).clear(),
-        }
-    }
-
-    /// See [`Model::forgotten`]: Bono Cloud's turns are never shown the setup's names.
-    fn forgotten(&self) -> u64 {
-        match self {
-            Answerer::Model(model) => model.forgotten(),
-            Answerer::Cloud(_) => 0,
-        }
-    }
-
-    /// See [`Model::set_game_session`].
-    fn set_game_session(&mut self, game: &GameSession) {
-        match self {
-            Answerer::Model(model) => model.set_game_session(game),
-            Answerer::Cloud(cloud) => {
-                if let Some(lease) = &mut cloud.lease {
-                    lease.set_game(game);
-                }
-            }
-        }
-    }
-
 }
 
 /// `mutex`, locked: one a panic poisoned is taken as it is.
@@ -858,17 +778,16 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a model's turn hands out, as Bono Cloud's turns have it.
-fn answer_event(event: Streamed<'_>) -> AnswerEvent<'_> {
-    match event {
-        Streamed::Text(text) => AnswerEvent::Text(text),
-        Streamed::Tools(calls) => AnswerEvent::Tools(calls),
-        Streamed::Unanswered => AnswerEvent::Unanswered,
-    }
-}
-
 struct SessionState {
-    answerer: Answerer,
+    answers: Box<dyn Answers>,
+    /// What tool calls run on: Bono Cloud registers `engineer`, full `schedule`, optional `pit`,
+    /// and optional `score_custom_plan`; BYOK registers simple `schedule` and optional `pit`
+    tools: Tools,
+    /// Bono Cloud's session lease hold. `None` for BYOK or tests
+    lease: Option<HeldLease>,
+    /// What was said on the radio, sent with each turn: locked only to read or push, never
+    /// across a wait
+    transcript: Arc<std::sync::Mutex<SpokenTranscript>>,
     pool: Pool,
     /// The simulator writing the database, e.g. `lmu`
     sim: &'static str,
@@ -883,14 +802,6 @@ struct SessionState {
     /// How many times `auto_session` started the conversation over: what it said before
     /// doesn't count
     starts: Arc<AtomicU32>,
-    /// A hash of the setup's setting names this conversation was last shown (see
-    /// [`EngineerTool::question_with_snapshot`]): None until it's shown them
-    setup_outline: Option<u64>,
-    /// The names the turn being answered offers, kept as shown once the turn is (see
-    /// [`SessionState::keep`])
-    outline_offered: Option<u64>,
-    /// The conversation's [`Model::forgotten`] as last seen
-    forgotten: u64,
 }
 
 impl Engineer {
@@ -942,7 +853,7 @@ impl Engineer {
             #[cfg(test)]
             synthesis: None,
             #[cfg(test)]
-            conversations: None,
+            answers_factory: None,
             #[cfg(test)]
             outcomes: Vec::new(),
             #[cfg(test)]
@@ -983,14 +894,12 @@ impl Engineer {
         self.unheard.push(Note { text, conversation });
     }
 
-    /// A proactive call the pilot heard on the radio (only one actually played, never one that
-    /// expired unplayed): Bono Cloud's next turns are told it as said. A model's conversation
-    /// isn't. Never waits for a turn running.
+    /// A proactive call or commentary remark the pilot heard on the radio (only one actually
+    /// played, never one that expired unplayed): next turns are told it as said. Never waits for
+    /// a turn running.
     pub fn record_proactive_call_played(&mut self, text: String) {
         if let Some(session) = &self.session {
-            if let Some(transcript) = &session.transcript {
-                lock(transcript).push_proactive_call(text);
-            }
+            lock(&session.transcript).push_proactive_call(text);
             return;
         }
         self.played_before_session.push_back(text);
@@ -1098,17 +1007,15 @@ impl Engineer {
     /// requests are resolved. Every way out goes through here.
     ///
     /// Once some of a scheduled answer was played (an unstarted one may be dropped, never a
-    /// started one), Bono Cloud's next turns are told it as the engineer's own call, if its
-    /// conversation is still the one that gave it: a model's conversation keeps it, and is told
-    /// if the pilot didn't hear it.
+    /// started one), next turns are told it as the engineer's own call, if its conversation is
+    /// still the one that gave it.
     fn left(&mut self, playback: Playback) {
         if let Some(answer) = playback.scheduled {
             if playback.started
                 && let Some(session) = &self.session
-                && let Some(transcript) = &session.transcript
                 && (answer.conversation.as_ref()).is_some_and(|c| c.is(session))
             {
-                lock(transcript).push_proactive_call(answer.text.clone());
+                lock(&session.transcript).push_proactive_call(answer.text.clone());
             }
             self.answer_left(&answer);
         }
@@ -1522,7 +1429,7 @@ impl Engineer {
             auto_prepare: *config_now.auto_prepare_pit_stops(),
             lease: lease.as_ref(),
             lang,
-            style: config_now.analyst_style(),
+            style: *config_now.engineer_style(),
         };
         self.analyst.update(rt, race)
     }
@@ -1555,6 +1462,7 @@ impl Engineer {
         let quiet = QuietState {
             analyst_running: self.analyst.is_running(),
             analyst_call_active: calling,
+            turn_active: self.turn.is_some() || self.scheduled.is_some(),
             recent_analyst_rival_stop_s: self.analyst.last_rival_stop_s(),
             ..self.quiet
         };
@@ -1565,23 +1473,28 @@ impl Engineer {
         let voice = self.voice(config, lang);
         // Without any voice, nothing could be said
         let enabled = *config_now.proactive_commentary() && voice.is_some();
+        let backend = match config_now.model.provider() {
+            ModelProvider::BonoCloud => CommentaryBackend::BonoCloud {
+                account: self.account.as_ref(),
+                lease: lease.as_ref(),
+            },
+            _ => CommentaryBackend::Byok(&config_now.model),
+        };
         let input = CommentaryInput {
             enabled,
-            is_bono_cloud: matches!(config_now.model.provider(), ModelProvider::BonoCloud),
+            backend,
             style: *config_now.engineer_style(),
             corner_names: *config_now.corner_names(),
             has_pit: sim.is_some_and(|sim| sim.pit().is_some()),
-            account: self.account.as_ref(),
             tool: self.tool.as_ref(),
             progress: self.progress.as_ref(),
-            lease: lease.as_ref(),
             lang: voice.unwrap_or(lang),
             pilot_asked: self.pilot_asked,
             quiet,
         };
         let (session, before) = (&self.session, &self.played_before_session);
-        let said = || match session.as_ref().and_then(|session| session.transcript.as_ref()) {
-            Some(transcript) => lock(transcript).for_answer(),
+        let said = || match session {
+            Some(session) => lock(&session.transcript).for_answer(),
             None => spoken_transcript(before).for_answer(),
         };
         let remarks = self.commentary.update(rt, input, said);
@@ -2316,18 +2229,21 @@ impl Engineer {
     ) -> anyhow::Result<()> {
         let db = pool.database().path().to_owned();
         let has_pit = pit.is_some();
+        let is_cloud = matches!(config.get().model.provider(), ModelProvider::BonoCloud);
         let model_changed = self
             .session
             .as_ref()
             .is_some_and(|s| s.model != config.get().model);
-        let corners_changed = self
+        // Only Bono Cloud's Hard prompt uses corner names (Easy never reads track corners)
+        let corners_changed = is_cloud
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.corner_names != *config.get().corner_names());
+        let style_changed = self
             .session
             .as_ref()
-            .is_some_and(|s| s.corner_names != *config.get().corner_names());
-        // Only Bono Cloud's prompts have a style
-        let style_changed = (self.session.as_ref()).is_some_and(|s| {
-            s.transcript.is_some() && s.style != *config.get().engineer_style()
-        });
+            .is_some_and(|s| s.style != *config.get().engineer_style());
         let sim_changed = self.session.as_ref().is_some_and(|s| s.sim != sim);
         let pit_changed = self.session.as_ref().is_some_and(|s| s.has_pit != has_pit);
         // Once for each change, though the new model may fail to start again and again
@@ -2403,9 +2319,9 @@ impl Engineer {
             return;
         };
         let state = session.state.clone();
-        // Bono Cloud's, told what the pilot heard of the turn
+        // Told what the pilot heard of the turn
         let transcript = session.transcript.clone();
-        self.pilot_asked |= transcript.is_some();
+        self.pilot_asked |= matches!(session.model.provider(), ModelProvider::BonoCloud);
         let asked = question.clone();
 
         // What the model writes goes straight to the synthesizer, and to the chat
@@ -2559,17 +2475,17 @@ impl Engineer {
                 let heard = acknowledgement.heard().unwrap_or(&reply.text);
                 held.remark.answered = Some(heard.to_owned()).filter(|h| !h.trim().is_empty());
             }
-            // Bono Cloud's next turns are told what the pilot heard, as a model's conversation
-            // keeps the exchange: not one that failed or was refused. The questions Hard took
-            // as it worked were asked with the first, and answered together
-            if let Some(transcript) = &transcript
-                && let Ok((reply, _, steered)) = &result
+            // Next turns are told what the pilot heard: not one that failed or was refused.
+            // Questions Hard took as it worked were asked with the first, and answered together.
+            if let Ok((reply, _, steered)) = &result
                 && reply.stop != StopReason::Refusal
             {
                 let asked = std::iter::once(&asked).chain(steered);
                 let asked = asked.map(String::as_str).collect::<Vec<_>>().join("\n");
                 let heard = acknowledgement.heard().unwrap_or(&reply.text).to_owned();
-                lock(transcript).push_exchange(asked, heard);
+                if !heard.trim().is_empty() {
+                    lock(&transcript).push_exchange(asked, heard);
+                }
             }
             result.map(|(reply, changes, _)| (reply, changes, acknowledgement))
             // The speech's text ends here, with the turn
@@ -3308,63 +3224,12 @@ impl Engineer {
         });
     }
 
-    /// A new conversation with `model`, given `tools`. Bono Cloud's draws on `lease`.
-    fn conversation(
-        &self,
-        model: &ModelConfig,
-        lease: Option<&Lease>,
-        sim: &'static str,
-        has_pit: bool,
-        corner_names: bool,
-        tools: Tools,
-    ) -> anyhow::Result<Box<dyn Model>> {
-        #[cfg(test)]
-        if let Some(make) = &self.conversations {
-            return Ok(make(tools));
-        }
-        provider::conversation(
-            model,
-            lease,
-            system_prompt(Some(sim), has_pit, corner_names),
-            tools,
-            self.client.clone(),
-        )
-    }
-
-    /// Bono Cloud's answer path, drawing on `lease` (the signed-in account's), for `sim`, with the
-    /// pit service rules when the session `has_pit` and calling corners by name when
-    /// `corner_names`. Its tool calls run on `tools`, and Hard's `score_custom_plan` on `tool`'s
-    /// strategy engine, when it has one.
-    /// A new [`SpokenTranscript`], seeded with any proactive calls the pilot already heard before
-    /// the first question opened a cloud session
+    /// A new [`SpokenTranscript`], seeded with any proactive calls or commentary remarks the pilot
+    /// already heard before the first question opened a session
     fn take_spoken_transcript(&mut self) -> SpokenTranscript {
         let transcript = spoken_transcript(&self.played_before_session);
         self.played_before_session.clear();
         transcript
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn cloud(
-        &mut self,
-        lease: &Lease,
-        sim: &'static str,
-        has_pit: bool,
-        corner_names: bool,
-        style: EngineerStyle,
-        tool: &EngineerTool,
-        mut tools: Tools,
-    ) -> Cloud {
-        let lease = HeldLease::new(lease.clone());
-        let prompts = build_prompts(Some(sim), has_pit, corner_names, style);
-        let tool_defs = answer_tools(tool, has_pit, &mut tools);
-        let client = AnswerClient::new(lease.lease().clone(), prompts, tool_defs);
-        let transcript = self.take_spoken_transcript();
-        Cloud {
-            client: Box::new(client),
-            tools,
-            lease: Some(lease),
-            transcript: Arc::new(std::sync::Mutex::new(transcript)),
-        }
     }
 
     fn start(
@@ -3379,12 +3244,16 @@ impl Engineer {
         // Only for a game the engineer can change the pit menu in
         let pit_tool = pit.map(|pit| PitTool::with_lock(pit, self.pit_lock.clone()));
         let has_pit = pit_tool.is_some();
-        let tools = session_tools(&tool, &schedule_tool, pit_tool.as_ref());
         let model = config.get().model.clone();
         let corner_names = *config.get().corner_names();
         let style = *config.get().engineer_style();
         // Taken before the conversation: if the account signs out meanwhile, it ends next frame
-        let (user, answerer) = match model.provider() {
+        let (user, answers, tools, lease): (
+            Option<String>,
+            Box<dyn Answers>,
+            Tools,
+            Option<HeldLease>,
+        ) = match model.provider() {
             ModelProvider::BonoCloud => {
                 let user = match self.account.as_ref().map(Account::status) {
                     Some(Status::SignedIn(user)) => user.id,
@@ -3395,16 +3264,39 @@ impl Engineer {
                 let Some(lease) = self.cloud_lease() else {
                     anyhow::bail!(t!("provider.bono_cloud_sign_in"));
                 };
-                let cloud = self.cloud(&lease, sim, has_pit, corner_names, style, &tool, tools);
-                (Some(user), Answerer::Cloud(cloud))
+                let lease = HeldLease::new(lease);
+                let mut tools = session_tools(&tool, &schedule_tool, pit_tool.as_ref());
+                let tool_defs = answer_tools(&tool, has_pit, &mut tools);
+                let prompts = build_prompts(Some(sim), has_pit, corner_names, style);
+                let answers: Box<dyn Answers> = {
+                    #[cfg(test)]
+                    if let Some(make) = &self.answers_factory {
+                        make()
+                    } else {
+                        Box::new(AnswerClient::new(lease.lease().clone(), prompts, tool_defs))
+                    }
+                    #[cfg(not(test))]
+                    Box::new(AnswerClient::new(lease.lease().clone(), prompts, tool_defs))
+                };
+                (Some(user), answers, tools, Some(lease))
             }
             ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
-                self.played_before_session.clear();
-                let model = self.conversation(&model, None, sim, has_pit, corner_names, tools)?;
-                (None, Answerer::Model(model))
+                let tools = byok_tools(&schedule_tool, pit_tool.as_ref());
+                let answers: Box<dyn Answers> = {
+                    #[cfg(test)]
+                    if let Some(make) = &self.answers_factory {
+                        make()
+                    } else {
+                        Box::new(ByokAnswers::new(&model, style, has_pit, self.client.clone())?)
+                    }
+                    #[cfg(not(test))]
+                    Box::new(ByokAnswers::new(&model, style, has_pit, self.client.clone())?)
+                };
+                (None, answers, tools, None)
             }
         };
 
+        let transcript = Arc::new(std::sync::Mutex::new(self.take_spoken_transcript()));
         let db = pool.database().path().to_owned();
         log::info!("Engineer session started on {}", db.display());
         let starts = Arc::<AtomicU32>::default();
@@ -3416,12 +3308,12 @@ impl Engineer {
             corner_names,
             style,
             user,
-            transcript: match &answerer {
-                Answerer::Cloud(cloud) => Some(cloud.transcript.clone()),
-                Answerer::Model(_) => None,
-            },
+            transcript: transcript.clone(),
             state: Arc::new(Mutex::new(SessionState {
-                answerer,
+                answers,
+                tools,
+                lease,
+                transcript,
                 tool,
                 schedule_tool,
                 pit_tool,
@@ -3429,9 +3321,6 @@ impl Engineer {
                 sim,
                 weekend: None,
                 starts: starts.clone(),
-                setup_outline: None,
-                forgotten: 0,
-                outline_offered: None,
             })),
             starts,
         })
@@ -3573,16 +3462,6 @@ pub(crate) fn scheduled_message(batch: &Batch) -> String {
     message
 }
 
-/// A turn's `message`, its telemetry snapshot attached, with what follows it: the pending
-/// requests and the reply-language `note`, last.
-pub(crate) fn briefed(message: String, pending_text: &str, note: Option<&str>) -> String {
-    let message = format!("{message}\n\n{pending_text}");
-    match note {
-        Some(note) => format!("{message}\n\n{note}"),
-        None => message,
-    }
-}
-
 /// How the chat names the requests that fired: each one's id and instruction.
 fn what_fired<'a>(requests: impl IntoIterator<Item = (RequestId, &'a str)>) -> String {
     (requests.into_iter())
@@ -3624,26 +3503,15 @@ pub(crate) fn corners_rule(corner_names: bool) -> &'static str {
     }
 }
 
-/// The skill's instructions for `sim` and pit-tool availability, with how to call corners.
-fn system_prompt(sim: Option<&str>, has_pit: bool, corner_names: bool) -> Arc<str> {
-    let skill = tool::assemble_skill(sim, has_pit);
-    let corners = corners_rule(corner_names);
-    format!("{skill}\n\n## Corners\n\n{corners}\n").into()
-}
-
 impl SessionState {
     /// Readies the conversation for a turn, and has its `message` answered (handing out what
     /// happens to `on_event` as it comes), with `briefing`'s notes after it. Once per turn: the
     /// `schedule` tool stages its changes from here. `steer`: where the pilot's questions asked
     /// meanwhile wait, if the turn takes them.
     ///
-    /// A model is sent it with the time it was asked, the setup outline (when shown), the
-    /// telemetry snapshot, the pending requests and the reply-language note. Bono Cloud is sent
-    /// it as the question in `mode`, with the time it was asked, the telemetry snapshot and the
-    /// pending requests, the situation, the reply language and what was said on the radio before.
-    ///
-    /// With the reply come the questions Bono Cloud took from `steer`, for its transcript: a
-    /// model's conversation keeps those it takes itself.
+    /// Sends `message` as the question in `mode`, with the time it was asked, the telemetry
+    /// snapshot and the pending requests, the situation, the reply language and what was said on
+    /// the radio before. With the reply come any questions taken from `steer`, for the transcript.
     async fn send(
         &mut self,
         message: String,
@@ -3686,32 +3554,12 @@ impl SessionState {
                 notes.push_str(&format!("\n\n{}", lost_pit_note(&lost)));
             }
         }
-        self.notice_forgotten();
         let pit: Option<PitMenu> = match &self.pit_tool {
             Some(pit_tool) => pit_tool.menu().await,
             None => None,
         };
         // The notes are said once, so they go with the question, before what's sent every turn
         let message = message + &notes;
-        let cloud = match &mut self.answerer {
-            Answerer::Model(model) => {
-                // The setup's names, unless this conversation still has them
-                let mut shown = self.setup_outline;
-                let message = (self.tool)
-                    .question_with_snapshot(message, &mut shown, pit.as_ref())
-                    .await;
-                self.outline_offered = shown;
-                let note: Option<Arc<str>> = told_lang.then(|| language::reply_note(lang).into());
-                let message = briefed(message, &pending_text, note.as_deref());
-                model.set_tool_result_note(note);
-                model.set_steer(steer);
-                let on_event = &mut |event: Streamed<'_>| on_event(answer_event(event));
-                let reply = model.send_streaming(message, on_event).await?;
-                return Ok((reply, Vec::new()));
-            }
-            Answerer::Cloud(cloud) => cloud,
-        };
-
         let asked = tool::asked_at(SystemTime::now());
         let (snapshot, situation) = self.tool.answer_snapshot(pit.as_ref()).await;
         // Only the analyst of a race in Le Mans Ultimate is woken
@@ -3725,8 +3573,7 @@ impl SessionState {
                 explicit: told_lang,
             },
             situation,
-            transcript: lock(&cloud.transcript).for_answer(),
-            // With the time it was asked, as a model's is
+            transcript: lock(&self.transcript).for_answer(),
             question: format!("{message}\n\n{asked}"),
             snapshot: format!("{snapshot}\n\n{pending_text}"),
         };
@@ -3740,43 +3587,36 @@ impl SessionState {
             }),
             event => on_event(event),
         };
-        let reply = cloud.client.answer(request, &cloud.tools, steer, on_event).await?;
-        let model = match reply.route {
-            Some(Route::Easy) => "Bono Cloud (easy)",
-            Some(Route::Hard) => "Bono Cloud (hard)",
-            None => "Bono Cloud",
-        };
+        let reply = self
+            .answers
+            .answer(request, &self.tools, steer, on_event)
+            .await?;
+        let model = reply.model.unwrap_or_else(|| {
+            match reply.route {
+                Some(Route::Easy) => "Bono Cloud (easy)",
+                Some(Route::Hard) => "Bono Cloud (hard)",
+                None => "Bono Cloud",
+            }
+            .into()
+        });
         let answered = Reply {
             text: reply.text,
             stop: reply.stop,
             usage: reply.usage,
-            model: model.into(),
+            model,
         };
         Ok((answered, reply.steered))
     }
 
-    /// The setup's names were shown in messages the conversation may have forgotten on its own
-    /// since (see [`Model::forgotten`]): they're shown again.
-    fn notice_forgotten(&mut self) {
-        let forgotten = self.answerer.forgotten();
-        if forgotten != self.forgotten {
-            self.forgotten = forgotten;
-            self.setup_outline = None;
-        }
-    }
-
-    /// The names the turn offered are in the conversation once it keeps the turn, and so are the
-    /// pit changes it made or was told: after one that failed or was refused, they're shown and
-    /// told next time (a stopped one never gets here).
+    /// Pit changes made or told in the turn stand once the conversation keeps it: after one that
+    /// failed or was refused, they're told next time (a stopped one never gets here).
     fn keep(&mut self, reply: &anyhow::Result<Reply>) {
         if reply
             .as_ref()
             .is_ok_and(|reply| reply.stop != StopReason::Refusal)
+            && let Some(pit_tool) = &self.pit_tool
         {
-            self.setup_outline = self.outline_offered;
-            if let Some(pit_tool) = &self.pit_tool {
-                pit_tool.keep();
-            }
+            pit_tool.keep();
         }
     }
 
@@ -3799,18 +3639,30 @@ impl SessionState {
         if let Some(weekend) = weekend {
             if auto_session && self.weekend.is_some_and(|known| known != weekend) {
                 log::info!("New weekend: the engineer starts over");
-                self.answerer.reset();
-                self.setup_outline = None;
+                lock(&self.transcript).clear();
                 self.starts.fetch_add(1, atomic::Ordering::Relaxed);
                 started_over = true;
             }
             self.weekend = Some(weekend);
         }
-        if let Some(current) = current {
-            self.answerer.set_game_session(&current);
+        if let Some(current) = current
+            && let Some(lease) = &mut self.lease
+        {
+            lease.set_game(&current);
         }
         started_over
     }
+}
+
+/// The tools a BYOK Easy session offers: simple `schedule` (no `condition`/`replace`) and `pit`
+/// in a game the engineer can change it in.
+fn byok_tools(schedule_tool: &ScheduleTool, pit_tool: Option<&PitTool>) -> Tools {
+    let mut tools = Tools::default();
+    tools.insert(ScheduleTool::NAME, SimpleScheduleTool(schedule_tool.clone()));
+    if let Some(pit_tool) = pit_tool {
+        tools.insert(PitTool::NAME, pit_tool.clone());
+    }
+    tools
 }
 
 /// The tools Bono Cloud's Easy and Hard are offered (see [`build_tools`]): Hard's
@@ -3818,13 +3670,7 @@ impl SessionState {
 fn answer_tools(tool: &EngineerTool, has_pit: bool, tools: &mut Tools) -> AnswerTools {
     let has_strategy_engine = tool.has_strategy_engine();
     if has_strategy_engine {
-        let def = score_custom_plan_tool_def();
-        tools.insert(
-            ScorePlanTool::NAME,
-            Some(def.description),
-            def.input_schema,
-            ScorePlanTool::new(tool.clone()),
-        );
+        tools.insert(ScorePlanTool::NAME, ScorePlanTool::new(tool.clone()));
     }
     build_tools(has_pit, has_strategy_engine)
 }
@@ -3837,25 +3683,10 @@ fn session_tools(
     pit_tool: Option<&PitTool>,
 ) -> Tools {
     let mut tools = Tools::default();
-    tools.insert(
-        EngineerTool::NAME,
-        Some(EngineerTool::description()),
-        EngineerTool::input_schema(),
-        tool.clone(),
-    );
-    tools.insert(
-        ScheduleTool::NAME,
-        Some(ScheduleTool::description()),
-        ScheduleTool::input_schema(),
-        schedule_tool.clone(),
-    );
+    tools.insert(EngineerTool::NAME, tool.clone());
+    tools.insert(ScheduleTool::NAME, schedule_tool.clone());
     if let Some(pit_tool) = pit_tool {
-        tools.insert(
-            PitTool::NAME,
-            Some(PitTool::description()),
-            PitTool::input_schema(),
-            pit_tool.clone(),
-        );
+        tools.insert(PitTool::NAME, pit_tool.clone());
     }
     tools
 }
@@ -3910,7 +3741,7 @@ async fn game_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sqlite::Database;
+    use crate::{provider, sqlite::Database};
     use bono_sim::{
         recorder::{DATABASE, Recorder},
         sys::bono_session_info,
@@ -5205,39 +5036,18 @@ mod tests {
         session
     }
 
-    /// A conversation that only records what it's told about game sessions.
-    #[derive(Default)]
-    struct Recorded {
-        games: Vec<GameSession>,
-        resets: usize,
-        forgotten: u64,
-    }
+    /// An [`Answers`] client for lifecycle tests that never send a turn.
+    struct IdleAnswers;
 
-    struct RecordingModel(Arc<std::sync::Mutex<Recorded>>);
-
-    impl Model for RecordingModel {
-        fn send_streaming<'a>(
+    impl Answers for IdleAnswers {
+        fn answer<'a>(
             &'a mut self,
-            _: String,
-            _: &'a mut (dyn FnMut(Streamed<'_>) + Send),
-        ) -> futures::future::BoxFuture<'a, anyhow::Result<Reply>> {
+            _: AnswerRequest,
+            _: &'a Tools,
+            _: Option<Steer>,
+            _: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<answer::client::AnswerReply>> {
             unimplemented!()
-        }
-
-        fn reset(&mut self) {
-            self.0.lock().unwrap().resets += 1;
-        }
-
-        fn forgotten(&self) -> u64 {
-            self.0.lock().unwrap().forgotten
-        }
-
-        fn usage(&self) -> &std::collections::BTreeMap<String, provider::Usage> {
-            unimplemented!()
-        }
-
-        fn set_game_session(&mut self, game: &GameSession) {
-            self.0.lock().unwrap().games.push(game.clone());
         }
     }
 
@@ -5309,8 +5119,8 @@ mod tests {
         let tool = engineer.tool_for(&rt, "lmu", &pool, None);
         let schedule_tool = ScheduleTool::new(tool.clone());
         let names = |pit: Option<&PitTool>| {
-            (session_tools(&tool, &schedule_tool, pit).definitions())
-                .map(|definition| definition.name)
+            session_tools(&tool, &schedule_tool, pit)
+                .names()
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(None), [EngineerTool::NAME, ScheduleTool::NAME]);
@@ -5344,7 +5154,7 @@ mod tests {
             };
             assert!(!offers(&answer.easy), "{sim}");
             assert_eq!(offers(&answer.hard), offered, "{sim}");
-            let runs = tools.definitions().any(|d| d.name == ScorePlanTool::NAME);
+            let runs = tools.names().any(|name| name == ScorePlanTool::NAME);
             assert_eq!(runs, offered, "{sim}");
             if offered {
                 // Before a race search, it says so rather than failing
@@ -5387,9 +5197,9 @@ mod tests {
         let created = Arc::new(AtomicU32::new(0));
         let created_in = created.clone();
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        engineer.conversations = Some(Box::new(move |_| {
+        engineer.answers_factory = Some(Box::new(move || {
             created_in.fetch_add(1, atomic::Ordering::SeqCst);
-            Box::new(RecordingModel(Arc::default()))
+            Box::new(IdleAnswers)
         }));
 
         // Initial session on lmu without pit
@@ -5458,6 +5268,9 @@ mod tests {
             let mut engineer = Engineer::new(reqwest::Client::new(), None);
             engineer.follow_recording(&rt, Some(&mut *sim));
             let first = engineer.tool.clone().unwrap();
+            let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                ANSWER_EXCHANGES,
+            )));
             engineer.session = Some(Session {
                 db: original.database().path().to_owned(),
                 model: ModelConfig::default(),
@@ -5466,11 +5279,12 @@ mod tests {
                 corner_names: false,
                 style: EngineerStyle::default(),
                 user: None,
-                transcript: None,
+                transcript: transcript.clone(),
                 state: Arc::new(Mutex::new(SessionState {
-                    answerer: Answerer::Model(Box::new(RecordingModel(Arc::new(
-                        std::sync::Mutex::new(Recorded::default()),
-                    )))),
+                    answers: Box::new(IdleAnswers),
+                    tools: Tools::default(),
+                    lease: None,
+                    transcript,
                     pool: original,
                     tool: first.clone(),
                     schedule_tool: ScheduleTool::new(first.clone()),
@@ -5478,9 +5292,6 @@ mod tests {
                     sim: "lmu",
                     weekend: None,
                     starts: Arc::default(),
-                    setup_outline: None,
-                    forgotten: 0,
-                    outline_offered: None,
                 })),
                 starts: Arc::default(),
             });
@@ -5522,8 +5333,14 @@ mod tests {
         let pool = Pool::new(Database::read_only(Arc::new(dir.path().join("a.db"))), one, one);
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
         let tool = engineer.tool_for(&rt, "lmu", &pool, None);
+        let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+            ANSWER_EXCHANGES,
+        )));
         let state = Arc::new(Mutex::new(SessionState {
-            answerer: Answerer::Model(Box::new(RecordingModel(Arc::default()))),
+            answers: Box::new(IdleAnswers),
+            tools: Tools::default(),
+            lease: None,
+            transcript: transcript.clone(),
             pool: pool.clone(),
             tool: tool.clone(),
             schedule_tool: ScheduleTool::new(tool),
@@ -5531,9 +5348,6 @@ mod tests {
             sim: "lmu",
             weekend: None,
             starts: Arc::default(),
-            setup_outline: None,
-            forgotten: 0,
-            outline_offered: None,
         }));
         let gone = Arc::downgrade(&state);
         let last = Arc::new(AtomicBool::new(false));
@@ -5549,7 +5363,7 @@ mod tests {
             corner_names: false,
             style: EngineerStyle::default(),
             user: None,
-            transcript: None,
+            transcript,
             state,
             starts: Arc::default(),
         });
@@ -5583,7 +5397,7 @@ mod tests {
         engineer.quit(&rt).await.unwrap();
     }
 
-    /// How a [`ScriptedModel`]'s turn ends, once the test says.
+    /// How a [`ScriptedAnswers`]'s turn ends, once the test says.
     enum Act {
         /// It takes the questions steering it, then replies
         Steered,
@@ -5615,7 +5429,7 @@ mod tests {
         Ack(&'static str),
     }
 
-    /// What a [`ScriptedModel`] or a [`ScriptedCloud`] was asked.
+    /// What a [`ScriptedAnswers`] was asked.
     #[derive(Default)]
     struct Asked {
         /// Each turn's question, in order
@@ -5624,7 +5438,7 @@ mod tests {
         steered: Vec<Vec<String>>,
         /// What each [`Act::Schedule`] call returned
         calls: Vec<Result<String, String>>,
-        /// Each of a [`ScriptedCloud`]'s turns, in order
+        /// Each turn's [`AnswerRequest`], in order
         requests: Vec<AnswerRequest>,
     }
 
@@ -5683,7 +5497,7 @@ mod tests {
         })
     }
 
-    /// The tokens each of a [`ScriptedCloud`]'s turns says it took
+    /// The tokens each of a [`ScriptedAnswers`]'s turns says it took
     const CLOUD_USAGE: provider::Usage = provider::Usage {
         input_tokens: 1200,
         cache_write_tokens: 30,
@@ -5691,20 +5505,20 @@ mod tests {
         output_tokens: 45,
     };
 
-    /// Bono Cloud's answer path, each turn waiting for [`Act`]s from the test.
-    struct ScriptedCloud {
+    /// An [`Answers`] client whose turns each wait for [`Act`]s from the test.
+    struct ScriptedAnswers {
         asked: Arc<std::sync::Mutex<Asked>>,
         acts: mpsc::UnboundedReceiver<Act>,
     }
 
-    impl Answers for ScriptedCloud {
+    impl Answers for ScriptedAnswers {
         fn answer<'a>(
             &'a mut self,
             request: AnswerRequest,
             tools: &'a Tools,
             steer: Option<Steer>,
             on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
-        ) -> futures::future::BoxFuture<'a, anyhow::Result<AnswerReply>> {
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<answer::client::AnswerReply>> {
             {
                 let mut asked = self.asked.lock().unwrap();
                 asked.questions.push(request.question.clone());
@@ -5715,10 +5529,11 @@ mod tests {
                 let steer = steer.as_ref();
                 let (stop, text) = play(&mut self.acts, &self.asked, steer, tools, on_event).await?;
                 let steered = self.asked.lock().unwrap().steered[before..].concat();
-                Ok(AnswerReply {
+                Ok(answer::client::AnswerReply {
                     text,
                     stop,
                     route: None,
+                    model: None,
                     steered,
                     usage: CLOUD_USAGE,
                 })
@@ -5726,54 +5541,7 @@ mod tests {
         }
     }
 
-    /// A conversation whose turns each wait for an [`Act`] from the test.
-    struct ScriptedModel {
-        asked: Arc<std::sync::Mutex<Asked>>,
-        acts: mpsc::UnboundedReceiver<Act>,
-        steer: Option<Steer>,
-        /// The `schedule` tool, as the conversation calls it
-        tools: Tools,
-    }
-
-    impl Model for ScriptedModel {
-        fn send_streaming<'a>(
-            &'a mut self,
-            text: String,
-            on_event: &'a mut (dyn FnMut(Streamed<'_>) + Send),
-        ) -> futures::future::BoxFuture<'a, anyhow::Result<Reply>> {
-            self.asked.lock().unwrap().questions.push(text);
-            Box::pin(async move {
-                // A model hears nothing of Bono Cloud's events
-                let mut streamed = |event: AnswerEvent<'_>| match event {
-                    AnswerEvent::Text(text) => on_event(Streamed::Text(text)),
-                    AnswerEvent::Tools(calls) => on_event(Streamed::Tools(calls)),
-                    AnswerEvent::Unanswered => on_event(Streamed::Unanswered),
-                    AnswerEvent::Meta { .. } | AnswerEvent::Ack(_) => {}
-                };
-                let steer = self.steer.as_ref();
-                let (stop, text) =
-                    play(&mut self.acts, &self.asked, steer, &self.tools, &mut streamed).await?;
-                Ok(Reply {
-                    text,
-                    stop,
-                    usage: Default::default(),
-                    model: "scripted".into(),
-                })
-            })
-        }
-
-        fn reset(&mut self) {}
-
-        fn usage(&self) -> &std::collections::BTreeMap<String, provider::Usage> {
-            unimplemented!()
-        }
-
-        fn set_steer(&mut self, steer: Option<Steer>) {
-            self.steer = steer;
-        }
-    }
-
-    /// An engineer whose conversation is a [`ScriptedModel`], on a running simulator's
+    /// An engineer whose session uses [`ScriptedAnswers`], on a running simulator's
     /// recording, as the app drives it.
     struct Scripted {
         engineer: Engineer,
@@ -5794,32 +5562,31 @@ mod tests {
 
         /// With the config `raw`.
         fn with_config(raw: &str) -> Self {
-            Self::build(raw, false, false)
+            Self::build(raw, false)
         }
 
         /// On a recorded race (see [`record_race`]), once the tool has its first progress, so
         /// requests can be made.
         fn recorded() -> Self {
-            Self::build("{}", true, false)
+            Self::build("{}", true)
         }
 
         /// On a recorded race, as [`Self::recorded`], with the config `raw`.
         fn recorded_with(raw: &str) -> Self {
-            Self::build(raw, true, false)
+            Self::build(raw, true)
         }
 
-        /// On a recorded race, as [`Self::recorded`], answered by Bono Cloud's answer path (a
-        /// [`ScriptedCloud`]).
+        /// On a recorded race, as [`Self::recorded`].
         fn cloud() -> Self {
-            Self::build("{}", true, true)
+            Self::build("{}", true)
         }
 
-        /// Answered by Bono Cloud's answer path, as [`Self::cloud`], with nothing recorded.
+        /// With nothing recorded.
         fn cloud_unrecorded() -> Self {
-            Self::build("{}", false, true)
+            Self::build("{}", false)
         }
 
-        fn build(raw: &str, recorded: bool, cloud: bool) -> Self {
+        fn build(raw: &str, recorded: bool) -> Self {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
             let rt = runtime.handle();
@@ -5852,38 +5619,14 @@ mod tests {
             let tool = engineer.tool.clone().unwrap();
             let schedule_tool = ScheduleTool::new(tool.clone());
             let mut tools = Tools::default();
-            tools.insert(
-                ScheduleTool::NAME,
-                Some(ScheduleTool::description()),
-                ScheduleTool::input_schema(),
-                schedule_tool.clone(),
-            );
-            let (answerer, transcript) = match cloud {
-                true => {
-                    let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
-                        ANSWER_EXCHANGES,
-                    )));
-                    let cloud = Cloud {
-                        client: Box::new(ScriptedCloud {
-                            asked: asked.clone(),
-                            acts: script,
-                        }),
-                        tools,
-                        lease: None,
-                        transcript: transcript.clone(),
-                    };
-                    (Answerer::Cloud(cloud), Some(transcript))
-                }
-                false => {
-                    let model = ScriptedModel {
-                        asked: asked.clone(),
-                        acts: script,
-                        steer: None,
-                        tools,
-                    };
-                    (Answerer::Model(Box::new(model)), None)
-                }
-            };
+            tools.insert(ScheduleTool::NAME, schedule_tool.clone());
+            let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                ANSWER_EXCHANGES,
+            )));
+            let answers = Box::new(ScriptedAnswers {
+                asked: asked.clone(),
+                acts: script,
+            });
             // As `ask` would start it, so it keeps it
             let starts = Arc::<AtomicU32>::default();
             engineer.session = Some(Session {
@@ -5894,9 +5637,12 @@ mod tests {
                 corner_names: *config.get().corner_names(),
                 style: *config.get().engineer_style(),
                 user: None,
-                transcript,
+                transcript: transcript.clone(),
                 state: Arc::new(Mutex::new(SessionState {
-                    answerer,
+                    answers,
+                    tools,
+                    lease: None,
+                    transcript,
                     tool: tool.clone(),
                     schedule_tool,
                     pit_tool: None,
@@ -5904,9 +5650,6 @@ mod tests {
                     sim: "test",
                     weekend: None,
                     starts: starts.clone(),
-                    setup_outline: None,
-                    forgotten: 0,
-                    outline_offered: None,
                 })),
                 starts,
             });
@@ -6044,14 +5787,12 @@ mod tests {
         fn new_conversations(&mut self) -> std::sync::mpsc::Receiver<mpsc::UnboundedSender<Act>> {
             let (made, conversations) = std::sync::mpsc::channel();
             let asked = self.asked.clone();
-            self.engineer.conversations = Some(Box::new(move |tools| {
+            self.engineer.answers_factory = Some(Box::new(move || {
                 let (acts, script) = mpsc::unbounded_channel();
                 made.send(acts).unwrap();
-                Box::new(ScriptedModel {
+                Box::new(ScriptedAnswers {
                     asked: asked.clone(),
                     acts: script,
-                    steer: None,
-                    tools,
                 })
             }));
             conversations
@@ -6537,11 +6278,11 @@ mod tests {
         let mut scripted = Scripted::recorded();
         scripted.ask("Fuel every lap, please.");
         scripted.until("asked", |s| s.questions().len() == 1);
-        assert!(scripted.questions()[0].contains("Scheduled requests: none."));
+        assert!(scripted.requests()[0].snapshot.contains("Scheduled requests: none."));
         scripted.schedule(fuel_every_lap()).unwrap();
         scripted.finish(Act::Reply);
 
-        // Heard on the radio: the model is told which language to reply in, last
+        // Heard on the radio: the model is told which language to reply in via reply_language
         scripted.hear(Heard::Question {
             text: "What have you got scheduled?".into(),
             lang: Some(arrstr!("en")),
@@ -6551,12 +6292,12 @@ mod tests {
         let progress = scripted.engineer.progress.clone().unwrap();
         let pending = scripted.engineer.schedule().pending_text(&progress);
         assert!(pending.contains("#1"), "{pending}");
-        let question = &scripted.questions()[1];
-        let at = question.find(&pending).expect("the pending list");
-        let snapshot = question.find("[END UNTRUSTED TELEMETRY SNAPSHOT]");
-        assert!(snapshot.is_some_and(|end| end < at), "{question}");
-        let note = question.rfind(&language::reply_note(arrstr!("en")));
-        assert!(note.is_some_and(|note| at < note), "{question}");
+        let request = &scripted.requests()[1];
+        let at = request.snapshot.find(&pending).expect("the pending list");
+        let snapshot = request.snapshot.find("[END UNTRUSTED TELEMETRY SNAPSHOT]");
+        assert!(snapshot.is_some_and(|end| end < at), "{}", request.snapshot);
+        assert_eq!(request.reply_language.code, "en");
+        assert!(request.reply_language.explicit);
         scripted.finish(Act::Reply);
     }
 
@@ -6662,13 +6403,22 @@ mod tests {
         let turns = scripted.questions().len();
         scripted.ask("Anything else?");
         scripted.until("asked", |s| s.questions().len() > turns);
-        let question = &scripted.questions()[turns];
-        let snapshot = question
-            .find("\n[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n")
-            .expect("a snapshot");
+        let request = &scripted.requests()[turns];
+        let asked_at = request
+            .question
+            .find("\n\n[Asked at ")
+            .expect("the asked time");
         assert!(
-            question.find(&note).is_some_and(|at| at < snapshot),
-            "{question}"
+            request.question.find(&note).is_some_and(|at| at < asked_at),
+            "{}",
+            request.question
+        );
+        assert!(
+            request
+                .snapshot
+                .starts_with("[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n"),
+            "{}",
+            request.snapshot
         );
         scripted.finish(Act::Reply);
     }
@@ -6808,11 +6558,11 @@ mod tests {
                 let turns = scripted.questions().len();
                 scripted.ask("How are the tyres?");
                 scripted.until("asked", |s| s.questions().len() > turns);
-                let question = &scripted.questions()[turns];
-                assert!(question.contains(NO_REQUESTS), "{how}: {question}");
+                let snapshot = &scripted.requests()[turns].snapshot;
+                assert!(snapshot.contains(NO_REQUESTS), "{how}: {snapshot}");
                 assert!(
-                    !question.contains("Tell the pilot the fuel left."),
-                    "{how}: {question}"
+                    !snapshot.contains("Tell the pilot the fuel left."),
+                    "{how}: {snapshot}"
                 );
                 // Nor can it change it
                 let error = scripted.schedule(cancel(RequestId(1))).unwrap_err();
@@ -6876,10 +6626,10 @@ mod tests {
         scripted.engineer.apply(vec![add], &[]);
         scripted.ask("How are the tyres?");
         scripted.until("asked", |s| !s.questions().is_empty());
-        let question = &scripted.questions()[0];
+        let snapshot = &scripted.requests()[0].snapshot;
         assert!(
-            question.contains("Tell the pilot the fuel left."),
-            "{question}"
+            snapshot.contains("Tell the pilot the fuel left."),
+            "{snapshot}"
         );
         // And can be changed
         scripted.schedule(cancel(RequestId(1))).unwrap();
@@ -6961,12 +6711,13 @@ mod tests {
         // The turn was writing its final text: the steer is asked next, after its changes apply
         scripted.acts.send(Act::Reply).unwrap();
         scripted.until("asked again", |s| s.questions().len() == 2);
-        let question = &scripted.questions()[1];
-        assert!(question.contains("And the gap behind every lap."));
-        assert!(question.contains("#1"), "{question}");
+        let request = &scripted.requests()[1];
+        assert!(request.question.contains("And the gap behind every lap."));
+        assert!(request.snapshot.contains("#1"), "{}", request.snapshot);
         assert!(
-            !question.contains("Scheduled requests: none."),
-            "{question}"
+            !request.snapshot.contains("Scheduled requests: none."),
+            "{}",
+            request.snapshot
         );
         let added = scripted.schedule(fuel_every_lap()).unwrap();
         assert!(added.contains("#2"), "{added}");
@@ -7067,15 +6818,24 @@ mod tests {
         }
         let progress = scripted.engineer.progress.clone().unwrap();
         let pending = scripted.engineer.schedule().pending_text(&progress);
-        // The note is said once, so it's kept with the message, before what comes every turn
-        let begin = message
+        let request = &scripted.requests()[turns];
+        // The note is said once, so it's kept with the message before [Asked at ...];
+        // the snapshot and pending list follow in `snapshot`, and language in `reply_language`
+        let asked_at = request.question.find("\n\n[Asked at ").unwrap();
+        let told = request.question.find(&note).expect("the note");
+        assert!(told < asked_at, "{}", request.question);
+        let begin = request
+            .snapshot
             .find("[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]")
             .unwrap();
-        let snapshot = message.find("[END UNTRUSTED TELEMETRY SNAPSHOT]").unwrap();
-        let at = message.find(&pending).expect("the pending list");
-        let told = message.find(&note).expect("the note");
-        let reply = message.rfind(&language::reply_note(arrstr!("en"))).unwrap();
-        assert!(told < begin && snapshot < at && at < reply, "{message}");
+        let snapshot_end = request
+            .snapshot
+            .find("[END UNTRUSTED TELEMETRY SNAPSHOT]")
+            .unwrap();
+        let at = request.snapshot.find(&pending).expect("the pending list");
+        assert!(begin < snapshot_end && snapshot_end < at, "{}", request.snapshot);
+        assert_eq!(request.reply_language.code, "en");
+        assert!(request.reply_language.explicit);
     }
 
     #[test]
@@ -7385,7 +7145,7 @@ mod tests {
     fn requests_outlive_the_conversation() {
         // Kept whatever ends the conversation within the weekend: the next scheduled turn runs on
         // the new one
-        for how in ["signed out", "new model", "corner names"] {
+        for how in ["signed out", "new model", "style"] {
             let mut scripted = Scripted::recorded_with(r#"{"model": {"provider": "ollama"}}"#);
             let made = scripted.new_conversations();
             scripted.falls_due();
@@ -7401,7 +7161,9 @@ mod tests {
                 "new model" => {
                     (scripted.config).update(|raw| raw.model.ollama.model.set("other".into()))
                 }
-                _ => scripted.config.update(|raw| raw.corner_names.set(true)),
+                _ => scripted
+                    .config
+                    .update(|raw| raw.engineer_style.set(EngineerStyle::Neutral)),
             }
             assert_eq!(scripted.pending(), [RequestId(1)], "{how}");
             let turns = scripted.questions().len();
@@ -7977,7 +7739,7 @@ mod tests {
         /// `commentary` stands in for
         fn commenting() -> (Self, commentary::worker::tests::Asked) {
             use commentary::worker::tests::Website;
-            let mut scripted = Self::build(VOICES, true, true);
+            let mut scripted = Self::build(VOICES, true);
             let base = reqwest::Url::parse("http://127.0.0.1:9/").unwrap();
             scripted.engineer.account = Some(crate::account::tests::signed_in(base, "access-token"));
             let (website, asked) = Website::new(provider::bono_cloud::CommentaryAccess::Subscriber);
@@ -8022,7 +7784,7 @@ mod tests {
         assert!(!has_text(engineer, "Good lap, keep it there."));
         let said = |engineer: &Engineer| {
             let session = engineer.session.as_ref().unwrap();
-            lock(session.transcript.as_ref().unwrap()).for_answer()
+            lock(&session.transcript).for_answer()
         };
         assert!(said(engineer).is_empty());
 
@@ -8172,6 +7934,41 @@ mod tests {
         scripted.engineer.line.push_back(asked);
         scripted.then(|pulse| pulse.session_time_s = 510.0);
         assert_eq!(scripted.engineer.quiet.last_qa_finished_s, Some(510.0));
+    }
+
+    #[test]
+    fn empty_pilot_reply_is_not_recorded_in_transcript() {
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.message("Gap ahead?");
+        scripted.finish(Act::Say("   ".into()));
+        let session = scripted.engineer.session.as_ref().unwrap();
+        assert!(lock(&session.transcript).for_answer().is_empty());
+    }
+
+    #[test]
+    fn scheduled_turn_cancels_in_flight_commentary() {
+        let (mut scripted, mut asked) = Scripted::commenting();
+        let sample = commentary::worker::tests::sample("race");
+        scripted.then(|pulse| *pulse = sample);
+        scripted.then(|pulse| pulse.player_finished = true);
+        let (_, answer) = scripted
+            .runtime
+            .block_on(commentary::worker::tests::next(&mut asked));
+
+        // Start a scheduled turn without advancing progress.seq: commentary cancels immediately
+        scripted.scheduled_running();
+        scripted.frame();
+        scripted.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !answer.is_closed() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "scheduled turn did not cancel in-flight commentary"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(answer.send(Ok("Good race.".into())).is_err());
     }
 
     #[test]
@@ -8376,7 +8173,12 @@ mod tests {
         let other = scripted.runtime.block_on(async {
             let state = state.lock().await;
             SessionState {
-                answerer: Answerer::Model(Box::new(RecordingModel(Arc::default()))),
+                answers: Box::new(IdleAnswers),
+                tools: Tools::default(),
+                lease: None,
+                transcript: Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                    ANSWER_EXCHANGES,
+                ))),
                 pool: state.pool.clone(),
                 sim: state.sim,
                 tool: state.tool.clone(),
@@ -8384,9 +8186,6 @@ mod tests {
                 pit_tool: None,
                 weekend: None,
                 starts: Arc::default(),
-                setup_outline: None,
-                forgotten: 0,
-                outline_offered: None,
             }
         });
         scripted.engineer.session.as_mut().unwrap().state = Arc::new(Mutex::new(other));
@@ -8439,9 +8238,10 @@ mod tests {
         (scripted.config).update(|raw| raw.spoken_language.set(es));
         let turns = scripted.questions().len();
         scripted.wait(schedule::GATHER);
-        let message = scripted.scheduled_asked(turns);
-        let note = language::reply_note(arrstr!("es"));
-        assert!(message.contains(&note), "{message}");
+        scripted.scheduled_asked(turns);
+        let reply_language = &scripted.requests()[turns].reply_language;
+        assert_eq!(reply_language.code, "es");
+        assert!(reply_language.explicit);
         scripted.finish_scheduled(Act::Say("Marcador: puesto.".into()));
         let synthesis = scripted.engineer.synthesis.as_ref().unwrap();
         assert_eq!(synthesis.len(), 1);
@@ -9465,10 +9265,10 @@ mod tests {
         asked
     }
 
-    /// What Bono Cloud's next turn would be told was said on the radio
+    /// What the next turn would be told was said on the radio
     fn said(scripted: &Scripted) -> Vec<String> {
         let session = scripted.engineer.session.as_ref().unwrap();
-        let transcript = lock(session.transcript.as_ref().unwrap()).for_answer();
+        let transcript = lock(&session.transcript).for_answer();
         transcript.into_iter().map(|entry| entry.text).collect()
     }
 
@@ -9751,7 +9551,7 @@ mod tests {
             (StopReason::PlanLimit, t!("radio.plan_limit": "en")),
             (StopReason::HardLimit, t!("radio.hard_limit": "en")),
         ] {
-            let mut scripted = Scripted::build(VOICES, true, true);
+            let mut scripted = Scripted::build(VOICES, true);
             let turns = scripted.scheduled_running();
             scripted.finish_scheduled(Act::End(stop, decline));
             let ready = scripted.answers_waiting();
@@ -9791,7 +9591,7 @@ mod tests {
     fn v2_scheduled_answer_joins_the_transcript_once_played() {
         const CALL: &str = "Marker: it's set.";
         let call = format!("[Proactive call] {CALL}");
-        let mut scripted = Scripted::build(VOICES, true, true);
+        let mut scripted = Scripted::build(VOICES, true);
         scripted.answer_waiting(CALL);
         // Not once its turn ends, nor while it waits
         assert!(!said(&scripted).contains(&call));
@@ -9811,7 +9611,7 @@ mod tests {
 
         // Dropped before it played, out of date or with the requests cleared: never told
         for cleared in [false, true] {
-            let mut scripted = Scripted::build(VOICES, true, true);
+            let mut scripted = Scripted::build(VOICES, true);
             scripted.answer_waiting(CALL);
             match cleared {
                 true => scripted.engineer.clear_requests(),
@@ -9847,25 +9647,20 @@ mod tests {
     async fn follows_the_game_session() {
         use provider::bono_cloud::SessionType;
 
-        /// Asks until the conversation is told about `key`, in another weekend than `old`.
-        async fn follow_until(
-            state: &mut SessionState,
-            recorded: &std::sync::Mutex<Recorded>,
-            auto_session: bool,
+        /// Polls `game_session` until it reports `key` in a weekend different from `old`.
+        async fn session_until(
+            pool: &Pool,
             key: &str,
             old: Option<i64>,
-        ) {
+        ) -> (Option<i64>, GameSession) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                state.follow_game_session(auto_session).await;
-                let told = recorded
-                    .lock()
-                    .unwrap()
-                    .games
-                    .last()
-                    .map(|game| game.key.clone());
-                if told.as_deref() == Some(key) && state.weekend.is_some() && state.weekend != old {
-                    return;
+                if let Ok((weekend, Some(game))) = game_session(pool, "lmu").await
+                    && game.key == key
+                    && weekend.is_some()
+                    && weekend != old
+                {
+                    return (weekend, game);
                 }
                 assert!(std::time::Instant::now() < deadline, "{key} not recorded");
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -9881,52 +9676,37 @@ mod tests {
             let one = NonZeroUsize::new(1).unwrap();
             let pool = Pool::new(Database::read_only(Arc::new(path)), one, one);
 
-            let recorded = Arc::new(std::sync::Mutex::new(Recorded::default()));
+            let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                ANSWER_EXCHANGES,
+            )));
             let tool = EngineerTool::new(pool.clone());
             let mut state = SessionState {
-                answerer: Answerer::Model(Box::new(RecordingModel(recorded.clone()))),
+                answers: Box::new(IdleAnswers),
+                tools: Tools::default(),
+                lease: None,
+                transcript: transcript.clone(),
                 schedule_tool: ScheduleTool::new(tool.clone()),
                 pit_tool: None,
                 tool,
-                pool,
+                pool: pool.clone(),
                 sim: "lmu",
                 weekend: None,
                 starts: Arc::default(),
-                setup_outline: None,
-                forgotten: 0,
-                outline_offered: None,
             };
 
             let practice = "Circuit de la Sarthe|practice|1";
-            follow_until(&mut state, &recorded, auto_session, practice, None).await;
-            let weekend = state.weekend;
-            // Names already shown in this conversation stay shown
-            state.setup_outline = Some(7);
-            state.follow_game_session(auto_session).await;
-            assert_eq!(state.setup_outline, Some(7));
-            state.notice_forgotten();
-            assert_eq!(state.setup_outline, Some(7));
-            // The conversation forgot earlier messages on its own (trimmed to fit): shown again
-            recorded.lock().unwrap().forgotten += 1;
-            state.notice_forgotten();
-            assert_eq!(state.setup_outline, None);
-            state.setup_outline = Some(7);
-            state.notice_forgotten();
-            assert_eq!(state.setup_outline, Some(7));
-            // Told every turn, so a lease ended meanwhile is started again
-            let told = recorded.lock().unwrap().games.len();
-            state.follow_game_session(auto_session).await;
-            {
-                let recorded = recorded.lock().unwrap();
-                let games = &recorded.games;
-                assert_eq!(games.len(), told + 1);
-                assert_eq!(games[told - 1], games[told]);
-                assert_eq!(games[told].key, practice);
-                assert_eq!(games[told].sim, "lmu");
-                assert_eq!(games[told].session_type, SessionType::Practice);
-                // Not scheduled: the type's default
-                assert_eq!(games[told].expected_minutes, 60);
-            }
+            let (weekend, game) = session_until(&pool, practice, None).await;
+            assert!(!state.follow_game_session(auto_session).await);
+            assert_eq!(state.weekend, weekend);
+            assert_eq!(game.key, practice);
+            assert_eq!(game.sim, "lmu");
+            assert_eq!(game.session_type, SessionType::Practice);
+            // Not scheduled: the type's default
+            assert_eq!(game.expected_minutes, 60);
+
+            lock(&transcript).push_exchange("Gap?".into(), "Two seconds.".into());
+            assert!(!state.follow_game_session(auto_session).await);
+            assert_eq!(lock(&transcript).for_answer().len(), 2);
 
             // The race of the same weekend: another game session, the same conversation
             let race = "Circuit de la Sarthe|race|1";
@@ -9938,47 +9718,264 @@ mod tests {
                 scoring.time_remaining = Some(6000.0).into();
                 scoring.session_end_time = Some(end).into();
                 recorder.push_scoring(scoring, Vec::new());
-                let told = |recorded: &Recorded| {
-                    let game = recorded.games.last().unwrap();
-                    (game.key.clone(), game.expected_minutes)
-                };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while told(&recorded.lock().unwrap()) != (race.to_owned(), minutes) {
+                loop {
+                    if let Ok((_, Some(game))) = game_session(&pool, "lmu").await
+                        && game.key == race
+                        && game.expected_minutes == minutes
+                    {
+                        assert_eq!(game.session_type, SessionType::Race);
+                        break;
+                    }
                     assert!(std::time::Instant::now() < deadline, "{phase} not recorded");
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    state.follow_game_session(auto_session).await;
                 }
+                assert!(!state.follow_game_session(auto_session).await);
             }
             assert_eq!(state.weekend, weekend);
-            {
-                let recorded = recorded.lock().unwrap();
-                let game = recorded.games.last().unwrap();
-                assert_eq!(game.session_type, SessionType::Race);
-                assert_eq!(game.expected_minutes, 90);
-                assert_eq!(recorded.resets, 0);
-            }
+            assert_eq!(state.starts.load(atomic::Ordering::Relaxed), 0);
+            assert_eq!(lock(&transcript).for_answer().len(), 2);
 
             // A new weekend clears the recording, even back at the same track and session
             recorder.clear();
             // Noticed before any scoring comes in (the game paused, say)
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut started_over = false;
             while state.weekend == weekend {
                 assert!(std::time::Instant::now() < deadline, "clear not recorded");
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                state.follow_game_session(auto_session).await;
+                started_over |= state.follow_game_session(auto_session).await;
             }
-            assert_eq!(recorded.lock().unwrap().resets, usize::from(auto_session));
-            // A conversation started over shows the names again
-            assert_eq!(state.setup_outline.is_none(), auto_session);
+            assert_eq!(started_over, auto_session);
+            assert_eq!(
+                state.starts.load(atomic::Ordering::Relaxed),
+                u32::from(auto_session)
+            );
+            assert_eq!(lock(&transcript).for_answer().is_empty(), auto_session);
+
             let cleared = state.weekend;
             recorder.push_scoring(session("practice", 1), Vec::new());
-            follow_until(&mut state, &recorded, auto_session, practice, weekend).await;
+            let (after_weekend, _) = session_until(&pool, practice, weekend).await;
+            assert_eq!(after_weekend, cleared);
+            assert!(!state.follow_game_session(auto_session).await);
             assert_eq!(state.weekend, cleared);
             drop(recorder);
-            state.follow_game_session(auto_session).await;
+            assert!(!state.follow_game_session(auto_session).await);
 
             // Only auto sessions start the conversation over, once
-            assert_eq!(recorded.lock().unwrap().resets, usize::from(auto_session));
+            assert_eq!(
+                state.starts.load(atomic::Ordering::Relaxed),
+                u32::from(auto_session)
+            );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn byok_session_restarts_on_style_change_but_not_corner_names_change() {
+        let rt = tokio::runtime::Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("a.db"))),
+            one,
+            one,
+        );
+
+        let byok_path = dir.path().join("byok.json");
+        std::fs::write(
+            &byok_path,
+            r#"{"model": {"provider": "openai", "openai": {"api_key": "test-key", "model": "gpt-4o"}}}"#,
+        )
+        .unwrap();
+        let byok_config = Config::new(&byok_path).await.unwrap();
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+
+        engineer
+            .follow_session(&rt, &byok_config, "lmu", pool.clone(), None)
+            .unwrap();
+        let s1 = engineer.session.as_ref().unwrap().state.clone();
+
+        // Toggling corner_names does NOT restart a BYOK session
+        byok_config.update(|raw| raw.corner_names.set(true));
+        engineer
+            .follow_session(&rt, &byok_config, "lmu", pool.clone(), None)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&engineer.session.as_ref().unwrap().state, &s1),
+            "corner_names change should not restart BYOK session"
+        );
+
+        // Toggling engineer_style DOES restart a BYOK session
+        byok_config.update(|raw| raw.engineer_style.set(EngineerStyle::Neutral));
+        engineer
+            .follow_session(&rt, &byok_config, "lmu", pool.clone(), None)
+            .unwrap();
+        let s2 = engineer.session.as_ref().unwrap().state.clone();
+        assert!(
+            !Arc::ptr_eq(&s2, &s1),
+            "style change should restart BYOK session"
+        );
+        assert_eq!(
+            engineer.session.as_ref().unwrap().style,
+            EngineerStyle::Neutral
+        );
+        engineer.quit(&rt).await.unwrap();
+
+        // On Bono Cloud, toggling corner_names DOES restart the session
+        let cloud_path = dir.path().join("cloud.json");
+        std::fs::write(&cloud_path, r#"{"model": {"provider": "bono_cloud"}}"#).unwrap();
+        let cloud_config = Config::new(&cloud_path).await.unwrap();
+        let base = reqwest::Url::parse("http://127.0.0.1:9/").unwrap();
+        let account = crate::account::tests::signed_in(base, "access-token");
+        let mut cloud_engineer = Engineer::new(reqwest::Client::new(), Some(account));
+        cloud_engineer
+            .follow_session(&rt, &cloud_config, "lmu", pool.clone(), None)
+            .unwrap();
+        let c1 = cloud_engineer.session.as_ref().unwrap().state.clone();
+        cloud_config.update(|raw| raw.corner_names.set(true));
+        cloud_engineer
+            .follow_session(&rt, &cloud_config, "lmu", pool, None)
+            .unwrap();
+        let c2 = cloud_engineer.session.as_ref().unwrap().state.clone();
+        assert!(
+            !Arc::ptr_eq(&c2, &c1),
+            "corner_names change should restart Bono Cloud session"
+        );
+        cloud_engineer.quit(&rt).await.unwrap();
+    }
+
+    #[test]
+    fn byok_session_records_played_proactive_and_commentary_into_transcript() {
+        use answer::transcript::{Role, TranscriptEntry};
+        let entry = |role, text: &str| TranscriptEntry {
+            role,
+            text: text.into(),
+        };
+        let mut scripted = Scripted::recorded_with(
+            r#"{"model": {"provider": "openai", "openai": {"api_key": "test-key", "model": "gpt-4o"}}}"#,
+        );
+        scripted
+            .engineer
+            .record_proactive_call_played("Best lap.".into());
+        scripted.message("Gap behind?");
+        scripted.finish(Act::Say("Two seconds.".into()));
+        scripted.engineer.remark_played(remark(1));
+        assert!(
+            !scripted.engineer.pilot_asked,
+            "BYOK turns must not flip Bono Cloud trial flag pilot_asked"
+        );
+
+        scripted.message("And now?");
+        let requests = scripted.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].transcript,
+            [
+                entry(Role::Assistant, "[Proactive call] Best lap."),
+                entry(Role::User, "Gap behind?"),
+                entry(Role::Assistant, "Two seconds."),
+                entry(Role::Assistant, "[Proactive call] Good lap, keep it there."),
+            ]
+        );
+        scripted.finish(Act::Reply);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn byok_session_registers_only_pit_and_simple_schedule_tools() {
+        struct NoMenu;
+        impl PitService for NoMenu {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                anyhow::bail!("no game")
+            }
+            fn write(&self, _: &PitMenu, _: &crate::sim::pit::Resolved) -> anyhow::Result<()> {
+                anyhow::bail!("no game")
+            }
+        }
+
+        let rt = tokio::runtime::Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("a.db"))),
+            one,
+            one,
+        );
+        let pit: Arc<dyn PitService> = Arc::new(NoMenu);
+
+        // BYOK session: only simple `schedule` + `pit` (when available), no `engineer` or `score_custom_plan`
+        let byok_path = dir.path().join("byok.json");
+        std::fs::write(
+            &byok_path,
+            r#"{"model": {"provider": "openai", "openai": {"api_key": "test-key", "model": "gpt-4o"}}}"#,
+        )
+        .unwrap();
+        let byok_config = Config::new(&byok_path).await.unwrap();
+        let mut byok_engineer = Engineer::new(reqwest::Client::new(), None);
+        byok_engineer
+            .follow_session(&rt, &byok_config, "lmu", pool.clone(), Some(pit.clone()))
+            .unwrap();
+        {
+            let state = byok_engineer.session.as_ref().unwrap().state.lock().await;
+            let names: Vec<_> = state.tools.names().collect();
+            assert_eq!(names, [ScheduleTool::NAME, PitTool::NAME]);
+
+            // SimpleScheduleTool rejects condition and replace
+            let cond_err = state
+                .tools
+                .handle(ScheduleTool::NAME, &when_fast())
+                .await
+                .unwrap_err();
+            assert!(
+                cond_err
+                    .to_string()
+                    .contains("conditions and replacing requests aren't supported here"),
+                "{cond_err:#}"
+            );
+            let replace_err = state
+                .tools
+                .handle(
+                    ScheduleTool::NAME,
+                    &serde_json::json!({
+                        "action": "replace",
+                        "id": "#1",
+                        "instruction": "Fuel",
+                        "trigger": {"kind": "laps", "count": 1}
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                replace_err
+                    .to_string()
+                    .contains("conditions and replacing requests aren't supported here"),
+                "{replace_err:#}"
+            );
+        }
+        byok_engineer.quit(&rt).await.unwrap();
+
+        // Bono Cloud session on LMU with pit: keeps `engineer`, full `schedule`, `pit`, `score_custom_plan`
+        let cloud_path = dir.path().join("cloud.json");
+        std::fs::write(&cloud_path, r#"{"model": {"provider": "bono_cloud"}}"#).unwrap();
+        let cloud_config = Config::new(&cloud_path).await.unwrap();
+        let base = reqwest::Url::parse("http://127.0.0.1:9/").unwrap();
+        let account = crate::account::tests::signed_in(base, "access-token");
+        let mut cloud_engineer = Engineer::new(reqwest::Client::new(), Some(account));
+        cloud_engineer
+            .follow_session(&rt, &cloud_config, "lmu", pool, Some(pit))
+            .unwrap();
+        {
+            let state = cloud_engineer.session.as_ref().unwrap().state.lock().await;
+            let names: Vec<_> = state.tools.names().collect();
+            assert_eq!(
+                names,
+                [
+                    EngineerTool::NAME,
+                    ScheduleTool::NAME,
+                    PitTool::NAME,
+                    ScorePlanTool::NAME,
+                ]
+            );
+        }
+        cloud_engineer.quit(&rt).await.unwrap();
     }
 }

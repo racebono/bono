@@ -20,7 +20,7 @@ use crate::{
 };
 use anyhow::{Context, bail};
 use bono_i18n::t;
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -143,10 +143,38 @@ pub struct AnswerReply {
     pub stop: StopReason,
     /// The engineer that answered last, if the website said
     pub route: Option<Route>,
+    /// The provider's model name when answered directly by BYOK (`None` for Bono Cloud, which
+    /// labels answers by route)
+    pub model: Option<String>,
     /// The pilot's questions Hard took from the steer, in order, answered with the turn's
     pub steered: Vec<String>,
     /// The tokens of every response that ended, as their `done` said
     pub usage: Usage,
+}
+
+/// What runs a conversation's turns: Bono Cloud's [`AnswerClient`], a BYOK Easy adapter, or a
+/// test stand-in.
+pub trait Answers: Send {
+    /// Runs `request` to its end, calling `tools` and handing streaming events to `on_event`.
+    fn answer<'a>(
+        &'a mut self,
+        request: AnswerRequest,
+        tools: &'a Tools,
+        steer: Option<Steer>,
+        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
+    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>>;
+}
+
+impl Answers for AnswerClient {
+    fn answer<'a>(
+        &'a mut self,
+        request: AnswerRequest,
+        tools: &'a Tools,
+        steer: Option<Steer>,
+        on_event: &'a mut (dyn FnMut(AnswerEvent<'_>) + Send),
+    ) -> BoxFuture<'a, anyhow::Result<AnswerReply>> {
+        Box::pin(self.send_streaming(request, tools, steer, on_event))
+    }
 }
 
 /// Bono Cloud's answer path, for one engineer session.
@@ -382,7 +410,7 @@ impl AnswerClient {
 
 /// Whether a `schedule` call needs more than Easy has: a `condition` trigger, or a `replace`,
 /// which restates a request that may be on a condition.
-fn easy_cant_schedule(input: &serde_json::Value) -> bool {
+pub(crate) fn easy_cant_schedule(input: &serde_json::Value) -> bool {
     input["action"] == "replace"
         || ["trigger", "until", "stale_after"]
             .iter()
@@ -524,6 +552,7 @@ impl Turn {
             text: self.text,
             stop,
             route: self.route,
+            model: None,
             steered: self.steered,
             usage: self.usage,
         }
@@ -794,7 +823,7 @@ mod tests {
             (ScheduleTool::NAME, schedule),
             (PitTool::NAME, pit),
         ] {
-            tools.insert(name, None, json!({"type": "object"}), handler.clone());
+            tools.insert(name, handler.clone());
         }
         tools
     }
@@ -841,12 +870,7 @@ mod tests {
     async fn score_custom_plan_runs_only_on_hard_when_offered() {
         let scorer = Recorder::default();
         let mut tools = Tools::default();
-        tools.insert(
-            "score_custom_plan",
-            None,
-            json!({"type": "object"}),
-            scorer.clone(),
-        );
+        tools.insert("score_custom_plan", scorer.clone());
         let call = ToolCall {
             id: "call_1".into(),
             name: "score_custom_plan".into(),
@@ -1481,7 +1505,7 @@ mod tests {
                 lease: lease.clone(),
                 hangs: false,
             };
-            tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+            tools.insert(EngineerTool::NAME, change);
 
             let reply = client
                 .send_streaming(request(), &tools, None, &mut |event| {
@@ -1524,7 +1548,7 @@ mod tests {
                 lease,
                 hangs: dropped,
             };
-            tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+            tools.insert(EngineerTool::NAME, change);
 
             let turn = run(&client, &tools, None);
             match tokio::time::timeout(Duration::from_millis(500), turn).await {
@@ -1551,7 +1575,7 @@ mod tests {
             lease,
             hangs: false,
         };
-        tools.insert(EngineerTool::NAME, None, json!({"type": "object"}), change);
+        tools.insert(EngineerTool::NAME, change);
 
         let (reply, _) = run(&client, &tools, None).await;
         assert_eq!(reply.unwrap().text, "Fronts are fine.");
