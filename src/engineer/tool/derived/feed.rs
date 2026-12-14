@@ -1653,9 +1653,12 @@ fn race_root_for_class(
         };
         let is_us = is_our_class && vehicle == now.us;
         let other_in_pit = !is_our_class && car.b("in_pit_lane");
-        let pace = car_own_pace(car).or(class_pace);
+        // Share `class_pace` across the class and project remaining time from distance (`1 - frac`)
+        // rather than `lap_elapsed_s` so spins and per-car stint-pace differences cannot invert
+        // on-track car ordering at the root.
+        let pace = class_pace;
         let frac = into_lap(car, now.track_length_m, pace);
-        let to_line_s = pace.map_or(0.0, |pace| to_line(car, frac, pace));
+        let to_line_s = pace.map_or(0.0, |pace| (1.0 - frac) * pace);
         // At the line, telemetry and the standings can be on different laps: it's on the later,
         // as `race_need` reckons it
         let counted = car.i("laps_completed").unwrap_or(0).max(0);
@@ -1801,16 +1804,6 @@ fn into_lap(car: &Row, length: Option<f64>, pace: Option<f64>) -> f64 {
         frac.clamp(0.0, 1.0)
     } else {
         0.0
-    }
-}
-
-/// Seconds until `car`, `frac` into its lap, crosses the line at `pace`: the rest of its lap time
-/// when its time into the lap agrees with its distance (an ordinary lap; cars don't go round at an
-/// even speed), else the distance left at that pace (a stop, a safety car)
-fn to_line(car: &Row, frac: f64, pace: f64) -> f64 {
-    match car.f("lap_elapsed_s") {
-        Some(elapsed) if ((elapsed / pace) - frac).abs() < 0.1 => (pace - elapsed).max(0.0),
-        _ => (1.0 - frac) * pace,
     }
 }
 
@@ -3759,5 +3752,55 @@ mod tests {
             .find(|o| o.class == "HYP")
             .expect("HYP class");
         assert_eq!(hyp.root.length, RaceLength::Laps { total: 30 });
+    }
+
+    #[test]
+    fn race_root_preserves_track_order_after_spin_and_pace_mismatch() {
+        // Case 1: Spin-inflated `lap_elapsed_s` within 0.1 of `frac` must not teleport us ahead
+        // of a car physically ahead on track (`d = 540 m` vs our `494 m`, `track_length_m = 1000`).
+        let conn = tables();
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 18, laps_completed = 17, lap_distance_m = 494, \
+                 lap_elapsed_s = 54.5, last_lap_s = 96.5 WHERE vehicle_id = 1;
+             UPDATE cars_now SET lap = 18, laps_completed = 17, lap_distance_m = 540, \
+                 lap_elapsed_s = 47.7, last_lap_s = 96.5 WHERE vehicle_id = 2;",
+        )
+        .unwrap();
+        let spin_race = race_root(&conn, &read_now(&conn), weather_now(), None, 7.5)
+            .unwrap()
+            .unwrap();
+        let us = spin_race.cars.iter().find(|c| c.is_us).unwrap();
+        let ahead = spin_race.cars.iter().find(|c| c.vehicle_id == 2).unwrap();
+        assert_eq!(us.laps, ahead.laps);
+        assert!(
+            ahead.race_time_s < us.race_time_s,
+            "physically ahead car ({:.3} s) must stay ahead of spun player ({:.3} s)",
+            ahead.race_time_s,
+            us.race_time_s
+        );
+
+        // Case 2: A trailing car with a faster `stints.avg_lap_s` must not project ahead of us
+        // across a small on-track gap (`d = 485 m` vs our `500 m`, avg 95 s vs our 100 s).
+        conn.execute_batch(
+            "UPDATE cars_now SET lap_distance_m = 500, lap_elapsed_s = 50.0, last_lap_s = 100.0 \
+                 WHERE vehicle_id = 1;
+             UPDATE cars_now SET lap_distance_m = 485, lap_elapsed_s = 46.1, last_lap_s = 95.0 \
+                 WHERE vehicle_id = 2;
+             UPDATE stints SET avg_lap_s = 100.0 WHERE stint_id = 1;
+             UPDATE stints SET avg_lap_s = 95.0 WHERE stint_id = 2;",
+        )
+        .unwrap();
+        let pace_race = race_root(&conn, &read_now(&conn), weather_now(), None, 7.5)
+            .unwrap()
+            .unwrap();
+        let us = pace_race.cars.iter().find(|c| c.is_us).unwrap();
+        let behind = pace_race.cars.iter().find(|c| c.vehicle_id == 2).unwrap();
+        assert_eq!(us.laps, behind.laps);
+        assert!(
+            us.race_time_s < behind.race_time_s,
+            "trailing faster-stint car ({:.3} s) must stay behind player ({:.3} s)",
+            behind.race_time_s,
+            us.race_time_s
+        );
     }
 }
