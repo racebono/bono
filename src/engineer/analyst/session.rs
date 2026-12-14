@@ -1002,6 +1002,7 @@ mod tests {
             held_for,
             hinges_on: vec![],
             follows: Some(stop.clone()),
+            outlap_traffic: None,
         };
         StrategySnapshot {
             at_s,

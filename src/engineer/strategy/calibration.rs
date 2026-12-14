@@ -62,9 +62,27 @@ const MIN_FILL_SD_L: f64 = 1.0;
 const MIN_FILL_TIME_S: f64 = 1.0;
 /// A stop's pace reference: the car's clean laps within this many laps of it
 const LANE_LOSS_REFERENCE_LAPS: i64 = 5;
+/// Shortest plausible pit-lane loss (s): anything below this is a misread stop or damaged ref
+const MIN_LANE_LOSS_S: f64 = 10.0;
 /// A stop losing more than the prior plus this many of its spreads is taken as a bad reading
 /// (a caution, a spin on the out lap), not as the pit lane's cost
 const LANE_LOSS_MOST_SDS: f64 = 4.0;
+/// Single same-class stop observation spread (s) for pit-lane loss: moderate so one unflagged
+/// rival out-lap spin cannot overpower the prior
+const LANE_LOSS_OBS_SD_S: f64 = 7.0;
+/// Cross-class pit-lane loss spread (s): pooling other classes' stops into one summary observation
+/// with variance `σ_cross² + σ_obs² / n_other` keeps uncertainty bounded even with many GT3 stops
+const LANE_LOSS_CROSS_CLASS_SD_S: f64 = 6.0;
+/// Floor (s) on the robust spread for lane-loss outlier rejection (`n >= 3`), wide enough to keep
+/// fuel-only vs cold-tyre 4-tyre out-lap bimodality (~7–8 s) intact
+const LANE_LOSS_OUTLIER_FLOOR_S: f64 = 8.0;
+const LANE_LOSS_OUTLIER_SDS: f64 = 3.0;
+/// Dry-slick aquaplaning cliff zone (%) in `shipped_priors.json` (5–12.5% cliff, padded to 4–15%)
+const WETNESS_CLIFF_MIN_PCT: f64 = 4.0;
+const WETNESS_CLIFF_MAX_PCT: f64 = 15.0;
+/// Wetness tolerance (%) for `Batch::lane_loss` inside/near the dry-slick cliff vs flat stretches
+const LANE_LOSS_WETNESS_CLIFF_TOL_PCT: f64 = 2.0;
+const LANE_LOSS_WETNESS_FLAT_TOL_PCT: f64 = 5.0;
 /// A stop this close to the rules' minimum time is taken as held to it: the minimum, not the
 /// fill, set its length
 const MIN_STOP_TOLERANCE_S: f64 = 1.0;
@@ -110,8 +128,16 @@ pub struct LapRow {
     /// A tyre flat or a wheel detached at any time on the lap (`telemetry_wheel`). Ours only
     pub flat: bool,
     /// Within [`TRAFFIC_CLOSE_S`] of the car ahead on track, of any class, for half the lap or
-    /// more (`telemetry.gap_to_car_ahead`). Ours only
+    /// more (`lap_stats.close_ahead_share`, strictly over `in_pit_lane == 0` samples), for all cars
     pub held_up: bool,
+    /// Non-pit-lane share of the lap within [`TRAFFIC_CLOSE_S`] of any car ahead (0–1)
+    pub close_ahead_share: Option<f64>,
+    /// Closely followed a same-class car on this lap (`lap_stats.same_class_close`)
+    pub same_class_close: bool,
+    /// Slower-class cars overtaken on track during this lap (`lap_stats.slower_cars_lapped`)
+    pub slower_passed: u32,
+    /// Faster-class cars that lapped this car during this lap (`lap_stats.faster_cars_passed_by`)
+    pub faster_passed_by: u32,
     /// `lap_stats.front_compound` and `rear_compound`. v1 fits matched sets, so the front stands
     /// for both
     pub front_compound: Option<Compound>,
@@ -290,9 +316,10 @@ pub struct PitCosts {
     /// Pit-lane time beyond what the lap would have taken, less the time stationary, cold-tyre
     /// out lap included
     pub lane_loss_s: f64,
-    /// Its spread: the shipped prior's, narrowed by this track's stops as `lane_loss_s` weighs
-    /// them
+    /// Its spread: the shipped prior's, narrowed by this track's stops via two-tier shrinkage
     pub lane_loss_sd_s: f64,
+    /// Same-class stops on this track that entered the pit-lane loss posterior
+    pub lane_loss_same_class_stops: u32,
     pub refuel_rate_l_per_s: f64,
     /// One stop's spread of it
     pub refuel_rate_sd_l_per_s: f64,
@@ -387,11 +414,38 @@ impl LapPool {
         };
         // A stop losing more than this is taken as a bad reading, not a slow pit lane
         let most_lane_loss = p.lane_loss_s + LANE_LOSS_MOST_SDS * p.lane_loss_sd_s;
-        let lane: Vec<f64> = stops()
-            .filter(|(_, stop)| stop.track == track)
-            .filter_map(|(batch, stop)| batch.lane_loss(stop))
-            .filter(|loss| *loss <= most_lane_loss)
-            .collect();
+        let (mut same_lane, mut other_lane) = (Vec::new(), Vec::new());
+        for (batch, stop) in stops().filter(|(_, stop)| stop.track == track) {
+            let Some(loss) = batch
+                .lane_loss(stop)
+                .filter(|loss| *loss <= most_lane_loss)
+            else {
+                continue;
+            };
+            if stop.class == class {
+                same_lane.push(loss);
+            } else {
+                other_lane.push(loss);
+            }
+        }
+        let same_lane = filter_lane_loss_outliers(same_lane);
+        let other_lane = filter_lane_loss_outliers(other_lane);
+        let prior_prec = p.lane_loss_sd_s.powi(-2);
+        let obs_var = LANE_LOSS_OBS_SD_S.powi(2);
+        let obs_prec = obs_var.recip();
+        let mut lane_prec = prior_prec + (same_lane.len() as f64) * obs_prec;
+        let mut lane_weighted =
+            prior_prec * p.lane_loss_s + obs_prec * same_lane.iter().sum::<f64>();
+        if !other_lane.is_empty() {
+            let n_other = other_lane.len() as f64;
+            let other_mean = other_lane.iter().sum::<f64>() / n_other;
+            let other_var = LANE_LOSS_CROSS_CLASS_SD_S.powi(2) + obs_var / n_other;
+            let other_prec = other_var.recip();
+            lane_prec += other_prec;
+            lane_weighted += other_prec * other_mean;
+        }
+        let lane_loss_s = lane_weighted / lane_prec;
+        let lane_loss_sd_s = lane_prec.sqrt().recip();
 
         // Stops of this class that say how long the car stood and whether it changed tyres. A
         // repair's time can't be told apart from the rest, and a stop held to the rules' minimum
@@ -445,10 +499,9 @@ impl LapPool {
             .collect();
 
         PitCosts {
-            // One stop's spread is taken as the prior's, so it takes a few stops to move it far
-            lane_loss_s: shrink(p.lane_loss_s, p.lane_loss_sd_s, &lane, p.lane_loss_sd_s),
-            // The normal posterior's: the prior and each stop at the prior's spread
-            lane_loss_sd_s: p.lane_loss_sd_s / ((1 + lane.len()) as f64).sqrt(),
+            lane_loss_s,
+            lane_loss_sd_s,
+            lane_loss_same_class_stops: same_lane.len() as u32,
             refuel_rate_l_per_s: refuel_rate,
             refuel_rate_sd_l_per_s: p.refuel_rate_sd_l_per_s,
             energy_rate_pct_per_s: energy_rate,
@@ -475,9 +528,11 @@ impl LapPool {
             .weekend
             .laps
             .values()
-            .filter(|row| row.session == *session && row.is_player)
+            .filter(|row| row.session == *session && row.is_player && row.class == class)
             .collect();
-        let us = cars.iter().find(|car| car.is_player);
+        let us = cars
+            .iter()
+            .find(|car| car.is_player && car.class == class);
         let our_model = us
             .and_then(|car| car.car_model.clone())
             .or_else(|| ours.last().map(|row| row.car_model.clone()));
@@ -549,11 +604,15 @@ impl Batch {
     /// car's clean laps around the stop, less the time it stood still. The slow out lap on cold
     /// tyres counts as part of the stop's cost.
     ///
-    /// Read only from an ordinary stop: one or both laps in the garage or with contact, or a stop
-    /// on the lap before or after, would add time that isn't the pit lane's. A pit lap never
-    /// counts as green (`lap_stats`), so a caution is told from the laps either side: the lap
-    /// before the in lap and the one after the out lap must both be clean and green
+    /// Read only from an ordinary stop: repaired bodywork, contact, heavy damage, garage visits,
+    /// traffic hold-ups, excursions, flats, wet/dry tyre-kind switches, wetness shifts across the
+    /// dry-slick aquaplaning cliff, or back-to-back stops are rejected. A pit lap never counts as
+    /// green (`lap_stats`), so a caution is told from the laps either side: the lap before the in
+    /// lap and the one after the out lap must both be clean and green
     fn lane_loss(&self, stop: &PitStopRecord) -> Option<f64> {
+        if stop.repaired == Some(true) {
+            return None;
+        }
         let stationary = stationary(stop)?;
         let row = |lap| self.laps.get(&(stop.session.clone(), stop.vehicle_id, lap));
         let stop_on = |lap| {
@@ -563,9 +622,55 @@ impl Batch {
         if stop_on(stop.lap - 1) || stop_on(stop.lap + 1) {
             return None;
         }
-        let ordinary = |lap| row(lap).filter(|r| r.complete && !r.in_garage && !r.contact);
-        let (in_lap, out_lap) = (ordinary(stop.lap)?.time_s?, ordinary(stop.lap + 1)?.time_s?);
+        let ordinary = |lap| {
+            row(lap).filter(|r| {
+                r.complete
+                    && !r.in_garage
+                    && !r.contact
+                    && r.heavy_damage != Some(true)
+                    && !r.held_up
+                    && !r.off_track
+                    && !r.flat
+                    && r.time_s.is_some_and(|t| t.is_finite() && t > 0.0)
+            })
+        };
+        let (in_row, out_row) = (ordinary(stop.lap)?, ordinary(stop.lap + 1)?);
+        let (in_lap, out_lap) = (in_row.time_s?, out_row.time_s?);
         if !row(stop.lap - 1).is_some_and(clean_pace) || !row(stop.lap + 2).is_some_and(clean_pace)
+        {
+            return None;
+        }
+        // Require the same wet/dry tyre kind across in-lap, out-lap, and reference laps.
+        // `compound_before` uses the lap before the in-lap because LMU updates standings once
+        // tyres go on in a pit box before start/finish.
+        let in_wet = stop
+            .compound_before
+            .as_ref()
+            .or(in_row.front_compound.as_ref())
+            .map(|c| c.wet);
+        let out_wet = stop
+            .compound_after
+            .as_ref()
+            .or(out_row.front_compound.as_ref())
+            .map(|c| c.wet);
+        if let (Some(a), Some(b)) = (in_wet, out_wet)
+            && a != b
+        {
+            return None;
+        }
+        if let (Some(a), Some(b)) = (
+            in_row.front_compound.as_ref(),
+            out_row.front_compound.as_ref(),
+        ) && a.wet != b.wet
+        {
+            return None;
+        }
+        let stop_wet = out_wet.or(in_wet);
+        let wet_tyre = stop_wet.unwrap_or(false);
+        let w_in = in_row.wetness_avg_pct.filter(|w| w.is_finite());
+        let w_out = out_row.wetness_avg_pct.filter(|w| w.is_finite());
+        if let (Some(wi), Some(wo)) = (w_in, w_out)
+            && !wetness_compatible(wi, wo, wet_tyre)
         {
             return None;
         }
@@ -576,12 +681,63 @@ impl Batch {
                     && row.lap != stop.lap + 1
                     && (row.lap - stop.lap).abs() <= LANE_LOSS_REFERENCE_LAPS
                     && clean_pace(row)
+                    && no_incident(row)
+                    && !row.held_up
+                    && row.heavy_damage != Some(true)
+                    && stop_wet.zip(row.front_compound.as_ref().map(|c| c.wet))
+                        .is_none_or(|(a, b)| a == b)
+                    && row
+                        .wetness_avg_pct
+                        .filter(|w| w.is_finite())
+                        .is_none_or(|wr| {
+                            w_in.is_none_or(|wi| wetness_compatible(wi, wr, wet_tyre))
+                                && w_out.is_none_or(|wo| wetness_compatible(wo, wr, wet_tyre))
+                        })
             })
             .filter_map(|row| row.time_s)
             .collect();
         let reference = median(&mut clean)?;
-        Some(in_lap + out_lap - 2.0 * reference - stationary).filter(|loss| *loss > 0.0)
+        Some(in_lap + out_lap - 2.0 * reference - stationary)
+            .filter(|loss| loss.is_finite() && *loss >= MIN_LANE_LOSS_S)
     }
+}
+
+/// Whether two wetness readings (%) are close enough for a pit-lane loss comparison. On dry
+/// slicks, wetness inside or straddling the 4–15% aquaplaning cliff uses a tight 2% band; flat
+/// dry/wet stretches and wet tyres use 5%.
+fn wetness_compatible(a: f64, b: f64, wet_tyre: bool) -> bool {
+    let diff = (a - b).abs();
+    if wet_tyre {
+        return diff <= LANE_LOSS_WETNESS_FLAT_TOL_PCT;
+    }
+    let in_cliff = |w: f64| (WETNESS_CLIFF_MIN_PCT..=WETNESS_CLIFF_MAX_PCT).contains(&w);
+    let straddles =
+        a.min(b) < WETNESS_CLIFF_MIN_PCT && a.max(b) > WETNESS_CLIFF_MAX_PCT;
+    if in_cliff(a) || in_cliff(b) || straddles {
+        diff <= LANE_LOSS_WETNESS_CLIFF_TOL_PCT
+    } else {
+        diff <= LANE_LOSS_WETNESS_FLAT_TOL_PCT
+    }
+}
+
+/// Rejects extreme lane-loss outliers when `n >= 3` using a wide MAD floor so cold-tyre vs
+/// fuel-only out-lap bimodality (~7–8 s) is never truncated.
+fn filter_lane_loss_outliers(values: Vec<f64>) -> Vec<f64> {
+    if values.len() < 3 {
+        return values;
+    }
+    let mut sorted = values.clone();
+    let Some(med) = median(&mut sorted) else {
+        return values;
+    };
+    let mut devs: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
+    let mad = median(&mut devs).unwrap_or(0.0);
+    let scale = (MAD_TO_SD * mad).max(LANE_LOSS_OUTLIER_FLOOR_S);
+    let limit = LANE_LOSS_OUTLIER_SDS * scale;
+    values
+        .into_iter()
+        .filter(|v| (v - med).abs() <= limit)
+        .collect()
 }
 
 impl CarNow {
@@ -1166,7 +1322,10 @@ pub struct SetConditions<'a> {
     pub wetness: f64,
     /// Fuel (L), or energy (%), at the lap's start
     pub load: f64,
-    pub lapped: bool,
+    /// Faster-class cars that lapped this car during the lap (non-negative count)
+    pub faster_passed_by: f64,
+    /// Slower-class cars overtaken during the lap (non-negative count)
+    pub slower_passed: f64,
     pub track_c: f64,
 }
 
@@ -1279,8 +1438,10 @@ pub struct LapConditions<'a> {
     pub tyre_age: f64,
     /// Fuel (L), or energy (%) in an energy class, at the lap's start
     pub load: f64,
-    /// Lapped by a faster class during the lap
-    pub lapped: bool,
+    /// Faster-class cars that lapped this car during the lap (non-negative count)
+    pub faster_passed_by: f64,
+    /// Slower-class cars overtaken during the lap (non-negative count)
+    pub slower_passed: f64,
     pub track_c: f64,
 }
 
@@ -1424,6 +1585,9 @@ pub struct FittedCalibration {
     pub pit_costs: PitCosts,
     /// Our class rivals' hidden state, as [`LapPool::infer_rival_states`] reads it
     pub rivals: Vec<RivalStartingState>,
+    /// Dry per-lap use prior (L or %) passed into [`LapPool::infer_rival_states`] when this
+    /// calibration was fitted, kept so [`Self::refresh_rivals`] stays consistent with `fit`
+    rivals_use_prior: Option<f64>,
     /// By vehicle, seconds
     recent_residual_s: BTreeMap<i64, f64>,
     /// Our bodywork damage's pace loss per lap (s), never trimmed as an outlier. The simulator
@@ -1507,6 +1671,28 @@ impl FittedCalibration {
         self.passing_with(self.draw(draw_idx), pace_delta_s)
     }
 
+    /// Log lap-time penalty per slower-class car overtaken on track under draw `draw_idx` (`>= 0`)
+    pub fn slower_pass_log_offset(&self, draw_idx: usize) -> f64 {
+        self.draw(draw_idx).lap.shared[self.layout.slower_passed()].max(0.0)
+    }
+
+    /// Log lap-time penalty per faster-class car lapping this car under draw `draw_idx` (`>= 0`)
+    pub fn faster_passed_by_log_offset(&self, draw_idx: usize) -> f64 {
+        self.draw(draw_idx).lap.shared[self.layout.faster_passed_by()].max(0.0)
+    }
+
+    /// Re-infers `rivals` from live `cars` and `pool` without re-running the ridge regressions
+    pub fn refresh_rivals(
+        &mut self,
+        pool: &LapPool,
+        session: &SessionId,
+        class: &str,
+        cars: &[CarNow],
+    ) {
+        self.rivals =
+            pool.infer_rival_states(session, class, self.rivals_use_prior, &self.pit_costs, cars);
+    }
+
     /// The tyre-wear multiplier the wear is scaled by
     pub fn tyre_wear_multiplier(&self) -> f64 {
         self.tyre_wear_multiplier
@@ -1538,7 +1724,8 @@ impl FittedCalibration {
                 wetness: set.wetness,
                 tyre_age: age_laps(first.laps) * self.tyre_wear_multiplier,
                 load: set.load,
-                lapped: set.lapped,
+                faster_passed_by: set.faster_passed_by,
+                slower_passed: set.slower_passed,
                 track_c: set.track_c,
             };
             return self.lap_time_s(draw_idx, vehicle_id, &lap);
@@ -1554,7 +1741,8 @@ impl FittedCalibration {
                     wetness: set.wetness,
                     tyre_age: age * self.tyre_wear_multiplier,
                     load: set.load,
-                    lapped: set.lapped,
+                    faster_passed_by: set.faster_passed_by,
+                    slower_passed: set.slower_passed,
                     track_c: set.track_c,
                 };
                 weight * self.layout.log_offset(&p.lap.shared, &lap, ours, false)
@@ -1608,7 +1796,8 @@ impl FittedCalibration {
             wetness: current_wetness,
             tyre_age: 0.0,
             load: self.our_last.load,
-            lapped: false,
+            faster_passed_by: 0.0,
+            slower_passed: 0.0,
             track_c: self.our_last.track_c,
         };
         let pace = self
@@ -1791,36 +1980,52 @@ impl LapPool {
         let uses_energy = self
             .batches()
             .flat_map(|batch| batch.laps.values())
-            .any(|row| row.class == ctx.class && row.energy_start_pct.is_some_and(|e| e > 0.0));
+            .any(|row| row.class == ctx.class && row.energy_start_pct.is_some_and(|e| e > 0.0))
+            || ctx
+                .cars
+                .iter()
+                .any(|car| car.class == ctx.class && car.energy_left_pct.is_some_and(|e| e > 0.0));
         let pit_costs =
             self.estimate_pit_costs(&ctx.track, &ctx.class, uses_energy, ctx.min_stop_s, priors);
-        let us = ctx.cars.iter().find(|car| car.is_player);
+        let us = ctx
+            .cars
+            .iter()
+            .find(|car| car.is_player && car.class == ctx.class);
         let our_vehicle_id = us.map(|car| car.vehicle_id).or_else(|| {
             self.weekend
                 .laps
                 .values()
-                .find(|row| row.session == ctx.session && row.is_player)
+                .find(|row| row.session == ctx.session && row.is_player && row.class == ctx.class)
                 .map(|row| row.vehicle_id)
         });
         let full = if uses_energy {
             100.0
         } else {
             us.and_then(|car| tank(car.tank_capacity_l))
+                .or_else(|| {
+                    ctx.cars
+                        .iter()
+                        .filter(|car| car.class == ctx.class)
+                        .find_map(|car| tank(car.tank_capacity_l))
+                })
                 .unwrap_or(UNKNOWN_TANK_L)
         };
         let fuel_use_multiplier = multiplier(ctx.fuel_use_multiplier);
 
         let (use_mean, use_draws) = self.fit_use(ctx, uses_energy, full, rng);
         // Ours, dry, for our rivals' burn prior and their hidden load. Read from our laps or the
-        // game, else a guess that Stage 1.2 makes itself
+        // game, or from the class's fitted energy burn for an energy other class, else a guess
+        // that Stage 1.2 makes itself
         let our_use =
             (use_mean.level(our_vehicle_id) + use_mean.shared[0]).exp() * fuel_use_multiplier;
         let our_use_read = our_vehicle_id.is_some_and(|v| use_mean.levels.contains_key(&v))
-            || valid(ctx.game_use_per_lap).is_some();
+            || valid(ctx.game_use_per_lap).is_some()
+            || (uses_energy && our_vehicle_id.is_none() && !use_mean.levels.is_empty());
+        let rivals_use_prior = our_use_read.then_some(our_use);
         let rivals = self.infer_rival_states(
             &ctx.session,
             &ctx.class,
-            our_use_read.then_some(our_use),
+            rivals_use_prior,
             &pit_costs,
             &ctx.cars,
         );
@@ -1891,6 +2096,7 @@ impl LapPool {
             passing,
             pit_costs,
             rivals,
+            rivals_use_prior,
             recent_residual_s,
             damage_residual_s,
             low_confidence,
@@ -1991,7 +2197,7 @@ impl LapPool {
     ) -> Vec<LapFacts<'a>> {
         let live_damage = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage);
         let dry_wear = self.dry_wear(ctx);
-        let close = |row: &LapRow| {
+        let end_close = |row: &LapRow| {
             row.gap_ahead_end_s
                 .is_some_and(|g| g.is_finite() && g.abs() < TRAFFIC_CLOSE_S)
         };
@@ -2087,6 +2293,23 @@ impl LapPool {
                 let damage =
                     live_damage.filter(|d| current && row.is_player && row.lap >= d.since_lap);
                 let damaged = damage.is_some_and(|d| row.lap > d.since_lap && !d.parts_detached);
+                let slower_passed = f64::from(row.slower_passed);
+                let faster_passed_by = if row.faster_passed_by > 0 {
+                    f64::from(row.faster_passed_by)
+                } else if row.lapped_by_faster_class == Some(true) {
+                    1.0
+                } else {
+                    0.0
+                };
+                // Close covers same-class close following AND unfinished cross-class hold-ups
+                // (e.g. catching a GT3 in S2-S3 before S/F with `slower_passed == 0`), while
+                // avoiding `close` cannibalizing `slower_passed` on lapping laps.
+                let any_class_close = row.held_up
+                    || (end_close(row) && previous.is_some_and(end_close))
+                    || row
+                        .close_ahead_share
+                        .is_some_and(|s| s.is_finite() && s >= CLOSE_SHARE_MIN);
+                let close = row.same_class_close || (slower_passed == 0.0 && any_class_close);
                 facts.push(LapFacts {
                     row,
                     source,
@@ -2100,8 +2323,9 @@ impl LapPool {
                         .filter(|t| t.is_finite())
                         .or_else(|| temps.get(&row.session).copied())
                         .unwrap_or(TRACK_REF_C),
-                    close: close(row) && previous.is_some_and(close),
-                    lapped: row.lapped_by_faster_class == Some(true),
+                    close,
+                    faster_passed_by,
+                    slower_passed,
                     cases,
                     damaged,
                     in_fit: clean_pace(row)
@@ -2235,11 +2459,12 @@ impl LapPool {
 /// | `8n + c`      | our own extra tyre-age slope on compound `c`                      |
 /// | `9n`          | load: log lap time per litre, or per % of energy                  |
 /// | `9n + 1`      | close behind a car (fitted, then left out: the simulator blocks)  |
-/// | `9n + 2`      | lapped by a faster class                                          |
-/// | `9n + 3`      | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
-/// | `9n + 4`      | our own extra log pace per unit of wetness                        |
-/// | `9n + 5`      | our bodywork damage's log pace loss (fitted, then left out)       |
-/// | `9n + 6 + s`  | this weekend's session `s`'s log level, shared by every car       |
+/// | `9n + 2`      | faster-class cars that lapped this car (log time per pass, >= 0)  |
+/// | `9n + 3`      | slower-class cars overtaken on track (log time per pass, >= 0)    |
+/// | `9n + 4`      | track temperature: log lap time per °C from [`TRACK_REF_C`]       |
+/// | `9n + 5`      | our own extra log pace per unit of wetness                        |
+/// | `9n + 6`      | our bodywork damage's log pace loss (fitted, then left out)       |
+/// | `9n + 7 + s`  | this weekend's session `s`'s log level, shared by every car       |
 ///
 /// The last two compounds are a generic dry slick and generic Wets, standing for any compound
 /// the fit has no laps on. Between knots a curve is linear. A compound's log lap time per lap of
@@ -2309,31 +2534,35 @@ impl Layout {
         self.load() + 1
     }
 
-    fn lapped(&self) -> usize {
+    fn faster_passed_by(&self) -> usize {
         self.load() + 2
     }
 
-    fn temp(&self) -> usize {
+    fn slower_passed(&self) -> usize {
         self.load() + 3
     }
 
-    fn our_wet(&self) -> usize {
+    fn temp(&self) -> usize {
         self.load() + 4
+    }
+
+    fn our_wet(&self) -> usize {
+        self.load() + 5
     }
 
     /// On our laps since our bodywork damage only: the simulator adds the damage residual instead
     fn damage(&self) -> usize {
-        self.load() + 5
+        self.load() + 6
     }
 
     /// A session of this weekend's level, when it's in the fit
     fn session(&self, session: &SessionId) -> Option<usize> {
         let s = self.sessions.iter().position(|s| s == session)?;
-        Some(self.load() + 6 + s)
+        Some(self.load() + 7 + s)
     }
 
     fn len(&self) -> usize {
-        self.load() + 6 + self.sessions.len()
+        self.load() + 7 + self.sessions.len()
     }
 
     /// A compound's place: the fitted one of its name in any case, else the generic one of its
@@ -2349,9 +2578,11 @@ impl Layout {
     fn entries(&self, lap: &LapConditions, ours: bool, close: bool) -> Vec<(usize, f64)> {
         let tyre_age = finite_or(Some(lap.tyre_age), 0.0).max(0.0);
         let load = finite_or(Some(lap.load), 0.0).max(0.0);
+        let faster_passed_by = finite_or(Some(lap.faster_passed_by), 0.0).max(0.0);
+        let slower_passed = finite_or(Some(lap.slower_passed), 0.0).max(0.0);
         let track_c = finite_or(Some(lap.track_c), TRACK_REF_C);
         let c = self.index(lap.compound);
-        let mut x = Vec::with_capacity(12);
+        let mut x = Vec::with_capacity(13);
         x.extend(knot_entries(self.pace(c), lap.wetness));
         x.push((self.age(c), at(&self.ages[c], lap.wetness) * tyre_age));
         if ours {
@@ -2361,8 +2592,11 @@ impl Layout {
         if close {
             x.push((self.close(), 1.0));
         }
-        if lap.lapped {
-            x.push((self.lapped(), 1.0));
+        if faster_passed_by > 0.0 {
+            x.push((self.faster_passed_by(), faster_passed_by));
+        }
+        if slower_passed > 0.0 {
+            x.push((self.slower_passed(), slower_passed));
         }
         x.push((self.temp(), track_c - TRACK_REF_C));
         if ours {
@@ -2371,11 +2605,13 @@ impl Layout {
         x
     }
 
-    /// A lap's log time beyond its car's level under `beta`. Ageing tyres and heavier fuel never
-    /// make a car faster, so effective tyre-age and load slopes are clamped at 0 on every draw.
+    /// A lap's log time beyond its car's level under `beta`. Ageing tyres, heavier fuel, and
+    /// multiclass traffic never make a car faster, so their slopes are clamped at 0 on every draw.
     fn log_offset(&self, beta: &[f64], lap: &LapConditions, ours: bool, close: bool) -> f64 {
         let tyre_age = finite_or(Some(lap.tyre_age), 0.0).max(0.0);
         let load = finite_or(Some(lap.load), 0.0).max(0.0);
+        let faster_passed_by = finite_or(Some(lap.faster_passed_by), 0.0).max(0.0);
+        let slower_passed = finite_or(Some(lap.slower_passed), 0.0).max(0.0);
         let track_c = finite_or(Some(lap.track_c), TRACK_REF_C);
         let c = self.index(lap.compound);
         let pace: f64 = knot_entries(self.pace(c), lap.wetness)
@@ -2388,8 +2624,11 @@ impl Layout {
         if close {
             total += beta[self.close()];
         }
-        if lap.lapped {
-            total += beta[self.lapped()];
+        if faster_passed_by > 0.0 {
+            total += beta[self.faster_passed_by()].max(0.0) * faster_passed_by;
+        }
+        if slower_passed > 0.0 {
+            total += beta[self.slower_passed()].max(0.0) * slower_passed;
         }
         if ours {
             total += beta[self.our_wet()] * knot_wetness(lap.wetness);
@@ -2471,9 +2710,15 @@ const CAR_SESSION_SD: f64 = 0.01;
 /// [`Gaussian::curve`]): a knot without laps follows a neighbour's within its own shipped spread.
 /// A guess: knots two apart correlate 0.49, three apart 0.34
 const KNOT_CORRELATION: f64 = 0.7;
-/// The traffic and temperature terms, centred on 0. Guesses
+/// The traffic and temperature terms: close and temperature centred on 0; multiclass traffic
+/// terms have small positive priors (~0.4% yielding to a faster class, ~0.3% lapping a slower one)
 const CLOSE_SD: f64 = 0.01;
-const LAPPED_SD: f64 = 0.01;
+const LAPPED_MEAN: f64 = 0.004;
+const LAPPED_SD: f64 = 0.004;
+const SLOWER_PASS_MEAN: f64 = 0.003;
+const SLOWER_PASS_SD: f64 = 0.003;
+/// Non-pit share within [`TRAFFIC_CLOSE_S`] of any car ahead that marks an unfinished close lap
+const CLOSE_SHARE_MIN: f64 = 0.15;
 const TEMP_SD: f64 = 0.0005;
 /// A session of this weekend's shared level, centred on 0: how far the whole field may shift
 /// from one session to another (rubber, a time of day). A guess
@@ -2542,7 +2787,8 @@ struct LapFacts<'a> {
     load: f64,
     track_c: f64,
     close: bool,
-    lapped: bool,
+    faster_passed_by: f64,
+    slower_passed: f64,
     /// Its tyres at the start, with each case's chance: one case, or two after a stop that may
     /// have kept the tyres. A case is its set's compound groups (see [`compound_groups`]): each
     /// compound with its pace weight and effective tyre age
@@ -2562,7 +2808,8 @@ impl LapFacts<'_> {
             wetness: self.wetness,
             tyre_age,
             load: self.load,
-            lapped: self.lapped,
+            faster_passed_by: self.faster_passed_by,
+            slower_passed: self.slower_passed,
             track_c: self.track_c,
         }
     }
@@ -2593,7 +2840,10 @@ impl LapFacts<'_> {
                 let offset: f64 = (groups.iter())
                     .map(|(compound, weight, age)| {
                         let mut lap = self.conditions(compound, *age);
-                        lap.lapped &= !clear;
+                        if clear {
+                            lap.faster_passed_by = 0.0;
+                            lap.slower_passed = 0.0;
+                        }
                         let close = self.close && !clear;
                         weight * layout.log_offset(beta, &lap, self.row.is_player, close)
                     })
@@ -2791,8 +3041,13 @@ fn fit_laps<'a>(
                 any = true;
             }
         };
-        // Nor can damage
-        for i in [layout.load(), layout.damage()] {
+        // Neither load, damage, nor multiclass traffic can make a car faster
+        for i in [
+            layout.load(),
+            layout.damage(),
+            layout.faster_passed_by(),
+            layout.slower_passed(),
+        ] {
             if ridge.shared[i] < 0.0 {
                 pin(i);
             }
@@ -2878,7 +3133,8 @@ impl Layout {
         };
         prior.single(self.load(), load, priors.load.sd);
         prior.single(self.close(), 0.0, CLOSE_SD);
-        prior.single(self.lapped(), 0.0, LAPPED_SD);
+        prior.single(self.faster_passed_by(), LAPPED_MEAN, LAPPED_SD);
+        prior.single(self.slower_passed(), SLOWER_PASS_MEAN, SLOWER_PASS_SD);
         prior.single(self.temp(), 0.0, TEMP_SD);
         prior.single(self.our_wet(), 0.0, OUR_WET_SD);
         prior.single(self.damage(), 0.0, DAMAGE_SD);
@@ -3676,6 +3932,10 @@ mod tests {
             off_track: false,
             flat: false,
             held_up: false,
+            close_ahead_share: None,
+            same_class_close: false,
+            slower_passed: 0,
+            faster_passed_by: 0,
             front_compound: Some(Compound::from_name("Medium")),
             rear_compound: Some(Compound::from_name("Medium")),
             wetness_avg_pct: Some(0.0),
@@ -4121,8 +4381,12 @@ mod tests {
         // The prior's spread is one stop's, so it counts as one: (1.85 + 3 × 2.0) / 4
         assert!((costs.refuel_rate_l_per_s - 1.9625).abs() < 1e-9);
         // 125 + 83 + stationary - 2 × 94 - stationary = 20 s at all three Imola stops, each
-        // weighed like the 30 s prior: (30 + 3 × 20) / 4
-        assert!((costs.lane_loss_s - 22.5).abs() < 1e-9);
+        // weighed at `LANE_LOSS_OBS_SD_S` against the 30 s ± 10 s prior
+        let wp = priors.pit.lane_loss_sd_s.powi(-2);
+        let wo = LANE_LOSS_OBS_SD_S.powi(-2);
+        let expected_lane = (wp * 30.0 + 3.0 * wo * 20.0) / (wp + 3.0 * wo);
+        assert!((costs.lane_loss_s - expected_lane).abs() < 1e-9);
+        assert_eq!(costs.lane_loss_same_class_stops, 3);
         // 52 s less 75 L at 1.9625 L/s is 13.8 s of tyres, against the 15 s prior
         assert!(costs.tyre_change_s > 13.8 && costs.tyre_change_s < 15.0);
 
@@ -4149,10 +4413,13 @@ mod tests {
                 .lane_loss_s
         };
 
-        // One ordinary stop losing 20 s, weighed like the prior, moves it halfway
+        // One ordinary same-class stop losing 20 s, weighed at `LANE_LOSS_OBS_SD_S` against the
+        // 30 s ± 10 s prior
         let mut pool = LapPool::new();
         our_stop_laps(&mut pool, 10, 40.0, 20.0);
-        assert!((lane(&pool) - (prior + 20.0) / 2.0).abs() < 1e-9);
+        let wp = priors.pit.lane_loss_sd_s.powi(-2);
+        let wo = LANE_LOSS_OBS_SD_S.powi(-2);
+        assert!((lane(&pool) - (wp * prior + wo * 20.0) / (wp + wo)).abs() < 1e-9);
 
         // Under a full-course yellow the laps either side of the stop aren't green, so its 62 s
         // says nothing of the pit lane
@@ -4403,7 +4670,8 @@ mod tests {
             wetness,
             tyre_age,
             load,
-            lapped: false,
+            faster_passed_by: 0.0,
+            slower_passed: 0.0,
             track_c: 25.0,
         }
     }
@@ -5427,7 +5695,8 @@ mod tests {
             tyres,
             wetness: 0.0,
             load: 40.0,
-            lapped: false,
+            faster_passed_by: 0.0,
+            slower_passed: 0.0,
             track_c: 25.0,
         }
     }
@@ -5730,5 +5999,497 @@ mod tests {
             (predicted / actual - 1.0).abs() < 0.002,
             "{predicted} {actual}"
         );
+    }
+
+    #[test]
+    fn multiclass_traffic_terms_stay_non_negative_and_do_not_mask_damage() {
+        // Clean baseline laps at 94.0 s, plus lapping laps (`slower_passed > 0`) that lose 0.8 s per
+        // slower car passed, plus a lap caught behind a GT3 in S2-S3 (`close_ahead_share = 0.25`,
+        // `slower_passed == 0`) that loses 1.5 s. Clear pace must stay ~94.0 s, lapping loss must be
+        // positive, and passing GT3s while damaged must not inflate `damage_residual_s`.
+        let mut pool = LapPool::new();
+        for l in 2..=12 {
+            let (time, slower, share) = match l {
+                4 => (94.8, 1, Some(0.25)),
+                6 => (95.6, 2, Some(0.35)),
+                8 => (95.5, 0, Some(0.25)), // unfinished S2-S3 GT3 hold-up -> absorbed by `close`
+                _ => (94.0, 0, Some(0.0)),
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                slower_passed: slower,
+                close_ahead_share: share,
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &fit_ctx());
+        let medium = Compound::from_name("Medium");
+        let clear = mean_lap(&cal, 1, &cond(&medium, 0.0, 0.0, 37.5));
+        let lapping_two = mean_lap(
+            &cal,
+            1,
+            &LapConditions {
+                slower_passed: 2.0,
+                ..cond(&medium, 0.0, 0.0, 37.5)
+            },
+        );
+        let lapped_once = mean_lap(
+            &cal,
+            1,
+            &LapConditions {
+                faster_passed_by: 1.0,
+                ..cond(&medium, 0.0, 0.0, 37.5)
+            },
+        );
+        assert!((clear - 94.0).abs() < 0.3, "clear {clear}");
+        assert!(lapping_two > clear + 0.8, "lapping_two {lapping_two} vs {clear}");
+        assert!(lapped_once > clear, "positive lapped prior: {lapped_once} vs {clear}");
+
+        // Negative-slope guard (`pin_zero`): if noisy lapping laps happen to run slightly faster
+        // than baseline, `pin_zero` pins `slower_passed` at 0 instead of inflating car level and
+        // masking bodywork damage.
+        let mut noisy = LapPool::new();
+        for l in 2..=12 {
+            let (time, slower) = if l % 2 == 0 { (94.0, 0) } else { (93.4, 2) };
+            noisy.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(time),
+                slower_passed: slower,
+                ..lap(1, l)
+            });
+        }
+        // Bodywork damage on lap 13, costing +1.5 s on laps 14-16 (with 1 GT3 lapped on lap 15)
+        for l in 13..=16 {
+            noisy.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(if l == 13 { 95.0 } else { 95.5 }),
+                slower_passed: u32::from(l == 15),
+                ..lap(1, l)
+            });
+        }
+        let mut ctx = fit_ctx();
+        ctx.live_damage = Some(LiveDamageInput {
+            has_bodywork_damage: true,
+            parts_detached: false,
+            since_lap: 13,
+            changed_lap: 13,
+            clean_sector_s: vec![31.0, 31.0, 32.0],
+            current_sector_s: vec![],
+            impact_into_lap_s: None,
+        });
+        let cal_noisy = fit(&noisy, &ctx);
+        let clear_noisy = mean_lap(&cal_noisy, 1, &cond(&medium, 0.0, 0.0, 37.5));
+        let lap_with_slower = mean_lap(
+            &cal_noisy,
+            1,
+            &LapConditions {
+                slower_passed: 2.0,
+                ..cond(&medium, 0.0, 0.0, 37.5)
+            },
+        );
+        assert!(
+            lap_with_slower >= clear_noisy - 1e-9,
+            "slower_passed must never make laps faster: {lap_with_slower} < {clear_noisy}"
+        );
+        assert!(
+            cal_noisy.damage_residual_s > 1.0,
+            "pinned traffic must not mask real damage: {}",
+            cal_noisy.damage_residual_s
+        );
+    }
+
+    #[test]
+    fn lane_loss_rejects_repairs_incidents_compound_switches_wetness_cliff_and_sub_10s() {
+        let priors = fixture_priors();
+        let prior = priors.pit.lane_loss_s;
+        let lane = |pool: &LapPool| {
+            pool.estimate_pit_costs("Imola", "LMP2", false, None, priors)
+                .lane_loss_s
+        };
+
+        // Repaired bodywork stop rejected
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 20.0);
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            repaired: Some(true),
+            ..stop(1, 10, 40.0, "Medium", "Medium")
+        });
+        assert_eq!(lane(&pool), prior);
+
+        // Held-up out-lap, off-track in-lap, flat out-lap, heavy-damage in-lap all rejected
+        for mutate in [
+            |r: &mut LapRow| r.held_up = true,
+            |r: &mut LapRow| r.off_track = true,
+            |r: &mut LapRow| r.flat = true,
+            |r: &mut LapRow| r.heavy_damage = Some(true),
+        ] {
+            let mut pool = LapPool::new();
+            our_stop_laps(&mut pool, 10, 40.0, 20.0);
+            let mut row = pool.weekend.laps[&(race(), 1, 11)].clone();
+            mutate(&mut row);
+            pool.push_lap(row);
+            assert_eq!(lane(&pool), prior);
+        }
+
+        // Dry <-> Wet compound switch rejected
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 20.0);
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            ..stop(1, 10, 40.0, "Medium", "Wet")
+        });
+        assert_eq!(lane(&pool), prior);
+
+        // Wetness crossing the 5–12.5% dry-slick aquaplaning cliff (3% -> 7%) rejected
+        let mut pool = LapPool::new();
+        our_stop_laps(&mut pool, 10, 40.0, 20.0);
+        for l in 5..=16 {
+            let mut row = pool.weekend.laps[&(race(), 1, l)].clone();
+            row.wetness_avg_pct = Some(if l <= 10 { 3.0 } else { 7.0 });
+            pool.push_lap(row);
+        }
+        assert_eq!(lane(&pool), prior);
+
+        // Flat dry drift (0% -> 3%) and None wetness are both accepted
+        let mut flat_dry = LapPool::new();
+        our_stop_laps(&mut flat_dry, 10, 40.0, 20.0);
+        for l in 5..=16 {
+            let mut row = flat_dry.weekend.laps[&(race(), 1, l)].clone();
+            row.wetness_avg_pct = Some(if l <= 10 { 0.0 } else { 3.0 });
+            flat_dry.push_lap(row);
+        }
+        assert!(lane(&flat_dry) < prior);
+
+        let mut no_wetness = LapPool::new();
+        our_stop_laps(&mut no_wetness, 10, 40.0, 20.0);
+        for l in 5..=16 {
+            let mut row = no_wetness.weekend.laps[&(race(), 1, l)].clone();
+            row.wetness_avg_pct = None;
+            no_wetness.push_lap(row);
+        }
+        assert!(lane(&no_wetness) < prior);
+
+        // Sub-10 s lane loss rejected (MIN_LANE_LOSS_S = 10.0)
+        let mut too_short = LapPool::new();
+        our_stop_laps(&mut too_short, 10, 40.0, 8.5);
+        assert_eq!(lane(&too_short), prior);
+    }
+
+    #[test]
+    fn two_tier_lane_loss_bounds_other_class_precision_and_keeps_bimodal_same_class() {
+        let priors = fixture_priors();
+        let mut pool = LapPool::new();
+        let push_stop_class = |pool: &mut LapPool, vehicle: i64, class: &str, lap_no: i64, loss: f64| {
+            for l in lap_no - 5..=lap_no + 6 {
+                let mut row = LapRow {
+                    class: class.into(),
+                    ..lap(vehicle, l)
+                };
+                if l == lap_no {
+                    row.time_s = Some(94.0 + loss);
+                } else if l == lap_no + 1 {
+                    row.time_s = Some(94.0 + 30.0);
+                }
+                pool.push_lap(row);
+            }
+            pool.push_stop(PitStopRecord {
+                class: class.into(),
+                ..stop(vehicle, lap_no, 30.0, "Medium", "Medium")
+            });
+        };
+
+        // 20 GT3 stops all losing 22 s: LMP2 posterior shifts toward 22 s, but SD stays > 5 s
+        // because all 20 GT3 stops pool into one cross-class observation, and same_class_stops == 0
+        for v in 10..30 {
+            push_stop_class(&mut pool, v, "GT3", 10, 22.0);
+        }
+        let gt3_only = pool.estimate_pit_costs("Imola", "LMP2", false, None, priors);
+        assert_eq!(gt3_only.lane_loss_same_class_stops, 0);
+        assert!(gt3_only.lane_loss_s < 26.0 && gt3_only.lane_loss_s > 22.0);
+        assert!(
+            gt3_only.lane_loss_sd_s > 5.0,
+            "20 GT3 stops must not collapse LMP2 SD: {}",
+            gt3_only.lane_loss_sd_s
+        );
+
+        // Same-class bimodality (fuel-only 21 s vs cold-tyre 29 s) stays intact while a wild 65 s
+        // out-lap spin is rejected when n_same >= 3
+        let mut bimodal = LapPool::new();
+        push_stop_class(&mut bimodal, 2, "LMP2", 10, 21.0);
+        push_stop_class(&mut bimodal, 3, "LMP2", 10, 22.0);
+        push_stop_class(&mut bimodal, 4, "LMP2", 10, 29.0);
+        push_stop_class(&mut bimodal, 5, "LMP2", 10, 65.0); // wild spin > med + 24 s
+        let costs = bimodal.estimate_pit_costs("Imola", "LMP2", false, None, priors);
+        assert_eq!(costs.lane_loss_same_class_stops, 3);
+        assert!(
+            costs.lane_loss_s < 26.5,
+            "wild 65 s spin must be trimmed while keeping 29 s cold-tyre stop: {}",
+            costs.lane_loss_s
+        );
+    }
+
+    #[test]
+    fn other_class_fit_isolates_player_telemetry_and_detects_live_energy() {
+        let mut pool = LapPool::new();
+        // Player drives fuel-only LMP2; zero completed GT3 laps yet (Lap 1)
+        for l in 1..=4 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "LMP2".into(),
+                time_s: Some(94.0),
+                fuel_start_l: Some(75.0 - 2.6 * (l - 1) as f64),
+                fuel_used_l: Some(2.6),
+                energy_start_pct: None,
+                energy_used_pct: None,
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            class: "GT3".into(),
+            cars: vec![
+                CarNow {
+                    vehicle_id: 1,
+                    is_player: true,
+                    class: "LMP2".into(),
+                    car_model: Some("Oreca 07".into()),
+                    laps_completed: 4,
+                    tank_capacity_l: Some(75.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                },
+                CarNow {
+                    vehicle_id: 20,
+                    is_player: false,
+                    class: "GT3".into(),
+                    car_model: Some("Ferrari 296".into()),
+                    laps_completed: 0,
+                    tank_capacity_l: Some(120.0),
+                    energy_left_pct: Some(92.0),
+                    in_garage: false,
+                    finish_status: None,
+                },
+                CarNow {
+                    vehicle_id: 21,
+                    is_player: false,
+                    class: "GT3".into(),
+                    car_model: Some("Porsche 911".into()),
+                    laps_completed: 0,
+                    tank_capacity_l: Some(120.0),
+                    energy_left_pct: Some(90.0),
+                    in_garage: false,
+                    finish_status: None,
+                },
+            ],
+            game_use_per_lap: None,
+            live_damage: None,
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert!(cal.uses_energy, "GT3 live energy_left_pct must set uses_energy");
+        assert_eq!(cal.our_vehicle_id, None);
+        assert_eq!(cal.damage_residual_s, 0.0);
+        assert_eq!(cal.rivals.len(), 2);
+        for r in &cal.rivals {
+            assert!(r.uses_energy);
+            // Must NOT inherit player LMP2's 2.6 L/lap fuel burn
+            assert!(
+                (r.fuel.burn_per_lap.mean - 2.6).abs() > 0.5,
+                "GT3 rival inherited LMP2 burn: {:?}",
+                r.fuel.burn_per_lap
+            );
+        }
+    }
+
+    #[test]
+    fn other_class_fuel_fit_uses_class_tank_and_energy_fit_uses_class_mean_burn() {
+        // 1) Fuel-only other class (LMP2, 75 L tank) alongside player GT3 (120 L tank)
+        let mut pool = LapPool::new();
+        for l in 1..=3 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "GT3".into(),
+                time_s: Some(109.0),
+                fuel_start_l: Some(120.0 - 4.0 * (l - 1) as f64),
+                fuel_used_l: Some(4.0),
+                ..lap(1, l)
+            });
+        }
+        let lmp2_ctx = FitContext {
+            class: "LMP2".into(),
+            cars: vec![
+                CarNow {
+                    vehicle_id: 1,
+                    is_player: true,
+                    class: "GT3".into(),
+                    car_model: Some("Ferrari 296".into()),
+                    laps_completed: 3,
+                    tank_capacity_l: Some(120.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                },
+                CarNow {
+                    vehicle_id: 10,
+                    is_player: false,
+                    class: "LMP2".into(),
+                    car_model: Some("Oreca 07".into()),
+                    laps_completed: 3,
+                    tank_capacity_l: Some(75.0),
+                    energy_left_pct: None,
+                    in_garage: false,
+                    finish_status: None,
+                },
+            ],
+            ..fit_ctx()
+        };
+        let lmp2_cal = fit(&pool, &lmp2_ctx);
+        assert!(!lmp2_cal.uses_energy);
+        assert_eq!(lmp2_cal.our_vehicle_id, None);
+        assert_eq!(lmp2_cal.rivals.len(), 1);
+        // Must infer fuel from LMP2's 75 L tank (burn prior = 75 / 25 = 3.0 L/lap), NOT GT3's 4.0 or 120 L
+        assert!(
+            (lmp2_cal.rivals[0].fuel.burn_per_lap.mean - 3.0).abs() < 0.25,
+            "unexpected LMP2 burn prior: {:?}",
+            lmp2_cal.rivals[0].fuel.burn_per_lap
+        );
+
+        // 2) Energy other class (GT3) with 5 clean GT3 laps burning 3.5%/lap -> rivals use ~3.5%/lap
+        //    and `refresh_rivals` updates live energy while preserving the class-mean burn prior
+        let mut gt3_pool = LapPool::new();
+        for l in 2..=6 {
+            gt3_pool.push_lap(LapRow {
+                is_player: false,
+                class: "GT3".into(),
+                time_s: Some(109.0),
+                energy_start_pct: Some(100.0 - 3.5 * (l - 1) as f64),
+                energy_used_pct: Some(3.5),
+                ..lap(20, l)
+            });
+        }
+        let mut cars = vec![
+            CarNow {
+                vehicle_id: 1,
+                is_player: true,
+                class: "LMP2".into(),
+                car_model: Some("Oreca 07".into()),
+                laps_completed: 6,
+                tank_capacity_l: Some(75.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            },
+            CarNow {
+                vehicle_id: 20,
+                is_player: false,
+                class: "GT3".into(),
+                car_model: Some("Ferrari 296".into()),
+                laps_completed: 6,
+                tank_capacity_l: Some(120.0),
+                energy_left_pct: Some(79.0),
+                in_garage: false,
+                finish_status: None,
+            },
+            CarNow {
+                vehicle_id: 21,
+                is_player: false,
+                class: "GT3".into(),
+                car_model: Some("Porsche 911".into()),
+                laps_completed: 0,
+                tank_capacity_l: Some(120.0),
+                energy_left_pct: Some(85.0),
+                in_garage: false,
+                finish_status: None,
+            },
+        ];
+        let gt3_ctx = FitContext {
+            class: "GT3".into(),
+            cars: cars.clone(),
+            ..fit_ctx()
+        };
+        let mut gt3_cal = fit(&gt3_pool, &gt3_ctx);
+        assert!(gt3_cal.uses_energy);
+        let r21 = gt3_cal
+            .rivals
+            .iter()
+            .find(|r| r.vehicle_id == 21)
+            .expect("car 21");
+        assert!(
+            (r21.fuel.burn_per_lap.mean - 3.5).abs() < 0.25,
+            "car 21 should use fitted GT3 class-mean burn (~3.5%/lap), got {:?}",
+            r21.fuel.burn_per_lap
+        );
+
+        // Live mid-lap refuel on car 21 -> refresh_rivals updates live energy without full refit
+        cars[2].energy_left_pct = Some(99.0);
+        gt3_cal.refresh_rivals(&gt3_pool, &race(), "GT3", &cars);
+        let r21_after = gt3_cal
+            .rivals
+            .iter()
+            .find(|r| r.vehicle_id == 21)
+            .expect("car 21 refreshed");
+        assert!((r21_after.fuel.now.mean - 99.0).abs() < 1e-6);
+        assert!((r21_after.fuel.burn_per_lap.mean - 3.5).abs() < 0.25);
+    }
+
+    #[test]
+    fn traffic_log_offset_accessors_are_non_negative_and_match_linear_terms() {
+        let mut pool = LapPool::new();
+        for l in 2..=15 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(94.0),
+                slower_passed: 0,
+                faster_passed_by: 0,
+                ..lap(1, l)
+            });
+        }
+        for l in 16..=25 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(95.0),
+                slower_passed: 2,
+                faster_passed_by: 0,
+                ..lap(1, l)
+            });
+        }
+        for l in 26..=35 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(94.7),
+                slower_passed: 0,
+                faster_passed_by: 1,
+                ..lap(1, l)
+            });
+        }
+        let cal = fit(&pool, &fit_ctx());
+        let med = Compound::from_name("Medium");
+        for draw in 0..DRAWS {
+            let slow = cal.slower_pass_log_offset(draw);
+            let fast = cal.faster_passed_by_log_offset(draw);
+            assert!(slow >= 0.0 && slow.is_finite());
+            assert!(fast >= 0.0 && fast.is_finite());
+            let base = cal.lap_time_s(draw, 1, &cond(&med, 0.0, 5.0, 30.0));
+            let with_slow = cal.lap_time_s(
+                draw,
+                1,
+                &LapConditions {
+                    slower_passed: 2.0,
+                    ..cond(&med, 0.0, 5.0, 30.0)
+                },
+            );
+            let with_fast = cal.lap_time_s(
+                draw,
+                1,
+                &LapConditions {
+                    faster_passed_by: 3.0,
+                    ..cond(&med, 0.0, 5.0, 30.0)
+                },
+            );
+            assert!((with_slow - base * (2.0 * slow).exp()).abs() < 1e-9);
+            assert!((with_fast - base * (3.0 * fast).exp()).abs() < 1e-9);
+        }
     }
 }
