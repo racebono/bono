@@ -547,7 +547,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
 
 /// Bodywork damage summed over the zones `cars_now.body_damage` names (`front 2, rear 1`): 0 for
 /// `none`, or when it isn't known
-fn body_severity(zones: Option<&str>) -> u32 {
+pub(super) fn body_severity(zones: Option<&str>) -> u32 {
     (zones.into_iter().flat_map(|zones| zones.split(", ")))
         .filter_map(|zone| zone.rsplit_once(' ')?.1.parse::<u32>().ok())
         .sum()

@@ -12,6 +12,9 @@ pub const ANSWER_EXCHANGES: usize = 8;
 /// How many exchanges [`SpokenTranscript::for_orchestrator`] is asked for (the design's 3–5)
 #[allow(dead_code)] // the website picks the Orchestrator's own
 pub const ORCHESTRATOR_EXCHANGES: usize = 4;
+/// How many proactive calls [`SpokenTranscript::for_commentary`] keeps alongside the last pilot
+/// exchange
+pub const COMMENTARY_PROACTIVE_CALLS: usize = 3;
 
 /// Who said it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -92,6 +95,30 @@ impl SpokenTranscript {
     /// Everything kept, oldest first, for Easy and Hard.
     pub fn for_answer(&self) -> Vec<TranscriptEntry> {
         entries(self.said.iter())
+    }
+
+    /// The last pilot exchange and up to the last [`COMMENTARY_PROACTIVE_CALLS`] proactive calls,
+    /// in chronological order, for unasked commentary remarks.
+    pub fn for_commentary(&self) -> Vec<TranscriptEntry> {
+        let last_exchange = self
+            .said
+            .iter()
+            .rposition(|said| matches!(said, Said::Exchange { .. }));
+        let first_call = self
+            .said
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, said)| matches!(said, Said::ProactiveCall(_)))
+            .nth(COMMENTARY_PROACTIVE_CALLS - 1)
+            .map_or(0, |(i, _)| i);
+        entries(self.said.iter().enumerate().filter_map(|(i, said)| {
+            let keep = match said {
+                Said::Exchange { .. } => Some(i) == last_exchange,
+                Said::ProactiveCall(_) => i >= first_call,
+            };
+            keep.then_some(said)
+        }))
     }
 
     /// The last `max_exchanges` exchanges and the proactive calls among and after them, oldest
@@ -275,6 +302,57 @@ mod tests {
 
         assert!(transcript.for_answer().is_empty());
         assert!(transcript.for_orchestrator(4).is_empty());
+        assert!(transcript.for_commentary().is_empty());
+    }
+
+    #[test]
+    fn for_commentary_keeps_last_exchange_and_last_three_proactive_calls_in_order() {
+        let mut transcript = SpokenTranscript::new(8);
+        assert!(transcript.for_commentary().is_empty());
+
+        // Calls only: capped at 3
+        for i in 0..5 {
+            transcript.push_proactive_call(format!("early {i}"));
+        }
+        assert_eq!(
+            transcript.for_commentary(),
+            vec![
+                entry(Role::Assistant, "[Proactive call] early 2"),
+                entry(Role::Assistant, "[Proactive call] early 3"),
+                entry(Role::Assistant, "[Proactive call] early 4"),
+            ]
+        );
+
+        // Mix of exchanges and calls: keeps only the latest exchange and the 3 latest calls,
+        // preserving their original chronological order
+        let mut transcript = SpokenTranscript::new(8);
+        transcript.push_exchange("Old question?".into(), "Old answer.".into());
+        transcript.push_proactive_call("call 0".into());
+        transcript.push_proactive_call("call 1".into());
+        transcript.push_exchange("Gap behind?".into(), "Two seconds.".into());
+        transcript.push_proactive_call("call 2".into());
+        transcript.push_proactive_call("call 3".into());
+
+        assert_eq!(
+            transcript.for_commentary(),
+            vec![
+                entry(Role::Assistant, "[Proactive call] call 1"),
+                entry(Role::User, "Gap behind?"),
+                entry(Role::Assistant, "Two seconds."),
+                entry(Role::Assistant, "[Proactive call] call 2"),
+                entry(Role::Assistant, "[Proactive call] call 3"),
+            ]
+        );
+
+        // Exchanges only: keeps only the last exchange
+        let mut transcript = SpokenTranscript::new(8);
+        for i in 0..4 {
+            transcript.push_exchange(format!("q{i}"), format!("a{i}"));
+        }
+        assert_eq!(
+            transcript.for_commentary(),
+            vec![entry(Role::User, "q3"), entry(Role::Assistant, "a3")]
+        );
     }
 
     #[test]

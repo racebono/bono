@@ -60,6 +60,8 @@ pub fn pulse_sample(
          c.finish_status, c.speed_kmh, c.under_yellow, \
          MAX(COALESCE(c.engine_damage, 0), COALESCE(c.transmission_damage, 0), \
          COALESCE(c.aero_damage, 0), COALESCE(c.suspension_damage, 0)) AS damage, \
+         c.body_damage, EXISTS (SELECT 1 FROM wheels_now w WHERE w.vehicle_id = c.vehicle_id \
+         AND (w.flat OR w.detached)) AS tire_flat_or_detached, \
          (SELECT l.contact FROM lap_stats l WHERE l.vehicle_id = c.vehicle_id AND l.lap = c.lap) \
          AS contact, s.stint_number, s.margin_laps \
          FROM race_state r JOIN cars_now c ON c.is_player = 1 \
@@ -150,6 +152,8 @@ pub fn pulse_sample(
         )?
         .flatten(),
         mech_damage_max: r.f("damage"),
+        body_damage: derived::body_severity(r.text("body_damage")),
+        tire_flat_or_detached: r.b("tire_flat_or_detached"),
         live_tyres,
         fuel_margin_laps: r.f("margin_laps"),
         worst_repeated_corner,
@@ -578,6 +582,24 @@ mod tests {
         conn.execute("UPDATE wheels_now SET reading_age_s = 300", [])
             .unwrap();
         assert_eq!(sample(&conn, &mut PulseWatch::default()).live_tyres, None);
+
+        // Bodywork damage severity and flat/detached wheel flags populate from derived tables
+        assert_eq!((s.body_damage, s.tire_flat_or_detached), (0, false));
+        conn.execute(
+            "UPDATE cars_now SET body_damage = 'front 2, rear 1' WHERE vehicle_id = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE wheels_now SET flat = 1 WHERE vehicle_id = 1 AND wheel = 2",
+            [],
+        )
+        .unwrap();
+        let damaged = sample(&conn, &mut PulseWatch::default());
+        assert_eq!(
+            (damaged.body_damage, damaged.tire_flat_or_detached),
+            (3, true)
+        );
     }
 
     #[test]

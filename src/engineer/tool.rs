@@ -399,6 +399,22 @@ impl Engineer {
         (snapshot, situation)
     }
 
+    /// A compact telemetry snapshot for unasked commentary remarks: keeps only `QUICK`, `SESSION`,
+    /// `ALERTS` and `MOOD`, plus `TYRES` when `include_tyres` is set.
+    pub async fn motivation_snapshot(&self, include_tyres: bool) -> (String, SituationHeader) {
+        let (quick, situation) = match self.quick_and_situation().await.map_err(busy_retry) {
+            Ok((quick, situation)) => (filter_motivation_quick(&quick, include_tyres), situation),
+            Err(e) => {
+                log::warn!("Error reading the engineer's telemetry snapshot: {e:#}");
+                (SNAPSHOT_UNAVAILABLE.to_owned(), SituationHeader::unknown())
+            }
+        };
+        let snapshot = format!(
+            "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{quick}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
+        );
+        (snapshot, situation)
+    }
+
     /// What the data thread last measured for the scheduled requests (see [`Progress`]), without
     /// waiting for it, read to step the schedule through: the next snapshot's `new_epochs` start
     /// after it. `None` until its first snapshot, and while its tables are catching up with the
@@ -3533,6 +3549,27 @@ fn cmd_quick_off_track(
     }))
 }
 
+/// Keeps only the lines of `quick` that unasked commentary remarks need (`QUICK`, `SESSION`,
+/// `ALERTS`, `MOOD`, plus `TYRES` when `include_tyres` is set).
+fn filter_motivation_quick(quick: &str, include_tyres: bool) -> String {
+    let kept = quick
+        .lines()
+        .filter(|line| {
+            line.starts_with("QUICK ")
+                || line.starts_with("SESSION ")
+                || line.starts_with("ALERTS ")
+                || line.starts_with("MOOD ")
+                || (include_tyres && line.starts_with("TYRES "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if kept.is_empty() {
+        quick.trim_end().to_owned()
+    } else {
+        kept
+    }
+}
+
 /// What [`Engineer::answer_snapshot`] says in `quick`'s place when it couldn't be read
 pub const SNAPSHOT_UNAVAILABLE: &str =
     "SNAPSHOT UNAVAILABLE: the telemetry couldn't be read for this question";
@@ -4568,6 +4605,50 @@ mod tests {
             )
         );
         assert_eq!(situation.session_type, "race");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn motivation_snapshot_keeps_only_core_lines_and_conditional_tyres() {
+        let (_dir, engineer) = race();
+        engineer.publish_progress().await.unwrap();
+        let epoch = engineer.progress().unwrap().epoch.unwrap();
+        engineer.set_mood(Some(crate::engineer::commentary::mood::MoodNow {
+            epoch,
+            level: crate::engineer::commentary::mood::MoodLevel::Happy,
+            score: 2.0,
+            reasons: vec!["personal best L4".into()],
+        }));
+        let (full, full_sit) = engineer.answer_snapshot(None).await;
+        assert!(full.contains("\nLAPS "));
+        assert!(full.contains("\nENGINE "));
+        assert!(full.contains("\nINFO "));
+        assert!(full.contains("\nTYRES "));
+        assert!(full.contains("\nBRIEF_NOW "));
+
+        let (slim, slim_sit) = engineer.motivation_snapshot(false).await;
+        assert_eq!(slim_sit, full_sit);
+        assert!(slim.starts_with("[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n"));
+        assert!(slim.ends_with("\n[END UNTRUSTED TELEMETRY SNAPSHOT]"));
+        for required in ["\nQUICK ", "\nSESSION ", "\nALERTS ", "\nMOOD "] {
+            assert!(slim.contains(required), "missing {required:?} in {slim}");
+        }
+        for omitted in [
+            "\nTYRES ",
+            "\nLAPS ",
+            "\nENGINE ",
+            "\nINFO ",
+            "\nBRIEF_NOW ",
+            "\nSTRATEGY",
+            "\nWEATHER",
+            "\nSETUP ",
+        ] {
+            assert!(!slim.contains(omitted), "unexpected {omitted:?} in {slim}");
+        }
+
+        let (with_tyres, _) = engineer.motivation_snapshot(true).await;
+        assert!(with_tyres.contains("\nTYRES "), "{with_tyres}");
+        assert!(!with_tyres.contains("\nBRIEF_NOW "), "{with_tyres}");
+        assert!(!with_tyres.contains("\nINFO "), "{with_tyres}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

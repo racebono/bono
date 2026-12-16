@@ -1459,10 +1459,12 @@ impl Engineer {
         {
             self.quiet.last_qa_finished_s = now_s;
         }
+        let hearing = (self.hearing)
+            .is_some_and(|released| self.now().saturating_duration_since(released) < HEARING_WAIT);
         let quiet = QuietState {
             analyst_running: self.analyst.is_running(),
             analyst_call_active: calling,
-            turn_active: self.turn.is_some() || self.scheduled.is_some(),
+            turn_active: self.turn.is_some() || self.scheduled.is_some() || self.talking || hearing,
             recent_analyst_rival_stop_s: self.analyst.last_rival_stop_s(),
             ..self.quiet
         };
@@ -1494,8 +1496,8 @@ impl Engineer {
         };
         let (session, before) = (&self.session, &self.played_before_session);
         let said = || match session {
-            Some(session) => lock(&session.transcript).for_answer(),
-            None => spoken_transcript(before).for_answer(),
+            Some(session) => lock(&session.transcript).for_commentary(),
+            None => spoken_transcript(before).for_commentary(),
         };
         let remarks = self.commentary.update(rt, input, said);
         if !enabled || !self.commentary.is_running() {
@@ -7969,6 +7971,61 @@ mod tests {
             }
         });
         assert!(answer.send(Ok("Good race.".into())).is_err());
+    }
+
+    #[test]
+    fn talking_and_hearing_hold_commentary_and_transcript_is_trimmed() {
+        let (mut scripted, mut asked) = Scripted::commenting();
+        // Populate more than 1 exchange and more than 3 proactive calls
+        {
+            let session = scripted.engineer.session.as_ref().unwrap();
+            let mut transcript = lock(&session.transcript);
+            transcript.push_exchange("Old Q?".into(), "Old A.".into());
+            for i in 0..4 {
+                transcript.push_proactive_call(format!("call {i}"));
+            }
+            transcript.push_exchange("Latest Q?".into(), "Latest A.".into());
+        }
+
+        // Start a session, then hold the talk button before a chequered-flag moment arrives
+        let sample = commentary::worker::tests::sample("race");
+        scripted.then(|pulse| *pulse = sample);
+        scripted.engineer.talk(true);
+        scripted.then(|pulse| pulse.player_finished = true);
+        scripted
+            .runtime
+            .block_on(commentary::worker::tests::nothing(&mut asked));
+
+        // Release PTT: `hearing` still holds commentary for HEARING_WAIT
+        scripted.engineer.talk(false);
+        assert!(scripted.engineer.hearing.is_some());
+        scripted.then(|pulse| pulse.session_time_s += 2.0);
+        scripted
+            .runtime
+            .block_on(commentary::worker::tests::nothing(&mut asked));
+
+        // Once HEARING_WAIT elapses with no transcription, commentary fires with trimmed transcript
+        scripted.wait(HEARING_WAIT);
+        scripted.then(|pulse| pulse.session_time_s += 15.0);
+        let (remark, _) = scripted
+            .runtime
+            .block_on(commentary::worker::tests::next(&mut asked));
+        let texts: Vec<&str> = remark
+            .request
+            .transcript
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "[Proactive call] call 1",
+                "[Proactive call] call 2",
+                "[Proactive call] call 3",
+                "Latest Q?",
+                "Latest A.",
+            ]
+        );
     }
 
     #[test]

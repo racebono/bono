@@ -72,6 +72,10 @@ pub struct PulseSample {
     pub nearest_car_track_gap_s: Option<f64>,
     /// The most damaged mechanical part (0-1)
     pub mech_damage_max: Option<f64>,
+    /// Bodywork damage summed over the car's zones (0 for none or unknown)
+    pub body_damage: u32,
+    /// Any tyre currently flat or wheel detached
+    pub tire_flat_or_detached: bool,
     pub live_tyres: Option<LiveTyrePulse>,
     /// Laps of fuel or energy left over at the flag
     pub fuel_margin_laps: Option<f64>,
@@ -236,6 +240,8 @@ pub struct CommentaryThresholds {
     pub wear_spike: f64,
     /// A wear spike is also this many points of tyre life more than usual: a lap's wobble isn't
     pub wear_spike_min_delta_pct: f64,
+    /// One lap can't wear half a tyre on track: above this is a puncture or a tyre change
+    pub wear_spike_max_pct: f64,
     /// A wear spike this many points over usual, on a lap without an impact, is the pilot's lockup
     pub heavy_wear_spike_delta_pct: f64,
     pub margin_safe_laps: f64,
@@ -289,6 +295,7 @@ impl Default for CommentaryThresholds {
             ignored_after_laps: 2,
             wear_spike: 1.35,
             wear_spike_min_delta_pct: 1.0,
+            wear_spike_max_pct: 50.0,
             heavy_wear_spike_delta_pct: 1.5,
             margin_safe_laps: 0.5,
             margin_tight_laps: 0.1,
@@ -698,8 +705,10 @@ impl Session {
     /// Notes when somebody else may have had a hand in what happens
     fn follow_safety(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
         let damaged = (self.previous.mech_damage_max.zip(s.mech_damage_max))
-            .is_some_and(|(before, now)| now - before > t.blame_damage);
+            .is_some_and(|(before, now)| now - before > t.blame_damage)
+            || s.body_damage > self.previous.body_damage;
         let hit = damaged
+            || s.tire_flat_or_detached
             || s.contact
             || s.last_impact_ago_s
                 .is_some_and(|ago| ago <= t.blame_clear_s);
@@ -1018,6 +1027,7 @@ impl Session {
             && !hit_on_lap
             && let Some((wear, usual)) = tyres.wear_pct.zip(tyres.stint_wear_pct)
             && usual > 0.0
+            && wear < t.wear_spike_max_pct
             && wear >= usual * t.wear_spike
             && wear - usual >= t.wear_spike_min_delta_pct
         {
@@ -2246,11 +2256,47 @@ mod tests {
         run.s.laps_completed += 1;
         assert_eq!(run.tick().or_else(|| run.wait(5)), None);
 
-        // Whereas a green lap on the track still says it
+        // Even on a green lap on track, losing half a tyre in one lap is a puncture or change
         let mut run = start();
+        assert_eq!(run.end_lap(100.0, false).or_else(|| run.wait(3)), None);
+        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
+
+        // Whereas a plausible green-lap wear spike on track still says it
+        let mut run = Run::new("lmu", "race");
+        wear(&mut run, 4.5, 0.3);
         let moment = run.end_lap(100.0, false).or_else(|| run.wait(3)).unwrap();
         assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
-        assert!(moment.summary.starts_with("Tyre wear jumped to 96.7 percent"));
+        assert!(moment.summary.starts_with("Tyre wear jumped to 4.5 percent"));
+    }
+
+    #[test]
+    fn wear_spike_ignores_flat_tyre_and_bodywork_damage_across_pit_exit() {
+        // Flat tyre mid-lap clears after pit exit, but the hit lap still suppresses the wear spike
+        let mut run = Run::new("lmu", "race");
+        run.s.tire_flat_or_detached = true;
+        run.wait(10);
+        run.s.tire_flat_or_detached = false;
+        wear(&mut run, 5.2, 0.6);
+        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3));
+        let kinds = moment.map(|moment| moment.kinds).unwrap_or_default();
+        assert!(!kinds.contains(&MomentKind::TyreOrBrakeDrift), "{kinds:?}");
+        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
+
+        // Bodywork damage jump (without mechanical damage or contact) also suppresses that lap
+        let mut run = Run::new("lmu", "race");
+        run.s.body_damage = 4;
+        run.wait(5);
+        wear(&mut run, 5.2, 0.6);
+        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3));
+        let kinds = moment.map(|moment| moment.kinds).unwrap_or_default();
+        assert!(!kinds.contains(&MomentKind::TyreOrBrakeDrift), "{kinds:?}");
+        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
+
+        // Carrying the same bodywork damage on a later lap does not hide a genuine lockup
+        run.wait(30);
+        wear(&mut run, 2.5, 0.7);
+        let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
+        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
     }
 
     fn wear(run: &mut Run, wear_pct: f64, stint_wear_pct: f64) {
