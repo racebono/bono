@@ -3,7 +3,9 @@
 
 use super::{
     CommentaryOutcome, QueuedCommentary,
-    pulse::{CommentaryMoment, CommentaryThresholds, PulseSample, PulseTracker, QuietState},
+    pulse::{
+        CommentaryMoment, CommentaryThresholds, MomentKind, PulseSample, PulseTracker, QuietState,
+    },
 };
 use crate::{
     account::Account,
@@ -47,6 +49,8 @@ const SILENCE: &str = "[SILENCE]";
 /// The spotter's calls a moment is told with: the latest, from the last while
 const SPOTTER_CALLS: usize = 5;
 const SPOTTER_CALLS_FOR: Duration = Duration::from_secs(30);
+/// How long a commentary request may take before it's dropped so a stall can't outlive the moment
+const WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// One progress snapshot, with the engineer's side of it
 #[derive(Clone, Debug)]
@@ -224,6 +228,15 @@ pub fn spawn_commentary_worker(
     client: Arc<dyn CommentaryClient>,
     unsupported: Arc<AtomicBool>,
 ) -> WorkerHandle {
+    spawn_commentary_worker_with_timeout(tool, client, unsupported, WRITE_TIMEOUT)
+}
+
+fn spawn_commentary_worker_with_timeout(
+    tool: EngineerTool,
+    client: Arc<dyn CommentaryClient>,
+    unsupported: Arc<AtomicBool>,
+    write_timeout: Duration,
+) -> WorkerHandle {
     let (messages, inbox) = mpsc::unbounded_channel();
     let (send, remarks) = mpsc::unbounded_channel();
     let (released_tx, released) = oneshot::channel();
@@ -236,6 +249,7 @@ pub fn spawn_commentary_worker(
         client,
         unsupported,
         clear_mood_on_exit: clear_mood_on_exit.clone(),
+        write_timeout,
         remarks: send,
         tracker: PulseTracker::new(CommentaryThresholds::default()),
         now_s: 0.0,
@@ -257,6 +271,7 @@ struct Worker {
     client: Arc<dyn CommentaryClient>,
     unsupported: Arc<AtomicBool>,
     clear_mood_on_exit: Arc<AtomicBool>,
+    write_timeout: Duration,
     remarks: mpsc::UnboundedSender<QueuedCommentary>,
     tracker: PulseTracker,
     /// The session's time at the last tick
@@ -376,7 +391,17 @@ impl Worker {
         known: Option<CommentaryAccess>,
     ) -> BoxFuture<'static, Result<Reply, MotivationError>> {
         let question = question(&moment.summary, &self.spotter_calls);
-        let (recording, client) = (self.recording.clone(), self.client.clone());
+        let include_tyres = moment.kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                MomentKind::TyreOrBrakeDrift | MomentKind::TyreIgnoredWarning
+            )
+        });
+        let (recording, client, write_timeout) = (
+            self.recording.clone(),
+            self.client.clone(),
+            self.write_timeout,
+        );
         let tick = tick.clone();
         Box::pin(async move {
             let access = match known {
@@ -395,7 +420,7 @@ impl Worker {
                     None
                 }
             };
-            let (snapshot, situation) = tool.answer_snapshot(None).await;
+            let (snapshot, situation) = tool.motivation_snapshot(include_tyres).await;
             let remark = RemarkRequest {
                 game,
                 style: tick.style,
@@ -416,7 +441,11 @@ impl Worker {
                     snapshot,
                 },
             };
-            let text = client.write(remark).await?;
+            let text = tokio::time::timeout(write_timeout, client.write(remark))
+                .await
+                .map_err(|_| {
+                    MotivationError::Other(anyhow::anyhow!("commentary request timed out"))
+                })??;
             Ok(Reply {
                 access,
                 text: Some(text),
@@ -504,8 +533,8 @@ fn question(summary: &str, spotter_calls: &VecDeque<(Instant, String)>) -> Strin
         false => recent.join("; "),
     };
     format!(
-        "Moment: {summary}\nRecent spotter: {recent}.\nSpeak in 1-2 short sentences, at most 25 \
-         words, or reply {SILENCE}."
+        "Moment: {summary}\nRecent spotter: {recent}.\nGive no pit or strategy instruction. \
+         Speak in 1-2 short sentences, at most 25 words, or reply {SILENCE}."
     )
 }
 
@@ -746,6 +775,13 @@ pub(crate) mod tests {
         assert_eq!(request.mode, AnswerMode::Motivation);
         assert!(
             request.question.starts_with("Moment: "),
+            "{}",
+            request.question
+        );
+        assert!(
+            request
+                .question
+                .contains("Give no pit or strategy instruction."),
             "{}",
             request.question
         );
@@ -1098,5 +1134,57 @@ pub(crate) mod tests {
         let released = tokio::time::timeout(Duration::from_secs(10), released).await;
         assert!(matches!(released, Ok(Ok(()))));
         assert!(run.tool.mood(1).is_some());
+    }
+
+    #[tokio::test]
+    async fn stalled_commentary_request_times_out_and_does_not_block_next_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = tool(&dir, "lmu");
+        let (website, mut requests) = Website::new(CommentaryAccess::Subscriber);
+        let mut worker = spawn_commentary_worker_with_timeout(
+            tool,
+            website,
+            Arc::default(),
+            Duration::from_millis(50),
+        );
+        let mut tick = CommentaryTick {
+            sample: sample("race"),
+            quiet: QuietState::default(),
+            remarks: true,
+            pilot_asked: false,
+            style: EngineerStyle::Spicy,
+            corner_names: true,
+            has_pit: true,
+            lang: arrstr!("en"),
+            transcript: Vec::new(),
+        };
+        let _ = worker.messages.send(Message::Tick(Box::new(tick.clone())));
+
+        let stop = |tick: &mut CommentaryTick, after_s: f64| {
+            tick.sample.session_time_s += after_s;
+            tick.sample.lap += 1;
+            let rival = tick.sample.rival_behind.as_mut().unwrap();
+            rival.in_pit_lane = false;
+            let _ = worker.messages.send(Message::Tick(Box::new(tick.clone())));
+            tick.sample.session_time_s += 1.0;
+            let rival = tick.sample.rival_behind.as_mut().unwrap();
+            (rival.in_pit_lane, rival.pit_stops) = (true, rival.pit_stops + 1);
+            let _ = worker.messages.send(Message::Tick(Box::new(tick.clone())));
+            tick.sample.session_time_s += 2.0;
+            let _ = worker.messages.send(Message::Tick(Box::new(tick.clone())));
+        };
+
+        // First request hangs: worker drops it after the timeout
+        stop(&mut tick, 0.0);
+        let (_asked, stalled) = next(&mut requests).await;
+        nothing(&mut worker.remarks).await;
+        assert!(stalled.send(Ok("Too late.".into())).is_err());
+
+        // Subsequent moment succeeds normally
+        stop(&mut tick, 100.0);
+        let (_asked, answer) = next(&mut requests).await;
+        answer.send(Ok("Moreau boxed.".into())).unwrap();
+        let remark = next(&mut worker.remarks).await;
+        assert_eq!(remark.text, "Moreau boxed.");
     }
 }

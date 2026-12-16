@@ -242,6 +242,7 @@ impl AnswerClient {
                 orchestrator: None,
                 easy: &self.prompts.easy,
                 hard: &self.prompts.hard,
+                motivation: self.prompts.motivation.as_deref(),
             },
             tools: ToolDefs {
                 easy: &self.tools.easy,
@@ -292,6 +293,7 @@ impl AnswerClient {
                     orchestrator: first.then_some(self.prompts.orchestrator.as_str()),
                     easy: &self.prompts.easy,
                     hard: &self.prompts.hard,
+                    motivation: None,
                 },
                 tools: ToolDefs {
                     easy: if last { &[] } else { &self.tools.easy },
@@ -621,6 +623,9 @@ struct Prompts<'a> {
     orchestrator: Option<&'a str>,
     easy: &'a str,
     hard: &'a str,
+    /// Unasked commentary turns only
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motivation: Option<&'a str>,
 }
 
 /// The tools offered: none in the turn's last round
@@ -835,6 +840,7 @@ mod tests {
             orchestrator: "Route it.".into(),
             easy: "Answer fast.".into(),
             hard: "Answer well.".into(),
+            motivation: Some("Remark briefly.".into()),
         };
         let client = AnswerClient::new(lease.clone(), prompts, build_tools(true, false));
         (client, lease)
@@ -1064,6 +1070,8 @@ mod tests {
         assert!(motivation["snapshot"].as_str().unwrap().contains("QUICK"));
         assert_eq!(motivation["prompts"]["easy"], pilot["prompts"]["easy"]);
         assert_eq!(motivation["prompts"]["hard"], pilot["prompts"]["hard"]);
+        assert_eq!(motivation["prompts"]["motivation"], "Remark briefly.");
+        assert!(pilot["prompts"].get("motivation").is_none());
         assert_eq!(motivation["tools"].to_string(), pilot["tools"].to_string());
     }
 
