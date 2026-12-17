@@ -2,12 +2,12 @@
 //! settings they run under. The API is undocumented, so only settings whose meaning and unit Studio
 //! 397's `Settings.JSON` comments give, or every tool agrees on, are read; the rest are left out.
 
+use crate::LocalApi;
 use bono_sim::{
     sql::Event,
     sys::{bono_event_rule, bono_event_session},
 };
 use serde_json::Value;
-use std::time::Duration;
 
 const INFO_PATH: &str = "/rest/sessions/GetSessionsInfoForEvent";
 const SETTINGS_PATH: &str = "/rest/sessions";
@@ -20,15 +20,9 @@ const SESSIONS: [(&str, &str); 4] = [
 ];
 
 /// The event as of `session_time`, or `None` if either request doesn't get an answer (in time).
-pub fn fetch(session_time: f64) -> Option<Event> {
-    // About 3 s per request
-    let agent = crate::local_agent(Duration::from_millis(750));
-    let get = |url: &str| -> Option<String> {
-        agent.get(url).call().ok()?.body_mut().read_to_string().ok()
-    };
-
-    let info = get(&crate::rest_url(INFO_PATH))?;
-    let settings = get(&crate::rest_url(SETTINGS_PATH))?;
+pub fn fetch(api: &LocalApi, session_time: f64) -> Option<Event> {
+    let info = api.get(INFO_PATH)?;
+    let settings = api.get(SETTINGS_PATH)?;
     parse(&info, &settings, session_time)
 }
 
