@@ -926,24 +926,22 @@ mod tests {
     async fn saves_the_session_track_next_to_the_database() {
         use crate::sqlite::Database;
         use bono_sim::{
-            recorder::{DATABASE, Recorder},
+            recorder::Recorder,
             sys::bono_session_info,
         };
 
         let prefs = tempfile::tempdir().unwrap();
         let game = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(game.path(), None).unwrap();
+        let recorder = Recorder::new(game.path()).unwrap();
         let mut session = bono_session_info::default();
         session.track = Some("Autódromo José Carlos Pace".to_owned()).into();
         recorder.push_scoring(session, Vec::new());
+        recorder.flush();
+        let db_path = recorder.active_path().unwrap();
         drop(recorder);
 
         let one = std::num::NonZeroUsize::new(1).unwrap();
-        let db = Pool::new(
-            Database::read_only(Arc::new(game.path().join(DATABASE))),
-            one,
-            one,
-        );
+        let db = Pool::new(Database::read_only(Arc::new(db_path)), one, one);
         let manifest = Arc::new(Mutex::new(
             Manifest::new(reqwest::Client::new(), prefs.path())
                 .await

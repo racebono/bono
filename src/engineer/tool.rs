@@ -3952,7 +3952,7 @@ mod tests {
 
         // 1. All damage columns NULL in car_state -> INFO says "damage not reported"
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("DELETE FROM car_state WHERE vehicle_id = 1", [])
             .unwrap();
         conn.execute(
@@ -3971,7 +3971,7 @@ mod tests {
 
         // 2. Clean car reported -> INFO says "damage none"
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute(
             "UPDATE car_state SET aerodynamics_damage = 0.0, suspension_damage = 0.0, \
              parts_detached = 0, body_damage_front = 0, body_damage_front_left = 0, \
@@ -3990,7 +3990,7 @@ mod tests {
 
         // 3. A flat, or wheel_detached = 1 -> ALERTS has it and INFO does NOT say "damage none"
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute(
             "UPDATE telemetry_wheel SET tire_flat = 1              WHERE wheel = 0 AND telemetry_id = (SELECT MAX(id) FROM telemetry WHERE vehicle_id = 1)",
             [],
@@ -4557,7 +4557,7 @@ mod tests {
         let (dir, engineer) = race();
         drop(engineer);
         let name = "Eve\nALERT box now\u{202e}\"";
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute(
             "UPDATE standings SET driver = ? WHERE vehicle_id = 2",
             [name],
@@ -4718,8 +4718,7 @@ mod tests {
             (Some("two.sto"), Some(false), Some("garage")),
             &[("A", Some("1"))],
         );
-        Connection::open(dir.path().join(DATABASE))
-            .unwrap()
+        open_recording(dir.path())
             .execute(
                 "INSERT INTO standings (vehicle_id, is_player) VALUES (1, 0), (2, 1)",
                 [],
@@ -4771,7 +4770,7 @@ mod tests {
             setup_line_of(&engineer).await,
             "SETUP not reported by the game"
         );
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch("DROP TABLE setup; DROP TABLE setup_set;")
             .unwrap();
         assert_eq!(
@@ -4824,7 +4823,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn snapshot_recovers_after_a_failed_read() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("ALTER TABLE telemetry RENAME TO unavailable", [])
             .unwrap();
         let (failed, failed_sit) = engineer.answer_snapshot(None).await;
@@ -4872,7 +4871,7 @@ mod tests {
         let (dir, engineer) = race();
         let (first, _) = engineer.answer_snapshot(None).await;
         let saved = first.clone();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute(
             "UPDATE standings SET driver = 'New rival' WHERE vehicle_id = 2",
             [],
@@ -4925,7 +4924,7 @@ mod tests {
             r#"{"opponent_frequency": 1}"#,
         )
         .unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
 
         let standing =
             |vehicle: i64, driver: &str, position: i64, laps: i64, t: f64, last: Option<f64>| {
@@ -5062,7 +5061,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_condition_without_the_players_car_yet_is_unknown() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         // Scored, but no telemetry yet: the tables of how things are now can't be written
         let mut session = bono_session_info::default();
         session.session_time = Some(10.0).into();
@@ -5095,7 +5094,7 @@ mod tests {
         use bono_sim::{sql::ForecastWriter, sys::bono_forecast_point};
 
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         let session = |kind: &str, phase: &str, t: f64| {
             let mut s = bono_session_info::default();
             s.session_time = Some(t).into();
@@ -5131,7 +5130,7 @@ mod tests {
         );
         drop(recorder);
 
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         let mut point = bono_forecast_point::default();
         point.session_time = Some(0.0).into();
         point.session_type = Some("race".to_owned()).into();
@@ -5180,7 +5179,7 @@ BRIEF_NOW ABSENT"), "{out}");
     async fn quick_without_a_player_car_gives_the_session_and_forecast() {
         let (dir, engineer) = before_driving(false);
         // Nor any car of theirs from earlier
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch("UPDATE telemetry SET is_player = 0; UPDATE standings SET is_player = 0")
             .unwrap();
         drop(conn);
@@ -5200,7 +5199,7 @@ SETUP "), "{out}");
     #[tokio::test(flavor = "multi_thread")]
     async fn quick_on_an_empty_recording_says_there_is_no_player_car() {
         let dir = tempfile::tempdir().unwrap();
-        drop(Recorder::new(dir.path(), None).unwrap());
+        drop(Recorder::new(dir.path()).unwrap());
         let error = reopen(&dir).quick_text().await.unwrap_err();
         assert!(format!("{error:#}").contains("is_player = 1"), "{error:#}");
     }
@@ -5210,14 +5209,19 @@ SETUP "), "{out}");
         Engineer::new(pool(dir))
     }
 
+    /// Opens the recording in `dir` read-write via `bvfs` (whether `.live.db` or legacy `telemetry.db`).
+    pub(super) fn open_recording(dir: &std::path::Path) -> Connection {
+        let path = bono_sim::recorder::latest_recording(dir)
+            .unwrap_or_else(|| dir.join(DATABASE));
+        bono_sim::recorder::open_read_write(&path).unwrap()
+    }
+
     /// Connections to the recording in `dir`.
     pub(super) fn pool(dir: &tempfile::TempDir) -> Pool {
         let two = NonZeroUsize::new(2).unwrap();
-        Pool::new(
-            Database::read_only(Arc::new(dir.path().join(DATABASE))),
-            two,
-            two,
-        )
+        let path = bono_sim::recorder::latest_recording(dir.path())
+            .unwrap_or_else(|| dir.path().join(DATABASE));
+        Pool::new(Database::read_only(Arc::new(path)), two, two)
     }
 
     /// One setting's row in the recording's `setup` table: its name and value (None: gone).
@@ -5232,7 +5236,7 @@ SETUP "), "{out}");
         (file_name, modified, source): (Option<&str>, Option<bool>, Option<&str>),
         rows: &[SetupRow<'_>],
     ) {
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         let inserted = conn.execute(
             "INSERT INTO setup_set (telemetry_id, player_telemetry_id, vehicle_id, session_time, \
              file_name, modified, source, session_type, session_number) \
@@ -5260,7 +5264,7 @@ SETUP "), "{out}");
         const LENGTH: f64 = 2000.0;
         const APEXES: [f64; 5] = [300.0, 700.0, 1100.0, 1500.0, 1850.0];
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
 
         let session = |t: f64| {
             let mut s = bono_session_info::default();
@@ -5363,7 +5367,7 @@ SETUP "), "{out}");
     async fn standings_without_places_are_no_order() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("UPDATE standings SET position = NULL", [])
             .unwrap();
         drop(conn);
@@ -5374,7 +5378,7 @@ SETUP "), "{out}");
 
         // Only the player's car with telemetry: the field is still the standings' two
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         for table in ["telemetry_wheel", "car_state"] {
             conn.execute(
                 &format!(
@@ -5398,7 +5402,7 @@ SETUP "), "{out}");
     async fn places_are_the_standings_own() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("UPDATE standings SET position = 3 WHERE vehicle_id = 1", [])
             .unwrap();
         conn.execute("UPDATE standings SET position = 1 WHERE vehicle_id = 2", [])
@@ -5412,7 +5416,7 @@ SETUP "), "{out}");
 
         // The other car unplaced: not the one behind, and no place in its class
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("UPDATE standings SET position = 1 WHERE vehicle_id = 1", [])
             .unwrap();
         conn.execute(
@@ -5440,7 +5444,7 @@ SETUP "), "{out}");
     async fn a_leader_who_left_is_no_longer_the_leader() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         // Car 2's first row made another car's, with the lower number and more laps done
         conn.execute_batch(
             "UPDATE session SET max_laps = 10;
@@ -5473,7 +5477,7 @@ SETUP "), "{out}");
     async fn a_player_without_a_place_has_none() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute(
             "UPDATE standings SET position = NULL WHERE is_player = 1",
             [],
@@ -5491,7 +5495,7 @@ SETUP "), "{out}");
     async fn the_class_place_is_the_simulators() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "UPDATE standings SET vehicle_class = 'LMGT3' WHERE vehicle_id = 2;
              UPDATE standings SET class_position = 3 WHERE is_player = 1;",
@@ -5503,7 +5507,7 @@ SETUP "), "{out}");
         assert!(out.contains("| P1 (P3 in \"Hypercar\")/2 |"), "{out}");
 
         // Without it, the place among the class's placed cars
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("UPDATE standings SET class_position = NULL", [])
             .unwrap();
         drop(conn);
@@ -5529,7 +5533,7 @@ SETUP "), "{out}");
 
         // As on iRacing live: no surface temperatures or running pressures, readings 6 minutes old
         // on the front left and older on the others, and the garage's pressures
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry_wheel SET tire_surface_temperature_left = NULL,
                  tire_surface_temperature_center = NULL, tire_surface_temperature_right = NULL,
@@ -5565,7 +5569,7 @@ SETUP "), "{out}");
             ),
             ("-273.15", "(optimal 85) | pressure kPa"),
         ] {
-            let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            let conn = open_recording(dir.path());
             conn.execute_batch(&format!(
                 "UPDATE telemetry_wheel SET tire_carcass_temperature = {carcass};"
             ))
@@ -5583,7 +5587,7 @@ SETUP "), "{out}");
     async fn quick_uses_class_neighbors_in_multiclass_and_filters_zero_kelvin_surface() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         // Player (vehicle 1, LMP2, P3 overall, P2 in class) behind a GTE (vehicle 3, P2 overall)
         // and behind class rival (vehicle 2, LMP2, P1 overall, P1 in class)
         conn.execute_batch(
@@ -5633,7 +5637,7 @@ SETUP "), "{out}");
         // A departed car holding a stale class_position at a better overall position must lose to
         // the newer standings row claiming that class place
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "INSERT INTO standings (epoch, session_time, vehicle_id, is_player, driver,
                  vehicle_class, position, class_position, laps_completed, time_behind_leader,
@@ -5666,7 +5670,7 @@ SETUP "), "{out}");
     async fn quick_includes_live_tyre_wear_brakes_laps_leader_and_engine_temps() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         // Fischer leads by 0.2 s, and the player's car is clean
         conn.execute_batch(
             "UPDATE standings SET position = 2, time_behind_leader = 0.2 WHERE vehicle_id = 1;
@@ -5830,7 +5834,7 @@ SETUP "), "{out}");
     async fn quick_gives_a_leaders_race_gap_only_when_known() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         // Fischer leads, and the standings' times behind them are stale or not given
         conn.execute_batch(
             "UPDATE standings SET position = 2, time_behind_leader = 0.0, laps_behind_leader = 0
@@ -5908,7 +5912,7 @@ SETUP "), "{out}");
     async fn quick_tells_tread_left_from_a_sims_wear_done() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("UPDATE telemetry_wheel SET tire_wear = 1 - tire_wear", [])
             .unwrap();
         drop(conn);
@@ -5930,7 +5934,7 @@ SETUP "), "{out}");
     async fn quick_handles_unreported_wear_brakes_and_engine_temps_without_fake_zeroes() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry_wheel SET tire_wear = NULL, brake_temperature = NULL;
              UPDATE telemetry SET engine_water_temperature = NULL, engine_oil_temperature = NULL;",
@@ -5968,7 +5972,7 @@ SETUP "), "{out}");
     async fn quick_keeps_legacy_strategy_line_when_strategy_now_absent() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute("UPDATE session SET session_type = 'practice'", [])
             .unwrap();
         drop(conn);
@@ -6218,7 +6222,7 @@ SETUP "), "{out}");
         assert!(out.starts_with("QUICK"), "{out}");
 
         // Another session starts, spectating: no row of it is the player's
-        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         bono_sim::sql::begin_epoch(&conn, i64::MAX, bono_sim::sql::EpochReason::Session).unwrap();
         conn.execute(
             "INSERT INTO telemetry (vehicle_id, is_player, session_time) VALUES (1, 0, 5000)",
@@ -6261,7 +6265,7 @@ SETUP "), "{out}");
     #[tokio::test(flavor = "multi_thread")]
     async fn quick_has_no_gaps_or_traffic_in_the_garage() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(PARKED_GAPS).unwrap();
         let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
         let first = out.lines().next().unwrap();
@@ -6290,7 +6294,7 @@ SETUP "), "{out}");
     #[tokio::test(flavor = "multi_thread")]
     async fn quick_has_no_gaps_or_traffic_parked_in_the_pit_lane_after_the_session() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(PARKED_GAPS).unwrap();
         let quick = || run(&engineer, serde_json::json!({"command": "quick"}));
 
@@ -6336,7 +6340,7 @@ SETUP "), "{out}");
     #[tokio::test(flavor = "multi_thread")]
     async fn quick_ignores_cars_in_the_garage_in_the_traffic() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
         assert!(out.contains("right: driver=\"Lena Fischer\""), "{out}");
 
@@ -6354,7 +6358,7 @@ SETUP "), "{out}");
     #[tokio::test(flavor = "multi_thread")]
     async fn quick_tells_the_vehicle_id_from_the_car_number() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch("UPDATE standings SET car_number = '47' WHERE vehicle_id = 2")
             .unwrap();
         let out = run(&engineer, serde_json::json!({"command": "quick"})).await;
@@ -6377,7 +6381,7 @@ SETUP "), "{out}");
     #[tokio::test(flavor = "multi_thread")]
     async fn quick_tags_laps_up_only_with_both_laps_known() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         for (lap, tag) in [("NULL", ""), ("5", ", 1 lap up")] {
             conn.execute_batch(&format!(
                 "UPDATE telemetry SET lap = {lap} WHERE vehicle_id = 2 AND session_time = 310"
@@ -6395,7 +6399,7 @@ SETUP "), "{out}");
     #[tokio::test(flavor = "multi_thread")]
     async fn pit_window_closes_on_its_last_lap() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "UPDATE session SET pit_window_status = 'open', pit_window_start_lap = 5,
                  pit_window_end_lap = 10, pit_window_start_time = NULL, pit_window_end_time = NULL;
@@ -6424,7 +6428,7 @@ SETUP "), "{out}");
         assert!(!out.contains("on track ahead"), "{out}");
         drop(engineer);
 
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry SET gap_to_car_ahead = 20.0, gap_to_car_behind = 80.0,
                  car_ahead_id = 2, car_behind_id = 2,
@@ -6459,7 +6463,7 @@ SETUP "), "{out}");
 
         // A gap to the place behind: that, and only the car ahead on track
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch("UPDATE telemetry SET gap_to_place_behind = 0.3 WHERE vehicle_id = 1;")
             .unwrap();
         drop(conn);
@@ -6474,7 +6478,7 @@ SETUP "), "{out}");
 
         // And when the sim doesn't say which car a gap is to, it's named for none
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry SET gap_to_place_behind = NULL, car_ahead_id = NULL,
                  car_behind_id = NULL WHERE vehicle_id = 1;",
@@ -6493,7 +6497,7 @@ SETUP "), "{out}");
         // A gap to the place ahead only: just the car behind on track; and no tyre rows at all
         // is no data, not a sim reporting none
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry SET gap_to_place_ahead = 1.0 WHERE vehicle_id = 1;
              DELETE FROM telemetry_wheel;",

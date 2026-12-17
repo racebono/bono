@@ -451,6 +451,7 @@ dependencies = [
  "bindgen 0.73.2",
  "bono-i18n",
  "bono-sim",
+ "bono-vfs",
  "camino",
  "crossbeam",
  "egui",
@@ -556,6 +557,7 @@ source = "git+https://github.com/racebono/bono-vfs?rev=7d56fedb163331fb2d58d692e
 dependencies = [
  "crc32fast",
  "libsqlite3-sys",
+ "rayon",
  "windows-sys 0.61.2",
  "zstd",
 ]

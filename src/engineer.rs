@@ -2012,7 +2012,11 @@ impl Engineer {
             let tone = self.interruption_owes_tone();
             self.stop();
             self.drop_session(rt);
-            self.notice(t!("engineer.sim_stopped"));
+            // Live weekend rotation switches to a new file while the simulator is still running:
+            // only announce that the simulator stopped when no recording is active.
+            if recording.is_none() {
+                self.notice(t!("engineer.sim_stopped"));
+            }
             if tone {
                 self.no_beep();
             }
@@ -5314,6 +5318,93 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn follow_recording_rotation_does_not_emit_sim_stopped() {
+        let rt = tokio::runtime::Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let pool = |name: &str| {
+            let one = NonZeroUsize::new(1).unwrap();
+            Pool::new(
+                Database::read_only(Arc::new(dir.path().join(name))),
+                one,
+                one,
+            )
+        };
+        let make_session = |db: PathBuf, tool: EngineerTool| {
+            let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                ANSWER_EXCHANGES,
+            )));
+            let mut tools = Tools::default();
+            tools.insert(ScheduleTool::NAME, ScheduleTool::new(tool.clone()));
+            Session {
+                db,
+                model: ModelConfig::default(),
+                sim: "lmu",
+                has_pit: false,
+                corner_names: false,
+                style: EngineerStyle::Spicy,
+                user: None,
+                transcript: transcript.clone(),
+                state: Arc::new(tokio::sync::Mutex::new(SessionState {
+                    answers: Box::new(IdleAnswers),
+                    tools,
+                    lease: None,
+                    transcript,
+                    schedule_tool: ScheduleTool::new(tool.clone()),
+                    pit_tool: None,
+                    tool,
+                    pool: pool("a.live.db"),
+                    sim: "lmu",
+                    weekend: None,
+                    starts: Arc::default(),
+                })),
+                starts: Arc::default(),
+            }
+        };
+        let _ = rt;
+
+        // 1. Live rotation (a.live.db -> b.live.db while simulator still running): drops session silently.
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        let original = pool("a.live.db");
+        let mut sim_a = crate::sim::recording(original.clone());
+        engineer.follow_recording(&rt, Some(&mut *sim_a));
+        let tool = engineer.tool.clone().unwrap();
+        engineer.session = Some(make_session(
+            original.database().path().to_owned(),
+            tool,
+        ));
+        let mut sim_b = crate::sim::recording(pool("b.live.db"));
+        engineer.follow_recording(&rt, Some(&mut *sim_b));
+        assert!(engineer.session.is_none());
+        assert!(
+            !engineer
+                .chat
+                .iter()
+                .any(|e| e.speaker == Speaker::Notice && e.text == t!("engineer.sim_stopped")),
+            "live rotation should not emit engineer.sim_stopped"
+        );
+        engineer.quit(&rt).await.unwrap();
+
+        // 2. Simulator stopped (recording == None): still emits engineer.sim_stopped.
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.follow_recording(&rt, Some(&mut *sim_a));
+        let tool = engineer.tool.clone().unwrap();
+        engineer.session = Some(make_session(
+            original.database().path().to_owned(),
+            tool,
+        ));
+        engineer.follow_recording(&rt, None);
+        assert!(engineer.session.is_none());
+        assert!(
+            engineer
+                .chat
+                .iter()
+                .any(|e| e.speaker == Speaker::Notice && e.text == t!("engineer.sim_stopped")),
+            "stopping simulator must still emit engineer.sim_stopped"
+        );
+        engineer.quit(&rt).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_aborted_turn_never_drops_the_last_hold_on_its_conversation() {
         /// An aborted turn's hold on the conversation: whether it was the last one, once the
         /// runtime dropped it (slowly, so the conversation's own drop has time to go first)
@@ -5601,7 +5692,7 @@ mod tests {
             let db = match recorded {
                 true => {
                     record_race(dir.path());
-                    dir.path().join(DATABASE)
+                    bono_sim::recorder::latest_recording(dir.path()).unwrap()
                 }
                 false => dir.path().join("a.db"),
             };
@@ -5965,7 +6056,9 @@ mod tests {
 
         /// The recording, to write to as the simulator would.
         fn recording(&self) -> rusqlite::Connection {
-            rusqlite::Connection::open(self._dir.path().join(DATABASE)).unwrap()
+            let path = bono_sim::recorder::latest_recording(self._dir.path())
+                .unwrap_or_else(|| self._dir.path().join(DATABASE));
+            bono_sim::recorder::open_read_write(&path).unwrap()
         }
 
         /// A change to request #1 that didn't apply, as it ended while the turn ran: returns the
@@ -5988,7 +6081,7 @@ mod tests {
     /// laps recorded, going 36 km/h.
     fn record_race(dir: &std::path::Path) {
         use bono_sim::sys::{bono_standing, bono_telemetry};
-        let recorder = Recorder::new(dir, None).unwrap();
+        let recorder = Recorder::new(dir).unwrap();
         for t in 0..10 {
             let t = f64::from(t);
             let laps = 2;
@@ -9726,10 +9819,10 @@ mod tests {
 
         for auto_session in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let recorder = Recorder::new(dir.path(), None).unwrap();
+            let recorder = Recorder::new(dir.path()).unwrap();
             recorder.push_scoring(session("practice", 1), Vec::new());
-            // Written by the recorder's thread, soon
-            let path = dir.path().join(DATABASE);
+            recorder.flush();
+            let path = recorder.active_path().unwrap();
             let one = NonZeroUsize::new(1).unwrap();
             let pool = Pool::new(Database::read_only(Arc::new(path)), one, one);
 

@@ -14,6 +14,8 @@ use std::{ops::Range, path::Path, time::Duration};
 /// Opens a new recording in `dir`, with `source` attached read-only as `src`. Blocks: it opens
 /// files.
 pub fn open(source: &Path, dir: &Path) -> anyhow::Result<Connection> {
+    bono_sim::recorder::ensure_vfs()
+        .map_err(|e| anyhow::anyhow!("Failed to register bono-vfs: {e}"))?;
     // Copying a recording of a long race (gigabytes) would take minutes: it's read where it is
     let source = std::path::absolute(source)?;
     if !source.is_file() {
@@ -67,7 +69,7 @@ fn read_only_uri(path: &Path) -> anyhow::Result<String> {
             _ => uri.push_str(&format!("%{byte:02X}")),
         }
     }
-    uri.push_str("?mode=ro");
+    uri.push_str("?mode=ro&vfs=bvfs");
     Ok(uri)
 }
 

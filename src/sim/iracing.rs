@@ -390,7 +390,7 @@ impl Drop for SharedMemory {
 mod tests {
     use super::*;
     use crate::sim::memory::record;
-    use bono_sim::recorder::{DATABASE, Recorder};
+    use bono_sim::recorder::Recorder;
     use sdk::Ibt;
     use std::{path::Path, time::Duration};
 
@@ -399,7 +399,7 @@ mod tests {
     fn record_file(path: &Path, dir: &Path) -> usize {
         let ibt = Ibt::open(path).unwrap();
         let info = SessionInfo::new(&yaml::read(ibt.session_info()));
-        let recorder = Recorder::new(dir, None).unwrap();
+        let recorder = Recorder::new(dir).unwrap();
         let mut converter = Converter::default();
         let start = Instant::now();
         let mut recorded = 0;
@@ -422,6 +422,7 @@ mod tests {
             "{}: the recorder stopped writing",
             path.display()
         );
+        recorder.flush();
         drop(recorder);
         recorded
     }
@@ -493,7 +494,8 @@ mod tests {
         for path in files {
             let dir = tempfile::tempdir().unwrap();
             let recorded = record_file(&path, dir.path());
-            let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+            let path = bono_sim::recorder::latest_recording(dir.path()).unwrap();
+            let conn = bono_sim::recorder::open_read_only(&path).unwrap();
             let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
             let player_rows = count("SELECT count(*) FROM telemetry WHERE is_player = 1");
             println!(
@@ -537,7 +539,8 @@ mod tests {
         for path in saved_files() {
             let dir = tempfile::tempdir().unwrap();
             record_file(&path, dir.path());
-            let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+            let path = bono_sim::recorder::latest_recording(dir.path()).unwrap();
+            let conn = bono_sim::recorder::open_read_only(&path).unwrap();
             // Each lap's sectors, against the game's time for that lap (the next lap's rows)
             let mut statement = conn
                 .prepare(

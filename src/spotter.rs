@@ -19,7 +19,7 @@ use crate::{
 };
 use bono_i18n::t;
 use bono_sim::sql::{Epoch, active_epoch};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use sdl3::audio::{AudioDevice, AudioStreamOwner};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -39,7 +39,7 @@ const FRAME_WINDOW: i64 = 110;
 /// Another car's row further than this (in session time) from the player's isn't used.
 const MAX_FRAME_AGE: f64 = 0.5;
 /// How long the database may be busy (the recorder committing) before a poll gives up.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+const BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long a call is still worth saying.
 const URGENT_FOR: Duration = Duration::from_millis(1500);
 const OTHER_FOR: Duration = Duration::from_secs(10);
@@ -802,11 +802,8 @@ fn outgoing(raised: Vec<Raised>, muted: bool, lap_times: bool, was_muted: &mut b
         .collect()
 }
 
-fn open(db: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+pub(crate) fn open(db: &Path) -> rusqlite::Result<Connection> {
+    let conn = bono_sim::recorder::open_read_only(db)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
