@@ -19,7 +19,7 @@ use anyhow::{Context, bail};
 use bono_i18n::t;
 use camino::{Utf8Path, Utf8PathBuf};
 use ort::{
-    environment::Environment,
+    environment::{Environment, GlobalThreadPoolOptions},
     session::{Session, builder::AutoDevicePolicy},
     value::Tensor,
 };
@@ -29,7 +29,10 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     mem::ManuallyDrop,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -63,20 +66,191 @@ pub const MIN_SPEED: f32 = 0.5;
 /// The fastest [`Effects::speed`]: faster, the voices slur
 pub const MAX_SPEED: f32 = 2.0;
 
+/// How long an unused secondary voice stays resident before being unloaded to save RAM.
+const SECONDARY_VOICE_IDLE: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
 pub struct Synthesizer {
     pub(crate) inner: BTreeMap<ArrayStr<2>, SynthesizerInner>,
+    /// Secondary configured voices deferred until first use (or unloaded after idling).
+    pending: BTreeMap<ArrayStr<2>, Model>,
+    /// Deferred secondary voices whose files/config failed startup validation.
+    pending_failed: Arc<Mutex<BTreeMap<ArrayStr<2>, Utf8PathBuf>>>,
+    /// Monotonic counter incremented when startup validation of deferred voices finishes.
+    pending_validation_gen: Arc<AtomicU64>,
+    /// Whether startup validation of deferred voices is currently running.
+    pending_validating: Arc<AtomicBool>,
+    /// When each loaded voice was last used for synthesis.
+    last_used: BTreeMap<ArrayStr<2>, Instant>,
+}
+
+/// The primary voice to keep eagerly loaded: fixed reply language, else heard language,
+/// else the app locale's language, else the first installed voice.
+fn primary_voice(config: &RawConfig) -> Option<ArrayStr<2>> {
+    if let Some(lang) = config.engineer_reply_language() {
+        return Some(lang);
+    }
+    if let Some(lang) = config
+        .heard_language()
+        .map(crate::language::voice_code)
+        .filter(|lang| config.voices().contains_key(lang))
+    {
+        return Some(lang);
+    }
+    let locale = config
+        .locale()
+        .split('-')
+        .next()
+        .and_then(ArrayStr::from_str)
+        .map(crate::language::voice_code);
+    if let Some(lang) = locale.filter(|lang| config.voices().contains_key(lang)) {
+        return Some(lang);
+    }
+    config.voices().keys().next().copied()
 }
 
 impl Synthesizer {
     pub fn new(rt: &Handle, config: &RawConfig) -> Self {
+        let primary = primary_voice(config);
+        let gpu = *config.voice_gpu();
         let mut inner = BTreeMap::new();
-        for (&k, v) in config.voices() {
-            let synth = SynthesizerInner::new(rt.clone());
-            synth.set_model(Some(v.clone()), *config.voice_gpu());
-            inner.insert(k, synth);
+        let mut pending = BTreeMap::new();
+        let mut last_used = BTreeMap::new();
+        let mut to_validate = Vec::new();
+        let now = Instant::now();
+
+        for (&lang, path) in config.voices() {
+            if Some(lang) == primary {
+                let synth = SynthesizerInner::new(rt.clone());
+                synth.set_model(Some(path.clone()), gpu);
+                inner.insert(lang, synth);
+                last_used.insert(lang, now);
+            } else {
+                pending.insert(
+                    lang,
+                    Model {
+                        path: path.clone(),
+                        gpu,
+                    },
+                );
+                to_validate.push((lang, path.clone()));
+            }
         }
 
-        Self { inner }
+        let pending_failed = Arc::new(Mutex::new(BTreeMap::new()));
+        let pending_validation_gen = Arc::new(AtomicU64::new(0));
+        let pending_validating = Arc::new(AtomicBool::new(!to_validate.is_empty()));
+        if !to_validate.is_empty() {
+            let failed = pending_failed.clone();
+            let validation_gen = pending_validation_gen.clone();
+            let validating = pending_validating.clone();
+            rt.spawn_blocking(move || {
+                for (lang, path) in to_validate {
+                    if let Err(e) = Voice::validate_files(&path) {
+                        error(t!("error.tts_model"), e);
+                        lock(&failed).insert(lang, path);
+                    }
+                }
+                validating.store(false, Ordering::Release);
+                validation_gen.fetch_add(1, Ordering::Release);
+            });
+        }
+
+        Self {
+            inner,
+            pending,
+            pending_failed,
+            pending_validation_gen,
+            pending_validating,
+            last_used,
+        }
+    }
+
+    /// Loads `model` immediately for `lang` (used when the user explicitly selects or sets up a voice).
+    pub(crate) fn set_voice_model(
+        &mut self,
+        rt: &Handle,
+        lang: ArrayStr<2>,
+        model: Utf8PathBuf,
+        gpu: bool,
+    ) {
+        self.pending.remove(&lang);
+        lock(&self.pending_failed).remove(&lang);
+        self.last_used.insert(lang, Instant::now());
+        let inner = self
+            .inner
+            .entry(lang)
+            .or_insert_with(|| SynthesizerInner::new(rt.clone()));
+        // One that stopped (or panicked) won't load anything: it's started again
+        if inner.stopped() {
+            let stopped = std::mem::replace(inner, SynthesizerInner::new(rt.clone()));
+            // Dropping it joins its thread
+            rt.spawn_blocking(move || drop(stopped));
+        }
+        inner.set_model(Some(model), gpu);
+    }
+
+    /// Removes `lang` from loaded and pending voices, returning any live worker to drop off the UI thread.
+    pub(crate) fn remove_language(&mut self, lang: ArrayStr<2>) -> Option<SynthesizerInner> {
+        self.pending.remove(&lang);
+        lock(&self.pending_failed).remove(&lang);
+        self.last_used.remove(&lang);
+        self.inner.remove(&lang)
+    }
+
+    /// Drops deferred voices during shutdown so no new worker can spawn after quit begins.
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.last_used.clear();
+        lock(&self.pending_failed).clear();
+    }
+
+    /// Unloads secondary voices that have been idle for at least [`SECONDARY_VOICE_IDLE`],
+    /// freeing their ONNX sessions and worker threads off the UI thread while keeping them
+    /// ready to reload lazily on next synthesis. Voices in `keep_loaded` (the languages the
+    /// engineer or spotter actively speak) stay resident alongside [`primary_voice`].
+    pub fn unload_idle(
+        &mut self,
+        rt: &Handle,
+        config: &RawConfig,
+        keep_loaded: &[ArrayStr<2>],
+        now: Instant,
+    ) {
+        let primary = primary_voice(config);
+        let gpu = *config.voice_gpu();
+        let stale: Vec<ArrayStr<2>> = self
+            .inner
+            .iter()
+            .filter(|&(&lang, inner)| {
+                Some(lang) != primary
+                    && !keep_loaded.contains(&lang)
+                    && config.voices().contains_key(&lang)
+                    && !inner.is_busy()
+                    && inner.load() == Some(VoiceLoad::Loaded)
+                    && self
+                        .last_used
+                        .get(&lang)
+                        .is_some_and(|&at| now.saturating_duration_since(at) >= SECONDARY_VOICE_IDLE)
+            })
+            .map(|(&lang, _)| lang)
+            .collect();
+
+        for lang in stale {
+            if let Some(path) = config.voices().get(&lang) {
+                self.pending.insert(
+                    lang,
+                    Model {
+                        path: path.clone(),
+                        gpu,
+                    },
+                );
+            }
+            lock(&self.pending_failed).remove(&lang);
+            self.last_used.remove(&lang);
+            if let Some(worker) = self.inner.remove(&lang) {
+                rt.spawn_blocking(move || drop(worker));
+            }
+        }
     }
 
     pub fn synthesize(
@@ -141,26 +315,61 @@ impl Synthesizer {
         return (SpeechInput(input), SpeechOutput(recv));
     }
 
-    /// Reloads every voice to run on the GPU if `gpu`, or on the processor.
-    pub fn set_gpu(&self, gpu: bool) {
-        for inner in self.inner.values() {
+    /// Reloads every loaded voice to run on the GPU if `gpu`, or on the processor, and updates
+    /// deferred secondary voices so they load on the requested device when first used.
+    pub fn set_gpu(&mut self, gpu: bool) {
+        let now = Instant::now();
+        for (&lang, inner) in &self.inner {
             inner.set_gpu(gpu);
+            self.last_used.insert(lang, now);
+        }
+        for model in self.pending.values_mut() {
+            model.gpu = gpu;
         }
     }
 
-    /// How the voice for `lang` loaded: `None` if none was set.
+    /// How the voice for `lang` loaded: `None` if none was set or a valid deferred voice has not
+    /// been loaded yet; `Some(VoiceLoad::Failed)` if loading or startup file validation failed.
     pub fn load(&self, lang: ArrayStr<2>) -> Option<VoiceLoad> {
-        self.inner.get(&lang)?.load()
+        if let Some(inner) = self.inner.get(&lang) {
+            return inner.load();
+        }
+        let pending = self.pending.get(&lang)?;
+        (lock(&self.pending_failed).get(&lang) == Some(&pending.path)).then_some(VoiceLoad::Failed)
     }
 
-    /// Whether `model`, the voice picked for `lang`, failed to load: picking it again retries.
-    pub fn failed(&self, lang: ArrayStr<2>, model: &Utf8Path) -> bool {
+    /// Whether any voice model is currently loading in the background.
+    pub fn is_loading(&self) -> bool {
         self.inner
-            .get(&lang)
-            .is_some_and(|inner| inner.failed(model))
+            .values()
+            .any(|inner| inner.load() == Some(VoiceLoad::Loading))
+            || self.pending_validating.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented when startup validation of deferred secondary voices finishes.
+    pub fn validation_generation(&self) -> u64 {
+        self.pending_validation_gen.load(Ordering::Acquire)
+    }
+
+    /// Whether `model`, the voice picked for `lang`, failed to load (or failed startup validation):
+    /// picking it again retries.
+    pub fn failed(&self, lang: ArrayStr<2>, model: &Utf8Path) -> bool {
+        if let Some(inner) = self.inner.get(&lang) {
+            return inner.failed(model);
+        }
+        self.pending.get(&lang).is_some_and(|pending| {
+            pending.path == model && lock(&self.pending_failed).get(&lang) == Some(&pending.path)
+        })
     }
 
     fn inner(&mut self, rt: &Handle, lang: ArrayStr<2>) -> &SynthesizerInner {
+        self.last_used.insert(lang, Instant::now());
+        if let Some(model) = self.pending.remove(&lang) {
+            lock(&self.pending_failed).remove(&lang);
+            let synth = SynthesizerInner::new(rt.clone());
+            synth.set_model(Some(model.path), model.gpu);
+            return self.inner.entry(lang).insert_entry(synth).into_mut();
+        }
         self.inner
             .entry(lang)
             .or_insert_with(|| SynthesizerInner::new(rt.clone()))
@@ -272,6 +481,7 @@ pub struct SynthesizerInner {
     model: ManuallyDrop<watch::Sender<Option<(u64, Model)>>>,
     jobs: ManuallyDrop<mpsc::UnboundedSender<Job>>,
     load: Arc<Mutex<LoadStatus>>,
+    busy: Arc<AtomicBool>,
 }
 
 impl SynthesizerInner {
@@ -280,9 +490,11 @@ impl SynthesizerInner {
         let (model_send, model_recv) = watch::channel(None);
         let (jobs_send, jobs_recv) = mpsc::unbounded_channel();
         let load = Arc::new(Mutex::new(LoadStatus::default()));
+        let busy = Arc::new(AtomicBool::new(false));
         let handle = {
             let load = load.clone();
-            std::thread::spawn(move || Self::worker(rt, model_recv, jobs_recv, load, threads))
+            let busy = busy.clone();
+            std::thread::spawn(move || Self::worker(rt, model_recv, jobs_recv, load, busy, threads))
         };
 
         Self {
@@ -290,7 +502,13 @@ impl SynthesizerInner {
             model: ManuallyDrop::new(model_send),
             jobs: ManuallyDrop::new(jobs_send),
             load,
+            busy,
         }
+    }
+
+    /// Whether the worker is currently loading a model or synthesizing/streaming speech.
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     /// Loads `model` (again, if it's the one already set), to run on the GPU if `gpu`, or with
@@ -350,7 +568,9 @@ impl SynthesizerInner {
     }
 
     fn send(&self, job: Job) {
+        self.busy.store(true, Ordering::Release);
         if let Err(SendError(job)) = self.jobs.send(job) {
+            self.busy.store(false, Ordering::Release);
             job.fail(anyhow::Error::msg("channel closed"));
         }
     }
@@ -360,6 +580,7 @@ impl SynthesizerInner {
         model: watch::Receiver<Option<(u64, Model)>>,
         mut jobs: mpsc::UnboundedReceiver<Job>,
         load: Arc<Mutex<LoadStatus>>,
+        busy: Arc<AtomicBool>,
         threads: NonZeroUsize,
     ) {
         let mut voice = None::<Voice>;
@@ -410,12 +631,16 @@ impl SynthesizerInner {
                     }
                 }
 
+                busy.store(
+                    stream.is_some() || !waiting.is_empty() || !jobs.is_empty(),
+                    Ordering::Release,
+                );
                 // Waits for a voice, a job, or the transmission's text (or whoever plays it leaving)
                 let (text, output) = match &mut stream {
                     Some(Stream { text, output, .. }) => (Some(text), Some(&*output)),
                     None => (None, None),
                 };
-                handle.block_on(async {
+                let next_event = handle.block_on(async {
                     tokio::select! {
                         // A voice first, for the jobs sent after it
                         biased;
@@ -434,7 +659,11 @@ impl SynthesizerInner {
                             }
                         } => Some(Event::Stopped),
                     }
-                })
+                });
+                if next_event.is_some() {
+                    busy.store(true, Ordering::Release);
+                }
+                next_event
             };
 
             match event {
@@ -718,6 +947,10 @@ pub struct Voice {
     beep: Vec<f32>,
 }
 
+/// Maximum intra-op threads in the shared ONNX Runtime global thread pool.
+/// Shared across every Piper voice session and both Parakeet STT sessions.
+const ORT_MAX_INTRA_THREADS: usize = 4;
+
 /// The ONNX Runtime environment every session is created in: the voices', and Parakeet's.
 ///
 /// ONNX Runtime allows one environment per process, and `ort` refuses to build another even after the first is
@@ -733,20 +966,40 @@ pub(crate) fn environment() -> ort::Result<&'static Environment> {
     if let Some(environment) = ENVIRONMENT.get() {
         return Ok(environment);
     }
-    let environment = ort::init().build()?;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().clamp(1, ORT_MAX_INTRA_THREADS));
+    let pool = GlobalThreadPoolOptions::default()
+        .with_intra_threads(threads)?
+        .with_inter_threads(1)?
+        .with_spin_control(false)?;
+    let environment = ort::init().with_global_thread_pool(pool).build()?;
     Ok(ENVIRONMENT.get_or_init(|| environment))
 }
 
 impl Voice {
-    /// Loads the model at `model` and its config at `{model}.json`, using at most 8 intra-op threads.
-    /// With `gpu`, it runs on the GPU with DirectML on Windows, or on the processor if that fails.
-    ///
-    /// This blocks while the model is read and compiled.
-    pub fn load(model: &Utf8Path, threads: NonZeroUsize, gpu: bool) -> anyhow::Result<Self> {
+    /// Validates a voice's `.onnx` file presence/readability and `.onnx.json` config without
+    /// building an ONNX Runtime session, so broken deferred secondary voices are caught at startup.
+    fn validate_files(model: &Utf8Path) -> anyhow::Result<()> {
+        let file = std::fs::File::open(model)
+            .with_context(|| format!("Error reading voice model '{model}'"))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("Error inspecting voice model '{model}'"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            bail!("Voice model '{model}' is empty or not a regular file");
+        }
+        let (config, _) = Self::load_config(model)?;
+        if config.espeak.voice.trim().is_empty() {
+            bail!("Voice config for '{model}' has an empty espeak voice");
+        }
+        Ok(())
+    }
+
+    fn load_config(model: &Utf8Path) -> anyhow::Result<(VoiceConfig, BTreeMap<char, Vec<i64>>)> {
         let config_path = model.with_added_extension("json");
         let config = std::fs::read(&config_path)
             .with_context(|| format!("Error reading voice config '{config_path}'"))?;
-        let config = serde_json::from_slice::<VoiceConfig>(&config)
+        let mut config = serde_json::from_slice::<VoiceConfig>(&config)
             .with_context(|| format!("Invalid voice config '{config_path}'"))?;
 
         if config.phoneme_type != "espeak" {
@@ -757,7 +1010,7 @@ impl Voice {
         }
 
         let mut phoneme_ids = BTreeMap::new();
-        for (phoneme, ids) in config.phoneme_id_map {
+        for (phoneme, ids) in std::mem::take(&mut config.phoneme_id_map) {
             let mut chars = phoneme.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) => {
@@ -772,6 +1025,17 @@ impl Voice {
                 bail!("Voice config '{config_path}' has no ID for '{c}'");
             }
         }
+
+        Ok((config, phoneme_ids))
+    }
+
+    /// Loads the model at `model` and its config at `{model}.json`, sharing the global ONNX
+    /// Runtime thread pool (capped at [`ORT_MAX_INTRA_THREADS`] intra-op threads).
+    /// With `gpu`, it runs on the GPU with DirectML on Windows, or on the processor if that fails.
+    ///
+    /// This blocks while the model is read and compiled.
+    pub fn load(model: &Utf8Path, threads: NonZeroUsize, gpu: bool) -> anyhow::Result<Self> {
+        let (config, phoneme_ids) = Self::load_config(model)?;
 
         // Starts the phonemizer, if it isn't yet, and checks it knows the voice
         phonemize("", &config.espeak.voice)?;
@@ -918,10 +1182,13 @@ impl Voice {
     /// on Windows, the only platform `ort` is built with DirectML for), or else on the processor.
     fn session(model: &Utf8Path, threads: NonZeroUsize, gpu: bool) -> ort::Result<Session> {
         // `ort` lets ONNX Runtime pick an accelerator by default (CoreML, on macOS). Preferring the
-        // processor never picks one, and DirectML registered below takes precedence over it
+        // processor never picks one, and DirectML registered below takes precedence over it.
+        // Because `environment()` configures a global thread pool, `ort` automatically disables
+        // per-session thread pools and shares the global pool across all voices and Parakeet.
         let builder = Session::builder(environment()?)?
             .with_auto_device(AutoDevicePolicy::PreferCPU)?
-            .with_intra_threads(threads.get().min(8))?;
+            .with_intra_threads(threads.get().min(ORT_MAX_INTRA_THREADS))?
+            .with_intra_op_spinning(false)?;
         #[cfg(windows)]
         let mut builder = match gpu {
             // DirectML doesn't support memory patterns, nor parallel execution (off by default).
@@ -1341,9 +1608,7 @@ mod tests {
     async fn setting_a_voice_starts_a_stopped_synthesizer_again() {
         let rt = Handle::current();
         let lang = crate::arrstr!("en");
-        let mut synth = Synthesizer {
-            inner: BTreeMap::new(),
-        };
+        let mut synth = Synthesizer::default();
         let mut config = RawConfig::default();
         let missing = std::env::temp_dir().join("bono-missing-voice.onnx");
         let missing = Utf8PathBuf::from_path_buf(missing).unwrap();
@@ -1367,9 +1632,7 @@ mod tests {
             crate::arrstr!("es"),
             crate::arrstr!("ca"),
         );
-        let mut synth = Synthesizer {
-            inner: BTreeMap::new(),
-        };
+        let mut synth = Synthesizer::default();
         let mut config = RawConfig::default();
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| Utf8PathBuf::try_from(dir.path().join(name)).unwrap();
@@ -1518,9 +1781,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn one_piece_output_ends_after_its_speech() {
         let rt = Handle::current();
-        let mut synth = Synthesizer {
-            inner: BTreeMap::new(),
-        };
+        let mut synth = Synthesizer::default();
         let effects = Effects {
             radio: 0.65,
             beep_volume: 1.0,
@@ -1548,9 +1809,7 @@ mod tests {
         std::fs::copy(json(&model), json(&copy)).unwrap();
 
         let (rt, en) = (Handle::current(), crate::arrstr!("en"));
-        let mut synth = Synthesizer {
-            inner: BTreeMap::new(),
-        };
+        let mut synth = Synthesizer::default();
         let mut config = RawConfig::default();
         config.set_voice(&rt, en, copy.clone(), &mut synth);
         let effects = Effects {
@@ -1585,6 +1844,7 @@ mod tests {
         inner.set_model(Some(model.into()), false);
         let mut synth = Synthesizer {
             inner: BTreeMap::from([(crate::arrstr!("en"), inner)]),
+            ..Synthesizer::default()
         };
         let effects = Effects {
             radio: 0.65,
@@ -1640,6 +1900,7 @@ mod tests {
             inner.set_model(Some(model.clone()), false);
             let mut synth = Synthesizer {
                 inner: BTreeMap::from([(lang, inner)]),
+                ..Synthesizer::default()
             };
             // Its text is still coming in
             let (input, mut output) = synth.stream(&rt, lang, effects);
@@ -1690,6 +1951,7 @@ mod tests {
         inner.set_model(Some(model.into()), false);
         let mut synth = Synthesizer {
             inner: BTreeMap::from([(crate::arrstr!("en"), inner)]),
+            ..Synthesizer::default()
         };
 
         let effects = Effects {
@@ -1730,5 +1992,143 @@ mod tests {
             .expect("timed out");
         assert!(!speech.unwrap().unwrap().samples.is_empty());
         drop(input);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_loads_only_primary_voice_and_defers_secondaries() {
+        let rt = Handle::current();
+        let (en, es, fr) = (
+            crate::arrstr!("en"),
+            crate::arrstr!("es"),
+            crate::arrstr!("fr"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| Utf8PathBuf::try_from(dir.path().join(name)).unwrap();
+
+        let mut config = RawConfig::default();
+        let mut setup_synth = Synthesizer::default();
+        config.set_voice(&rt, en, path("en.onnx"), &mut setup_synth);
+        config.set_voice(&rt, es, path("es.onnx"), &mut setup_synth);
+        config.set_voice(&rt, fr, path("fr.onnx"), &mut setup_synth);
+        config.spoken_language.set(Some(es));
+        drop(setup_synth);
+
+        let mut synth = Synthesizer::new(&rt, &config);
+        // Only the primary voice (`es`, the fixed reply language) spawns a worker eagerly.
+        assert!(synth.inner.contains_key(&es));
+        assert!(!synth.inner.contains_key(&en));
+        assert!(!synth.inner.contains_key(&fr));
+        assert!(synth.pending.contains_key(&en));
+        assert!(synth.pending.contains_key(&fr));
+
+        // Switching GPU updates pending secondary voices without loading them.
+        synth.set_gpu(true);
+        assert!(!synth.inner.contains_key(&en));
+        assert!(synth.pending[&en].gpu);
+
+        // Requesting synthesis for a deferred secondary voice lazily spawns its worker.
+        let effects = Effects {
+            radio: 0.0,
+            beep_volume: 0.0,
+            speed: 1.0,
+        };
+        let _ = synth.synthesize(&rt, en, "Copy.".into(), effects);
+        assert!(synth.inner.contains_key(&en));
+        assert!(!synth.pending.contains_key(&en));
+        assert_eq!(loaded(&synth.inner[&en]).await, Some(VoiceLoad::Failed));
+
+        // Removing a deferred secondary voice clears `pending` cleanly.
+        assert!(config.remove_language(fr, &mut synth).is_none());
+        assert!(!synth.pending.contains_key(&fr));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_validates_deferred_voices_without_spawning_workers() {
+        let rt = Handle::current();
+        let (en, es, fr) = (
+            crate::arrstr!("en"),
+            crate::arrstr!("es"),
+            crate::arrstr!("fr"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| Utf8PathBuf::try_from(dir.path().join(name)).unwrap();
+
+        // Write a valid dummy `.onnx` + `.onnx.json` for `en`, while leaving `fr` missing.
+        let en_model = path("en.onnx");
+        std::fs::write(&en_model, b"dummy-onnx-header").unwrap();
+        std::fs::write(
+            en_model.with_added_extension("json"),
+            r#"{"audio":{"sample_rate":22050},"espeak":{"voice":"en-us"},"inference":{"noise_scale":0.667,"length_scale":1.0,"noise_w":0.8},"phoneme_type":"espeak","phoneme_id_map":{"_":[0],"^":[1],"$":[2]}}"#,
+        )
+        .unwrap();
+
+        let mut config = RawConfig::default();
+        let mut setup_synth = Synthesizer::default();
+        config.set_voice(&rt, es, path("es.onnx"), &mut setup_synth);
+        config.set_voice(&rt, en, en_model.clone(), &mut setup_synth);
+        config.set_voice(&rt, fr, path("fr.onnx"), &mut setup_synth);
+        config.spoken_language.set(Some(es));
+        drop(setup_synth);
+
+        let mut synth = Synthesizer::new(&rt, &config);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while synth.validation_generation() == 0 {
+            assert!(Instant::now() < deadline, "deferred validation timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Neither deferred voice spawned a worker thread.
+        assert!(!synth.inner.contains_key(&en));
+        assert!(!synth.inner.contains_key(&fr));
+        // Valid deferred voice stays clean; broken/missing deferred voice reports Failed.
+        assert_eq!(synth.load(en), None);
+        assert!(!synth.failed(en, &en_model));
+        assert_eq!(synth.load(fr), Some(VoiceLoad::Failed));
+        assert!(synth.failed(fr, &path("fr.onnx")));
+
+        synth.clear_pending();
+        assert_eq!(synth.load(fr), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_unload_moves_secondary_voice_back_to_pending_and_keeps_primary() {
+        let rt = Handle::current();
+        let (en, es, fr) = (
+            crate::arrstr!("en"),
+            crate::arrstr!("es"),
+            crate::arrstr!("fr"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| Utf8PathBuf::try_from(dir.path().join(name)).unwrap();
+
+        let mut config = RawConfig::default();
+        let mut synth = Synthesizer::default();
+        config.set_voice(&rt, en, path("en.onnx"), &mut synth);
+        config.set_voice(&rt, es, path("es.onnx"), &mut synth);
+        config.set_voice(&rt, fr, path("fr.onnx"), &mut synth);
+        config.spoken_language.set(Some(en));
+
+        // Wait for initial missing-file load attempts to settle, then mark all three as loaded
+        // to simulate resident voices after synthesis.
+        let _ = loaded(&synth.inner[&en]).await;
+        let _ = loaded(&synth.inner[&es]).await;
+        let _ = loaded(&synth.inner[&fr]).await;
+        lock(&synth.inner[&en].load).state = Some(VoiceLoad::Loaded);
+        lock(&synth.inner[&es].load).state = Some(VoiceLoad::Loaded);
+        lock(&synth.inner[&fr].load).state = Some(VoiceLoad::Loaded);
+
+        let stale_now = Instant::now() + SECONDARY_VOICE_IDLE + Duration::from_secs(1);
+        synth.unload_idle(&rt, &config, &[fr], stale_now);
+
+        assert!(synth.inner.contains_key(&en), "primary voice stays loaded");
+        assert!(
+            synth.inner.contains_key(&fr),
+            "in-use voice in keep_loaded stays loaded"
+        );
+        assert!(!synth.inner.contains_key(&es), "idle secondary voice unloads");
+        assert!(
+            synth.pending.contains_key(&es),
+            "unloaded secondary voice stays ready to reload lazily"
+        );
     }
 }

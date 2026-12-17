@@ -40,7 +40,7 @@ pub struct Topbar {
     pub provider: ProviderTopbar,
     engineer: EngineerTopbar,
     spotter: SpotterTopbar,
-    simulators: SimulatorsTopbar,
+    pub simulators: SimulatorsTopbar,
     pub update: UpdateTopbar,
     /// "Clear data" was clicked: asking before clearing
     confirm_clear: bool,
@@ -75,6 +75,31 @@ impl Topbar {
         return false;
     }
 
+    /// Pauses menu-open polling and cancels any pending button rebind when the window becomes hidden.
+    pub fn window_hidden(&mut self) {
+        self.settings.closed();
+        self.simulators.window_hidden();
+        self.audio.window_hidden();
+    }
+
+    /// Polls non-UI background topbar tasks (audio devices, STT model loading, voice setup,
+    /// account operations, and app updates). Called every background tick regardless of whether
+    /// the window is visible or repainted.
+    pub fn poll(
+        &mut self,
+        rt: &Handle,
+        ss: &Subsystems,
+        config: &Config,
+        synth: &mut Synthesizer,
+        simulators: &mut ActiveSimulator,
+    ) {
+        self.audio.poll(rt, config, synth);
+        self.account.poll(rt);
+        self.update.poll(rt, ss);
+        self.simulators.poll(rt, simulators);
+        self.provider.poll(rt);
+    }
+
     /// Returns whether the setup guide was asked for.
     pub fn update(
         &mut self,
@@ -87,15 +112,11 @@ impl Topbar {
         engineer: &Engineer,
         account: Option<&crate::account::Account>,
     ) -> bool {
-        self.audio.poll(rt, config, synth);
-        self.account.poll(rt);
-        self.update.poll(rt, ss);
-
         // Every menu with something in it that isn't set up yet
         let settings_setup = config.get().talk_button().is_none();
         let audio_setup = self.audio.needs_setup(config, synth);
         let provider_setup = self.provider.needs_setup(rt, config);
-        let simulators_setup = self.simulators.needs_setup(rt, simulators);
+        let simulators_setup = self.simulators.needs_setup();
 
         let mut guide = false;
         egui::Panel::top("tobpar").show(ui, |ui| {
@@ -110,11 +131,14 @@ impl Topbar {
                     self.settings.closed();
                 }
 
-                MenuButton::new(setup_label(audio_setup, t!("audio")))
+                let (_, audio_menu) = MenuButton::new(setup_label(audio_setup, t!("audio")))
                     .config(
                         MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
                     )
                     .ui(ui, |ui| self.audio.update(rt, ss, ui, config, synth));
+                if audio_menu.is_none() {
+                    self.audio.closed();
+                }
 
                 MenuButton::new(t!("volume"))
                     .config(

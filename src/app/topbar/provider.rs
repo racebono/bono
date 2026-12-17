@@ -320,6 +320,7 @@ impl ProviderTopbar {
         if check {
             self.models = None;
             self.cloud = None;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -582,6 +583,7 @@ impl ProviderTopbar {
         if refresh {
             self.models = None;
             self.cloud = None;
+            ui.ctx().request_repaint();
         }
         changed
     }
@@ -724,6 +726,7 @@ impl ProviderTopbar {
         if check {
             self.cloud = None;
             self.models = None;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -805,6 +808,37 @@ impl ProviderTopbar {
             allowance.last = Some(entitlement.clone());
         }
         allowance.last.as_ref()
+    }
+
+    /// Advances any in-flight provider lookups (cloud access, allowance, model list) without
+    /// starting new network requests.
+    pub fn poll(&mut self, rt: &Handle) {
+        if let Some(cloud) = &mut self.cloud {
+            let _ = cloud.authorized.update(rt);
+        }
+        if let Some(allowance) = &mut self.allowance
+            && let Some(Ok(entitlement)) = allowance.entitlement.update(rt)
+        {
+            allowance.last = Some(entitlement.clone());
+        }
+        if let Some(models) = &mut self.models {
+            let _ = models.list.update(rt);
+        }
+    }
+
+    /// Whether a cloud-access, allowance, or model-list lookup is currently in flight.
+    pub fn has_pending_work(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|c| matches!(c.authorized, MaybeDone::Task(_)))
+            || self
+                .allowance
+                .as_ref()
+                .is_some_and(|a| matches!(a.entitlement, MaybeDone::Task(_)))
+            || self
+                .models
+                .as_ref()
+                .is_some_and(|m| matches!(m.list, MaybeDone::Task(_)))
     }
 
     /// Whether the provider picked can't be used yet: Claude, without credentials, or Bono Cloud,

@@ -28,6 +28,8 @@ pub struct SimulatorsTopbar {
     open: bool,
     /// The last plugin install: its simulator's name, progress, and result.
     install: Option<(&'static str, MaybeDone<anyhow::Result<()>>)>,
+    /// Incremented whenever any lookup or install completes, for on-demand UI invalidation.
+    generation: u64,
 }
 
 /// What the disk says about a simulator: slow enough not to look every frame.
@@ -58,10 +60,39 @@ impl Found {
 }
 
 impl SimulatorsTopbar {
-    /// Whether an installed game's plugin needs installing, updating or enabling.
-    pub fn needs_setup(&mut self, rt: &Handle, simulators: &mut ActiveSimulator) -> bool {
-        self.refresh(rt, simulators);
+    /// Whether an installed game's plugin needs installing, updating or enabling (from the last lookup).
+    pub fn needs_setup(&self) -> bool {
         self.found.iter().any(Found::needs_setup)
+    }
+
+    /// Requests a fresh disk lookup on the next poll (e.g., when a simulator starts or stops,
+    /// or after onboarding installs/updates a plugin).
+    pub fn invalidate(&mut self) {
+        for found in &mut self.found {
+            found.dir_lookup = None;
+            found.lookup = None;
+        }
+        self.looked = None;
+    }
+
+    /// Advances in-flight lookups/installs and refreshes disk status on startup, after an
+    /// invalidation/install, or periodically while the Simulators menu is open.
+    pub fn poll(&mut self, rt: &Handle, simulators: &mut ActiveSimulator) {
+        self.refresh(rt, simulators);
+    }
+
+    /// Whether any simulator lookup or plugin installation is currently in flight.
+    pub fn has_pending_work(&self) -> bool {
+        matches!(self.install, Some((_, MaybeDone::Task(_))))
+            || self
+                .found
+                .iter()
+                .any(|found| found.dir_lookup.is_some() || found.lookup.is_some())
+    }
+
+    /// Monotonic counter incremented when any lookup or plugin install completes.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether any of the games is installed, as last looked up. Games whose simulators don't look
@@ -82,8 +113,11 @@ impl SimulatorsTopbar {
                 found.lookup = None;
             }
             self.looked = None;
+            self.generation = self.generation.wrapping_add(1);
         }
-        if self.looked.is_none_or(|at| at.elapsed() >= REFRESH_EVERY) {
+        let should_look = self.looked.is_none()
+            || (self.open && self.looked.is_some_and(|at| at.elapsed() >= REFRESH_EVERY));
+        if should_look {
             self.found
                 .resize_with(simulators.simulators().count(), Found::default);
             for (sim, found) in simulators.simulators().zip(&mut self.found) {
@@ -103,16 +137,20 @@ impl SimulatorsTopbar {
                 .as_mut()
                 .is_some_and(|lookup| lookup.update(rt).is_some())
                 && let Some(MaybeDone::Done(dir)) = found.dir_lookup.take()
+                && found.install_dir != dir
             {
                 found.install_dir = dir;
+                self.generation = self.generation.wrapping_add(1);
             }
             if found
                 .lookup
                 .as_mut()
                 .is_some_and(|lookup| lookup.update(rt).is_some())
                 && let Some(MaybeDone::Done(plugin)) = found.lookup.take()
+                && found.plugin.as_ref() != Some(&plugin)
             {
                 found.plugin = Some(plugin);
+                self.generation = self.generation.wrapping_add(1);
             }
         }
     }
@@ -205,6 +243,12 @@ impl SimulatorsTopbar {
         }
     }
 
+    /// Pauses periodic disk polling while the window is hidden/occluded without forgetting a
+    /// completed plugin install status or error message still shown when restored.
+    pub fn window_hidden(&mut self) {
+        self.open = false;
+    }
+
     /// Looks again next time the menu opens, and forgets completed installs. Keeps a running
     /// install alive so closing the menu doesn't cancel it halfway through.
     pub fn closed(&mut self) {
@@ -260,5 +304,26 @@ fn install_label(plugin: &PluginStatus) -> &'static str {
         None => t!("plugin.install"),
         Some(_) if plugin.outdated() => t!("plugin.update"),
         Some(_) => t!("plugin.reinstall"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_hidden_preserves_install_status_while_closed_clears_completed() {
+        let mut bar = SimulatorsTopbar {
+            open: true,
+            install: Some(("LMU", MaybeDone::Done(Ok(())))),
+            ..Default::default()
+        };
+
+        bar.window_hidden();
+        assert!(!bar.open);
+        assert!(bar.install.is_some());
+
+        bar.closed();
+        assert!(bar.install.is_none());
     }
 }

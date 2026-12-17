@@ -480,6 +480,11 @@ impl<S, P> SpeechScheduler<S, P> {
         Self::default()
     }
 
+    /// Whether any proactive call, scheduled answer, or commentary remark is parked waiting to speak.
+    pub fn has_pending(&self) -> bool {
+        self.proactive.is_some() || !self.scheduled.is_empty() || self.commentary.is_some()
+    }
+
     /// Parks `call` until its audio is ready and it can be said, replacing the call waiting: that
     /// one's dropped
     pub fn enqueue_proactive(

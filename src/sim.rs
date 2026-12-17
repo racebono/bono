@@ -5,15 +5,16 @@ use crate::{
     task::MaybeDone,
     track::TrackData,
 };
+#[cfg(test)]
 use futures::future::select_all;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::{future::Future, pin::Pin};
 use std::{
     fmt,
-    future::Future,
     num::NonZeroU32,
     ops::{Deref, DerefMut},
     path::PathBuf,
-    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,7 +49,7 @@ pub struct Sim<T: ?Sized = dyn Simulator> {
     /// Kept for its thread. Without Steam's key for the game (it's not installed, or Steam doesn't
     /// distribute it), a sender kept so `running` stays false instead of closing
     _watcher: Result<AppWatcher, watch::Sender<bool>>,
-    /// Following the game again, started in the background by `ActiveSimulator::changed`
+    /// Following the game again, started in the background by `ActiveSimulator::poll_changed`
     retrying: Option<tokio::task::JoinHandle<Option<AppWatcher>>>,
     /// Whether the game and its process were running at the last `started`
     was_running: (bool, bool),
@@ -145,6 +146,7 @@ where
 
     /// Waits for Steam or the processes to report the game starting or stopping. Closed channels
     /// aren't waited on: `None` if both are.
+    #[cfg(test)]
     fn wait_for_change(&mut self) -> Option<Pin<Box<dyn Future<Output = ()> + '_>>> {
         let steam = self.running.has_changed().is_ok();
         let process = self.process.has_changed().is_ok();
@@ -358,6 +360,7 @@ pub trait Simulator: Send {
 }
 
 /// What a game's plugin looks like on this computer.
+#[derive(PartialEq, Eq)]
 pub struct PluginStatus {
     /// The copy in the game's folder: `None` if there isn't one, `Some(None)` if it doesn't say its
     /// version (it's older than the versioned ones)
@@ -527,27 +530,40 @@ impl ActiveSimulator {
         self.simulators.iter_mut().map(|sim| sim.as_mut())
     }
 
+    /// How often to retry attaching Steam registry watchers for games whose key wasn't found yet.
+    const WATCH_RETRY_EVERY: Duration = Duration::from_secs(15);
+
+    /// Synchronous, allocation-free check for whether the running simulator changed.
+    /// Returns `Some(current)` only when it changed since the last check; `None` otherwise.
+    pub fn poll_changed(&mut self) -> Option<Option<&mut Sim<dyn Simulator>>> {
+        let due = self.last_watch_retry.elapsed() >= Self::WATCH_RETRY_EVERY;
+        if due {
+            self.last_watch_retry = Instant::now();
+        }
+        for sim in &mut self.simulators {
+            poll_retry(sim, due);
+        }
+        let next = self.pick();
+        if next == self.current {
+            return None;
+        }
+        self.current = next;
+        Some(self.current_mut())
+    }
+
     /// Waits for the current simulator to change, and returns the new one (`None` when none is
     /// running any more). Simulators starting and stopping while the current one runs on aren't
     /// reported. Waits forever if no simulator can start or stop any more.
+    #[cfg(test)]
     pub async fn changed(&mut self) -> Option<&mut Sim<dyn Simulator>> {
         loop {
-            // Opening Steam's registry key and starting a watch thread happen in the background
-            let due = self.last_watch_retry.elapsed() >= Duration::from_secs(2);
-            if due {
-                self.last_watch_retry = Instant::now();
-            }
-            for sim in &mut self.simulators {
-                poll_retry(sim, due);
-            }
-            let next = self.pick();
-            if next != self.current {
-                self.current = next;
+            if self.poll_changed().is_some() {
                 break;
             }
 
             // A retry in flight is looked at again soon
-            let mut wait = Duration::from_secs(2).saturating_sub(self.last_watch_retry.elapsed());
+            let mut wait =
+                Self::WATCH_RETRY_EVERY.saturating_sub(self.last_watch_retry.elapsed());
             if self.simulators.iter().any(|sim| sim.retrying.is_some()) {
                 wait = wait.min(Duration::from_millis(100));
             }

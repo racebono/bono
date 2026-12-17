@@ -245,6 +245,9 @@ impl ChangeButton {
 
             let result = waiting.update(rt)?;
             self.waiting = None;
+            // The "Press a button..." label already drew in this pass; repaint immediately
+            // so the newly bound button replaces it on the next frame.
+            ui.ctx().request_repaint();
             match result {
                 Ok(button) => return Some(button),
                 Err(e) => error(t!("error.title"), e),
