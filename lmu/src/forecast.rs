@@ -1,9 +1,9 @@
 //! The weather forecast from LMU's own local web API (the one its UI uses), which has it for every
 //! session of the event.
 
+use crate::LocalApi;
 use bono_sim::sys::bono_forecast_point;
 use serde_json::Value;
-use std::time::Duration;
 
 const PATH: &str = "/rest/sessions/weather";
 
@@ -23,17 +23,8 @@ const NODES: [(&str, f64); 5] = [
 const DIRECTIONS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 
 /// The forecast as of `session_time`, or `None` if the web API doesn't answer (in time) with 200.
-pub fn fetch(session_time: f64) -> Option<Vec<bono_forecast_point>> {
-    // About 3 s in all
-    let agent = crate::local_agent(Duration::from_millis(750));
-
-    let body = agent
-        .get(crate::rest_url(PATH))
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
+pub fn fetch(api: &LocalApi, session_time: f64) -> Option<Vec<bono_forecast_point>> {
+    let body = api.get(PATH)?;
     Some(parse(&body, session_time))
 }
 

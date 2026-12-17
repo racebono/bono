@@ -9,6 +9,7 @@
 //! loads, an empty body at the menus, a frozen value while paused. An answer older than `STALE`
 //! leaves the session's `raining` NULL rather than a guess.
 
+use crate::LocalApi;
 use bono_sim::sys::bono_session_info;
 use serde_json::Value;
 use std::{
@@ -54,10 +55,8 @@ pub struct RainReading {
 
 impl RainReading {
     /// Starts asking the web API. If its thread can't start, the rain stays unknown.
-    pub fn start() -> Self {
-        // Anything slow means it isn't answering. About 3 s in all
-        let agent = crate::local_agent(Duration::from_millis(750));
-        Self::with(POLL, move || fetch(&agent))
+    pub fn start(api: LocalApi) -> Self {
+        Self::with(POLL, move || fetch(&api))
     }
 
     fn with(poll: Duration, mut fetch: impl FnMut() -> Option<f64> + Send + 'static) -> Self {
@@ -106,8 +105,9 @@ impl RainReading {
 
 impl Drop for RainReading {
     /// Waits for the thread, as the DLL may be unloaded next. As `VehicleCondition`'s `drop`, this
-    /// runs on the game's thread when the game closes: a request in flight holds it for up to the
-    /// request's timeouts, about 3 s, and only if the web API stops answering just then.
+    /// runs on the game's thread when the game closes; `bono_lmu_close` shuts down the shared
+    /// `LocalApi` first so no further requests start and at most one in-progress connect
+    /// (`CONNECT_TIMEOUT`) or active read (`DEFAULT_STEP_TIMEOUT`) can wait.
     fn drop(&mut self) {
         self.stop();
         if let Some(thread) = self.thread.take() {
@@ -148,14 +148,8 @@ impl Shared {
     }
 }
 
-fn fetch(agent: &ureq::Agent) -> Option<f64> {
-    let body = agent
-        .get(crate::rest_url(PATH))
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
+fn fetch(api: &LocalApi) -> Option<f64> {
+    let body = api.get(PATH)?;
     parse(&body)
 }
 
@@ -291,17 +285,10 @@ mod tests {
     #[ignore = "needs LMU running"]
     fn times_localhost_vs_ip() {
         let time = |url: &str| {
-            let agent = crate::local_agent(Duration::from_millis(750));
+            let api = LocalApi::new();
             let start = Instant::now();
             let answered = (0..20)
-                .filter(|_| {
-                    agent
-                        .get(url)
-                        .call()
-                        .ok()
-                        .and_then(|mut answer| answer.body_mut().read_to_string().ok())
-                        .is_some()
-                })
+                .filter(|_| api.get_url(url, crate::DEFAULT_STEP_TIMEOUT).is_some())
                 .count();
             (start.elapsed() / 20, answered)
         };

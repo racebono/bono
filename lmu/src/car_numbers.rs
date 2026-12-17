@@ -2,12 +2,12 @@
 //! have them. They're fetched on the recorder's writer thread and only read when scoring arrives,
 //! so the game's threads never wait on the web API.
 
+use crate::LocalApi;
 use bono_sim::sys::bono_standing;
 use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
-    time::Duration,
 };
 
 const PATH: &str = "/rest/watch/standings";
@@ -24,15 +24,8 @@ struct Car {
 
 impl CarNumbers {
     /// Fetches them again, keeping what's known if the web API doesn't answer (in time) with cars.
-    pub fn refresh(&self) {
-        // About 3 s in all
-        let agent = crate::local_agent(Duration::from_millis(750));
-        let Some(body) = agent
-            .get(crate::rest_url(PATH))
-            .call()
-            .ok()
-            .and_then(|mut response| response.body_mut().read_to_string().ok())
-        else {
+    pub fn refresh(&self, api: &LocalApi) {
+        let Some(body) = api.get(PATH) else {
             return;
         };
         self.update(&body);
