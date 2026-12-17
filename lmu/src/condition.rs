@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const URL: &str = "http://localhost:6397/rest/garage/getVehicleCondition";
+const PATH: &str = "/rest/garage/getVehicleCondition";
 /// How often it's asked while the player drives.
 const POLL: Duration = Duration::from_secs(1);
 /// An answer older than this isn't used: the web API stopped answering, so it may be out of date.
@@ -334,7 +334,7 @@ impl Shared {
 
 fn fetch(agent: &ureq::Agent) -> Option<Condition> {
     let body = agent
-        .get(URL)
+        .get(crate::rest_url(PATH))
         .call()
         .ok()?
         .body_mut()

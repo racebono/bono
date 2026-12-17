@@ -4,13 +4,13 @@
 use bono_sim::setup::{Setting, Setup};
 use serde_json::{Map, Value};
 
-const URL: &str = "http://localhost:6397/rest/garage/getPlayerGarageData";
+const PATH: &str = "/rest/garage/getPlayerGarageData";
 
 /// The garage setup now, or `None` if the web API didn't answer with one. It blocks for the
 /// request, so it's only for `condition`'s thread.
 pub fn fetch(agent: &ureq::Agent) -> Option<Setup> {
     let body = agent
-        .get(URL)
+        .get(crate::rest_url(PATH))
         .call()
         .ok()?
         .body_mut()
