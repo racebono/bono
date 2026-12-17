@@ -1,0 +1,32 @@
+{
+  "name": "Bristol Motor Speedway - Dirt",
+  "country": "USA",
+  "length": 814,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099509,
+      "end": 0.248157,
+      "marker": 0.173833
+    },
+    {
+      "number": 2,
+      "start": 0.249386,
+      "end": 0.398034,
+      "marker": 0.32371
+    },
+    {
+      "number": 3,
+      "start": 0.597052,
+      "end": 0.7457,
+      "marker": 0.671376
+    },
+    {
+      "number": 4,
+      "start": 0.746929,
+      "end": 0.895577,
+      "marker": 0.821253
+    }
+  ]
+}

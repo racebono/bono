@@ -1,0 +1,32 @@
+{
+  "name": "Mobility Resort Motegi - Oval",
+  "country": "Japan",
+  "length": 2453,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.130453,
+      "end": 0.285365,
+      "marker": 0.207909
+    },
+    {
+      "number": 2,
+      "start": 0.285773,
+      "end": 0.442316,
+      "marker": 0.364044
+    },
+    {
+      "number": 3,
+      "start": 0.678761,
+      "end": 0.779046,
+      "marker": 0.728903
+    },
+    {
+      "number": 4,
+      "start": 0.779454,
+      "end": 0.887485,
+      "marker": 0.833469
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "name": "Sachsenring - Grand Prix",
+  "length": 3649.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0767,
+      "end": 0.1151,
+      "marker": 0.0959,
+      "number": 1
+    },
+    {
+      "start": 0.1343,
+      "end": 0.1617,
+      "marker": 0.148,
+      "number": 2
+    },
+    {
+      "start": 0.1727,
+      "end": 0.2302,
+      "marker": 0.2014,
+      "number": 3
+    },
+    {
+      "start": 0.2329,
+      "end": 0.2521,
+      "marker": 0.2425,
+      "number": 4
+    },
+    {
+      "start": 0.2658,
+      "end": 0.2823,
+      "marker": 0.2741,
+      "number": 5
+    },
+    {
+      "start": 0.296,
+      "end": 0.3179,
+      "marker": 0.307,
+      "number": 6
+    },
+    {
+      "start": 0.3371,
+      "end": 0.4029,
+      "marker": 0.37,
+      "number": 7
+    },
+    {
+      "start": 0.4577,
+      "end": 0.5015,
+      "marker": 0.4796,
+      "number": 8
+    },
+    {
+      "start": 0.5289,
+      "end": 0.5481,
+      "marker": 0.5385,
+      "number": 9
+    },
+    {
+      "start": 0.5645,
+      "end": 0.5919,
+      "marker": 0.5782,
+      "number": 10
+    },
+    {
+      "start": 0.6221,
+      "end": 0.6468,
+      "marker": 0.6344,
+      "number": 11
+    },
+    {
+      "start": 0.7509,
+      "end": 0.8057,
+      "marker": 0.7783,
+      "number": 12
+    },
+    {
+      "start": 0.866,
+      "end": 0.9044,
+      "marker": 0.8852,
+      "number": 13
+    }
+  ]
+}

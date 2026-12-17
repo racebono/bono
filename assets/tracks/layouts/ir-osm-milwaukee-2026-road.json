@@ -1,0 +1,97 @@
+{
+  "name": "The Milwaukee Mile - Road",
+  "length": 2813.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0122,
+      "marker": 0.0279,
+      "end": 0.0348,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 2,
+      "start": 0.0418,
+      "marker": 0.0801,
+      "end": 0.1899,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.3344,
+      "marker": 0.4146,
+      "end": 0.4651,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.4982,
+      "marker": 0.5104,
+      "end": 0.5208,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.5347,
+      "marker": 0.54,
+      "end": 0.5487,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.6131,
+      "marker": 0.6602,
+      "end": 0.6741,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.6776,
+      "marker": 0.6828,
+      "end": 0.7002,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.7403,
+      "marker": 0.7542,
+      "end": 0.7594,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 9,
+      "start": 0.7751,
+      "marker": 0.7873,
+      "end": 0.803,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.8117,
+      "marker": 0.8256,
+      "end": 0.8378,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.8483,
+      "marker": 0.8727,
+      "end": 0.8953,
+      "direction": 0,
+      "scale": 1
+    }
+  ],
+  "pitentry": 0.9181,
+  "pitexit": 0.0819
+}

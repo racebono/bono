@@ -1,0 +1,32 @@
+{
+  "name": "Misano World Circuit Marco Simoncelli - Club",
+  "country": "Italy",
+  "length": 960,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.103125,
+      "end": 0.244792,
+      "marker": 0.173958
+    },
+    {
+      "number": 2,
+      "start": 0.304167,
+      "end": 0.414583,
+      "marker": 0.359375
+    },
+    {
+      "number": 3,
+      "start": 0.564583,
+      "end": 0.664583,
+      "marker": 0.614583
+    },
+    {
+      "number": 4,
+      "start": 0.765625,
+      "end": 0.864583,
+      "marker": 0.815104
+    }
+  ]
+}

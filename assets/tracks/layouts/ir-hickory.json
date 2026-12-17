@@ -1,0 +1,32 @@
+{
+  "name": "Hickory Motor Speedway",
+  "country": "USA",
+  "length": 545,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099083,
+      "end": 0.247706,
+      "marker": 0.173394
+    },
+    {
+      "number": 2,
+      "start": 0.249541,
+      "end": 0.39633,
+      "marker": 0.322936
+    },
+    {
+      "number": 3,
+      "start": 0.594495,
+      "end": 0.743119,
+      "marker": 0.668807
+    },
+    {
+      "number": 4,
+      "start": 0.744954,
+      "end": 0.891743,
+      "marker": 0.818349
+    }
+  ]
+}

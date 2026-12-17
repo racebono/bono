@@ -1,0 +1,57 @@
+{
+  "name": "Silverstone Circuit - Stowe Circuit - Long",
+  "length": 1738.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0575,
+      "end": 0.1266,
+      "marker": 0.092,
+      "number": 1,
+      "name": "First Chicane"
+    },
+    {
+      "start": 0.1496,
+      "end": 0.1956,
+      "marker": 0.1726,
+      "number": 2
+    },
+    {
+      "start": 0.2071,
+      "end": 0.2647,
+      "marker": 0.2359,
+      "number": 3,
+      "name": "The Hairpin"
+    },
+    {
+      "start": 0.5466,
+      "end": 0.6157,
+      "marker": 0.5812,
+      "number": 4
+    },
+    {
+      "start": 0.6502,
+      "end": 0.6789,
+      "marker": 0.6645,
+      "number": 5
+    },
+    {
+      "start": 0.6904,
+      "end": 0.725,
+      "marker": 0.7077,
+      "number": 6
+    },
+    {
+      "start": 0.7537,
+      "end": 0.7768,
+      "marker": 0.7652,
+      "number": 7
+    },
+    {
+      "start": 0.7998,
+      "end": 0.8976,
+      "marker": 0.8487,
+      "number": 8
+    }
+  ]
+}

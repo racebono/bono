@@ -1,0 +1,289 @@
+{
+  "name": "Shell V-Power Motorsport Park at The Bend - GT Circuit",
+  "length": 7642,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0706,
+      "marker": 0.075,
+      "end": 0.0793,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0843,
+      "marker": 0.0918,
+      "end": 0.0949,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.0968,
+      "marker": 0.1062,
+      "end": 0.1174,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.1274,
+      "marker": 0.1443,
+      "end": 0.1474,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.1487,
+      "marker": 0.1524,
+      "end": 0.1593,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.168,
+      "marker": 0.1718,
+      "end": 0.1749,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.1761,
+      "marker": 0.1786,
+      "end": 0.1855,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.1868,
+      "marker": 0.1936,
+      "end": 0.2024,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 9,
+      "start": 0.2311,
+      "marker": 0.2423,
+      "end": 0.2505,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.2573,
+      "marker": 0.2617,
+      "end": 0.2698,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 11,
+      "start": 0.2786,
+      "marker": 0.2836,
+      "end": 0.2986,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 12,
+      "start": 0.316,
+      "marker": 0.3229,
+      "end": 0.3467,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.3485,
+      "marker": 0.3529,
+      "end": 0.3885,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 14,
+      "start": 0.3935,
+      "marker": 0.3985,
+      "end": 0.4035,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 15,
+      "start": 0.4116,
+      "marker": 0.4147,
+      "end": 0.421,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 16,
+      "start": 0.4491,
+      "marker": 0.4528,
+      "end": 0.4585,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 17,
+      "start": 0.4603,
+      "marker": 0.4678,
+      "end": 0.4828,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 18,
+      "start": 0.4834,
+      "marker": 0.4859,
+      "end": 0.4884,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 19,
+      "start": 0.4897,
+      "marker": 0.4916,
+      "end": 0.4941,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 20,
+      "start": 0.4947,
+      "marker": 0.5022,
+      "end": 0.5059,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 21,
+      "start": 0.5078,
+      "marker": 0.5203,
+      "end": 0.5353,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 22,
+      "start": 0.5415,
+      "marker": 0.5446,
+      "end": 0.549,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 23,
+      "start": 0.5846,
+      "marker": 0.5896,
+      "end": 0.6021,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 24,
+      "start": 0.6071,
+      "marker": 0.6102,
+      "end": 0.614,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 25,
+      "start": 0.6365,
+      "marker": 0.6415,
+      "end": 0.6483,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 26,
+      "start": 0.6515,
+      "marker": 0.6546,
+      "end": 0.6583,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 27,
+      "start": 0.6633,
+      "marker": 0.6864,
+      "end": 0.6896,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 28,
+      "start": 0.6933,
+      "marker": 0.7064,
+      "end": 0.7158,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 29,
+      "start": 0.7289,
+      "marker": 0.737,
+      "end": 0.7489,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 30,
+      "start": 0.7776,
+      "marker": 0.7839,
+      "end": 0.7907,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 31,
+      "start": 0.8176,
+      "marker": 0.822,
+      "end": 0.8295,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 32,
+      "start": 0.8345,
+      "marker": 0.8376,
+      "end": 0.8501,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 33,
+      "start": 0.8519,
+      "marker": 0.8651,
+      "end": 0.8682,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 34,
+      "start": 0.9038,
+      "marker": 0.9082,
+      "end": 0.9125,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 35,
+      "start": 0.9375,
+      "marker": 0.9419,
+      "end": 0.9488,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.955,
+  "pitexit": 0.045
+}

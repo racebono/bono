@@ -1,0 +1,32 @@
+{
+  "name": "Homestead Miami Speedway - Oval",
+  "country": "USA",
+  "length": 2382,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099916,
+      "end": 0.24979,
+      "marker": 0.174853
+    },
+    {
+      "number": 2,
+      "start": 0.25021,
+      "end": 0.399664,
+      "marker": 0.324937
+    },
+    {
+      "number": 3,
+      "start": 0.599496,
+      "end": 0.74937,
+      "marker": 0.674433
+    },
+    {
+      "number": 4,
+      "start": 0.74979,
+      "end": 0.899244,
+      "marker": 0.824517
+    }
+  ]
+}

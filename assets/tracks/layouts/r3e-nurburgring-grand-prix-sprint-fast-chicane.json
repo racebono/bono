@@ -1,0 +1,62 @@
+{
+  "name": "Nürburgring - Grand Prix - Sprint Fast Chicane",
+  "length": 3629.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1502,
+      "end": 0.1832,
+      "marker": 0.1667,
+      "name": "Haug-Haken"
+    },
+    {
+      "number": 2,
+      "start": 0.2012,
+      "end": 0.3362,
+      "marker": 0.2687,
+      "name": "Mercedes-Arena"
+    },
+    {
+      "number": 3,
+      "start": 0.4133,
+      "end": 0.4629,
+      "marker": 0.4381
+    },
+    {
+      "number": 4,
+      "start": 0.4946,
+      "end": 0.5291,
+      "marker": 0.5119,
+      "name": "Michelin-Kurve"
+    },
+    {
+      "number": 5,
+      "start": 0.5497,
+      "end": 0.598,
+      "marker": 0.5738,
+      "name": "Bit-Kurve"
+    },
+    {
+      "number": 6,
+      "start": 0.6641,
+      "end": 0.7192,
+      "marker": 0.6916,
+      "name": "ITT-Bogen"
+    },
+    {
+      "number": 7,
+      "start": 0.8019,
+      "end": 0.8405,
+      "marker": 0.8212,
+      "name": "NGK-Schikane"
+    },
+    {
+      "number": 8,
+      "start": 0.8804,
+      "end": 0.9355,
+      "marker": 0.908,
+      "name": "Coca-Cola-Kurve"
+    }
+  ]
+}

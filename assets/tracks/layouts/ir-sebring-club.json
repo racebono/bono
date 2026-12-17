@@ -1,0 +1,57 @@
+{
+  "name": "Sebring International Raceway - Club",
+  "country": "USA",
+  "length": 2652,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Cunningham",
+      "start": 0.054299,
+      "end": 0.104072,
+      "marker": 0.079186
+    },
+    {
+      "number": 2,
+      "name": "Collier",
+      "start": 0.104449,
+      "end": 0.164404,
+      "marker": 0.134427
+    },
+    {
+      "number": 3,
+      "name": "Tower",
+      "start": 0.238688,
+      "end": 0.288462,
+      "marker": 0.263575
+    },
+    {
+      "number": 4,
+      "name": "Rabbit",
+      "start": 0.323906,
+      "end": 0.363122,
+      "marker": 0.343514
+    },
+    {
+      "number": 5,
+      "name": "Gurney",
+      "start": 0.505279,
+      "end": 0.618401,
+      "marker": 0.56184
+    },
+    {
+      "number": 6,
+      "name": "The Hairpin",
+      "start": 0.763952,
+      "end": 0.82089,
+      "marker": 0.792421
+    },
+    {
+      "number": 7,
+      "name": "Fangio Chicane",
+      "start": 0.844646,
+      "end": 0.96267,
+      "marker": 0.903658
+    }
+  ]
+}

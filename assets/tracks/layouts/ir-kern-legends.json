@@ -1,0 +1,32 @@
+{
+  "name": "Kevin Harvick's Kern Raceway - Legends",
+  "country": "USA",
+  "length": 342,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099415,
+      "end": 0.248538,
+      "marker": 0.173977
+    },
+    {
+      "number": 2,
+      "start": 0.251462,
+      "end": 0.397661,
+      "marker": 0.324561
+    },
+    {
+      "number": 3,
+      "start": 0.596491,
+      "end": 0.745614,
+      "marker": 0.671053
+    },
+    {
+      "number": 4,
+      "start": 0.748538,
+      "end": 0.894737,
+      "marker": 0.821637
+    }
+  ]
+}

@@ -1,0 +1,185 @@
+{
+  "name": "Circuit de Charade - Grand Prix",
+  "length": 3975.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.047,
+      "marker": 0.052,
+      "end": 0.0863,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1511,
+      "marker": 0.1587,
+      "end": 0.1676,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.1917,
+      "marker": 0.1993,
+      "end": 0.2044,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2056,
+      "marker": 0.2094,
+      "end": 0.2158,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2539,
+      "marker": 0.2628,
+      "end": 0.2704,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.2716,
+      "marker": 0.278,
+      "end": 0.2881,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.3135,
+      "marker": 0.3224,
+      "end": 0.33,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.3326,
+      "marker": 0.344,
+      "end": 0.3516,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.3542,
+      "marker": 0.3656,
+      "end": 0.3707,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.4659,
+      "marker": 0.4824,
+      "end": 0.5014,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.5128,
+      "marker": 0.5217,
+      "end": 0.5319,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.5344,
+      "marker": 0.5408,
+      "end": 0.5509,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.57,
+      "marker": 0.5776,
+      "end": 0.5852,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 14,
+      "start": 0.6372,
+      "marker": 0.6436,
+      "end": 0.6487,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 15,
+      "start": 0.7007,
+      "marker": 0.7121,
+      "end": 0.7299,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 16,
+      "start": 0.7439,
+      "marker": 0.7502,
+      "end": 0.7553,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 17,
+      "start": 0.7616,
+      "marker": 0.7718,
+      "end": 0.7819,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 18,
+      "start": 0.7857,
+      "marker": 0.7896,
+      "end": 0.8035,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 19,
+      "start": 0.8213,
+      "marker": 0.8454,
+      "end": 0.8505,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 20,
+      "start": 0.853,
+      "marker": 0.8949,
+      "end": 0.9038,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 21,
+      "start": 0.9089,
+      "marker": 0.9203,
+      "end": 0.9292,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 22,
+      "start": 0.9546,
+      "marker": 0.9774,
+      "end": 0.9888,
+      "direction": 1,
+      "scale": 1
+    }
+  ],
+  "pitentry": 0.9467,
+  "pitexit": 0.0546
+}

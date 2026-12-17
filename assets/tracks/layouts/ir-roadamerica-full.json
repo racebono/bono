@@ -1,0 +1,103 @@
+{
+  "name": "Road America - Full Course",
+  "country": "USA",
+  "length": 6414,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.084191,
+      "end": 0.120829,
+      "marker": 0.10251
+    },
+    {
+      "number": 2,
+      "start": 0.159807,
+      "end": 0.190988,
+      "marker": 0.175398
+    },
+    {
+      "number": 3,
+      "name": "Moraine Sweep",
+      "start": 0.243218,
+      "end": 0.341441,
+      "marker": 0.292329
+    },
+    {
+      "number": 5,
+      "start": 0.343,
+      "end": 0.374181,
+      "marker": 0.358591
+    },
+    {
+      "number": 6,
+      "start": 0.39367,
+      "end": 0.416277,
+      "marker": 0.404973
+    },
+    {
+      "number": 7,
+      "start": 0.432647,
+      "end": 0.456034,
+      "marker": 0.444341
+    },
+    {
+      "number": 8,
+      "start": 0.492672,
+      "end": 0.517618,
+      "marker": 0.505145
+    },
+    {
+      "name": "The Carousel",
+      "start": 0.528531,
+      "end": 0.608045,
+      "marker": 0.568288
+    },
+    {
+      "number": 9,
+      "name": "The Kink",
+      "start": 0.644684,
+      "end": 0.670408,
+      "marker": 0.657546
+    },
+    {
+      "number": 10,
+      "name": "Canada Corner",
+      "start": 0.779545,
+      "end": 0.80449,
+      "marker": 0.792017
+    },
+    {
+      "number": 11,
+      "name": "Thunder Valley",
+      "start": 0.807608,
+      "end": 0.832554,
+      "marker": 0.820081
+    },
+    {
+      "number": 12,
+      "name": "Bill Mitchell Bend",
+      "start": 0.834113,
+      "end": 0.857499,
+      "marker": 0.845806
+    },
+    {
+      "number": 14,
+      "start": 0.876988,
+      "end": 0.913626,
+      "marker": 0.895307
+    }
+  ],
+  "straight": [
+    {
+      "name": "Kettle Bottoms",
+      "start": 0.709386,
+      "end": 0.717181
+    },
+    {
+      "name": "Road America Straight",
+      "start": 0.943249,
+      "end": 0.951045
+    }
+  ]
+}

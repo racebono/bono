@@ -1,0 +1,112 @@
+{
+  "name": "Fuji Speedway (Classic)",
+  "country": "JP",
+  "length": 4526,
+  "pitentry": 0.8733,
+  "pitexit": 0.1587,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "TGR Corner",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1631,
+      "marker": 0.1698,
+      "end": 0.183
+    },
+    {
+      "number": 2,
+      "name": "Coca-Cola Corner",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.2007,
+      "marker": 0.2074,
+      "end": 0.2118
+    },
+    {
+      "number": 3,
+      "name": "Coca-Cola Corner",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.2881,
+      "marker": 0.2937,
+      "end": 0.3058
+    },
+    {
+      "number": 4,
+      "name": "100R",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3202,
+      "marker": 0.3943,
+      "end": 0.4109
+    },
+    {
+      "number": 6,
+      "name": "Advan Corner",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.4408,
+      "marker": 0.4485,
+      "end": 0.485
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.5061,
+      "marker": 0.5193,
+      "end": 0.5271
+    },
+    {
+      "number": 8,
+      "name": "300R",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.5569,
+      "marker": 0.5724,
+      "end": 0.5757
+    },
+    {
+      "number": 9,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.6255,
+      "marker": 0.63,
+      "end": 0.6366
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6687,
+      "marker": 0.6886,
+      "end": 0.7063
+    },
+    {
+      "number": 12,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.7096,
+      "marker": 0.755,
+      "end": 0.7627
+    },
+    {
+      "number": 14,
+      "name": "Panasonic Corner",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7848,
+      "marker": 0.8202,
+      "end": 0.828
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.828,
+      "end": 0.1631
+    }
+  ]
+}

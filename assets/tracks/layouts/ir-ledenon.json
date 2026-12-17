@@ -1,0 +1,106 @@
+{
+  "name": "Circuit de Lédenon",
+  "country": "France",
+  "length": 3081,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.055501,
+      "end": 0.07952,
+      "marker": 0.067511
+    },
+    {
+      "number": 2,
+      "name": "Triple Gauche",
+      "start": 0.093801,
+      "end": 0.136319,
+      "marker": 0.11506
+    },
+    {
+      "number": 3,
+      "start": 0.149951,
+      "end": 0.183382,
+      "marker": 0.166667
+    },
+    {
+      "number": 4,
+      "start": 0.186628,
+      "end": 0.207725,
+      "marker": 0.197176
+    },
+    {
+      "number": 5,
+      "name": "Virage du Pont",
+      "start": 0.244077,
+      "end": 0.286271,
+      "marker": 0.265174
+    },
+    {
+      "number": 6,
+      "name": "La Carriérasse",
+      "start": 0.355404,
+      "end": 0.394352,
+      "marker": 0.374878
+    },
+    {
+      "number": 7,
+      "name": "La Courmelle",
+      "start": 0.422265,
+      "end": 0.447907,
+      "marker": 0.435086
+    },
+    {
+      "number": 8,
+      "name": "Virage du Camion",
+      "start": 0.495618,
+      "end": 0.523531,
+      "marker": 0.509575
+    },
+    {
+      "number": 9,
+      "name": "Le Cavalet",
+      "start": 0.549497,
+      "end": 0.584226,
+      "marker": 0.566861
+    },
+    {
+      "number": 10,
+      "start": 0.639403,
+      "end": 0.669263,
+      "marker": 0.654333
+    },
+    {
+      "number": 11,
+      "name": "La Servie",
+      "start": 0.689062,
+      "end": 0.722817,
+      "marker": 0.70594
+    },
+    {
+      "number": 12,
+      "start": 0.73223,
+      "end": 0.75495,
+      "marker": 0.74359
+    },
+    {
+      "number": 13,
+      "start": 0.781564,
+      "end": 0.804284,
+      "marker": 0.792924
+    },
+    {
+      "number": 14,
+      "name": "La Cuvette",
+      "start": 0.843882,
+      "end": 0.872119,
+      "marker": 0.858001
+    },
+    {
+      "number": 15,
+      "start": 0.892567,
+      "end": 0.918858,
+      "marker": 0.905712
+    }
+  ]
+}

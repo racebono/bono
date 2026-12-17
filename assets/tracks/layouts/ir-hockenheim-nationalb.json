@@ -1,0 +1,110 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - National B",
+  "country": "Germany",
+  "length": 3694,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Nord Kurve",
+      "start": 0.052946,
+      "end": 0.095283,
+      "marker": 0.074115
+    },
+    {
+      "number": 2,
+      "start": 0.211689,
+      "end": 0.23539,
+      "marker": 0.223539
+    },
+    {
+      "number": 3,
+      "start": 0.2371,
+      "end": 0.249598,
+      "marker": 0.243349
+    },
+    {
+      "number": 4,
+      "start": 0.250023,
+      "end": 0.273687,
+      "marker": 0.261855
+    },
+    {
+      "number": 5,
+      "name": "Parabolica",
+      "start": 0.3281,
+      "end": 0.387656,
+      "marker": 0.357878
+    },
+    {
+      "number": 6,
+      "start": 0.441798,
+      "end": 0.460747,
+      "marker": 0.451272
+    },
+    {
+      "number": 7,
+      "start": 0.466161,
+      "end": 0.487818,
+      "marker": 0.47699
+    },
+    {
+      "number": 8,
+      "name": "Mercedes",
+      "start": 0.517867,
+      "end": 0.536816,
+      "marker": 0.527342
+    },
+    {
+      "number": 9,
+      "start": 0.537087,
+      "end": 0.553059,
+      "marker": 0.545073
+    },
+    {
+      "number": 10,
+      "start": 0.558473,
+      "end": 0.601516,
+      "marker": 0.579995
+    },
+    {
+      "number": 11,
+      "name": "Mobil 1",
+      "start": 0.680292,
+      "end": 0.734705,
+      "marker": 0.707499
+    },
+    {
+      "number": 12,
+      "name": "Sachs",
+      "start": 0.775311,
+      "end": 0.810504,
+      "marker": 0.792907
+    },
+    {
+      "number": 13,
+      "start": 0.824039,
+      "end": 0.841906,
+      "marker": 0.832972
+    },
+    {
+      "number": 14,
+      "start": 0.842989,
+      "end": 0.861938,
+      "marker": 0.852463
+    },
+    {
+      "number": 15,
+      "start": 0.87006,
+      "end": 0.89713,
+      "marker": 0.883595
+    },
+    {
+      "number": 16,
+      "name": "Südkurve",
+      "start": 0.900108,
+      "end": 0.956957,
+      "marker": 0.928533
+    }
+  ]
+}

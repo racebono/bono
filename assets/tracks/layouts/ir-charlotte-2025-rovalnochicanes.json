@@ -1,0 +1,77 @@
+{
+  "name": "Charlotte Motor Speedway - Roval No Chicanes",
+  "country": "USA",
+  "length": 3573,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.043073,
+      "end": 0.081611,
+      "marker": 0.062342
+    },
+    {
+      "number": 2,
+      "start": 0.104122,
+      "end": 0.133463,
+      "marker": 0.118793
+    },
+    {
+      "number": 3,
+      "start": 0.167017,
+      "end": 0.194571,
+      "marker": 0.180794
+    },
+    {
+      "number": 4,
+      "start": 0.198093,
+      "end": 0.22948,
+      "marker": 0.213786
+    },
+    {
+      "number": 5,
+      "start": 0.278821,
+      "end": 0.312056,
+      "marker": 0.295438
+    },
+    {
+      "number": 6,
+      "start": 0.322811,
+      "end": 0.356103,
+      "marker": 0.339457
+    },
+    {
+      "number": 7,
+      "start": 0.367824,
+      "end": 0.395012,
+      "marker": 0.381418
+    },
+    {
+      "number": 8,
+      "start": 0.40814,
+      "end": 0.440815,
+      "marker": 0.424478
+    },
+    {
+      "number": 9,
+      "name": "NASCAR 2",
+      "start": 0.497341,
+      "end": 0.59054,
+      "marker": 0.543941
+    },
+    {
+      "number": 10,
+      "name": "NASCAR 3",
+      "start": 0.736356,
+      "end": 0.830115,
+      "marker": 0.783235
+    },
+    {
+      "number": 11,
+      "name": "NASCAR 4",
+      "start": 0.830395,
+      "end": 0.921355,
+      "marker": 0.875875
+    }
+  ]
+}

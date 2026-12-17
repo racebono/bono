@@ -1,0 +1,63 @@
+{
+  "name": "[Legacy] Texas Motor Speedway - 2009 - Road Course Short B",
+  "length": 784.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0371,
+      "marker": 0.068,
+      "end": 0.105,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1174,
+      "marker": 0.1483,
+      "end": 0.1853,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.3213,
+      "marker": 0.4757,
+      "end": 0.5313,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.6673,
+      "marker": 0.692,
+      "end": 0.7229,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.7352,
+      "marker": 0.7599,
+      "end": 0.7908,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.8032,
+      "marker": 0.8155,
+      "end": 0.8464,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.8897,
+      "marker": 0.97,
+      "end": 0.0194,
+      "direction": 0,
+      "scale": 2
+    }
+  ]
+}

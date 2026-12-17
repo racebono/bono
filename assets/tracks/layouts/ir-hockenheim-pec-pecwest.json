@@ -1,0 +1,33 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - Porsche Experience Center - West",
+  "country": "Germany",
+  "length": 955,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.110995,
+      "end": 0.201047,
+      "marker": 0.156021
+    },
+    {
+      "number": 2,
+      "name": "The Esses",
+      "start": 0.225131,
+      "end": 0.504712,
+      "marker": 0.364921
+    },
+    {
+      "number": 3,
+      "start": 0.602094,
+      "end": 0.695288,
+      "marker": 0.648691
+    },
+    {
+      "number": 4,
+      "start": 0.790576,
+      "end": 0.890052,
+      "marker": 0.840314
+    }
+  ]
+}

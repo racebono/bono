@@ -1,0 +1,90 @@
+{
+  "name": "Suzuka International Racing Course - Moto",
+  "country": "Japan",
+  "length": 5758,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.104203,
+      "end": 0.138937,
+      "marker": 0.12157
+    },
+    {
+      "number": 2,
+      "start": 0.140674,
+      "end": 0.164988,
+      "marker": 0.152831
+    },
+    {
+      "number": 3,
+      "name": "First Esses",
+      "start": 0.180618,
+      "end": 0.226815,
+      "marker": 0.203717
+    },
+    {
+      "number": 4,
+      "name": "Second Esses",
+      "start": 0.226989,
+      "end": 0.281348,
+      "marker": 0.254168
+    },
+    {
+      "number": 5,
+      "name": "Dunlop Curve",
+      "start": 0.291768,
+      "end": 0.335186,
+      "marker": 0.313477
+    },
+    {
+      "number": 6,
+      "name": "Degner 1",
+      "start": 0.387287,
+      "end": 0.402397,
+      "marker": 0.394842
+    },
+    {
+      "number": 7,
+      "name": "Degner 2",
+      "start": 0.417853,
+      "end": 0.43331,
+      "marker": 0.425582
+    },
+    {
+      "number": 8,
+      "name": "The Hairpin",
+      "start": 0.493227,
+      "end": 0.512331,
+      "marker": 0.502779
+    },
+    {
+      "number": 9,
+      "name": "The First Chicane",
+      "start": 0.535082,
+      "end": 0.560785,
+      "marker": 0.547933
+    },
+    {
+      "number": 10,
+      "name": "Spoon Curve",
+      "start": 0.648142,
+      "end": 0.706843,
+      "marker": 0.677492
+    },
+    {
+      "number": 11,
+      "name": "130R",
+      "start": 0.85099,
+      "end": 0.885724,
+      "marker": 0.868357
+    },
+    {
+      "number": 12,
+      "name": "Casio Triangle",
+      "start": 0.923237,
+      "end": 0.969781,
+      "marker": 0.946509
+    }
+  ]
+}

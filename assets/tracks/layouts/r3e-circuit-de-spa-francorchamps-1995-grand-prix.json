@@ -1,0 +1,97 @@
+{
+  "name": "Circuit de Spa-Francorchamps - 1995 - Grand Prix",
+  "length": 6968.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0273,
+      "end": 0.0416,
+      "marker": 0.0345,
+      "name": "La Source"
+    },
+    {
+      "number": 2,
+      "start": 0.117,
+      "end": 0.1528,
+      "marker": 0.1349,
+      "name": "Eau Rouge"
+    },
+    {
+      "number": 3,
+      "start": 0.1536,
+      "end": 0.1737,
+      "marker": 0.1636,
+      "name": "Raidillon"
+    },
+    {
+      "number": 4,
+      "start": 0.3136,
+      "end": 0.343,
+      "marker": 0.3283,
+      "name": "Les Combes"
+    },
+    {
+      "number": 5,
+      "start": 0.3487,
+      "end": 0.366,
+      "marker": 0.3574,
+      "name": "Malmedy"
+    },
+    {
+      "number": 6,
+      "start": 0.3997,
+      "end": 0.4284,
+      "marker": 0.4141,
+      "name": "Rivage"
+    },
+    {
+      "number": 7,
+      "start": 0.4377,
+      "end": 0.4449,
+      "marker": 0.4413,
+      "name": "Jacky Ickx"
+    },
+    {
+      "number": 8,
+      "start": 0.5102,
+      "end": 0.5712,
+      "marker": 0.5407,
+      "name": "Pouhon"
+    },
+    {
+      "number": 9,
+      "start": 0.6071,
+      "end": 0.6537,
+      "marker": 0.6304,
+      "name": "Les Fagnes"
+    },
+    {
+      "number": 10,
+      "start": 0.6745,
+      "end": 0.6953,
+      "marker": 0.6849
+    },
+    {
+      "number": 11,
+      "start": 0.7032,
+      "end": 0.729,
+      "marker": 0.7161,
+      "name": "Stavelot"
+    },
+    {
+      "number": 12,
+      "start": 0.8489,
+      "end": 0.8747,
+      "marker": 0.8618,
+      "name": "Blanchimont"
+    },
+    {
+      "number": 13,
+      "start": 0.9228,
+      "end": 0.9587,
+      "marker": 0.9407,
+      "name": "Bus Stop"
+    }
+  ]
+}

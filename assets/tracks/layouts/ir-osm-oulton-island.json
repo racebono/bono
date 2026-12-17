@@ -1,0 +1,107 @@
+{
+  "name": "Oulton Park Circuit - Island",
+  "length": 3542.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0578,
+      "marker": 0.0832,
+      "end": 0.0931,
+      "direction": 1,
+      "scale": 2,
+      "name": "Old Hall Corner"
+    },
+    {
+      "number": 2,
+      "start": 0.1636,
+      "marker": 0.1664,
+      "end": 0.1791,
+      "direction": 1,
+      "scale": 4,
+      "name": "The Avenue"
+    },
+    {
+      "number": 3,
+      "start": 0.1946,
+      "marker": 0.2284,
+      "end": 0.2524,
+      "direction": 0,
+      "scale": 3,
+      "name": "Foster's"
+    },
+    {
+      "number": 4,
+      "start": 0.3624,
+      "marker": 0.3736,
+      "end": 0.3877,
+      "direction": 1,
+      "scale": 1,
+      "name": "Island Hairpin"
+    },
+    {
+      "number": 5,
+      "start": 0.5541,
+      "marker": 0.5696,
+      "end": 0.5809,
+      "direction": 1,
+      "scale": 3,
+      "name": "Hislop's"
+    },
+    {
+      "number": 6,
+      "start": 0.6345,
+      "marker": 0.6387,
+      "end": 0.6472,
+      "direction": 0,
+      "scale": 5,
+      "name": "Clay Hill"
+    },
+    {
+      "number": 7,
+      "start": 0.6951,
+      "marker": 0.7007,
+      "end": 0.7092,
+      "direction": 0,
+      "scale": 4,
+      "name": "Water Tower"
+    },
+    {
+      "number": 8,
+      "start": 0.7374,
+      "marker": 0.7459,
+      "end": 0.7529,
+      "direction": 1,
+      "scale": 3,
+      "name": "Druids Corner"
+    },
+    {
+      "number": 9,
+      "start": 0.76,
+      "marker": 0.7656,
+      "end": 0.7825,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.8939,
+      "marker": 0.9066,
+      "end": 0.9249,
+      "direction": 1,
+      "scale": 2,
+      "name": "Lodge Corner"
+    },
+    {
+      "number": 11,
+      "start": 0.9545,
+      "marker": 0.9644,
+      "end": 0.9757,
+      "direction": 0,
+      "scale": 5,
+      "name": "Deer Leap"
+    }
+  ],
+  "pitentry": 0.9577,
+  "pitexit": 0.1128
+}

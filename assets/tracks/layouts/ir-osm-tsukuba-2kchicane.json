@@ -1,0 +1,87 @@
+{
+  "name": "Tsukuba Circuit - 2000 Moto",
+  "length": 2101.7,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0047,
+      "marker": 0.0118,
+      "end": 0.0213,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.0237,
+      "marker": 0.0308,
+      "end": 0.0402,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.1041,
+      "marker": 0.1112,
+      "end": 0.1301,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.149,
+      "marker": 0.1703,
+      "end": 0.2129,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.4211,
+      "marker": 0.5134,
+      "end": 0.5275,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.6458,
+      "marker": 0.6979,
+      "end": 0.7263,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.7783,
+      "marker": 0.7878,
+      "end": 0.7996,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 8,
+      "start": 0.8185,
+      "marker": 0.8304,
+      "end": 0.8422,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.854,
+      "marker": 0.8777,
+      "end": 0.9084,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.9581,
+      "marker": 0.977,
+      "end": 0.9936,
+      "direction": 1,
+      "scale": 2
+    }
+  ]
+}

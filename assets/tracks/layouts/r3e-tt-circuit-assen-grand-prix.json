@@ -1,0 +1,104 @@
+{
+  "name": "TT Circuit Assen - Grand Prix",
+  "length": 4555.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0779,
+      "end": 0.101,
+      "marker": 0.0895,
+      "number": 1,
+      "name": "Haarbocht"
+    },
+    {
+      "start": 0.1164,
+      "end": 0.1339,
+      "marker": 0.1251,
+      "number": 2,
+      "name": "Madijk"
+    },
+    {
+      "start": 0.1548,
+      "end": 0.2119,
+      "marker": 0.1834,
+      "number": 3,
+      "name": "Ossebroeken"
+    },
+    {
+      "start": 0.2162,
+      "end": 0.2437,
+      "marker": 0.2299,
+      "number": 4,
+      "name": "Strubben"
+    },
+    {
+      "start": 0.3974,
+      "end": 0.4138,
+      "marker": 0.4056,
+      "number": 5,
+      "name": "Ruskenhoek"
+    },
+    {
+      "start": 0.4149,
+      "end": 0.4588,
+      "marker": 0.4368,
+      "number": 6
+    },
+    {
+      "start": 0.4742,
+      "end": 0.5148,
+      "marker": 0.4945,
+      "number": 7,
+      "name": "Stekkenwal"
+    },
+    {
+      "start": 0.5697,
+      "end": 0.6092,
+      "marker": 0.5895,
+      "number": 8,
+      "name": "De Bult"
+    },
+    {
+      "start": 0.6235,
+      "end": 0.6564,
+      "marker": 0.64,
+      "number": 9,
+      "name": "Mandeveen"
+    },
+    {
+      "start": 0.6597,
+      "end": 0.7025,
+      "marker": 0.6811,
+      "number": 10,
+      "name": "Duikersloot"
+    },
+    {
+      "start": 0.7322,
+      "end": 0.7541,
+      "marker": 0.7431,
+      "number": 11,
+      "name": "Meeuwenmeer"
+    },
+    {
+      "start": 0.7958,
+      "end": 0.8167,
+      "marker": 0.8062,
+      "number": 12,
+      "name": "Hoge Heide"
+    },
+    {
+      "start": 0.8222,
+      "end": 0.8891,
+      "marker": 0.8557,
+      "number": 13,
+      "name": "Ramshoek"
+    },
+    {
+      "start": 0.9276,
+      "end": 0.9846,
+      "marker": 0.9561,
+      "number": 14,
+      "name": "Geert Timmer Bocht"
+    }
+  ]
+}

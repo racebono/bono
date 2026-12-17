@@ -1,0 +1,42 @@
+{
+  "name": "Brands Hatch Circuit - Indy - Indy",
+  "length": 1929.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1037,
+      "end": 0.197,
+      "marker": 0.1504,
+      "number": 1,
+      "name": "Paddock Hill Bend"
+    },
+    {
+      "start": 0.2851,
+      "end": 0.3473,
+      "marker": 0.3162,
+      "number": 2,
+      "name": "Druids"
+    },
+    {
+      "start": 0.4251,
+      "end": 0.4717,
+      "marker": 0.4484,
+      "number": 3,
+      "name": "Graham Hill Bend"
+    },
+    {
+      "start": 0.5962,
+      "end": 0.6739,
+      "marker": 0.6351,
+      "number": 4,
+      "name": "Surtees"
+    },
+    {
+      "start": 0.7258,
+      "end": 0.7932,
+      "marker": 0.7595,
+      "number": 5,
+      "name": "Clearways"
+    }
+  ]
+}

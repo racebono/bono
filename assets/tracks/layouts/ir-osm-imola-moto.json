@@ -1,0 +1,169 @@
+{
+  "name": "Autodromo Internazionale Enzo e Dino Ferrari - Moto",
+  "length": 4880.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0903,
+      "marker": 0.0953,
+      "end": 0.1004,
+      "direction": 0,
+      "scale": 2,
+      "name": "Variante Tamburello"
+    },
+    {
+      "number": 2,
+      "start": 0.1024,
+      "marker": 0.1085,
+      "end": 0.1146,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1288,
+      "marker": 0.1359,
+      "end": 0.141,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.2191,
+      "marker": 0.2242,
+      "end": 0.2292,
+      "direction": 0,
+      "scale": 2,
+      "name": "Variante Villeneuve"
+    },
+    {
+      "number": 5,
+      "start": 0.2363,
+      "marker": 0.2414,
+      "end": 0.2485,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.2891,
+      "marker": 0.2982,
+      "end": 0.3154,
+      "direction": 0,
+      "scale": 2,
+      "name": "Tosa"
+    },
+    {
+      "number": 7,
+      "start": 0.3753,
+      "marker": 0.3885,
+      "end": 0.3945,
+      "direction": 1,
+      "scale": 6
+    },
+    {
+      "number": 8,
+      "start": 0.4189,
+      "marker": 0.425,
+      "end": 0.4392,
+      "direction": 0,
+      "scale": 2,
+      "name": "Piratella"
+    },
+    {
+      "number": 9,
+      "start": 0.4473,
+      "marker": 0.4676,
+      "end": 0.4737,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 10,
+      "start": 0.5041,
+      "marker": 0.5092,
+      "end": 0.5142,
+      "direction": 1,
+      "scale": 2,
+      "name": "Acque Minerali"
+    },
+    {
+      "number": 11,
+      "start": 0.5274,
+      "marker": 0.5325,
+      "end": 0.5386,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.5416,
+      "marker": 0.5457,
+      "end": 0.5497,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.6309,
+      "marker": 0.6349,
+      "end": 0.638,
+      "direction": 1,
+      "scale": 1,
+      "name": "Gresini"
+    },
+    {
+      "number": 14,
+      "start": 0.639,
+      "marker": 0.642,
+      "end": 0.6471,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.7495,
+      "marker": 0.7587,
+      "end": 0.7627,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 16,
+      "start": 0.7871,
+      "marker": 0.7942,
+      "end": 0.8002,
+      "direction": 0,
+      "scale": 1,
+      "name": "Rivazza"
+    },
+    {
+      "number": 17,
+      "start": 0.8124,
+      "marker": 0.8205,
+      "end": 0.8276,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 18,
+      "start": 0.924,
+      "marker": 0.928,
+      "end": 0.9301,
+      "direction": 0,
+      "scale": 1,
+      "name": "Variante Bassa"
+    },
+    {
+      "number": 19,
+      "start": 0.9311,
+      "marker": 0.9341,
+      "end": 0.9382,
+      "direction": 1,
+      "scale": 1
+    }
+  ],
+  "pitentry": 0.8408,
+  "pitexit": 0.0558
+}

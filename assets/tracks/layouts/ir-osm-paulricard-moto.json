@@ -1,0 +1,170 @@
+{
+  "name": "Circuit Paul Ricard - Moto",
+  "length": 5605.8,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0856,
+      "marker": 0.0901,
+      "end": 0.0954,
+      "direction": 1,
+      "scale": 1,
+      "name": "Pinede"
+    },
+    {
+      "number": 2,
+      "start": 0.1079,
+      "marker": 0.1132,
+      "end": 0.1302,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.156,
+      "marker": 0.1623,
+      "end": 0.165,
+      "direction": 0,
+      "scale": 1,
+      "name": "S de la Verrerie"
+    },
+    {
+      "number": 4,
+      "start": 0.1659,
+      "marker": 0.1792,
+      "end": 0.181,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.1819,
+      "marker": 0.1855,
+      "end": 0.1908,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.1971,
+      "marker": 0.2069,
+      "end": 0.2113,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.2202,
+      "marker": 0.2229,
+      "end": 0.2292,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 8,
+      "start": 0.2987,
+      "marker": 0.305,
+      "end": 0.3103,
+      "direction": 1,
+      "scale": 2,
+      "name": "Virage de l'hotel"
+    },
+    {
+      "number": 9,
+      "start": 0.3121,
+      "marker": 0.3174,
+      "end": 0.3308,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.3371,
+      "marker": 0.3424,
+      "end": 0.3469,
+      "direction": 1,
+      "scale": 1,
+      "name": "Virage du camp"
+    },
+    {
+      "number": 11,
+      "start": 0.3567,
+      "marker": 0.3611,
+      "end": 0.3968,
+      "direction": 1,
+      "scale": 2,
+      "name": "Virage de la Sainte-Baume"
+    },
+    {
+      "number": 12,
+      "start": 0.403,
+      "marker": 0.4084,
+      "end": 0.4155,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.7526,
+      "marker": 0.7561,
+      "end": 0.7597,
+      "direction": 1,
+      "scale": 2,
+      "name": "Courbe de Signes"
+    },
+    {
+      "number": 14,
+      "start": 0.766,
+      "marker": 0.7758,
+      "end": 0.7802,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 15,
+      "start": 0.79,
+      "marker": 0.7954,
+      "end": 0.8114,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 16,
+      "start": 0.8132,
+      "marker": 0.8248,
+      "end": 0.8337,
+      "direction": 0,
+      "scale": 2,
+      "name": "Virage de Bendor"
+    },
+    {
+      "number": 17,
+      "start": 0.8373,
+      "marker": 0.8453,
+      "end": 0.8935,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 18,
+      "start": 0.8961,
+      "marker": 0.9238,
+      "end": 0.9282,
+      "direction": 0,
+      "scale": 2,
+      "name": "Virage du Lac"
+    },
+    {
+      "number": 19,
+      "start": 0.9363,
+      "marker": 0.9416,
+      "end": 0.9479,
+      "direction": 1,
+      "scale": 1,
+      "name": "Virage du Pont"
+    }
+  ],
+  "pitentry": 0.9144,
+  "pitexit": 0.0874
+}

@@ -1,0 +1,86 @@
+{
+  "name": "Sachsenring",
+  "country": "Germany",
+  "length": 3593,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Coca Cola Kurve",
+      "start": 0.143334,
+      "end": 0.189257,
+      "marker": 0.166296
+    },
+    {
+      "number": 2,
+      "start": 0.19204,
+      "end": 0.223212,
+      "marker": 0.207626
+    },
+    {
+      "number": 3,
+      "name": "Castrol Omega",
+      "start": 0.236571,
+      "end": 0.286669,
+      "marker": 0.26162
+    },
+    {
+      "number": 4,
+      "start": 0.289452,
+      "end": 0.32285,
+      "marker": 0.306151
+    },
+    {
+      "number": 5,
+      "name": "Sternquell",
+      "start": 0.325633,
+      "end": 0.389647,
+      "marker": 0.35764
+    },
+    {
+      "number": 7,
+      "name": "Karthallen",
+      "start": 0.403562,
+      "end": 0.459226,
+      "marker": 0.431394
+    },
+    {
+      "number": 8,
+      "start": 0.514333,
+      "end": 0.559421,
+      "marker": 0.536877
+    },
+    {
+      "number": 9,
+      "start": 0.598386,
+      "end": 0.635124,
+      "marker": 0.616755
+    },
+    {
+      "number": 10,
+      "start": 0.63735,
+      "end": 0.667965,
+      "marker": 0.652658
+    },
+    {
+      "number": 11,
+      "start": 0.684665,
+      "end": 0.718063,
+      "marker": 0.701364
+    },
+    {
+      "number": 12,
+      "name": "Sachsen Kurve",
+      "start": 0.814083,
+      "end": 0.871138,
+      "marker": 0.842611
+    },
+    {
+      "number": 13,
+      "name": "Queckenberg Kurve",
+      "start": 0.921236,
+      "end": 0.964932,
+      "marker": 0.943084
+    }
+  ]
+}

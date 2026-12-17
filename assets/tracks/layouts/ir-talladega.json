@@ -1,0 +1,39 @@
+{
+  "name": "Talladega Superspeedway",
+  "country": "USA",
+  "length": 4273,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.075591,
+      "end": 0.18301,
+      "marker": 0.1293
+    },
+    {
+      "number": 2,
+      "start": 0.183244,
+      "end": 0.30213,
+      "marker": 0.242687
+    },
+    {
+      "number": 3,
+      "start": 0.54037,
+      "end": 0.645448,
+      "marker": 0.592909
+    },
+    {
+      "number": 4,
+      "start": 0.645682,
+      "end": 0.745846,
+      "marker": 0.695764
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.857711,
+      "end": 0.944301,
+      "marker": 0.901006
+    }
+  ]
+}

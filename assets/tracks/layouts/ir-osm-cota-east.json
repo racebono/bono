@@ -1,0 +1,55 @@
+{
+  "name": "Circuit of the Americas - East",
+  "length": 1957.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9945,
+      "marker": 0.0097,
+      "end": 0.0273,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1338,
+      "marker": 0.1515,
+      "end": 0.2045,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2095,
+      "marker": 0.2221,
+      "end": 0.2701,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.2726,
+      "marker": 0.2827,
+      "end": 0.3004,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3761,
+      "marker": 0.3862,
+      "end": 0.3963,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.5679,
+      "marker": 0.5907,
+      "end": 0.6083,
+      "direction": 0,
+      "scale": 1
+    }
+  ]
+}

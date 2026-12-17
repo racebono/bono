@@ -1,0 +1,143 @@
+{
+  "name": "Circuit Paul Ricard - Solution 1C-V2",
+  "length": 5842.0,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0765,
+      "marker": 0.0885,
+      "end": 0.0928,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.0937,
+      "marker": 0.1031,
+      "end": 0.11,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1195,
+      "marker": 0.122,
+      "end": 0.1255,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.1934,
+      "marker": 0.1994,
+      "end": 0.2037,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2054,
+      "marker": 0.2174,
+      "end": 0.2252,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.2295,
+      "marker": 0.2355,
+      "end": 0.2406,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.2492,
+      "marker": 0.2535,
+      "end": 0.2888,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.2948,
+      "marker": 0.3016,
+      "end": 0.3059,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.4795,
+      "marker": 0.4838,
+      "end": 0.4881,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.4924,
+      "marker": 0.4967,
+      "end": 0.5053,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.5088,
+      "marker": 0.5122,
+      "end": 0.5156,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.6325,
+      "marker": 0.6591,
+      "end": 0.6634,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 13,
+      "start": 0.7021,
+      "marker": 0.7494,
+      "end": 0.758,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.7829,
+      "marker": 0.807,
+      "end": 0.8147,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 15,
+      "start": 0.8173,
+      "marker": 0.8534,
+      "end": 0.8723,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 16,
+      "start": 0.8757,
+      "marker": 0.9015,
+      "end": 0.9067,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 17,
+      "start": 0.9135,
+      "marker": 0.9187,
+      "end": 0.9247,
+      "direction": 1,
+      "scale": 1
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "name": "Circuito de Jerez - Ángel Nieto - Moto",
+  "country": "Spain",
+  "length": 4372,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Curva Expo 92",
+      "start": 0.045746,
+      "end": 0.076624,
+      "marker": 0.061185
+    },
+    {
+      "number": 2,
+      "name": "Curva Michelin",
+      "start": 0.099497,
+      "end": 0.137237,
+      "marker": 0.118367
+    },
+    {
+      "number": 3,
+      "name": "Curva 4",
+      "start": 0.177264,
+      "end": 0.219579,
+      "marker": 0.198422
+    },
+    {
+      "number": 4,
+      "name": "Curva Sito Pons",
+      "start": 0.274474,
+      "end": 0.328454,
+      "marker": 0.301464
+    },
+    {
+      "number": 5,
+      "name": "Curva Dry Sac",
+      "start": 0.44602,
+      "end": 0.491766,
+      "marker": 0.468893
+    },
+    {
+      "number": 6,
+      "name": "Curva 7",
+      "start": 0.510064,
+      "end": 0.551235,
+      "marker": 0.53065
+    },
+    {
+      "number": 7,
+      "name": "Curva Aspar",
+      "start": 0.583257,
+      "end": 0.638152,
+      "marker": 0.610704
+    },
+    {
+      "number": 8,
+      "name": "Curva Angel Nieto",
+      "start": 0.658051,
+      "end": 0.693047,
+      "marker": 0.675549
+    },
+    {
+      "number": 9,
+      "name": "Curva Peluqui",
+      "start": 0.699909,
+      "end": 0.73193,
+      "marker": 0.715919
+    },
+    {
+      "number": 10,
+      "name": "Curva Alex Criville",
+      "start": 0.761665,
+      "end": 0.795974,
+      "marker": 0.77882
+    },
+    {
+      "number": 11,
+      "name": "Curva Ferrari",
+      "start": 0.802836,
+      "end": 0.846295,
+      "marker": 0.824565
+    },
+    {
+      "number": 12,
+      "name": "Curva Lorenzo",
+      "start": 0.89204,
+      "end": 0.930924,
+      "marker": 0.911482
+    }
+  ]
+}

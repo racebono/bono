@@ -1,0 +1,50 @@
+{
+  "name": "Lime Rock Park - West Bend Chicane",
+  "country": "USA",
+  "length": 2384,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Big Bend",
+      "start": 0.079698,
+      "end": 0.209732,
+      "marker": 0.144715
+    },
+    {
+      "number": 2,
+      "name": "Lefthander",
+      "start": 0.230705,
+      "end": 0.304111,
+      "marker": 0.267408
+    },
+    {
+      "number": 3,
+      "name": "Righthander",
+      "start": 0.30453,
+      "end": 0.364933,
+      "marker": 0.334732
+    },
+    {
+      "number": 4,
+      "name": "Uphill",
+      "start": 0.473993,
+      "end": 0.551594,
+      "marker": 0.512794
+    },
+    {
+      "number": 5,
+      "name": "West Bend Chicane",
+      "start": 0.658557,
+      "end": 0.723574,
+      "marker": 0.691065
+    },
+    {
+      "number": 6,
+      "name": "Downhill",
+      "start": 0.767617,
+      "end": 0.859899,
+      "marker": 0.813758
+    }
+  ]
+}

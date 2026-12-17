@@ -1,0 +1,125 @@
+{
+  "name": "Bilster Berg - Ostschleife Schikane",
+  "length": 2573.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1302,
+      "marker": 0.1477,
+      "end": 0.2138,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.2177,
+      "marker": 0.2371,
+      "end": 0.2468,
+      "direction": 0,
+      "scale": 4,
+      "name": "Hügelgrab"
+    },
+    {
+      "number": 3,
+      "start": 0.2565,
+      "marker": 0.2721,
+      "end": 0.2779,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 4,
+      "start": 0.4023,
+      "marker": 0.4975,
+      "end": 0.5073,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.5092,
+      "marker": 0.515,
+      "end": 0.5228,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.5461,
+      "marker": 0.5539,
+      "end": 0.5597,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.6569,
+      "marker": 0.6647,
+      "end": 0.6725,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.6744,
+      "marker": 0.6802,
+      "end": 0.6861,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.688,
+      "marker": 0.6997,
+      "end": 0.7133,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.7696,
+      "marker": 0.7794,
+      "end": 0.8027,
+      "direction": 1,
+      "scale": 2,
+      "name": "Munitionsfeld"
+    },
+    {
+      "number": 11,
+      "start": 0.8085,
+      "marker": 0.8182,
+      "end": 0.8357,
+      "direction": 0,
+      "scale": 2,
+      "name": "Pumpenhaus"
+    },
+    {
+      "number": 12,
+      "start": 0.8707,
+      "marker": 0.8921,
+      "end": 0.896,
+      "direction": 1,
+      "scale": 3,
+      "name": "Fledermaushügel"
+    },
+    {
+      "number": 13,
+      "start": 0.8999,
+      "marker": 0.9096,
+      "end": 0.9348,
+      "direction": 0,
+      "scale": 1,
+      "name": "Kugelkopf"
+    },
+    {
+      "number": 14,
+      "start": 0.9407,
+      "marker": 0.964,
+      "end": 0.9815,
+      "direction": 1,
+      "scale": 5,
+      "name": "Turn One"
+    }
+  ]
+}

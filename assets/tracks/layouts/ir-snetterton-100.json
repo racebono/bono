@@ -1,0 +1,43 @@
+{
+  "name": "Snetterton Circuit - 100",
+  "country": "England",
+  "length": 1536,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Palmer",
+      "start": 0.026693,
+      "end": 0.128906,
+      "marker": 0.077799
+    },
+    {
+      "number": 2,
+      "name": "Agostini",
+      "start": 0.377604,
+      "end": 0.442708,
+      "marker": 0.410156
+    },
+    {
+      "number": 3,
+      "name": "Hamilton",
+      "start": 0.579427,
+      "end": 0.644531,
+      "marker": 0.611979
+    },
+    {
+      "number": 4,
+      "name": "Oggies",
+      "start": 0.732422,
+      "end": 0.826823,
+      "marker": 0.779622
+    },
+    {
+      "number": 5,
+      "name": "Firmans",
+      "start": 0.878906,
+      "end": 0.94401,
+      "marker": 0.911458
+    }
+  ]
+}

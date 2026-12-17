@@ -1,0 +1,127 @@
+{
+  "name": "Mount Panorama Circuit",
+  "country": "Australia",
+  "length": 6144,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Hell Corner",
+      "start": 0.050456,
+      "end": 0.078125,
+      "marker": 0.06429
+    },
+    {
+      "number": 2,
+      "name": "Griffin's Bend",
+      "start": 0.227865,
+      "end": 0.258789,
+      "marker": 0.243327
+    },
+    {
+      "number": 3,
+      "name": "The Cutting",
+      "start": 0.294596,
+      "end": 0.327148,
+      "marker": 0.310872
+    },
+    {
+      "number": 4,
+      "start": 0.338542,
+      "end": 0.356445,
+      "marker": 0.347493
+    },
+    {
+      "number": 5,
+      "name": "Quarry",
+      "start": 0.364583,
+      "end": 0.385742,
+      "marker": 0.375163
+    },
+    {
+      "number": 6,
+      "start": 0.396647,
+      "end": 0.406901,
+      "marker": 0.401774
+    },
+    {
+      "number": 7,
+      "start": 0.420736,
+      "end": 0.444987,
+      "marker": 0.432861
+    },
+    {
+      "number": 8,
+      "name": "McPhillamy Park",
+      "start": 0.463867,
+      "end": 0.496419,
+      "marker": 0.480143
+    },
+    {
+      "number": 9,
+      "name": "Skyline",
+      "start": 0.51888,
+      "end": 0.536621,
+      "marker": 0.527751
+    },
+    {
+      "number": 10,
+      "name": "The Esses",
+      "start": 0.541992,
+      "end": 0.561523,
+      "marker": 0.551758
+    },
+    {
+      "number": 11,
+      "name": "The Dipper",
+      "start": 0.564779,
+      "end": 0.574544,
+      "marker": 0.569661
+    },
+    {
+      "number": 12,
+      "start": 0.58431,
+      "end": 0.594076,
+      "marker": 0.589193
+    },
+    {
+      "number": 13,
+      "start": 0.600586,
+      "end": 0.610352,
+      "marker": 0.605469
+    },
+    {
+      "number": 14,
+      "name": "Forrest's Elbow",
+      "start": 0.616862,
+      "end": 0.634766,
+      "marker": 0.625814
+    },
+    {
+      "number": 15,
+      "start": 0.654297,
+      "end": 0.677083,
+      "marker": 0.66569
+    },
+    {
+      "number": 16,
+      "start": 0.823568,
+      "end": 0.854492,
+      "marker": 0.83903
+    },
+    {
+      "number": 17,
+      "name": "The Chase",
+      "start": 0.867513,
+      "end": 0.919596,
+      "marker": 0.893555
+    },
+    {
+      "number": 18,
+      "name": "Murray's Corner",
+      "start": 0.960286,
+      "end": 0.987956,
+      "marker": 0.974121
+    }
+  ]
+}

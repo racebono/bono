@@ -1,0 +1,95 @@
+{
+  "name": "Chang International Circuit - Full Circuit",
+  "length": 4554.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0449,
+      "marker": 0.0525,
+      "end": 0.0591,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1719,
+      "marker": 0.1774,
+      "end": 0.1839,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.3897,
+      "marker": 0.4051,
+      "end": 0.4248,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.5945,
+      "marker": 0.6076,
+      "end": 0.6153,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.6623,
+      "marker": 0.6678,
+      "end": 0.6821,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.6886,
+      "marker": 0.7116,
+      "end": 0.7204,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.7357,
+      "marker": 0.7401,
+      "end": 0.7609,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.8178,
+      "marker": 0.8255,
+      "end": 0.8331,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.8572,
+      "marker": 0.8736,
+      "end": 0.8923,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.8988,
+      "marker": 0.9054,
+      "end": 0.9339,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 11,
+      "start": 0.9437,
+      "marker": 0.9481,
+      "end": 0.9579,
+      "direction": 1,
+      "scale": 4
+    }
+  ]
+}

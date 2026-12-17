@@ -1,0 +1,91 @@
+{
+  "name": "Nürburgring Grand-Prix-Strecke - Grand Prix",
+  "country": "Germany",
+  "length": 5068,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Haug Haken",
+      "start": 0.102605,
+      "end": 0.138122,
+      "marker": 0.120363
+    },
+    {
+      "number": 2,
+      "name": "Mercedes Arena",
+      "start": 0.144041,
+      "end": 0.220994,
+      "marker": 0.182518
+    },
+    {
+      "number": 3,
+      "start": 0.228887,
+      "end": 0.249803,
+      "marker": 0.239345
+    },
+    {
+      "number": 4,
+      "name": "Valvoline Kurve",
+      "start": 0.309787,
+      "end": 0.341358,
+      "marker": 0.325572
+    },
+    {
+      "number": 5,
+      "name": "Ford Kurve",
+      "start": 0.347277,
+      "end": 0.375888,
+      "marker": 0.361582
+    },
+    {
+      "number": 6,
+      "name": "Dunlop Kehre",
+      "start": 0.462707,
+      "end": 0.503157,
+      "marker": 0.482932
+    },
+    {
+      "number": 7,
+      "name": "Michael Schumacher S",
+      "start": 0.544594,
+      "end": 0.597869,
+      "marker": 0.571231
+    },
+    {
+      "number": 8,
+      "name": "Michelin Kurve",
+      "start": 0.647198,
+      "end": 0.675809,
+      "marker": 0.661504
+    },
+    {
+      "number": 9,
+      "name": "Warsteiner Kurve",
+      "start": 0.693567,
+      "end": 0.732044,
+      "marker": 0.712806
+    },
+    {
+      "number": 10,
+      "name": "Advan Bogen",
+      "start": 0.7794,
+      "end": 0.812944,
+      "marker": 0.796172
+    },
+    {
+      "number": 11,
+      "name": "NGK Schikane",
+      "start": 0.872139,
+      "end": 0.895817,
+      "marker": 0.883978
+    },
+    {
+      "number": 12,
+      "name": "Coca Cola Kurve",
+      "start": 0.931334,
+      "end": 0.966851,
+      "marker": 0.949092
+    }
+  ]
+}

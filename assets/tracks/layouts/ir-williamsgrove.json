@@ -1,0 +1,32 @@
+{
+  "name": "Williams Grove Speedway",
+  "country": "USA",
+  "length": 831,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.09988,
+      "end": 0.249097,
+      "marker": 0.174489
+    },
+    {
+      "number": 2,
+      "start": 0.250301,
+      "end": 0.399519,
+      "marker": 0.32491
+    },
+    {
+      "number": 3,
+      "start": 0.599278,
+      "end": 0.748496,
+      "marker": 0.673887
+    },
+    {
+      "number": 4,
+      "start": 0.749699,
+      "end": 0.898917,
+      "marker": 0.824308
+    }
+  ]
+}

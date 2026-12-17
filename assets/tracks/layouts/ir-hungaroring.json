@@ -1,0 +1,87 @@
+{
+  "name": "Hungaroring",
+  "country": "Hungary",
+  "length": 4328,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.127079,
+      "end": 0.150185,
+      "marker": 0.138632
+    },
+    {
+      "number": 2,
+      "start": 0.237985,
+      "end": 0.277264,
+      "marker": 0.257625
+    },
+    {
+      "number": 3,
+      "start": 0.291128,
+      "end": 0.311922,
+      "marker": 0.301525
+    },
+    {
+      "number": 4,
+      "start": 0.399723,
+      "end": 0.420518,
+      "marker": 0.41012
+    },
+    {
+      "number": 5,
+      "start": 0.448244,
+      "end": 0.485213,
+      "marker": 0.466728
+    },
+    {
+      "number": 6,
+      "name": "The Chicane",
+      "start": 0.533734,
+      "end": 0.55915,
+      "marker": 0.546442
+    },
+    {
+      "number": 7,
+      "start": 0.584566,
+      "end": 0.598429,
+      "marker": 0.591497
+    },
+    {
+      "number": 8,
+      "start": 0.612292,
+      "end": 0.635397,
+      "marker": 0.623845
+    },
+    {
+      "number": 9,
+      "start": 0.660813,
+      "end": 0.681608,
+      "marker": 0.671211
+    },
+    {
+      "number": 10,
+      "start": 0.697782,
+      "end": 0.725508,
+      "marker": 0.711645
+    },
+    {
+      "number": 11,
+      "start": 0.799445,
+      "end": 0.81793,
+      "marker": 0.808688
+    },
+    {
+      "number": 12,
+      "start": 0.850277,
+      "end": 0.884935,
+      "marker": 0.867606
+    },
+    {
+      "number": 13,
+      "start": 0.912662,
+      "end": 0.963494,
+      "marker": 0.938078
+    }
+  ]
+}

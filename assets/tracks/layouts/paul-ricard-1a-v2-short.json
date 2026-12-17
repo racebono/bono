@@ -1,0 +1,141 @@
+{
+  "name": "Circuit Paul Ricard (1A-V2-Short)",
+  "country": "FR",
+  "length": 5227,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Verrerie",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.111,
+      "marker": 0.122,
+      "end": 0.133
+    },
+    {
+      "number": 2,
+      "name": "Verrerie",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.133,
+      "marker": 0.145,
+      "end": 0.158
+    },
+    {
+      "number": 3,
+      "name": "Sainte-Baume",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.242,
+      "marker": 0.252,
+      "end": 0.262
+    },
+    {
+      "number": 4,
+      "name": "Sainte-Baume",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.262,
+      "marker": 0.267,
+      "end": 0.276
+    },
+    {
+      "number": 5,
+      "name": "Camp",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.281,
+      "marker": 0.292,
+      "end": 0.302
+    },
+    {
+      "number": 6,
+      "name": "Sainte-Baume Exit",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.304,
+      "marker": 0.317,
+      "end": 0.328
+    },
+    {
+      "number": 7,
+      "name": "Hotel",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.348,
+      "marker": 0.36,
+      "end": 0.372
+    },
+    {
+      "number": 8,
+      "name": "Short Link Entry",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.375,
+      "marker": 0.383,
+      "end": 0.395
+    },
+    {
+      "number": 9,
+      "name": "Short Link Exit",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6,
+      "marker": 0.612,
+      "end": 0.625
+    },
+    {
+      "number": 10,
+      "name": "Beausset",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.78,
+      "marker": 0.803,
+      "end": 0.825
+    },
+    {
+      "number": 11,
+      "name": "Bendor",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.845,
+      "marker": 0.862,
+      "end": 0.88
+    },
+    {
+      "number": 12,
+      "name": "Garlaban",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.885,
+      "marker": 0.905,
+      "end": 0.925
+    },
+    {
+      "number": 13,
+      "name": "Virage du Pont",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.93,
+      "marker": 0.942,
+      "end": 0.955
+    },
+    {
+      "number": 14,
+      "name": "Virage du Pont",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.955,
+      "marker": 0.965,
+      "end": 0.975
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.975,
+      "end": 0.111
+    }
+  ]
+}

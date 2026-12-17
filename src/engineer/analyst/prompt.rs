@@ -69,7 +69,7 @@ pressure_avg_kpa, brake_avg_c, brake_peak_c, grip_force_avg_n)
 - corner_passes(vehicle_id, lap, turn_index, turn_name, entry_s, apex_to_end_s, straight_s, \
 total_s, brake_m_before_apex, min_speed_kmh, exit_speed_kmh, throttle_on_m_after_apex, \
 gear_at_min, low_precision, lap_invalid, in_pit, contact, min_gap_ahead_s, traffic_share, \
-traffic_class): 1 row/car/lap/turn (turn_index from 1; name by turn_name; \
+traffic_class): 1 row/car/lap/turn (1-based turn_index; turn_name, 'braking zone N' != 'turn N'; \
 min_gap_ahead_s/traffic_share NULL=unmeasured; traffic_class NULL=clear/unmeasured)
 - corner_pass_wheels(vehicle_id, lap, turn_index, wheel, surface_rise_c, surface_end_c, \
 brake_rise_c, brake_end_c)

@@ -1,0 +1,81 @@
+{
+  "name": "Autódromo Hermanos Rodríguez - Grand Prix",
+  "country": "Mexico",
+  "length": 4239,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Esses Moises Solana",
+      "start": 0.26209,
+      "end": 0.293701,
+      "marker": 0.277896
+    },
+    {
+      "number": 2,
+      "start": 0.293937,
+      "end": 0.310451,
+      "marker": 0.302194
+    },
+    {
+      "number": 3,
+      "start": 0.310686,
+      "end": 0.334985,
+      "marker": 0.322836
+    },
+    {
+      "number": 4,
+      "name": "Ese del Lago",
+      "start": 0.467091,
+      "end": 0.488323,
+      "marker": 0.477707
+    },
+    {
+      "number": 5,
+      "start": 0.488559,
+      "end": 0.506016,
+      "marker": 0.497287
+    },
+    {
+      "number": 6,
+      "name": "Horquilla",
+      "start": 0.51899,
+      "end": 0.546119,
+      "marker": 0.532555
+    },
+    {
+      "number": 7,
+      "name": "First Esses",
+      "start": 0.598726,
+      "end": 0.673272,
+      "marker": 0.635999
+    },
+    {
+      "number": 8,
+      "name": "Second Esses",
+      "start": 0.685303,
+      "end": 0.752536,
+      "marker": 0.71892
+    },
+    {
+      "number": 9,
+      "start": 0.84218,
+      "end": 0.867422,
+      "marker": 0.854801
+    },
+    {
+      "number": 10,
+      "name": "Foro Sol",
+      "start": 0.877801,
+      "end": 0.912243,
+      "marker": 0.895022
+    },
+    {
+      "number": 11,
+      "name": "Mansell",
+      "start": 0.930644,
+      "end": 0.982543,
+      "marker": 0.956594
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "name": "DEKRA Lausitzring - DEKRA Lausitzring - Short Course",
+  "length": 3256.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.106,
+      "end": 0.2933,
+      "marker": 0.1996,
+      "number": 1
+    },
+    {
+      "start": 0.4945,
+      "end": 0.6711,
+      "marker": 0.5828,
+      "number": 2
+    },
+    {
+      "start": 0.7939,
+      "end": 0.9214,
+      "marker": 0.8577,
+      "number": 3
+    }
+  ]
+}

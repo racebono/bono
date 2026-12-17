@@ -1,0 +1,130 @@
+{
+  "name": "Road Atlanta - Club",
+  "length": 2913.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0892,
+      "marker": 0.1184,
+      "end": 0.1441,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1613,
+      "marker": 0.1664,
+      "end": 0.1801,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.199,
+      "marker": 0.2299,
+      "end": 0.235,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.2402,
+      "marker": 0.2488,
+      "end": 0.2539,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2556,
+      "marker": 0.2608,
+      "end": 0.2642,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.2676,
+      "marker": 0.2728,
+      "end": 0.2797,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.2814,
+      "marker": 0.2848,
+      "end": 0.338,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.3431,
+      "marker": 0.3672,
+      "end": 0.374,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.3809,
+      "marker": 0.3877,
+      "end": 0.4083,
+      "direction": 0,
+      "scale": 4,
+      "name": "The Esses"
+    },
+    {
+      "number": 10,
+      "start": 0.4135,
+      "marker": 0.4375,
+      "end": 0.4495,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.4598,
+      "marker": 0.4735,
+      "end": 0.5404,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 12,
+      "start": 0.7412,
+      "marker": 0.7498,
+      "end": 0.7583,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.7635,
+      "marker": 0.7703,
+      "end": 0.7875,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.8201,
+      "marker": 0.8235,
+      "end": 0.8373,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 15,
+      "start": 0.8887,
+      "marker": 0.8956,
+      "end": 0.9025,
+      "direction": 1,
+      "scale": 1
+    }
+  ],
+  "pitentry": 0.8165,
+  "pitexit": 0.1852
+}

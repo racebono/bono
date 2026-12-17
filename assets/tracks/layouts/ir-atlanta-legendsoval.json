@@ -1,0 +1,32 @@
+{
+  "name": "EchoPark Speedway (Atlanta) - Legends Oval - 2008",
+  "country": "USA",
+  "length": 384,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.098958,
+      "end": 0.247396,
+      "marker": 0.173177
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.395833,
+      "marker": 0.322917
+    },
+    {
+      "number": 3,
+      "start": 0.59375,
+      "end": 0.742188,
+      "marker": 0.667969
+    },
+    {
+      "number": 4,
+      "start": 0.744792,
+      "end": 0.890625,
+      "marker": 0.817708
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "Autodromo Nazionale Monza - Junior",
+  "country": "Italy",
+  "length": 2403,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Esses",
+      "start": 0.195589,
+      "end": 0.393675,
+      "marker": 0.294632
+    },
+    {
+      "number": 2,
+      "name": "Curva Parabolica",
+      "start": 0.697045,
+      "end": 0.904702,
+      "marker": 0.800874
+    }
+  ]
+}

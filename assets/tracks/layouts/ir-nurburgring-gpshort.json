@@ -1,0 +1,92 @@
+{
+  "name": "Nürburgring Grand-Prix-Strecke - Grand Prix w/out Arena",
+  "country": "Germany",
+  "length": 4567,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Yokohama S",
+      "start": 0.120429,
+      "end": 0.147362,
+      "marker": 0.133895
+    },
+    {
+      "number": 2,
+      "name": "Yokohama S",
+      "start": 0.148237,
+      "end": 0.171009,
+      "marker": 0.159623
+    },
+    {
+      "number": 3,
+      "name": "Valvoline Kurve",
+      "start": 0.234071,
+      "end": 0.269104,
+      "marker": 0.251587
+    },
+    {
+      "number": 4,
+      "name": "Ford Kurve",
+      "start": 0.275892,
+      "end": 0.307423,
+      "marker": 0.291658
+    },
+    {
+      "number": 5,
+      "name": "Goodyear Kehre",
+      "start": 0.403766,
+      "end": 0.448434,
+      "marker": 0.4261
+    },
+    {
+      "number": 6,
+      "name": "Michael Schumacher S",
+      "start": 0.494854,
+      "end": 0.553755,
+      "marker": 0.524305
+    },
+    {
+      "number": 7,
+      "name": "Ravenol Kurve",
+      "start": 0.608496,
+      "end": 0.640464,
+      "marker": 0.62448
+    },
+    {
+      "number": 8,
+      "name": "Bilstein Kurve",
+      "start": 0.660171,
+      "end": 0.702649,
+      "marker": 0.68141
+    },
+    {
+      "number": 9,
+      "name": "Advan Bogen",
+      "start": 0.754981,
+      "end": 0.792205,
+      "marker": 0.773593
+    },
+    {
+      "number": 10,
+      "name": "Veedol Schikane",
+      "start": 0.857894,
+      "end": 0.872345,
+      "marker": 0.865119
+    },
+    {
+      "number": 11,
+      "name": "Veedol Schikane",
+      "start": 0.872783,
+      "end": 0.884169,
+      "marker": 0.878476
+    },
+    {
+      "number": 12,
+      "name": "Hyundai N Kurve",
+      "start": 0.923801,
+      "end": 0.962995,
+      "marker": 0.943398
+    }
+  ]
+}

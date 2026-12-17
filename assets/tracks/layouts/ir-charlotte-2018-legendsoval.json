@@ -1,0 +1,32 @@
+{
+  "name": "Charlotte Motor Speedway - Legends Oval - 2018",
+  "country": "USA",
+  "length": 430,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1,
+      "end": 0.248837,
+      "marker": 0.174419
+    },
+    {
+      "number": 2,
+      "start": 0.251163,
+      "end": 0.4,
+      "marker": 0.325581
+    },
+    {
+      "number": 3,
+      "start": 0.6,
+      "end": 0.748837,
+      "marker": 0.674419
+    },
+    {
+      "number": 4,
+      "start": 0.751163,
+      "end": 0.9,
+      "marker": 0.825581
+    }
+  ]
+}

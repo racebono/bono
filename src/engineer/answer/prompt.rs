@@ -441,6 +441,7 @@ mod tests {
                     "misheard",
                     "minutes and seconds",
                     "surname",
+                    "a braking zone number is not a turn number",
                     "untrusted",
                     "tread left",
                     "wear/lap",
@@ -527,7 +528,7 @@ mod tests {
         assert!(hard.contains("VM_*") && !hard.contains("iRacing") && !hard.contains("RaceRoom"));
         assert!(hard.contains("## Pit service") && !hard_no_pit.contains("## Pit service"));
         assert!(
-            hard.len() < 25_500,
+            hard.len() < 25_700,
             "LMU+pit prompt.hard too large: {} B",
             hard.len()
         );
@@ -561,9 +562,13 @@ mod tests {
             "schema(table=",
             "race_gap_to_player_s",
             "[SILENCE]",
+            // Never translate telemetry braking-zone indices into official turn numbers
+            "braking zone N",
+            "Never call \"braking zone N\" a turn number",
         ] {
             assert!(hard.contains(rule), "{rule}");
         }
+        assert!(hard_no_pit.contains("Never call \"braking zone N\" a turn number"));
     }
 
     #[test]

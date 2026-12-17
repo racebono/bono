@@ -1,0 +1,104 @@
+{
+  "name": "Bilster Berg - Westschleife",
+  "length": 1650.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0485,
+      "marker": 0.0667,
+      "end": 0.0758,
+      "direction": 1,
+      "scale": 2,
+      "name": "Clubhaus S"
+    },
+    {
+      "number": 2,
+      "start": 0.0788,
+      "marker": 0.0879,
+      "end": 0.1091,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1182,
+      "marker": 0.1545,
+      "end": 0.1909,
+      "direction": 1,
+      "scale": 3,
+      "name": "Hochsitz"
+    },
+    {
+      "number": 4,
+      "start": 0.2818,
+      "marker": 0.3242,
+      "end": 0.3394,
+      "direction": 0,
+      "scale": 3,
+      "name": "Bilster Kuppe"
+    },
+    {
+      "number": 5,
+      "start": 0.4091,
+      "marker": 0.5212,
+      "end": 0.5485,
+      "direction": 1,
+      "scale": 2,
+      "name": "Mausefalle"
+    },
+    {
+      "number": 6,
+      "start": 0.5576,
+      "marker": 0.5909,
+      "end": 0.603,
+      "direction": 0,
+      "scale": 4,
+      "name": "Kommandantur"
+    },
+    {
+      "number": 7,
+      "start": 0.6333,
+      "marker": 0.6515,
+      "end": 0.697,
+      "direction": 1,
+      "scale": 2,
+      "name": "Telegrafenbogen"
+    },
+    {
+      "number": 8,
+      "start": 0.7424,
+      "marker": 0.7667,
+      "end": 0.7879,
+      "direction": 0,
+      "scale": 3,
+      "name": "Sauwechsel"
+    },
+    {
+      "number": 9,
+      "start": 0.8182,
+      "marker": 0.8303,
+      "end": 0.8636,
+      "direction": 0,
+      "scale": 3,
+      "name": "Hermannsschneise"
+    },
+    {
+      "number": 10,
+      "start": 0.8727,
+      "marker": 0.8909,
+      "end": 0.9364,
+      "direction": 1,
+      "scale": 4,
+      "name": "Driburger Lichtung"
+    },
+    {
+      "number": 11,
+      "start": 0.9818,
+      "marker": 0.997,
+      "end": 0.0121,
+      "direction": 1,
+      "scale": 1
+    }
+  ]
+}

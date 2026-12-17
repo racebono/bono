@@ -1,0 +1,113 @@
+{
+  "name": "Dubai Autodrome - National Circuit",
+  "length": 3560.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1809,
+      "marker": 0.2045,
+      "end": 0.2101,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.2268,
+      "marker": 0.2324,
+      "end": 0.2407,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2727,
+      "marker": 0.2978,
+      "end": 0.3131,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.32,
+      "marker": 0.3298,
+      "end": 0.3353,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.3687,
+      "marker": 0.3771,
+      "end": 0.3868,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.3965,
+      "marker": 0.4605,
+      "end": 0.4717,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.5176,
+      "marker": 0.5579,
+      "end": 0.608,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.6887,
+      "marker": 0.6957,
+      "end": 0.7068,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.7082,
+      "marker": 0.7124,
+      "end": 0.7166,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.718,
+      "marker": 0.7207,
+      "end": 0.7388,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.7402,
+      "marker": 0.7625,
+      "end": 0.7764,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.7931,
+      "marker": 0.807,
+      "end": 0.8265,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.8933,
+      "marker": 0.9016,
+      "end": 0.9336,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.8303,
+  "pitexit": 0.1711
+}
