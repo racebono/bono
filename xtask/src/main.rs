@@ -48,21 +48,37 @@ async fn dist() -> anyhow::Result<()> {
 
     let release = release_dir(&cargo, root).await?;
 
-    // 1. Build the game and its phonemizer in release, and on Windows the Le Mans Ultimate plugin
-    let mut packages = vec!["--package", "bono", "--package", "bono-phonemizer"];
-    if cfg!(windows) {
-        packages.extend(["--package", "bono-lmu"]);
-    }
-
+    // 1. Build the app and its phonemizer in release, then build the LMU plugin in a separate
+    // invocation on Windows so workspace feature unification doesn't pull `bono-vfs/optimize` and
+    // `rayon` into `bono_lmu.dll`.
     let status = tokio::process::Command::new(&cargo)
         .current_dir(&root)
-        .args(["build", "--locked", "--release"])
-        .args(packages)
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--package",
+            "bono",
+            "--package",
+            "bono-phonemizer",
+        ])
         .status()
         .await?;
 
     if !status.success() {
         bail!("cargo build failed");
+    }
+
+    if cfg!(windows) {
+        let status = tokio::process::Command::new(&cargo)
+            .current_dir(&root)
+            .args(["build", "--locked", "--release", "--package", "bono-lmu"])
+            .status()
+            .await?;
+
+        if !status.success() {
+            bail!("cargo build --package bono-lmu failed");
+        }
     }
 
     // 2. Fresh dist/ folder

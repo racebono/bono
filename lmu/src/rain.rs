@@ -46,6 +46,7 @@ struct Shared {
     /// Set without the state's lock, as `VehicleCondition`'s is: a wake-up sent just before the
     /// thread waits is missed, and it stops at its next poll instead
     stop: AtomicBool,
+    exit: crate::ThreadExit,
 }
 
 /// The web API's continuous rain, as of its last answer.
@@ -62,15 +63,21 @@ impl RainReading {
         Self::with(POLL, move || fetch(&agent))
     }
 
-    fn with(poll: Duration, mut fetch: impl FnMut() -> Option<f64> + Send + 'static) -> Self {
+    pub(crate) fn with(poll: Duration, mut fetch: impl FnMut() -> Option<f64> + Send + 'static) -> Self {
         let shared = Arc::new(Shared::default());
         let thread = {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("bono-lmu-rain".into())
-                .spawn(move || shared.run(poll, &mut fetch))
+                .spawn(move || {
+                    let _signal = shared.exit.guard();
+                    shared.run(poll, &mut fetch);
+                })
                 .ok()
         };
+        if thread.is_none() {
+            shared.exit.mark_done();
+        }
         Self { shared, thread }
     }
 
@@ -103,6 +110,13 @@ impl RainReading {
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.wake.notify_all();
+    }
+
+    /// Waits until the polling thread finishes or `deadline` passes. Joins and returns `true` if
+    /// stopped in time; otherwise detaches and returns `false`.
+    pub fn wait_until(&mut self, deadline: Instant) -> bool {
+        self.stop();
+        self.shared.exit.wait_and_join(&mut self.thread, deadline)
     }
 }
 

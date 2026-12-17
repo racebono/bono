@@ -538,8 +538,8 @@ namespace {
         }
 
         // The database is created when the first session loads (while the pilot is still in the garage), not
-        // when the game starts. It lives in UserData\bono, where the app and the skill's scripts look
-        // for it while the game runs, holds a whole weekend, and is deleted when the game closes.
+        // when the game starts. It lives under %LOCALAPPDATA%\bono\recordings\lmu\ (resolved in Rust), holds
+        // a whole weekend per file, and rotates on Load() rather than running VACUUM.
         // Each session is an epoch of its own (a recording just started is one already), so its laps,
         // standings and car state aren't taken for the last session's, even if the clock doesn't go back.
         void StartSession() override {
@@ -696,9 +696,8 @@ namespace {
             if (_recorder && bono_lmu_failed(_recorder)) bono_lmu_restart(_recorder);
             if (_recorder) return;
             try {
-                const std::wstring dir = database_dir().native();
                 // Null if it can't: nothing is recorded this run, and the game carries on.
-                _recorder = bono_lmu_open(dir.data(), dir.size(), _game_build);
+                _recorder = bono_lmu_open(_game_build);
             } catch (...) {
             }
         }
