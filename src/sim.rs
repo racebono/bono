@@ -523,6 +523,12 @@ impl ActiveSimulator {
         Some(self.simulators.get_mut(self.current?)?.as_mut())
     }
 
+    /// Whether any configured simulator is currently running.
+    #[inline]
+    pub fn any_running(&self) -> bool {
+        self.simulators.iter().any(|sim| sim.is_running())
+    }
+
     pub fn simulators(&mut self) -> impl Iterator<Item = &mut Sim<dyn Simulator + 'static>> {
         self.simulators.iter_mut().map(|sim| sim.as_mut())
     }

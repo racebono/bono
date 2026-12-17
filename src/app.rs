@@ -3,6 +3,7 @@ use crate::{
     button::{Button, ButtonWatcher, Joysticks},
     config::{Config, RawConfig},
     engineer::Engineer,
+    recordings::RecordingsManager,
     sim::{ActiveSimulator, SimulatorSettings, replay},
     spotter::Spotter,
     synthesizer::Synthesizer,
@@ -143,6 +144,13 @@ impl App {
             true => engineer,
             false => engineer.with_weather_dir(pref_path.join("weather").into()),
         };
+        let recordings_root =
+            bono_sim::recorder::recordings_root_with_fallback(pref_path.as_std_path().join("recordings"));
+        let recordings = RecordingsManager::start_if_live(
+            replaying,
+            recordings_root,
+            *guard.recordings_max_mib(),
+        );
         drop(guard);
 
         return Ok(Self {
@@ -158,6 +166,7 @@ impl App {
                 account,
                 engineer,
                 spotter: Spotter::new(),
+                recordings,
             },
             ui,
             closing: None,
@@ -212,10 +221,16 @@ impl App {
         self.state.gui.topbar.audio.begin_shutdown();
         let engineer = self.state.engineer.quit(rt);
         let simulators = self.state.simulators.shutdown();
+        let recordings = self.state.recordings.take().map(RecordingsManager::shutdown);
         let voices = std::mem::take(&mut self.state.synth.inner);
         let speech = rt.spawn_blocking(move || drop(voices));
         self.closing = Some(rt.spawn(async move {
-            let _ = tokio::join!(engineer, simulators, speech);
+            let recordings = async {
+                if let Some(handle) = recordings {
+                    let _ = handle.await;
+                }
+            };
+            let _ = tokio::join!(engineer, simulators, speech, recordings);
             // Flushing has a bounded wait, so it belongs on a worker after cleanup logs finish.
             let _ = tokio::task::spawn_blocking(|| log::logger().flush()).await;
         }));
@@ -327,6 +342,8 @@ pub struct AppState {
     engineer: Engineer,
     /// Calls cars alongside and flags by itself, in the engineer's voice
     spotter: Spotter,
+    /// Optimizes live recordings, finalizes closed ones when idle, and enforces local retention
+    recordings: Option<RecordingsManager>,
 }
 
 impl AppState {
@@ -345,6 +362,16 @@ impl AppState {
 
     fn update(&mut self, rt: &Handle, ui: &mut egui::Ui) {
         self.update_simulators();
+        if let Some(recordings) = &mut self.recordings {
+            let sim_running = self.simulators.any_running();
+            let active_db = self
+                .simulators
+                .current_mut()
+                .and_then(|sim| sim.database())
+                .map(|pool| pool.database().path().to_path_buf());
+            let max_mib = *self.config.get().recordings_max_mib();
+            recordings.sync(sim_running, active_db.as_deref(), max_mib);
+        }
         self.tracks.update(rt, self.simulators.current_mut());
         self.engineer
             .follow_recording(rt, self.simulators.current_mut());

@@ -36,6 +36,7 @@ mod i18n;
 mod language;
 mod logger;
 mod provider;
+mod recordings;
 mod sim;
 mod spotter;
 mod sqlite;

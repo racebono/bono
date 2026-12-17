@@ -349,6 +349,9 @@ settings! {
         /// The setup guide's version the pilot last finished (or skipped): an older one shows it
         /// again
         pub onboarding: u32 = 0,
+        /// Maximum disk space (in MiB) kept for finished local telemetry recordings across all
+        /// simulators. Always keeps at least the most recent finished recording.
+        pub recordings_max_mib: u64 = 2048,
     }
     groups {
         spotter: SpotterConfig,
@@ -1317,5 +1320,17 @@ mod tests {
         assert_eq!(*loaded.spotter.debounce(), 0.2);
         assert_eq!(*loaded.spotter.language(), Some(crate::arrstr!("es")));
         assert_eq!(loaded.spotter, disabled.spotter);
+    }
+
+    #[test]
+    fn recordings_max_mib_defaults_to_2048_and_round_trips() {
+        let default = RawConfig::default();
+        assert_eq!(*default.recordings_max_mib(), 2048);
+
+        let loaded = serde_json::from_str::<RawConfig>(r#"{"recordings_max_mib": 4096}"#).unwrap();
+        assert_eq!(*loaded.recordings_max_mib(), 4096);
+        let saved = serde_json::to_string(&loaded).unwrap();
+        let reloaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
+        assert_eq!(*reloaded.recordings_max_mib(), 4096);
     }
 }
