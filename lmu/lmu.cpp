@@ -596,9 +596,8 @@ namespace {
             close();
         }
 
-        // Stops recording and deletes the database. A reader that still has it open (the app only lets go once
-        // Steam reports the game closed, which is after this) keeps it from being deleted: the app deletes it
-        // once it has let go, and failing that the next run empties it.
+        // Stops recording within a bounded shutdown budget, leaving finished `.live.db` containers on disk for
+        // the Bono app to finalize and retain (or discard).
         // Takes the recorder once running updates are done with it (new ones stop taking the lock), and closes it
         // outside the lock: closing waits for its threads, which updates shouldn't. Updates hold the lock briefly,
         // so one still held after a second most likely belongs to a thread the system ended as the game exits.

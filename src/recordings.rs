@@ -11,7 +11,7 @@ use bono_vfs::{
 };
 use rusqlite::ErrorCode;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::ErrorKind,
     num::NonZeroUsize,
@@ -27,6 +27,10 @@ use std::{
 
 /// Simulator subdirectories managed under the recordings root.
 const SIM_FOLDERS: [&str; 3] = ["lmu", "iracing", "raceroom"];
+
+/// Maximum consecutive retry attempts for a single `.live.db` before deferring until the next idle
+/// scan, preventing a permanently locked external file from starving retention pruning.
+const MAX_RETRY_ATTEMPTS: u32 = 12;
 
 /// Background manager for live `bono-vfs` optimization, idle finalization (`.live.db` -> `.db`),
 /// discard/empty cleanup, and local disk retention across all real simulators.
@@ -204,6 +208,9 @@ struct WorkerState {
     max_bytes: u64,
     live: Option<LiveOptimizer>,
     pending: BTreeMap<PathBuf, PendingEntry>,
+    /// Unrecoverable/corrupt `.live.db` paths skipped for this process lifetime so they never
+    /// loop or starve retention pruning.
+    skipped: HashSet<PathBuf>,
     next_scan: Instant,
     needs_prune: bool,
 }
@@ -222,6 +229,7 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
         max_bytes: initial_cap,
         live: None,
         pending: BTreeMap::new(),
+        skipped: HashSet::new(),
         next_scan: Instant::now() + options.initial_delay,
         needs_prune: true,
         options,
@@ -382,7 +390,7 @@ impl WorkerState {
             if !sim_dir.is_dir() {
                 continue;
             }
-            if folder_has_live_active(&sim_dir) {
+            if folder_has_external_live_active(&sim_dir) {
                 continue;
             }
             let Ok(entries) = fs::read_dir(&sim_dir) else {
@@ -403,10 +411,13 @@ impl WorkerState {
                 if !name.ends_with(LIVE_SUFFIX) {
                     continue;
                 }
-                if self.live.as_ref().is_some_and(|l| l.path == path) {
+                if self.live.as_ref().is_some_and(|l| l.path == path)
+                    || self.pending.contains_key(&path)
+                    || self.skipped.contains(&path)
+                {
                     continue;
                 }
-                if self.pending.contains_key(&path) {
+                if file_active_owner(&path) == ActiveOwner::External {
                     continue;
                 }
                 let delay = file_startup_grace_remaining(&path, self.options.startup_grace);
@@ -433,10 +444,23 @@ impl WorkerState {
             return;
         }
         if let Some(parent) = path.parent()
-            && folder_has_live_active(parent)
+            && folder_has_external_live_active(parent)
         {
             self.pending.remove(&path);
             return;
+        }
+        match file_active_owner(&path) {
+            ActiveOwner::External => {
+                self.pending.remove(&path);
+                return;
+            }
+            ActiveOwner::InProcess => {
+                // Our own stopping in-process recorder (iRacing/RaceRoom) has not yet removed
+                // `active.json`; keep in pending with backoff instead of dropping for 60 s.
+                self.schedule_retry(&path);
+                return;
+            }
+            ActiveOwner::None => {}
         }
         if !path.exists() {
             let _ = fs::remove_file(discard_marker_path(&path));
@@ -475,17 +499,29 @@ impl WorkerState {
         // Step 2: RW open (recovers any crash-left WAL without -shm) + player-row check.
         match check_player_rows(&path) {
             PlayerCheck::HasRows => {}
-            PlayerCheck::Empty => match remove_recording_files(&path) {
-                Ok(()) => {
-                    cleanup_stale_active_json(&path);
-                    log::info!("Removed empty recording {}", path.display());
-                    self.pending.remove(&path);
+            PlayerCheck::Empty => {
+                match remove_recording_files(&path) {
+                    Ok(()) => {
+                        cleanup_stale_active_json(&path);
+                        log::info!("Removed empty recording {}", path.display());
+                        self.pending.remove(&path);
+                    }
+                    Err(e) => {
+                        log::debug!("Retrying removal of empty recording {}: {e}", path.display());
+                        self.schedule_retry(&path);
+                    }
                 }
-                Err(e) => {
-                    log::debug!("Retrying removal of empty recording {}: {e}", path.display());
-                    self.schedule_retry(&path);
-                }
-            },
+                return;
+            }
+            PlayerCheck::Corrupt => {
+                log::warn!(
+                    "Skipping corrupt recording {} so retention can continue",
+                    path.display()
+                );
+                self.skipped.insert(path.clone());
+                self.pending.remove(&path);
+                return;
+            }
             PlayerCheck::Busy => {
                 self.schedule_retry(&path);
                 return;
@@ -514,7 +550,7 @@ impl WorkerState {
         let outcome = match optimize_cancellable(path_str, &settings, &self.shared.cancel_finalize)
         {
             Ok(outcome) => Some(outcome),
-            Err(VfsError::Busy) => {
+            Err(VfsError::Busy) | Err(VfsError::Sqlite(5 | 6)) => {
                 log::debug!("Finalization busy for {}, retrying", path.display());
                 self.schedule_retry(&path);
                 return;
@@ -530,6 +566,24 @@ impl WorkerState {
                     path.display()
                 );
                 None
+            }
+            Err(VfsError::Corrupt(ref msg)) => {
+                log::warn!(
+                    "Skipping corrupt container {} during finalization: {msg}",
+                    path.display()
+                );
+                self.skipped.insert(path.clone());
+                self.pending.remove(&path);
+                return;
+            }
+            Err(VfsError::Sqlite(11 | 26)) => {
+                log::warn!(
+                    "Skipping corrupt SQLite recording {} during finalization",
+                    path.display()
+                );
+                self.skipped.insert(path.clone());
+                self.pending.remove(&path);
+                return;
             }
             Err(e) => {
                 log::warn!("Failed to optimize {}: {e}", path.display());
@@ -585,6 +639,18 @@ impl WorkerState {
     }
 
     fn schedule_retry(&mut self, path: &Path) {
+        let exhausted = self
+            .pending
+            .get(path)
+            .is_some_and(|e| e.attempts >= MAX_RETRY_ATTEMPTS);
+        if exhausted {
+            log::warn!(
+                "Deferring {} until next idle scan after {MAX_RETRY_ATTEMPTS} retries",
+                path.display()
+            );
+            self.pending.remove(path);
+            return;
+        }
         if let Some(entry) = self.pending.get_mut(path) {
             let shift = entry.attempts.min(10);
             let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
@@ -702,8 +768,36 @@ fn finalized_path(live_path: &Path) -> Option<PathBuf> {
     Some(live_path.with_file_name(format!("{stem}.db")))
 }
 
-fn folder_has_live_active(sim_dir: &Path) -> bool {
-    read_active(sim_dir).is_some_and(|active| is_pid_alive(active.pid))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveOwner {
+    None,
+    InProcess,
+    External,
+}
+
+fn folder_has_external_live_active(sim_dir: &Path) -> bool {
+    read_active(sim_dir)
+        .is_some_and(|active| active.pid != std::process::id() && is_pid_alive(active.pid))
+}
+
+fn file_active_owner(path: &Path) -> ActiveOwner {
+    let Some(dir) = path.parent() else {
+        return ActiveOwner::None;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return ActiveOwner::None;
+    };
+    let Some(active) = read_active(dir) else {
+        return ActiveOwner::None;
+    };
+    if active.file != name || !is_pid_alive(active.pid) {
+        return ActiveOwner::None;
+    }
+    if active.pid == std::process::id() {
+        ActiveOwner::InProcess
+    } else {
+        ActiveOwner::External
+    }
 }
 
 fn cleanup_stale_active_json(recording_path: &Path) {
@@ -722,7 +816,7 @@ fn cleanup_stale_active_json(recording_path: &Path) {
 }
 
 fn remove_sidecars(path: &Path) {
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-bvlock"] {
         let mut target = path.as_os_str().to_owned();
         target.push(suffix);
         let _ = fs::remove_file(Path::new(&target));
@@ -748,12 +842,21 @@ fn file_startup_grace_remaining(path: &Path, grace: Duration) -> Duration {
 enum PlayerCheck {
     HasRows,
     Empty,
+    Corrupt,
     Busy,
 }
 
 fn check_player_rows(path: &Path) -> PlayerCheck {
     let conn = match open_read_write(path) {
         Ok(c) => c,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
+            ) =>
+        {
+            return PlayerCheck::Corrupt;
+        }
         Err(rusqlite::Error::SqliteFailure(err, _))
             if matches!(
                 err.code,
@@ -780,6 +883,14 @@ fn check_player_rows(path: &Path) -> PlayerCheck {
             if msg.contains("no such table") =>
         {
             PlayerCheck::Empty
+        }
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
+            ) =>
+        {
+            PlayerCheck::Corrupt
         }
         Err(rusqlite::Error::SqliteFailure(err, _))
             if matches!(err.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) =>
@@ -1369,5 +1480,101 @@ mod tests {
             live_path.exists(),
             "replay mode must not touch .live.db files"
         );
+    }
+
+    #[test]
+    fn empty_recording_retries_after_reader_releases_handle_without_promoting() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        let empty_live = lmu_dir.join("20261217-120100Z-dddd0001.live.db");
+        let promoted = lmu_dir.join("20261217-120100Z-dddd0001.db");
+        create_live_bvfs_db(&empty_live, 0);
+
+        let reader = open_read_only(&empty_live).unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM telemetry", [], |r| r.get(0))
+            .unwrap();
+
+        let _mgr =
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
+
+        thread::sleep(Duration::from_millis(120));
+        drop(reader);
+
+        assert!(
+            wait_until(Duration::from_secs(10), || !empty_live.exists()),
+            "empty recording should be deleted once reader releases handle"
+        );
+        assert!(
+            !promoted.exists(),
+            "empty recording must never fall through and promote to .db"
+        );
+    }
+
+    #[test]
+    fn in_process_active_json_retries_until_removed_without_60s_stall() {
+        let root = tempfile::tempdir().unwrap();
+        let iracing_dir = root.path().join("iracing");
+        let live_path = iracing_dir.join("20261217-120200Z-eeee0001.live.db");
+        let final_path = iracing_dir.join("20261217-120200Z-eeee0001.db");
+        create_live_bvfs_db(&live_path, 15);
+
+        let active_path = iracing_dir.join(ACTIVE_FILE);
+        let active = ActiveRecording {
+            file: "20261217-120200Z-eeee0001.live.db".into(),
+            pid: std::process::id(),
+            started_at_unix: 1,
+        };
+        fs::write(&active_path, serde_json::to_vec(&active).unwrap()).unwrap();
+
+        // Use a long idle_scan_interval (60 s) so passing proves pending retried rather than
+        // dropping the entry and waiting for the next idle scan.
+        let mut opts = test_options(None);
+        opts.idle_scan_interval = Duration::from_secs(60);
+        let _mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), opts);
+
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            live_path.exists() && !final_path.exists(),
+            "must not finalize while in-process active.json is still present"
+        );
+
+        // Simulate stopping iRacing/RaceRoom Reader removing active.json.
+        fs::remove_file(&active_path).unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                final_path.exists() && !live_path.exists()
+            }),
+            "should finalize promptly via pending retry without waiting 60 s"
+        );
+    }
+
+    #[test]
+    fn corrupt_live_db_does_not_starve_retention_pruning() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        fs::create_dir_all(&lmu_dir).unwrap();
+
+        // Corrupt bytes pretending to be a .live.db container.
+        let corrupt = lmu_dir.join("20261217-120300Z-ffff0001.live.db");
+        fs::write(&corrupt, b"NOT_A_VALID_SQLITE_OR_BVFS_FILE_AT_ALL").unwrap();
+
+        let old = lmu_dir.join("20261217-080000Z-ffff0002.db");
+        let newer = lmu_dir.join("20261217-090000Z-ffff0003.db");
+        fs::write(&old, vec![1u8; 2000]).unwrap();
+        fs::write(&newer, vec![2u8; 2000]).unwrap();
+
+        let _mgr = RecordingsManager::start_with_options(
+            root.path().to_path_buf(),
+            test_options(Some(100)),
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(5), || !old.exists() && newer.exists()),
+            "corrupt .live.db must be skipped so retention still prunes old finalized .db files"
+        );
+        assert!(corrupt.exists(), "corrupt .live.db is skipped without data loss");
     }
 }

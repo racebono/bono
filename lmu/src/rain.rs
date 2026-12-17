@@ -108,7 +108,8 @@ impl RainReading {
 
     /// Asks the thread to stop after any request in flight, without waiting for it.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        let _state = lock(&self.shared.state);
+        self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.notify_all();
     }
 

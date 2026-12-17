@@ -691,6 +691,7 @@ mod tests {
                 recorder.push_telemetry(&telemetry);
             }
         }
+        recorder.flush();
         drop(recorder);
         let engineer = open(&dir);
         let deadline = Instant::now() + Duration::from_secs(10);

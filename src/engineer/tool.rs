@@ -5052,6 +5052,7 @@ mod tests {
                 );
             }
         }
+        recorder.flush();
         drop(recorder);
 
         let engineer = reopen(&dir);
@@ -5324,6 +5325,7 @@ SETUP "), "{out}");
             lap_start = t;
             recorder.push_scoring(session(t), vec![standing(lap, t, Some(lap_time))]);
         }
+        recorder.flush();
         drop(recorder);
 
         // Every turn 150 m late

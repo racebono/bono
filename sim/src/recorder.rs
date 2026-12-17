@@ -177,7 +177,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
         };
         // SAFETY: signal 0 performs only an existence/permission check.
         let rc = unsafe { kill(pid, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+        rc == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -223,11 +223,11 @@ pub fn discard_marker_path(db: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Removes a recording file and its `-wal`/`-shm` companions. Fails if the main file is still open
-/// (e.g., Windows sharing violation); missing files count as removed.
+/// Removes a recording file and its `-wal`, `-shm`, and `-bvlock` companions. Fails if the main
+/// file is still open (e.g., Windows sharing violation); missing files count as removed.
 pub fn remove_recording_files(db: &Path) -> std::io::Result<()> {
     let mut result = Ok(());
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", "-bvlock"] {
         let mut target = db.as_os_str().to_owned();
         target.push(suffix);
         match fs::remove_file(Path::new(&target)) {
@@ -622,7 +622,8 @@ impl Recorder {
 
     /// Signals the writer thread to stop without waiting.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        let _queue = lock(&self.shared.queue);
+        self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.notify_one();
     }
 
@@ -1000,15 +1001,23 @@ impl Recorder {
 }
 
 impl Drop for Recorder {
-    /// Writes what's queued, then stops.
+    /// Flushes at most one bounded batch (`<= MAX_BATCH_TELEMETRY`), then stops.
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_one();
+        self.stop();
         if let Some(thread) = self.thread.take() {
             // Joining a thread the system already ended (a game closing its plugins as it exits,
             // after every other thread is gone) can panic. It's caught here: a panic leaving this
             // drop could meet another one while unwinding, which aborts the game
             let _ = catch_unwind(AssertUnwindSafe(|| thread.join()));
+        }
+        // If the writer thread exited via error or panic (and was not detached on a bounded
+        // shutdown timeout), clear `active.json` so an in-process recorder never leaves a stale
+        // live-PID pointer behind.
+        if *lock(&self.shared.exit.0)
+            && let Some(active) = lock(&self.shared.active_path).clone()
+            && let Some(dir) = active.parent()
+        {
+            remove_active_json_if_owned(dir, &active);
         }
     }
 }

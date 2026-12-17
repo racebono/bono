@@ -168,7 +168,9 @@ pub unsafe extern "C" fn bono_lmu_restart(recorder: *mut LmuRecorder) {
         if recorder.restart().is_ok() {
             // Rebind the web poller to the restarted recorder's new Shared queue.
             web.stop();
-            let _ = web.wait_until(Instant::now() + Duration::from_millis(50));
+            if !web.wait_until(Instant::now() + Duration::from_millis(50)) {
+                pin_self_dll();
+            }
             *web = WebPoller::start(numbers.clone(), recorder.sink());
         }
     })

@@ -104,7 +104,12 @@ impl WebPoller {
 
     /// Signals the polling thread to stop without waiting.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        let _state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.notify_all();
     }
 

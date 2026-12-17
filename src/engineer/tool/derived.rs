@@ -12249,11 +12249,11 @@ mod tests {
     fn a_path_becomes_a_read_only_uri() {
         assert_eq!(
             file_uri(Path::new("/a b/c#1?.db")),
-            "file:///a b/c%231%3f.db?mode=ro"
+            "file:///a b/c%231%3f.db?mode=ro&vfs=bvfs"
         );
         assert_eq!(
             file_uri(Path::new(r"D:\Games\100%\telemetry.db")).replace('\\', "/"),
-            "file:///D:/Games/100%25/telemetry.db?mode=ro"
+            "file:///D:/Games/100%25/telemetry.db?mode=ro&vfs=bvfs"
         );
     }
 

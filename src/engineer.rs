@@ -9886,8 +9886,14 @@ mod tests {
             assert_eq!(state.starts.load(atomic::Ordering::Relaxed), 0);
             assert_eq!(lock(&transcript).for_answer().len(), 2);
 
-            // A new weekend clears the recording, even back at the same track and session
+            // A new weekend clears the recording by rotating to a new `.live.db` with a new epoch,
+            // even back at the same track and session
             recorder.clear();
+            recorder.flush();
+            let rotated = recorder.active_path().unwrap();
+            assert_ne!(rotated, state.pool.database().path());
+            let pool = Pool::new(Database::read_only(Arc::new(rotated)), one, one);
+            state.pool = pool.clone();
             // Noticed before any scoring comes in (the game paused, say)
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut started_over = false;
