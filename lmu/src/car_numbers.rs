@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const URL: &str = "http://localhost:6397/rest/watch/standings";
+const PATH: &str = "/rest/watch/standings";
 
 /// Each slot's car and its number, as of the last answer.
 #[derive(Default)]
@@ -28,7 +28,7 @@ impl CarNumbers {
         // About 3 s in all
         let agent = crate::local_agent(Duration::from_millis(750));
         let Some(body) = agent
-            .get(URL)
+            .get(crate::rest_url(PATH))
             .call()
             .ok()
             .and_then(|mut response| response.body_mut().read_to_string().ok())

@@ -9,8 +9,8 @@ use bono_sim::{
 use serde_json::Value;
 use std::time::Duration;
 
-const INFO_URL: &str = "http://localhost:6397/rest/sessions/GetSessionsInfoForEvent";
-const SETTINGS_URL: &str = "http://localhost:6397/rest/sessions";
+const INFO_PATH: &str = "/rest/sessions/GetSessionsInfoForEvent";
+const SETTINGS_PATH: &str = "/rest/sessions";
 
 const SESSIONS: [(&str, &str); 4] = [
     ("PRACTICE", "practice"),
@@ -27,8 +27,8 @@ pub fn fetch(session_time: f64) -> Option<Event> {
         agent.get(url).call().ok()?.body_mut().read_to_string().ok()
     };
 
-    let info = get(INFO_URL)?;
-    let settings = get(SETTINGS_URL)?;
+    let info = get(&crate::rest_url(INFO_PATH))?;
+    let settings = get(&crate::rest_url(SETTINGS_PATH))?;
     parse(&info, &settings, session_time)
 }
 

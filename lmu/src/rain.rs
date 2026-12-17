@@ -21,9 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// By IP: through `localhost`, a client may try IPv6 first and wait for it to fail (see
-/// `times_localhost_vs_ip`).
-const URL: &str = "http://127.0.0.1:6397/rest/watch/sessionInfo";
+const PATH: &str = "/rest/watch/sessionInfo";
 /// How often it's asked.
 const POLL: Duration = Duration::from_secs(2);
 /// An answer older than this isn't used: the web API stopped answering, so it may be out of date.
@@ -152,7 +150,7 @@ impl Shared {
 
 fn fetch(agent: &ureq::Agent) -> Option<f64> {
     let body = agent
-        .get(URL)
+        .get(crate::rest_url(PATH))
         .call()
         .ok()?
         .body_mut()
@@ -307,8 +305,9 @@ mod tests {
                 .count();
             (start.elapsed() / 20, answered)
         };
-        let (ip, ip_answered) = time(URL);
-        let (host, host_answered) = time(&URL.replace("127.0.0.1", "localhost"));
+        let url = crate::rest_url(PATH);
+        let (ip, ip_answered) = time(&url);
+        let (host, host_answered) = time(&url.replace("127.0.0.1", "localhost"));
         println!("127.0.0.1: {ip:?} a call, {ip_answered}/20 answered");
         println!("localhost: {host:?} a call, {host_answered}/20 answered");
         assert_eq!(

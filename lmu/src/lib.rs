@@ -61,23 +61,35 @@ fn web_api(numbers: Arc<CarNumbers>) -> WebSource {
     })
 }
 
-/// The forecast, and the event only if the forecast answered, so an API that doesn't answer costs
-/// no more than the forecast's timeouts.
+/// Origin of LMU's local web API. LMU binds IPv4-only on loopback: using the IPv4 literal avoids
+/// Windows resolving `localhost` to `[::1]` first and waiting for IPv6 to refuse before falling
+/// back (see `rain::tests::times_localhost_vs_ip`).
+const LMU_REST_ORIGIN: &str = "http://127.0.0.1:6397";
+
+fn rest_url(path: &str) -> String {
+    format!("{LMU_REST_ORIGIN}{path}")
+}
+
+/// Reads both the forecast and the event independently, so one failing or unavailable endpoint
+/// doesn't skip the other.
 fn read_web(
     forecast: impl FnOnce() -> Option<Vec<bono_forecast_point>>,
     event: impl FnOnce() -> Option<Event>,
 ) -> WebRead {
-    let forecast = forecast();
-    let event = if forecast.is_some() { event() } else { None };
-    WebRead { forecast, event }
+    WebRead {
+        forecast: forecast(),
+        event: event(),
+    }
 }
 
 /// A client for LMU's local web API. It's on this PC: anything slow means it isn't answering, so
 /// connecting, sending, waiting for the answer and reading it each get `step`. Finding the host gets
 /// no timeout, and neither does the request as a whole: ureq documents that a timeout covering the
 /// lookup may make it look the host up on a thread of its own, which nothing waits for and could
-/// outlive the DLL. Windows answers for localhost itself. No proxy from the environment (finding
-/// one is part of connecting) and no redirects, so nothing else is looked up or asked.
+/// outlive the DLL. Requests go to `LMU_REST_ORIGIN` (`127.0.0.1`), an IPv4 literal, so no
+/// hostname lookup is needed and Windows doesn't try IPv6 `[::1]` first against LMU's IPv4-only
+/// server. No proxy from the environment (finding one is part of connecting) and no redirects, so
+/// nothing else is looked up or asked.
 fn local_agent(step: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .proxy(None)
@@ -323,6 +335,7 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bono_sim::sys::bono_event_session;
 
     #[test]
     fn fetch_failing_keeps_the_forecast() {
@@ -332,9 +345,21 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_api_isnt_asked_for_the_event() {
-        let read = read_web(|| None, || panic!("asked for the event"));
+    fn forecast_failing_still_fetches_the_event() {
+        let event = Event {
+            sessions: vec![bono_event_session::default()],
+            ..Event::default()
+        };
+        let read = read_web(|| None, || Some(event));
         assert!(read.forecast.is_none());
-        assert!(read.event.is_none());
+        assert_eq!(read.event.map(|event| event.sessions.len()), Some(1));
+    }
+
+    #[test]
+    fn rest_url_uses_ipv4_loopback_origin() {
+        assert_eq!(
+            rest_url("/rest/sessions/weather"),
+            "http://127.0.0.1:6397/rest/sessions/weather"
+        );
     }
 }

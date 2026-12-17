@@ -5,7 +5,7 @@ use bono_sim::sys::bono_forecast_point;
 use serde_json::Value;
 use std::time::Duration;
 
-const URL: &str = "http://localhost:6397/rest/sessions/weather";
+const PATH: &str = "/rest/sessions/weather";
 
 const SESSIONS: [(&str, &str); 4] = [
     ("PRACTICE", "practice"),
@@ -28,7 +28,7 @@ pub fn fetch(session_time: f64) -> Option<Vec<bono_forecast_point>> {
     let agent = crate::local_agent(Duration::from_millis(750));
 
     let body = agent
-        .get(URL)
+        .get(crate::rest_url(PATH))
         .call()
         .ok()?
         .body_mut()
