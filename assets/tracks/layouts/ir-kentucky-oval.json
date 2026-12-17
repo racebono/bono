@@ -1,0 +1,39 @@
+{
+  "name": "[Legacy] Kentucky Speedway - 2011 - Oval",
+  "country": "USA",
+  "length": 2349,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100043,
+      "end": 0.249894,
+      "marker": 0.174968
+    },
+    {
+      "number": 2,
+      "start": 0.250319,
+      "end": 0.40017,
+      "marker": 0.325245
+    },
+    {
+      "number": 3,
+      "start": 0.600255,
+      "end": 0.750106,
+      "marker": 0.675181
+    },
+    {
+      "number": 4,
+      "start": 0.750532,
+      "end": 0.900383,
+      "marker": 0.825458
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.95232,
+      "end": 0.997871,
+      "marker": 0.975096
+    }
+  ]
+}

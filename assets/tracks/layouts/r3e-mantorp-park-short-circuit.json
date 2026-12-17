@@ -1,0 +1,58 @@
+{
+  "name": "Mantorp Park - Short Circuit",
+  "length": 1868.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0588,
+      "marker": 0.1176,
+      "end": 0.1764,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.2138,
+      "marker": 0.286,
+      "end": 0.3181,
+      "direction": 1,
+      "scale": 2,
+      "name": "Pariserkurvan"
+    },
+    {
+      "number": 3,
+      "start": 0.3528,
+      "marker": 0.3849,
+      "end": 0.4117,
+      "direction": 1,
+      "scale": 3,
+      "name": "Snabba böjen"
+    },
+    {
+      "number": 4,
+      "start": 0.4624,
+      "marker": 0.4705,
+      "end": 0.4785,
+      "direction": 0,
+      "scale": 3,
+      "name": "Chikanen"
+    },
+    {
+      "number": 5,
+      "start": 0.4838,
+      "marker": 0.4945,
+      "end": 0.5079,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.7912,
+      "marker": 0.8046,
+      "end": 0.8581,
+      "direction": 1,
+      "scale": 1
+    }
+  ]
+}

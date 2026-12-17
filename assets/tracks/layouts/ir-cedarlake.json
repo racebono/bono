@@ -1,0 +1,32 @@
+{
+  "name": "Cedar Lake Speedway",
+  "country": "USA",
+  "length": 474,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099156,
+      "end": 0.246835,
+      "marker": 0.172996
+    },
+    {
+      "number": 2,
+      "start": 0.248945,
+      "end": 0.396624,
+      "marker": 0.322785
+    },
+    {
+      "number": 3,
+      "start": 0.594937,
+      "end": 0.742616,
+      "marker": 0.668776
+    },
+    {
+      "number": 4,
+      "start": 0.744726,
+      "end": 0.892405,
+      "marker": 0.818565
+    }
+  ]
+}

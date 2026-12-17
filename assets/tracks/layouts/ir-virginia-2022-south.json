@@ -1,0 +1,55 @@
+{
+  "name": "Virginia International Raceway - South Course",
+  "country": "USA",
+  "length": 2591,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Bitch",
+      "start": 0.23736,
+      "end": 0.297569,
+      "marker": 0.267464
+    },
+    {
+      "number": 2,
+      "start": 0.350058,
+      "end": 0.376689,
+      "marker": 0.363373
+    },
+    {
+      "number": 3,
+      "name": "Spiral",
+      "start": 0.406793,
+      "end": 0.515631,
+      "marker": 0.461212
+    },
+    {
+      "number": 4,
+      "name": "Fish Hook",
+      "start": 0.564647,
+      "end": 0.632574,
+      "marker": 0.598611
+    },
+    {
+      "number": 5,
+      "start": 0.643767,
+      "end": 0.68159,
+      "marker": 0.662679
+    },
+    {
+      "number": 6,
+      "name": "South Bend",
+      "start": 0.707835,
+      "end": 0.756851,
+      "marker": 0.732343
+    },
+    {
+      "number": 7,
+      "name": "Oak Tree",
+      "start": 0.80934,
+      "end": 0.915091,
+      "marker": 0.862215
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "name": "DEKRA Lausitzring - DEKRA Lausitzring - Grand Prix Course",
+  "length": 4528.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0663,
+      "end": 0.0928,
+      "marker": 0.0795,
+      "number": 1
+    },
+    {
+      "start": 0.0928,
+      "end": 0.1093,
+      "marker": 0.1011,
+      "number": 2
+    },
+    {
+      "start": 0.1093,
+      "end": 0.1413,
+      "marker": 0.1253,
+      "number": 3
+    },
+    {
+      "start": 0.1436,
+      "end": 0.1502,
+      "marker": 0.1469,
+      "number": 4
+    },
+    {
+      "start": 0.1734,
+      "end": 0.1999,
+      "marker": 0.1866,
+      "number": 5
+    },
+    {
+      "start": 0.3291,
+      "end": 0.3545,
+      "marker": 0.3418,
+      "number": 6
+    },
+    {
+      "start": 0.3545,
+      "end": 0.3777,
+      "marker": 0.3661,
+      "number": 7
+    },
+    {
+      "start": 0.3821,
+      "end": 0.4428,
+      "marker": 0.4124,
+      "number": 8
+    },
+    {
+      "start": 0.5444,
+      "end": 0.6283,
+      "marker": 0.5863,
+      "number": 9
+    },
+    {
+      "start": 0.7133,
+      "end": 0.752,
+      "marker": 0.7327,
+      "number": 10
+    },
+    {
+      "start": 0.7641,
+      "end": 0.7973,
+      "marker": 0.7807,
+      "number": 11
+    },
+    {
+      "start": 0.8072,
+      "end": 0.8359,
+      "marker": 0.8216,
+      "number": 12
+    },
+    {
+      "start": 0.8359,
+      "end": 0.8591,
+      "marker": 0.8475,
+      "number": 13
+    },
+    {
+      "start": 0.8646,
+      "end": 0.9541,
+      "marker": 0.9093,
+      "number": 14
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "name": "Willow Springs International Raceway - Big Willow",
+  "length": 3912.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1648,
+      "marker": 0.1838,
+      "end": 0.2079,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.2586,
+      "marker": 0.2637,
+      "end": 0.3867,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.4437,
+      "marker": 0.4678,
+      "end": 0.4779,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.4843,
+      "marker": 0.5185,
+      "end": 0.5401,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.5451,
+      "marker": 0.5692,
+      "end": 0.5756,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.5794,
+      "marker": 0.5882,
+      "end": 0.6161,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.625,
+      "marker": 0.6478,
+      "end": 0.6554,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 8,
+      "start": 0.7695,
+      "marker": 0.7936,
+      "end": 0.8342,
+      "direction": 1,
+      "scale": 6
+    },
+    {
+      "number": 9,
+      "start": 0.8392,
+      "marker": 0.8431,
+      "end": 0.8557,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 10,
+      "start": 0.8849,
+      "marker": 0.9648,
+      "end": 0.9736,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "name": "Oran Park Raceway - North B",
+  "country": "Australia",
+  "length": 777,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.011583,
+      "end": 0.07722,
+      "marker": 0.044402
+    },
+    {
+      "number": 2,
+      "start": 0.305019,
+      "end": 0.43758,
+      "marker": 0.3713
+    },
+    {
+      "number": 3,
+      "start": 0.438867,
+      "end": 0.483912,
+      "marker": 0.46139
+    },
+    {
+      "number": 4,
+      "start": 0.616474,
+      "end": 0.777349,
+      "marker": 0.696911
+    },
+    {
+      "number": 5,
+      "start": 0.814672,
+      "end": 0.938224,
+      "marker": 0.876448
+    }
+  ]
+}

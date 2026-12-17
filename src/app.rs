@@ -250,7 +250,7 @@ impl App {
         };
         let (config, tracks, account) = tokio::join!(
             load_config(&pref_path),
-            TrackSync::new(client.clone(), pref_path.as_std_path()),
+            TrackSync::new(assets_path.as_std_path(), pref_path.as_std_path()),
             account,
         );
         let config = config?;

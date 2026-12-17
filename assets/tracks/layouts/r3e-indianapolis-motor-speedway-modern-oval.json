@@ -1,0 +1,31 @@
+{
+  "name": "Indianapolis Motor Speedway - Modern - Oval",
+  "length": 4023.4,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.082,
+      "end": 0.1814,
+      "marker": 0.1317,
+      "number": 1
+    },
+    {
+      "start": 0.2287,
+      "end": 0.3405,
+      "marker": 0.2846,
+      "number": 2
+    },
+    {
+      "start": 0.5642,
+      "end": 0.686,
+      "marker": 0.6251,
+      "number": 3
+    },
+    {
+      "start": 0.7332,
+      "end": 0.8351,
+      "marker": 0.7841,
+      "number": 4
+    }
+  ]
+}

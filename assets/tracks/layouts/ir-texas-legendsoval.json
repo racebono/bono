@@ -1,0 +1,32 @@
+{
+  "name": "[Legacy] Texas Motor Speedway - 2009 - Legends Oval",
+  "country": "USA",
+  "length": 382,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099476,
+      "end": 0.248691,
+      "marker": 0.174084
+    },
+    {
+      "number": 2,
+      "start": 0.251309,
+      "end": 0.397906,
+      "marker": 0.324607
+    },
+    {
+      "number": 3,
+      "start": 0.596859,
+      "end": 0.746073,
+      "marker": 0.671466
+    },
+    {
+      "number": 4,
+      "start": 0.748691,
+      "end": 0.895288,
+      "marker": 0.82199
+    }
+  ]
+}

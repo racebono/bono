@@ -1,0 +1,32 @@
+{
+  "name": "New Hampshire Motor Speedway - Oval",
+  "country": "USA",
+  "length": 1648,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100121,
+      "end": 0.25,
+      "marker": 0.175061
+    },
+    {
+      "number": 2,
+      "start": 0.250607,
+      "end": 0.400485,
+      "marker": 0.325546
+    },
+    {
+      "number": 3,
+      "start": 0.600728,
+      "end": 0.750607,
+      "marker": 0.675667
+    },
+    {
+      "number": 4,
+      "start": 0.751214,
+      "end": 0.901092,
+      "marker": 0.826153
+    }
+  ]
+}

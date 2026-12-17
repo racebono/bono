@@ -1,0 +1,46 @@
+{
+  "name": "Red Bull Ring Spielberg - Südschleife National Circuit",
+  "length": 2312.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.167,
+      "end": 0.2228,
+      "marker": 0.1949,
+      "name": "Niki Lauda Kurve"
+    },
+    {
+      "number": 2,
+      "start": 0.3317,
+      "end": 0.4217,
+      "marker": 0.3767
+    },
+    {
+      "number": 3,
+      "start": 0.4304,
+      "end": 0.4888,
+      "marker": 0.4596
+    },
+    {
+      "number": 4,
+      "start": 0.4892,
+      "end": 0.5753,
+      "marker": 0.5323
+    },
+    {
+      "number": 5,
+      "start": 0.7418,
+      "end": 0.8101,
+      "marker": 0.776,
+      "name": "Jochen Rindtbocht"
+    },
+    {
+      "number": 6,
+      "start": 0.8348,
+      "end": 0.9083,
+      "marker": 0.8716,
+      "name": "A1"
+    }
+  ]
+}

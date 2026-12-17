@@ -1,0 +1,83 @@
+{
+  "name": "Nürburgring Grand-Prix-Strecke - Kurzanbindung w/out Arena",
+  "length": 3056.5,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1183,
+      "marker": 0.1281,
+      "end": 0.1378,
+      "direction": 1,
+      "scale": 1,
+      "name": "Variante 24h-Rennen"
+    },
+    {
+      "number": 2,
+      "start": 0.141,
+      "marker": 0.1475,
+      "end": 0.1832,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.2578,
+      "marker": 0.2869,
+      "end": 0.3048,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3567,
+      "marker": 0.3664,
+      "end": 0.3826,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.4183,
+      "marker": 0.428,
+      "end": 0.4604,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.5642,
+      "marker": 0.5771,
+      "end": 0.595,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.7263,
+      "marker": 0.7328,
+      "end": 0.7409,
+      "direction": 0,
+      "scale": 2,
+      "name": "NGK-Schikane"
+    },
+    {
+      "number": 8,
+      "start": 0.7441,
+      "marker": 0.7506,
+      "end": 0.7684,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.8073,
+      "marker": 0.8316,
+      "end": 0.856,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.7634,
+  "pitexit": 0.0827
+}

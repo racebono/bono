@@ -1,0 +1,32 @@
+{
+  "name": "Kokomo Speedway - Tires out",
+  "country": "USA",
+  "length": 410,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1,
+      "end": 0.24878,
+      "marker": 0.17439
+    },
+    {
+      "number": 2,
+      "start": 0.25122,
+      "end": 0.4,
+      "marker": 0.32561
+    },
+    {
+      "number": 3,
+      "start": 0.6,
+      "end": 0.74878,
+      "marker": 0.67439
+    },
+    {
+      "number": 4,
+      "start": 0.75122,
+      "end": 0.9,
+      "marker": 0.82561
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "Dover Motor Speedway",
+  "country": "USA",
+  "length": 1637,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.122175,
+      "end": 0.247404,
+      "marker": 0.184789
+    },
+    {
+      "number": 2,
+      "start": 0.250458,
+      "end": 0.415394,
+      "marker": 0.332926
+    },
+    {
+      "number": 3,
+      "start": 0.602321,
+      "end": 0.757483,
+      "marker": 0.679902
+    },
+    {
+      "number": 4,
+      "start": 0.763592,
+      "end": 0.932193,
+      "marker": 0.847892
+    }
+  ]
+}

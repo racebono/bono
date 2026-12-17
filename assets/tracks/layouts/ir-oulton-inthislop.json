@@ -1,0 +1,78 @@
+{
+  "name": "Oulton Park Circuit - Intl w/out Brittens",
+  "country": "England",
+  "length": 4278,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Old Hall",
+      "start": 0.030388,
+      "end": 0.072464,
+      "marker": 0.051426
+    },
+    {
+      "number": 2,
+      "name": "Dentons",
+      "start": 0.112202,
+      "end": 0.134409,
+      "marker": 0.123305
+    },
+    {
+      "number": 3,
+      "name": "Cascades",
+      "start": 0.143759,
+      "end": 0.197522,
+      "marker": 0.17064
+    },
+    {
+      "number": 4,
+      "name": "Lake Side",
+      "start": 0.289855,
+      "end": 0.348294,
+      "marker": 0.319074
+    },
+    {
+      "number": 5,
+      "name": "Shell Oils Corner",
+      "start": 0.356475,
+      "end": 0.402057,
+      "marker": 0.379266
+    },
+    {
+      "number": 6,
+      "name": "Hislops",
+      "start": 0.578074,
+      "end": 0.614773,
+      "marker": 0.596424
+    },
+    {
+      "number": 7,
+      "name": "Knickerbrook",
+      "start": 0.615007,
+      "end": 0.647499,
+      "marker": 0.631253
+    },
+    {
+      "number": 8,
+      "name": "Druids",
+      "start": 0.762038,
+      "end": 0.813464,
+      "marker": 0.787751
+    },
+    {
+      "number": 9,
+      "name": "Lodge",
+      "start": 0.898784,
+      "end": 0.925666,
+      "marker": 0.912225
+    },
+    {
+      "number": 10,
+      "name": "Deer Leap",
+      "start": 0.946704,
+      "end": 0.957223,
+      "marker": 0.951964
+    }
+  ]
+}

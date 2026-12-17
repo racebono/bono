@@ -1,0 +1,129 @@
+{
+  "name": "New Jersey Motorsports Park - Thunderbolt w/first chicane",
+  "length": 3462.8,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0786,
+      "marker": 0.1071,
+      "end": 0.12,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1229,
+      "marker": 0.1328,
+      "end": 0.1414,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1443,
+      "marker": 0.1543,
+      "end": 0.1643,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2014,
+      "marker": 0.2071,
+      "end": 0.2214,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2243,
+      "marker": 0.2286,
+      "end": 0.2486,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.2557,
+      "marker": 0.2714,
+      "end": 0.2857,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.3643,
+      "marker": 0.3728,
+      "end": 0.3828,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.4143,
+      "marker": 0.4243,
+      "end": 0.4414,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.5143,
+      "marker": 0.54,
+      "end": 0.5528,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.6014,
+      "marker": 0.6185,
+      "end": 0.6271,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.6357,
+      "marker": 0.7085,
+      "end": 0.72,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.7242,
+      "marker": 0.73,
+      "end": 0.7842,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.7985,
+      "marker": 0.8085,
+      "end": 0.8228,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 14,
+      "start": 0.8285,
+      "marker": 0.8328,
+      "end": 0.84,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 15,
+      "start": 0.8828,
+      "marker": 0.8928,
+      "end": 0.9014,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.9286,
+  "pitexit": 0.0729
+}

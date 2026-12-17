@@ -1,0 +1,32 @@
+{
+  "name": "iRacing Superspeedway",
+  "country": "USA",
+  "length": 4744,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.155565,
+      "end": 0.249789,
+      "marker": 0.202677
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.348019,
+      "marker": 0.299009
+    },
+    {
+      "number": 3,
+      "start": 0.650295,
+      "end": 0.749368,
+      "marker": 0.699831
+    },
+    {
+      "number": 4,
+      "start": 0.749578,
+      "end": 0.846754,
+      "marker": 0.798166
+    }
+  ]
+}

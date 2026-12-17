@@ -3411,9 +3411,11 @@ fn spoken_transcript<'a>(calls: impl IntoIterator<Item = &'a String>) -> SpokenT
 /// How the engineer calls corners: by number unless the pilot asked for their names
 const CORNERS_BY_NUMBER: &str = "Call corners by their number (\"turn 5\"), not their name, even \
      when the track data has one, unless the pilot named the corner first. If the pilot asks \
-     what a corner is called, tell them its name.";
+     what a corner is called, tell them its name. Never call \"braking zone N\" a turn number \
+     (in any language): say \"braking zone N\" or its sector/distance.";
 const CORNERS_BY_NAME: &str = "Call corners by their name (\"Tertre Rouge\") when the track data \
-     has one, and by their number (\"turn 5\") only when it doesn't.";
+     has one, and by their number (\"turn 5\") only when it doesn't. Never call \"braking zone N\" \
+     a turn number (in any language): say \"braking zone N\" or its sector/distance.";
 
 /// What the model is told when a change it made to request `id` didn't apply: the request was
 /// gone by the time its reply finished.

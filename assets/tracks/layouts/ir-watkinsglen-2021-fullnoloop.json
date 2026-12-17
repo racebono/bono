@@ -1,0 +1,77 @@
+{
+  "name": "Watkins Glen International - Classic Boot",
+  "country": "USA",
+  "length": 5396,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.048925,
+      "end": 0.078577,
+      "marker": 0.063751
+    },
+    {
+      "number": 2,
+      "start": 0.109711,
+      "end": 0.150111,
+      "marker": 0.129911
+    },
+    {
+      "number": 3,
+      "start": 0.161416,
+      "end": 0.198666,
+      "marker": 0.180041
+    },
+    {
+      "number": 4,
+      "start": 0.203855,
+      "end": 0.249073,
+      "marker": 0.226464
+    },
+    {
+      "number": 5,
+      "name": "The Loop",
+      "start": 0.374351,
+      "end": 0.462009,
+      "marker": 0.41818
+    },
+    {
+      "number": 6,
+      "start": 0.495182,
+      "end": 0.542995,
+      "marker": 0.519088
+    },
+    {
+      "number": 7,
+      "name": "Toe",
+      "start": 0.583766,
+      "end": 0.633803,
+      "marker": 0.608784
+    },
+    {
+      "number": 8,
+      "name": "Heel",
+      "start": 0.720904,
+      "end": 0.759822,
+      "marker": 0.740363
+    },
+    {
+      "number": 9,
+      "start": 0.789844,
+      "end": 0.823573,
+      "marker": 0.806709
+    },
+    {
+      "number": 10,
+      "start": 0.857116,
+      "end": 0.889548,
+      "marker": 0.873332
+    },
+    {
+      "number": 11,
+      "start": 0.912898,
+      "end": 0.954411,
+      "marker": 0.933655
+    }
+  ]
+}

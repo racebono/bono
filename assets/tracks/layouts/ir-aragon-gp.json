@@ -1,0 +1,116 @@
+{
+  "name": "MotorLand Aragón - Grand Prix",
+  "country": "Spain",
+  "length": 5285,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.065658,
+      "end": 0.091769,
+      "marker": 0.078713
+    },
+    {
+      "number": 2,
+      "start": 0.10123,
+      "end": 0.129234,
+      "marker": 0.115232
+    },
+    {
+      "number": 3,
+      "start": 0.151372,
+      "end": 0.181646,
+      "marker": 0.166509
+    },
+    {
+      "number": 4,
+      "start": 0.196783,
+      "end": 0.227058,
+      "marker": 0.211921
+    },
+    {
+      "number": 5,
+      "start": 0.236518,
+      "end": 0.257332,
+      "marker": 0.246925
+    },
+    {
+      "number": 6,
+      "start": 0.261116,
+      "end": 0.278146,
+      "marker": 0.269631
+    },
+    {
+      "number": 7,
+      "start": 0.304636,
+      "end": 0.331126,
+      "marker": 0.317881
+    },
+    {
+      "number": 8,
+      "start": 0.374645,
+      "end": 0.391296,
+      "marker": 0.382971
+    },
+    {
+      "number": 9,
+      "start": 0.393567,
+      "end": 0.411731,
+      "marker": 0.402649
+    },
+    {
+      "number": 10,
+      "start": 0.423084,
+      "end": 0.467928,
+      "marker": 0.445506
+    },
+    {
+      "number": 11,
+      "start": 0.499716,
+      "end": 0.525828,
+      "marker": 0.512772
+    },
+    {
+      "number": 12,
+      "start": 0.5614,
+      "end": 0.583917,
+      "marker": 0.572658
+    },
+    {
+      "number": 13,
+      "start": 0.589593,
+      "end": 0.611921,
+      "marker": 0.600757
+    },
+    {
+      "number": 14,
+      "start": 0.634437,
+      "end": 0.651277,
+      "marker": 0.642857
+    },
+    {
+      "number": 15,
+      "start": 0.655061,
+      "end": 0.670009,
+      "marker": 0.662535
+    },
+    {
+      "number": 16,
+      "start": 0.888931,
+      "end": 0.905771,
+      "marker": 0.897351
+    },
+    {
+      "number": 17,
+      "start": 0.91334,
+      "end": 0.93018,
+      "marker": 0.92176
+    },
+    {
+      "number": 18,
+      "start": 0.939451,
+      "end": 0.971429,
+      "marker": 0.95544
+    }
+  ]
+}

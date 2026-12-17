@@ -1,0 +1,103 @@
+{
+  "name": "Miami International Autodrome - MIA Loop",
+  "length": 2282.6,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9937,
+      "marker": 0.0047,
+      "end": 0.04,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1146,
+      "marker": 0.1256,
+      "end": 0.1344,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.1388,
+      "marker": 0.1476,
+      "end": 0.1564,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.1653,
+      "marker": 0.1763,
+      "end": 0.1939,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2512,
+      "marker": 0.26,
+      "end": 0.2688,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.2754,
+      "marker": 0.282,
+      "end": 0.2953,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.3393,
+      "marker": 0.3569,
+      "end": 0.3746,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.6015,
+      "marker": 0.6147,
+      "end": 0.628,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6324,
+      "marker": 0.6456,
+      "end": 0.6522,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.8417,
+      "marker": 0.8549,
+      "end": 0.8725,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.8836,
+      "marker": 0.899,
+      "end": 0.9144,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.9188,
+      "marker": 0.9254,
+      "end": 0.9915,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

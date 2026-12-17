@@ -1,0 +1,51 @@
+{
+  "name": "Watkins Glen International - Classic",
+  "country": "USA",
+  "length": 3882,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.068006,
+      "end": 0.109222,
+      "marker": 0.088614
+    },
+    {
+      "number": 2,
+      "start": 0.152499,
+      "end": 0.208655,
+      "marker": 0.180577
+    },
+    {
+      "number": 3,
+      "start": 0.224369,
+      "end": 0.276146,
+      "marker": 0.250258
+    },
+    {
+      "number": 4,
+      "start": 0.283359,
+      "end": 0.346213,
+      "marker": 0.314786
+    },
+    {
+      "number": 5,
+      "name": "The Loop",
+      "start": 0.52035,
+      "end": 0.642195,
+      "marker": 0.581273
+    },
+    {
+      "number": 10,
+      "start": 0.792117,
+      "end": 0.848016,
+      "marker": 0.820067
+    },
+    {
+      "number": 11,
+      "start": 0.878413,
+      "end": 0.929418,
+      "marker": 0.903916
+    }
+  ]
+}

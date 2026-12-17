@@ -1,0 +1,153 @@
+{
+  "name": "Circuit of the Americas (National)",
+  "country": "US",
+  "length": 3702,
+  "pitentry": 0.8967,
+  "pitexit": 0.1692,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.1594,
+      "marker": 0.1783,
+      "end": 0.1972
+    },
+    {
+      "number": 2,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.2269,
+      "marker": 0.2458,
+      "end": 0.2647
+    },
+    {
+      "number": 3,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.2971,
+      "marker": 0.316,
+      "end": 0.3282
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3282,
+      "marker": 0.3404,
+      "end": 0.3525
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.3525,
+      "marker": 0.3647,
+      "end": 0.3768
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3768,
+      "marker": 0.389,
+      "end": 0.4011
+    },
+    {
+      "number": 7,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.4011,
+      "marker": 0.4133,
+      "end": 0.4349
+    },
+    {
+      "number": 8,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.4349,
+      "marker": 0.439,
+      "end": 0.47
+    },
+    {
+      "number": 9,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.5186,
+      "marker": 0.5375,
+      "end": 0.5565
+    },
+    {
+      "number": 10,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.5781,
+      "marker": 0.597,
+      "end": 0.6091
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6091,
+      "marker": 0.6213,
+      "end": 0.6402
+    },
+    {
+      "number": 12,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.6483,
+      "marker": 0.6726,
+      "end": 0.6834
+    },
+    {
+      "number": 13,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.7185,
+      "marker": 0.7374,
+      "end": 0.7469
+    },
+    {
+      "number": 14,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.7469,
+      "marker": 0.7563,
+      "end": 0.78
+    },
+    {
+      "number": 15,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.78,
+      "marker": 0.8036,
+      "end": 0.8225
+    },
+    {
+      "number": 16,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.8603,
+      "marker": 0.8793,
+      "end": 0.8982
+    },
+    {
+      "number": 17,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.94,
+      "marker": 0.9589,
+      "end": 0.9778
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9778,
+      "end": 0.1594
+    }
+  ]
+}

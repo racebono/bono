@@ -1,0 +1,32 @@
+{
+  "name": "Autodromo Nazionale Monza - Oval - Left turning",
+  "country": "Italy",
+  "length": 4263,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.066854,
+      "end": 0.189069,
+      "marker": 0.127962
+    },
+    {
+      "number": 2,
+      "start": 0.189303,
+      "end": 0.323012,
+      "marker": 0.256158
+    },
+    {
+      "number": 3,
+      "start": 0.572367,
+      "end": 0.694581,
+      "marker": 0.633474
+    },
+    {
+      "number": 4,
+      "start": 0.694816,
+      "end": 0.819141,
+      "marker": 0.756979
+    }
+  ]
+}

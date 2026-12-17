@@ -1,0 +1,47 @@
+{
+  "name": "Silverstone Circuit - National",
+  "country": "England",
+  "length": 2600,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Copse",
+      "start": 0.115385,
+      "end": 0.217308,
+      "marker": 0.166346
+    },
+    {
+      "number": 2,
+      "start": 0.322692,
+      "end": 0.364615,
+      "marker": 0.343654
+    },
+    {
+      "number": 3,
+      "start": 0.365,
+      "end": 0.470769,
+      "marker": 0.417885
+    },
+    {
+      "number": 4,
+      "start": 0.686538,
+      "end": 0.766154,
+      "marker": 0.726346
+    },
+    {
+      "number": 5,
+      "name": "Luffield",
+      "start": 0.766538,
+      "end": 0.861538,
+      "marker": 0.814038
+    },
+    {
+      "number": 6,
+      "name": "Woodcote",
+      "start": 0.896154,
+      "end": 0.957692,
+      "marker": 0.926923
+    }
+  ]
+}

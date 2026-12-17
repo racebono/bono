@@ -1,0 +1,93 @@
+{
+  "name": "Road America - Grand Prix",
+  "length": 6494.4,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.087,
+      "end": 0.1163,
+      "marker": 0.1016,
+      "number": 1
+    },
+    {
+      "start": 0.1355,
+      "end": 0.1524,
+      "marker": 0.144,
+      "number": 2
+    },
+    {
+      "start": 0.1609,
+      "end": 0.1863,
+      "marker": 0.1736,
+      "number": 3
+    },
+    {
+      "start": 0.234,
+      "end": 0.2802,
+      "marker": 0.2571,
+      "number": 4
+    },
+    {
+      "start": 0.3465,
+      "end": 0.3642,
+      "marker": 0.3553,
+      "number": 5
+    },
+    {
+      "start": 0.3903,
+      "end": 0.4096,
+      "marker": 0.4,
+      "number": 6
+    },
+    {
+      "start": 0.4273,
+      "end": 0.4481,
+      "marker": 0.4377,
+      "number": 7
+    },
+    {
+      "start": 0.492,
+      "end": 0.5081,
+      "marker": 0.5,
+      "number": 8
+    },
+    {
+      "start": 0.5189,
+      "end": 0.599,
+      "marker": 0.559,
+      "number": 9,
+      "name": "The Carousel"
+    },
+    {
+      "start": 0.6044,
+      "end": 0.6228,
+      "marker": 0.6136,
+      "number": 10
+    },
+    {
+      "start": 0.6336,
+      "end": 0.6475,
+      "marker": 0.6405,
+      "number": 11
+    },
+    {
+      "start": 0.783,
+      "end": 0.8076,
+      "marker": 0.7953,
+      "number": 12,
+      "name": "Canada Corner"
+    },
+    {
+      "start": 0.8307,
+      "end": 0.8592,
+      "marker": 0.8449,
+      "number": 13
+    },
+    {
+      "start": 0.88,
+      "end": 0.9085,
+      "marker": 0.8942,
+      "number": 14
+    }
+  ]
+}

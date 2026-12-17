@@ -1,0 +1,113 @@
+{
+  "name": "Miami International Autodrome - Extended MIA Loop",
+  "length": 2872.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0955,
+      "marker": 0.1058,
+      "end": 0.1194,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1279,
+      "marker": 0.1416,
+      "end": 0.1518,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1552,
+      "marker": 0.1604,
+      "end": 0.2115,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.2132,
+      "marker": 0.2218,
+      "end": 0.2491,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3071,
+      "marker": 0.3156,
+      "end": 0.3224,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.3258,
+      "marker": 0.331,
+      "end": 0.3395,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.3463,
+      "marker": 0.3548,
+      "end": 0.3685,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.4128,
+      "marker": 0.418,
+      "end": 0.4265,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 9,
+      "start": 0.4316,
+      "marker": 0.4367,
+      "end": 0.447,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.4811,
+      "marker": 0.4947,
+      "end": 0.5084,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.7882,
+      "marker": 0.7984,
+      "end": 0.8155,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.8359,
+      "marker": 0.8445,
+      "end": 0.8683,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.8905,
+      "marker": 0.9434,
+      "end": 0.9485,
+      "direction": 1,
+      "scale": 4
+    }
+  ],
+  "pitentry": 0.8635,
+  "pitexit": 0.1382
+}

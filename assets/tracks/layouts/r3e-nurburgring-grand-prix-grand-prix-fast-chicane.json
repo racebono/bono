@@ -1,0 +1,127 @@
+{
+  "name": "Nürburgring - Grand Prix - Grand Prix Fast Chicane",
+  "length": 5148.0,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1178,
+      "marker": 0.1246,
+      "end": 0.1314,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1499,
+      "marker": 0.1548,
+      "end": 0.1772,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.1967,
+      "marker": 0.2142,
+      "end": 0.2239,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2259,
+      "marker": 0.2337,
+      "end": 0.2405,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3184,
+      "marker": 0.3252,
+      "end": 0.3398,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.3515,
+      "marker": 0.3671,
+      "end": 0.3729,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.4654,
+      "marker": 0.4732,
+      "end": 0.4956,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5462,
+      "marker": 0.5491,
+      "end": 0.5696,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.5715,
+      "marker": 0.5832,
+      "end": 0.589,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.6582,
+      "marker": 0.663,
+      "end": 0.6728,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.6942,
+      "marker": 0.703,
+      "end": 0.7195,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 12,
+      "start": 0.7828,
+      "marker": 0.7857,
+      "end": 0.7984,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 13,
+      "start": 0.8753,
+      "marker": 0.8792,
+      "end": 0.8821,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 14,
+      "start": 0.8831,
+      "marker": 0.886,
+      "end": 0.8918,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.9308,
+      "marker": 0.9366,
+      "end": 0.9581,
+      "direction": 1,
+      "scale": 2
+    }
+  ]
+}

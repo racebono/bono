@@ -1,0 +1,32 @@
+{
+  "name": "[Legacy] Kentucky Speedway - 2011 - Legends",
+  "country": "USA",
+  "length": 375,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.101333,
+      "end": 0.253333,
+      "marker": 0.177333
+    },
+    {
+      "number": 2,
+      "start": 0.256,
+      "end": 0.405333,
+      "marker": 0.330667
+    },
+    {
+      "number": 3,
+      "start": 0.608,
+      "end": 0.76,
+      "marker": 0.684
+    },
+    {
+      "number": 4,
+      "start": 0.762667,
+      "end": 0.912,
+      "marker": 0.837333
+    }
+  ]
+}

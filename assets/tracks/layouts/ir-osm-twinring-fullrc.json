@@ -1,0 +1,113 @@
+{
+  "name": "Mobility Resort Motegi - Grand Prix",
+  "length": 4746.6,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0793,
+      "marker": 0.0909,
+      "end": 0.1173,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.2262,
+      "marker": 0.2325,
+      "end": 0.242,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2483,
+      "marker": 0.2674,
+      "end": 0.2737,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 4,
+      "start": 0.3752,
+      "marker": 0.3857,
+      "end": 0.3942,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.4312,
+      "marker": 0.4576,
+      "end": 0.4618,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.5094,
+      "marker": 0.5199,
+      "end": 0.5305,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.5337,
+      "marker": 0.5538,
+      "end": 0.5675,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.6055,
+      "marker": 0.6119,
+      "end": 0.6246,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6932,
+      "marker": 0.7006,
+      "end": 0.7102,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.8613,
+      "marker": 0.8697,
+      "end": 0.8761,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.9088,
+      "marker": 0.9131,
+      "end": 0.9183,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.9331,
+      "marker": 0.9384,
+      "end": 0.9427,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.9437,
+      "marker": 0.9522,
+      "end": 0.9596,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.9239,
+  "pitexit": 0.0761
+}

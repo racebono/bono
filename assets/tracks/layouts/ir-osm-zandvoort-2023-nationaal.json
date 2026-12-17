@@ -1,0 +1,103 @@
+{
+  "name": "Circuit Zandvoort - Nationaal",
+  "length": 2821.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0872,
+      "marker": 0.1117,
+      "end": 0.1396,
+      "direction": 1,
+      "scale": 2,
+      "name": "Tarzanbocht"
+    },
+    {
+      "number": 2,
+      "start": 0.171,
+      "marker": 0.1885,
+      "end": 0.2024,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.2146,
+      "marker": 0.2216,
+      "end": 0.2408,
+      "direction": 1,
+      "scale": 2,
+      "name": "Gerlachbocht"
+    },
+    {
+      "number": 4,
+      "start": 0.2565,
+      "marker": 0.267,
+      "end": 0.3019,
+      "direction": 0,
+      "scale": 2,
+      "name": "Hugenholtzbocht"
+    },
+    {
+      "number": 5,
+      "start": 0.335,
+      "marker": 0.3403,
+      "end": 0.3769,
+      "direction": 1,
+      "scale": 5,
+      "name": "Hunserug"
+    },
+    {
+      "number": 6,
+      "start": 0.3979,
+      "marker": 0.4153,
+      "end": 0.4293,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.4328,
+      "marker": 0.4432,
+      "end": 0.4659,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.5689,
+      "marker": 0.5776,
+      "end": 0.5828,
+      "direction": 1,
+      "scale": 1,
+      "name": "Hans Ernst chicane"
+    },
+    {
+      "number": 9,
+      "start": 0.5863,
+      "marker": 0.6142,
+      "end": 0.6247,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.7032,
+      "marker": 0.7277,
+      "end": 0.7416,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.7643,
+      "marker": 0.8114,
+      "end": 0.8568,
+      "direction": 1,
+      "scale": 4,
+      "name": "Arie Luyendykbocht"
+    }
+  ],
+  "pitentry": 0.8953,
+  "pitexit": 0.1728
+}

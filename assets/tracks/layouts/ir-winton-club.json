@@ -1,0 +1,61 @@
+{
+  "name": "Winton Motor Raceway - Club Circuit",
+  "country": "Australia",
+  "length": 1989,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Honda Corner",
+      "start": 0.045249,
+      "end": 0.095525,
+      "marker": 0.070387
+    },
+    {
+      "number": 4,
+      "name": "Nissan Corner",
+      "start": 0.130719,
+      "end": 0.18552,
+      "marker": 0.15812
+    },
+    {
+      "number": 5,
+      "start": 0.251383,
+      "end": 0.384113,
+      "marker": 0.317748
+    },
+    {
+      "number": 6,
+      "name": "Roll Over Corner",
+      "start": 0.384615,
+      "end": 0.428356,
+      "marker": 0.406486
+    },
+    {
+      "number": 7,
+      "name": "Penrite Corner",
+      "start": 0.448467,
+      "end": 0.502765,
+      "marker": 0.475616
+    },
+    {
+      "number": 8,
+      "start": 0.512821,
+      "end": 0.577174,
+      "marker": 0.544997
+    },
+    {
+      "number": 9,
+      "name": "Kitome Corner",
+      "start": 0.583208,
+      "end": 0.648567,
+      "marker": 0.615887
+    },
+    {
+      "name": "Motorsport News Esses",
+      "start": 0.81448,
+      "end": 0.955254,
+      "marker": 0.884867
+    }
+  ]
+}

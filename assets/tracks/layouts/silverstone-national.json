@@ -1,0 +1,74 @@
+{
+  "name": "Silverstone National Circuit",
+  "country": "GB",
+  "length": 2639,
+  "source": "Bono track catalog (MIT); LMU-Telemetry-Lab (MIT); CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Copse",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1154,
+      "marker": 0.1663,
+      "end": 0.2173
+    },
+    {
+      "number": 2,
+      "name": "Maggotts Link",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.3227,
+      "marker": 0.3437,
+      "end": 0.3646
+    },
+    {
+      "number": 3,
+      "name": "Wellington Entry",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.365,
+      "marker": 0.4179,
+      "end": 0.4708
+    },
+    {
+      "number": 4,
+      "name": "Brooklands",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.6865,
+      "marker": 0.7263,
+      "end": 0.7662
+    },
+    {
+      "number": 5,
+      "name": "Luffield",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.7665,
+      "marker": 0.814,
+      "end": 0.8615
+    },
+    {
+      "number": 6,
+      "name": "Woodcote",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.8962,
+      "marker": 0.9269,
+      "end": 0.9577
+    }
+  ],
+  "straight": [
+    {
+      "name": "National Pit Straight",
+      "start": 0.9577,
+      "end": 0.1154
+    },
+    {
+      "name": "Wellington Straight",
+      "start": 0.4708,
+      "end": 0.6865
+    }
+  ]
+}

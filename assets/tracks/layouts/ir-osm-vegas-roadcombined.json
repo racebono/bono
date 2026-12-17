@@ -1,0 +1,151 @@
+{
+  "name": "Las Vegas Motor Speedway - Road Course Combined",
+  "length": 3546.6,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0556,
+      "marker": 0.0769,
+      "end": 0.0983,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1012,
+      "marker": 0.1069,
+      "end": 0.114,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1752,
+      "marker": 0.1852,
+      "end": 0.2023,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2194,
+      "marker": 0.2294,
+      "end": 0.2379,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3491,
+      "marker": 0.3562,
+      "end": 0.369,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.3719,
+      "marker": 0.3875,
+      "end": 0.3947,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.4018,
+      "marker": 0.4132,
+      "end": 0.4702,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.4773,
+      "marker": 0.5058,
+      "end": 0.5158,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.5186,
+      "marker": 0.5243,
+      "end": 0.5314,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.5542,
+      "marker": 0.5628,
+      "end": 0.5728,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.634,
+      "marker": 0.6511,
+      "end": 0.6611,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.6796,
+      "marker": 0.6839,
+      "end": 0.6867,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.6882,
+      "marker": 0.691,
+      "end": 0.7024,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.7038,
+      "marker": 0.7067,
+      "end": 0.7124,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 15,
+      "start": 0.7338,
+      "marker": 0.7409,
+      "end": 0.7523,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 16,
+      "start": 0.7566,
+      "marker": 0.7623,
+      "end": 0.768,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 17,
+      "start": 0.7822,
+      "marker": 0.7965,
+      "end": 0.8264,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 18,
+      "start": 0.929,
+      "marker": 0.9817,
+      "end": 0.0016,
+      "direction": 0,
+      "scale": 1
+    }
+  ]
+}

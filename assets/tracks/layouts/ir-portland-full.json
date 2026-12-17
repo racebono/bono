@@ -1,0 +1,80 @@
+{
+  "name": "Portland International Raceway - Full Circuit",
+  "country": "USA",
+  "length": 3128,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.095908,
+      "end": 0.106458,
+      "marker": 0.101183
+    },
+    {
+      "number": 2,
+      "start": 0.106777,
+      "end": 0.120844,
+      "marker": 0.113811
+    },
+    {
+      "number": 3,
+      "start": 0.141304,
+      "end": 0.163683,
+      "marker": 0.152494
+    },
+    {
+      "number": 4,
+      "start": 0.228581,
+      "end": 0.277494,
+      "marker": 0.253037
+    },
+    {
+      "number": 5,
+      "start": 0.295716,
+      "end": 0.327685,
+      "marker": 0.311701
+    },
+    {
+      "number": 6,
+      "start": 0.337916,
+      "end": 0.412724,
+      "marker": 0.37532
+    },
+    {
+      "number": 7,
+      "start": 0.428708,
+      "end": 0.446931,
+      "marker": 0.43782
+    },
+    {
+      "number": 8,
+      "start": 0.517583,
+      "end": 0.564578,
+      "marker": 0.541081
+    },
+    {
+      "number": 9,
+      "start": 0.73913,
+      "end": 0.76023,
+      "marker": 0.74968
+    },
+    {
+      "number": 10,
+      "start": 0.762468,
+      "end": 0.789003,
+      "marker": 0.775735
+    },
+    {
+      "number": 11,
+      "start": 0.797954,
+      "end": 0.820332,
+      "marker": 0.809143
+    },
+    {
+      "number": 12,
+      "start": 0.820652,
+      "end": 0.877238,
+      "marker": 0.848945
+    }
+  ]
+}

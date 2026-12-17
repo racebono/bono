@@ -1,0 +1,127 @@
+{
+  "name": "Daytona International Speedway (Road Course)",
+  "country": "US",
+  "length": 5729,
+  "pitentry": 0.9431,
+  "pitexit": 0.1506,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.071,
+      "marker": 0.0797,
+      "end": 0.1005
+    },
+    {
+      "number": 2,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1069,
+      "marker": 0.1152,
+      "end": 0.1234
+    },
+    {
+      "number": 3,
+      "name": "International Horseshoe",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.1564,
+      "marker": 0.166,
+      "end": 0.1911
+    },
+    {
+      "number": 4,
+      "name": "The Dogleg",
+      "direction": 0,
+      "scale": 4,
+      "start": 0.2449,
+      "marker": 0.2519,
+      "end": 0.2614
+    },
+    {
+      "number": 5,
+      "name": "West Horseshoe",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.2892,
+      "marker": 0.3083,
+      "end": 0.3256
+    },
+    {
+      "number": 6,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.3707,
+      "marker": 0.3751,
+      "end": 0.4055
+    },
+    {
+      "number": 7,
+      "name": "West Banking",
+      "direction": 0,
+      "scale": 5,
+      "start": 0.4324,
+      "marker": 0.4488,
+      "end": 0.5478
+    },
+    {
+      "number": 8,
+      "name": "Le Mans Chicane",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.6632,
+      "marker": 0.6675,
+      "end": 0.6736
+    },
+    {
+      "number": 9,
+      "name": "Le Mans Chicane",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6753,
+      "marker": 0.6779,
+      "end": 0.6823
+    },
+    {
+      "number": 10,
+      "name": "Le Mans Chicane",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6884,
+      "marker": 0.6918,
+      "end": 0.6953
+    },
+    {
+      "number": 11,
+      "name": "Le Mans Chicane",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.6979,
+      "marker": 0.7014,
+      "end": 0.7057
+    },
+    {
+      "number": 12,
+      "name": "East Banking",
+      "direction": 0,
+      "scale": 5,
+      "start": 0.7578,
+      "marker": 0.7799,
+      "end": 0.8723
+    }
+  ],
+  "straight": [
+    {
+      "name": "Tri-Oval Frontstretch",
+      "start": 0.8723,
+      "end": 0.071
+    },
+    {
+      "name": "Superstretch",
+      "start": 0.5478,
+      "end": 0.6632
+    }
+  ]
+}

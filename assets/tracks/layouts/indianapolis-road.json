@@ -1,0 +1,134 @@
+{
+  "name": "Indianapolis Motor Speedway (Road Course)",
+  "country": "US",
+  "length": 3925,
+  "pitentry": 0.8222,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.161,
+      "marker": 0.1687,
+      "end": 0.1763
+    },
+    {
+      "number": 2,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.1815,
+      "marker": 0.1968,
+      "end": 0.2058
+    },
+    {
+      "number": 3,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.2121,
+      "marker": 0.2185,
+      "end": 0.2505
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.262,
+      "marker": 0.2697,
+      "end": 0.2952
+    },
+    {
+      "number": 5,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.317,
+      "marker": 0.3259,
+      "end": 0.3298
+    },
+    {
+      "number": 6,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.331,
+      "marker": 0.3349,
+      "end": 0.34
+    },
+    {
+      "number": 7,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.5279,
+      "marker": 0.5356,
+      "end": 0.5433
+    },
+    {
+      "number": 8,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.5624,
+      "marker": 0.5765,
+      "end": 0.5816
+    },
+    {
+      "number": 9,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.5842,
+      "marker": 0.5893,
+      "end": 0.6046
+    },
+    {
+      "number": 10,
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6174,
+      "marker": 0.6238,
+      "end": 0.6519
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.6826,
+      "marker": 0.6992,
+      "end": 0.7478
+    },
+    {
+      "number": 12,
+      "direction": 1,
+      "scale": 1,
+      "start": 0.7823,
+      "marker": 0.7913,
+      "end": 0.7989
+    },
+    {
+      "number": 13,
+      "direction": 0,
+      "scale": 1,
+      "start": 0.8168,
+      "marker": 0.8322,
+      "end": 0.8399
+    },
+    {
+      "number": 14,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.8578,
+      "marker": 0.868,
+      "end": 0.9051
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9051,
+      "end": 0.161
+    },
+    {
+      "name": "Hulman Straight",
+      "start": 0.34,
+      "end": 0.5279
+    }
+  ],
+  "pitexit": 0.0972
+}

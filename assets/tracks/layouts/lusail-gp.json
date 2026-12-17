@@ -1,0 +1,145 @@
+{
+  "name": "Lusail International Circuit",
+  "country": "QA",
+  "length": 5400,
+  "pitentry": 0.9536,
+  "pitexit": 0.1176,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1352,
+      "marker": 0.1481,
+      "end": 0.1759
+    },
+    {
+      "number": 2,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.1759,
+      "marker": 0.2037,
+      "end": 0.225
+    },
+    {
+      "number": 3,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.225,
+      "marker": 0.2463,
+      "end": 0.2593
+    },
+    {
+      "number": 4,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3074,
+      "marker": 0.3204,
+      "end": 0.3361
+    },
+    {
+      "number": 5,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3361,
+      "marker": 0.3519,
+      "end": 0.3648
+    },
+    {
+      "number": 6,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3963,
+      "marker": 0.4093,
+      "end": 0.4222
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.4704,
+      "marker": 0.4833,
+      "end": 0.5
+    },
+    {
+      "number": 8,
+      "direction": 0,
+      "scale": 5,
+      "start": 0.5,
+      "marker": 0.5167,
+      "end": 0.5288
+    },
+    {
+      "number": 9,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.5288,
+      "marker": 0.5444,
+      "end": 0.5657
+    },
+    {
+      "number": 10,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.5657,
+      "marker": 0.587,
+      "end": 0.6102
+    },
+    {
+      "number": 11,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.6102,
+      "marker": 0.6333,
+      "end": 0.6361
+    },
+    {
+      "number": 12,
+      "direction": 1,
+      "scale": 4,
+      "start": 0.6889,
+      "marker": 0.7019,
+      "end": 0.7204
+    },
+    {
+      "number": 13,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.7204,
+      "marker": 0.7389,
+      "end": 0.7574
+    },
+    {
+      "number": 14,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.7574,
+      "marker": 0.7759,
+      "end": 0.7889
+    },
+    {
+      "number": 15,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.8241,
+      "marker": 0.837,
+      "end": 0.85
+    },
+    {
+      "number": 16,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.9111,
+      "marker": 0.9241,
+      "end": 0.937
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.937,
+      "end": 0.1352
+    }
+  ]
+}

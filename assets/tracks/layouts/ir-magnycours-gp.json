@@ -1,0 +1,85 @@
+{
+  "name": "Circuit de Nevers Magny-Cours - Grand Prix",
+  "country": "France",
+  "length": 4408,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Grande Courbe",
+      "start": 0.077132,
+      "end": 0.123639,
+      "marker": 0.100386
+    },
+    {
+      "number": 2,
+      "name": "Estoril",
+      "start": 0.134982,
+      "end": 0.213249,
+      "marker": 0.174115
+    },
+    {
+      "number": 3,
+      "name": "Golf",
+      "start": 0.294918,
+      "end": 0.351633,
+      "marker": 0.323276
+    },
+    {
+      "number": 4,
+      "name": "Adelaide",
+      "start": 0.400408,
+      "end": 0.433303,
+      "marker": 0.416856
+    },
+    {
+      "number": 5,
+      "name": "Nürburgring",
+      "start": 0.517241,
+      "end": 0.567151,
+      "marker": 0.542196
+    },
+    {
+      "number": 6,
+      "name": "180",
+      "start": 0.589837,
+      "end": 0.63294,
+      "marker": 0.611388
+    },
+    {
+      "number": 7,
+      "name": "Imola",
+      "start": 0.737296,
+      "end": 0.805354,
+      "marker": 0.771325
+    },
+    {
+      "number": 8,
+      "name": "Château d'Eau",
+      "start": 0.805581,
+      "end": 0.83598,
+      "marker": 0.82078
+    },
+    {
+      "number": 9,
+      "name": "The Chicane",
+      "start": 0.884755,
+      "end": 0.907441,
+      "marker": 0.896098
+    },
+    {
+      "number": 10,
+      "name": "Lycee Pin",
+      "start": 0.948276,
+      "end": 0.975499,
+      "marker": 0.961887
+    },
+    {
+      "number": 11,
+      "name": "End of the Complex",
+      "start": 0.975726,
+      "end": 0.999319,
+      "marker": 0.987523
+    }
+  ]
+}

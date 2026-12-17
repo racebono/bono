@@ -1,0 +1,116 @@
+{
+  "name": "Autódromo José Carlos Pace - Moto",
+  "country": "Brazil",
+  "length": 4233,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Senna S",
+      "start": 0.05906,
+      "end": 0.096858,
+      "marker": 0.077959
+    },
+    {
+      "number": 2,
+      "start": 0.097094,
+      "end": 0.119301,
+      "marker": 0.108197
+    },
+    {
+      "number": 3,
+      "name": "Curva do Sol",
+      "start": 0.119537,
+      "end": 0.180723,
+      "marker": 0.15013
+    },
+    {
+      "number": 4,
+      "name": "Descida do Lago",
+      "start": 0.301205,
+      "end": 0.340184,
+      "marker": 0.320695
+    },
+    {
+      "number": 5,
+      "start": 0.340421,
+      "end": 0.392157,
+      "marker": 0.366289
+    },
+    {
+      "number": 6,
+      "name": "Ferradura",
+      "start": 0.451217,
+      "end": 0.480983,
+      "marker": 0.4661
+    },
+    {
+      "number": 7,
+      "name": "Laranjinha",
+      "start": 0.481219,
+      "end": 0.512639,
+      "marker": 0.496929
+    },
+    {
+      "number": 8,
+      "start": 0.526813,
+      "end": 0.553981,
+      "marker": 0.540397
+    },
+    {
+      "number": 9,
+      "name": "Pinheirinho",
+      "start": 0.556343,
+      "end": 0.594378,
+      "marker": 0.57536
+    },
+    {
+      "number": 10,
+      "name": "Bico de Pato",
+      "start": 0.622017,
+      "end": 0.655563,
+      "marker": 0.63879
+    },
+    {
+      "number": 11,
+      "name": "Mergulho",
+      "start": 0.666903,
+      "end": 0.722419,
+      "marker": 0.694661
+    },
+    {
+      "number": 12,
+      "name": "Junção",
+      "start": 0.742972,
+      "end": 0.767777,
+      "marker": 0.755374
+    },
+    {
+      "number": 13,
+      "start": 0.774864,
+      "end": 0.798488,
+      "marker": 0.786676
+    },
+    {
+      "number": 14,
+      "name": "The Chicane",
+      "start": 0.812426,
+      "end": 0.836286,
+      "marker": 0.824356
+    },
+    {
+      "number": 15,
+      "name": "Subida dos Boxes",
+      "start": 0.837468,
+      "end": 0.86747,
+      "marker": 0.852469
+    },
+    {
+      "number": 16,
+      "name": "Arquibancadas",
+      "start": 0.918498,
+      "end": 0.944956,
+      "marker": 0.931727
+    }
+  ]
+}

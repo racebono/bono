@@ -1,0 +1,85 @@
+{
+  "name": "Moscow Raceway - FIM",
+  "length": 3931.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0509,
+      "end": 0.0687,
+      "marker": 0.0598,
+      "number": 1
+    },
+    {
+      "start": 0.0967,
+      "end": 0.1297,
+      "marker": 0.1132,
+      "number": 2
+    },
+    {
+      "start": 0.1577,
+      "end": 0.2137,
+      "marker": 0.1857,
+      "number": 3
+    },
+    {
+      "start": 0.234,
+      "end": 0.2646,
+      "marker": 0.2493,
+      "number": 4
+    },
+    {
+      "start": 0.2747,
+      "end": 0.2849,
+      "marker": 0.2798,
+      "number": 5
+    },
+    {
+      "start": 0.3205,
+      "end": 0.3513,
+      "marker": 0.3359,
+      "number": 6
+    },
+    {
+      "start": 0.4325,
+      "end": 0.4528,
+      "marker": 0.4426,
+      "number": 7
+    },
+    {
+      "start": 0.4757,
+      "end": 0.4961,
+      "marker": 0.4859,
+      "number": 8
+    },
+    {
+      "start": 0.5037,
+      "end": 0.5317,
+      "marker": 0.5177,
+      "number": 9
+    },
+    {
+      "start": 0.5469,
+      "end": 0.5724,
+      "marker": 0.5596,
+      "number": 10
+    },
+    {
+      "start": 0.6054,
+      "end": 0.6309,
+      "marker": 0.6181,
+      "number": 11
+    },
+    {
+      "start": 0.6411,
+      "end": 0.6741,
+      "marker": 0.6576,
+      "number": 12
+    },
+    {
+      "start": 0.9183,
+      "end": 0.9412,
+      "marker": 0.9298,
+      "number": 13
+    }
+  ]
+}

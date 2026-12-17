@@ -1,0 +1,32 @@
+{
+  "name": "The Bullring",
+  "country": "USA",
+  "length": 547,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100548,
+      "end": 0.250457,
+      "marker": 0.175503
+    },
+    {
+      "number": 2,
+      "start": 0.252285,
+      "end": 0.402194,
+      "marker": 0.327239
+    },
+    {
+      "number": 3,
+      "start": 0.603291,
+      "end": 0.753199,
+      "marker": 0.678245
+    },
+    {
+      "number": 4,
+      "start": 0.755027,
+      "end": 0.904936,
+      "marker": 0.829982
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "name": "Donington Park - Grand Prix",
+  "length": 3945.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0811,
+      "end": 0.1179,
+      "marker": 0.0995,
+      "number": 1,
+      "name": "Redgate"
+    },
+    {
+      "start": 0.1369,
+      "end": 0.1901,
+      "marker": 0.1635,
+      "number": 2,
+      "name": "Hollywood"
+    },
+    {
+      "start": 0.2079,
+      "end": 0.2662,
+      "marker": 0.237,
+      "number": 3,
+      "name": "Craner Curves"
+    },
+    {
+      "start": 0.2788,
+      "end": 0.308,
+      "marker": 0.2934,
+      "number": 4,
+      "name": "Old Hairpin"
+    },
+    {
+      "start": 0.3245,
+      "end": 0.3549,
+      "marker": 0.3397,
+      "number": 5,
+      "name": "Starkey's Bridge"
+    },
+    {
+      "start": 0.3802,
+      "end": 0.4157,
+      "marker": 0.398,
+      "number": 6,
+      "name": "Schwantz Curve"
+    },
+    {
+      "start": 0.4335,
+      "end": 0.4715,
+      "marker": 0.4525,
+      "number": 7,
+      "name": "McLeans"
+    },
+    {
+      "start": 0.507,
+      "end": 0.5493,
+      "marker": 0.5282,
+      "number": 8,
+      "name": "Coppice"
+    },
+    {
+      "start": 0.6984,
+      "end": 0.7381,
+      "marker": 0.7183,
+      "number": 9,
+      "name": "The Esses"
+    },
+    {
+      "start": 0.8251,
+      "end": 0.8522,
+      "marker": 0.8386,
+      "number": 10,
+      "name": "Melbourne Hairpin"
+    },
+    {
+      "start": 0.9245,
+      "end": 0.9518,
+      "marker": 0.9382,
+      "number": 11,
+      "name": "Goddards"
+    }
+  ]
+}

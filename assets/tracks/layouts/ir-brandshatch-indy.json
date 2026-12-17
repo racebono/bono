@@ -1,0 +1,50 @@
+{
+  "name": "Brands Hatch Circuit - Indy",
+  "country": "England",
+  "length": 1920,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Paddock Hill",
+      "start": 0.023438,
+      "end": 0.190104,
+      "marker": 0.106771
+    },
+    {
+      "number": 2,
+      "name": "Druids",
+      "start": 0.257812,
+      "end": 0.346354,
+      "marker": 0.302083
+    },
+    {
+      "number": 3,
+      "name": "Graham Hill Bend",
+      "start": 0.401042,
+      "end": 0.473958,
+      "marker": 0.4375
+    },
+    {
+      "number": 4,
+      "name": "Surtees",
+      "start": 0.559896,
+      "end": 0.635417,
+      "marker": 0.597656
+    },
+    {
+      "number": 5,
+      "name": "McLaren",
+      "start": 0.638021,
+      "end": 0.700521,
+      "marker": 0.669271
+    },
+    {
+      "number": 6,
+      "name": "Clearways",
+      "start": 0.703125,
+      "end": 0.8125,
+      "marker": 0.757812
+    }
+  ]
+}

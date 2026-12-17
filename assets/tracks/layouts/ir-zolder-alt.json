@@ -1,0 +1,85 @@
+{
+  "name": "Circuit Zolder - Alternate",
+  "country": "Belgium",
+  "length": 3934,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Eerste",
+      "start": 0.063549,
+      "end": 0.10422,
+      "marker": 0.083884
+    },
+    {
+      "number": 2,
+      "name": "Sterrenwachtbocht",
+      "start": 0.127097,
+      "end": 0.172852,
+      "marker": 0.149975
+    },
+    {
+      "number": 3,
+      "name": "Kanaalbocht",
+      "start": 0.173106,
+      "end": 0.228775,
+      "marker": 0.200941
+    },
+    {
+      "number": 4,
+      "name": "Lucien Bianchibocht",
+      "start": 0.266904,
+      "end": 0.305033,
+      "marker": 0.285968
+    },
+    {
+      "number": 5,
+      "name": "Kleine Chicane",
+      "start": 0.437214,
+      "end": 0.470259,
+      "marker": 0.453737
+    },
+    {
+      "number": 6,
+      "name": "Butte",
+      "start": 0.513472,
+      "end": 0.549059,
+      "marker": 0.531266
+    },
+    {
+      "number": 7,
+      "name": "Villeneuve",
+      "start": 0.574479,
+      "end": 0.622776,
+      "marker": 0.598627
+    },
+    {
+      "number": 8,
+      "name": "Terlamenbocht",
+      "start": 0.634215,
+      "end": 0.665989,
+      "marker": 0.650102
+    },
+    {
+      "number": 9,
+      "name": "Bolderbergbocht",
+      "start": 0.749873,
+      "end": 0.775292,
+      "marker": 0.762583
+    },
+    {
+      "number": 10,
+      "name": "Jochen Rindtbocht",
+      "start": 0.775547,
+      "end": 0.800712,
+      "marker": 0.788129
+    },
+    {
+      "number": 11,
+      "name": "Ickxbocht",
+      "start": 0.884596,
+      "end": 0.932893,
+      "marker": 0.908744
+    }
+  ]
+}

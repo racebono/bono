@@ -1,0 +1,57 @@
+{
+  "name": "Anderstorp Motorbana - Grand Prix",
+  "length": 4016.6,
+  "source": "CrewChiefV4 (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "start": 0.0162,
+      "end": 0.0747,
+      "marker": 0.0455,
+      "number": 1
+    },
+    {
+      "start": 0.3087,
+      "end": 0.3349,
+      "marker": 0.3218,
+      "number": 2
+    },
+    {
+      "start": 0.3735,
+      "end": 0.4071,
+      "marker": 0.3903,
+      "number": 3
+    },
+    {
+      "start": 0.4979,
+      "end": 0.5577,
+      "marker": 0.5278,
+      "number": 4
+    },
+    {
+      "start": 0.6174,
+      "end": 0.6759,
+      "marker": 0.6466,
+      "number": 5,
+      "name": "Opel-Kurve"
+    },
+    {
+      "start": 0.7793,
+      "end": 0.8116,
+      "marker": 0.7954,
+      "number": 6
+    },
+    {
+      "start": 0.8415,
+      "end": 0.9299,
+      "marker": 0.8857,
+      "number": 7,
+      "name": "Karussell"
+    },
+    {
+      "start": 0.9374,
+      "end": 0.9585,
+      "marker": 0.948,
+      "number": 8
+    }
+  ]
+}

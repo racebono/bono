@@ -1,0 +1,85 @@
+{
+  "name": "Donington Park Racing Circuit - Grand Prix",
+  "country": "England",
+  "length": 3945,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Redgate",
+      "start": 0.081115,
+      "end": 0.117871,
+      "marker": 0.099493
+    },
+    {
+      "number": 2,
+      "name": "Hollywood",
+      "start": 0.136882,
+      "end": 0.190114,
+      "marker": 0.163498
+    },
+    {
+      "number": 3,
+      "name": "The Craner Curves",
+      "start": 0.207858,
+      "end": 0.26616,
+      "marker": 0.237009
+    },
+    {
+      "number": 4,
+      "name": "The Old Hairpin",
+      "start": 0.278834,
+      "end": 0.307985,
+      "marker": 0.293409
+    },
+    {
+      "number": 5,
+      "name": "Starkey Bridge",
+      "start": 0.324461,
+      "end": 0.35488,
+      "marker": 0.33967
+    },
+    {
+      "number": 6,
+      "name": "Schwantz Curve",
+      "start": 0.380228,
+      "end": 0.415716,
+      "marker": 0.397972
+    },
+    {
+      "number": 7,
+      "name": "McLeans",
+      "start": 0.43346,
+      "end": 0.471483,
+      "marker": 0.452471
+    },
+    {
+      "number": 8,
+      "name": "Coppice",
+      "start": 0.506971,
+      "end": 0.549303,
+      "marker": 0.528137
+    },
+    {
+      "number": 9,
+      "name": "The Esses",
+      "start": 0.698352,
+      "end": 0.73815,
+      "marker": 0.718251
+    },
+    {
+      "number": 10,
+      "name": "Melbourne Hairpin",
+      "start": 0.825095,
+      "end": 0.852218,
+      "marker": 0.838657
+    },
+    {
+      "number": 11,
+      "name": "Goddards",
+      "start": 0.924461,
+      "end": 0.951838,
+      "marker": 0.93815
+    }
+  ]
+}
