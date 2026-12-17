@@ -58,6 +58,10 @@ impl LanguageDetector {
         self.detector = match languages.len() {
             0 | 1 => Detector::None,
             _ => Detector::Loading(Task::spawn_blocking(move || {
+                // Limit Rayon's global pool to 1 thread before `lingua` preloads models: avoids
+                // spawning one permanent OS thread per logical core while still using `lingua`'s
+                // documented preloading off the UI thread for every script (including CJK).
+                let _ = rayon::ThreadPoolBuilder::new().num_threads(1).build_global();
                 LanguageDetectorBuilder::from_languages(&languages)
                     .with_minimum_relative_distance(MIN_RELATIVE_DISTANCE)
                     .with_preloaded_language_models()

@@ -13,6 +13,11 @@ pub struct AccountTopbar {
 }
 
 impl AccountTopbar {
+    /// Whether a login or sign-out operation is in flight.
+    pub fn is_busy(&self) -> bool {
+        self.operation.is_some()
+    }
+
     /// Poll even while the menu is closed, so reopening it always shows the latest result.
     pub fn poll(&mut self, rt: &Handle) {
         if let Some(result) = self.operation.as_mut().and_then(|task| task.update(rt)) {

@@ -452,6 +452,19 @@ impl Spotter {
         place
     }
 
+    /// The installed voice language the spotter would speak in when enabled, if any.
+    pub fn active_voice(&self, config: &Config, engineer: &Engineer) -> Option<ArrayStr<2>> {
+        let (enabled, spotter_lang) = {
+            let config = config.get();
+            (*config.spotter.enabled(), *config.spotter.language())
+        };
+        if !enabled {
+            return None;
+        }
+        let lang = spotter_lang.unwrap_or_else(|| engineer.language(config));
+        engineer.voice(config, lang)
+    }
+
     /// The calls' language: the configured one, or the pilot's; the engineer's fallback without
     /// a voice for it (English without any voice, when nothing can say them anyway).
     fn language(

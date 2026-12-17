@@ -125,6 +125,37 @@ impl UpdateTopbar {
         matches!(self.state, State::Ready(_))
     }
 
+    /// Whether an update check, download, unpack, install, or restart is currently in flight.
+    pub fn has_pending_work(&self) -> bool {
+        matches!(
+            self.state,
+            State::Checking { .. }
+                | State::Downloading(..)
+                | State::Cancelling(..)
+                | State::Unpacking(..)
+                | State::Installing(..)
+                | State::Restarting { .. }
+        )
+    }
+
+    /// Compact snapshot of UI-visible update state for on-demand redraw detection.
+    pub fn ui_state_key(&self) -> (u8, bool, bool, u16) {
+        let (tag, progress) = match &self.state {
+            State::Unsupported => (0, 0),
+            State::Checking { .. } => (1, 0),
+            State::CheckFailed(_) => (2, 0),
+            State::UpToDate => (3, 0),
+            State::Available(_) => (4, 0),
+            State::Downloading(_, d) => (5, (d.progress().clamp(0.0, 1.0) * 1000.0) as u16),
+            State::Cancelling(_, d) => (6, (d.progress().clamp(0.0, 1.0) * 1000.0) as u16),
+            State::Unpacking(..) => (7, 0),
+            State::Ready(_) => (8, 0),
+            State::Installing(..) => (9, 0),
+            State::Restarting { .. } => (10, 0),
+        };
+        (tag, self.popup, self.failure_popup, progress)
+    }
+
     /// The menu's label: with a sign when a new version is ready to install.
     pub fn label(&self) -> egui::Atoms<'static> {
         let mut atoms = t!("update").into_atoms();
