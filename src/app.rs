@@ -333,7 +333,7 @@ pub struct AppState {
     synth: Synthesizer,
     simulators: ActiveSimulator,
     /// The recording settings last passed to the simulators
-    applied_settings: Option<(NonZeroU32, f64, bool)>,
+    applied_settings: Option<(NonZeroU32, f64, bool, u64)>,
     /// Keeps the running simulator's track description next to its database
     tracks: TrackSync,
     // FIXME: Do we want this to be `MaybeDone`?
@@ -371,8 +371,9 @@ impl AppState {
             recordings.sync(sim_running, active_db.as_deref(), max_mib);
         }
         self.tracks.update(rt, self.simulators.current_mut());
+        let auto_session = *self.config.get().auto_session();
         self.engineer
-            .follow_recording(rt, self.simulators.current_mut());
+            .follow_recording(rt, self.simulators.current_mut(), auto_session);
 
         // Its answer waits while the pilot talks, and for the closing beep after: told first, so the
         // answer doesn't carry on in between. Both are told before what was heard: the pilot
@@ -441,12 +442,19 @@ impl AppState {
         let opponent_frequency = *self.config.get().opponent_frequency();
         let opponent_wheel_rate = self.config.get().opponent_wheel_hz();
         let pit_requests = *self.config.get().pit_requests();
+        let recordings_max_mib = *self.config.get().recordings_max_mib();
         let settings = SimulatorSettings {
             opponent_frequency,
             opponent_wheel_rate,
             pit_requests,
+            recordings_max_mib,
         };
-        let applied = (opponent_frequency, opponent_wheel_rate, pit_requests);
+        let applied = (
+            opponent_frequency,
+            opponent_wheel_rate,
+            pit_requests,
+            recordings_max_mib,
+        );
         let changed = self.applied_settings != Some(applied);
         for simulator in self.simulators.simulators() {
             // Reapply on process starts too: Steam's running flag can lag behind a restart.

@@ -553,7 +553,7 @@ dependencies = [
 [[package]]
 name = "bono-vfs"
 version = "0.1.0"
-source = "git+https://github.com/racebono/bono-vfs?rev=bdaddcf40039880d0a7212f3b6760c41b0feabab#bdaddcf40039880d0a7212f3b6760c41b0feabab"
+source = "git+https://github.com/racebono/bono-vfs?rev=b39aa4f60706e6a352ab773ddd4a4aa026b9ef45#b39aa4f60706e6a352ab773ddd4a4aa026b9ef45"
 dependencies = [
  "crc32fast",
  "libsqlite3-sys",

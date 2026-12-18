@@ -359,6 +359,119 @@ fn remove_active_json_if_owned(dir: &Path, owned_file: &Path) {
     }
 }
 
+/// Parses leading `YYYYMMDD-HHMMSSZ` from a recording filename into Unix seconds.
+pub fn recording_timestamp_unix(name: &str) -> Option<u64> {
+    let b = name.as_bytes();
+    if b.len() < 16 || b[8] != b'-' || b[15] != b'Z' {
+        return None;
+    }
+    let parse_u64 = |range: std::ops::Range<usize>| -> Option<u64> {
+        std::str::from_utf8(&b[range]).ok()?.parse().ok()
+    };
+    let year = parse_u64(0..4)? as i64;
+    let month = parse_u64(4..6)?;
+    let day = parse_u64(6..8)?;
+    let hour = parse_u64(9..11)?;
+    let min = parse_u64(11..13)?;
+    let sec = parse_u64(13..15)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-from/to-days algorithm (Gregorian calendar).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Deletes closed recordings in `dir` (excluding `current_path`) when total closed bytes exceed
+/// `max_bytes`: `.discard`-marked files are deleted first, then oldest recordings, always keeping
+/// at least the newest non-discarded closed recording. Acts as a safety cap when Bono is closed.
+fn prune_closed_recordings(dir: &Path, current_path: &Path, max_bytes: u64) {
+    struct ClosedFile {
+        sort_ts: u64,
+        name: String,
+        size: u64,
+        path: PathBuf,
+        discarded: bool,
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current_path {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !(name.ends_with(LIVE_SUFFIX) || name.ends_with(".db")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let sort_ts = recording_timestamp_unix(name).unwrap_or_else(|| {
+            meta.modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs())
+        });
+        let discarded = discard_marker_path(&path).exists();
+        files.push(ClosedFile {
+            sort_ts,
+            name: name.to_owned(),
+            size: meta.len(),
+            path,
+            discarded,
+        });
+    }
+
+    let mut total: u64 = files.iter().map(|f| f.size).sum();
+    if total <= max_bytes {
+        return;
+    }
+
+    // Delete `.discard`-marked closed files first (oldest first).
+    let (mut discarded, mut kept): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.discarded);
+    discarded.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
+    for file in discarded {
+        if total <= max_bytes {
+            return;
+        }
+        if remove_recording_files(&file.path).is_ok() {
+            let _ = fs::remove_file(discard_marker_path(&file.path));
+            total = total.saturating_sub(file.size);
+        }
+    }
+
+    // Then prune oldest non-discarded closed files, unconditionally preserving the newest one.
+    kept.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
+    kept.pop();
+    for file in kept {
+        if total <= max_bytes {
+            break;
+        }
+        if remove_recording_files(&file.path).is_ok() {
+            total = total.saturating_sub(file.size);
+        }
+    }
+}
+
 /// Opponents are recorded at every Nth update of each car (the player's car at every update), to keep
 /// the database small. The app writes the pilot's choice to settings.json.
 pub const DEFAULT_OPPONENT_FREQUENCY: u32 = 5;
@@ -368,6 +481,8 @@ pub const DEFAULT_OPPONENT_FREQUENCY: u32 = 5;
 pub const DEFAULT_OPPONENT_WHEEL_HZ: f64 = 0.25;
 pub const MIN_OPPONENT_WHEEL_HZ: f64 = 0.2;
 pub const MAX_OPPONENT_WHEEL_HZ: f64 = 0.5;
+/// Default disk cap (in MiB) kept for local telemetry recordings, mirrored via settings.json.
+pub const DEFAULT_RECORDINGS_MAX_MIB: u64 = 2048;
 
 /// Drops updates rather than growing without limit if the writer ever falls behind.
 const MAX_QUEUED_TELEMETRY: usize = 50_000;
@@ -484,10 +599,19 @@ impl Recorder {
                 ..Queue::default()
             }
         };
-        let setup = (!queue.clear).then(|| lock(&self.setup).clone()).flatten();
+        // `clear()` already wipes `self.setup`, so any setup present here belongs to the new
+        // weekend (or current session after a user Clear) and must survive a failed rotation.
+        let setup = lock(&self.setup).clone();
         let resume_file = (!queue.clear)
             .then(|| lock(&self.shared.active_path).clone())
             .flatten();
+        // If rotating away from the old file, clear its `active.json` ownership now so a
+        // subsequent fresh-open failure cannot leak a stale live-PID pointer on drop.
+        if queue.clear
+            && let Some(old) = lock(&self.shared.active_path).take()
+        {
+            remove_active_json_if_owned(&self.dir, &old);
+        }
         let mut restarted = Self::start(
             self.dir.clone(),
             resume_file,
@@ -547,8 +671,24 @@ impl Recorder {
         #[cfg(test)] fail_next_rotate: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
         let settings = Settings::read(&dir.join(SETTINGS));
+        let mut discard_resume: Option<PathBuf> = None;
+        let mut resume_file = resume_file;
         let mut queue = match queue {
-            Some(queue) => queue,
+            Some(mut queue) => {
+                if !queue.clear
+                    && let Some(clear) = settings.clear
+                    && clear != 0
+                    && clear != queue.clear_requests
+                {
+                    queue.clear_requests = clear;
+                    queue.clear = true;
+                    queue.epoch = next_epoch(queue.epoch);
+                    queue.boundaries.clear();
+                    queue.boundaries.push((queue.epoch, EpochReason::Cleared));
+                    discard_resume = resume_file.take();
+                }
+                queue
+            }
             None => {
                 let epoch = next_epoch(0);
                 Queue {
@@ -569,6 +709,7 @@ impl Recorder {
             flushed: Condvar::new(),
             opponent_frequency: AtomicU32::new(settings.opponent_frequency),
             opponent_wheel_rate: AtomicU64::new(settings.opponent_wheel_rate.to_bits()),
+            recordings_max_mib: AtomicU64::new(settings.recordings_max_mib),
             player_id: AtomicI64::new(-1),
             session_time: AtomicU64::new(session_time.to_bits()),
             session: Mutex::new((None, None)),
@@ -587,6 +728,7 @@ impl Recorder {
                 let mut writer = Writer {
                     dir: dir.clone(),
                     resume_file,
+                    discard_resume,
                     settings_path: dir.join(SETTINGS),
                     settings_modified: None,
                     // Before anything is written: a clear the app asked for while the writer was
@@ -631,18 +773,29 @@ impl Recorder {
 
     /// Signals the writer thread to stop without waiting.
     pub fn stop(&self) {
-        // Store `stop` before touching `queue` so a thread the OS already killed holding `queue`
-        // cannot hang exit; the bounded `try_lock` still prevents a lost condvar wakeup when the
-        // writer is alive.
-        self.shared.stop.store(true, Ordering::Release);
-        for _ in 0..20 {
+        // Short-circuit repeat calls so shutdown stays within its wall-clock budget, and store
+        // `stop` before touching `queue` so a thread the OS already killed holding `queue` cannot
+        // hang exit; the wall-clock-bounded `try_lock` still prevents a lost condvar wakeup.
+        if self.shared.stop.swap(true, Ordering::AcqRel) {
+            self.shared.wake.notify_one();
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(20);
+        for attempt in 0u32.. {
             if !matches!(
                 self.shared.queue.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if Instant::now() >= deadline {
+                break;
+            }
+            if attempt < 4 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         self.shared.wake.notify_one();
     }
@@ -1023,8 +1176,8 @@ impl Recorder {
 impl Drop for Recorder {
     /// Flushes at most one bounded batch (`<= MAX_BATCH_TELEMETRY`), then stops.
     fn drop(&mut self) {
-        self.stop();
         if let Some(thread) = self.thread.take() {
+            self.stop();
             // Joining a thread the system already ended (a game closing its plugins as it exits,
             // after every other thread is gone) can panic. It's caught here: a panic leaving this
             // drop could meet another one while unwinding, which aborts the game
@@ -1052,6 +1205,8 @@ struct Shared {
     opponent_frequency: AtomicU32,
     /// In Hz (an `f64`)
     opponent_wheel_rate: AtomicU64,
+    /// Configured disk cap (in MiB) from settings.json, enforced as an overflow safety cap
+    recordings_max_mib: AtomicU64,
     /// -1 before the first scoring update with the player's car
     player_id: AtomicI64,
     /// The session time of the last scoring update (an `f64`)
@@ -1070,6 +1225,14 @@ struct Shared {
     /// Write transactions committed, for tests of the batching
     #[cfg(test)]
     transactions: std::sync::atomic::AtomicUsize,
+}
+
+impl Shared {
+    fn max_bytes(&self) -> u64 {
+        self.recordings_max_mib
+            .load(Ordering::Relaxed)
+            .saturating_mul(1024 * 1024)
+    }
 }
 
 /// What's waiting to be written, each update with the epoch it was queued in.
@@ -1232,6 +1395,7 @@ struct Settings {
     opponent_wheel_rate: f64,
     /// The app adds one to this to have the recorded data cleared. `None` if the file can't be read
     clear: Option<i64>,
+    recordings_max_mib: u64,
 }
 
 impl Settings {
@@ -1253,6 +1417,10 @@ impl Settings {
                     hz.clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
                 }),
             clear: json.as_ref().map(|_| field("clear").unwrap_or(0)),
+            recordings_max_mib: json
+                .as_ref()
+                .and_then(|json| json.get("recordings_max_mib")?.as_u64())
+                .unwrap_or(DEFAULT_RECORDINGS_MAX_MIB),
         }
     }
 }
@@ -1262,6 +1430,8 @@ struct Writer {
     dir: PathBuf,
     /// Existing `.live.db` to reopen on `Recorder::restart()`, if one was already created
     resume_file: Option<PathBuf>,
+    /// Prior `.live.db` superseded by a pending user Clear seen during `restart()`
+    discard_resume: Option<PathBuf>,
     settings_path: PathBuf,
     settings_modified: Option<SystemTime>,
     next_settings_check: Instant,
@@ -1376,9 +1546,83 @@ impl Writer {
         let (mut current_path, mut conn, mut written) = match (pending_clear, self.resume_file.take())
         {
             (Some(cleared_epoch), _) => {
-                let (path, conn) =
-                    open_fresh_database(&self.dir, cleared_epoch, EpochReason::Cleared, shared)?;
-                (path, conn, Some(cleared_epoch))
+                if let Some(old) = self.discard_resume.take() {
+                    if old.is_file() {
+                        let _ = fs::write(discard_marker_path(&old), b"");
+                    }
+                    remove_active_json_if_owned(&self.dir, &old);
+                }
+                #[cfg(test)]
+                if self.fail_next_rotate.swap(false, Ordering::Relaxed) {
+                    let mut queue = lock(&shared.queue);
+                    queue.clear = true;
+                    queue
+                        .boundaries
+                        .insert(0, (cleared_epoch, EpochReason::Cleared));
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("injected rotation failure".into()),
+                    ));
+                }
+                match open_fresh_database(&self.dir, cleared_epoch, EpochReason::Cleared, shared) {
+                    Ok((path, conn)) => {
+                        prune_closed_recordings(&self.dir, &path, shared.max_bytes());
+                        (path, conn, Some(cleared_epoch))
+                    }
+                    Err(e) => {
+                        let mut queue = lock(&shared.queue);
+                        queue.clear = true;
+                        queue
+                            .boundaries
+                            .insert(0, (cleared_epoch, EpochReason::Cleared));
+                        return Err(e);
+                    }
+                }
+            }
+            (None, Some(path)) if pending_user_clear(&self.settings_path, shared) => {
+                if path.is_file() {
+                    let _ = fs::write(discard_marker_path(&path), b"");
+                }
+                *lock(&shared.active_path) = None;
+                remove_active_json_if_owned(&self.dir, &path);
+                let cleared_epoch = {
+                    let mut queue = lock(&shared.queue);
+                    queue.telemetry.clear();
+                    queue.scoring.clear();
+                    queue.boundaries.clear();
+                    queue.epoch = next_epoch(queue.epoch);
+                    let epoch = queue.epoch;
+                    if let Some((_, s, pushed, _)) = queue.setup.take() {
+                        queue.setup = Some((epoch, s, pushed, 0));
+                    }
+                    epoch
+                };
+                #[cfg(test)]
+                if self.fail_next_rotate.swap(false, Ordering::Relaxed) {
+                    let mut queue = lock(&shared.queue);
+                    queue.clear = true;
+                    queue
+                        .boundaries
+                        .insert(0, (cleared_epoch, EpochReason::Cleared));
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("injected rotation failure".into()),
+                    ));
+                }
+                match open_fresh_database(&self.dir, cleared_epoch, EpochReason::Cleared, shared) {
+                    Ok((new_path, conn)) => {
+                        prune_closed_recordings(&self.dir, &new_path, shared.max_bytes());
+                        (new_path, conn, Some(cleared_epoch))
+                    }
+                    Err(e) => {
+                        let mut queue = lock(&shared.queue);
+                        queue.clear = true;
+                        queue
+                            .boundaries
+                            .insert(0, (cleared_epoch, EpochReason::Cleared));
+                        return Err(e);
+                    }
+                }
             }
             (None, Some(path)) if path.is_file() => {
                 let conn = reopen_database(&self.dir, &path, shared)?;
@@ -1396,6 +1640,7 @@ impl Writer {
                 };
                 let (path, conn) =
                     open_fresh_database(&self.dir, init_epoch, init_reason, shared)?;
+                prune_closed_recordings(&self.dir, &path, shared.max_bytes());
                 (path, conn, Some(init_epoch))
             }
         };
@@ -1450,6 +1695,7 @@ impl Writer {
                 }) => {
                     // Close old container ONLY AFTER the new container and active.json are live.
                     drop(conn);
+                    prune_closed_recordings(&self.dir, &path, shared.max_bytes());
                     current_path = path;
                     conn = new_conn;
                     written = new_written;
@@ -1830,6 +2076,9 @@ impl Writer {
         shared
             .opponent_wheel_rate
             .store(settings.opponent_wheel_rate.to_bits(), Ordering::Relaxed);
+        shared
+            .recordings_max_mib
+            .store(settings.recordings_max_mib, Ordering::Relaxed);
         // Unreadable, it says nothing about clears: read again at the next look
         let Some(clear) = settings.clear else {
             return false;
@@ -3600,5 +3849,164 @@ mod tests {
             discard_marker_path(&path).exists(),
             "clear requested right before exit must still mark the recording for discard"
         );
+    }
+
+    #[test]
+    fn restart_after_failed_clear_preserves_new_weekend_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut recorder = Recorder::start_inner(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            0.0,
+            None,
+            fail.clone(),
+        )
+        .unwrap();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 10.0));
+        recorder.push_setup(wing("P3"));
+        recorder.flush();
+
+        // Fail the clear rotation, then push the new weekend's setup before restarting.
+        fail.store(true, Ordering::Relaxed);
+        recorder.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.failed() {
+            assert!(Instant::now() < deadline, "writer never failed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        recorder.push_setup(wing("P7"));
+        recorder.restart().unwrap();
+        recorder.push_scoring(session("Monza", "race", 20.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 20.0));
+        recorder.flush();
+        let recovered = recorder.active_path().expect("recovered active path");
+        drop(recorder);
+
+        let conn = open_read_only(&recovered).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM setup", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "new weekend's setup must survive failed clear + restart");
+    }
+
+    #[test]
+    fn restart_after_failed_clear_clears_stale_active_json_when_fresh_open_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut recorder = Recorder::start_inner(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            0.0,
+            None,
+            fail.clone(),
+        )
+        .unwrap();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 10.0));
+        recorder.flush();
+        let first = recorder.active_path().expect("first active path");
+        assert_eq!(active_database(dir.path()), Some(first));
+
+        fail.store(true, Ordering::Relaxed);
+        recorder.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.failed() {
+            assert!(Instant::now() < deadline, "writer never failed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Block `publish_active_json` so the restarted writer's fresh open fails too.
+        fs::create_dir(dir.path().join("active.json.tmp")).unwrap();
+        recorder.restart().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.failed() {
+            assert!(Instant::now() < deadline, "restarted writer never failed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(recorder);
+
+        assert_eq!(
+            active_database(dir.path()),
+            None,
+            "stale active.json pointing to the cleared pre-restart file must not remain after drop"
+        );
+    }
+
+    #[test]
+    fn restart_applies_pending_settings_clear_before_reopening_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fired = false;
+        let mut recorder = Recorder::start_inner(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            0.0,
+            Some(Box::new(move || {
+                if !fired {
+                    fired = true;
+                    panic!("injected writer failure without queue.clear");
+                }
+            })),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 10.0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.failed() {
+            assert!(Instant::now() < deadline, "writer never failed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let broken = recorder.active_path().expect("broken active path");
+        fs::write(&broken, b"CORRUPTED_CONTAINER_BYTES").unwrap();
+        fs::write(dir.path().join(SETTINGS), r#"{"clear": 1}"#).unwrap();
+
+        recorder.restart().unwrap();
+        recorder.push_scoring(session("Spa", "race", 25.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 25.0));
+        recorder.flush();
+        let recovered = recorder.active_path().expect("recovered active path");
+        assert_ne!(recovered, broken);
+        drop(recorder);
+
+        assert!(discard_marker_path(&broken).exists());
+        let conn = open_read_only(&recovered).unwrap();
+        assert_eq!(reasons(&conn), ["cleared"]);
+        assert_eq!(
+            telemetry_times(&conn)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>(),
+            [25.0]
+        );
+    }
+
+    #[test]
+    fn opening_fresh_recording_prunes_closed_files_over_settings_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SETTINGS), r#"{"recordings_max_mib": 1}"#).unwrap();
+
+        let discarded = dir.path().join("20261217-080000Z-00000001.live.db");
+        let old = dir.path().join("20261217-090000Z-00000002.live.db");
+        let newest = dir.path().join("20261217-100000Z-00000003.live.db");
+        fs::write(&discarded, vec![1u8; 600 * 1024]).unwrap();
+        fs::write(discard_marker_path(&discarded), b"").unwrap();
+        fs::write(&old, vec![2u8; 700 * 1024]).unwrap();
+        fs::write(&newest, vec![3u8; 700 * 1024]).unwrap();
+
+        let recorder = Recorder::new(dir.path()).unwrap();
+        recorder.flush();
+        let active = recorder.active_path().expect("active path");
+        drop(recorder);
+
+        assert!(!discarded.exists(), "discarded closed file should be pruned first");
+        assert!(!discard_marker_path(&discarded).exists());
+        assert!(!old.exists(), "oldest closed file over 1 MiB cap should be pruned");
+        assert!(newest.exists(), "newest closed recording must be preserved");
+        assert!(active.exists(), "active recording must be preserved");
     }
 }

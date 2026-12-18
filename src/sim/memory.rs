@@ -223,11 +223,13 @@ impl Recording {
     pub fn apply(&mut self, settings: &SimulatorSettings) {
         let frequency = settings.opponent_frequency.get();
         let wheel_rate = settings.opponent_wheel_rate;
+        let max_mib = settings.recordings_max_mib;
         self.update_settings(
             format!("passing the recording settings to {}'s recorder", self.name),
             move |json| {
                 json.insert("opponent_frequency".into(), frequency.into());
                 json.insert("opponent_wheel_rate".into(), wheel_rate.into());
+                json.insert("recordings_max_mib".into(), max_mib.into());
             },
         );
     }
@@ -458,6 +460,7 @@ mod tests {
             opponent_frequency: NonZeroU32::new(7).unwrap(),
             opponent_wheel_rate: 0.35,
             pit_requests: true,
+            recordings_max_mib: 2048,
         });
         sim.clear();
         // Changes run in order, so this one runs once the others are written

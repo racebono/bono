@@ -14,7 +14,10 @@ use std::{
     os::windows::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -39,6 +42,30 @@ use web::WebPoller;
 
 /// Total wall-clock budget `bono_lmu_close` spends waiting for all plugin threads on exit.
 const CLOSE_BUDGET: Duration = Duration::from_millis(500);
+
+/// Signals a worker thread to stop without blocking indefinitely if the OS terminated that thread
+/// while it held `state`. Short-circuits repeat calls so shutdown stays within `CLOSE_BUDGET`.
+pub(crate) fn signal_stop<T>(stop: &AtomicBool, state: &Mutex<T>, wake: &Condvar) {
+    if stop.swap(true, Ordering::AcqRel) {
+        wake.notify_all();
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(20);
+    for attempt in 0u32.. {
+        if !matches!(state.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if attempt < 4 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    wake.notify_all();
+}
 
 /// Completion signal for bounded plugin shutdown waits.
 #[derive(Default)]
@@ -338,13 +365,17 @@ pub unsafe extern "C" fn bono_lmu_clear(recorder: *const LmuRecorder) {
         ..
     } = unsafe { &*recorder };
     guard((), || {
-        numbers.clear();
         track_limits.clear();
         condition.clear();
         lap_validity.clear();
         rain.clear();
-        recorder.clear();
-        web.clear()
+        // Hold `web.state` while bumping generation, clearing `numbers`, and clearing `recorder`
+        // so neither an in-flight pre-clear fetch nor an immediate post-clear fetch can race with
+        // rotation or repopulate stale weekend data.
+        web.clear_with(|| {
+            numbers.clear();
+            recorder.clear();
+        });
     })
 }
 
@@ -426,14 +457,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(dir.path()).unwrap();
         let sink = recorder.sink();
+        let numbers = Arc::new(CarNumbers::default());
         let lmu = LmuRecorder {
             recorder,
-            numbers: Arc::new(CarNumbers::default()),
+            numbers: numbers.clone(),
             track_limits: TrackLimits::default(),
             condition: VehicleCondition::with(Duration::from_secs(10), || None, || None),
             lap_validity: LapValidity::default(),
             rain: RainReading::with(Duration::from_secs(10), || None),
-            web: web::WebPoller::with(Duration::from_secs(10), sink, |_| web::WebRead {
+            web: web::WebPoller::with(Duration::from_secs(10), numbers, sink, |_| web::WebRead {
+                cars: None,
                 forecast: None,
                 event: None,
             }),
@@ -454,17 +487,19 @@ mod tests {
         let sink = recorder.sink();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
+        let numbers = Arc::new(CarNumbers::default());
         let lmu = LmuRecorder {
             recorder,
-            numbers: Arc::new(CarNumbers::default()),
+            numbers: numbers.clone(),
             track_limits: TrackLimits::default(),
             condition: VehicleCondition::with(Duration::from_secs(10), || None, || None),
             lap_validity: LapValidity::default(),
             rain: RainReading::with(Duration::from_secs(10), || None),
-            web: web::WebPoller::with(Duration::from_secs(10), sink, move |_| {
+            web: web::WebPoller::with(Duration::from_secs(10), numbers, sink, move |_| {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(10));
                 web::WebRead {
+                    cars: None,
                     forecast: None,
                     event: None,
                 }

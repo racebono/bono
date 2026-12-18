@@ -2,7 +2,7 @@
 
 use bono_sim::recorder::{
     LIVE_SUFFIX, discard_marker_path, ensure_vfs, is_pid_alive, open_read_write, read_active,
-    remove_recording_files,
+    recording_timestamp_unix, remove_database, remove_recording_files,
 };
 use bono_vfs::{
     Error as VfsError,
@@ -69,6 +69,7 @@ struct RecordingsOptions {
     retry_max: Duration,
     idle_scan_interval: Duration,
     initial_delay: Duration,
+    cleanup_legacy_temp: bool,
 }
 
 impl RecordingsOptions {
@@ -82,6 +83,18 @@ impl RecordingsOptions {
             retry_max: Duration::from_secs(60),
             idle_scan_interval: Duration::from_secs(60),
             initial_delay: Duration::from_millis(500),
+            cleanup_legacy_temp: true,
+        }
+    }
+}
+
+/// Removes orphaned pre-upgrade legacy `telemetry.db*` files left in `%TEMP%\bono\{iracing,raceroom}`.
+fn cleanup_legacy_temp_recordings() {
+    let base = std::env::temp_dir().join("bono");
+    for sim in ["iracing", "raceroom"] {
+        let dir = base.join(sim);
+        if dir.is_dir() {
+            remove_database(&dir);
         }
     }
 }
@@ -220,6 +233,9 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
         log::error!("Recordings manager failed to register bono-vfs: {e}");
         return;
     }
+    if options.cleanup_legacy_temp {
+        cleanup_legacy_temp_recordings();
+    }
 
     let initial_cap = options.cap_override.unwrap_or(options.max_bytes);
     let mut state = WorkerState {
@@ -237,7 +253,7 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
     };
 
     loop {
-        if state.shared.app_quit.load(Ordering::SeqCst) {
+        if state.shared.app_quit.load(Ordering::SeqCst) || state.drain_commands(&rx) {
             break;
         }
         state.drain_live_logs();
@@ -259,8 +275,14 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
                 continue;
             }
             if state.pending.is_empty() && state.needs_prune {
-                state.prune_finalized();
+                state.prune_recordings(false);
                 state.needs_prune = false;
+            }
+        } else {
+            let now = Instant::now();
+            if now >= state.next_scan {
+                state.cleanup_while_running();
+                state.next_scan = Instant::now() + state.options.idle_scan_interval;
             }
         }
 
@@ -301,6 +323,9 @@ impl WorkerState {
                 let effective_cap = self.options.cap_override.unwrap_or(max_bytes);
                 if effective_cap < self.max_bytes {
                     self.needs_prune = true;
+                    if sim_running {
+                        self.next_scan = Instant::now();
+                    }
                 }
                 self.max_bytes = effective_cap;
 
@@ -311,6 +336,9 @@ impl WorkerState {
                 if !sim_running && (was_running || self.next_scan > Instant::now()) {
                     // First idle sync or transition from running -> idle triggers an immediate scan.
                     self.next_scan = Instant::now();
+                    if was_running {
+                        self.needs_prune = true;
+                    }
                 }
                 false
             }
@@ -353,6 +381,8 @@ impl WorkerState {
                         explicit: true,
                     },
                 );
+                self.needs_prune = true;
+                self.next_scan = Instant::now();
             }
         }
     }
@@ -367,7 +397,11 @@ impl WorkerState {
         let now = Instant::now();
         let idle = !self.sim_running && !self.shared.sim_running.load(Ordering::SeqCst);
         if !idle {
-            return Duration::from_secs(1);
+            return self
+                .next_scan
+                .saturating_duration_since(now)
+                .min(Duration::from_secs(1))
+                .max(Duration::from_millis(10));
         }
         let mut wait = self.next_scan.saturating_duration_since(now);
         for entry in self.pending.values() {
@@ -558,8 +592,21 @@ impl WorkerState {
         let outcome = match optimize_cancellable(path_str, &settings, &self.shared.cancel_finalize)
         {
             Ok(outcome) => Some(outcome),
-            Err(VfsError::Busy) | Err(VfsError::Sqlite(5 | 6)) => {
+            Err(VfsError::Busy) => {
                 log::debug!("Finalization busy for {}, retrying", path.display());
+                self.schedule_retry(&path);
+                return;
+            }
+            Err(VfsError::Sqlite(code))
+                if matches!(
+                    code & 0xff,
+                    rusqlite::ffi::SQLITE_BUSY | rusqlite::ffi::SQLITE_LOCKED
+                ) =>
+            {
+                log::debug!(
+                    "Finalization busy for {} (code {code}), retrying",
+                    path.display()
+                );
                 self.schedule_retry(&path);
                 return;
             }
@@ -585,9 +632,11 @@ impl WorkerState {
                 return;
             }
             Err(VfsError::Sqlite(code))
-                if code == rusqlite::ffi::SQLITE_CORRUPT
-                    || code == rusqlite::ffi::SQLITE_NOTADB
-                    || code == rusqlite::ffi::SQLITE_IOERR_CORRUPTFS =>
+                if code == rusqlite::ffi::SQLITE_IOERR_CORRUPTFS
+                    || matches!(
+                        code & 0xff,
+                        rusqlite::ffi::SQLITE_CORRUPT | rusqlite::ffi::SQLITE_NOTADB
+                    ) =>
             {
                 log::warn!(
                     "Skipping corrupt SQLite recording {} during finalization (code {code})",
@@ -676,12 +725,66 @@ impl WorkerState {
         }
     }
 
-    fn prune_finalized(&self) {
-        struct FinalizedFile {
+    /// Cheap non-CPU file maintenance while a simulator is running: deletes closed `.discard`
+    /// recordings immediately and enforces `max_bytes` across finalized `.db` and closed non-active
+    /// `.live.db` files so recordings cannot grow unbounded when Bono is always closed before a sim.
+    fn cleanup_while_running(&mut self) {
+        for sim in SIM_FOLDERS {
+            let sim_dir = self.root.join(sim);
+            let Ok(entries) = fs::read_dir(&sim_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(stem) = name.strip_suffix(".discard") {
+                    let target = sim_dir.join(stem);
+                    if !target.exists() {
+                        let _ = fs::remove_file(&path);
+                    }
+                    continue;
+                }
+                if !name.ends_with(LIVE_SUFFIX) {
+                    continue;
+                }
+                if !self.is_closed_live_candidate(&path) {
+                    continue;
+                }
+                let discard = discard_marker_path(&path);
+                if discard.exists() && remove_recording_files(&path).is_ok() {
+                    let _ = fs::remove_file(&discard);
+                    cleanup_stale_active_json(&path);
+                    self.pending.remove(&path);
+                    log::info!(
+                        "Deleted discarded recording while simulator running: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        self.prune_recordings(true);
+    }
+
+    fn is_closed_live_candidate(&self, path: &Path) -> bool {
+        if self.live.as_ref().is_some_and(|l| l.path == path) || self.skipped.contains(path) {
+            return false;
+        }
+        if file_active_owner(path) != ActiveOwner::None {
+            return false;
+        }
+        let explicit = self.pending.get(path).is_some_and(|e| e.explicit);
+        explicit || file_startup_grace_remaining(path, self.options.startup_grace).is_zero()
+    }
+
+    fn prune_recordings(&mut self, include_closed_live: bool) {
+        struct ManagedFile {
             sort_ts: u64,
             name: String,
             size: u64,
             path: PathBuf,
+            is_live: bool,
         }
 
         let mut files = Vec::new();
@@ -695,7 +798,15 @@ impl WorkerState {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !name.ends_with(".db") || name.ends_with(LIVE_SUFFIX) {
+                let is_live = name.ends_with(LIVE_SUFFIX);
+                if is_live {
+                    if !include_closed_live
+                        || !self.is_closed_live_candidate(&path)
+                        || discard_marker_path(&path).exists()
+                    {
+                        continue;
+                    }
+                } else if !name.ends_with(".db") {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else {
@@ -704,24 +815,25 @@ impl WorkerState {
                 if !meta.is_file() {
                     continue;
                 }
-                let sort_ts = parse_filename_timestamp_unix(name).unwrap_or_else(|| {
+                let sort_ts = recording_timestamp_unix(name).unwrap_or_else(|| {
                     meta.modified()
                         .ok()
                         .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_secs())
                 });
-                files.push(FinalizedFile {
+                files.push(ManagedFile {
                     sort_ts,
                     name: name.to_owned(),
                     size: meta.len(),
                     path,
+                    is_live,
                 });
             }
         }
 
-        // Oldest first. Compute total across all finished recordings, then remove the newest from
-        // deletion candidates unconditionally so a failed delete of an older locked file can never
-        // advance the loop onto the newest recording.
+        // Oldest first. Compute total across all finished/closed recordings, then remove the
+        // newest from deletion candidates unconditionally so a failed delete of an older locked
+        // file can never advance the loop onto the newest recording.
         files.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
 
         let mut total: u64 = files.iter().map(|f| f.size).sum();
@@ -734,6 +846,11 @@ impl WorkerState {
             }
             match remove_recording_files(&file.path) {
                 Ok(()) => {
+                    if file.is_live {
+                        let _ = fs::remove_file(discard_marker_path(&file.path));
+                        cleanup_stale_active_json(&file.path);
+                        self.pending.remove(&file.path);
+                    }
                     total = total.saturating_sub(file.size);
                     log::info!(
                         "Pruned old recording {} ({} bytes; retention cap {} bytes)",
@@ -937,39 +1054,6 @@ fn is_retryable_io(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(32 | 33))
 }
 
-/// Parses leading `YYYYMMDD-HHMMSSZ` from a recording filename into Unix seconds.
-fn parse_filename_timestamp_unix(name: &str) -> Option<u64> {
-    let b = name.as_bytes();
-    if b.len() < 16 || b[8] != b'-' || b[15] != b'Z' {
-        return None;
-    }
-    let parse_u64 = |range: std::ops::Range<usize>| -> Option<u64> {
-        std::str::from_utf8(&b[range]).ok()?.parse().ok()
-    };
-    let year = parse_u64(0..4)? as i64;
-    let month = parse_u64(4..6)?;
-    let day = parse_u64(6..8)?;
-    let hour = parse_u64(9..11)?;
-    let min = parse_u64(11..13)?;
-    let sec = parse_u64(13..15)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59
-    {
-        return None;
-    }
-    // Howard Hinnant's civil-from/to-days algorithm (Gregorian calendar).
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
-    if days < 0 {
-        return None;
-    }
-    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,6 +1074,7 @@ mod tests {
             retry_max: Duration::from_secs(2),
             idle_scan_interval: Duration::from_millis(50),
             initial_delay: Duration::from_millis(50),
+            cleanup_legacy_temp: false,
         }
     }
 
@@ -1674,5 +1759,43 @@ mod tests {
             "newest finalized recording must NEVER be deleted when an older file fails to delete"
         );
         drop(locked);
+    }
+
+    #[test]
+    fn running_sim_deletes_closed_discard_and_enforces_cap_on_closed_live_files() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        fs::create_dir_all(&lmu_dir).unwrap();
+
+        let discarded = lmu_dir.join("20261217-070000Z-aaaa0001.live.db");
+        let old_closed = lmu_dir.join("20261217-080000Z-aaaa0002.live.db");
+        let newest_closed = lmu_dir.join("20261217-090000Z-aaaa0003.live.db");
+        let active = lmu_dir.join("20261217-100000Z-aaaa0004.live.db");
+
+        create_live_bvfs_db(&discarded, 10);
+        fs::write(discard_marker_path(&discarded), b"").unwrap();
+        create_live_bvfs_db(&old_closed, 10);
+        create_live_bvfs_db(&newest_closed, 10);
+        create_live_bvfs_db(&active, 10);
+
+        let mut mgr = RecordingsManager::start_with_options(
+            root.path().to_path_buf(),
+            test_options(Some(100)),
+        );
+        mgr.sync(true, Some(&active), 2048);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !discarded.exists()
+                    && !discard_marker_path(&discarded).exists()
+                    && !old_closed.exists()
+            }),
+            "closed .discard and over-cap closed .live.db files should be cleaned while sim runs"
+        );
+        assert!(
+            newest_closed.exists(),
+            "newest closed recording must be kept while sim runs (deferred finalization, never pruned)"
+        );
+        assert!(active.exists(), "active recording must never be deleted");
     }
 }

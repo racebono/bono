@@ -108,17 +108,7 @@ impl RainReading {
 
     /// Asks the thread to stop after any request in flight, without waiting for it.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Release);
-        for _ in 0..20 {
-            if !matches!(
-                self.shared.state.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        self.shared.wake.notify_all();
+        crate::signal_stop(&self.shared.stop, &self.shared.state, &self.shared.wake);
     }
 
     /// Waits until the polling thread finishes or `deadline` passes. Joins and returns `true` if
@@ -134,8 +124,8 @@ impl Drop for RainReading {
     /// runs on the game's thread when the game closes: a request in flight holds it for up to the
     /// request's timeouts, about 3 s, and only if the web API stops answering just then.
     fn drop(&mut self) {
-        self.stop();
         if let Some(thread) = self.thread.take() {
+            self.stop();
             // Caught, as in `Recorder`'s drop: joining a thread the system already ended can panic
             let _ = catch_unwind(AssertUnwindSafe(|| thread.join()));
         }

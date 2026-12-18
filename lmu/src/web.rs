@@ -1,7 +1,11 @@
 //! Periodic LMU local web API polling (car numbers, weather forecast, event sessions & rules) on
 //! its own background thread so localhost HTTP stalls never block SQLite writes or plugin shutdown.
 
-use crate::{ThreadExit, car_numbers::CarNumbers, event, forecast};
+use crate::{
+    ThreadExit,
+    car_numbers::{CarNumbers, CarSnapshot},
+    event, forecast, signal_stop,
+};
 use bono_sim::{
     recorder::RecorderSink,
     sql::Event,
@@ -20,6 +24,7 @@ use std::{
 const POLL: Duration = Duration::from_secs(30);
 
 pub struct WebRead {
+    pub cars: Option<CarSnapshot>,
     pub forecast: Option<Vec<bono_forecast_point>>,
     pub event: Option<Event>,
 }
@@ -32,7 +37,11 @@ pub fn read_web(
 ) -> WebRead {
     let forecast = forecast();
     let event = if forecast.is_some() { event() } else { None };
-    WebRead { forecast, event }
+    WebRead {
+        cars: None,
+        forecast,
+        event,
+    }
 }
 
 struct Shared {
@@ -58,21 +67,20 @@ pub struct WebPoller {
 
 impl WebPoller {
     pub fn start(numbers: Arc<CarNumbers>, sink: RecorderSink) -> Self {
-        Self::with(
-            POLL,
-            sink,
-            move |session_time| {
-                numbers.refresh();
-                read_web(
-                    || forecast::fetch(session_time),
-                    || event::fetch(session_time),
-                )
-            },
-        )
+        Self::with(POLL, numbers, sink, move |session_time| {
+            let cars = CarNumbers::fetch();
+            let mut read = read_web(
+                || forecast::fetch(session_time),
+                || event::fetch(session_time),
+            );
+            read.cars = cars;
+            read
+        })
     }
 
     pub(crate) fn with(
         poll: Duration,
+        numbers: Arc<CarNumbers>,
         sink: RecorderSink,
         mut fetch: impl FnMut(f64) -> WebRead + Send + 'static,
     ) -> Self {
@@ -91,7 +99,7 @@ impl WebPoller {
                 .name("bono-lmu-web".into())
                 .spawn(move || {
                     let _signal = shared.exit.guard();
-                    shared.run(poll, &sink, &mut fetch);
+                    shared.run(poll, &numbers, &sink, &mut fetch);
                 })
                 .ok()
         };
@@ -101,29 +109,20 @@ impl WebPoller {
         Self { shared, thread }
     }
 
-    /// Triggers an immediate poll (e.g., after a new weekend clears earlier data).
-    pub fn clear(&self) {
+    /// Invalidates any in-flight poll, runs `before_wake` while holding the poller state lock, and
+    /// triggers an immediate fresh poll. Holding `state` across `before_wake` closes both the
+    /// pre-clear stale-write window and the post-clear wipe window.
+    pub fn clear_with(&self, before_wake: impl FnOnce()) {
         let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.refresh_now = true;
         state.generation = state.generation.wrapping_add(1);
+        before_wake();
+        state.refresh_now = true;
         self.shared.wake.notify_all();
     }
 
     /// Signals the polling thread to stop without waiting.
     pub fn stop(&self) {
-        // Store `stop` before touching `state` so a thread the OS already killed holding `state`
-        // cannot hang exit; the bounded `try_lock` still prevents a lost condvar wakeup.
-        self.shared.stop.store(true, Ordering::Release);
-        for _ in 0..20 {
-            if !matches!(
-                self.shared.state.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        self.shared.wake.notify_all();
+        signal_stop(&self.shared.stop, &self.shared.state, &self.shared.wake);
     }
 
     /// Waits until the polling thread finishes or `deadline` passes. Joins and returns `true` if
@@ -136,8 +135,8 @@ impl WebPoller {
 
 impl Drop for WebPoller {
     fn drop(&mut self) {
-        self.stop();
         if let Some(thread) = self.thread.take() {
+            self.stop();
             let _ = catch_unwind(AssertUnwindSafe(|| thread.join()));
         }
     }
@@ -147,6 +146,7 @@ impl Shared {
     fn run(
         &self,
         poll: Duration,
+        numbers: &CarNumbers,
         sink: &RecorderSink,
         fetch: &mut impl FnMut(f64) -> WebRead,
     ) {
@@ -156,12 +156,12 @@ impl Shared {
                 state = self
                     .wake
                     .wait_timeout_while(state, poll, |s| {
-                        !self.stop.load(Ordering::Relaxed) && !s.refresh_now
+                        !self.stop.load(Ordering::Acquire) && !s.refresh_now
                     })
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::Acquire) {
                 return;
             }
             state.refresh_now = false;
@@ -172,6 +172,9 @@ impl Shared {
             let read = fetch(session_time);
             state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !self.stop.load(Ordering::Acquire) && state.generation == generation {
+                if let Some(cars) = read.cars {
+                    numbers.apply(cars);
+                }
                 if let Some(points) = read.forecast {
                     sink.push_forecast(points);
                 }
@@ -196,32 +199,39 @@ mod tests {
     fn web_poller_pushes_forecast_and_event_and_wakes_on_clear() {
         let dir = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(dir.path()).unwrap();
+        let numbers = Arc::new(CarNumbers::default());
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
-        let poller = WebPoller::with(Duration::from_secs(30), recorder.sink(), move |t| {
-            calls_clone.fetch_add(1, Ordering::Relaxed);
-            let mut point = bono_forecast_point::default();
-            point.session_time = Some(t).into();
-            point.sky_text = Some("Clear".to_owned()).into();
-            let mut race = bono_event_session::default();
-            race.event_order = Some(0).into();
-            race.session_type = Some("race".to_owned()).into();
-            race.session_number = Some(1).into();
-            WebRead {
-                forecast: Some(vec![point]),
-                event: Some(Event {
-                    sessions: vec![race],
-                    rules: Vec::new(),
-                }),
-            }
-        });
+        let poller = WebPoller::with(
+            Duration::from_secs(30),
+            numbers.clone(),
+            recorder.sink(),
+            move |t| {
+                calls_clone.fetch_add(1, Ordering::Relaxed);
+                let mut point = bono_forecast_point::default();
+                point.session_time = Some(t).into();
+                point.sky_text = Some("Clear".to_owned()).into();
+                let mut race = bono_event_session::default();
+                race.event_order = Some(0).into();
+                race.session_type = Some("race".to_owned()).into();
+                race.session_number = Some(1).into();
+                WebRead {
+                    cars: None,
+                    forecast: Some(vec![point]),
+                    event: Some(Event {
+                        sessions: vec![race],
+                        rules: Vec::new(),
+                    }),
+                }
+            },
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while calls.load(Ordering::Relaxed) < 1 {
             assert!(Instant::now() < deadline, "initial web poll never ran");
             std::thread::sleep(Duration::from_millis(10));
         }
-        poller.clear();
+        poller.clear_with(|| {});
         while calls.load(Ordering::Relaxed) < 2 {
             assert!(Instant::now() < deadline, "clear did not trigger immediate poll");
             std::thread::sleep(Duration::from_millis(10));
@@ -250,34 +260,50 @@ mod tests {
     }
 
     #[test]
-    fn web_poller_drops_in_flight_fetch_when_cleared_mid_request() {
+    fn web_poller_drops_in_flight_fetch_and_car_numbers_when_cleared_mid_request() {
         let dir = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(dir.path()).unwrap();
+        let numbers = Arc::new(CarNumbers::default());
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
 
-        let poller = WebPoller::with(Duration::from_secs(30), recorder.sink(), move |t| {
-            let call = calls_clone.fetch_add(1, Ordering::Relaxed);
-            if call == 0 {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-            }
-            let mut point = bono_forecast_point::default();
-            point.session_time = Some(t).into();
-            point.sky_text = Some(if call == 0 { "Stale" } else { "Fresh" }.to_owned()).into();
-            WebRead {
-                forecast: Some(vec![point]),
-                event: None,
-            }
-        });
+        let poller = WebPoller::with(
+            Duration::from_secs(30),
+            numbers.clone(),
+            recorder.sink(),
+            move |t| {
+                let call = calls_clone.fetch_add(1, Ordering::Relaxed);
+                if call == 0 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                let mut point = bono_forecast_point::default();
+                point.session_time = Some(t).into();
+                point.sky_text = Some(if call == 0 { "Stale" } else { "Fresh" }.to_owned()).into();
+                let cars = if call == 0 {
+                    CarSnapshot::from_body(
+                        r#"[{"slotID": 1, "carNumber": "99", "vehicleName": "Ferrari 499P"}]"#,
+                    )
+                } else {
+                    None
+                };
+                WebRead {
+                    cars,
+                    forecast: Some(vec![point]),
+                    event: None,
+                }
+            },
+        );
 
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first fetch never started");
-        recorder.clear();
-        poller.clear();
+        poller.clear_with(|| {
+            numbers.clear();
+            recorder.clear();
+        });
         let _ = release_tx.send(());
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -289,6 +315,13 @@ mod tests {
         recorder.flush();
         let path = recorder.active_path().unwrap();
         drop(recorder);
+
+        // Stale car number from the cleared in-flight fetch must not repopulate CarNumbers.
+        let mut standing = bono_sim::sys::bono_standing::default();
+        standing.vehicle_id = Some(1).into();
+        standing.vehicle = Some("Ferrari 499P".to_owned()).into();
+        numbers.fill(std::slice::from_mut(&mut standing));
+        assert_eq!(standing.car_number.as_deref(), None);
 
         let conn = open_read_only(&path).unwrap();
         let skies: Vec<String> = conn

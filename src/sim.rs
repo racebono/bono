@@ -446,6 +446,8 @@ pub struct SimulatorSettings {
     pub opponent_wheel_rate: f64,
     /// Whether the engineer may request pit stops (in LMU, by pressing the pilot's Pit Request key)
     pub pit_requests: bool,
+    /// Maximum disk space (in MiB) kept for local recordings, mirrored into settings.json
+    pub recordings_max_mib: u64,
 }
 
 /// The key the engineer presses to request a stop, in games it presses one in.
