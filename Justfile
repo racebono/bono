@@ -14,7 +14,7 @@ lmu *args:
 # On Windows, tests build in a reusable slot (scripts/slot.ps1): a new worktree only rebuilds
 # the workspace crates, not every dependency.
 
-# Test the app without Vulkan, e.g. `just test synthesizer`
+# Test the app, e.g. `just test synthesizer`
 [windows]
 test *args:
     pwsh -NoProfile -File scripts/slot.ps1 just _test {{args}}
@@ -26,9 +26,9 @@ test *args:
 # The synthesizer tests talk to the phonemizer, so it's built into the same target directory first
 _test *args:
     cargo build -p bono-phonemizer
-    cargo test -p bono --no-default-features {{args}}
+    cargo test -p bono {{args}}
 
-# Run any command in a reusable build slot, e.g. `just slot cargo check -p bono --no-default-features`
+# Run any command in a reusable build slot, e.g. `just slot cargo check -p bono`
 [windows]
 slot +command:
     pwsh -NoProfile -File scripts/slot.ps1 {{command}}

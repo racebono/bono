@@ -220,9 +220,15 @@ pub async fn check(client: &reqwest::Client) -> anyhow::Result<Option<Release>> 
     pick_nightly(&releases, commit)
 }
 
-/// What versions up to 0.2.0 ran speech to text with. Updates leave files that the new version doesn't
-/// have, so they're removed here. It can go once nobody updates from a version with them.
-const CUDA_RUNTIMES: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+/// Native GPU runtimes shipped by older Bono versions (CUDA, DirectML, Vulkan). Updates leave
+/// files that the new version doesn't have, so they're removed here.
+const LEGACY_RUNTIMES: [&str; 5] = [
+    "cudart64_13.dll",
+    "cublas64_13.dll",
+    "cublasLt64_13.dll",
+    "DirectML.dll",
+    "vulkan-1.dll",
+];
 /// Held by the app updating an installation, so another one running from it leaves its
 /// downloads alone.
 const LOCK: &str = "lock";
@@ -339,7 +345,7 @@ impl Staging {
     /// Removes what older versions left in the installation, and every download but `latest`'s unpacked
     /// one, returning whether that one's there. Blocks.
     pub fn tidy(&self, latest: Option<&Release>) -> bool {
-        for name in CUDA_RUNTIMES {
+        for name in LEGACY_RUNTIMES {
             let path = self.install.join(name);
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -715,16 +721,16 @@ mod tests {
     }
 
     #[test]
-    fn tidying_removes_the_cuda_runtimes_of_older_versions() {
+    fn tidying_removes_the_legacy_runtimes_of_older_versions() {
         let dir = tempfile::tempdir().unwrap();
         let staging = Staging::at(dir.path());
         staging.claim().unwrap();
-        let others = ["DirectML.dll", "cublas64_12.dll"];
-        for name in CUDA_RUNTIMES.iter().chain(&others) {
+        let others = ["onnxruntime.dll", "cublas64_12.dll"];
+        for name in LEGACY_RUNTIMES.iter().chain(&others) {
             std::fs::write(dir.path().join(name), name).unwrap();
         }
         staging.tidy(None);
-        for name in CUDA_RUNTIMES {
+        for name in LEGACY_RUNTIMES {
             assert!(!dir.path().join(name).exists(), "{name}");
         }
         for name in others {
