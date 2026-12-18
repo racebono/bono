@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 
 /// The color of the sign on the menu once a new version is ready to install
-const READY_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
+pub(in crate::app) const READY_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
 
 /// What a check found: how the last installation failed, if it did, and the newest version on
 /// this build's channel, if it's newer, with whether it's downloaded.

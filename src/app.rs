@@ -40,6 +40,7 @@ use tokio::runtime::Handle;
 mod chat;
 mod onboarding;
 mod recordings;
+mod settings;
 mod topbar;
 
 /// Minimum interval between presented UI frames (~60 Hz). Prevents uncapped spin loops when

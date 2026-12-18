@@ -212,7 +212,7 @@ pub fn button_name(button: Option<ConfigButton>) -> String {
 }
 
 /// Whether `locale` is the one picked, `current`: `en-US` is English's when there's only `en`.
-fn picked(current: &str, locale: &str) -> bool {
+pub(in crate::app) fn picked(current: &str, locale: &str) -> bool {
     current == locale
         || (!locales!().contains(&current) && current.split('-').next() == Some(locale))
 }
@@ -245,6 +245,11 @@ impl ChangeButton {
     /// Stops waiting for a press.
     pub fn cancel(&mut self) {
         self.waiting = None;
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn set_waiting_for_test(&mut self) {
+        self.waiting = Some(LocalTask::spawn_local(std::future::pending()));
     }
 
     /// `pending` until clicked, then `working` until a button is pressed (clicking it again
