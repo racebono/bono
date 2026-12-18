@@ -2,7 +2,7 @@
 
 use crate::{
     account::{Account, Status},
-    app::topbar::{pick, setup_label, size_text},
+    app::topbar::{combo, pick, setup_label, size_text},
     config::{
         ClaudeConfig, Config, ModelConfig, ModelProvider, OllamaConfig, OpenAiConfig, Setting,
     },
@@ -130,6 +130,21 @@ impl ProviderTopbar {
     }
 
     pub fn update(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut Config) {
+        self.update_inner(rt, ui, config, false);
+    }
+
+    /// Renders the `Settings → Provider` tab using `egui::ComboBox` pickers.
+    pub fn update_modal(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut Config) {
+        self.update_inner(rt, ui, config, true);
+    }
+
+    fn update_inner(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        modal: bool,
+    ) {
         let model = config.get().model.clone();
         let provider = *model.provider();
         self.refetch(&model);
@@ -137,7 +152,7 @@ impl ProviderTopbar {
 
         config.maybe_update(|raw| {
             let mut changed = raw.model.edit_provider(provider, |provider| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(t!("provider.label"));
                     let mut cloud_option = ui
                         .selectable_value(
@@ -180,9 +195,9 @@ impl ProviderTopbar {
                     self.bono_cloud(rt, ui, cloud);
                     false
                 }
-                ModelProvider::Claude => self.claude(rt, ui, &mut raw.model.claude),
-                ModelProvider::Ollama => self.ollama(rt, ui, &mut raw.model.ollama),
-                ModelProvider::OpenAi => self.openai(rt, ui, &mut raw.model.openai),
+                ModelProvider::Claude => self.claude(rt, ui, &mut raw.model.claude, modal),
+                ModelProvider::Ollama => self.ollama(rt, ui, &mut raw.model.ollama, modal),
+                ModelProvider::OpenAi => self.openai(rt, ui, &mut raw.model.openai, modal),
             };
             changed
         });
@@ -324,7 +339,13 @@ impl ProviderTopbar {
         }
     }
 
-    fn claude(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut ClaudeConfig) -> bool {
+    fn claude(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        config: &mut ClaudeConfig,
+        modal: bool,
+    ) -> bool {
         let mut changed = self.api_key(ui, config);
         if let Some(workspace_id) = text_field(
             &mut self.workspace_id,
@@ -338,28 +359,64 @@ impl ProviderTopbar {
             config.workspace_id.set(workspace_id);
             changed = true;
         }
-        changed |= self.model(rt, ui, config.model().clone(), &mut config.model);
-        changed |= pick(
-            ui,
-            t!("provider.cache_ttl"),
-            *config.cache_ttl(),
-            &mut config.cache_ttl,
-            [
-                crate::config::ClaudeCacheTtl::FiveMinutes,
-                crate::config::ClaudeCacheTtl::OneHour,
-            ]
-            .map(|ttl| (ttl, ttl.as_str().to_owned())),
-            |ttl| ttl.as_str().to_owned(),
-        )
+        changed |= if modal {
+            self.model_combo(
+                rt,
+                ui,
+                "claude_model",
+                config.model().clone(),
+                &mut config.model,
+            )
+        } else {
+            self.model(rt, ui, config.model().clone(), &mut config.model)
+        };
+        let ttl_options = [
+            crate::config::ClaudeCacheTtl::FiveMinutes,
+            crate::config::ClaudeCacheTtl::OneHour,
+        ]
+        .map(|ttl| (ttl, ttl.as_str().to_owned()));
+        changed |= if modal {
+            combo(
+                ui,
+                "claude_cache_ttl",
+                t!("provider.cache_ttl"),
+                *config.cache_ttl(),
+                &mut config.cache_ttl,
+                ttl_options,
+                |ttl| ttl.as_str().to_owned(),
+            )
+        } else {
+            pick(
+                ui,
+                t!("provider.cache_ttl"),
+                *config.cache_ttl(),
+                &mut config.cache_ttl,
+                ttl_options,
+                |ttl| ttl.as_str().to_owned(),
+            )
+        }
         .changed();
-        changed |= pick(
-            ui,
-            t!("provider.effort"),
-            config.effort().clone(),
-            &mut config.effort,
-            CLAUDE_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort))),
-            |effort| effort_name(effort),
-        )
+        let effort_options = CLAUDE_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort)));
+        changed |= if modal {
+            combo(
+                ui,
+                "claude_effort",
+                t!("provider.effort"),
+                config.effort().clone(),
+                &mut config.effort,
+                effort_options,
+                |effort| effort_name(effort),
+            )
+        } else {
+            pick(
+                ui,
+                t!("provider.effort"),
+                config.effort().clone(),
+                &mut config.effort,
+                effort_options,
+                |effort| effort_name(effort),
+            )
+        }
         .on_hover_text(t!("provider.claude_effort_hover"))
         .changed();
         changed |= tokens(
@@ -374,10 +431,26 @@ impl ProviderTopbar {
         changed
     }
 
-    fn openai(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut OpenAiConfig) -> bool {
+    fn openai(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        config: &mut OpenAiConfig,
+        modal: bool,
+    ) -> bool {
         let mut changed = self.base_url(ui, config);
         changed |= self.openai_api_key(ui, config);
-        changed |= self.model(rt, ui, config.model().clone(), &mut config.model);
+        changed |= if modal {
+            self.model_combo(
+                rt,
+                ui,
+                "openai_model",
+                config.model().clone(),
+                &mut config.model,
+            )
+        } else {
+            self.model(rt, ui, config.model().clone(), &mut config.model)
+        };
         // The model's own levels, when the server lists them: any, otherwise. One picked before
         // that the model doesn't list stays picked (the list may be wrong), but is pointed out
         let listed = self.listed_efforts(rt, config.model());
@@ -387,20 +460,34 @@ impl ProviderTopbar {
                 .collect(),
             None => OPENAI_EFFORTS.map(str::to_owned).to_vec(),
         };
-        changed |= pick(
-            ui,
-            t!("provider.effort"),
-            config.effort().clone(),
-            &mut config.effort,
-            efforts.into_iter().map(|effort| {
-                let name = effort_name(&effort);
-                (effort, name)
-            }),
-            |effort| match listed {
-                Some(_) => t!("provider.effort_unlisted", effort = effort_name(effort)),
-                None => effort_name(effort),
-            },
-        )
+        let options = efforts.into_iter().map(|effort| {
+            let name = effort_name(&effort);
+            (effort, name)
+        });
+        let other = |effort: &String| match listed {
+            Some(_) => t!("provider.effort_unlisted", effort = effort_name(effort)),
+            None => effort_name(effort),
+        };
+        changed |= if modal {
+            combo(
+                ui,
+                "openai_effort",
+                t!("provider.effort"),
+                config.effort().clone(),
+                &mut config.effort,
+                options,
+                other,
+            )
+        } else {
+            pick(
+                ui,
+                t!("provider.effort"),
+                config.effort().clone(),
+                &mut config.effort,
+                options,
+                other,
+            )
+        }
         .on_hover_text(t!("provider.openai_effort_hover"))
         .changed();
         changed |= tokens(
@@ -415,17 +502,46 @@ impl ProviderTopbar {
         changed
     }
 
-    fn ollama(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut OllamaConfig) -> bool {
+    fn ollama(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        config: &mut OllamaConfig,
+        modal: bool,
+    ) -> bool {
         let mut changed = self.host(ui, config);
-        changed |= self.model(rt, ui, config.model().clone(), &mut config.model);
-        changed |= pick(
-            ui,
-            t!("provider.effort"),
-            config.effort().clone(),
-            &mut config.effort,
-            OLLAMA_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort))),
-            |effort| effort_name(effort),
-        )
+        changed |= if modal {
+            self.model_combo(
+                rt,
+                ui,
+                "ollama_model",
+                config.model().clone(),
+                &mut config.model,
+            )
+        } else {
+            self.model(rt, ui, config.model().clone(), &mut config.model)
+        };
+        let effort_options = OLLAMA_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort)));
+        changed |= if modal {
+            combo(
+                ui,
+                "ollama_effort",
+                t!("provider.effort"),
+                config.effort().clone(),
+                &mut config.effort,
+                effort_options,
+                |effort| effort_name(effort),
+            )
+        } else {
+            pick(
+                ui,
+                t!("provider.effort"),
+                config.effort().clone(),
+                &mut config.effort,
+                effort_options,
+                |effort| effort_name(effort),
+            )
+        }
         .on_hover_text(t!("provider.ollama_effort_hover"))
         .changed();
         changed |= tokens(
@@ -446,18 +562,31 @@ impl ProviderTopbar {
         )
         .on_hover_text(t!("provider.max_tokens_hover"))
         .changed();
-        changed |= pick(
-            ui,
-            t!("provider.keep_loaded"),
-            *config.keep_alive(),
-            &mut config.keep_alive,
-            keep_alive_options(),
-            |keep_alive| match keep_alive {
-                Some(seconds) if *seconds < 0.0 => t!("provider.keep_forever").into(),
-                Some(seconds) => t!("provider.keep_seconds", seconds = seconds),
-                None => t!("provider.keep_default").into(),
-            },
-        )
+        let other = |keep_alive: &Option<f64>| match keep_alive {
+            Some(seconds) if *seconds < 0.0 => t!("provider.keep_forever").into(),
+            Some(seconds) => t!("provider.keep_seconds", seconds = seconds),
+            None => t!("provider.keep_default").into(),
+        };
+        changed |= if modal {
+            combo(
+                ui,
+                "ollama_keep_loaded",
+                t!("provider.keep_loaded"),
+                *config.keep_alive(),
+                &mut config.keep_alive,
+                keep_alive_options(),
+                other,
+            )
+        } else {
+            pick(
+                ui,
+                t!("provider.keep_loaded"),
+                *config.keep_alive(),
+                &mut config.keep_alive,
+                keep_alive_options(),
+                other,
+            )
+        }
         .on_hover_text(t!("provider.keep_loaded_hover"))
         .changed();
         changed
@@ -529,6 +658,69 @@ impl ProviderTopbar {
         };
         config.base_url.set(base_url);
         true
+    }
+
+    /// The model, picked via `egui::ComboBox` with a sibling Refresh button (for Settings modal).
+    fn model_combo(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        id: &str,
+        current: String,
+        setting: &mut Setting<String>,
+    ) -> bool {
+        let mut refresh = false;
+        let changed = setting.edit(current, |model| {
+            let before = model.clone();
+            ui.horizontal(|ui| {
+                ui.label(format!("{}:", t!("provider.model_label")));
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text(model.as_str())
+                    .show_ui(ui, |ui| {
+                        match self
+                            .models
+                            .as_mut()
+                            .and_then(|models| models.list.update(rt))
+                        {
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(t!("provider.looking_for_models"));
+                                });
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, format!("{e:#}"));
+                            }
+                            Some(Ok(models)) if models.is_empty() => {
+                                ui.label(t!("provider.no_models"));
+                            }
+                            Some(Ok(models)) => {
+                                for option in models.iter() {
+                                    let text = match option.size {
+                                        Some(size) => {
+                                            format!("{} ({})", option.name, size_text(size))
+                                        }
+                                        None => option.name.clone(),
+                                    };
+                                    ui.selectable_value(model, option.name.clone(), text);
+                                }
+                            }
+                        }
+                    });
+                if ui.button(t!("provider.refresh")).clicked() {
+                    refresh = true;
+                }
+            });
+            *model != before
+        });
+
+        // Asked again next frame
+        if refresh {
+            self.models = None;
+            self.cloud = None;
+            ui.ctx().request_repaint();
+        }
+        changed
     }
 
     /// The model, picked from the provider's.

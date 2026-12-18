@@ -14,7 +14,7 @@ use crate::{
     task::MaybeDone,
 };
 use bono_i18n::t;
-use camino::{Utf8Component, Utf8Path};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use egui::{RichText, Widget};
 use egui_extras::Column;
 use serde::Deserialize;
@@ -30,6 +30,61 @@ use tokio::{runtime::Handle, sync::watch};
 
 const CATALOG_URL: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/main/voices.json";
 const FILE_URL: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/main/";
+
+/// UI state for the searchable language & Piper voice browser in Settings → Speech & Voices.
+#[derive(Default)]
+pub struct SpeechBrowserState {
+    pub search: String,
+    pub selected: Option<ArrayStr<2>>,
+}
+
+/// Filters `language::SUPPORTED` case-insensitively by English name, native name, localized UI
+/// name, or 2-letter code, pinning languages present in `installed` above uninstalled ones and
+/// ordering each group deterministically by English name.
+pub(crate) fn filter_and_sort_languages(
+    query: &str,
+    installed: &BTreeMap<ArrayStr<2>, Utf8PathBuf>,
+) -> Vec<ArrayStr<2>> {
+    let needle = query.trim().to_lowercase();
+    let mut matches: Vec<&'static language::SupportedLanguage> = language::SUPPORTED
+        .iter()
+        .filter(|entry| {
+            if needle.is_empty() {
+                return true;
+            }
+            let code_match = entry.code.to_lowercase().contains(&needle);
+            let english_match = entry.english.to_lowercase().contains(&needle);
+            let native_match = entry.native.to_lowercase().contains(&needle);
+            let ui_match = ArrayStr::<2>::from_str(entry.code)
+                .is_some_and(|code| language::ui_name(code).to_lowercase().contains(&needle));
+            code_match || english_match || native_match || ui_match
+        })
+        .collect();
+    matches.sort_by(|lhs, rhs| {
+        let lhs_installed =
+            ArrayStr::<2>::from_str(lhs.code).is_some_and(|code| installed.contains_key(&code));
+        let rhs_installed =
+            ArrayStr::<2>::from_str(rhs.code).is_some_and(|code| installed.contains_key(&code));
+        rhs_installed
+            .cmp(&lhs_installed)
+            .then_with(|| lhs.english.cmp(rhs.english))
+    });
+    matches
+        .into_iter()
+        .filter_map(|entry| ArrayStr::<2>::from_str(entry.code))
+        .collect()
+}
+
+/// Keeps `current` if it is in `visible`, otherwise falls back to the first visible language
+/// (or `None` when `visible` is empty).
+pub(crate) fn resolve_selected_language(
+    current: Option<ArrayStr<2>>,
+    visible: &[ArrayStr<2>],
+) -> Option<ArrayStr<2>> {
+    current
+        .filter(|code| visible.contains(code))
+        .or_else(|| visible.first().copied())
+}
 
 /// The recommended voice for the app's language (`locale`, e.g. `en-US`): its language, and its name
 /// in the catalog.
@@ -332,6 +387,143 @@ impl Voices {
             size: Some(voice.model_size + voice.config_size),
             state,
         })
+    }
+
+    /// Renders the searchable 25-language browser and inline 6-column Piper voice table for
+    /// `Settings → Speech & Voices`.
+    pub fn update_browser(
+        &mut self,
+        rt: &Handle,
+        config: &mut Config,
+        ui: &mut egui::Ui,
+        synth: &mut Synthesizer,
+        browser: &mut SpeechBrowserState,
+    ) {
+        let (installed_voices, suggested) = {
+            let raw = config.get();
+            let suggested = ArrayStr::<2>::from_str(raw.locale().split('-').next().unwrap_or_default());
+            (raw.voices().clone(), suggested)
+        };
+        let no_voices = installed_voices.is_empty();
+        let visible = filter_and_sort_languages(&browser.search, &installed_voices);
+        let active = resolve_selected_language(browser.selected, &visible);
+        if browser.selected.is_none() && active.is_some() {
+            browser.selected = active;
+        }
+
+        ui.add(
+            egui::TextEdit::singleline(&mut browser.search)
+                .hint_text(t!("speech.search_languages"))
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(4.0);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if visible.is_empty() {
+                ui.weak(t!("speech.no_matching_languages"));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("speech-language-list")
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for &code in &visible {
+                            let Some(entry) = language::supported(code) else {
+                                continue;
+                            };
+                            let installed_path = installed_voices.get(&code);
+                            let voice_missing =
+                                installed_path.is_some_and(|path| !self.files.voice(path));
+                            let load_failed = synth.load(code) == Some(VoiceLoad::Failed);
+                            let needs_attention = (no_voices && Some(code) == suggested)
+                                || voice_missing
+                                || load_failed;
+
+                            let display_name = if entry.native == entry.english {
+                                entry.english.to_owned()
+                            } else {
+                                format!("{} ({})", entry.english, entry.native)
+                            };
+                            let mut text = RichText::new(display_name);
+                            if installed_path.is_some() {
+                                text = text.strong();
+                            }
+
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        active == Some(code),
+                                        setup_label(needs_attention, text),
+                                    )
+                                    .clicked()
+                                {
+                                    browser.selected = Some(code);
+                                }
+                                if let Some(path) = installed_path {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let badge = path
+                                                .file_stem()
+                                                .unwrap_or_else(|| t!("speech.installed_voice"));
+                                            ui.weak(badge);
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        let pending = self.catalog.update(rt).is_none();
+        let failed = matches!(self.catalog, MaybeDone::Done(None));
+        if pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t!("onboarding.looking_up"));
+            });
+            return;
+        }
+        if failed {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, t!("speech.catalog_failed"));
+                if ui.button(t!("onboarding.retry")).clicked() {
+                    self.retry_catalog();
+                }
+            });
+            return;
+        }
+
+        let client = &self.client;
+        let setup = &mut self.setup;
+        let Some(Some(catalog)) = self.catalog.update(rt) else {
+            return;
+        };
+        catalog.set_disk_polling(true);
+        let on_disk = catalog.on_disk.borrow().clone();
+
+        let Some(selected) = active else {
+            ui.weak(t!("speech.select_language"));
+            return;
+        };
+        let Some(language) = catalog.languages.iter_mut().find(|l| l.code == selected) else {
+            ui.weak(t!("speech.select_language"));
+            return;
+        };
+        let heading = if language.name_native == language.name_english {
+            language.name_english.clone()
+        } else {
+            format!("{} ({})", language.name_english, language.name_native)
+        };
+        ui.strong(heading);
+        ui.add_space(4.0);
+        language.update_inline(rt, ui, client, config, on_disk.as_ref(), synth, setup);
     }
 
     pub fn update(
@@ -763,16 +955,54 @@ impl Language {
         synth: &mut Synthesizer,
         setup: &mut Vec<Setup>,
     ) {
+        scroll_bar_beside(ui);
+        self.render_table(rt, ui, client, config, on_disk, synth, setup, true);
+    }
+
+    fn update_inline(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        client: &reqwest::Client,
+        config: &mut Config,
+        on_disk: Option<&(Vec<bool>, Instant)>,
+        synth: &mut Synthesizer,
+        setup: &mut Vec<Setup>,
+    ) {
+        egui::ScrollArea::horizontal()
+            .id_salt(("piper-voices-hscroll", self.code))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                self.render_table(rt, ui, client, config, on_disk, synth, setup, false);
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_table(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        client: &reqwest::Client,
+        config: &mut Config,
+        on_disk: Option<&(Vec<bool>, Instant)>,
+        synth: &mut Synthesizer,
+        setup: &mut Vec<Setup>,
+        vscroll: bool,
+    ) {
         let code = self.code;
         let voices = &mut self.voices;
+        let em = ui.text_style_height(&egui::TextStyle::Body);
+        let header_height = (em * 1.4).max(20.0);
+        let row_height = (em * 1.45).max(20.0);
 
-        scroll_bar_beside(ui);
         egui_extras::TableBuilder::new(ui)
-            .id_salt(("piper-voices", code))
+            .id_salt(("piper-voices", code, vscroll))
+            .vscroll(vscroll)
             .striped(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .columns(Column::auto(), 5)
             .column(Column::remainder())
-            .header(20.0, |mut header| {
+            .header(header_height, |mut header| {
                 for title in [
                     t!("audio.voice"),
                     t!("audio.region"),
@@ -784,12 +1014,13 @@ impl Language {
                         ui.strong(title);
                     });
                 }
+                header.col(|_| {});
             })
             .body(|mut body| {
                 config.maybe_update(|config| {
                     let mut updated = false;
                     for voice in voices {
-                        body.row(18.0, |mut row| {
+                        body.row(row_height, |mut row| {
                             row.col(|ui| {
                                 ui.label(&voice.name);
                             });
@@ -1382,5 +1613,51 @@ mod tests {
         let voice = voice("en.onnx".into());
         assert!(voice.is_named("en_US-mike-medium"));
         assert!(!voice.is_named("mike-medium"));
+    }
+
+    #[test]
+    fn filter_and_sort_languages_pins_installed_matches_english_native_code_and_handles_empty() {
+        let installed = BTreeMap::from([
+            (arrstr!("ja"), Utf8PathBuf::from("ja.onnx")),
+            (arrstr!("es"), Utf8PathBuf::from("es.onnx")),
+        ]);
+
+        let all = filter_and_sort_languages("", &installed);
+        assert_eq!(all.len(), language::SUPPORTED.len());
+        // Installed languages are pinned first, ordered alphabetically by English name.
+        assert_eq!(&all[..2], &[arrstr!("ja"), arrstr!("es")]);
+        // Uninstalled languages follow, also ordered alphabetically by English name (Bulgarian first).
+        assert_eq!(all[2], arrstr!("bg"));
+        assert!(!all[2..].contains(&arrstr!("ja")));
+        assert!(!all[2..].contains(&arrstr!("es")));
+
+        // Case-insensitive matching on English name, Unicode native name, and 2-letter code.
+        assert_eq!(filter_and_sort_languages("jap", &installed), vec![arrstr!("ja")]);
+        assert_eq!(filter_and_sort_languages("日本", &installed), vec![arrstr!("ja")]);
+        assert_eq!(filter_and_sort_languages("españ", &installed), vec![arrstr!("es")]);
+        assert_eq!(filter_and_sort_languages("ESPAÑ", &installed), vec![arrstr!("es")]);
+        assert_eq!(filter_and_sort_languages("PL", &installed), vec![arrstr!("pl")]);
+        assert_eq!(filter_and_sort_languages("  pl  ", &installed), vec![arrstr!("pl")]);
+
+        // Zero-match query returns empty cleanly.
+        let empty = filter_and_sort_languages("zzzz", &installed);
+        assert!(empty.is_empty());
+
+        // Selected-language resolution preserves visible selection, falls back when hidden, and
+        // returns None when no languages match.
+        assert_eq!(
+            resolve_selected_language(Some(arrstr!("es")), &all),
+            Some(arrstr!("es"))
+        );
+        assert_eq!(
+            resolve_selected_language(None, &all),
+            Some(arrstr!("ja"))
+        );
+        assert_eq!(
+            resolve_selected_language(Some(arrstr!("es")), &[arrstr!("ja")]),
+            Some(arrstr!("ja"))
+        );
+        assert_eq!(resolve_selected_language(Some(arrstr!("es")), &empty), None);
+        assert_eq!(resolve_selected_language(None, &empty), None);
     }
 }

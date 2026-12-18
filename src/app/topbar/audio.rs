@@ -57,6 +57,8 @@ mod sensevoice;
 mod stt;
 pub(in crate::app) mod voice;
 
+pub(in crate::app) use voice::SpeechBrowserState;
+
 const DELAY: Duration = Duration::from_secs(1);
 static DEVICE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -483,6 +485,31 @@ impl AudioTopbar {
             Heard::Failed(e) => log::error!("Error hearing the radio: {e:#}"),
         }
         Some(heard)
+    }
+
+    /// Whether `Why::NeedsHeardLanguage` is currently active (automatic heard language with an
+    /// incompatible voice mix).
+    pub fn needs_heard_language(&self, config: &Config) -> bool {
+        self.stt
+            .needs_heard_language(&config.get(), &self.voices.getting())
+    }
+
+    /// Renders the `Settings → Speech & Voices` tab content (Speech Recognition card + searchable
+    /// 25-language Piper voice browser).
+    pub fn update_speech_tab(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        synth: &mut Synthesizer,
+        browser: &mut SpeechBrowserState,
+    ) {
+        self.stt
+            .update_panel(rt, config, ui, &self.voices.getting());
+        ui.add_space(10.0);
+        section_header(ui, t!("speech.section_voices"));
+        ui.add_space(2.0);
+        self.voices.update_browser(rt, config, ui, synth, browser);
     }
 
     /// Renders the reorganized quick `Audio` dropdown (Volume, Voice & radio, Devices, and

@@ -270,6 +270,15 @@ impl UpdateTopbar {
 
     pub fn update(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(320.0);
+        self.body(ui);
+    }
+
+    /// Renders the `Settings → Updates` tab using the full available modal width.
+    pub fn update_modal(&mut self, ui: &mut egui::Ui) {
+        self.body(ui);
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui) {
         let channel = match Channel::current() {
             Channel::Stable => t!("update.stable"),
             Channel::Nightly => t!("update.nightly"),

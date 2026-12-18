@@ -7,7 +7,8 @@ use crate::{
             parakeet::{self, Parakeet},
             sensevoice::{self, SenseVoice, Transcript},
         },
-        setup_label, size_text,
+        engineer::heard_language_combo,
+        section_header, setup_label, size_text,
     },
     button::ConfigButton,
     config::{ArrayStr, Config, RawConfig},
@@ -116,12 +117,41 @@ impl Stt {
     ) {
         let label = setup_label(self.missing(&config.get(), getting), t!("audio.speech_to_text"));
         ui.menu_button(label, |ui| {
-            self.note(rt, config, ui, getting);
+            self.note(rt, config, ui, getting, false);
         });
     }
 
+    /// Renders the inline Speech Recognition card for `Settings → Speech & Voices`.
+    pub fn update_panel(
+        &mut self,
+        rt: &Handle,
+        config: &mut Config,
+        ui: &mut egui::Ui,
+        getting: &[ArrayStr<2>],
+    ) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_header(ui, t!("speech.section_recognition"));
+            ui.add_space(2.0);
+            self.note(rt, config, ui, getting, true);
+        });
+    }
+
+    /// Whether `Why::NeedsHeardLanguage` is active (automatic heard language with incompatible voices).
+    pub fn needs_heard_language(&self, config: &RawConfig, getting: &[ArrayStr<2>]) -> bool {
+        config.heard_language().is_none()
+            && matches!(self.wanted(config, getting).1, Why::NeedsHeardLanguage(_))
+    }
+
     /// What engine is active or needed, why, and download / cleanup controls.
-    fn note(&mut self, rt: &Handle, config: &Config, ui: &mut egui::Ui, getting: &[ArrayStr<2>]) {
+    fn note(
+        &mut self,
+        rt: &Handle,
+        config: &mut Config,
+        ui: &mut egui::Ui,
+        getting: &[ArrayStr<2>],
+        inline_heard_picker: bool,
+    ) {
         let wanted = self.wanted(&config.get(), getting);
         let active_engine = self.engine();
         let failed = self.failed();
@@ -130,14 +160,14 @@ impl Stt {
         match engine::note(wanted, active_engine, failed) {
             Note::Using(engine, why) => {
                 ui.strong(t!("audio.stt_using", engine = engine_name(engine)));
-                why_text(ui, engine, &why);
+                why_text(ui, engine, &why, config, inline_heard_picker);
             }
             Note::Missing { wanted, used, why } => {
                 match used {
                     Some(used) => warning(ui, t!("audio.stt_still", engine = engine_name(used))),
                     None => warning(ui, t!("audio.stt_none").into()),
                 }
-                why_text(ui, wanted, &why);
+                why_text(ui, wanted, &why, config, inline_heard_picker);
                 self.download_control(ui, wanted);
             }
             Note::Failed(engine) => {
@@ -620,7 +650,13 @@ fn language_names(langs: &[ArrayStr<2>]) -> String {
         .join(", ")
 }
 
-fn why_text(ui: &mut egui::Ui, engine: Engine, why: &Why) {
+fn why_text(
+    ui: &mut egui::Ui,
+    engine: Engine,
+    why: &Why,
+    config: &mut Config,
+    inline_heard_picker: bool,
+) {
     match why {
         Why::Known(langs) => {
             ui.label(t!(
@@ -629,13 +665,23 @@ fn why_text(ui: &mut egui::Ui, engine: Engine, why: &Why) {
                 languages = language_names(langs)
             ));
         }
+        Why::NeedsHeardLanguage(langs) if inline_heard_picker => {
+            warning(
+                ui,
+                t!(
+                    "speech.stt_needs_heard_language",
+                    languages = language_names(langs)
+                ),
+            );
+            heard_language_combo(ui, "stt_inline_heard_language", config);
+        }
         Why::NeedsHeardLanguage(langs) => {
             warning(
                 ui,
                 t!(
                     "audio.stt_needs_heard_language",
                     languages = language_names(langs),
-                    menu = t!("engineer"),
+                    menu = format!("{} › {}", t!("settings"), t!("settings.tab_engineer")),
                     setting = t!("engineer.heard_language")
                 ),
             );

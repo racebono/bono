@@ -25,8 +25,8 @@ use tokio::runtime::Handle;
 
 pub(super) mod account;
 pub(super) mod audio;
-mod engineer;
-mod provider;
+pub(super) mod engineer;
+pub(super) mod provider;
 pub(super) mod settings;
 pub(super) mod simulators;
 mod spotter;
@@ -39,7 +39,7 @@ pub struct Topbar {
     pub audio: AudioTopbar,
     volume: VolumeTopbar,
     pub provider: ProviderTopbar,
-    engineer: EngineerTopbar,
+    pub engineer: EngineerTopbar,
     spotter: SpotterTopbar,
     pub simulators: SimulatorsTopbar,
     pub update: UpdateTopbar,
@@ -364,6 +364,58 @@ where
         });
         let changed = *value != before;
         let mut button = menu.response;
+        if changed {
+            button.mark_changed();
+        }
+        response = Some(button);
+        changed
+    });
+    response.unwrap()
+}
+
+/// A `ComboBox` picking one of `options` for use inside modal windows (outside topbar menus),
+/// with `other` naming a value that isn't one of them (set in the config file). Returns the
+/// combo box's button response, marked changed if the pick did.
+pub(super) fn combo<T, S>(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    current: T,
+    setting: &mut Setting<T>,
+    options: impl IntoIterator<Item = (T, S)>,
+    other: impl FnOnce(&T) -> String,
+) -> egui::Response
+where
+    T: Clone + PartialEq,
+    S: Into<String>,
+{
+    let options = options
+        .into_iter()
+        .map(|(value, text)| (value, text.into()))
+        .collect::<Vec<(T, String)>>();
+    let text = match options.iter().find(|(value, _)| *value == current) {
+        Some((_, text)) => text.clone(),
+        None => other(&current),
+    };
+
+    let mut response = None;
+    setting.edit(current, |value| {
+        let before = value.clone();
+        let combo = ui
+            .horizontal(|ui| {
+                ui.label(format!("{label}:"));
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text(&text)
+                    .show_ui(ui, |ui| {
+                        for (option, text) in options {
+                            ui.selectable_value(value, option, text);
+                        }
+                    })
+                    .response
+            })
+            .inner;
+        let changed = *value != before;
+        let mut button = combo;
         if changed {
             button.mark_changed();
         }

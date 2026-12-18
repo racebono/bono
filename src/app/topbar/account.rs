@@ -44,6 +44,15 @@ impl AccountTopbar {
 
     pub fn update(&mut self, ui: &mut egui::Ui, account: Option<&Account>) {
         ui.set_max_width(320.0);
+        self.body(ui, account);
+    }
+
+    /// Renders the `Settings → Account` tab using the full available modal width.
+    pub fn update_modal(&mut self, ui: &mut egui::Ui, account: Option<&Account>) {
+        self.body(ui, account);
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, account: Option<&Account>) {
         let Some(account) = account else {
             ui.label(t!("account.unavailable"));
             return;
