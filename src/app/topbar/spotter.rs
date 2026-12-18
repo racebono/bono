@@ -1,8 +1,11 @@
-//! The spotter: whether it calls at all (and in qualifying), in which language, whether it says
-//! lap times in qualifying (even when otherwise quiet in it), and whether it calls race starts,
-//! cars closing from behind and local yellows.
+//! The spotter: whether it calls at all, which sessions and callout families are active, and in
+//! which language.
 
-use crate::{app::topbar::pick, config::Config, language};
+use crate::{
+    app::topbar::{pick, section_header},
+    config::{Config, Setting},
+    language,
+};
 use bono_i18n::t;
 
 #[derive(Default)]
@@ -12,11 +15,14 @@ impl SpotterTopbar {
     pub fn update(&mut self, ui: &mut egui::Ui, config: &mut Config) {
         config.maybe_update(|raw| {
             let spotter = &mut raw.spotter;
-            let mut changed = spotter.enabled.edit(*spotter.enabled(), |enabled| {
-                ui.checkbox(enabled, t!("spotter.enabled"))
-                    .on_hover_text(t!("spotter.enabled_hover"))
-                    .changed()
-            });
+            let mut changed = toggle(
+                ui,
+                *spotter.enabled(),
+                &mut spotter.enabled,
+                t!("spotter.enabled"),
+                t!("spotter.enabled_hover"),
+            );
+            ui.separator();
 
             // Any language with a voice (the calls are in English without one)
             let mut options = vec![(None, t!("spotter.pilots_language").to_owned())];
@@ -28,34 +34,110 @@ impl SpotterTopbar {
 
             let spotter = &mut raw.spotter;
             ui.add_enabled_ui(*spotter.enabled(), |ui| {
-                changed |= spotter
-                    .qualifying
-                    .edit(*spotter.qualifying(), |qualifying| {
-                        ui.checkbox(qualifying, t!("spotter.qualifying"))
-                            .on_hover_text(t!("spotter.qualifying_hover"))
-                            .changed()
-                    });
-                changed |= spotter
-                    .race_starts
-                    .edit(*spotter.race_starts(), |race_starts| {
-                        ui.checkbox(race_starts, t!("spotter.race_starts"))
-                            .on_hover_text(t!("spotter.race_starts_hover"))
-                            .changed()
-                    });
-                changed |= spotter
-                    .gap_behind
-                    .edit(*spotter.gap_behind(), |gap_behind| {
-                        ui.checkbox(gap_behind, t!("spotter.gap_behind"))
-                            .on_hover_text(t!("spotter.gap_behind_hover"))
-                            .changed()
-                    });
-                changed |= spotter
-                    .yellow_flags
-                    .edit(*spotter.yellow_flags(), |yellow_flags| {
-                        ui.checkbox(yellow_flags, t!("spotter.yellow_flags"))
-                            .on_hover_text(t!("spotter.yellow_flags_hover"))
-                            .changed()
-                    });
+                section_header(ui, t!("spotter.section_sessions"));
+                changed |= toggle(
+                    ui,
+                    *spotter.qualifying(),
+                    &mut spotter.qualifying,
+                    t!("spotter.qualifying"),
+                    t!("spotter.qualifying_hover"),
+                );
+                // Said even when it's otherwise quiet in qualifying
+                changed |= toggle(
+                    ui,
+                    *spotter.qualifying_lap_times(),
+                    &mut spotter.qualifying_lap_times,
+                    t!("spotter.qualifying_lap_times"),
+                    t!("spotter.qualifying_lap_times_hover"),
+                );
+
+                ui.add_space(4.0);
+                section_header(ui, t!("spotter.section_traffic"));
+                changed |= toggle(
+                    ui,
+                    *spotter.traffic(),
+                    &mut spotter.traffic,
+                    t!("spotter.traffic"),
+                    t!("spotter.traffic_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.gap_behind(),
+                    &mut spotter.gap_behind,
+                    t!("spotter.gap_behind"),
+                    t!("spotter.gap_behind_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.race_starts(),
+                    &mut spotter.race_starts,
+                    t!("spotter.race_starts"),
+                    t!("spotter.race_starts_hover"),
+                );
+
+                ui.add_space(4.0);
+                section_header(ui, t!("spotter.section_flags"));
+                changed |= toggle(
+                    ui,
+                    *spotter.full_course_yellow(),
+                    &mut spotter.full_course_yellow,
+                    t!("spotter.full_course_yellow"),
+                    t!("spotter.full_course_yellow_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.yellow_flags(),
+                    &mut spotter.yellow_flags,
+                    t!("spotter.yellow_flags"),
+                    t!("spotter.yellow_flags_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.blue_flags(),
+                    &mut spotter.blue_flags,
+                    t!("spotter.blue_flags"),
+                    t!("spotter.blue_flags_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.penalties(),
+                    &mut spotter.penalties,
+                    t!("spotter.penalties"),
+                    t!("spotter.penalties_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.lap_invalidated(),
+                    &mut spotter.lap_invalidated,
+                    t!("spotter.lap_invalidated"),
+                    t!("spotter.lap_invalidated_hover"),
+                );
+
+                ui.add_space(4.0);
+                section_header(ui, t!("spotter.section_car_track"));
+                changed |= toggle(
+                    ui,
+                    *spotter.pit_limiter(),
+                    &mut spotter.pit_limiter,
+                    t!("spotter.pit_limiter"),
+                    t!("spotter.pit_limiter_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.car_damage(),
+                    &mut spotter.car_damage,
+                    t!("spotter.car_damage"),
+                    t!("spotter.car_damage_hover"),
+                );
+                changed |= toggle(
+                    ui,
+                    *spotter.weather(),
+                    &mut spotter.weather,
+                    t!("spotter.weather"),
+                    t!("spotter.weather_hover"),
+                );
+
+                ui.separator();
                 changed |= pick(
                     ui,
                     t!("language"),
@@ -71,18 +153,18 @@ impl SpotterTopbar {
                 )
                 .on_hover_text(t!("spotter.language_hover"))
                 .changed();
-
-                // Said even when it's otherwise quiet in qualifying
-                changed |=
-                    spotter
-                        .qualifying_lap_times
-                        .edit(*spotter.qualifying_lap_times(), |enabled| {
-                            ui.checkbox(enabled, t!("spotter.qualifying_lap_times"))
-                                .on_hover_text(t!("spotter.qualifying_lap_times_hover"))
-                                .changed()
-                        });
             });
             changed
         });
     }
+}
+
+fn toggle(
+    ui: &mut egui::Ui,
+    current: bool,
+    setting: &mut Setting<bool>,
+    label: &str,
+    hover: &str,
+) -> bool {
+    setting.edit(current, |on| ui.checkbox(on, label).on_hover_text(hover).changed())
 }

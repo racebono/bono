@@ -102,10 +102,9 @@ pub enum Heard {
     Unvoiced { text: String, lang: ArrayStr<2> },
     /// Nothing understood: noise, silence, or a language too unclear
     Nothing,
-    /// There's no voice to answer with: none at all (`None`), or none for the only language the
-    /// speech to text model understands
-    NoVoice(Option<ArrayStr<2>>),
-    /// A fixed input language requires a multilingual model, but the loaded one is English-only.
+    /// There's no voice to answer with
+    NoVoice,
+    /// The speech to text model in use can't hear the language expected
     UnsupportedLanguage(ArrayStr<2>),
     /// The pilot stopped too soon to have said anything: likely pressed by accident
     TooShort,
@@ -119,7 +118,7 @@ pub enum Heard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotListening {
     NoMicrophone,
-    /// No speech to text model is picked, or it couldn't be loaded
+    /// No speech to text model is on disk, or it couldn't be loaded
     NoModel,
     /// The speech to text model is still loading
     Loading,
@@ -1200,7 +1199,6 @@ impl Engineer {
         config
             .get()
             .heard_language()
-            .map(language::voice_code)
             .unwrap_or_else(|| self.last_lang(config))
     }
 
@@ -1986,16 +1984,8 @@ impl Engineer {
                 });
                 self.no_beep();
             }
-            Heard::NoVoice(lang) => {
-                self.notice(match lang {
-                    Some(lang) => {
-                        t!(
-                            "engineer.no_voice_for_model",
-                            language = language::ui_name(lang)
-                        )
-                    }
-                    None => t!("engineer.no_voices").to_owned(),
-                });
+            Heard::NoVoice => {
+                self.notice(t!("engineer.no_voices"));
                 self.no_beep();
             }
             Heard::UnsupportedLanguage(lang) => {
@@ -2015,7 +2005,7 @@ impl Engineer {
         let lang = spoken.unwrap_or_else(|| self.language(config));
         match self.voice(config, lang) {
             Some(lang) => {
-                let text = t!("engineer.say_again": &lang);
+                let text = t!("radio.say_again": &lang);
                 self.say(rt, config, synth, text, lang, None);
             }
             None => self.no_beep(),
@@ -2247,7 +2237,7 @@ impl Engineer {
         }
         self.drop_scheduled();
         if let Some(lang) = lang {
-            self.last_lang = Some(language::voice_code(lang));
+            self.last_lang = Some(lang);
         }
         self.chat.push(ChatEntry {
             speaker: Speaker::Pilot,
@@ -2283,8 +2273,6 @@ impl Engineer {
         lang: Option<ArrayStr<2>>,
         released: Option<Instant>,
     ) {
-        // Whisper distinguishes Nynorsk (`nn`), but both Norwegian forms use the `no` voice.
-        let lang = lang.map(language::voice_code);
         let spoken = config.get().engineer_reply_language();
         let known = lang.is_some() || spoken.is_some();
         let lang = spoken.or(lang).unwrap_or_else(|| self.last_lang(config));
@@ -2300,11 +2288,11 @@ impl Engineer {
             let lang = self.voice(config, lang).unwrap_or(lang);
             let (text, detail) = match outdated {
                 true => (
-                    t!("engineer.plugin_outdated": &lang),
+                    t!("radio.plugin_outdated": &lang),
                     t!("engineer.detail_plugin_outdated"),
                 ),
                 false => (
-                    t!("engineer.no_telemetry": &lang),
+                    t!("radio.no_telemetry": &lang),
                     t!("engineer.detail_no_telemetry"),
                 ),
             };
@@ -2968,7 +2956,7 @@ impl Engineer {
                 detail = format!("{detail} | {}", t!("engineer.detail_declined"));
                 // Its answer stops, unheard or not, as the chat only shows "say again"
                 self.drop_answers(|playback| playback.writing);
-                let say_again = t!("engineer.say_again": &turn.lang);
+                let say_again = t!("radio.say_again": &turn.lang);
                 // A voice that failed this turn would fail again, sounding a second tone
                 if turn.ends_with_tone(true) {
                     self.say(rt, config, synth, say_again, turn.lang, None);
@@ -3933,7 +3921,7 @@ mod tests {
         assert_eq!(engineer.language(&config), crate::arrstr!("es"));
         assert_eq!(
             engineer.chat.last().unwrap().text,
-            t!("engineer.no_telemetry": "en")
+            t!("radio.no_telemetry": "en")
         );
         assert!(synth.inner.contains_key(&crate::arrstr!("en")));
         assert!(!synth.inner.contains_key(&crate::arrstr!("es")));
@@ -4059,52 +4047,6 @@ mod tests {
                 Some(arrstr!("fr"))
             );
         }
-    }
-
-    #[test]
-    fn nynorsk_input_uses_the_norwegian_voice_for_replies_and_the_spotter() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let rt = runtime.handle();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(
-            &path,
-            r#"{
-            "voices": {"en": "en.onnx", "no": "no.onnx"},
-            "heard_language": "nn"
-        }"#,
-        )
-        .unwrap();
-        let config = runtime.block_on(Config::new(&path)).unwrap();
-        let mut synth = Synthesizer::new(rt, &crate::config::RawConfig::default());
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        for radio in [false, true] {
-            let text = "Kor mykje drivstoff har eg att?".to_owned();
-            if radio {
-                engineer.hear(
-                    rt,
-                    None,
-                    &config,
-                    &mut synth,
-                    Heard::Question {
-                        text,
-                        lang: Some(arrstr!("nn")),
-                        released: Instant::now(),
-                    },
-                );
-            } else {
-                engineer.ask_text(rt, None, &config, &mut synth, text);
-            }
-            assert_eq!(engineer.language(&config), arrstr!("no"));
-            assert_eq!(
-                engineer.voice(&config, engineer.language(&config)),
-                Some(arrstr!("no"))
-            );
-            assert!(synth.inner.contains_key(&arrstr!("no")));
-            assert!(!synth.inner.contains_key(&arrstr!("en")));
-        }
-        engineer.stop();
     }
 
     fn sentences(lengths: &[usize]) -> SentenceQueue {
@@ -4536,7 +4478,7 @@ mod tests {
             assert_eq!(engineer.incoming.len(), 1, "spoken: {spoken}");
             assert!(engineer.incoming[0].complete, "spoken: {spoken}");
             let reply = engineer.chat.last().unwrap();
-            assert_eq!(reply.text, t!("engineer.say_again": "en"));
+            assert_eq!(reply.text, t!("radio.say_again": "en"));
         }
     }
 

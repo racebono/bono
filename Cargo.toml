@@ -41,15 +41,6 @@ egui = { version = "0.36.2", features = [
 egui-sdl3 = { git = "https://github.com/Aandreba/egui-sdl3", branch = "main", features = [
     "canvas-backend",
 ], default-features = false }
-whisper-rs = { git = "https://github.com/Aandreba/whisper-rs", branch = "master", features = [
-    "log_backend",
-    "raw-api",
-] }
-# Asks Vulkan about the GPU that speech to text runs on
-ash = { version = "0.38", default-features = false, features = [
-    "std",
-    "loaded",
-], optional = true }
 oneshot = { version = "0.2.1", features = ["std"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 tempfile = "3.27.0"
@@ -76,7 +67,6 @@ sysinfo = { version = "0.40.1", default-features = false, features = [
 # Which language a typed question is in. Each language's model is built into the binary (a few
 # MB each), so only common ones are by default: `all-languages` adds the rest that have voices
 lingua = { version = "1.8.0", default-features = false, features = [
-    "catalan",
     "chinese",
     "dutch",
     "english",
@@ -104,10 +94,9 @@ zip = { version = "9.3.0", default-features = false, features = [
 ] }
 semver = "1.0.28"
 parakeet-rs = { version = "=0.4.4", default-features = false, features = ["cpu"] }
+rustfft = "6.4"
 
 [target.'cfg(windows)'.dependencies]
-# ONNX Runtime with DirectML, to run voices on the GPU when the pilot turns it on
-ort = { version = "=2.0.0-rc.15", features = ["directml"] }
 # Steam's per-game "Running" flag, and watching it change
 winreg = "0.56.0"
 # LMU's local web API, for the engineer's pit menu (blocking, as the LMU plugin uses it)
@@ -125,66 +114,25 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-# Metal ships with the OS, so it needs no SDK and is always on.
-# Apple targets also get BLAS from the Accelerate framework.
-whisper-rs = { git = "https://github.com/Aandreba/whisper-rs", branch = "master", features = [
-    "metal",
-] }
-
-# Opt-in whisper backends. Each needs its SDK installed at build time.
 [features]
-default = ["vulkan"]
-# Linux only: whisper-rs-sys refuses to build it on Windows (broken ROCm 5.7). Needs ROCm (`HIP_PATH`)
-hipblas = ["whisper-rs/hipblas"]
-# Windows, Linux. Needs Intel oneAPI (`icx`/`icpx` compilers)
-intel-sycl = ["whisper-rs/intel-sycl"]
-# Windows, Linux. Needs OpenBLAS (`BLAS_INCLUDE_DIRS`, optionally `OPENBLAS_PATH`)
-openblas = ["whisper-rs/openblas"]
-# Windows, Linux. Needs the Vulkan SDK (`VULKAN_SDK`)
-vulkan = ["whisper-rs/vulkan", "dep:ash"]
-# Detects typed questions in every language there are voices for (about 180 MB more)
+default = []
+# Detects typed questions in every supported language (adds the 15 European languages not built in by default)
 all-languages = [
-    "lingua/albanian",
-    "lingua/arabic",
-    "lingua/armenian",
-    "lingua/basque",
-    "lingua/bengali",
-    "lingua/bokmal",
     "lingua/bulgarian",
-    "lingua/catalan",
     "lingua/czech",
     "lingua/danish",
     "lingua/estonian",
     "lingua/finnish",
-    "lingua/georgian",
     "lingua/greek",
-    "lingua/hebrew",
-    "lingua/hindi",
     "lingua/hungarian",
-    "lingua/icelandic",
-    "lingua/indonesian",
-    "lingua/kazakh",
     "lingua/latvian",
-    "lingua/lithuanian",
-    "lingua/marathi",
-    "lingua/nynorsk",
-    "lingua/persian",
     "lingua/polish",
     "lingua/romanian",
     "lingua/russian",
-    "lingua/serbian",
     "lingua/slovak",
     "lingua/slovene",
-    "lingua/swahili",
     "lingua/swedish",
-    "lingua/telugu",
-    "lingua/thai",
-    "lingua/turkish",
     "lingua/ukrainian",
-    "lingua/urdu",
-    "lingua/vietnamese",
-    "lingua/welsh",
 ]
 
 [workspace]

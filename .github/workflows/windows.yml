@@ -69,8 +69,6 @@ jobs:
                 shell: pwsh
         env:
             CARGO_TERM_COLOR: always
-            # Distribution builds must also run on CPUs other than the runner's CPU.
-            GGML_NATIVE: "OFF"
             CMAKE_BUILD_PARALLEL_LEVEL: "2"
             # Nightlies carry their commit in the version (`0.1.0+abc1234`); releases don't.
             BONO_COMMIT: ${{ (github.event_name == 'schedule' || inputs.nightly) && needs.changes.outputs.ref || '' }}
@@ -157,9 +155,6 @@ jobs:
                   Write-Host "Using libclang from $libclang"
                   "LIBCLANG_PATH=$libclang" >> $env:GITHUB_ENV
 
-            - name: Set up Vulkan
-              run: ./.github/scripts/setup-vulkan.ps1
-
             - name: Cache Cargo dependencies
               uses: Swatinem/rust-cache@v2
               with:
@@ -169,7 +164,7 @@ jobs:
 
             - name: Build distribution
               run: |
-                  # whisper's nested Vulkan CMake build exceeds MSVC's MAX_PATH limit
+                  # Native CMake builds (SDL3, espeak-ng) can exceed MSVC's MAX_PATH limit
                   # under the runner workspace, so build through a short junction.
                   $short = Join-Path $env:SystemDrive 'bono'
                   if (Test-Path -LiteralPath $short) {

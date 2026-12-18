@@ -29,12 +29,7 @@ impl Config {
     pub async fn new(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_owned();
         let mut data = load_config(&path).await?;
-        let changed = !set_locale(data.locale());
-
-        if changed {
-            log::warn!("Invalid config locale.");
-            data.locale.set("en-US".into());
-        }
+        let changed = sanitize_config(&mut data);
 
         let (send, mut recv) = tokio::sync::watch::channel(data);
         if changed {
@@ -100,6 +95,60 @@ impl Config {
             raw.height.set(h);
         });
     }
+}
+
+/// Validates `data`'s UI locale and speech languages against [`crate::language::SUPPORTED`],
+/// resetting unsupported entries so post-load callers can rely on every language being supported.
+fn sanitize_config(data: &mut RawConfig) -> bool {
+    let mut changed = false;
+
+    let valid_locale = bono_i18n::locales!().contains(&data.locale().as_str())
+        && set_locale(data.locale());
+    if !valid_locale {
+        log::warn!("Unsupported or invalid config locale '{}'; falling back to en-US", data.locale());
+        data.locale.set("en-US".into());
+        let _ = set_locale("en-US");
+        changed = true;
+    }
+
+    if data.voices().keys().any(|&code| !crate::language::is_supported(code)) {
+        let mut voices = data.voices().clone();
+        voices.retain(|&code, _| {
+            let keep = crate::language::is_supported(code);
+            if !keep {
+                log::warn!("Removing unsupported voice language '{code}' from config");
+            }
+            keep
+        });
+        data.voices.set(voices);
+        changed = true;
+    }
+
+    if let Some(code) = *data.heard_language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported heard_language '{code}' from config");
+        data.heard_language.set(None);
+        changed = true;
+    }
+
+    if let Some(code) = *data.spoken_language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported spoken_language '{code}' from config");
+        data.spoken_language.set(None);
+        changed = true;
+    }
+
+    if let Some(code) = *data.spotter.language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported spotter language '{code}' from config");
+        data.spotter.language.set(None);
+        changed = true;
+    }
+
+    changed
 }
 
 /// Never open the destination for writing: readers see either the old or the new JSON.
@@ -337,15 +386,7 @@ settings! {
         pub pit_requests: bool = true,
         /// Changed with `set_voice` and `remove_voice`, which load and unload the voice too
         voices: BTreeMap<ArrayStr<2>, Utf8PathBuf> = BTreeMap::new(),
-        pub whisper_model: Option<Arc<Utf8Path>> = None,
-        /// Whether speech to text runs on the GPU, when Bono was built with a GPU backend. Off, it
-        /// stays off the GPU the simulator renders on
-        pub whisper_gpu: bool = true,
-        /// Whether voices run on the GPU, with DirectML (Windows only). Off by default: voices are
-        /// quick on the processor, and the GPU is the simulator's
-        pub voice_gpu: bool = false,
         pub text_scale: f32 = 1.3,
-        pub min_confidence: f32 = 0.1,
         /// The setup guide's version the pilot last finished (or skipped): an older one shows it
         /// again
         pub onboarding: u32 = 0,
@@ -398,7 +439,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         voices.insert(lang, model.clone());
         self.voices.set(voices);
-        synth.set_voice_model(rt, lang, model, *self.voice_gpu());
+        synth.set_voice_model(rt, lang, model);
     }
 
     /// Takes `lang`'s voice out of the settings. Returns what spoke it: dropping it waits until the
@@ -673,10 +714,26 @@ settings! {
         /// The time of each of the pilot's laps in qualifying, said once it's over (not for laps
         /// invalidated, or through the pit lane). Said even when it's quiet in qualifying
         pub qualifying_lap_times: bool = false,
+        /// Cars alongside: car left, car right, three wide, still there, clear
+        pub traffic: bool = true,
         /// The race going green: at the start, and as it restarts after a red flag
         pub race_starts: bool = true,
-        /// Local yellows in the pilot's sector or the next. Full course yellows are always called
+        /// Full course yellows, green flag restarts, and red flags
+        pub full_course_yellow: bool = true,
+        /// Local yellows in the pilot's sector or the next
         pub yellow_flags: bool = true,
+        /// Blue flags for faster traffic approaching
+        pub blue_flags: bool = true,
+        /// Penalties issued to the player
+        pub penalties: bool = true,
+        /// Invalidated laps (including post-line and next-lap carry-over verdicts)
+        pub lap_invalidated: bool = true,
+        /// Pit lane speed limiter off warning
+        pub pit_limiter: bool = true,
+        /// Punctures, detached parts, and engine overheating
+        pub car_damage: bool = true,
+        /// Rain, track wetness, wet patches, and rain forecast calls
+        pub weather: bool = true,
     }
 }
 
@@ -1313,5 +1370,126 @@ mod tests {
         let loaded = serde_json::from_str::<RawConfig>(r#"{"recordings_max_mib": 4096}"#).unwrap();
         let saved = serde_json::to_string(&loaded).unwrap();
         assert!(!saved.contains("recordings_max_mib"));
+    }
+
+    #[tokio::test]
+    async fn sanitizes_removed_locale_and_unsupported_languages_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "locale": "ca-ES",
+                "voices": {"en": "en.onnx", "ca": "ca.onnx", "no": "no.onnx", "ja": "ja.onnx"},
+                "heard_language": "tr",
+                "spoken_language": "ca",
+                "spotter": {"language": "no"}
+            }"#,
+        )
+        .unwrap();
+        let config = Config::new(&path).await.unwrap();
+        let raw = config.get();
+        assert_eq!(raw.locale(), "en-US");
+        assert_eq!(
+            raw.voices().keys().copied().collect::<Vec<_>>(),
+            vec![crate::arrstr!("en"), crate::arrstr!("ja")]
+        );
+        assert_eq!(*raw.heard_language(), None);
+        assert_eq!(*raw.spoken_language(), None);
+        assert_eq!(*raw.spotter.language(), None);
+        drop(raw);
+
+        // Saved without being changed by hand
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::fs::read_to_string(&path).is_ok_and(|saved| saved.contains("ca-ES")) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = load_config(&path).await.unwrap();
+        assert_eq!(saved.locale(), "en-US");
+        assert_eq!(saved.voices(), config.get().voices());
+    }
+
+    #[tokio::test]
+    async fn ignores_legacy_voice_gpu_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"voice_gpu": true, "voices": {"ja": "ja.onnx"}}"#).unwrap();
+        let config = Config::new(&path).await.unwrap();
+        assert_eq!(config.get().voices()[&crate::arrstr!("ja")], "ja.onnx");
+    }
+
+    #[tokio::test]
+    async fn ignores_legacy_whisper_fields_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "whisper_model": "whisper/ggml-large-v3-turbo-q5_0.bin",
+                "whisper_gpu": false,
+                "min_confidence": 0.25,
+                "voices": {"en": "en.onnx"}
+            }"#,
+        )
+        .unwrap();
+        let config = Config::new(&path).await.unwrap();
+        assert_eq!(config.get().voices()[&crate::arrstr!("en")], "en.onnx");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let saved = serde_json::to_string(&*config.get()).unwrap();
+        assert!(!saved.contains("whisper_model"));
+        assert!(!saved.contains("whisper_gpu"));
+        assert!(!saved.contains("min_confidence"));
+    }
+
+    #[test]
+    fn spotter_callout_toggles_default_true_and_round_trip() {
+        let mut config = serde_json::from_str::<RawConfig>("{}").unwrap();
+        assert!(*config.spotter.traffic());
+        assert!(*config.spotter.full_course_yellow());
+        assert!(*config.spotter.blue_flags());
+        assert!(*config.spotter.penalties());
+        assert!(*config.spotter.lap_invalidated());
+        assert!(*config.spotter.pit_limiter());
+        assert!(*config.spotter.car_damage());
+        assert!(*config.spotter.weather());
+        assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
+
+        config.spotter.traffic.set(false);
+        config.spotter.full_course_yellow.set(false);
+        config.spotter.blue_flags.set(false);
+        config.spotter.penalties.set(false);
+        config.spotter.lap_invalidated.set(false);
+        config.spotter.pit_limiter.set(false);
+        config.spotter.car_damage.set(false);
+        config.spotter.weather.set(false);
+
+        let saved = serde_json::to_string(&config).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            json["spotter"],
+            serde_json::json!({
+                "traffic": false,
+                "full_course_yellow": false,
+                "blue_flags": false,
+                "penalties": false,
+                "lap_invalidated": false,
+                "pit_limiter": false,
+                "car_damage": false,
+                "weather": false,
+            })
+        );
+
+        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
+        assert!(!*loaded.spotter.traffic());
+        assert!(!*loaded.spotter.full_course_yellow());
+        assert!(!*loaded.spotter.blue_flags());
+        assert!(!*loaded.spotter.penalties());
+        assert!(!*loaded.spotter.lap_invalidated());
+        assert!(!*loaded.spotter.pit_limiter());
+        assert!(!*loaded.spotter.car_damage());
+        assert!(!*loaded.spotter.weather());
     }
 }

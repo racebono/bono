@@ -3,17 +3,18 @@ use crate::{
         Subsystems,
         topbar::{
             audio::{
+                stt::{RECORDING_SPEC, Stt},
                 voice::Voices,
-                whisper::{RECORDING_SPEC, Whisper},
             },
-            setup_label,
+            section_header, setup_label,
+            volume::{MAX_VOLUME, volume},
         },
     },
     arrstr,
     config::{ArrayStr, AudioDevice, Config, RawConfig},
     engineer::{Heard, acknowledgement},
-    error, language,
-    synthesizer::{Drain, Drained, Speech, Synthesizer, VoiceLoad, plays_on},
+    error,
+    synthesizer::{Drain, Drained, MAX_SPEED, MIN_SPEED, Speech, Synthesizer, VoiceLoad, plays_on},
     task::{MaybeDone, Task},
 };
 use bono_i18n::t;
@@ -51,10 +52,12 @@ use tokio::{
 };
 
 pub(in crate::app) mod engine;
-mod gpu;
 mod parakeet;
+mod sensevoice;
+pub(super) mod stt;
 pub(in crate::app) mod voice;
-mod whisper;
+
+pub(in crate::app) use voice::SpeechBrowserState;
 
 const DELAY: Duration = Duration::from_secs(1);
 static DEVICE_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -87,10 +90,56 @@ pub enum SetupState {
     Ready,
 }
 
+/// Tracks which UI surfaces need fast model/voice disk polling, independent of the Audio dropdown.
+#[derive(Default)]
+struct SpeechPollState {
+    speech_ui_open: bool,
+    guide_open: bool,
+}
+
+impl SpeechPollState {
+    fn sync(&self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
+        voices.set_ui_open(self.speech_ui_open);
+        voices.set_guide_open(self.guide_open);
+        files.set_fast_poll(self.guide_open || self.speech_ui_open || pending_work);
+    }
+
+    fn set_speech_ui_open(
+        &mut self,
+        open: bool,
+        voices: &mut Voices,
+        files: &ModelFiles,
+        pending_work: bool,
+    ) {
+        self.speech_ui_open = open;
+        self.sync(voices, files, pending_work);
+    }
+
+    fn set_guide_open(
+        &mut self,
+        open: bool,
+        voices: &mut Voices,
+        files: &ModelFiles,
+        pending_work: bool,
+    ) {
+        self.guide_open = open;
+        self.sync(voices, files, pending_work);
+    }
+
+    fn dropdown_closed(&mut self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
+        self.sync(voices, files, pending_work);
+    }
+
+    fn window_hidden(&mut self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
+        self.speech_ui_open = false;
+        self.sync(voices, files, pending_work);
+    }
+}
+
 pub struct AudioTopbar {
     pub microphone: DeviceSelector,
     pub speaker: DeviceSelector,
-    pub whisper: Whisper,
+    pub stt: Stt,
     pub voices: Voices,
     /// Whether the configured models are on disk
     files: ModelFiles,
@@ -107,10 +156,8 @@ pub struct AudioTopbar {
     /// Listening to the microphone for the setup guide: `None` until it's asked for, and
     /// `Some(None)` if it couldn't
     meter: Option<Option<MicMeter>>,
-    /// Whether the Audio menu is currently open.
-    ui_open: bool,
-    /// Whether the setup guide is currently open.
-    guide_open: bool,
+    /// Tracks fast disk polling for Speech & Voices and the setup guide.
+    poll_state: SpeechPollState,
 }
 
 impl AudioTopbar {
@@ -119,7 +166,7 @@ impl AudioTopbar {
         self.test = None;
         self.transcription = None;
         self.meter = None;
-        self.whisper.cancel_recording();
+        self.stt.cancel_recording();
         self.test_playback = None;
         self.beep_playback = None;
         self.microphone.begin_shutdown();
@@ -132,7 +179,7 @@ impl AudioTopbar {
         DEVICE_WORKERS.load(Ordering::Acquire) == 0
             && self.microphone.retiring.is_empty()
             && self.speaker.retiring.is_empty()
-            && !self.whisper.deleting()
+            && !self.stt.deleting()
             && !self.voices.deleting()
     }
 
@@ -146,7 +193,7 @@ impl AudioTopbar {
         Self {
             microphone: DeviceSelector::new(Kind::Recording, &ss.audio, config, Instant::now()),
             speaker: DeviceSelector::new(Kind::Playback, &ss.audio, config, Instant::now()),
-            whisper: Whisper::new(pref_path, config, client.clone(), None, files.clone()),
+            stt: Stt::new(pref_path, client.clone(), None, files.clone()),
             voices: Voices::new(pref_path, client.clone(), files.clone()),
             files,
             test: None,
@@ -155,38 +202,49 @@ impl AudioTopbar {
             transcription: None,
             discarded: false,
             meter: None,
-            ui_open: false,
-            guide_open: false,
+            poll_state: SpeechPollState::default(),
         }
     }
 
-    /// Marks the Audio menu closed so idle disk polling relaxes.
+    /// Marks the Audio dropdown closed (does not affect Speech & Voices fast disk polling).
     pub fn closed(&mut self) {
-        self.ui_open = false;
-        self.voices.closed();
+        let pending = self.has_pending_work();
+        self.poll_state
+            .dropdown_closed(&mut self.voices, &self.files, pending);
     }
 
-    /// Pauses menu-open disk polling and stops the onboarding mic level meter while hidden.
+    /// Pauses Speech & Voices disk polling and stops the onboarding mic level meter while hidden.
     pub fn window_hidden(&mut self) {
-        self.closed();
+        let pending = self.has_pending_work();
+        self.poll_state
+            .window_hidden(&mut self.voices, &self.files, pending);
         self.stop_meter();
+    }
+
+    /// Keeps model/voice disk polling fast while the Speech & Voices settings tab is open.
+    pub fn set_speech_ui_open(&mut self, open: bool) {
+        let pending = self.has_pending_work();
+        self.poll_state
+            .set_speech_ui_open(open, &mut self.voices, &self.files, pending);
     }
 
     /// Keeps model-file disk polling fast while the setup guide is open, without flapping.
     pub fn set_guide_open(&mut self, open: bool) {
-        self.guide_open = open;
-        self.voices.set_guide_open(open);
-        self.files
-            .set_fast_poll(self.guide_open || self.ui_open || self.has_pending_work());
+        let pending = self.has_pending_work();
+        self.poll_state
+            .set_guide_open(open, &mut self.voices, &self.files, pending);
     }
 
-    /// Whether something here isn't set up yet: a device that won't open, no speech to text
-    /// model, or no voice (or one that won't load).
-    pub fn needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
+    /// Whether an audio device (microphone or speaker) is missing and won't open.
+    pub fn devices_need_setup(&self) -> bool {
+        self.microphone.missing() || self.speaker.missing()
+    }
+
+    /// Whether speech-to-text or any configured voice is missing or failed to load.
+    /// Does not trigger for non-blocking `Why::NeedsHeardLanguage`.
+    pub fn speech_needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
         let config = config.get();
-        self.microphone.missing()
-            || self.speaker.missing()
-            || self.whisper.missing(&config, &self.voices.getting())
+        self.stt.missing(&config, &self.voices.getting())
             || config.voices().is_empty()
             || config.voices().values().any(|path| !self.files.voice(path))
             || (config.voices().keys()).any(|&lang| synth.load(lang) == Some(VoiceLoad::Failed))
@@ -200,16 +258,16 @@ impl AudioTopbar {
             self.meter = None;
         }
         self.speaker.poll(Kind::Playback);
-        self.whisper.poll(rt, config, &self.voices.getting());
-        if self.whisper.unwanted(config) {
-            self.whisper.cancel_recording();
+        self.stt.poll(rt, config, &self.voices.getting());
+        if self.stt.unwanted(config) {
+            self.stt.cancel_recording();
             self.discarded = true;
             self.close_beep(config);
         }
         self.voices.poll(rt, config, synth);
         self.play_test(config);
-        self.files
-            .set_fast_poll(self.guide_open || self.ui_open || self.has_pending_work());
+        let pending = self.has_pending_work();
+        self.poll_state.sync(&mut self.voices, &self.files, pending);
     }
 
     /// Says something in the engineer's voice for [`Self::guide_language`], on the speaker, as
@@ -245,7 +303,7 @@ impl AudioTopbar {
     pub fn has_pending_work(&self) -> bool {
         self.microphone.opening.is_some()
             || self.speaker.opening.is_some()
-            || self.whisper.has_pending_work()
+            || self.stt.has_pending_work()
             || self.voices.has_pending_work()
     }
 
@@ -254,7 +312,7 @@ impl AudioTopbar {
         (
             self.microphone.get().is_some(),
             self.speaker.get().is_some(),
-            self.whisper.ready(rt),
+            self.stt.ready(rt),
             self.recording(),
             self.transcribing(),
             self.testing(),
@@ -265,7 +323,7 @@ impl AudioTopbar {
 
     /// Whether the microphone is open: the pilot is talking.
     pub fn recording(&self) -> bool {
-        self.whisper.recording()
+        self.stt.recording()
     }
 
     /// Whether a recording was thrown away, unheard, since this was last asked.
@@ -280,7 +338,7 @@ impl AudioTopbar {
 
     /// Whether the speech to text model is loaded, and can listen.
     pub fn listening(&mut self, rt: &Handle) -> bool {
-        self.whisper.ready(rt)
+        self.stt.ready(rt)
     }
 
     /// The microphone, to pick from a list (the setup guide's). Returns whether it changed.
@@ -354,11 +412,11 @@ impl AudioTopbar {
         }
     }
 
-    /// Downloads `engine`'s model for Automatic (`None`: none), and a voice for each of `langs`
+    /// Downloads `engine`'s model, and a voice for each of `langs`
     /// (again, those that failed), and uses them once they're on disk (each voice, if none is
     /// picked by then).
-    pub fn setup(&mut self, langs: &[ArrayStr<2>], engine: Option<engine::Engine>) {
-        self.whisper.setup(engine);
+    pub fn setup(&mut self, langs: &[ArrayStr<2>], engine: engine::Engine) {
+        self.stt.setup(engine);
         self.voices.setup(langs);
     }
 
@@ -372,23 +430,22 @@ impl AudioTopbar {
             .collect()
     }
 
-    /// What `setup` downloads for `langs`, and `engine`'s model (`None`: the model picked stays),
-    /// as the setup guide shows it: each with what it's for.
+    /// What `setup` downloads for `langs`, and `engine`'s model, as the setup guide shows it: each
+    /// with what it's for.
     pub fn setup_items(
         &mut self,
         rt: &Handle,
         config: &Config,
         synth: &Synthesizer,
         langs: &[ArrayStr<2>],
-        engine: Option<engine::Engine>,
+        engine: engine::Engine,
     ) -> Vec<(&'static str, SetupItem)> {
-        let whisper = self.whisper.setup_item(rt, engine);
+        let stt = self.stt.setup_item(engine);
         let voices = self.voices.setup_items(rt, config, synth, langs);
-        let voices = voices.into_iter().map(|voice| (t!("audio.voice"), Some(voice)));
-        std::iter::once((t!("audio.speech_to_text"), whisper))
+        let voices = voices.into_iter().map(|voice| (t!("audio.voice"), voice));
+        std::iter::once((t!("audio.speech_to_text"), stt))
             .chain(voices)
-            .filter_map(|(what, item)| Some((what, item?)))
-        .collect()
+            .collect()
     }
 
     /// What the pilot said on the radio, once it's transcribed.
@@ -406,7 +463,7 @@ impl AudioTopbar {
                 log::info!("Pilot ({lang}, without a voice): {text}")
             }
             Heard::Nothing => log::info!("Nothing understood on the radio"),
-            Heard::NoVoice(_) => log::info!("No voice to answer the radio with"),
+            Heard::NoVoice => log::info!("No voice to answer the radio with"),
             Heard::UnsupportedLanguage(lang) => {
                 log::info!("The speech to text model in use cannot hear {lang}")
             }
@@ -417,32 +474,139 @@ impl AudioTopbar {
         Some(heard)
     }
 
-    pub fn update(
+    /// Conflicting languages when `Why::NeedsHeardLanguage` is currently active (automatic heard
+    /// language with an incompatible mix of installed or downloading voices).
+    pub fn heard_language_conflict(&self, config: &Config) -> Option<Vec<ArrayStr<2>>> {
+        self.stt
+            .heard_language_conflict(&config.get(), &self.voices.getting())
+    }
+
+    /// Renders the `Settings → Speech & Voices` tab content (Speech Recognition card + searchable
+    /// 25-language Piper voice browser).
+    pub fn update_speech_tab(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        synth: &mut Synthesizer,
+        browser: &mut SpeechBrowserState,
+    ) {
+        self.stt
+            .update_panel(rt, config, ui, &self.voices.getting());
+        ui.add_space(10.0);
+        section_header(ui, t!("speech.section_voices"));
+        ui.add_space(2.0);
+        self.voices.update_browser(rt, config, ui, synth, browser);
+    }
+
+    /// Renders the reorganized quick `Audio` dropdown (Volume, Voice & radio, Devices, and
+    /// `Speech & voices…`). Returns `true` if the pilot clicked `Speech & voices…`.
+    pub fn update_dropdown(
         &mut self,
         rt: &Handle,
         ss: &Subsystems,
         ui: &mut egui::Ui,
         config: &mut Config,
         synth: &mut Synthesizer,
-    ) {
-        self.ui_open = true;
-        self.files.set_fast_poll(true);
+    ) -> bool {
         let now = Instant::now();
-        self.microphone.update(Kind::Recording, ss, ui, config, now);
-        if self.speaker.update(Kind::Playback, ss, ui, config, now) {
+
+        section_header(ui, t!("audio.section_volume"));
+        config.maybe_update(|raw| {
+            let mut changed = volume(
+                ui,
+                *raw.master_volume(),
+                &mut raw.master_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.master"),
+                t!("volume.master_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.engineer_volume(),
+                &mut raw.engineer_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.engineer"),
+                t!("volume.engineer_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.spotter_volume(),
+                &mut raw.spotter_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.spotter"),
+                t!("volume.spotter_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.beep_volume(),
+                &mut raw.beep_volume,
+                0.0..=MAX_VOLUME,
+                t!("volume.beep"),
+                t!("volume.beep_hover"),
+            );
+            changed
+        });
+
+        ui.separator();
+        section_header(ui, t!("audio.section_voice"));
+        config.maybe_update(|raw| {
+            let mut changed = volume(
+                ui,
+                *raw.radio_effect(),
+                &mut raw.radio_effect,
+                0.0..=1.0,
+                t!("volume.radio_effect"),
+                t!("volume.radio_effect_hover"),
+            );
+            changed |= volume(
+                ui,
+                *raw.speech_speed(),
+                &mut raw.speech_speed,
+                MIN_SPEED..=MAX_SPEED,
+                t!("volume.speech_speed"),
+                t!("volume.speech_speed_hover"),
+            );
+            changed
+        });
+
+        let has_speaker = self.speaker.get().is_some();
+        let mut test_button = ui.add_enabled(
+            has_speaker && !self.testing(),
+            egui::Button::new(t!("audio.test_voice")),
+        );
+        if !has_speaker {
+            test_button = test_button.on_disabled_hover_text(t!("audio.no_speaker_hover"));
+        }
+        if test_button.clicked() {
             self.test_voice(rt, config, synth);
         }
 
-        self.whisper.update(rt, config, ui, &self.voices.getting());
-        self.voices.update(rt, config, ui, synth);
+        ui.separator();
+        section_header(ui, t!("audio.section_devices"));
+        self.microphone
+            .update(Kind::Recording, ss, ui, config, now);
+        self.speaker.update(Kind::Playback, ss, ui, config, now);
+
+        ui.separator();
+        let open_speech = ui
+            .button(setup_label(
+                self.speech_needs_setup(config, synth),
+                t!("audio.speech_and_voices"),
+            ))
+            .clicked();
+        if open_speech {
+            ui.close();
+        }
+        open_speech
     }
 
     pub fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {
         // Without a microphone, pressing the talk button still tells the pilot why nothing hears
-        let was_recording = self.whisper.recording();
+        let was_recording = self.stt.recording();
         let microphone = self.microphone.get();
-        let result = self.whisper.event(rt, &event, config, microphone);
-        match (was_recording, self.whisper.recording()) {
+        let result = self.stt.event(rt, &event, config, microphone);
+        match (was_recording, self.stt.recording()) {
             (false, true) => self.beep(config, Speech::talk_beep),
             (true, false) => self.close_beep(config),
             _ => {}
@@ -464,8 +628,8 @@ impl AudioTopbar {
         if !self.microphone.removed(which) {
             return false;
         }
-        if self.whisper.recording() {
-            self.whisper.cancel_recording();
+        if self.stt.recording() {
+            self.stt.cancel_recording();
             self.discarded = true;
             // The pilot may not see the notice, and would talk on to a microphone that's gone
             self.close_beep(config);
@@ -516,7 +680,7 @@ impl AudioTopbar {
     /// Tells the pilot the microphone closed, if they want it to. Let go of, a held button tells
     /// them itself: it goes by how the recording was made, whatever the talk button does now.
     fn close_beep(&mut self, config: &Config) {
-        if self.whisper.toggled() && *config.get().talk_close_beep() {
+        if self.stt.toggled() && *config.get().talk_close_beep() {
             self.beep(config, Speech::talk_close_beep);
         }
     }
@@ -663,10 +827,9 @@ impl DeviceSelector {
         ui: &mut egui::Ui,
         config: &mut Config,
         now: Instant,
-    ) -> bool {
+    ) {
         self.refresh(kind, now);
 
-        let mut test = false;
         config.maybe_update(|raw| {
             let mut device = kind.config(raw).clone();
 
@@ -677,24 +840,15 @@ impl DeviceSelector {
                 format!("{}: {}", kind.label(), device.name()),
             );
             let updated = ui
-                .menu_button(label, |ui| {
-                    let updated = self.options(kind, ui, &mut device);
-                    if kind == Kind::Playback {
-                        ui.separator();
-                        test = ui.button(t!("audio.test")).clicked();
-                    }
-                    return updated;
-                })
+                .menu_button(label, |ui| self.options(kind, ui, &mut device))
                 .inner
                 .unwrap_or(false);
 
             if updated {
                 kind.set(raw, device);
             }
-            return updated;
+            updated
         });
-
-        return test;
     }
 
     /// Every device, to pick one from a list rather than a menu. Returns whether the pick
@@ -766,12 +920,11 @@ impl DeviceSelector {
 fn guide_language(config: &RawConfig, app: ArrayStr<2>, getting: &[ArrayStr<2>]) -> ArrayStr<2> {
     // In order, so it doesn't change as the voices being set up arrive
     let voiced = (config.voices().keys().chain(getting).copied()).collect::<std::collections::BTreeSet<_>>();
-    let lang = (config.engineer_reply_language())
+    (config.engineer_reply_language())
         .or(*config.heard_language())
         .or_else(|| voiced.contains(&app).then_some(app))
         .or_else(|| voiced.first().copied())
-        .unwrap_or(app);
-    language::voice_code(lang)
+        .unwrap_or(app)
 }
 
 /// What the voice test says in `lang` (a voice code): the radio acknowledgement if the test
@@ -1243,6 +1396,11 @@ impl ModelFiles {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn fast_poll_enabled(&self) -> bool {
+        self.control.borrow().0
+    }
+
     /// Triggers an immediate disk scan (e.g., right after a model download or deletion finishes).
     pub fn refresh(&self) {
         self.control
@@ -1270,12 +1428,6 @@ impl ModelFiles {
             self.refresh();
         }
         None
-    }
-
-    /// Whether `path` is a file, assumed to be until it's been checked, so nothing is flagged
-    /// missing for the first moments.
-    pub fn is_file(&self, path: &Utf8Path) -> bool {
-        self.checked(path).unwrap_or(true)
     }
 
     /// Whether a voice's files are on disk: Piper needs both the model and its sidecar
@@ -1346,12 +1498,6 @@ impl Deletion {
     fn running(&self) -> bool {
         matches!(&self.0, Some(MaybeDone::Task(task)) if !task.is_finished())
     }
-}
-
-/// Leaves room for a list's scroll bar, which otherwise widens over the buttons at its rows' ends.
-fn scroll_bar_beside(ui: &mut egui::Ui) {
-    let scroll = &mut ui.spacing_mut().scroll;
-    scroll.floating_allocated_width = scroll.bar_width;
 }
 
 #[cfg(test)]
@@ -1521,30 +1667,27 @@ mod guide_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_guide_speaks_the_pilots_language() {
         let rt = Handle::current();
-        let [en, es, ca, fr] = [arrstr!("en"), arrstr!("es"), arrstr!("ca"), arrstr!("fr")];
+        let [en, es, de, fr] = [arrstr!("en"), arrstr!("es"), arrstr!("de"), arrstr!("fr")];
         let mut synth = Synthesizer::new(&rt, &RawConfig::default());
         let mut config = RawConfig::default();
         // Nothing to go by
         assert_eq!(guide_language(&config, es, &[]), es);
         // The voices being set up count
-        assert_eq!(guide_language(&config, es, &[ca, es]), es);
-        assert_eq!(guide_language(&config, en, &[ca, es]), ca);
+        assert_eq!(guide_language(&config, es, &[de, es]), es);
+        assert_eq!(guide_language(&config, en, &[de, es]), de);
 
-        for lang in [ca, es, en] {
+        for lang in [de, es, en] {
             config.set_voice(&rt, lang, format!("{}.onnx", &*lang).into(), &mut synth);
         }
         assert_eq!(guide_language(&config, es, &[]), es);
-        assert_eq!(guide_language(&config, fr, &[]), ca);
+        assert_eq!(guide_language(&config, fr, &[]), de);
         config.heard_language.set(Some(fr));
         assert_eq!(guide_language(&config, es, &[]), fr);
-        // Norwegian, as its voices have it
-        config.heard_language.set(Some(arrstr!("nb")));
-        assert_eq!(guide_language(&config, es, &[]), arrstr!("no"));
         // The fixed reply language, if it has a voice
         config.spoken_language.set(Some(en));
         assert_eq!(guide_language(&config, es, &[]), en);
         config.spoken_language.set(Some(fr));
-        assert_eq!(guide_language(&config, es, &[]), arrstr!("no"));
+        assert_eq!(guide_language(&config, es, &[]), fr);
     }
 
     #[test]
@@ -1553,5 +1696,47 @@ mod guide_tests {
         assert_eq!(test_phrase(arrstr!("en")), t!("audio.test_phrase": "en"));
         // Not translated: the acknowledgement is
         assert_eq!(test_phrase(arrstr!("fr")), t!("radio.acknowledgement": "fr"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speech_ui_open_controls_fast_poll_independently_of_dropdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let pref = Arc::<Utf8Path>::from(Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap());
+        let files = ModelFiles::new();
+        let mut voices = Voices::new(&pref, reqwest::Client::new(), files.clone());
+        let mut poll = SpeechPollState::default();
+
+        poll.sync(&mut voices, &files, false);
+        assert!(!poll.speech_ui_open);
+        assert!(!files.fast_poll_enabled());
+        assert!(!voices.ui_open_for_test());
+
+        poll.set_speech_ui_open(true, &mut voices, &files, false);
+        assert!(poll.speech_ui_open);
+        assert!(files.fast_poll_enabled());
+        assert!(voices.ui_open_for_test());
+
+        // Closing the Audio dropdown must NOT stop fast polling while Speech & Voices is open.
+        poll.dropdown_closed(&mut voices, &files, false);
+        assert!(poll.speech_ui_open);
+        assert!(files.fast_poll_enabled());
+        assert!(voices.ui_open_for_test());
+
+        // Hiding the window pauses Speech & Voices fast polling immediately.
+        poll.window_hidden(&mut voices, &files, false);
+        assert!(!poll.speech_ui_open);
+        assert!(!files.fast_poll_enabled());
+        assert!(!voices.ui_open_for_test());
+
+        // Setup guide still drives fast polling independently.
+        poll.set_guide_open(true, &mut voices, &files, false);
+        assert!(files.fast_poll_enabled());
+        poll.set_guide_open(false, &mut voices, &files, false);
+        assert!(!files.fast_poll_enabled());
     }
 }
