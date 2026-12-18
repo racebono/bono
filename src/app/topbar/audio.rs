@@ -53,6 +53,7 @@ use tokio::{
 pub(in crate::app) mod engine;
 mod gpu;
 mod parakeet;
+mod sensevoice;
 pub(in crate::app) mod voice;
 mod whisper;
 
