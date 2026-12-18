@@ -2005,7 +2005,7 @@ impl Engineer {
         let lang = spoken.unwrap_or_else(|| self.language(config));
         match self.voice(config, lang) {
             Some(lang) => {
-                let text = t!("engineer.say_again": &lang);
+                let text = t!("radio.say_again": &lang);
                 self.say(rt, config, synth, text, lang, None);
             }
             None => self.no_beep(),
@@ -2288,11 +2288,11 @@ impl Engineer {
             let lang = self.voice(config, lang).unwrap_or(lang);
             let (text, detail) = match outdated {
                 true => (
-                    t!("engineer.plugin_outdated": &lang),
+                    t!("radio.plugin_outdated": &lang),
                     t!("engineer.detail_plugin_outdated"),
                 ),
                 false => (
-                    t!("engineer.no_telemetry": &lang),
+                    t!("radio.no_telemetry": &lang),
                     t!("engineer.detail_no_telemetry"),
                 ),
             };
@@ -2956,7 +2956,7 @@ impl Engineer {
                 detail = format!("{detail} | {}", t!("engineer.detail_declined"));
                 // Its answer stops, unheard or not, as the chat only shows "say again"
                 self.drop_answers(|playback| playback.writing);
-                let say_again = t!("engineer.say_again": &turn.lang);
+                let say_again = t!("radio.say_again": &turn.lang);
                 // A voice that failed this turn would fail again, sounding a second tone
                 if turn.ends_with_tone(true) {
                     self.say(rt, config, synth, say_again, turn.lang, None);
@@ -3921,7 +3921,7 @@ mod tests {
         assert_eq!(engineer.language(&config), crate::arrstr!("es"));
         assert_eq!(
             engineer.chat.last().unwrap().text,
-            t!("engineer.no_telemetry": "en")
+            t!("radio.no_telemetry": "en")
         );
         assert!(synth.inner.contains_key(&crate::arrstr!("en")));
         assert!(!synth.inner.contains_key(&crate::arrstr!("es")));
@@ -4478,7 +4478,7 @@ mod tests {
             assert_eq!(engineer.incoming.len(), 1, "spoken: {spoken}");
             assert!(engineer.incoming[0].complete, "spoken: {spoken}");
             let reply = engineer.chat.last().unwrap();
-            assert_eq!(reply.text, t!("engineer.say_again": "en"));
+            assert_eq!(reply.text, t!("radio.say_again": "en"));
         }
     }
 

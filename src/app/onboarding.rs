@@ -17,7 +17,6 @@ use crate::{
             volume::{MAX_VOLUME, volume},
         },
     },
-    arrstr,
     config::{ArrayStr, Config, RawConfig},
     engineer::{Engineer, Speaker},
     language,
@@ -998,6 +997,7 @@ fn welcome_conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrstr;
 
     const EN: ArrayStr<2> = arrstr!("en");
     const ES: ArrayStr<2> = arrstr!("es");

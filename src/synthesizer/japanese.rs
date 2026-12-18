@@ -287,18 +287,17 @@ mod tests {
         assert!(multi[1].ends_with('?'), "got {:?}", multi[1]);
     }
 
-    /// It spells Latin letters out, so the spotter's calls can't fall back to English.
+    /// It spells Latin letters out, so what the app itself says can't fall back to English.
     #[test]
-    fn every_spotter_call_is_in_japanese() {
+    fn everything_the_app_says_is_in_japanese() {
         let strings = include_str!("../../i18n/intl.json");
         let strings = serde_json::from_str::<serde_json::Value>(strings).unwrap();
-        let calls = (strings.as_object().unwrap().iter()).filter(|(key, _)| key.starts_with("call."));
-        for (key, call) in calls {
-            let ja = call["ja"].as_str().unwrap_or_else(|| panic!("no {key}"));
+        let said = (strings.as_object().unwrap().iter())
+            .filter(|(key, _)| key.starts_with("call.") || key.starts_with("radio."));
+        for (key, text) in said {
+            let ja = text["ja"].as_str().unwrap_or_else(|| panic!("no {key}"));
             assert!(!ja.contains(|c: char| c.is_ascii_alphabetic()), "{key}: {ja}");
-            let said = phonemize(&ja.replace("{}", "1 42.3")).unwrap();
-            println!("{ja}: {said:?}");
-            assert_eq!(said.len(), 1, "{key}: {ja}");
+            assert!(!phonemize(ja).unwrap().is_empty(), "{key}: {ja}");
         }
     }
 

@@ -123,12 +123,18 @@ impl Raised {
 }
 
 /// A lap time to the tenth, as it's said: "1 42.3" (one forty-two point three), with `lang`'s
-/// decimal separator so the voice reads it as a number.
+/// decimal separator so the voice reads it as a number. In Japanese, with its units: "1分42秒3".
 fn lap_time(millis: i64, lang: ArrayStr<2>) -> String {
     let tenths = (millis.max(0) + 50) / 100;
     let (minutes, seconds, tenth) = (tenths / 600, tenths % 600 / 10, tenths % 10);
+    if &*lang == "ja" {
+        return match minutes {
+            0 => format!("{seconds}秒{tenth}"),
+            _ => format!("{minutes}分{seconds}秒{tenth}"),
+        };
+    }
     let point = match &*lang {
-        "en" | "ja" | "zh" | "ko" | "hi" | "th" => '.',
+        "en" | "zh" | "ko" | "hi" | "th" => '.',
         _ => ',',
     };
     match minutes {
@@ -5795,6 +5801,9 @@ mod tests {
             "tiempo de vuelta 1 42,3"
         );
         assert_eq!(call(102_349).words(arrstr!("it")), "tempo sul giro 1 42,3");
+        assert_eq!(call(102_349).words(arrstr!("ja")), "ラップタイム 1分42秒3");
+        assert_eq!(call(65_000).words(arrstr!("ja")), "ラップタイム 1分5秒0");
+        assert_eq!(call(58_712).words(arrstr!("ja")), "ラップタイム 58秒7");
         // Without a translation, in English, read with the voice's own decimal separator
         assert_eq!(call(102_349).words(arrstr!("fr")), "lap time 1 42,3");
         assert!(!call(102_349).said_again());

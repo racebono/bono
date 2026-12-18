@@ -1179,17 +1179,20 @@
         "uk": "Глибокий аналіз на цей тиждень вичерпано, але радіозв'язок із боксами в реальному часі працює.",
         "zh": "本周的深入分析额度已用完，但实时维修区无线电仍然可用。"
     },
-    "engineer.no_telemetry": {
+    "radio.no_telemetry": {
         "en": "No telemetry yet, get in the car.",
-        "es": "Todavía no hay telemetría, súbete al coche."
+        "es": "Todavía no hay telemetría, súbete al coche.",
+        "ja": "まだテレメトリーがありません。車に乗ってください。"
     },
-    "engineer.say_again": {
+    "radio.say_again": {
         "en": "Say again?",
-        "es": "¿Puedes repetir?"
+        "es": "¿Puedes repetir?",
+        "ja": "もう一度お願いします。"
     },
-    "engineer.plugin_outdated": {
+    "radio.plugin_outdated": {
         "en": "The game's plugin is out of date. Close the game and update it from Simulators.",
-        "es": "El plugin del juego está desactualizado. Cierra el juego y actualízalo desde Simuladores."
+        "es": "El plugin del juego está desactualizado. Cierra el juego y actualízalo desde Simuladores.",
+        "ja": "ゲームのプラグインが古くなっています。ゲームを終了して、シミュレーターのメニューから更新してください。"
     },
     "engineer.detail_plugin_outdated": {
         "en": "plugin outdated",

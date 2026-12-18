@@ -143,7 +143,7 @@ impl Acknowledgement {
     }
 }
 
-/// The app's acknowledgement in the voice language `lang` (a voice code, e.g. `es` or `no`): a
+/// The app's acknowledgement in the voice language `lang` (e.g. `es`): a
 /// short, common phrase for "received, I'll check", hard to get wrong. `None` for a language
 /// without one, which isn't acknowledged: another language's words can't be understood in its
 /// voice.
