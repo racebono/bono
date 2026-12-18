@@ -95,16 +95,13 @@ pub enum SetupState {
 struct SpeechPollState {
     speech_ui_open: bool,
     guide_open: bool,
-    legacy_menu_open: bool,
 }
 
 impl SpeechPollState {
     fn sync(&self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
         voices.set_ui_open(self.speech_ui_open);
         voices.set_guide_open(self.guide_open);
-        files.set_fast_poll(
-            self.guide_open || self.speech_ui_open || self.legacy_menu_open || pending_work,
-        );
+        files.set_fast_poll(self.guide_open || self.speech_ui_open || pending_work);
     }
 
     fn set_speech_ui_open(
@@ -130,15 +127,11 @@ impl SpeechPollState {
     }
 
     fn dropdown_closed(&mut self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
-        self.legacy_menu_open = false;
-        voices.closed();
         self.sync(voices, files, pending_work);
     }
 
     fn window_hidden(&mut self, voices: &mut Voices, files: &ModelFiles, pending_work: bool) {
         self.speech_ui_open = false;
-        self.legacy_menu_open = false;
-        voices.closed();
         self.sync(voices, files, pending_work);
     }
 }
@@ -255,12 +248,6 @@ impl AudioTopbar {
             || config.voices().is_empty()
             || config.voices().values().any(|path| !self.files.voice(path))
             || (config.voices().keys()).any(|&lang| synth.load(lang) == Some(VoiceLoad::Failed))
-    }
-
-    /// Whether something here isn't set up yet: a device that won't open, no speech to text
-    /// model, or no voice (or one that won't load).
-    pub fn needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
-        self.devices_need_setup() || self.speech_needs_setup(config, synth)
     }
 
     /// Called every frame, open or not: loads the speech to text model picked, and sets up what
@@ -612,25 +599,6 @@ impl AudioTopbar {
             ui.close();
         }
         open_speech
-    }
-
-    pub fn update(
-        &mut self,
-        rt: &Handle,
-        ss: &Subsystems,
-        ui: &mut egui::Ui,
-        config: &mut Config,
-        synth: &mut Synthesizer,
-    ) {
-        self.poll_state.legacy_menu_open = true;
-        self.files.set_fast_poll(true);
-        let now = Instant::now();
-        self.microphone
-            .update(Kind::Recording, ss, ui, config, now);
-        self.speaker.update(Kind::Playback, ss, ui, config, now);
-
-        self.stt.update(rt, config, ui, &self.voices.getting());
-        self.voices.update(rt, config, ui, synth);
     }
 
     pub fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {
@@ -1530,12 +1498,6 @@ impl Deletion {
     fn running(&self) -> bool {
         matches!(&self.0, Some(MaybeDone::Task(task)) if !task.is_finished())
     }
-}
-
-/// Leaves room for a list's scroll bar, which otherwise widens over the buttons at its rows' ends.
-fn scroll_bar_beside(ui: &mut egui::Ui) {
-    let scroll = &mut ui.spacing_mut().scroll;
-    scroll.floating_allocated_width = scroll.bar_width;
 }
 
 #[cfg(test)]

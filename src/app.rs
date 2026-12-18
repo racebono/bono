@@ -4,7 +4,8 @@ use crate::{
         chat::Chat,
         onboarding::Onboarding,
         recordings::{RecordingsWindow, show_open_folder_dialog},
-        topbar::Topbar,
+        settings::{SettingsTab, SettingsWindow},
+        topbar::{Topbar, compute_badges},
     },
     button::{Button, ButtonWatcher, Joysticks},
     config::{Config, RawConfig},
@@ -172,7 +173,8 @@ struct UiSnapshot {
     engineer_thinking: bool,
     analyst_entitled: bool,
     settings_setup: bool,
-    audio_setup: bool,
+    audio_devices_setup: bool,
+    speech_setup: bool,
     audio_ui_key: (bool, bool, bool, bool, bool, bool, u64, u64),
     provider_setup: bool,
     simulators_setup: bool,
@@ -183,6 +185,7 @@ struct UiSnapshot {
     account_busy: bool,
     update_key: (u8, bool, bool, u16),
     onboarding_open: bool,
+    settings_window_key: (bool, SettingsTab, bool),
     recordings_ui_key: (bool, u64, u8, bool),
     recordings_gen: u64,
     recordings_root_unavailable: bool,
@@ -692,6 +695,10 @@ impl AppState {
             .topbar
             .audio
             .set_guide_open(window_visible && onboarding_open);
+        self.gui
+            .topbar
+            .audio
+            .set_speech_ui_open(window_visible && self.gui.settings_window.is_speech_tab_open());
         self.gui.topbar.poll(
             rt,
             &self.subsystems,
@@ -787,8 +794,13 @@ impl AppState {
             .map(|entry| entry.text.len() + entry.detail.as_ref().map_or(0, String::len))
             .sum();
 
-        let settings_setup = self.config.get().talk_button().is_none();
-        let audio_setup = self.gui.topbar.audio.needs_setup(&self.config, &self.synth);
+        let talk_button_missing = self.config.get().talk_button().is_none();
+        let audio_devices_setup = self.gui.topbar.audio.devices_need_setup();
+        let speech_setup = self
+            .gui
+            .topbar
+            .audio
+            .speech_needs_setup(&self.config, &self.synth);
         let audio_ui_key = self.gui.topbar.audio.ui_state_key(rt);
         let provider_setup = self.gui.topbar.provider.needs_setup(rt, &self.config);
         let simulators_setup = self.gui.topbar.simulators.needs_setup();
@@ -801,6 +813,7 @@ impl AppState {
             .map(|account| matches!(account.status(), AccountStatus::SignedIn(_)));
         let text_scale_bits = self.config.get().text_scale().to_bits();
 
+        let settings_window_key = self.gui.settings_window.ui_state_key();
         let recordings_ui_key = self.gui.recordings_window.ui_state_key();
         let recordings_gen = self
             .recordings
@@ -815,6 +828,15 @@ impl AppState {
             .as_ref()
             .and_then(RecordingsManager::finalization_progress)
             .map(|s| (s.files_done, s.files_total, s.chunks_done, s.chunks_total));
+        let badges = compute_badges(
+            talk_button_missing,
+            recordings_root_unavailable,
+            audio_devices_setup,
+            speech_setup,
+            provider_setup,
+            simulators_setup,
+            self.gui.topbar.update.ready(),
+        );
 
         UiSnapshot {
             sim_name,
@@ -824,8 +846,9 @@ impl AppState {
             chat_total_bytes,
             engineer_thinking: self.engineer.is_thinking(),
             analyst_entitled: self.engineer.analyst_entitled(),
-            settings_setup,
-            audio_setup,
+            settings_setup: badges.settings_setup,
+            audio_devices_setup,
+            speech_setup,
             audio_ui_key,
             provider_setup,
             simulators_setup,
@@ -836,6 +859,7 @@ impl AppState {
             account_busy: self.gui.topbar.account.is_busy(),
             update_key: self.gui.topbar.update.ui_state_key(),
             onboarding_open: self.gui.onboarding.is_open(),
+            settings_window_key,
             recordings_ui_key,
             recordings_gen,
             recordings_root_unavailable,
@@ -922,6 +946,7 @@ pub struct Gui {
     pub topbar: Topbar,
     chat: Chat,
     onboarding: Onboarding,
+    settings_window: SettingsWindow,
     recordings_window: RecordingsWindow,
     applied_text_scale: Option<f32>,
 }
@@ -938,6 +963,7 @@ impl Gui {
             topbar: Topbar::new(pref_path, ss, config, client, account),
             chat: Chat::default(),
             onboarding: Onboarding::new(config),
+            settings_window: SettingsWindow::default(),
             recordings_window: RecordingsWindow::default(),
             applied_text_scale: None,
         }
@@ -960,17 +986,37 @@ impl Gui {
         active_db: Option<&std::path::Path>,
         sim_running: bool,
     ) -> Option<String> {
-        let action = self.topbar.update(
-            rt, ss, ui, config, synth, simulators, engineer, account, recordings,
-        );
-        if action.open_guide {
-            self.onboarding.open();
+        let action = self
+            .topbar
+            .update(rt, ss, ui, config, synth, simulators, recordings);
+        if action.toggle_settings {
+            self.settings_window.open_toggle();
+        }
+        if let Some(tab) = action.open_settings_tab {
+            self.settings_window.open_tab(tab);
         }
         if action.open_recordings {
             self.recordings_window.open();
         }
         let talk_toggle = *config.get().talk_toggle();
         let question = self.chat.update(ui, engineer, talk_toggle);
+        let settings_action = self.settings_window.update(
+            rt,
+            ss,
+            ui.ctx(),
+            config,
+            &mut self.topbar,
+            synth,
+            engineer,
+            account,
+            recordings,
+        );
+        if settings_action.open_recordings {
+            self.recordings_window.open();
+        }
+        if settings_action.open_guide {
+            self.onboarding.open();
+        }
         self.onboarding.update(
             rt,
             ss,
@@ -984,10 +1030,12 @@ impl Gui {
         );
         self.recordings_window
             .update(rt, ui.ctx(), recordings, active_db, sim_running);
-        // Not over the setup guide or recordings modal
+        // Not over the setup guide, settings modal, or recordings modal
         (self.topbar.update).popup(
             ui.ctx(),
-            self.onboarding.is_open() || self.recordings_window.is_open(),
+            self.onboarding.is_open()
+                || self.recordings_window.is_open()
+                || self.settings_window.is_open(),
         );
         question
     }
@@ -995,12 +1043,13 @@ impl Gui {
     /// Cancels pending button rebinds and pauses menu-open polling when the window becomes hidden.
     fn window_hidden(&mut self) {
         self.topbar.window_hidden();
+        self.settings_window.window_hidden();
         self.onboarding.window_hidden();
     }
 
     /// Whether a button being changed waits for a press.
     fn changing_button(&self) -> bool {
-        self.topbar.settings.changing_button() || self.onboarding.changing_button()
+        self.settings_window.changing_button() || self.onboarding.changing_button()
     }
 
     fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {

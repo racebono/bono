@@ -8,7 +8,7 @@ use crate::{
             sensevoice::{self, SenseVoice, Transcript},
         },
         engineer::heard_language_combo,
-        section_header, setup_label, size_text,
+        section_header, size_text,
     },
     button::ConfigButton,
     config::{ArrayStr, Config, RawConfig},
@@ -107,20 +107,6 @@ impl Stt {
         }
     }
 
-    /// The Speech To Text menu. `getting`: the languages whose voice is being set up.
-    pub fn update(
-        &mut self,
-        rt: &Handle,
-        config: &mut Config,
-        ui: &mut egui::Ui,
-        getting: &[ArrayStr<2>],
-    ) {
-        let label = setup_label(self.missing(&config.get(), getting), t!("audio.speech_to_text"));
-        ui.menu_button(label, |ui| {
-            self.note(rt, config, ui, getting, false);
-        });
-    }
-
     /// Renders the inline Speech Recognition card for `Settings → Speech & Voices`.
     pub fn update_panel(
         &mut self,
@@ -133,7 +119,7 @@ impl Stt {
             ui.set_width(ui.available_width());
             section_header(ui, t!("speech.section_recognition"));
             ui.add_space(2.0);
-            self.note(rt, config, ui, getting, true);
+            self.note(rt, config, ui, getting);
         });
     }
 
@@ -150,7 +136,6 @@ impl Stt {
         config: &mut Config,
         ui: &mut egui::Ui,
         getting: &[ArrayStr<2>],
-        inline_heard_picker: bool,
     ) {
         let wanted = self.wanted(&config.get(), getting);
         let active_engine = self.engine();
@@ -160,14 +145,14 @@ impl Stt {
         match engine::note(wanted, active_engine, failed) {
             Note::Using(engine, why) => {
                 ui.strong(t!("audio.stt_using", engine = engine_name(engine)));
-                why_text(ui, engine, &why, config, inline_heard_picker);
+                why_text(ui, engine, &why, config);
             }
             Note::Missing { wanted, used, why } => {
                 match used {
                     Some(used) => warning(ui, t!("audio.stt_still", engine = engine_name(used))),
                     None => warning(ui, t!("audio.stt_none").into()),
                 }
-                why_text(ui, wanted, &why, config, inline_heard_picker);
+                why_text(ui, wanted, &why, config);
                 self.download_control(ui, wanted);
             }
             Note::Failed(engine) => {
@@ -650,13 +635,7 @@ fn language_names(langs: &[ArrayStr<2>]) -> String {
         .join(", ")
 }
 
-fn why_text(
-    ui: &mut egui::Ui,
-    engine: Engine,
-    why: &Why,
-    config: &mut Config,
-    inline_heard_picker: bool,
-) {
+fn why_text(ui: &mut egui::Ui, engine: Engine, why: &Why, config: &mut Config) {
     match why {
         Why::Known(langs) => {
             ui.label(t!(
@@ -665,7 +644,7 @@ fn why_text(
                 languages = language_names(langs)
             ));
         }
-        Why::NeedsHeardLanguage(langs) if inline_heard_picker => {
+        Why::NeedsHeardLanguage(langs) => {
             warning(
                 ui,
                 t!(
@@ -674,17 +653,6 @@ fn why_text(
                 ),
             );
             heard_language_combo(ui, "stt_inline_heard_language", config);
-        }
-        Why::NeedsHeardLanguage(langs) => {
-            warning(
-                ui,
-                t!(
-                    "audio.stt_needs_heard_language",
-                    languages = language_names(langs),
-                    menu = format!("{} › {}", t!("settings"), t!("settings.tab_engineer")),
-                    setting = t!("engineer.heard_language")
-                ),
-            );
         }
     }
 }

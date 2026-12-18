@@ -4,7 +4,7 @@
 use crate::{
     Download,
     app::topbar::{
-        audio::{Deletion, SetupItem, SetupState, scroll_bar_beside},
+        audio::{Deletion, SetupItem, SetupState},
         setup_label, size_text,
     },
     config::{ArrayStr, Config, RawConfig},
@@ -101,8 +101,6 @@ pub struct Voices {
     /// The recommended voices the setup guide asked for
     setup: Vec<Setup>,
     files: super::ModelFiles,
-    /// Whether the legacy Voices submenu is currently open
-    menu_open: bool,
     /// Whether the Speech & Voices settings tab is currently open
     ui_open: bool,
     /// Whether the setup guide is currently open
@@ -172,17 +170,11 @@ impl Voices {
             files,
             catalog: Self::fetch_catalog(pref_path.clone(), client.clone(), 3),
             pref_path,
-            menu_open: false,
             ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
         };
-    }
-
-    /// Marks the Voices menu closed so catalog disk polling pauses when no setup/download is active.
-    pub fn closed(&mut self) {
-        self.menu_open = false;
     }
 
     /// Keeps catalog disk polling active while the Speech & Voices settings tab is open.
@@ -236,8 +228,7 @@ impl Voices {
         self.had_running_deletion = any_running_deletion;
 
         let pending_setup = has_pending_setup(&self.setup, catalog);
-        let active_disk = self.menu_open
-            || self.ui_open
+        let active_disk = self.ui_open
             || self.guide_open
             || pending_setup
             || any_downloading
@@ -524,110 +515,6 @@ impl Voices {
         ui.strong(heading);
         ui.add_space(4.0);
         language.update_inline(rt, ui, client, config, on_disk.as_ref(), synth, setup);
-    }
-
-    pub fn update(
-        &mut self,
-        rt: &Handle,
-        config: &mut Config,
-        ui: &mut egui::Ui,
-        synth: &mut Synthesizer,
-    ) {
-        // The languages whose voice won't load
-        let load_failed: Vec<ArrayStr<2>> = (config.get().voices().keys().copied())
-            .filter(|&lang| synth.load(lang) == Some(VoiceLoad::Failed))
-            .collect();
-        let pending = self.catalog.update(rt).is_none();
-        let failed = matches!(self.catalog, MaybeDone::Done(None));
-        if pending || failed {
-            ui.menu_button(
-                setup_label(
-                    config.get().voices().is_empty()
-                        || (config.get().voices().values()).any(|path| !self.files.voice(path))
-                        || !load_failed.is_empty(),
-                    t!("audio.text_to_speech"),
-                ),
-                |ui| {
-                    if ui
-                        .add_enabled(failed, egui::Button::new(t!("onboarding.retry")))
-                        .clicked()
-                    {
-                        self.retry_catalog();
-                    }
-                    if pending {
-                        ui.spinner();
-                    }
-                },
-            );
-            return;
-        }
-        let client = &self.client;
-        let catalog = match self.catalog.update(rt) {
-            Some(Some(catalog)) => Some(catalog),
-            Some(None) | None => None,
-        };
-
-        // Without any voice, the app's language is the one to get one for
-        let missing = config.get().voices().is_empty()
-            || config
-                .get()
-                .voices()
-                .values()
-                .any(|path| !self.files.voice(path));
-        let locale = config.get().locale().clone();
-        let suggested = ArrayStr::<2>::from_str(locale.split('-').next().unwrap_or_default());
-
-        let setup = &mut self.setup;
-        let mut menu_open = false;
-        ui.add_enabled_ui(catalog.is_some(), |ui| {
-            let label = setup_label(
-                missing || !load_failed.is_empty(),
-                t!("audio.text_to_speech"),
-            );
-            let menu = ui.menu_button(label, |ui| {
-                let Some(catalog) = catalog else {
-                    return;
-                };
-                catalog.set_disk_polling(true);
-
-                // Copied out so the poller isn't blocked while the menu is drawn
-                let on_disk = catalog.on_disk.borrow().clone();
-
-                egui::ScrollArea::vertical()
-                    .max_height(400.0)
-                    .show(ui, |ui| {
-                        for language in &mut catalog.languages {
-                            let has_voice = config.get().voices().contains_key(&language.code);
-                            let mut label = RichText::new(format!(
-                                "{} ({})",
-                                language.name_english, language.name_native
-                            ));
-                            if has_voice {
-                                label = label.strong();
-                            }
-
-                            let label = setup_label(
-                                (missing && Some(language.code) == suggested)
-                                    || load_failed.contains(&language.code),
-                                label,
-                            );
-                            ui.menu_button(label, |ui| {
-                                language.update(
-                                    rt,
-                                    ui,
-                                    client,
-                                    config,
-                                    on_disk.as_ref(),
-                                    synth,
-                                    setup,
-                                );
-                            });
-                        }
-                    });
-            });
-            menu_open = menu.inner.is_some();
-        });
-        self.menu_open = menu_open;
     }
 
     /// Whether a voice is still being deleted.
@@ -945,20 +832,7 @@ struct Language {
 }
 
 impl Language {
-    fn update(
-        &mut self,
-        rt: &Handle,
-        ui: &mut egui::Ui,
-        client: &reqwest::Client,
-        config: &mut Config,
-        on_disk: Option<&(Vec<bool>, Instant)>,
-        synth: &mut Synthesizer,
-        setup: &mut Vec<Setup>,
-    ) {
-        scroll_bar_beside(ui);
-        self.render_table(rt, ui, client, config, on_disk, synth, setup, true);
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn update_inline(
         &mut self,
         rt: &Handle,
@@ -969,58 +843,42 @@ impl Language {
         synth: &mut Synthesizer,
         setup: &mut Vec<Setup>,
     ) {
-        egui::ScrollArea::horizontal()
-            .id_salt(("piper-voices-hscroll", self.code))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                self.render_table(rt, ui, client, config, on_disk, synth, setup, false);
-            });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_table(
-        &mut self,
-        rt: &Handle,
-        ui: &mut egui::Ui,
-        client: &reqwest::Client,
-        config: &mut Config,
-        on_disk: Option<&(Vec<bool>, Instant)>,
-        synth: &mut Synthesizer,
-        setup: &mut Vec<Setup>,
-        vscroll: bool,
-    ) {
         let code = self.code;
         let voices = &mut self.voices;
         let em = ui.text_style_height(&egui::TextStyle::Body);
         let header_height = (em * 1.4).max(20.0);
         let row_height = (em * 1.45).max(20.0);
 
-        egui_extras::TableBuilder::new(ui)
-            .id_salt(("piper-voices", code, vscroll))
-            .vscroll(vscroll)
-            .striped(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .columns(Column::auto(), 5)
-            .column(Column::remainder())
-            .header(header_height, |mut header| {
-                for title in [
-                    t!("audio.voice"),
-                    t!("audio.region"),
-                    t!("audio.quality"),
-                    t!("audio.speakers"),
-                    t!("audio.size"),
-                ] {
-                    header.col(|ui| {
-                        ui.strong(title);
-                    });
-                }
-                header.col(|_| {});
-            })
-            .body(|mut body| {
-                config.maybe_update(|config| {
-                    let mut updated = false;
-                    for voice in voices {
-                        body.row(row_height, |mut row| {
+        egui::ScrollArea::horizontal()
+            .id_salt(("piper-voices-hscroll", code))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui_extras::TableBuilder::new(ui)
+                    .id_salt(("piper-voices", code))
+                    .vscroll(false)
+                    .striped(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .columns(Column::auto(), 5)
+                    .column(Column::remainder())
+                    .header(header_height, |mut header| {
+                        for title in [
+                            t!("audio.voice"),
+                            t!("audio.region"),
+                            t!("audio.quality"),
+                            t!("audio.speakers"),
+                            t!("audio.size"),
+                        ] {
+                            header.col(|ui| {
+                                ui.strong(title);
+                            });
+                        }
+                        header.col(|_| {});
+                    })
+                    .body(|mut body| {
+                        config.maybe_update(|config| {
+                            let mut updated = false;
+                            for voice in voices {
+                                body.row(row_height, |mut row| {
                             row.col(|ui| {
                                 ui.label(&voice.name);
                             });
@@ -1105,6 +963,7 @@ impl Language {
                     }
                     return updated;
                 });
+            });
             });
     }
 }
@@ -1441,7 +1300,6 @@ mod tests {
             client: reqwest::Client::new(),
             setup: Vec::new(),
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
             ui_open: false,
             guide_open: false,
             had_active_download: false,
@@ -1501,7 +1359,6 @@ mod tests {
             client: reqwest::Client::new(),
             setup: Vec::new(),
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
             ui_open: false,
             guide_open: false,
             had_active_download: false,
@@ -1542,7 +1399,6 @@ mod tests {
                 replace_since: None,
             }],
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
             ui_open: false,
             guide_open: false,
             had_active_download: false,
@@ -1581,7 +1437,6 @@ mod tests {
                 replace_since: None,
             }],
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
             ui_open: false,
             guide_open: false,
             had_active_download: false,

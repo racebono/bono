@@ -7,7 +7,7 @@ use crate::{
             app_language,
             engine::{self, Why},
         },
-        combo, pick, section_header,
+        combo, section_header,
     },
     config::{ArrayStr, Config, EngineerStyle, ModelProvider, RawConfig},
     language,
@@ -18,67 +18,6 @@ use bono_i18n::t;
 pub struct EngineerTopbar;
 
 impl EngineerTopbar {
-    /// `analyst_entitled`: whether the signed-in account may use the race analyst, which shows its
-    /// toggle
-    pub fn update(&mut self, ui: &mut egui::Ui, config: &mut Config, analyst_entitled: bool) {
-        config.maybe_update(|raw| {
-            let mut spoken = vec![(None, t!("engineer.pilots_language").to_owned())];
-            spoken.extend(
-                raw.voices()
-                    .keys()
-                    .map(|&code| (Some(code), language::ui_name(code))),
-            );
-            let mut changed = pick(
-                ui,
-                t!("engineer.spoken_language"),
-                *raw.spoken_language(),
-                &mut raw.spoken_language,
-                spoken,
-                |lang| match lang {
-                    Some(code) => t!("spotter.no_voice", language = language::ui_name(*code)),
-                    None => t!("engineer.pilots_language").into(),
-                },
-            )
-            .on_hover_text(t!("engineer.spoken_language_hover"))
-            .changed();
-
-            changed |= pick(
-                ui,
-                t!("engineer.heard_language"),
-                *raw.heard_language(),
-                &mut raw.heard_language,
-                heard_language_options(),
-                |lang| {
-                    lang.map(language::ui_name)
-                        .unwrap_or_else(|| t!("engineer.detect_language").into())
-                },
-            )
-            .on_hover_text(t!("engineer.heard_language_hover"))
-            .changed();
-            changed
-        });
-        if let Some(langs) = heard_language_conflict(&config.get()) {
-            show_heard_language_conflict(ui, &langs);
-        }
-        config.maybe_update(|raw| {
-            let name = |style: &EngineerStyle| match style {
-                EngineerStyle::Spicy => t!("engineer.style_spicy"),
-                EngineerStyle::Neutral => t!("engineer.style_neutral"),
-            };
-            pick(
-                ui,
-                t!("engineer.style"),
-                *raw.engineer_style(),
-                &mut raw.engineer_style,
-                [EngineerStyle::Spicy, EngineerStyle::Neutral].map(|s| (s, name(&s).to_owned())),
-                |style| name(style).into(),
-            )
-            .on_hover_text(t!("engineer.style_hover"))
-            .changed()
-        });
-        behavior_toggles(ui, config, analyst_entitled);
-    }
-
     /// Renders the `Settings → Engineer` tab using `egui::ComboBox` pickers.
     pub fn update_modal(
         &mut self,

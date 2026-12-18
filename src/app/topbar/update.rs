@@ -5,7 +5,6 @@ use crate::{
     update::{self, Channel, Release, Staging},
 };
 use bono_i18n::t;
-use egui::IntoAtoms;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
@@ -156,17 +155,6 @@ impl UpdateTopbar {
         (tag, self.popup, self.failure_popup, progress)
     }
 
-    /// The menu's label: with a sign when a new version is ready to install.
-    pub fn label(&self) -> egui::Atoms<'static> {
-        let mut atoms = t!("update").into_atoms();
-        if self.ready() {
-            atoms.push_left(
-                egui::RichText::new(egui_phosphor::bold::ARROW_CIRCLE_UP).color(READY_COLOR),
-            );
-        }
-        atoms
-    }
-
     /// Follows what's going on, even while the menu is closed.
     pub fn poll(&mut self, rt: &Handle, ss: &Subsystems) {
         let state = std::mem::replace(&mut self.state, State::Unsupported);
@@ -268,17 +256,8 @@ impl UpdateTopbar {
         };
     }
 
-    pub fn update(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(320.0);
-        self.body(ui);
-    }
-
     /// Renders the `Settings → Updates` tab using the full available modal width.
     pub fn update_modal(&mut self, ui: &mut egui::Ui) {
-        self.body(ui);
-    }
-
-    fn body(&mut self, ui: &mut egui::Ui) {
         let channel = match Channel::current() {
             Channel::Stable => t!("update.stable"),
             Channel::Nightly => t!("update.nightly"),
