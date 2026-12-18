@@ -76,7 +76,6 @@ sysinfo = { version = "0.40.1", default-features = false, features = [
 # Which language a typed question is in. Each language's model is built into the binary (a few
 # MB each), so only common ones are by default: `all-languages` adds the rest that have voices
 lingua = { version = "1.8.0", default-features = false, features = [
-    "catalan",
     "chinese",
     "dutch",
     "english",
@@ -143,48 +142,23 @@ intel-sycl = ["whisper-rs/intel-sycl"]
 openblas = ["whisper-rs/openblas"]
 # Windows, Linux. Needs the Vulkan SDK (`VULKAN_SDK`)
 vulkan = ["whisper-rs/vulkan", "dep:ash"]
-# Detects typed questions in every language there are voices for (about 180 MB more)
+# Detects typed questions in every supported language (adds the 15 European languages not built in by default)
 all-languages = [
-    "lingua/albanian",
-    "lingua/arabic",
-    "lingua/armenian",
-    "lingua/basque",
-    "lingua/bengali",
-    "lingua/bokmal",
     "lingua/bulgarian",
-    "lingua/catalan",
     "lingua/czech",
     "lingua/danish",
     "lingua/estonian",
     "lingua/finnish",
-    "lingua/georgian",
     "lingua/greek",
-    "lingua/hebrew",
-    "lingua/hindi",
     "lingua/hungarian",
-    "lingua/icelandic",
-    "lingua/indonesian",
-    "lingua/kazakh",
     "lingua/latvian",
-    "lingua/lithuanian",
-    "lingua/marathi",
-    "lingua/nynorsk",
-    "lingua/persian",
     "lingua/polish",
     "lingua/romanian",
     "lingua/russian",
-    "lingua/serbian",
     "lingua/slovak",
     "lingua/slovene",
-    "lingua/swahili",
     "lingua/swedish",
-    "lingua/telugu",
-    "lingua/thai",
-    "lingua/turkish",
     "lingua/ukrainian",
-    "lingua/urdu",
-    "lingua/vietnamese",
-    "lingua/welsh",
 ]
 
 [workspace]

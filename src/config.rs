@@ -29,12 +29,7 @@ impl Config {
     pub async fn new(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_owned();
         let mut data = load_config(&path).await?;
-        let changed = !set_locale(data.locale());
-
-        if changed {
-            log::warn!("Invalid config locale.");
-            data.locale.set("en-US".into());
-        }
+        let changed = sanitize_config(&mut data);
 
         let (send, mut recv) = tokio::sync::watch::channel(data);
         if changed {
@@ -100,6 +95,60 @@ impl Config {
             raw.height.set(h);
         });
     }
+}
+
+/// Validates `data`'s UI locale and speech languages against [`crate::language::SUPPORTED`],
+/// resetting unsupported entries so post-load callers can rely on every language being supported.
+fn sanitize_config(data: &mut RawConfig) -> bool {
+    let mut changed = false;
+
+    let valid_locale = bono_i18n::locales!().contains(&data.locale().as_str())
+        && set_locale(data.locale());
+    if !valid_locale {
+        log::warn!("Unsupported or invalid config locale '{}'; falling back to en-US", data.locale());
+        data.locale.set("en-US".into());
+        let _ = set_locale("en-US");
+        changed = true;
+    }
+
+    if data.voices().keys().any(|&code| !crate::language::is_supported(code)) {
+        let mut voices = data.voices().clone();
+        voices.retain(|&code, _| {
+            let keep = crate::language::is_supported(code);
+            if !keep {
+                log::warn!("Removing unsupported voice language '{code}' from config");
+            }
+            keep
+        });
+        data.voices.set(voices);
+        changed = true;
+    }
+
+    if let Some(code) = *data.heard_language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported heard_language '{code}' from config");
+        data.heard_language.set(None);
+        changed = true;
+    }
+
+    if let Some(code) = *data.spoken_language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported spoken_language '{code}' from config");
+        data.spoken_language.set(None);
+        changed = true;
+    }
+
+    if let Some(code) = *data.spotter.language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported spotter language '{code}' from config");
+        data.spotter.language.set(None);
+        changed = true;
+    }
+
+    changed
 }
 
 /// Never open the destination for writing: readers see either the old or the new JSON.
@@ -1313,5 +1362,32 @@ mod tests {
         let loaded = serde_json::from_str::<RawConfig>(r#"{"recordings_max_mib": 4096}"#).unwrap();
         let saved = serde_json::to_string(&loaded).unwrap();
         assert!(!saved.contains("recordings_max_mib"));
+    }
+
+    #[tokio::test]
+    async fn sanitizes_removed_locale_and_unsupported_languages_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "locale": "ca-ES",
+                "voices": {"en": "en.onnx", "ca": "ca.onnx", "no": "no.onnx", "ja": "ja.onnx"},
+                "heard_language": "tr",
+                "spoken_language": "ca",
+                "spotter": {"language": "no"}
+            }"#,
+        )
+        .unwrap();
+        let config = Config::new(&path).await.unwrap();
+        let raw = config.get();
+        assert_eq!(raw.locale(), "en-US");
+        assert_eq!(
+            raw.voices().keys().copied().collect::<Vec<_>>(),
+            vec![crate::arrstr!("en"), crate::arrstr!("ja")]
+        );
+        assert_eq!(*raw.heard_language(), None);
+        assert_eq!(*raw.spoken_language(), None);
+        assert_eq!(*raw.spotter.language(), None);
     }
 }

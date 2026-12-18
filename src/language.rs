@@ -1,12 +1,84 @@
-//! Which language a typed question is in, so the answer (which Claude writes in the pilot's
-//! language) is spoken in that language's voice. Questions asked on the radio don't need it:
-//! whisper says which language they're in.
+//! Supported languages and text language detection.
+//!
+//! [`SUPPORTED`] is the single authoritative catalog of the 25 languages that Bono supports
+//! end-to-end for both local speech recognition and text to speech.
 
 use crate::{config::ArrayStr, task::Task};
 use camino::Utf8PathBuf;
 use lingua::{Language, LanguageDetectorBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::runtime::Handle;
+
+/// Which local STT engine(s) hear a supported language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SttSupport {
+    Parakeet,
+    SenseVoice,
+    Both,
+}
+
+/// A language supported end-to-end by Bono (both STT and TTS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupportedLanguage {
+    pub code: &'static str,
+    pub english: &'static str,
+    pub native: &'static str,
+    pub stt: SttSupport,
+    pub recommended_voice: &'static str,
+}
+
+const fn lang(
+    code: &'static str,
+    english: &'static str,
+    native: &'static str,
+    stt: SttSupport,
+    recommended_voice: &'static str,
+) -> SupportedLanguage {
+    SupportedLanguage {
+        code,
+        english,
+        native,
+        stt,
+        recommended_voice,
+    }
+}
+
+/// The 25 languages Bono supports for both STT (Parakeet v3 / SenseVoiceSmall) and TTS (Piper).
+pub const SUPPORTED: [SupportedLanguage; 25] = [
+    lang("bg", "Bulgarian", "Български", SttSupport::Parakeet, "bg_BG-dimitar-medium"),
+    lang("cs", "Czech", "Čeština", SttSupport::Parakeet, "cs_CZ-jirka-medium"),
+    lang("da", "Danish", "Dansk", SttSupport::Parakeet, "da_DK-talesyntese-medium"),
+    lang("de", "German", "Deutsch", SttSupport::Parakeet, "de_DE-thorsten-medium"),
+    lang("el", "Greek", "Ελληνικά", SttSupport::Parakeet, "el_GR-joy-medium"),
+    lang("en", "English", "English", SttSupport::Both, "en_US-mike-medium"),
+    lang("es", "Spanish", "Español", SttSupport::Parakeet, "es_ES-davefx-medium"),
+    lang("et", "Estonian", "Eesti", SttSupport::Parakeet, "et_EE-news-medium"),
+    lang("fi", "Finnish", "Suomi", SttSupport::Parakeet, "fi_FI-harri-medium"),
+    lang("fr", "French", "Français", SttSupport::Parakeet, "fr_FR-siwis-medium"),
+    lang("hu", "Hungarian", "Magyar", SttSupport::Parakeet, "hu_HU-anna-medium"),
+    lang("it", "Italian", "Italiano", SttSupport::Parakeet, "it_IT-paola-medium"),
+    lang("ja", "Japanese", "日本語", SttSupport::SenseVoice, "ja_JP-hi_fi_captain-medium"),
+    lang("ko", "Korean", "한국어", SttSupport::SenseVoice, "ko_KR-kss-medium"),
+    lang("lv", "Latvian", "Latviešu", SttSupport::Parakeet, "lv_LV-aivars-medium"),
+    lang("nl", "Dutch", "Nederlands", SttSupport::Parakeet, "nl_NL-alex-medium"),
+    lang("pl", "Polish", "Polski", SttSupport::Parakeet, "pl_PL-darkman-medium"),
+    lang("pt", "Portuguese", "Português", SttSupport::Parakeet, "pt_BR-faber-medium"),
+    lang("ro", "Romanian", "Română", SttSupport::Parakeet, "ro_RO-mihai-medium"),
+    lang("ru", "Russian", "Русский", SttSupport::Parakeet, "ru_RU-denis-medium"),
+    lang("sk", "Slovak", "Slovenčina", SttSupport::Parakeet, "sk_SK-lili-medium"),
+    lang("sl", "Slovenian", "Slovenščina", SttSupport::Parakeet, "sl_SI-artur-medium"),
+    lang("sv", "Swedish", "Svenska", SttSupport::Parakeet, "sv_SE-lisa-medium"),
+    lang("uk", "Ukrainian", "Українська", SttSupport::Parakeet, "uk_UA-mykyta-high"),
+    lang("zh", "Chinese", "中文", SttSupport::SenseVoice, "zh_CN-huayan-medium"),
+];
+
+pub fn supported(code: ArrayStr<2>) -> Option<&'static SupportedLanguage> {
+    SUPPORTED.iter().find(|entry| entry.code == &*code)
+}
+
+pub fn is_supported(code: ArrayStr<2>) -> bool {
+    supported(code).is_some()
+}
 
 /// How much likelier the language has to be than the next one: short questions ("gap?") often
 /// aren't in any language in particular.
@@ -95,36 +167,19 @@ pub fn reply_note(code: ArrayStr<2>) -> String {
     format!("[Reply in {language}.]")
 }
 
-/// The English name of the language with `code` (as the voices have it), if `lingua` (as built,
-/// see the `all-languages` feature) or Whisper knows it.
+/// The English name of the language with `code`, if it is in [`SUPPORTED`].
 pub fn name(code: ArrayStr<2>) -> Option<String> {
-    let lingua = match &*code {
-        // Norwegian's voices are Bokmål's
-        "no" => "nb",
-        code => code,
-    };
-    if let Ok(iso) = lingua.parse::<lingua::IsoCode639_1>() {
-        return Some(Language::from_iso_code_639_1(&iso).to_string());
-    }
-    // `get_lang_id` panics on a NUL, which a hand-edited config could have
-    if code.contains('\0') {
-        return None;
-    }
-    let name = whisper_rs::get_lang_str_full(whisper_rs::get_lang_id(&code)?)?;
-    let mut chars = name.chars();
-    Some(chars.next()?.to_uppercase().collect::<String>() + chars.as_str())
+    supported(code).map(|entry| entry.english.to_owned())
 }
 
-/// The name of the language with `code` (as the voices have it), in the app's language: in
-/// English for those the app hasn't translated, or its code if neither `lingua` nor Whisper knows
-/// it.
+/// The name of the language with `code` in the app's language: in English for those the app
+/// hasn't translated, or its code if unsupported.
 pub fn ui_name(code: ArrayStr<2>) -> String {
     use bono_i18n::t;
 
     let name = match &*code {
         "en" => t!("lang.en"),
         "es" => t!("lang.es"),
-        "ca" => t!("lang.ca"),
         "fr" => t!("lang.fr"),
         "de" => t!("lang.de"),
         "it" => t!("lang.it"),
@@ -166,11 +221,23 @@ mod tests {
     use crate::arrstr;
 
     #[test]
-    fn names_languages_that_are_not_built_in() {
-        assert_eq!(ui_name(arrstr!("eu")), "Basque");
-        // `lingua` names it after Bokmål, when it's built in
-        #[cfg(not(feature = "all-languages"))]
-        assert_eq!(ui_name(arrstr!("no")), "Norwegian");
+    fn supported_catalog_has_25_unique_languages() {
+        assert_eq!(SUPPORTED.len(), 25);
+        let codes: BTreeSet<&str> = SUPPORTED.iter().map(|l| l.code).collect();
+        assert_eq!(codes.len(), 25);
+        for lang in SUPPORTED {
+            let code = ArrayStr::<2>::from_str(lang.code).unwrap();
+            assert!(is_supported(code), "{}", lang.code);
+            assert_eq!(name(code).as_deref(), Some(lang.english));
+            assert!(lang.recommended_voice.starts_with(&format!("{}_", lang.code)));
+        }
+        assert!(!is_supported(arrstr!("ca")));
+        assert!(!is_supported(arrstr!("no")));
+        assert!(is_supported(arrstr!("ja")));
+        assert_eq!(supported(arrstr!("en")).unwrap().stt, SttSupport::Both);
+        assert_eq!(supported(arrstr!("ja")).unwrap().stt, SttSupport::SenseVoice);
+        assert_eq!(supported(arrstr!("es")).unwrap().stt, SttSupport::Parakeet);
+        assert_eq!(name(arrstr!("ca")), None);
         assert_eq!(ui_name(arrstr!("xx")), "xx");
         assert_eq!(ui_name(ArrayStr::from_str("e\0").unwrap()), "e\0");
         assert_eq!(reply_note(arrstr!("pl")), "[Reply in Polish.]");

@@ -343,17 +343,6 @@ fn character(name: &str) -> Option<char> {
 mod tests {
     use super::*;
 
-    /// The voice codes of every language the app tells apart (`lingua`'s, by default and with
-    /// `all-languages`), as [`crate::language::voice_code`] has them
-    const VOICE_LANGUAGES: &[&str] = &[
-        "ar", "bg", "bn", "ca", "cs", "cy", "da", "de", "el", "en", "es", "et", "eu", "fa", "fi",
-        "fr", "he", "hi", "hu", "hy", "id", "is", "it", "ja", "ka", "kk", "ko", "lt", "lv", "mr",
-        "nl", "no", "pl", "pt", "ro", "ru", "sk", "sl", "sq", "sr", "sv", "sw", "te", "th", "tr",
-        "uk", "ur", "vi", "zh",
-        // Voices Piper has that `lingua` doesn't tell apart (Whisper does)
-        "ku", "lb", "ml", "ne",
-    ];
-
     #[test]
     fn passes_text_when_the_model_speaks_first() {
         let mut ack = Acknowledgement::new();
@@ -566,8 +555,12 @@ mod tests {
 
     #[test]
     fn has_a_phrase_for_every_voice_language() {
-        for lang in VOICE_LANGUAGES {
-            assert!(phrase(lang).is_some_and(|p| !p.trim().is_empty()), "{lang}");
+        for lang in crate::language::SUPPORTED {
+            assert!(
+                phrase(lang.code).is_some_and(|p| !p.trim().is_empty()),
+                "{}",
+                lang.code
+            );
         }
     }
 
