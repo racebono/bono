@@ -66,9 +66,9 @@ results and judge.
 - **The telemetry is local.** It lives in the recorder's SQLite on the pilot's PC. Server-side
   parts get uploaded digests, or call back to the desktop as today's tool calls do.
 - **One recording file covers one weekend.** Each weekend rotates to a fresh `bono-vfs` container
-  under `%LOCALAPPDATA%\bono\recordings\<sim>\`, finalized and kept locally within a configurable
-  disk cap after the simulator exits. Cross-weekend history still needs a multi-recording reader or
-  cloud store (see **Race history**).
+  under `%LOCALAPPDATA%\bono\recordings\<sim>\` (or a user-chosen folder), finalized after the
+  simulator exits and managed through the Recordings window. Cross-weekend history still needs a
+  multi-recording reader or cloud store (see **Race history**).
 - **Bono Cloud's request settings live in bono-web**, not in this repo:
   - the request code: `src/lib/cloud-protocol.ts` and `src/lib/cloud-api.ts`;
   - the effort: `CLOUD_REASONING_EFFORT` in `wrangler.jsonc`;

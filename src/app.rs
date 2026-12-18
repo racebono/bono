@@ -1,6 +1,11 @@
 use crate::{
     account::Status as AccountStatus,
-    app::{chat::Chat, onboarding::Onboarding, topbar::Topbar},
+    app::{
+        chat::Chat,
+        onboarding::Onboarding,
+        recordings::{RecordingsWindow, show_open_folder_dialog},
+        topbar::Topbar,
+    },
     button::{Button, ButtonWatcher, Joysticks},
     config::{Config, RawConfig},
     engineer::Engineer,
@@ -34,6 +39,7 @@ use tokio::runtime::Handle;
 
 mod chat;
 mod onboarding;
+mod recordings;
 mod topbar;
 
 /// Minimum interval between presented UI frames (~60 Hz). Prevents uncapped spin loops when
@@ -176,6 +182,9 @@ struct UiSnapshot {
     account_busy: bool,
     update_key: (u8, bool, bool, u16),
     onboarding_open: bool,
+    recordings_ui_key: (bool, u64, u8, bool),
+    recordings_gen: u64,
+    recordings_finalizing: Option<(usize, usize, u64, u64)>,
     text_scale_bits: u32,
 }
 
@@ -397,6 +406,17 @@ impl App {
             self.ui.present();
             self.render
                 .did_render(Instant::now(), self.ui.repaint_delay());
+
+            if let Some(default_dir) = self
+                .state
+                .gui
+                .recordings_window
+                .take_folder_picker_request()
+            {
+                let rx = show_open_folder_dialog(self.ui.painter.canvas.window(), &default_dir);
+                self.state.gui.recordings_window.start_folder_picker(rx);
+                self.render.mark_dirty();
+            }
 
             if let Some(question) = typed {
                 self.state.engineer.ask_text(
@@ -622,6 +642,11 @@ impl AppState {
             || self.gui.topbar.simulators.has_pending_work()
             || self.gui.topbar.provider.has_pending_work()
             || self.gui.onboarding.has_pending_work()
+            || self.gui.recordings_window.has_pending_work()
+            || self
+                .recordings
+                .as_ref()
+                .is_some_and(RecordingsManager::is_finalizing)
             || self.synth.is_loading()
     }
 
@@ -629,14 +654,23 @@ impl AppState {
     /// polling, radio transcription handoff, engineer, and spotter.
     fn tick_background(&mut self, rt: &Handle, window_visible: bool) {
         self.update_simulators();
+        let sim_running = self.simulators.any_running();
+        let active_db = self
+            .simulators
+            .current_mut()
+            .and_then(|sim| sim.database())
+            .map(|pool| pool.database().path().to_path_buf());
         if let Some(recordings) = &mut self.recordings {
-            let sim_running = self.simulators.any_running();
-            let active_db = self
-                .simulators
-                .current_mut()
-                .and_then(|sim| sim.database())
-                .map(|pool| pool.database().path().to_path_buf());
             recordings.sync(sim_running, active_db.as_deref());
+        }
+        if let Some(new_root) = self.gui.recordings_window.poll(
+            rt,
+            self.recordings.as_ref(),
+            active_db.as_deref(),
+            sim_running,
+        ) {
+            self.simulators.set_recordings_root(&new_root);
+            self.applied_settings = None;
         }
         self.tracks.update(rt, self.simulators.current_mut());
         let auto_session = *self.config.get().auto_session();
@@ -718,6 +752,12 @@ impl AppState {
     }
 
     fn draw_ui(&mut self, rt: &Handle, ui: &mut egui::Ui) -> Option<String> {
+        let sim_running = self.simulators.any_running();
+        let active_db = self
+            .simulators
+            .current_mut()
+            .and_then(|sim| sim.database())
+            .map(|pool| pool.database().path().to_path_buf());
         self.gui.update(
             rt,
             &self.subsystems,
@@ -727,6 +767,9 @@ impl AppState {
             &mut self.simulators,
             &self.engineer,
             self.account.as_ref(),
+            self.recordings.as_ref(),
+            active_db.as_deref(),
+            sim_running,
         )
     }
 
@@ -756,6 +799,17 @@ impl AppState {
             .map(|account| matches!(account.status(), AccountStatus::SignedIn(_)));
         let text_scale_bits = self.config.get().text_scale().to_bits();
 
+        let recordings_ui_key = self.gui.recordings_window.ui_state_key();
+        let recordings_gen = self
+            .recordings
+            .as_ref()
+            .map_or(0, RecordingsManager::generation);
+        let recordings_finalizing = self
+            .recordings
+            .as_ref()
+            .and_then(RecordingsManager::finalization_progress)
+            .map(|s| (s.files_done, s.files_total, s.chunks_done, s.chunks_total));
+
         UiSnapshot {
             sim_name,
             sim_plugin_outdated,
@@ -776,6 +830,9 @@ impl AppState {
             account_busy: self.gui.topbar.account.is_busy(),
             update_key: self.gui.topbar.update.ui_state_key(),
             onboarding_open: self.gui.onboarding.is_open(),
+            recordings_ui_key,
+            recordings_gen,
+            recordings_finalizing,
             text_scale_bits,
         }
     }
@@ -858,6 +915,7 @@ pub struct Gui {
     pub topbar: Topbar,
     chat: Chat,
     onboarding: Onboarding,
+    recordings_window: RecordingsWindow,
     applied_text_scale: Option<f32>,
 }
 
@@ -873,12 +931,14 @@ impl Gui {
             topbar: Topbar::new(pref_path, ss, config, client, account),
             chat: Chat::default(),
             onboarding: Onboarding::new(config),
+            recordings_window: RecordingsWindow::default(),
             applied_text_scale: None,
         }
     }
 
     /// `ui` must be the root `Ui`: edge panels have to be added before the `CentralPanel`,
     /// which then fills the remaining space.
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         rt: &Handle,
@@ -889,12 +949,18 @@ impl Gui {
         simulators: &mut ActiveSimulator,
         engineer: &Engineer,
         account: Option<&crate::account::Account>,
+        recordings: Option<&RecordingsManager>,
+        active_db: Option<&std::path::Path>,
+        sim_running: bool,
     ) -> Option<String> {
-        if self
-            .topbar
-            .update(rt, ss, ui, config, synth, simulators, engineer, account)
-        {
+        let action = self.topbar.update(
+            rt, ss, ui, config, synth, simulators, engineer, account, recordings,
+        );
+        if action.open_guide {
             self.onboarding.open();
+        }
+        if action.open_recordings {
+            self.recordings_window.open();
         }
         let talk_toggle = *config.get().talk_toggle();
         let question = self.chat.update(ui, engineer, talk_toggle);
@@ -909,8 +975,13 @@ impl Gui {
             engineer,
             account,
         );
-        // Not over the setup guide
-        (self.topbar.update).popup(ui.ctx(), self.onboarding.is_open());
+        self.recordings_window
+            .update(rt, ui.ctx(), recordings, active_db, sim_running);
+        // Not over the setup guide or recordings modal
+        (self.topbar.update).popup(
+            ui.ctx(),
+            self.onboarding.is_open() || self.recordings_window.is_open(),
+        );
         question
     }
 
