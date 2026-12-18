@@ -230,7 +230,7 @@ impl App {
         let joystick = sdl.joystick()?;
         let joysticks = Joysticks::new(&joystick);
         let event = sdl.event()?;
-        let fonts = load_fonts()?;
+        let fonts = rt.spawn_blocking(load_fonts);
         // Initial Steam registry discovery and starting the watcher threads can wait on the OS too.
         // So does copying a recording to replay
         let replaying = replay.is_some();
@@ -269,6 +269,7 @@ impl App {
             account,
         );
         let config = config?;
+        let fonts = fonts.await??;
         let simulators = simulators.await??;
         let (width, height) = {
             let config = config.get();
@@ -1097,7 +1098,8 @@ fn load_fonts() -> anyhow::Result<egui::FontDefinitions> {
     );
 
     // Each character comes from the first font that has it: Proggy only covers Latin-1, Ubuntu adds
-    // the rest of the Latin, Greek and Cyrillic scripts and punctuation (dashes, √...), Noto the emoji
+    // the rest of the Latin, Greek and Cyrillic scripts and punctuation (dashes, √...), Noto the emoji,
+    // and system CJK fallbacks cover Chinese, Japanese, and Korean.
     fonts
         .families
         .entry(FontFamily::Monospace)
@@ -1110,7 +1112,196 @@ fn load_fonts() -> anyhow::Result<egui::FontDefinitions> {
         .or_default()
         .insert(0, "proggy-forever".into());
 
+    add_system_cjk_fallbacks(&mut fonts);
+
     Ok(fonts)
+}
+
+/// Loads OS-installed CJK fallback fonts so Chinese, Japanese, and Korean native names and chat
+/// transcripts render without tofu boxes, without bloating the binary with bundled CJK fonts.
+fn add_system_cjk_fallbacks(fonts: &mut egui::FontDefinitions) {
+    for (name, candidates) in system_cjk_font_groups() {
+        for path in candidates {
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    log::debug!("Skipping system font {}: {err}", path.display());
+                    continue;
+                }
+            };
+            if !is_valid_sfnt(&bytes) {
+                log::warn!("Skipping malformed system font {}", path.display());
+                continue;
+            }
+            fonts
+                .font_data
+                .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push(name.into());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push(name.into());
+            log::debug!("Loaded CJK fallback font '{name}' from {}", path.display());
+            break;
+        }
+    }
+}
+
+/// Platform candidate groups for CJK fallback fonts; the first readable, valid font in each group
+/// is appended after the bundled Latin/Greek/Cyrillic/emoji/icon fonts.
+fn system_cjk_font_groups() -> Vec<(&'static str, Vec<std::path::PathBuf>)> {
+    #[cfg(target_os = "windows")]
+    {
+        let dir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        vec![
+            // Covers CJK Unified Ideographs, Hiragana, Katakana, and CJK punctuation
+            (
+                "system-cjk-han",
+                ["msyh.ttc", "YuGothR.ttc", "simsun.ttc", "msgothic.ttc"]
+                    .into_iter()
+                    .map(|file| dir.join(file))
+                    .collect(),
+            ),
+            // Covers Hangul syllables and Jamo
+            (
+                "system-cjk-hangul",
+                ["malgunsl.ttf", "malgun.ttf"]
+                    .into_iter()
+                    .map(|file| dir.join(file))
+                    .collect(),
+            ),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            (
+                "system-cjk-han",
+                [
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                    "/System/Library/Fonts/STHeiti Medium.ttc",
+                ]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            ),
+            (
+                "system-cjk-hangul",
+                vec![std::path::PathBuf::from(
+                    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                )],
+            ),
+        ]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let pan_cjk = [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect::<Vec<_>>();
+        if pan_cjk.iter().any(|path| path.is_file()) {
+            return vec![("system-cjk", pan_cjk)];
+        }
+        vec![
+            (
+                "system-cjk-han",
+                [
+                    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+                ]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            ),
+            (
+                "system-cjk-hangul",
+                [
+                    "/usr/share/fonts/opentype/noto/NotoSansKR-Regular.otf",
+                    "/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf",
+                ]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            ),
+        ]
+    }
+}
+
+/// Validates basic OpenType / TrueType / TTC header and table bounds for face 0 before passing
+/// OS font bytes to `egui`, which panics if a font file fails to parse.
+fn is_valid_sfnt(bytes: &[u8]) -> bool {
+    let face_offset: usize = if bytes.get(..4) == Some(b"ttcf") {
+        let Some(num_fonts) = bytes.get(8..12).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes)
+        else {
+            return false;
+        };
+        if num_fonts == 0 {
+            return false;
+        }
+        let Some(offset) = bytes.get(12..16).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes)
+        else {
+            return false;
+        };
+        offset as usize
+    } else {
+        0
+    };
+
+    let Some(header) = bytes.get(face_offset..face_offset.saturating_add(12)) else {
+        return false;
+    };
+    let sfnt_version: [u8; 4] = header[0..4].try_into().unwrap();
+    if !matches!(
+        &sfnt_version,
+        b"\x00\x01\x00\x00" | b"OTTO" | b"true"
+    ) {
+        return false;
+    }
+
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    if num_tables == 0 {
+        return false;
+    }
+    let Some(records_end) = face_offset
+        .checked_add(12)
+        .and_then(|start| start.checked_add(num_tables.checked_mul(16)?))
+    else {
+        return false;
+    };
+    let Some(records) = bytes.get(face_offset + 12..records_end) else {
+        return false;
+    };
+
+    let (mut has_cmap, mut has_head, mut has_hhea, mut has_maxp) = (false, false, false, false);
+    for rec in records.chunks_exact(16) {
+        let offset = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let length = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+        if offset.checked_add(length).is_none_or(|end| end > bytes.len()) {
+            return false;
+        }
+        match &rec[0..4] {
+            b"cmap" => has_cmap = true,
+            b"head" => has_head = true,
+            b"hhea" => has_hhea = true,
+            b"maxp" => has_maxp = true,
+            _ => {}
+        }
+    }
+    has_cmap && has_head && has_hhea && has_maxp
 }
 
 #[cfg(test)]
@@ -1186,5 +1377,69 @@ mod tests {
             sched.wait_timeout(t0 + Duration::from_millis(5), IDLE_BACKGROUND_POLL),
             IDLE_BACKGROUND_POLL
         );
+    }
+
+    #[test]
+    fn is_valid_sfnt_checks_headers_and_bounds() {
+        assert!(!is_valid_sfnt(&[]));
+        assert!(!is_valid_sfnt(b"not a font file at all"));
+        // Bundled ProggyForever TTF must pass.
+        let bundled = include_bytes!("../font.ttf");
+        assert!(is_valid_sfnt(bundled));
+        // Truncating a valid TTF fails table bounds checks.
+        assert!(!is_valid_sfnt(&bundled[..bundled.len() / 2]));
+        // Minimal malformed TTC header with 0 faces or out-of-bounds offset fails.
+        let mut bad_ttc = vec![0u8; 32];
+        bad_ttc[..4].copy_from_slice(b"ttcf");
+        assert!(!is_valid_sfnt(&bad_ttc));
+        bad_ttc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        bad_ttc[12..16].copy_from_slice(&9999u32.to_be_bytes());
+        assert!(!is_valid_sfnt(&bad_ttc));
+    }
+
+    #[test]
+    fn load_fonts_covers_supported_languages_and_cjk_fallbacks() {
+        let defs = load_fonts().expect("load_fonts");
+        let has_cjk = defs
+            .font_data
+            .keys()
+            .any(|name| name.starts_with("system-cjk"));
+        #[cfg(target_os = "windows")]
+        assert!(
+            has_cjk,
+            "expected Windows system CJK fallback fonts to load"
+        );
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            ui.ctx().fonts_mut(|fonts| {
+                for entry in crate::language::SUPPORTED {
+                    let is_cjk = matches!(entry.code, "ja" | "ko" | "zh");
+                    if !is_cjk || has_cjk {
+                        assert!(
+                            fonts.has_glyphs(&font, entry.native),
+                            "missing glyphs for {} ({})",
+                            entry.english,
+                            entry.native
+                        );
+                    }
+                }
+                if has_cjk {
+                    for sample in [
+                        "中文 进站换胎 剩余燃料",
+                        "日本語 ピットイン 残り燃料",
+                        "한국어 피트인 남은 연료",
+                    ] {
+                        assert!(
+                            fonts.has_glyphs(&font, sample),
+                            "missing glyphs for CJK sample: {sample}"
+                        );
+                    }
+                }
+            });
+        });
+        output.textures_delta.clear();
     }
 }

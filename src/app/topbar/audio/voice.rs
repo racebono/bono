@@ -86,6 +86,16 @@ pub(crate) fn resolve_selected_language(
         .or_else(|| visible.first().copied())
 }
 
+/// Formats a language label for the voice browser, omitting the parenthesized native name when
+/// it duplicates the English name or when the active font stack lacks its glyphs.
+fn format_language_name(english: &str, native: &str, can_draw_native: bool) -> String {
+    if native.is_empty() || native == english || !can_draw_native {
+        english.to_owned()
+    } else {
+        format!("{english} ({native})")
+    }
+}
+
 /// The recommended voice for the app's language (`locale`, e.g. `en-US`): its language, and its name
 /// in the catalog.
 pub(in crate::app) fn recommended(locale: &str) -> Option<(ArrayStr<2>, &'static str)> {
@@ -414,6 +424,7 @@ impl Voices {
             if visible.is_empty() {
                 ui.weak(t!("speech.no_matching_languages"));
             } else {
+                let body_font = egui::TextStyle::Body.resolve(ui.style());
                 egui::ScrollArea::vertical()
                     .id_salt("speech-language-list")
                     .max_height(150.0)
@@ -431,11 +442,11 @@ impl Voices {
                                 || voice_missing
                                 || load_failed;
 
-                            let display_name = if entry.native == entry.english {
-                                entry.english.to_owned()
-                            } else {
-                                format!("{} ({})", entry.english, entry.native)
-                            };
+                            let can_draw_native = ui
+                                .ctx()
+                                .fonts_mut(|fonts| fonts.has_glyphs(&body_font, entry.native));
+                            let display_name =
+                                format_language_name(entry.english, entry.native, can_draw_native);
                             let mut text = RichText::new(display_name);
                             if installed_path.is_some() {
                                 text = text.strong();
@@ -507,11 +518,15 @@ impl Voices {
             ui.weak(t!("speech.select_language"));
             return;
         };
-        let heading = if language.name_native == language.name_english {
-            language.name_english.clone()
-        } else {
-            format!("{} ({})", language.name_english, language.name_native)
-        };
+        let body_font = egui::TextStyle::Body.resolve(ui.style());
+        let can_draw_native = ui
+            .ctx()
+            .fonts_mut(|fonts| fonts.has_glyphs(&body_font, &language.name_native));
+        let heading = format_language_name(
+            &language.name_english,
+            &language.name_native,
+            can_draw_native,
+        );
         ui.strong(heading);
         ui.add_space(4.0);
         language.update_inline(rt, ui, client, config, on_disk.as_ref(), synth, setup);
@@ -1562,5 +1577,16 @@ mod tests {
             widths.iter().all(|w| w.is_finite() && *w > 0.0 && *w < 10_000.0),
             "expected finite bounded table width, got {widths:?}"
         );
+    }
+
+    #[test]
+    fn format_language_name_falls_back_when_native_glyphs_missing() {
+        assert_eq!(format_language_name("English", "English", true), "English");
+        assert_eq!(
+            format_language_name("Chinese", "中文", true),
+            "Chinese (中文)"
+        );
+        assert_eq!(format_language_name("Chinese", "中文", false), "Chinese");
+        assert_eq!(format_language_name("Spanish", "", true), "Spanish");
     }
 }
