@@ -193,17 +193,8 @@ pub fn ui_name(code: ArrayStr<2>) -> String {
     name.to_owned()
 }
 
-/// The language's code as the voices have it: whisper's two-letter codes, which make
-/// Norwegian's two written forms one.
-pub fn voice_code(code: ArrayStr<2>) -> ArrayStr<2> {
-    match &*code {
-        "nb" | "nn" => crate::arrstr!("no"),
-        _ => code,
-    }
-}
-
-/// Whether text in `code` (as the voices have it) can be told from text in other languages: whether
-/// it's one of the languages built in.
+/// Whether text in `code` can be told from text in other languages: whether it's one of the
+/// languages built in.
 pub fn told_apart(code: ArrayStr<2>) -> bool {
     Language::all()
         .into_iter()
@@ -212,7 +203,7 @@ pub fn told_apart(code: ArrayStr<2>) -> bool {
 
 fn voice_language(language: Language) -> Option<ArrayStr<2>> {
     let code = language.iso_code_639_1().to_string();
-    ArrayStr::from_str(&code).map(voice_code)
+    ArrayStr::from_str(&code)
 }
 
 #[cfg(test)]

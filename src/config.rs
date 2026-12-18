@@ -386,12 +386,7 @@ settings! {
         pub pit_requests: bool = true,
         /// Changed with `set_voice` and `remove_voice`, which load and unload the voice too
         voices: BTreeMap<ArrayStr<2>, Utf8PathBuf> = BTreeMap::new(),
-        pub whisper_model: Option<Arc<Utf8Path>> = None,
-        /// Whether speech to text runs on the GPU, when Bono was built with a GPU backend. Off, it
-        /// stays off the GPU the simulator renders on
-        pub whisper_gpu: bool = true,
         pub text_scale: f32 = 1.3,
-        pub min_confidence: f32 = 0.1,
         /// The setup guide's version the pilot last finished (or skipped): an older one shows it
         /// again
         pub onboarding: u32 = 0,
@@ -1395,5 +1390,28 @@ mod tests {
         std::fs::write(&path, r#"{"voice_gpu": true, "voices": {"ja": "ja.onnx"}}"#).unwrap();
         let config = Config::new(&path).await.unwrap();
         assert_eq!(config.get().voices()[&crate::arrstr!("ja")], "ja.onnx");
+    }
+
+    #[tokio::test]
+    async fn ignores_legacy_whisper_fields_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "whisper_model": "whisper/ggml-large-v3-turbo-q5_0.bin",
+                "whisper_gpu": false,
+                "min_confidence": 0.25,
+                "voices": {"en": "en.onnx"}
+            }"#,
+        )
+        .unwrap();
+        let config = Config::new(&path).await.unwrap();
+        assert_eq!(config.get().voices()[&crate::arrstr!("en")], "en.onnx");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let saved = serde_json::to_string(&*config.get()).unwrap();
+        assert!(!saved.contains("whisper_model"));
+        assert!(!saved.contains("whisper_gpu"));
+        assert!(!saved.contains("min_confidence"));
     }
 }

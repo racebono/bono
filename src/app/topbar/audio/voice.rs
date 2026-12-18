@@ -1048,7 +1048,9 @@ mod tests {
         assert_eq!(recommended("ca-ES"), None);
         // All Parakeet knows, but those without a voice Bono can speak
         let known = (langs.iter())
-            .filter(|lang| engine::parakeet_knows(ArrayStr::from_str(lang).unwrap()))
+            .filter(|lang| {
+                engine::engine_hears(engine::Engine::Parakeet, ArrayStr::from_str(lang).unwrap())
+            })
             .count();
         assert_eq!(known, 25 - 3);
         assert!(["hr", "lt", "mt"].iter().all(|lang| !langs.contains(lang)));

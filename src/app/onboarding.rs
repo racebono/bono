@@ -295,15 +295,7 @@ impl Onboarding {
                     let ticked = self.ticked(&config.get());
                     let (answer, engine) = plan(&config.get(), &topbar.audio, synth, &ticked);
                     config.update(|raw| {
-                        // The same language, as it was set (Nynorsk stays Nynorsk)
-                        let heard = match (answer.heard, *raw.heard_language()) {
-                            (Some(new), Some(old)) if language::voice_code(old) == new => Some(old),
-                            (new, _) => new,
-                        };
-                        raw.heard_language.set(heard);
-                        if engine.is_some() {
-                            raw.whisper_model.set(None);
-                        }
+                        raw.heard_language.set(answer.heard);
                         for &lang in &answer.remove {
                             // Freed on a worker: it waits for the voice to unload
                             if let Some(voice) = raw.remove_language(lang, synth) {
@@ -701,13 +693,12 @@ fn still_downloading(
                 langs.push(lang);
             }
         }
-        let automatic = raw.whisper_model().is_none();
         // With what Retry asks for, failed ones too, if they can come
         let coming = (langs.iter().copied())
             .filter(|&lang| audio.voices.listed(lang))
             .collect::<Vec<_>>();
-        let wanted = || audio.whisper.wanted(&raw, &coming).0;
-        let engine = automatic.then(|| audio.whisper.setting_up().unwrap_or_else(wanted));
+        let wanted = || audio.stt.wanted(&raw, &coming).0;
+        let engine = Some(audio.stt.setting_up().unwrap_or_else(wanted));
         (langs, engine)
     };
     let items = audio.setup_items(rt, config, synth, &langs, engine);
@@ -826,7 +817,7 @@ fn languages_spoken(
     let mut langs = (language::SUPPORTED.iter())
         .filter_map(|entry| Some((ArrayStr::from_str(entry.code)?, entry.native.to_owned())))
         .collect::<Vec<_>>();
-    let others = heard.map(language::voice_code).into_iter().chain(voices.iter().copied());
+    let others = heard.into_iter().chain(voices.iter().copied());
     for lang in others.chain(ticked.iter().copied()) {
         if !langs.iter().any(|(other, _)| *other == lang) {
             langs.push((lang, language::ui_name(lang)));
@@ -895,21 +886,8 @@ fn plan(
     let voices = config.voices().keys().copied().collect::<Vec<_>>();
     let usable = audio.usable_voices(config, synth);
     let answer = answer(ticked, &voices, &usable, config.engineer_reply_language());
-    let whisper = &audio.whisper;
-    let picked = match config.whisper_model() {
-        None => Picked::None,
-        Some(path) if *path == whisper.turbo() => Picked::Turbo,
-        Some(path) if path == whisper.parakeet_path() => Picked::Parakeet,
-        // As whisper.cpp names its English-only models (`ggml-small.en-q5_1.bin`)
-        Some(path) => Picked::Other {
-            english: path.file_name().is_some_and(|name| name.contains(".en")),
-        },
-    };
-    if !becomes_automatic(picked, !whisper.missing(config, &[]), ticked) {
-        return (answer, None);
-    }
-    // The voices once it's done, as Automatic will count them: those being set up too (only
-    // those whose recommended voice is in the catalog are)
+    // The voices once it's done, as automatic engine routing will count them: those being set up
+    // too (only those whose recommended voice is in the catalog are)
     let mut after = (voices.iter().copied())
         .filter(|lang| !answer.remove.contains(lang))
         .collect::<Vec<_>>();
@@ -918,9 +896,8 @@ fn plan(
             after.push(lang);
         }
     }
-    let reply = config.spoken_language().filter(|lang| after.contains(lang));
     let app = app_language(config.locale());
-    let engine = engine::wanted(answer.heard, &after, reply, app).0;
+    let engine = engine::wanted(answer.heard, &after, app).0;
     (answer, Some(engine))
 }
 
@@ -932,7 +909,7 @@ fn ticked_at_first(
     app: ArrayStr<2>,
 ) -> BTreeSet<ArrayStr<2>> {
     match heard {
-        Some(heard) => BTreeSet::from([language::voice_code(heard)]),
+        Some(heard) => BTreeSet::from([heard]),
         None if voices.is_empty() => BTreeSet::from([app]),
         None => voices.iter().copied().collect(),
     }
@@ -979,29 +956,6 @@ fn answer(
     }
 }
 
-/// The speech to text model picked.
-#[derive(Debug, Clone, Copy)]
-enum Picked {
-    None,
-    /// The one the guide always picked
-    Turbo,
-    Parakeet,
-    Other {
-        english: bool,
-    },
-}
-
-/// Whether the guide makes speech to text automatic. `usable`: the model picked is on disk, and
-/// didn't fail to load.
-fn becomes_automatic(picked: Picked, usable: bool, ticked: &BTreeSet<ArrayStr<2>>) -> bool {
-    !usable
-        || match picked {
-            Picked::None | Picked::Turbo => true,
-            Picked::Parakeet => !ticked.iter().all(|&lang| engine::parakeet_knows(lang)),
-            Picked::Other { english } => english && ticked.iter().any(|&lang| lang != arrstr!("en")),
-        }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,18 +963,17 @@ mod tests {
     const EN: ArrayStr<2> = arrstr!("en");
     const ES: ArrayStr<2> = arrstr!("es");
     const FR: ArrayStr<2> = arrstr!("fr");
-    const CA: ArrayStr<2> = arrstr!("ca");
-    const EU: ArrayStr<2> = arrstr!("eu");
+    const DE: ArrayStr<2> = arrstr!("de");
+    const JA: ArrayStr<2> = arrstr!("ja");
 
     #[test]
     fn starts_from_what_the_pilot_has() {
         let first = |heard, voices: &[_], app| {
             ticked_at_first(heard, voices, app).into_iter().collect::<Vec<_>>()
         };
-        assert_eq!(first(Some(ES), &[CA, ES], EN), [ES]);
-        assert_eq!(first(None, &[CA, ES], EN), [CA, ES]);
+        assert_eq!(first(Some(ES), &[DE, ES], EN), [ES]);
+        assert_eq!(first(None, &[DE, ES], EN), [DE, ES]);
         assert_eq!(first(None, &[], FR), [FR]);
-        assert_eq!(first(Some(arrstr!("nn")), &[], EN), [arrstr!("no")]);
     }
 
     fn answered(ticked: &[ArrayStr<2>], voices: &[ArrayStr<2>], reply: Option<ArrayStr<2>>) -> Answer {
@@ -1036,9 +989,9 @@ mod tests {
     #[test]
     fn a_broken_voice_is_set_up_again() {
         // Spanish's voice is set, but its files are gone (or it doesn't load)
-        let answer = answer(&BTreeSet::from([ES, CA]), &[ES, EU], &[EU], None);
-        assert_eq!(answer.get, [CA, ES]);
-        assert_eq!(answer.remove, [EU]);
+        let answer = answer(&BTreeSet::from([ES, DE]), &[ES, JA], &[JA], None);
+        assert_eq!(answer.get, [DE, ES]);
+        assert_eq!(answer.remove, [JA]);
     }
 
     #[test]
@@ -1050,18 +1003,18 @@ mod tests {
         };
         assert_eq!(answered(&[FR], &[ES], None), expected);
         // It has a voice already
-        assert_eq!(answered(&[ES], &[CA, ES], None).get, []);
-        assert_eq!(answered(&[ES], &[CA, ES], None).remove, []);
+        assert_eq!(answered(&[ES], &[DE, ES], None).get, []);
+        assert_eq!(answered(&[ES], &[DE, ES], None).remove, []);
     }
 
     #[test]
     fn several_languages_are_the_ones_with_a_voice() {
         let expected = Answer {
             heard: None,
-            get: vec![CA],
-            remove: vec![EU],
+            get: vec![DE],
+            remove: vec![JA],
         };
-        assert_eq!(answered(&[ES, CA], &[ES, EU], None), expected);
+        assert_eq!(answered(&[ES, DE], &[ES, JA], None), expected);
     }
 
     #[test]
@@ -1074,35 +1027,13 @@ mod tests {
     }
 
     #[test]
-    fn next_unpicks_what_the_guide_picked() {
-        let unpicked = |picked, usable, ticked: &[ArrayStr<2>]| {
-            becomes_automatic(picked, usable, &ticked.iter().copied().collect())
-        };
-        let (english, multilingual) = (Picked::Other { english: true }, Picked::Other { english: false });
-        assert!(unpicked(Picked::None, false, &[ES]));
-        assert!(unpicked(Picked::Turbo, true, &[ES]));
-        // Missing, or it couldn't be loaded
-        assert!(unpicked(multilingual, false, &[ES]));
-        assert!(unpicked(Picked::Parakeet, false, &[ES]));
-        // It doesn't know the pilot's language
-        assert!(unpicked(english, true, &[ES]));
-        assert!(unpicked(english, true, &[EN, ES]));
-        assert!(unpicked(Picked::Parakeet, true, &[CA]));
-        assert!(unpicked(Picked::Parakeet, true, &[ES, CA]));
-        // Chosen by the pilot, and fine
-        assert!(!unpicked(multilingual, true, &[ES, CA]));
-        assert!(!unpicked(english, true, &[EN]));
-        assert!(!unpicked(Picked::Parakeet, true, &[ES]));
-    }
-
-    #[test]
     fn the_wanted_engine_does_not_change_as_voices_arrive() {
-        // Spanish and Catalan ticked, and only Spanish's voice there yet
-        let answer = answered(&[ES, CA], &[ES], None);
-        assert_eq!(answer.get, [CA]);
-        let wanted = |voices: &[ArrayStr<2>]| engine::wanted(answer.heard, voices, None, EN).0;
-        // While Catalan's is set up, it counts
-        assert_eq!(wanted(&[ES, CA]), Engine::Whisper);
-        assert_eq!(wanted(&[ES]), Engine::Parakeet);
+        // English and Japanese ticked, and only English's voice there yet
+        let answer = answered(&[EN, JA], &[EN], None);
+        assert_eq!(answer.get, [JA]);
+        let wanted = |voices: &[ArrayStr<2>]| engine::wanted(answer.heard, voices, EN).0;
+        // While Japanese's is set up, it counts
+        assert_eq!(wanted(&[EN, JA]), Engine::SenseVoice);
+        assert_eq!(wanted(&[EN]), Engine::Parakeet);
     }
 }

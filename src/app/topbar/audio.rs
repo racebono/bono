@@ -3,8 +3,8 @@ use crate::{
         Subsystems,
         topbar::{
             audio::{
+                stt::{RECORDING_SPEC, Stt},
                 voice::Voices,
-                whisper::{RECORDING_SPEC, Whisper},
             },
             setup_label,
         },
@@ -12,7 +12,7 @@ use crate::{
     arrstr,
     config::{ArrayStr, AudioDevice, Config, RawConfig},
     engineer::{Heard, acknowledgement},
-    error, language,
+    error,
     synthesizer::{Drain, Drained, Speech, Synthesizer, VoiceLoad, plays_on},
     task::{MaybeDone, Task},
 };
@@ -51,11 +51,10 @@ use tokio::{
 };
 
 pub(in crate::app) mod engine;
-mod gpu;
 mod parakeet;
 mod sensevoice;
+mod stt;
 pub(in crate::app) mod voice;
-mod whisper;
 
 const DELAY: Duration = Duration::from_secs(1);
 static DEVICE_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -91,7 +90,7 @@ pub enum SetupState {
 pub struct AudioTopbar {
     pub microphone: DeviceSelector,
     pub speaker: DeviceSelector,
-    pub whisper: Whisper,
+    pub stt: Stt,
     pub voices: Voices,
     /// Whether the configured models are on disk
     files: ModelFiles,
@@ -120,7 +119,7 @@ impl AudioTopbar {
         self.test = None;
         self.transcription = None;
         self.meter = None;
-        self.whisper.cancel_recording();
+        self.stt.cancel_recording();
         self.test_playback = None;
         self.beep_playback = None;
         self.microphone.begin_shutdown();
@@ -133,7 +132,7 @@ impl AudioTopbar {
         DEVICE_WORKERS.load(Ordering::Acquire) == 0
             && self.microphone.retiring.is_empty()
             && self.speaker.retiring.is_empty()
-            && !self.whisper.deleting()
+            && !self.stt.deleting()
             && !self.voices.deleting()
     }
 
@@ -147,7 +146,7 @@ impl AudioTopbar {
         Self {
             microphone: DeviceSelector::new(Kind::Recording, &ss.audio, config, Instant::now()),
             speaker: DeviceSelector::new(Kind::Playback, &ss.audio, config, Instant::now()),
-            whisper: Whisper::new(pref_path, config, client.clone(), None, files.clone()),
+            stt: Stt::new(pref_path, client.clone(), None, files.clone()),
             voices: Voices::new(pref_path, client.clone(), files.clone()),
             files,
             test: None,
@@ -181,16 +180,25 @@ impl AudioTopbar {
             .set_fast_poll(self.guide_open || self.ui_open || self.has_pending_work());
     }
 
-    /// Whether something here isn't set up yet: a device that won't open, no speech to text
-    /// model, or no voice (or one that won't load).
-    pub fn needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
+    /// Whether an audio device (microphone or speaker) is missing and won't open.
+    pub fn devices_need_setup(&self) -> bool {
+        self.microphone.missing() || self.speaker.missing()
+    }
+
+    /// Whether speech-to-text or any configured voice is missing or failed to load.
+    /// Does not trigger for non-blocking `Why::NeedsHeardLanguage`.
+    pub fn speech_needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
         let config = config.get();
-        self.microphone.missing()
-            || self.speaker.missing()
-            || self.whisper.missing(&config, &self.voices.getting())
+        self.stt.missing(&config, &self.voices.getting())
             || config.voices().is_empty()
             || config.voices().values().any(|path| !self.files.voice(path))
             || (config.voices().keys()).any(|&lang| synth.load(lang) == Some(VoiceLoad::Failed))
+    }
+
+    /// Whether something here isn't set up yet: a device that won't open, no speech to text
+    /// model, or no voice (or one that won't load).
+    pub fn needs_setup(&self, config: &Config, synth: &Synthesizer) -> bool {
+        self.devices_need_setup() || self.speech_needs_setup(config, synth)
     }
 
     /// Called every frame, open or not: loads the speech to text model picked, and sets up what
@@ -201,9 +209,9 @@ impl AudioTopbar {
             self.meter = None;
         }
         self.speaker.poll(Kind::Playback);
-        self.whisper.poll(rt, config, &self.voices.getting());
-        if self.whisper.unwanted(config) {
-            self.whisper.cancel_recording();
+        self.stt.poll(rt, config, &self.voices.getting());
+        if self.stt.unwanted(config) {
+            self.stt.cancel_recording();
             self.discarded = true;
             self.close_beep(config);
         }
@@ -246,7 +254,7 @@ impl AudioTopbar {
     pub fn has_pending_work(&self) -> bool {
         self.microphone.opening.is_some()
             || self.speaker.opening.is_some()
-            || self.whisper.has_pending_work()
+            || self.stt.has_pending_work()
             || self.voices.has_pending_work()
     }
 
@@ -255,7 +263,7 @@ impl AudioTopbar {
         (
             self.microphone.get().is_some(),
             self.speaker.get().is_some(),
-            self.whisper.ready(rt),
+            self.stt.ready(rt),
             self.recording(),
             self.transcribing(),
             self.testing(),
@@ -266,7 +274,7 @@ impl AudioTopbar {
 
     /// Whether the microphone is open: the pilot is talking.
     pub fn recording(&self) -> bool {
-        self.whisper.recording()
+        self.stt.recording()
     }
 
     /// Whether a recording was thrown away, unheard, since this was last asked.
@@ -281,7 +289,7 @@ impl AudioTopbar {
 
     /// Whether the speech to text model is loaded, and can listen.
     pub fn listening(&mut self, rt: &Handle) -> bool {
-        self.whisper.ready(rt)
+        self.stt.ready(rt)
     }
 
     /// The microphone, to pick from a list (the setup guide's). Returns whether it changed.
@@ -359,7 +367,7 @@ impl AudioTopbar {
     /// (again, those that failed), and uses them once they're on disk (each voice, if none is
     /// picked by then).
     pub fn setup(&mut self, langs: &[ArrayStr<2>], engine: Option<engine::Engine>) {
-        self.whisper.setup(engine);
+        self.stt.setup(engine);
         self.voices.setup(langs);
     }
 
@@ -383,10 +391,10 @@ impl AudioTopbar {
         langs: &[ArrayStr<2>],
         engine: Option<engine::Engine>,
     ) -> Vec<(&'static str, SetupItem)> {
-        let whisper = self.whisper.setup_item(rt, engine);
+        let stt = self.stt.setup_item(engine);
         let voices = self.voices.setup_items(rt, config, synth, langs);
         let voices = voices.into_iter().map(|voice| (t!("audio.voice"), Some(voice)));
-        std::iter::once((t!("audio.speech_to_text"), whisper))
+        std::iter::once((t!("audio.speech_to_text"), stt))
             .chain(voices)
             .filter_map(|(what, item)| Some((what, item?)))
         .collect()
@@ -434,16 +442,16 @@ impl AudioTopbar {
             self.test_voice(rt, config, synth);
         }
 
-        self.whisper.update(rt, config, ui, &self.voices.getting());
+        self.stt.update(rt, config, ui, &self.voices.getting());
         self.voices.update(rt, config, ui, synth);
     }
 
     pub fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {
         // Without a microphone, pressing the talk button still tells the pilot why nothing hears
-        let was_recording = self.whisper.recording();
+        let was_recording = self.stt.recording();
         let microphone = self.microphone.get();
-        let result = self.whisper.event(rt, &event, config, microphone);
-        match (was_recording, self.whisper.recording()) {
+        let result = self.stt.event(rt, &event, config, microphone);
+        match (was_recording, self.stt.recording()) {
             (false, true) => self.beep(config, Speech::talk_beep),
             (true, false) => self.close_beep(config),
             _ => {}
@@ -465,8 +473,8 @@ impl AudioTopbar {
         if !self.microphone.removed(which) {
             return false;
         }
-        if self.whisper.recording() {
-            self.whisper.cancel_recording();
+        if self.stt.recording() {
+            self.stt.cancel_recording();
             self.discarded = true;
             // The pilot may not see the notice, and would talk on to a microphone that's gone
             self.close_beep(config);
@@ -517,7 +525,7 @@ impl AudioTopbar {
     /// Tells the pilot the microphone closed, if they want it to. Let go of, a held button tells
     /// them itself: it goes by how the recording was made, whatever the talk button does now.
     fn close_beep(&mut self, config: &Config) {
-        if self.whisper.toggled() && *config.get().talk_close_beep() {
+        if self.stt.toggled() && *config.get().talk_close_beep() {
             self.beep(config, Speech::talk_close_beep);
         }
     }
@@ -767,12 +775,11 @@ impl DeviceSelector {
 fn guide_language(config: &RawConfig, app: ArrayStr<2>, getting: &[ArrayStr<2>]) -> ArrayStr<2> {
     // In order, so it doesn't change as the voices being set up arrive
     let voiced = (config.voices().keys().chain(getting).copied()).collect::<std::collections::BTreeSet<_>>();
-    let lang = (config.engineer_reply_language())
+    (config.engineer_reply_language())
         .or(*config.heard_language())
         .or_else(|| voiced.contains(&app).then_some(app))
         .or_else(|| voiced.first().copied())
-        .unwrap_or(app);
-    language::voice_code(lang)
+        .unwrap_or(app)
 }
 
 /// What the voice test says in `lang` (a voice code): the radio acknowledgement if the test
@@ -1273,12 +1280,6 @@ impl ModelFiles {
         None
     }
 
-    /// Whether `path` is a file, assumed to be until it's been checked, so nothing is flagged
-    /// missing for the first moments.
-    pub fn is_file(&self, path: &Utf8Path) -> bool {
-        self.checked(path).unwrap_or(true)
-    }
-
     /// Whether a voice's files are on disk: Piper needs both the model and its sidecar
     /// configuration. `None` until they've been checked.
     pub fn voice_checked(&self, path: &Utf8Path) -> Option<bool> {
@@ -1522,30 +1523,27 @@ mod guide_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_guide_speaks_the_pilots_language() {
         let rt = Handle::current();
-        let [en, es, ca, fr] = [arrstr!("en"), arrstr!("es"), arrstr!("ca"), arrstr!("fr")];
+        let [en, es, de, fr] = [arrstr!("en"), arrstr!("es"), arrstr!("de"), arrstr!("fr")];
         let mut synth = Synthesizer::new(&rt, &RawConfig::default());
         let mut config = RawConfig::default();
         // Nothing to go by
         assert_eq!(guide_language(&config, es, &[]), es);
         // The voices being set up count
-        assert_eq!(guide_language(&config, es, &[ca, es]), es);
-        assert_eq!(guide_language(&config, en, &[ca, es]), ca);
+        assert_eq!(guide_language(&config, es, &[de, es]), es);
+        assert_eq!(guide_language(&config, en, &[de, es]), de);
 
-        for lang in [ca, es, en] {
+        for lang in [de, es, en] {
             config.set_voice(&rt, lang, format!("{}.onnx", &*lang).into(), &mut synth);
         }
         assert_eq!(guide_language(&config, es, &[]), es);
-        assert_eq!(guide_language(&config, fr, &[]), ca);
+        assert_eq!(guide_language(&config, fr, &[]), de);
         config.heard_language.set(Some(fr));
         assert_eq!(guide_language(&config, es, &[]), fr);
-        // Norwegian, as its voices have it
-        config.heard_language.set(Some(arrstr!("nb")));
-        assert_eq!(guide_language(&config, es, &[]), arrstr!("no"));
         // The fixed reply language, if it has a voice
         config.spoken_language.set(Some(en));
         assert_eq!(guide_language(&config, es, &[]), en);
         config.spoken_language.set(Some(fr));
-        assert_eq!(guide_language(&config, es, &[]), arrstr!("no"));
+        assert_eq!(guide_language(&config, es, &[]), fr);
     }
 
     #[test]

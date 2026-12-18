@@ -1200,7 +1200,6 @@ impl Engineer {
         config
             .get()
             .heard_language()
-            .map(language::voice_code)
             .unwrap_or_else(|| self.last_lang(config))
     }
 
@@ -2247,7 +2246,7 @@ impl Engineer {
         }
         self.drop_scheduled();
         if let Some(lang) = lang {
-            self.last_lang = Some(language::voice_code(lang));
+            self.last_lang = Some(lang);
         }
         self.chat.push(ChatEntry {
             speaker: Speaker::Pilot,
@@ -2283,8 +2282,6 @@ impl Engineer {
         lang: Option<ArrayStr<2>>,
         released: Option<Instant>,
     ) {
-        // Whisper distinguishes Nynorsk (`nn`), but both Norwegian forms use the `no` voice.
-        let lang = lang.map(language::voice_code);
         let spoken = config.get().engineer_reply_language();
         let known = lang.is_some() || spoken.is_some();
         let lang = spoken.or(lang).unwrap_or_else(|| self.last_lang(config));

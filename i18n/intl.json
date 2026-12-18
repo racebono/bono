@@ -780,6 +780,18 @@
         "en": "Using {engine}",
         "es": "Usando {engine}"
     },
+    "audio.stt_listening": {
+        "en": "{engine} listens for {languages} on the processor, so it doesn't slow the simulator down.",
+        "es": "{engine} escucha {languages} en el procesador, así que no ralentiza el simulador."
+    },
+    "audio.stt_needs_heard_language": {
+        "en": "{languages} can't be auto-detected together. Pick one in {menu} › {setting}.",
+        "es": "{languages} no se pueden detectar automáticamente a la vez. Elige uno en {menu} › {setting}."
+    },
+    "audio.stt_credit_sensevoice": {
+        "en": "SenseVoiceSmall by FunAudioLLM (Alibaba), Apache-2.0. ONNX export by sherpa-onnx.",
+        "es": "SenseVoiceSmall de FunAudioLLM (Alibaba), Apache-2.0. Conversión a ONNX de sherpa-onnx."
+    },
     "audio.stt_parakeet": {
         "en": "Parakeet hears {languages}, and runs on the processor, so it doesn't slow the simulator down.",
         "es": "Parakeet entiende {languages} y se ejecuta en el procesador, así que no ralentiza el simulador."

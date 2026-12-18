@@ -93,7 +93,6 @@ fn primary_voice(config: &RawConfig) -> Option<ArrayStr<2>> {
     }
     if let Some(lang) = config
         .heard_language()
-        .map(crate::language::voice_code)
         .filter(|lang| config.voices().contains_key(lang))
     {
         return Some(lang);
@@ -102,8 +101,7 @@ fn primary_voice(config: &RawConfig) -> Option<ArrayStr<2>> {
         .locale()
         .split('-')
         .next()
-        .and_then(ArrayStr::from_str)
-        .map(crate::language::voice_code);
+        .and_then(ArrayStr::from_str);
     if let Some(lang) = locale.filter(|lang| config.voices().contains_key(lang)) {
         return Some(lang);
     }

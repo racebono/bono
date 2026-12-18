@@ -543,7 +543,7 @@ impl App {
             self.render.mark_dirty();
         }
         let consumed = response.consumed
-            && !(self.state.gui.topbar.audio.whisper).ends_recording(&self.state.config, &event);
+            && !(self.state.gui.topbar.audio.stt).ends_recording(&self.state.config, &event);
         if changes_button {
             // Joystick/wheel presses don't set `response.repaint`, so wake rendering explicitly
             // to poll `ChangeButton` and display the new binding immediately.
