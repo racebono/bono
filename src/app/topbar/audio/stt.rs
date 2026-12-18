@@ -424,16 +424,16 @@ impl Stt {
         }
     }
 
-    /// Downloads `engine`'s model (again, if it failed). `None` sets up nothing.
-    pub fn setup(&mut self, engine: Option<Engine>) {
+    /// Downloads `engine`'s model (again, if it failed).
+    pub fn setup(&mut self, engine: Engine) {
         // Another engine than the one asked for before: that one's download isn't wanted now
-        if let Some(before) = self.setup.filter(|&before| Some(before) != engine) {
+        if let Some(before) = self.setup.filter(|&before| before != engine) {
             match before {
                 Engine::Parakeet => self.parakeet.stop_downloads(),
                 Engine::SenseVoice => self.sensevoice.stop_downloads(),
             }
         }
-        self.setup = engine;
+        self.setup = Some(engine);
         self.setup_started = false;
         // One that couldn't be loaded is forgotten: `poll` loads what's wanted now, it too if it is
         if self.failed() {
@@ -448,8 +448,7 @@ impl Stt {
     }
 
     /// The model of `engine`, as the setup guide shows it.
-    pub fn setup_item(&mut self, engine: Option<Engine>) -> Option<SetupItem> {
-        let engine = engine?;
+    pub fn setup_item(&mut self, engine: Engine) -> SetupItem {
         let used = self.loaded == Some(engine);
         let on_disk = self.on_disk(engine);
         let (progress, download_failed) = match engine {
@@ -464,11 +463,11 @@ impl Stt {
             _ if download_failed => SetupState::Failed,
             _ => SetupState::Missing,
         };
-        Some(SetupItem::Found {
+        SetupItem::Found {
             name: engine_name(engine).to_owned(),
             size: Some(engine_size(engine)),
             state,
-        })
+        }
     }
 
     /// What engine is wanted now, and why. `getting`: the languages whose voice is being set up,
@@ -1288,7 +1287,7 @@ mod tests {
         let pref = Arc::<Utf8Path>::from(Utf8Path::from_path(dir.path()).unwrap());
         let mut stt = Stt::new(&pref, reqwest::Client::new(), None, ModelFiles::new());
         // Waiting for the first disk check
-        stt.setup(Some(Engine::Parakeet));
+        stt.setup(Engine::Parakeet);
         assert!(stt.has_pending_work());
         // Started, with no active download: it failed
         stt.setup_started = true;

@@ -287,6 +287,21 @@ mod tests {
         assert!(multi[1].ends_with('?'), "got {:?}", multi[1]);
     }
 
+    /// It spells Latin letters out, so the spotter's calls can't fall back to English.
+    #[test]
+    fn every_spotter_call_is_in_japanese() {
+        let strings = include_str!("../../i18n/intl.json");
+        let strings = serde_json::from_str::<serde_json::Value>(strings).unwrap();
+        let calls = (strings.as_object().unwrap().iter()).filter(|(key, _)| key.starts_with("call."));
+        for (key, call) in calls {
+            let ja = call["ja"].as_str().unwrap_or_else(|| panic!("no {key}"));
+            assert!(!ja.contains(|c: char| c.is_ascii_alphabetic()), "{key}: {ja}");
+            let said = phonemize(&ja.replace("{}", "1 42.3")).unwrap();
+            println!("{ja}: {said:?}");
+            assert_eq!(said.len(), 1, "{key}: {ja}");
+        }
+    }
+
     #[test]
     fn every_emitted_japanese_char_is_in_piper_id_map() {
         // Every codepoint emitted by Piper's OpenJTalk->IPA+prosody mapping must exist in

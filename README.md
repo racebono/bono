@@ -142,7 +142,7 @@ remains necessary for the authorization-code exchange.
 - A recent Rust toolchain with Cargo and Rust 2024 edition support. The project does not currently pin a Rust version.
 - A C/C++ build toolchain, CMake, and Clang/libclang for generated bindings and native dependencies.
 - On Windows: Visual Studio Build Tools with C++ tools and the Windows SDK, plus Ninja on `PATH`. The repository configures CMake to use Ninja for `x86_64-pc-windows-msvc`.
-- Internet access to fetch Cargo dependencies and build-time resources. The Windows build downloads the RaceRoom API header.
+- Internet access to fetch Cargo dependencies and build-time resources. The Windows build downloads the RaceRoom API header, and `jpreprocess-naist-jdic` downloads its Japanese dictionary.
 
 SDL3 and SQLite are built from source through Cargo dependencies.
 

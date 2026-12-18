@@ -886,10 +886,10 @@ pub struct Voice {
 }
 
 /// Maximum intra-op threads in the shared ONNX Runtime global thread pool.
-/// Shared across every Piper voice session and both Parakeet STT sessions.
+/// Shared across every Piper voice session and the speech to text ones.
 const ORT_MAX_INTRA_THREADS: usize = 4;
 
-/// The ONNX Runtime environment every session is created in: the voices', and Parakeet's.
+/// The ONNX Runtime environment every session is created in: the voices', and speech to text's.
 ///
 /// ONNX Runtime allows one environment per process, and `ort` refuses to build another even after the first is
 /// dropped, so it's built once and kept. A failed build is retried by the next model loaded.

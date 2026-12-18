@@ -363,10 +363,10 @@ impl AudioTopbar {
         }
     }
 
-    /// Downloads `engine`'s model for Automatic (`None`: none), and a voice for each of `langs`
+    /// Downloads `engine`'s model, and a voice for each of `langs`
     /// (again, those that failed), and uses them once they're on disk (each voice, if none is
     /// picked by then).
-    pub fn setup(&mut self, langs: &[ArrayStr<2>], engine: Option<engine::Engine>) {
+    pub fn setup(&mut self, langs: &[ArrayStr<2>], engine: engine::Engine) {
         self.stt.setup(engine);
         self.voices.setup(langs);
     }
@@ -381,23 +381,22 @@ impl AudioTopbar {
             .collect()
     }
 
-    /// What `setup` downloads for `langs`, and `engine`'s model (`None`: the model picked stays),
-    /// as the setup guide shows it: each with what it's for.
+    /// What `setup` downloads for `langs`, and `engine`'s model, as the setup guide shows it: each
+    /// with what it's for.
     pub fn setup_items(
         &mut self,
         rt: &Handle,
         config: &Config,
         synth: &Synthesizer,
         langs: &[ArrayStr<2>],
-        engine: Option<engine::Engine>,
+        engine: engine::Engine,
     ) -> Vec<(&'static str, SetupItem)> {
         let stt = self.stt.setup_item(engine);
         let voices = self.voices.setup_items(rt, config, synth, langs);
-        let voices = voices.into_iter().map(|voice| (t!("audio.voice"), Some(voice)));
+        let voices = voices.into_iter().map(|voice| (t!("audio.voice"), voice));
         std::iter::once((t!("audio.speech_to_text"), stt))
             .chain(voices)
-            .filter_map(|(what, item)| Some((what, item?)))
-        .collect()
+            .collect()
     }
 
     /// What the pilot said on the radio, once it's transcribed.

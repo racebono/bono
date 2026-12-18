@@ -481,8 +481,8 @@
         "es": "{language} (sin voz)"
     },
     "spotter.language_hover": {
-        "en": "The language of its calls: the pilot's is the last one they asked the engineer in. Calls are said in Spanish, Italian or English; other languages' voices say them in English",
-        "es": "El idioma de sus avisos: el del piloto es el último en el que preguntó al ingeniero. Los avisos se dicen en español, italiano o inglés; con las voces de otros idiomas, se dicen en inglés"
+        "en": "The language of its calls: the pilot's is the last one they asked the engineer in. Calls are said in Spanish, Italian, Japanese or English; other languages' voices say them in English",
+        "es": "El idioma de sus avisos: el del piloto es el último en el que preguntó al ingeniero. Los avisos se dicen en español, italiano, japonés o inglés; con las voces de otros idiomas, se dicen en inglés"
     },
     "spotter.race_starts": {
         "en": "Race starts",
@@ -867,197 +867,236 @@
     "call.car_left": {
         "en": "car left",
         "es": "coche a la izquierda",
-        "it": "auto a sinistra"
+        "it": "auto a sinistra",
+        "ja": "左に車"
     },
     "call.car_right": {
         "en": "car right",
         "es": "coche a la derecha",
-        "it": "auto a destra"
+        "it": "auto a destra",
+        "ja": "右に車"
     },
     "call.three_wide": {
         "en": "three wide",
         "es": "tres en paralelo",
-        "it": "tre affiancati"
+        "it": "tre affiancati",
+        "ja": "スリーワイド"
     },
     "call.clear_left": {
         "en": "clear left",
         "es": "libre izquierda",
-        "it": "libero a sinistra"
+        "it": "libero a sinistra",
+        "ja": "左クリア"
     },
     "call.clear_right": {
         "en": "clear right",
         "es": "libre derecha",
-        "it": "libero a destra"
+        "it": "libero a destra",
+        "ja": "右クリア"
     },
     "call.clear_all_round": {
         "en": "clear all round",
         "es": "libre",
-        "it": "tutto libero"
+        "it": "tutto libero",
+        "ja": "オールクリア"
     },
     "call.still_there_left": {
         "en": "still there left",
         "es": "sigue a la izquierda",
-        "it": "ancora a sinistra"
+        "it": "ancora a sinistra",
+        "ja": "まだ左にいます"
     },
     "call.still_there_right": {
         "en": "still there right",
         "es": "sigue a la derecha",
-        "it": "ancora a destra"
+        "it": "ancora a destra",
+        "ja": "まだ右にいます"
     },
     "call.puncture_front_left": {
         "en": "puncture front left",
         "es": "pinchazo delantera izquierda",
-        "it": "foratura anteriore sinistra"
+        "it": "foratura anteriore sinistra",
+        "ja": "左フロントがパンク"
     },
     "call.puncture_front_right": {
         "en": "puncture front right",
         "es": "pinchazo delantera derecha",
-        "it": "foratura anteriore destra"
+        "it": "foratura anteriore destra",
+        "ja": "右フロントがパンク"
     },
     "call.puncture_rear_left": {
         "en": "puncture rear left",
         "es": "pinchazo trasera izquierda",
-        "it": "foratura posteriore sinistra"
+        "it": "foratura posteriore sinistra",
+        "ja": "左リアがパンク"
     },
     "call.puncture_rear_right": {
         "en": "puncture rear right",
         "es": "pinchazo trasera derecha",
-        "it": "foratura posteriore destra"
+        "it": "foratura posteriore destra",
+        "ja": "右リアがパンク"
     },
     "call.parts_off": {
         "en": "parts off the car",
         "es": "piezas sueltas",
-        "it": "l'auto sta perdendo pezzi"
+        "it": "l'auto sta perdendo pezzi",
+        "ja": "パーツが脱落"
     },
     "call.engine_overheating": {
         "en": "engine overheating",
         "es": "motor sobrecalentado",
-        "it": "motore surriscaldato"
+        "it": "motore surriscaldato",
+        "ja": "エンジンがオーバーヒート"
     },
     "call.limiter": {
         "en": "limiter, limiter",
         "es": "limitador, limitador",
-        "it": "limitatore, limitatore"
+        "it": "limitatore, limitatore",
+        "ja": "リミッター、リミッター"
     },
     "call.lap_invalidated": {
         "en": "lap invalidated",
         "es": "vuelta invalidada",
-        "it": "giro invalidato"
+        "it": "giro invalidato",
+        "ja": "ラップ無効"
     },
     "call.lap_and_next_invalidated": {
         "en": "lap invalidated, next lap too",
         "es": "vuelta invalidada, y la siguiente también",
-        "it": "giro invalidato, anche il prossimo"
+        "it": "giro invalidato, anche il prossimo",
+        "ja": "ラップ無効、次のラップも無効"
     },
     "call.next_lap_invalidated": {
         "en": "next lap invalidated",
         "es": "siguiente vuelta invalidada",
-        "it": "prossimo giro invalidato"
+        "it": "prossimo giro invalidato",
+        "ja": "次のラップは無効"
     },
     "call.car_close_behind": {
         "en": "car close behind",
         "es": "coche pegado detrás",
-        "it": "auto vicina dietro"
+        "it": "auto vicina dietro",
+        "ja": "すぐ後ろに車"
     },
     "call.car_within_a_second": {
         "en": "car within a second behind",
         "es": "coche a menos de un segundo detrás",
-        "it": "auto a meno di un secondo dietro"
+        "it": "auto a meno di un secondo dietro",
+        "ja": "後ろの車、1秒以内"
     },
     "call.full_course_yellow": {
         "en": "full course yellow",
         "es": "amarilla en todo el circuito",
-        "it": "bandiera gialla su tutto il circuito"
+        "it": "bandiera gialla su tutto il circuito",
+        "ja": "フルコースイエロー"
     },
     "call.green_flag": {
         "en": "green flag, green flag",
         "es": "bandera verde, bandera verde",
-        "it": "bandiera verde, bandiera verde"
+        "it": "bandiera verde, bandiera verde",
+        "ja": "グリーンフラッグ、グリーンフラッグ"
     },
     "call.race_start": {
         "en": "green, green, green",
         "es": "verde, verde, verde",
-        "it": "verde, verde, verde"
+        "it": "verde, verde, verde",
+        "ja": "グリーン、グリーン、グリーン"
     },
     "call.red_flag": {
         "en": "red flag",
         "es": "bandera roja",
-        "it": "bandiera rossa"
+        "it": "bandiera rossa",
+        "ja": "レッドフラッグ"
     },
     "call.yellow_flag": {
         "en": "yellow flag on track",
         "es": "bandera amarilla en pista",
-        "it": "bandiera gialla in pista"
+        "it": "bandiera gialla in pista",
+        "ja": "コース上でイエローフラッグ"
     },
     "call.blue_flag": {
         "en": "blue flag",
         "es": "bandera azul",
-        "it": "bandiera blu"
+        "it": "bandiera blu",
+        "ja": "ブルーフラッグ"
     },
     "call.penalty": {
         "en": "penalty",
         "es": "penalización",
-        "it": "penalità"
+        "it": "penalità",
+        "ja": "ペナルティ"
     },
     "call.rain_starting": {
         "en": "rain starting",
         "es": "empieza a llover",
-        "it": "inizia a piovere"
+        "it": "inizia a piovere",
+        "ja": "雨が降り始めました"
     },
     "call.rain_heavier": {
         "en": "rain getting heavier",
         "es": "llueve más fuerte",
-        "it": "la pioggia aumenta"
+        "it": "la pioggia aumenta",
+        "ja": "雨が強くなっています"
     },
     "call.rain_easing": {
         "en": "rain easing",
         "es": "la lluvia afloja",
-        "it": "la pioggia diminuisce"
+        "it": "la pioggia diminuisce",
+        "ja": "雨が弱まっています"
     },
     "call.rain_stopped": {
         "en": "rain stopped",
         "es": "ha dejado de llover",
-        "it": "ha smesso di piovere"
+        "it": "ha smesso di piovere",
+        "ja": "雨がやみました"
     },
     "call.track_wet": {
         "en": "track getting wet",
         "es": "la pista se está mojando",
-        "it": "la pista si sta bagnando"
+        "it": "la pista si sta bagnando",
+        "ja": "路面が濡れてきました"
     },
     "call.track_wetter": {
         "en": "track getting wetter",
         "es": "la pista está cada vez más mojada",
-        "it": "la pista è sempre più bagnata"
+        "it": "la pista è sempre più bagnata",
+        "ja": "路面がさらに濡れています"
     },
     "call.track_drying": {
         "en": "track drying",
         "es": "la pista se está secando",
-        "it": "la pista si sta asciugando"
+        "it": "la pista si sta asciugando",
+        "ja": "路面が乾いてきました"
     },
     "call.track_dry": {
         "en": "track dry",
         "es": "pista seca",
-        "it": "pista asciutta"
+        "it": "pista asciutta",
+        "ja": "路面はドライです"
     },
     "call.wet_patch": {
         "en": "wet patch",
         "es": "zona mojada",
-        "it": "tratto bagnato"
+        "it": "tratto bagnato",
+        "ja": "濡れている箇所あり"
     },
     "call.rain_in_minutes": {
         "en": "rain likely in about {} minutes",
         "es": "probable lluvia en unos {} minutos",
-        "it": "pioggia probabile tra circa {} minuti"
+        "it": "pioggia probabile tra circa {} minuti",
+        "ja": "約{}分後に雨の可能性"
     },
     "call.rain_in_a_minute": {
         "en": "rain likely in about a minute",
         "es": "probable lluvia en un minuto",
-        "it": "pioggia probabile tra circa un minuto"
+        "it": "pioggia probabile tra circa un minuto",
+        "ja": "約1分後に雨の可能性"
     },
     "call.lap_time": {
         "en": "lap time {}",
         "es": "tiempo de vuelta {}",
-        "it": "tempo sul giro {}"
+        "it": "tempo sul giro {}",
+        "ja": "ラップタイム {}"
     },
     "radio.acknowledgement": {
         "en": "Copy, I'll check.",

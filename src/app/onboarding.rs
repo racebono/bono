@@ -353,7 +353,12 @@ impl Onboarding {
         if languages_spoken(ui, &mut self.search, heard, &voices, &mut ticked) {
             self.ticked = Some(ticked.clone());
         }
-        if let Some(langs) = welcome_conflict(&ticked, app_language(config.get().locale())) {
+        let conflict = {
+            let raw = config.get();
+            let reply = raw.engineer_reply_language();
+            welcome_conflict(&ticked, reply, app_language(raw.locale()))
+        };
+        if let Some(langs) = conflict {
             let languages = langs
                 .into_iter()
                 .map(language::ui_name)
@@ -715,7 +720,7 @@ fn still_downloading(
             .filter(|&lang| audio.voices.listed(lang))
             .collect::<Vec<_>>();
         let wanted = || audio.stt.wanted(&raw, &coming).0;
-        let engine = Some(audio.stt.setting_up().unwrap_or_else(wanted));
+        let engine = audio.stt.setting_up().unwrap_or_else(wanted);
         (langs, engine)
     };
     let items = audio.setup_items(rt, config, synth, &langs, engine);
@@ -892,14 +897,14 @@ fn languages_spoken(
     changed
 }
 
-/// What Next on the first step does with the languages `ticked`: the answer, and the engine
-/// Automatic will want then, if speech to text becomes (or stays) automatic.
+/// What Next on the first step does with the languages `ticked`: the answer, and the engine wanted
+/// then.
 fn plan(
     config: &RawConfig,
     audio: &AudioTopbar,
     synth: &Synthesizer,
     ticked: &BTreeSet<ArrayStr<2>>,
-) -> (Answer, Option<Engine>) {
+) -> (Answer, Engine) {
     let voices = config.voices().keys().copied().collect::<Vec<_>>();
     let usable = audio.usable_voices(config, synth);
     let answer = answer(ticked, &voices, &usable, config.engineer_reply_language());
@@ -915,7 +920,7 @@ fn plan(
     }
     let app = app_language(config.locale());
     let engine = engine::wanted(answer.heard, &after, app).0;
-    (answer, Some(engine))
+    (answer, engine)
 }
 
 /// The languages ticked in "I speak" when the guide opens: `voices` are those with a voice, and `app`
@@ -955,17 +960,15 @@ fn answer(
         1 => ticked.first().copied(),
         _ => None,
     };
-    // The engineer only speaks the reply language then: its voice is all it needs
-    if let Some(reply) = reply {
-        return Answer {
-            heard,
-            get: (!usable.contains(&reply)).then_some(reply).into_iter().collect(),
-            remove: Vec::new(),
-        };
-    }
-    let get = ticked.iter().filter(|lang| !usable.contains(lang));
+    // With a reply language, the one heard needs no voice. Several do: those heard are those with one
+    let mut needed = match reply.is_some() && heard.is_some() {
+        true => BTreeSet::new(),
+        false => ticked.clone(),
+    };
+    needed.extend(reply);
+    let get = needed.iter().filter(|lang| !usable.contains(lang));
     // With one language heard, the other voices don't count
-    let remove = (voices.iter()).filter(|lang| heard.is_none() && !ticked.contains(*lang));
+    let remove = (voices.iter()).filter(|lang| heard.is_none() && !needed.contains(*lang));
     Answer {
         heard,
         get: get.copied().collect(),
@@ -973,12 +976,19 @@ fn answer(
     }
 }
 
-/// Languages ticked in the welcome step that cannot be auto-detected together.
-fn welcome_conflict(ticked: &BTreeSet<ArrayStr<2>>, app: ArrayStr<2>) -> Option<Vec<ArrayStr<2>>> {
+/// Languages ticked in the welcome step that cannot be auto-detected together, with the fixed
+/// `reply` language: it has a voice, so it's listened for too.
+fn welcome_conflict(
+    ticked: &BTreeSet<ArrayStr<2>>,
+    reply: Option<ArrayStr<2>>,
+    app: ArrayStr<2>,
+) -> Option<Vec<ArrayStr<2>>> {
     if ticked.len() <= 1 {
         return None;
     }
-    let voices = ticked.iter().copied().collect::<Vec<_>>();
+    let mut voices = ticked.clone();
+    voices.extend(reply);
+    let voices = voices.into_iter().collect::<Vec<_>>();
     match engine::wanted(None, &voices, app).1 {
         engine::Why::NeedsHeardLanguage(langs) => Some(langs),
         engine::Why::Known(_) => None,
@@ -1012,7 +1022,7 @@ mod tests {
     #[test]
     fn a_broken_reply_voice_is_set_up_again_and_kept() {
         let answer = answer(&BTreeSet::from([EN, FR]), &[ES], &[], Some(ES));
-        assert_eq!((answer.get, answer.remove), (vec![ES], vec![]));
+        assert_eq!((answer.get, answer.remove), (vec![EN, ES, FR], vec![]));
     }
 
     #[test]
@@ -1047,12 +1057,15 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_reply_needs_no_other_voice_and_keeps_its_own() {
-        for ticked in [&[ES, FR][..], &[FR]] {
-            let answer = answered(ticked, &[EN, ES], Some(EN));
-            assert_eq!((answer.get, answer.remove), (vec![], vec![]));
-        }
-        assert_eq!(answered(&[FR], &[EN], Some(EN)).heard, Some(FR));
+    fn a_fixed_reply_keeps_its_voice() {
+        // The one language heard needs none
+        let one = answered(&[FR], &[EN, ES], Some(EN));
+        assert_eq!(one.heard, Some(FR));
+        assert_eq!((one.get, one.remove), (vec![], vec![]));
+        // Several are told apart among those with a voice
+        let several = answered(&[ES, FR], &[DE, EN, ES], Some(EN));
+        assert_eq!(several.heard, None);
+        assert_eq!((several.get, several.remove), (vec![FR], vec![DE]));
     }
 
     #[test]
@@ -1084,11 +1097,16 @@ mod tests {
     fn japanese_is_in_onboarding_languages_and_conflicts_are_flagged() {
         assert!(language::SUPPORTED.iter().any(|l| l.code == "ja"));
         assert!(!language::SUPPORTED.iter().any(|l| l.code == "ca"));
-        assert_eq!(welcome_conflict(&BTreeSet::from([EN, JA]), EN), None);
-        assert_eq!(welcome_conflict(&BTreeSet::from([ES]), EN), None);
+        assert_eq!(welcome_conflict(&BTreeSet::from([EN, JA]), None, EN), None);
+        assert_eq!(welcome_conflict(&BTreeSet::from([ES]), Some(JA), EN), None);
         assert_eq!(
-            welcome_conflict(&BTreeSet::from([ES, JA]), EN),
+            welcome_conflict(&BTreeSet::from([ES, JA]), None, EN),
             Some(vec![ES, JA])
+        );
+        // The reply language's voice counts
+        assert_eq!(
+            welcome_conflict(&BTreeSet::from([EN, JA]), Some(ES), EN),
+            Some(vec![EN, ES, JA])
         );
     }
 }

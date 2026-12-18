@@ -5951,6 +5951,7 @@ mod tests {
         );
         assert_eq!(call.words(arrstr!("fr")), "rain likely in about 4 minutes");
         assert_eq!(translate("car left", arrstr!("es")), "coche a la izquierda");
+        assert_eq!(translate("car left", arrstr!("ja")), "左に車");
     }
 
     #[tokio::test]
