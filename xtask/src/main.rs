@@ -92,12 +92,13 @@ async fn dist() -> anyhow::Result<()> {
 
     // 4. Copy assets
     copy_dir(root.join("assets"), dist.join("assets")).await?;
-    // The Japanese dictionary built into the binary must be shipped with its notices
+    // The Japanese dictionary built into bono-phonemizer must be shipped with its notices
     let notices = "THIRD_PARTY_NOTICES.txt";
     tokio::fs::copy(root.join(notices), dist.join(notices)).await?;
 
-    // 5. The phonemizer, in its own folder: it's GPL (it links espeak-ng), so it's shipped as a
-    // separate program with its license, next to the espeak-ng data it loads
+    // 5. The phonemizer, in its own folder: it's GPL-3.0 (links espeak-ng and implements Piper's
+    // Japanese phonemization), so it's shipped as a separate program with its license, next to
+    // the espeak-ng data it loads
     let phonemizer = dist.join("phonemizer");
     tokio::fs::create_dir_all(&phonemizer).await?;
     let exe = format!("bono-phonemizer{}", env::consts::EXE_SUFFIX);

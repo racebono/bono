@@ -453,7 +453,6 @@ dependencies = [
  "hf-hub",
  "httpdate",
  "humantime",
- "jpreprocess",
  "keyring",
  "lingua",
  "log",
@@ -522,6 +521,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "espeak-rs-sys",
+ "jpreprocess",
  "serde",
  "serde_json",
  "tempfile",

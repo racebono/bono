@@ -1,6 +1,7 @@
 //! Japanese text to IPA + prosody phonemes using `jpreprocess` (pure-Rust OpenJTalk),
 //! matching `OHF-Voice/piper1-gpl`'s `phonemize_japanese` mapping so Piper Japanese voices
-//! (such as `ja_JP-hi_fi_captain-medium`) work without espeak-ng.
+//! (such as `ja_JP-hi_fi_captain-medium`) work alongside espeak-ng inside the GPL-3.0
+//! `bono-phonemizer` helper process.
 
 use anyhow::{Context, anyhow};
 use jpreprocess::{
@@ -82,12 +83,10 @@ fn labels_to_ipa(labels: &[String]) -> String {
             continue;
         }
 
-        if let Some(ipa) = openjtalk_to_ipa(phone) {
-            out.push_str(ipa);
-        } else {
-            log::debug!("Skipping unknown OpenJTalk phone '{phone}'");
+        let Some(ipa) = openjtalk_to_ipa(phone) else {
             continue;
-        }
+        };
+        out.push_str(ipa);
 
         if idx + 1 >= num_labels {
             continue;
@@ -285,20 +284,6 @@ mod tests {
         assert_eq!(multi.len(), 2);
         assert!(multi[0].ends_with('.'), "got {:?}", multi[0]);
         assert!(multi[1].ends_with('?'), "got {:?}", multi[1]);
-    }
-
-    /// It spells Latin letters out, so what the app itself says can't fall back to English.
-    #[test]
-    fn everything_the_app_says_is_in_japanese() {
-        let strings = include_str!("../../i18n/intl.json");
-        let strings = serde_json::from_str::<serde_json::Value>(strings).unwrap();
-        let said = (strings.as_object().unwrap().iter())
-            .filter(|(key, _)| key.starts_with("call.") || key.starts_with("radio."));
-        for (key, text) in said {
-            let ja = text["ja"].as_str().unwrap_or_else(|| panic!("no {key}"));
-            assert!(!ja.contains(|c: char| c.is_ascii_alphabetic()), "{key}: {ja}");
-            assert!(!phonemize(ja).unwrap().is_empty(), "{key}: {ja}");
-        }
     }
 
     #[test]

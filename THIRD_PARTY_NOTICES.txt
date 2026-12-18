@@ -1,5 +1,5 @@
-Japanese speech in Bono uses jpreprocess and the dictionary of jpreprocess-naist-jdic, both built into
-its executable.
+Japanese speech in Bono uses jpreprocess and the dictionary of jpreprocess-naist-jdic, built into
+the bono-phonemizer helper executable.
 
 ===========================================================================
 jpreprocess

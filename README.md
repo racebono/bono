@@ -30,7 +30,7 @@ The first-run setup guide walks through:
 6. Binding a push-to-talk key or wheel button, plus an optional conversation-reset button.
 7. Performing a radio check.
 
-Reopen the guide from Settings at any time. Start your simulator, enter a session, and ask questions such as “How many laps of fuel do I have?” or “What was my last lap time?” You can also type in the chat. Voice recognition requires Parakeet v3 or SenseVoiceSmall; spoken replies require a Piper voice (plus the phonemizer helper for non-Japanese languages; Japanese phonemization is bundled in-process).
+Reopen the guide from Settings at any time. Start your simulator, enter a session, and ask questions such as “How many laps of fuel do I have?” or “What was my last lap time?” You can also type in the chat. Voice recognition requires Parakeet v3 or SenseVoiceSmall; spoken replies require a Piper voice and the phonemizer helper.
 
 ## Updates
 
@@ -189,7 +189,7 @@ Release builds load assets next to the executable, so use the complete `dist/` f
 - `src/`: desktop interface, speech pipeline, model providers, engineer tools, simulator adapters, and spotter.
 - `sim/`: shared simulator types, SQLite schema, and telemetry recorder.
 - `lmu/`: Le Mans Ultimate plugin and its C++ SDK bridge.
-- `phonemizer/`: separate espeak-ng helper process for speech synthesis.
+- `phonemizer/`: separate GPL-3.0 helper process for speech synthesis (espeak-ng and Piper's Japanese phonemizer).
 - `i18n/`: translations and translation macros; strings live in `i18n/intl.json`.
 - `include/bono/`: C headers shared by plugins and generated Rust bindings.
 - `skill/`: race-engineer instructions, with the telemetry tables they query, embedded at build time.
@@ -222,7 +222,7 @@ Settings are saved as `config.json` in SDL's per-user preference directory for o
 
 ## License
 
-The main project is licensed under the [MIT License](LICENSE). The separate `bono-phonemizer` helper links espeak-ng and is licensed under [GPL-3.0-or-later](phonemizer/COPYING). Downloaded voice models and other third-party dependencies carry their own licenses:
+The main project is licensed under the [MIT License](LICENSE). The separate `bono-phonemizer` helper links espeak-ng and implements Piper's Japanese phonemization, and is licensed under [GPL-3.0-or-later](phonemizer/COPYING). Downloaded voice models and other third-party dependencies carry their own licenses:
 
 - Parakeet TDT 0.6B v3 is by NVIDIA, under CC-BY-4.0; its ONNX conversion is by istupakov.
 - SenseVoiceSmall is by FunAudioLLM (Alibaba), under the [FunASR Model License 1.1](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE); its ONNX export is by sherpa-onnx.

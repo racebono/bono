@@ -1,7 +1,7 @@
 //! Text to speech with [Piper](https://github.com/rhasspy/piper) voices.
 //!
 //! A voice is an `.onnx` model plus its `.onnx.json` config, and synthesis goes:
-//! 1. text → IPA phonemes, with espeak-ng in a separate program (see [`phonemizer`])
+//! 1. text → IPA phonemes, in the separate GPL-3.0 helper program (see [`phonemizer`])
 //! 2. phonemes → IDs, with the config's `phoneme_id_map`
 //! 3. IDs → PCM, by running the model with ONNX Runtime
 //!
@@ -11,7 +11,7 @@ use crate::{
     config::{ArrayStr, RawConfig},
     error,
     synthesizer::{
-        phonemizer::phonemize,
+        phonemizer::{phonemize, phonemize_japanese},
         radio::{Radio, RadioStream},
     },
 };
@@ -48,7 +48,6 @@ use tokio::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-mod japanese;
 pub mod phonemizer;
 mod radio;
 
@@ -991,9 +990,9 @@ impl Voice {
             Phonemizer::Espeak(voice) => {
                 phonemize("", voice)?;
             }
-            // Initializes the bundled Japanese dictionary off the UI thread
+            // Starts the phonemizer and warms up its bundled Japanese dictionary off the UI thread
             Phonemizer::Japanese => {
-                japanese::phonemize("")?;
+                phonemize_japanese("")?;
             }
         }
 
@@ -1061,7 +1060,7 @@ impl Voice {
         let started = Instant::now();
         let sentences = match &self.phonemizer {
             Phonemizer::Espeak(voice) => phonemize(text, voice)?,
-            Phonemizer::Japanese => japanese::phonemize(text)?,
+            Phonemizer::Japanese => phonemize_japanese(text)?,
         };
         let silence = (self.sample_rate as f32 * SENTENCE_SILENCE) as usize;
         let mut voice = Vec::<f32>::new();
@@ -1998,5 +1997,20 @@ mod tests {
             synth.pending.contains_key(&es),
             "unloaded secondary voice stays ready to reload lazily"
         );
+    }
+
+    /// Piper's Japanese voice spells Latin letters out, so what the app itself says can't fall
+    /// back to English. Also exercises Japanese phonemization across the `bono-phonemizer` IPC.
+    #[test]
+    fn everything_the_app_says_is_in_japanese() {
+        let strings = include_str!("../i18n/intl.json");
+        let strings = serde_json::from_str::<serde_json::Value>(strings).unwrap();
+        let said = (strings.as_object().unwrap().iter())
+            .filter(|(key, _)| key.starts_with("call.") || key.starts_with("radio."));
+        for (key, text) in said {
+            let ja = text["ja"].as_str().unwrap_or_else(|| panic!("no {key}"));
+            assert!(!ja.contains(|c: char| c.is_ascii_alphabetic()), "{key}: {ja}");
+            assert!(!phonemize_japanese(ja).unwrap().is_empty(), "{key}: {ja}");
+        }
     }
 }
