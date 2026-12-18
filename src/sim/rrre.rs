@@ -16,7 +16,7 @@ use bono_sim::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 use sys::*;
@@ -59,6 +59,10 @@ impl Simulator for RaceRoom {
 
     fn clear(&mut self) {
         self.0.clear();
+    }
+
+    fn set_recordings_root(&mut self, root: &Path) {
+        self.0.set_recordings_root(root);
     }
 }
 

@@ -1,8 +1,8 @@
-//! Live optimization, post-close finalization, and local retention of telemetry recordings.
+//! Live optimization, post-close finalization, and discard/empty cleanup of telemetry recordings.
 
 use bono_sim::recorder::{
     LIVE_SUFFIX, discard_marker_path, ensure_vfs, is_pid_alive, open_read_write, read_active,
-    recording_timestamp_unix, remove_database, remove_recording_files,
+    remove_database, remove_recording_files,
 };
 use bono_vfs::{
     Error as VfsError,
@@ -22,7 +22,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Simulator subdirectories managed under the recordings root.
@@ -33,13 +33,12 @@ const SIM_FOLDERS: [&str; 3] = ["lmu", "iracing", "raceroom"];
 const MAX_RETRY_ATTEMPTS: u32 = 12;
 
 /// Background manager for live `bono-vfs` optimization, idle finalization (`.live.db` -> `.db`),
-/// discard/empty cleanup, and local disk retention across all real simulators.
+/// and discard/empty cleanup across all real simulators.
 pub struct RecordingsManager {
     tx: Option<Sender<Command>>,
     shared: Arc<Shared>,
     last_sim_running: Option<bool>,
     last_active: Option<PathBuf>,
-    last_max_mib: Option<u64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -53,16 +52,12 @@ enum Command {
     Sync {
         sim_running: bool,
         active_db: Option<PathBuf>,
-        max_bytes: u64,
     },
     Shutdown,
 }
 
 #[derive(Clone, Debug)]
 struct RecordingsOptions {
-    max_bytes: u64,
-    /// Optional exact byte cap used by unit tests (ignores `max_mib` updates when set).
-    cap_override: Option<u64>,
     live_interval: Duration,
     startup_grace: Duration,
     retry_initial: Duration,
@@ -73,10 +68,8 @@ struct RecordingsOptions {
 }
 
 impl RecordingsOptions {
-    fn production(max_mib: u64) -> Self {
+    fn production() -> Self {
         Self {
-            max_bytes: mib_to_bytes(max_mib),
-            cap_override: None,
             live_interval: Duration::from_secs(30),
             startup_grace: Duration::from_secs(5),
             retry_initial: Duration::from_secs(1),
@@ -99,10 +92,6 @@ fn cleanup_legacy_temp_recordings() {
     }
 }
 
-fn mib_to_bytes(mib: u64) -> u64 {
-    mib.saturating_mul(1024 * 1024)
-}
-
 /// Dedicated Rayon thread count for post-close finalization.
 ///
 /// Always `>= 1` so `bono-vfs` builds a dedicated pool and never touches Rayon's global thread
@@ -114,13 +103,13 @@ fn finalize_threads() -> usize {
 
 impl RecordingsManager {
     /// Starts the manager only in live mode; returns `None` in `--replay` mode.
-    pub fn start_if_live(replaying: bool, root: PathBuf, max_mib: u64) -> Option<Self> {
-        (!replaying).then(|| Self::start(root, max_mib))
+    pub fn start_if_live(replaying: bool, root: PathBuf) -> Option<Self> {
+        (!replaying).then(|| Self::start(root))
     }
 
     /// Starts the background worker with production intervals.
-    pub fn start(root: PathBuf, max_mib: u64) -> Self {
-        Self::start_with_options(root, RecordingsOptions::production(max_mib))
+    pub fn start(root: PathBuf) -> Self {
+        Self::start_with_options(root, RecordingsOptions::production())
     }
 
     fn start_with_options(root: PathBuf, options: RecordingsOptions) -> Self {
@@ -143,31 +132,27 @@ impl RecordingsManager {
             shared,
             last_sim_running: None,
             last_active: None,
-            last_max_mib: None,
             thread,
         }
     }
 
-    /// Non-blocking UI-thread update of simulator running state, active recording path, and cap.
-    pub fn sync(&mut self, sim_running: bool, active_db: Option<&Path>, max_mib: u64) {
+    /// Non-blocking UI-thread update of simulator running state and active recording path.
+    pub fn sync(&mut self, sim_running: bool, active_db: Option<&Path>) {
         self.shared.sim_running.store(sim_running, Ordering::SeqCst);
         if sim_running {
             self.shared.cancel_finalize.store(true, Ordering::SeqCst);
         }
-        let unchanged = self.last_sim_running == Some(sim_running)
-            && self.last_active.as_deref() == active_db
-            && self.last_max_mib == Some(max_mib);
+        let unchanged =
+            self.last_sim_running == Some(sim_running) && self.last_active.as_deref() == active_db;
         if unchanged {
             return;
         }
         self.last_sim_running = Some(sim_running);
         self.last_active = active_db.map(Path::to_path_buf);
-        self.last_max_mib = Some(max_mib);
         if let Some(tx) = &self.tx {
             let _ = tx.send(Command::Sync {
                 sim_running,
                 active_db: self.last_active.clone(),
-                max_bytes: mib_to_bytes(max_mib),
             });
         }
     }
@@ -218,14 +203,12 @@ struct WorkerState {
     shared: Arc<Shared>,
     finalize_threads: usize,
     sim_running: bool,
-    max_bytes: u64,
     live: Option<LiveOptimizer>,
     pending: BTreeMap<PathBuf, PendingEntry>,
     /// Unrecoverable/corrupt `.live.db` paths skipped for this process lifetime so they never
-    /// loop or starve retention pruning.
+    /// retry-loop indefinitely.
     skipped: HashSet<PathBuf>,
     next_scan: Instant,
-    needs_prune: bool,
 }
 
 fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shared: Arc<Shared>) {
@@ -237,17 +220,14 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
         cleanup_legacy_temp_recordings();
     }
 
-    let initial_cap = options.cap_override.unwrap_or(options.max_bytes);
     let mut state = WorkerState {
         root,
         finalize_threads: finalize_threads(),
         sim_running: shared.sim_running.load(Ordering::SeqCst),
-        max_bytes: initial_cap,
         live: None,
         pending: BTreeMap::new(),
         skipped: HashSet::new(),
         next_scan: Instant::now() + options.initial_delay,
-        needs_prune: true,
         options,
         shared,
     };
@@ -273,10 +253,6 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
                     break;
                 }
                 continue;
-            }
-            if state.pending.is_empty() && state.needs_prune {
-                state.prune_recordings(false);
-                state.needs_prune = false;
             }
         } else {
             let now = Instant::now();
@@ -318,17 +294,7 @@ impl WorkerState {
             Command::Sync {
                 sim_running,
                 active_db,
-                max_bytes,
             } => {
-                let effective_cap = self.options.cap_override.unwrap_or(max_bytes);
-                if effective_cap < self.max_bytes {
-                    self.needs_prune = true;
-                    if sim_running {
-                        self.next_scan = Instant::now();
-                    }
-                }
-                self.max_bytes = effective_cap;
-
                 let was_running = self.sim_running;
                 self.sim_running = sim_running;
                 self.sync_live(active_db);
@@ -336,9 +302,6 @@ impl WorkerState {
                 if !sim_running && (was_running || self.next_scan > Instant::now()) {
                     // First idle sync or transition from running -> idle triggers an immediate scan.
                     self.next_scan = Instant::now();
-                    if was_running {
-                        self.needs_prune = true;
-                    }
                 }
                 false
             }
@@ -381,7 +344,6 @@ impl WorkerState {
                         explicit: true,
                     },
                 );
-                self.needs_prune = true;
                 self.next_scan = Instant::now();
             }
         }
@@ -686,7 +648,6 @@ impl WorkerState {
                     log::info!("Promoted recording {}", final_path.display());
                 }
                 self.pending.remove(&path);
-                self.needs_prune = true;
             }
             Err(e) => {
                 log::debug!(
@@ -726,8 +687,7 @@ impl WorkerState {
     }
 
     /// Cheap non-CPU file maintenance while a simulator is running: deletes closed `.discard`
-    /// recordings immediately and enforces `max_bytes` across finalized `.db` and closed non-active
-    /// `.live.db` files so recordings cannot grow unbounded when Bono is always closed before a sim.
+    /// recordings and orphaned `.discard` markers immediately.
     fn cleanup_while_running(&mut self) {
         for sim in SIM_FOLDERS {
             let sim_dir = self.root.join(sim);
@@ -764,7 +724,6 @@ impl WorkerState {
                 }
             }
         }
-        self.prune_recordings(true);
     }
 
     fn is_closed_live_candidate(&self, path: &Path) -> bool {
@@ -776,101 +735,6 @@ impl WorkerState {
         }
         let explicit = self.pending.get(path).is_some_and(|e| e.explicit);
         explicit || file_startup_grace_remaining(path, self.options.startup_grace).is_zero()
-    }
-
-    fn prune_recordings(&mut self, include_closed_live: bool) {
-        struct ManagedFile {
-            sort_ts: u64,
-            name: String,
-            size: u64,
-            path: PathBuf,
-            is_live: bool,
-        }
-
-        let mut files = Vec::new();
-        for sim in SIM_FOLDERS {
-            let sim_dir = self.root.join(sim);
-            let Ok(entries) = fs::read_dir(&sim_dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let is_live = name.ends_with(LIVE_SUFFIX);
-                if is_live {
-                    if !include_closed_live
-                        || !self.is_closed_live_candidate(&path)
-                        || discard_marker_path(&path).exists()
-                    {
-                        continue;
-                    }
-                } else if !name.ends_with(".db") {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let sort_ts = recording_timestamp_unix(name).unwrap_or_else(|| {
-                    meta.modified()
-                        .ok()
-                        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs())
-                });
-                files.push(ManagedFile {
-                    sort_ts,
-                    name: name.to_owned(),
-                    size: meta.len(),
-                    path,
-                    is_live,
-                });
-            }
-        }
-
-        // Oldest first. Compute total across all finished/closed recordings, then protect the
-        // newest file overall — and when closed `.live.db` files are mixed in while a simulator is
-        // running, also protect the newest verified finalized `.db` so an unverified/empty newer
-        // `.live.db` can never displace the pilot's last real race recording.
-        files.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
-
-        let mut total: u64 = files.iter().map(|f| f.size).sum();
-        let cap = self.max_bytes;
-        let newest_overall = files.len().checked_sub(1);
-        let newest_finalized = include_closed_live
-            .then(|| files.iter().rposition(|f| !f.is_live))
-            .flatten();
-
-        for (idx, file) in files.into_iter().enumerate() {
-            if total <= cap {
-                break;
-            }
-            if Some(idx) == newest_overall || Some(idx) == newest_finalized {
-                continue;
-            }
-            match remove_recording_files(&file.path) {
-                Ok(()) => {
-                    if file.is_live {
-                        let _ = fs::remove_file(discard_marker_path(&file.path));
-                        cleanup_stale_active_json(&file.path);
-                        self.pending.remove(&file.path);
-                    }
-                    total = total.saturating_sub(file.size);
-                    log::info!(
-                        "Pruned old recording {} ({} bytes; retention cap {} bytes)",
-                        file.path.display(),
-                        file.size,
-                        cap
-                    );
-                }
-                Err(e) => {
-                    log::debug!("Could not prune {}: {e}", file.path.display());
-                }
-            }
-        }
     }
 }
 
@@ -1071,10 +935,8 @@ mod tests {
     };
     use std::sync::atomic::AtomicUsize;
 
-    fn test_options(cap_override: Option<u64>) -> RecordingsOptions {
+    fn test_options() -> RecordingsOptions {
         RecordingsOptions {
-            max_bytes: cap_override.unwrap_or(mib_to_bytes(2048)),
-            cap_override,
             live_interval: Duration::from_millis(50),
             startup_grace: Duration::ZERO,
             retry_initial: Duration::from_millis(20),
@@ -1244,8 +1106,8 @@ mod tests {
         let active_path = recorder.active_path().unwrap();
 
         let mut mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
-        mgr.sync(true, Some(&active_path), 2048);
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
+        mgr.sync(true, Some(&active_path));
 
         let stop_reader = Arc::new(AtomicBool::new(false));
         let reader_errors = Arc::new(AtomicUsize::new(0));
@@ -1345,14 +1207,14 @@ mod tests {
         create_live_bvfs_db(&live_path, 50);
 
         let mut mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
-        mgr.sync(true, None, 2048);
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
+        mgr.sync(true, None);
 
         thread::sleep(Duration::from_millis(300));
         assert!(live_path.exists(), "should defer while sim_running is true");
         assert!(!final_path.exists());
 
-        mgr.sync(false, None, 2048);
+        mgr.sync(false, None);
         assert!(
             wait_until(Duration::from_secs(10), || {
                 final_path.exists() && !live_path.exists()
@@ -1436,7 +1298,7 @@ mod tests {
 
         let final_path = lmu_dir.join("20261217-100100Z-33334444.db");
         let _mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
 
         assert!(
             wait_until(Duration::from_secs(10), || {
@@ -1467,7 +1329,7 @@ mod tests {
         create_live_bvfs_db(&live_path, 1);
 
         let _mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
 
         assert!(
             wait_until(Duration::from_secs(10), || {
@@ -1497,7 +1359,7 @@ mod tests {
         fs::write(&discard_marker, b"").unwrap();
 
         let _mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
 
         assert!(
             wait_until(Duration::from_secs(10), || {
@@ -1526,7 +1388,7 @@ mod tests {
             .unwrap();
 
         let _mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
 
         thread::sleep(Duration::from_millis(120));
         // While reader holds open handle, .discard must remain intact so retry still discards.
@@ -1543,46 +1405,6 @@ mod tests {
     }
 
     #[test]
-    fn retention_runs_after_queue_drain_and_keeps_newest_even_above_cap() {
-        let root = tempfile::tempdir().unwrap();
-        let lmu_dir = root.path().join("lmu");
-        let iracing_dir = root.path().join("iracing");
-        fs::create_dir_all(&lmu_dir).unwrap();
-        fs::create_dir_all(&iracing_dir).unwrap();
-
-        let old1 = lmu_dir.join("20261217-080000Z-00000001.db");
-        let old2 = iracing_dir.join("20261217-090000Z-00000002.db");
-        let old3 = lmu_dir.join("20261217-100000Z-00000003.db");
-        fs::write(&old1, vec![1u8; 2000]).unwrap();
-        fs::write(&old2, vec![2u8; 2000]).unwrap();
-        fs::write(&old3, vec![3u8; 2000]).unwrap();
-
-        let newest_live = lmu_dir.join("20261217-110000Z-00000004.live.db");
-        let newest_final = lmu_dir.join("20261217-110000Z-00000004.db");
-        create_live_bvfs_db(&newest_live, 15);
-
-        // Cap of 100 bytes: even the single newest finalized container exceeds it,
-        // so all 3 older finalized files must be pruned after newest_live promotes,
-        // while newest_final is preserved.
-        let _mgr = RecordingsManager::start_with_options(
-            root.path().to_path_buf(),
-            test_options(Some(100)),
-        );
-
-        assert!(
-            wait_until(Duration::from_secs(10), || {
-                newest_final.exists()
-                    && !newest_live.exists()
-                    && !old1.exists()
-                    && !old2.exists()
-                    && !old3.exists()
-            }),
-            "oldest finalized files should be pruned after queue drain, keeping newest even above cap"
-        );
-        assert!(newest_final.exists());
-    }
-
-    #[test]
     fn start_if_live_returns_none_in_replay_mode() {
         let root = tempfile::tempdir().unwrap();
         let live_path = root
@@ -1591,7 +1413,7 @@ mod tests {
             .join("20261217-120000Z-cccc0001.live.db");
         create_live_bvfs_db(&live_path, 5);
 
-        let mgr = RecordingsManager::start_if_live(true, root.path().to_path_buf(), 2048);
+        let mgr = RecordingsManager::start_if_live(true, root.path().to_path_buf());
         assert!(mgr.is_none());
         thread::sleep(Duration::from_millis(100));
         assert!(
@@ -1615,7 +1437,7 @@ mod tests {
             .unwrap();
 
         let _mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options(None));
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
 
         thread::sleep(Duration::from_millis(120));
         drop(reader);
@@ -1648,7 +1470,7 @@ mod tests {
 
         // Use a long idle_scan_interval (60 s) so passing proves pending retried rather than
         // dropping the entry and waiting for the next idle scan.
-        let mut opts = test_options(None);
+        let mut opts = test_options();
         opts.idle_scan_interval = Duration::from_secs(60);
         let _mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), opts);
 
@@ -1670,182 +1492,78 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_live_db_does_not_starve_retention_pruning() {
+    fn corrupt_live_db_is_skipped_without_blocking_later_finalization() {
         let root = tempfile::tempdir().unwrap();
         let lmu_dir = root.path().join("lmu");
         fs::create_dir_all(&lmu_dir).unwrap();
 
-        // Corrupt bytes pretending to be a .live.db container.
-        let corrupt = lmu_dir.join("20261217-120300Z-ffff0001.live.db");
+        // Corrupt bytes pretending to be an earlier .live.db container.
+        let corrupt = lmu_dir.join("20261217-080000Z-ffff0001.live.db");
         fs::write(&corrupt, b"NOT_A_VALID_SQLITE_OR_BVFS_FILE_AT_ALL").unwrap();
 
-        let old = lmu_dir.join("20261217-080000Z-ffff0002.db");
-        let newer = lmu_dir.join("20261217-090000Z-ffff0003.db");
-        fs::write(&old, vec![1u8; 2000]).unwrap();
-        fs::write(&newer, vec![2u8; 2000]).unwrap();
+        let healthy_live = lmu_dir.join("20261217-090000Z-ffff0002.live.db");
+        let healthy_final = lmu_dir.join("20261217-090000Z-ffff0002.db");
+        create_live_bvfs_db(&healthy_live, 15);
 
-        let _mgr = RecordingsManager::start_with_options(
-            root.path().to_path_buf(),
-            test_options(Some(100)),
-        );
+        let _mgr =
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
 
         assert!(
-            wait_until(Duration::from_secs(5), || !old.exists() && newer.exists()),
-            "corrupt .live.db must be skipped so retention still prunes old finalized .db files"
+            wait_until(Duration::from_secs(5), || {
+                healthy_final.exists() && !healthy_live.exists()
+            }),
+            "corrupt .live.db must be skipped so later healthy recordings finalize"
         );
         assert!(corrupt.exists(), "corrupt .live.db is skipped without data loss");
     }
 
     #[test]
-    fn corrupt_bvfs_container_does_not_starve_retention_pruning() {
+    fn corrupt_bvfs_container_is_skipped_immediately_without_blocking_later_finalization() {
         let root = tempfile::tempdir().unwrap();
         let lmu_dir = root.path().join("lmu");
-        let corrupt = lmu_dir.join("20261217-120400Z-ffff0011.live.db");
+        let corrupt = lmu_dir.join("20261217-080000Z-ffff0011.live.db");
         create_live_bvfs_db(&corrupt, 20);
+        // Seal chunks and table blocks into the superblock first so payload corruption hits a
+        // committed extent/table block (returning SQLITE_IOERR_CORRUPTFS) rather than an
+        // uncommitted log tail that bvfs crash recovery truncates back to an empty DB.
+        let sealed = bono_vfs::optimize::optimize(
+            corrupt.to_str().unwrap(),
+            &Settings::finished(None),
+        )
+        .unwrap();
+        assert!(sealed.chunks > 0);
 
         // Preserve the BONOVFS1 superblock header so bvfs opens it, then corrupt container payload
         // bytes so bvfs returns SQLITE_IOERR_CORRUPTFS rather than plain SQLITE_NOTADB.
         let mut bytes = fs::read(&corrupt).unwrap();
         assert!(bytes.starts_with(b"BONOVFS1"));
-        assert!(bytes.len() > 20_000);
+        assert!(bytes.len() > 16_384);
         for b in &mut bytes[16_384..] {
             *b ^= 0xFF;
         }
         fs::write(&corrupt, &bytes).unwrap();
 
-        let old = lmu_dir.join("20261217-080000Z-ffff0012.db");
-        let newer = lmu_dir.join("20261217-090000Z-ffff0013.db");
-        fs::write(&old, vec![1u8; 2000]).unwrap();
-        fs::write(&newer, vec![2u8; 2000]).unwrap();
+        let healthy_live = lmu_dir.join("20261217-090000Z-ffff0012.live.db");
+        let healthy_final = lmu_dir.join("20261217-090000Z-ffff0012.db");
+        create_live_bvfs_db(&healthy_live, 15);
 
         // Long retry interval ensures passing proves immediate Corrupt classification rather than
         // waiting out 12 retries.
-        let mut opts = test_options(Some(100));
+        let mut opts = test_options();
         opts.retry_initial = Duration::from_secs(30);
         let _mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), opts);
 
         assert!(
-            wait_until(Duration::from_secs(5), || !old.exists() && newer.exists()),
-            "corrupt bvfs container (SQLITE_IOERR_CORRUPTFS) must be skipped immediately so retention prunes"
+            wait_until(Duration::from_secs(5), || {
+                healthy_final.exists() && !healthy_live.exists()
+            }),
+            "corrupt bvfs container (SQLITE_IOERR_CORRUPTFS) must be skipped immediately"
         );
         assert!(corrupt.exists());
     }
 
     #[test]
-    fn retention_never_deletes_newest_when_older_file_is_locked() {
-        let root = tempfile::tempdir().unwrap();
-        let lmu_dir = root.path().join("lmu");
-        let oldest = lmu_dir.join("20261217-080000Z-aaaa0011.db");
-        let middle = lmu_dir.join("20261217-090000Z-aaaa0012.db");
-        let newest = lmu_dir.join("20261217-100000Z-aaaa0013.db");
-        create_live_bvfs_db(&oldest, 5);
-        create_live_bvfs_db(&middle, 5);
-        create_live_bvfs_db(&newest, 5);
-
-        // Hold oldest open in SQLite (simulates `--replay oldest.db` on Windows where removal fails).
-        let locked = open_read_only(&oldest).unwrap();
-        locked.execute_batch("BEGIN;").unwrap();
-        let _: i64 = locked
-            .query_row("SELECT COUNT(*) FROM telemetry", [], |r| r.get(0))
-            .unwrap();
-
-        // Cap of 100 bytes: middle must be pruned, oldest cannot be deleted while open, and newest
-        // MUST NEVER be deleted even though total still exceeds cap.
-        let _mgr = RecordingsManager::start_with_options(
-            root.path().to_path_buf(),
-            test_options(Some(100)),
-        );
-
-        assert!(
-            wait_until(Duration::from_secs(5), || !middle.exists()),
-            "unlocked older recording should still be pruned"
-        );
-        thread::sleep(Duration::from_millis(150));
-        assert!(
-            newest.exists(),
-            "newest finalized recording must NEVER be deleted when an older file fails to delete"
-        );
-        drop(locked);
-    }
-
-    #[test]
-    fn running_sim_deletes_closed_discard_and_enforces_cap_on_closed_live_files() {
-        let root = tempfile::tempdir().unwrap();
-        let lmu_dir = root.path().join("lmu");
-        fs::create_dir_all(&lmu_dir).unwrap();
-
-        let discarded = lmu_dir.join("20261217-070000Z-aaaa0001.live.db");
-        let old_closed = lmu_dir.join("20261217-080000Z-aaaa0002.live.db");
-        let newest_closed = lmu_dir.join("20261217-090000Z-aaaa0003.live.db");
-        let active = lmu_dir.join("20261217-100000Z-aaaa0004.live.db");
-
-        create_live_bvfs_db(&discarded, 10);
-        fs::write(discard_marker_path(&discarded), b"").unwrap();
-        create_live_bvfs_db(&old_closed, 10);
-        create_live_bvfs_db(&newest_closed, 10);
-        create_live_bvfs_db(&active, 10);
-
-        let mut mgr = RecordingsManager::start_with_options(
-            root.path().to_path_buf(),
-            test_options(Some(100)),
-        );
-        mgr.sync(true, Some(&active), 2048);
-
-        assert!(
-            wait_until(Duration::from_secs(5), || {
-                !discarded.exists()
-                    && !discard_marker_path(&discarded).exists()
-                    && !old_closed.exists()
-            }),
-            "closed .discard and over-cap closed .live.db files should be cleaned while sim runs"
-        );
-        assert!(
-            newest_closed.exists(),
-            "newest closed recording must be kept while sim runs (deferred finalization, never pruned)"
-        );
-        assert!(active.exists(), "active recording must never be deleted");
-    }
-
-    #[test]
-    fn running_sim_pruning_preserves_newest_finalized_db_when_newer_empty_live_exists() {
-        let root = tempfile::tempdir().unwrap();
-        let lmu_dir = root.path().join("lmu");
-        fs::create_dir_all(&lmu_dir).unwrap();
-
-        let older_final = lmu_dir.join("20261217-070000Z-bbbb0001.db");
-        let newest_final = lmu_dir.join("20261217-080000Z-bbbb0002.db");
-        let newer_empty_live = lmu_dir.join("20261217-090000Z-bbbb0003.live.db");
-        let active = lmu_dir.join("20261217-100000Z-bbbb0004.live.db");
-
-        create_live_bvfs_db(&older_final, 10);
-        create_live_bvfs_db(&newest_final, 10);
-        create_live_bvfs_db(&newer_empty_live, 0);
-        create_live_bvfs_db(&active, 10);
-
-        let mut mgr = RecordingsManager::start_with_options(
-            root.path().to_path_buf(),
-            test_options(Some(100)),
-        );
-        mgr.sync(true, Some(&active), 2048);
-
-        assert!(
-            wait_until(Duration::from_secs(5), || !older_final.exists()),
-            "older finalized recording above cap should still be pruned"
-        );
-        thread::sleep(Duration::from_millis(150));
-        assert!(
-            newest_final.exists(),
-            "newest verified finalized .db must not be displaced by a newer unverified .live.db"
-        );
-        assert!(
-            newer_empty_live.exists(),
-            "newest closed .live.db stays protected until idle check"
-        );
-        assert!(active.exists());
-    }
-
-    #[test]
-    fn running_sim_preserves_real_closed_live_race_when_newer_empty_session_rotates() {
+    fn running_sim_deletes_closed_discard_and_preserves_all_real_recordings() {
         let root = tempfile::tempdir().unwrap();
         let lmu_dir = root.path().join("lmu");
         fs::create_dir_all(&lmu_dir).unwrap();
@@ -1854,10 +1572,8 @@ mod tests {
         create_live_bvfs_db(&finalized, 10);
 
         let recorder = Recorder::new(lmu_dir.clone()).unwrap();
-        let mut mgr = RecordingsManager::start_with_options(
-            root.path().to_path_buf(),
-            test_options(Some(100)),
-        );
+        let mut mgr =
+            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
 
         // Weekend A: pilot drives (real player telemetry).
         let mut s1 = bono_session_info::default();
@@ -1868,7 +1584,7 @@ mod tests {
         recorder.push_telemetry(&sample_telemetry(1, true, 10.0));
         recorder.flush();
         let race_a = recorder.active_path().expect("race A");
-        mgr.sync(true, Some(&race_a), 2048);
+        mgr.sync(true, Some(&race_a));
 
         // Weekend B: pilot loads a track without leaving the garage (0 player telemetry).
         recorder.clear();
@@ -1878,14 +1594,14 @@ mod tests {
         recorder.push_scoring(s2, vec![sample_standing(1, true)]);
         recorder.flush();
         let empty_b = recorder.active_path().expect("empty B");
-        mgr.sync(true, Some(&empty_b), 2048);
+        mgr.sync(true, Some(&empty_b));
 
         // Weekend C: rotating away from empty B marks B `.discard` so RecordingsManager deletes B
-        // and keeps A protected as newest_overall (alongside `finalized`).
+        // while keeping every real recording untouched.
         recorder.clear();
         recorder.flush();
         let active_c = recorder.active_path().expect("active C");
-        mgr.sync(true, Some(&active_c), 2048);
+        mgr.sync(true, Some(&active_c));
 
         assert!(
             wait_until(Duration::from_secs(5), || {
@@ -1894,11 +1610,8 @@ mod tests {
             "empty B marked discard on rotate should be deleted while sim runs"
         );
         thread::sleep(Duration::from_millis(150));
-        assert!(
-            race_a.exists(),
-            "real race A must NOT be deleted when a newer empty session rotates past it"
-        );
-        assert!(finalized.exists(), "newest finalized .db must also survive");
+        assert!(race_a.exists(), "real race A must be preserved");
+        assert!(finalized.exists(), "existing finalized .db must be preserved");
         assert!(active_c.exists(), "active recording C must survive");
 
         drop(recorder);

@@ -290,7 +290,6 @@ impl App {
         let recordings = RecordingsManager::start_if_live(
             replaying,
             bono_sim::recorder::recordings_root(),
-            *guard.recordings_max_mib(),
         );
         drop(guard);
 
@@ -576,7 +575,7 @@ pub struct AppState {
     synth: Synthesizer,
     simulators: ActiveSimulator,
     /// The recording settings last passed to the simulators
-    applied_settings: Option<(NonZeroU32, f64, bool, u64)>,
+    applied_settings: Option<(NonZeroU32, f64, bool)>,
     /// Tracks onboarding's simulator lookup/install generation so `Topbar.simulators` refreshes too.
     last_onboarding_sim_gen: u64,
     /// Tracks whether onboarding was open on the previous tick so closing refreshes `Topbar.simulators`.
@@ -637,8 +636,7 @@ impl AppState {
                 .current_mut()
                 .and_then(|sim| sim.database())
                 .map(|pool| pool.database().path().to_path_buf());
-            let max_mib = *self.config.get().recordings_max_mib();
-            recordings.sync(sim_running, active_db.as_deref(), max_mib);
+            recordings.sync(sim_running, active_db.as_deref());
         }
         self.tracks.update(rt, self.simulators.current_mut());
         let auto_session = *self.config.get().auto_session();
@@ -788,19 +786,12 @@ impl AppState {
         let opponent_frequency = *self.config.get().opponent_frequency();
         let opponent_wheel_rate = self.config.get().opponent_wheel_hz();
         let pit_requests = *self.config.get().pit_requests();
-        let recordings_max_mib = *self.config.get().recordings_max_mib();
         let settings = SimulatorSettings {
             opponent_frequency,
             opponent_wheel_rate,
             pit_requests,
-            recordings_max_mib,
         };
-        let applied = (
-            opponent_frequency,
-            opponent_wheel_rate,
-            pit_requests,
-            recordings_max_mib,
-        );
+        let applied = (opponent_frequency, opponent_wheel_rate, pit_requests);
         let changed = self.applied_settings != Some(applied);
         for simulator in self.simulators.simulators() {
             // Reapply on process starts too: Steam's running flag can lag behind a restart.

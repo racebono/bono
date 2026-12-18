@@ -23,7 +23,11 @@ use sdk::{Frame, HEADER_LEN, Header, MEMORY_NAME, VERSION, Vars};
 use session::SessionInfo;
 use crate::sim::pit::PitService;
 use pit::IracingPit;
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 /// How often the session info is read again while its update count stays the same.
 const INFO_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -62,6 +66,10 @@ impl Simulator for IRacing {
 
     fn clear(&mut self) {
         self.0.clear();
+    }
+
+    fn set_recordings_root(&mut self, root: &Path) {
+        self.0.set_recordings_root(root);
     }
 
     fn pit(&self) -> Option<Arc<dyn PitService>> {

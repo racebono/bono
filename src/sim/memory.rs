@@ -105,6 +105,8 @@ pub(super) struct Update {
 pub(super) struct Recording {
     /// The game's name, for the log
     name: &'static str,
+    /// Subdirectory under the shared recordings root (e.g. `iracing`, `raceroom`)
+    folder: &'static str,
     /// Where the recording goes
     dir: PathBuf,
     /// Makes the source each reader reads the game with
@@ -124,13 +126,19 @@ pub(super) struct Recording {
 impl Recording {
     /// Records `name` into `folder` under the shared recordings root, reading it with what
     /// `source` makes.
-    pub fn new(name: &'static str, folder: &str, source: fn() -> Box<dyn Source>) -> Self {
-        Self::in_dir(name, recordings_dir(folder), source)
+    pub fn new(name: &'static str, folder: &'static str, source: fn() -> Box<dyn Source>) -> Self {
+        Self::in_dir(name, folder, recordings_dir(folder), source)
     }
 
-    fn in_dir(name: &'static str, dir: PathBuf, source: fn() -> Box<dyn Source>) -> Self {
+    fn in_dir(
+        name: &'static str,
+        folder: &'static str,
+        dir: PathBuf,
+        source: fn() -> Box<dyn Source>,
+    ) -> Self {
         Self {
             name,
+            folder,
             dir,
             source,
             reader: None,
@@ -139,6 +147,12 @@ impl Recording {
             settings: None,
             ready: Probe::new(LOOK_EVERY),
         }
+    }
+
+    pub fn set_recordings_root(&mut self, root: &Path) {
+        self.dir = root.join(self.folder);
+        self.settings = None;
+        self.ready = Probe::new(LOOK_EVERY);
     }
 
     /// Changes settings.json in the background, keeping what else is in it (the recorder acts on
@@ -223,13 +237,11 @@ impl Recording {
     pub fn apply(&mut self, settings: &SimulatorSettings) {
         let frequency = settings.opponent_frequency.get();
         let wheel_rate = settings.opponent_wheel_rate;
-        let max_mib = settings.recordings_max_mib;
         self.update_settings(
             format!("passing the recording settings to {}'s recorder", self.name),
             move |json| {
                 json.insert("opponent_frequency".into(), frequency.into());
                 json.insert("opponent_wheel_rate".into(), wheel_rate.into());
-                json.insert("recordings_max_mib".into(), max_mib.into());
             },
         );
     }
@@ -446,7 +458,7 @@ mod tests {
     }
 
     fn recording(dir: &Path) -> Recording {
-        Recording::in_dir("Test", dir.to_path_buf(), || Box::new(Absent))
+        Recording::in_dir("Test", "test", dir.to_path_buf(), || Box::new(Absent))
     }
 
     #[tokio::test]
@@ -460,7 +472,6 @@ mod tests {
             opponent_frequency: NonZeroU32::new(7).unwrap(),
             opponent_wheel_rate: 0.35,
             pit_requests: true,
-            recordings_max_mib: 2048,
         });
         sim.clear();
         // Changes run in order, so this one runs once the others are written

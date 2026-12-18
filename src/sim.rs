@@ -14,7 +14,7 @@ use std::{
     fmt,
     num::NonZeroU32,
     ops::{Deref, DerefMut},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -329,6 +329,9 @@ pub trait Simulator: Send {
     fn apply(&mut self, settings: &SimulatorSettings);
     fn clear(&mut self);
 
+    /// Updates the recordings root folder when idle (no-op for replays).
+    fn set_recordings_root(&mut self, _root: &Path) {}
+
     /// The plugin the game needs installed to be recorded, for games that need one: `None` for
     /// the others.
     fn plugin(&mut self) -> Option<MaybeDone<PluginStatus>> {
@@ -449,8 +452,6 @@ pub struct SimulatorSettings {
     pub opponent_wheel_rate: f64,
     /// Whether the engineer may request pit stops (in LMU, by pressing the pilot's Pit Request key)
     pub pit_requests: bool,
-    /// Maximum disk space (in MiB) kept for local recordings, mirrored into settings.json
-    pub recordings_max_mib: u64,
 }
 
 /// The key the engineer presses to request a stop, in games it presses one in.
@@ -536,6 +537,13 @@ impl ActiveSimulator {
 
     pub fn simulators(&mut self) -> impl Iterator<Item = &mut Sim<dyn Simulator + 'static>> {
         self.simulators.iter_mut().map(|sim| sim.as_mut())
+    }
+
+    /// Switches the recordings root folder for all real simulators (called while idle).
+    pub fn set_recordings_root(&mut self, root: &Path) {
+        for sim in &mut self.simulators {
+            sim.set_recordings_root(root);
+        }
     }
 
     /// How often to retry attaching Steam registry watchers for games whose key wasn't found yet.

@@ -40,6 +40,7 @@ use std::{
 pub const DATABASE: &str = "telemetry.db";
 pub const SETTINGS: &str = "settings.json";
 pub const ACTIVE_FILE: &str = "active.json";
+pub const RECORDINGS_DIR_FILE: &str = "recordings_dir";
 pub const LIVE_SUFFIX: &str = ".live.db";
 pub const DISCARD_SUFFIX: &str = ".discard";
 
@@ -83,23 +84,171 @@ pub fn open_read_write(path: &Path) -> rusqlite::Result<Connection> {
     )
 }
 
-/// Root directory for live and retained recordings across all simulators.
-///
-/// Resolution order:
-/// 1. `BONO_RECORDINGS_DIR` environment variable if set and non-empty.
-/// 2. On Windows: `%LOCALAPPDATA%\bono\recordings` via `SHGetKnownFolderPath(FOLDERID_LocalAppData)`.
-/// 3. `fallback`.
-pub fn recordings_root_with_fallback(fallback: PathBuf) -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("BONO_RECORDINGS_DIR")
-        && !override_dir.is_empty()
-    {
-        return PathBuf::from(override_dir);
-    }
+/// Default root directory for recordings, ignoring `BONO_RECORDINGS_DIR` and the shared pointer
+/// file.
+pub fn default_recordings_root_with_fallback(fallback: PathBuf) -> PathBuf {
     #[cfg(windows)]
     if let Some(local_app_data) = windows_local_app_data() {
         return local_app_data.join("bono").join("recordings");
     }
     fallback
+}
+
+/// Default root directory for recordings on this machine (`%LOCALAPPDATA%\bono\recordings` on
+/// Windows, `<temp_dir>/bono/recordings` elsewhere).
+pub fn default_recordings_root() -> PathBuf {
+    default_recordings_root_with_fallback(std::env::temp_dir().join("bono").join("recordings"))
+}
+
+/// Returns `Some(path)` when the `BONO_RECORDINGS_DIR` environment variable is set and non-empty.
+pub fn env_recordings_dir() -> Option<PathBuf> {
+    let val = std::env::var_os("BONO_RECORDINGS_DIR")?;
+    (!val.is_empty()).then(|| PathBuf::from(val))
+}
+
+/// Path to the shared pointer file storing a user-selected custom recordings root.
+pub fn recordings_dir_pointer_path_with_fallback(fallback: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local_app_data) = windows_local_app_data() {
+        return local_app_data.join("bono").join(RECORDINGS_DIR_FILE);
+    }
+    fallback
+        .parent()
+        .unwrap_or(fallback)
+        .join(RECORDINGS_DIR_FILE)
+}
+
+/// Path to the shared pointer file (`%LOCALAPPDATA%\bono\recordings_dir` on Windows).
+pub fn recordings_dir_pointer_path() -> PathBuf {
+    recordings_dir_pointer_path_with_fallback(&std::env::temp_dir().join("bono").join("recordings"))
+}
+
+/// Resolves the recordings root from an optional env override, an optional pointer file, and the
+/// default root. Invalid, blank, or relative pointer file contents fall back to `default_root`.
+pub fn resolve_recordings_root(
+    env_override: Option<&OsStr>,
+    pointer_path: Option<&Path>,
+    default_root: PathBuf,
+) -> PathBuf {
+    if let Some(override_dir) = env_override
+        && !override_dir.is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    if let Some(pointer) = pointer_path
+        && let Ok(raw) = fs::read_to_string(pointer)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_absolute() {
+                return candidate;
+            }
+        }
+    }
+    default_root
+}
+
+/// Lexically normalizes a path (collapsing `.`, trailing separators, and `..` where possible)
+/// without hitting the filesystem.
+pub fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether `a` and `b` refer to the same lexical path (case-insensitive on Windows).
+pub fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    let a = normalize_path_lexically(a);
+    let b = normalize_path_lexically(b);
+    #[cfg(windows)]
+    {
+        let a_str = a.to_string_lossy().to_lowercase();
+        let b_str = b.to_string_lossy().to_lowercase();
+        a_str == b_str
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Writes or clears the shared pointer file at `pointer_path`. Passing `None` or a path equivalent
+/// to `default_root` removes the pointer file so the default root is used cleanly.
+pub fn set_recordings_root_override_at(
+    pointer_path: &Path,
+    default_root: &Path,
+    target: Option<&Path>,
+) -> std::io::Result<()> {
+    let Some(dir) = target.filter(|dir| !paths_equivalent(dir, default_root)) else {
+        match fs::remove_file(pointer_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    };
+    if !dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "recordings directory must be an absolute path",
+        ));
+    }
+    let Some(dir_str) = dir.to_str() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "recordings directory must be valid UTF-8",
+        ));
+    };
+    if let Some(parent) = pointer_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = pointer_path.with_extension("tmp");
+    fs::write(&tmp, format!("{dir_str}\n"))?;
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, pointer_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap())
+}
+
+/// Persists (or clears when `None` or equal to default) the user-selected recordings root in the
+/// shared pointer file read by both `bono.exe` and `bono_lmu.dll`.
+pub fn set_recordings_root_override(target: Option<&Path>) -> std::io::Result<()> {
+    let pointer = recordings_dir_pointer_path();
+    let default_root = default_recordings_root();
+    set_recordings_root_override_at(&pointer, &default_root, target)
+}
+
+/// Root directory for live and retained recordings across all simulators.
+///
+/// Resolution order:
+/// 1. `BONO_RECORDINGS_DIR` environment variable if set and non-empty.
+/// 2. Shared pointer file (`%LOCALAPPDATA%\bono\recordings_dir` on Windows).
+/// 3. Default (`%LOCALAPPDATA%\bono\recordings` on Windows, or `fallback`).
+pub fn recordings_root_with_fallback(fallback: PathBuf) -> PathBuf {
+    let env = std::env::var_os("BONO_RECORDINGS_DIR");
+    let pointer = recordings_dir_pointer_path_with_fallback(&fallback);
+    let default_root = default_recordings_root_with_fallback(fallback);
+    resolve_recordings_root(env.as_deref(), Some(&pointer), default_root)
 }
 
 /// Root directory for recordings, falling back to `<temp_dir>/bono/recordings`.
@@ -392,92 +541,6 @@ pub fn recording_timestamp_unix(name: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
-/// Deletes closed recordings in `dir` (excluding `current_path`) when total closed bytes exceed
-/// `max_bytes`: `.discard`-marked files are deleted first, then oldest recordings, always keeping
-/// at least the newest non-discarded closed recording. Acts as a safety cap when Bono is closed.
-fn prune_closed_recordings(dir: &Path, current_path: &Path, max_bytes: u64) {
-    struct ClosedFile {
-        sort_ts: u64,
-        name: String,
-        size: u64,
-        path: PathBuf,
-        discarded: bool,
-    }
-
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == current_path {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-            continue;
-        };
-        if !(name.ends_with(LIVE_SUFFIX) || name.ends_with(".db")) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let sort_ts = recording_timestamp_unix(name).unwrap_or_else(|| {
-            meta.modified()
-                .ok()
-                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs())
-        });
-        let discarded = discard_marker_path(&path).exists();
-        files.push(ClosedFile {
-            sort_ts,
-            name: name.to_owned(),
-            size: meta.len(),
-            path,
-            discarded,
-        });
-    }
-
-    let mut total: u64 = files.iter().map(|f| f.size).sum();
-    if total <= max_bytes {
-        return;
-    }
-
-    // Delete `.discard`-marked closed files first (oldest first).
-    let (mut discarded, mut kept): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.discarded);
-    discarded.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
-    for file in discarded {
-        if total <= max_bytes {
-            return;
-        }
-        if remove_recording_files(&file.path).is_ok() {
-            let _ = fs::remove_file(discard_marker_path(&file.path));
-            total = total.saturating_sub(file.size);
-        }
-    }
-
-    // Then prune oldest non-discarded closed files, preserving both the newest closed file overall
-    // and the newest finalized `.db` so a newer empty `.live.db` cannot displace the last verified
-    // finished recording.
-    kept.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
-    let newest_overall = kept.len().checked_sub(1);
-    let newest_finalized = kept.iter().rposition(|f| !f.name.ends_with(LIVE_SUFFIX));
-    for (idx, file) in kept.into_iter().enumerate() {
-        if total <= max_bytes {
-            break;
-        }
-        if Some(idx) == newest_overall || Some(idx) == newest_finalized {
-            continue;
-        }
-        if remove_recording_files(&file.path).is_ok() {
-            total = total.saturating_sub(file.size);
-        }
-    }
-}
-
 /// Opponents are recorded at every Nth update of each car (the player's car at every update), to keep
 /// the database small. The app writes the pilot's choice to settings.json.
 pub const DEFAULT_OPPONENT_FREQUENCY: u32 = 5;
@@ -487,8 +550,6 @@ pub const DEFAULT_OPPONENT_FREQUENCY: u32 = 5;
 pub const DEFAULT_OPPONENT_WHEEL_HZ: f64 = 0.25;
 pub const MIN_OPPONENT_WHEEL_HZ: f64 = 0.2;
 pub const MAX_OPPONENT_WHEEL_HZ: f64 = 0.5;
-/// Default disk cap (in MiB) kept for local telemetry recordings, mirrored via settings.json.
-pub const DEFAULT_RECORDINGS_MAX_MIB: u64 = 2048;
 
 /// Drops updates rather than growing without limit if the writer ever falls behind.
 const MAX_QUEUED_TELEMETRY: usize = 50_000;
@@ -715,7 +776,6 @@ impl Recorder {
             flushed: Condvar::new(),
             opponent_frequency: AtomicU32::new(settings.opponent_frequency),
             opponent_wheel_rate: AtomicU64::new(settings.opponent_wheel_rate.to_bits()),
-            recordings_max_mib: AtomicU64::new(settings.recordings_max_mib),
             player_id: AtomicI64::new(-1),
             session_time: AtomicU64::new(session_time.to_bits()),
             session: Mutex::new((None, None)),
@@ -1211,8 +1271,6 @@ struct Shared {
     opponent_frequency: AtomicU32,
     /// In Hz (an `f64`)
     opponent_wheel_rate: AtomicU64,
-    /// Configured disk cap (in MiB) from settings.json, enforced as an overflow safety cap
-    recordings_max_mib: AtomicU64,
     /// -1 before the first scoring update with the player's car
     player_id: AtomicI64,
     /// The session time of the last scoring update (an `f64`)
@@ -1231,14 +1289,6 @@ struct Shared {
     /// Write transactions committed, for tests of the batching
     #[cfg(test)]
     transactions: std::sync::atomic::AtomicUsize,
-}
-
-impl Shared {
-    fn max_bytes(&self) -> u64 {
-        self.recordings_max_mib
-            .load(Ordering::Relaxed)
-            .saturating_mul(1024 * 1024)
-    }
 }
 
 /// What's waiting to be written, each update with the epoch it was queued in.
@@ -1401,7 +1451,6 @@ struct Settings {
     opponent_wheel_rate: f64,
     /// The app adds one to this to have the recorded data cleared. `None` if the file can't be read
     clear: Option<i64>,
-    recordings_max_mib: u64,
 }
 
 impl Settings {
@@ -1423,10 +1472,6 @@ impl Settings {
                     hz.clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
                 }),
             clear: json.as_ref().map(|_| field("clear").unwrap_or(0)),
-            recordings_max_mib: json
-                .as_ref()
-                .and_then(|json| json.get("recordings_max_mib")?.as_u64())
-                .unwrap_or(DEFAULT_RECORDINGS_MAX_MIB),
         }
     }
 }
@@ -1571,10 +1616,7 @@ impl Writer {
                     ));
                 }
                 match open_fresh_database(&self.dir, cleared_epoch, EpochReason::Cleared, shared) {
-                    Ok((path, conn)) => {
-                        prune_closed_recordings(&self.dir, &path, shared.max_bytes());
-                        (path, conn, Some(cleared_epoch))
-                    }
+                    Ok((path, conn)) => (path, conn, Some(cleared_epoch)),
                     Err(e) => {
                         let mut queue = lock(&shared.queue);
                         queue.clear = true;
@@ -1616,10 +1658,7 @@ impl Writer {
                     ));
                 }
                 match open_fresh_database(&self.dir, cleared_epoch, EpochReason::Cleared, shared) {
-                    Ok((new_path, conn)) => {
-                        prune_closed_recordings(&self.dir, &new_path, shared.max_bytes());
-                        (new_path, conn, Some(cleared_epoch))
-                    }
+                    Ok((new_path, conn)) => (new_path, conn, Some(cleared_epoch)),
                     Err(e) => {
                         let mut queue = lock(&shared.queue);
                         queue.clear = true;
@@ -1646,7 +1685,6 @@ impl Writer {
                 };
                 let (path, conn) =
                     open_fresh_database(&self.dir, init_epoch, init_reason, shared)?;
-                prune_closed_recordings(&self.dir, &path, shared.max_bytes());
                 (path, conn, Some(init_epoch))
             }
         };
@@ -1706,7 +1744,6 @@ impl Writer {
                     if !has_player_rows {
                         let _ = fs::write(discard_marker_path(&current_path), b"");
                     }
-                    prune_closed_recordings(&self.dir, &path, shared.max_bytes());
                     current_path = path;
                     conn = new_conn;
                     written = new_written;
@@ -2087,9 +2124,6 @@ impl Writer {
         shared
             .opponent_wheel_rate
             .store(settings.opponent_wheel_rate.to_bits(), Ordering::Relaxed);
-        shared
-            .recordings_max_mib
-            .store(settings.recordings_max_mib, Ordering::Relaxed);
         // Unreadable, it says nothing about clears: read again at the next look
         let Some(clear) = settings.clear else {
             return false;
@@ -3997,45 +4031,8 @@ mod tests {
     }
 
     #[test]
-    fn opening_fresh_recording_prunes_closed_files_over_settings_cap() {
+    fn empty_recording_is_marked_discard_on_rotate_and_stop() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(SETTINGS), r#"{"recordings_max_mib": 1}"#).unwrap();
-
-        let discarded = dir.path().join("20261217-080000Z-00000001.live.db");
-        let old = dir.path().join("20261217-090000Z-00000002.live.db");
-        let newest_final = dir.path().join("20261217-093000Z-00000003.db");
-        let newest_live = dir.path().join("20261217-100000Z-00000004.live.db");
-        fs::write(&discarded, vec![1u8; 600 * 1024]).unwrap();
-        fs::write(discard_marker_path(&discarded), b"").unwrap();
-        fs::write(&old, vec![2u8; 700 * 1024]).unwrap();
-        fs::write(&newest_final, vec![4u8; 700 * 1024]).unwrap();
-        fs::write(&newest_live, vec![3u8; 700 * 1024]).unwrap();
-
-        let recorder = Recorder::new(dir.path()).unwrap();
-        recorder.flush();
-        let active = recorder.active_path().expect("active path");
-        drop(recorder);
-
-        assert!(!discarded.exists(), "discarded closed file should be pruned first");
-        assert!(!discard_marker_path(&discarded).exists());
-        assert!(!old.exists(), "oldest closed file over 1 MiB cap should be pruned");
-        assert!(
-            newest_final.exists(),
-            "newest finalized .db must be preserved even when a newer .live.db exists"
-        );
-        assert!(newest_live.exists(), "newest closed recording must be preserved");
-        assert!(active.exists(), "active recording must be preserved");
-    }
-
-    #[test]
-    fn empty_recording_is_marked_discard_on_rotate_and_stop_so_real_race_survives_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        // Zero cap forces pruning on every rotation, testing protection guarantees directly.
-        fs::write(dir.path().join(SETTINGS), r#"{"recordings_max_mib": 0}"#).unwrap();
-
-        let finalized = dir.path().join("20261217-070000Z-00000001.db");
-        fs::write(&finalized, vec![1u8; 4096]).unwrap();
-
         let recorder = Recorder::new(dir.path()).unwrap();
         // Weekend A: pilot drives (has player telemetry).
         recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
@@ -4054,21 +4051,19 @@ mod tests {
             "recording with player rows must not be marked discard on rotate"
         );
 
-        // Weekend C: rotating away from empty B marks B discard so B is pruned first and A stays
-        // protected as the newest non-discarded closed recording.
+        // Weekend C: rotating away from empty B marks B discard while keeping real race A untouched.
         recorder.clear();
         recorder.flush();
         let empty_c = recorder.active_path().expect("empty C path");
         assert_ne!(empty_b, empty_c);
         assert!(
-            !empty_b.exists(),
-            "empty B marked discard on rotate should be pruned under cap instead of displacing A"
+            discard_marker_path(&empty_b).exists(),
+            "empty B must be marked discard on rotate"
         );
         assert!(
-            race_a.exists(),
-            "real race A must survive rotation past an empty session"
+            race_a.exists() && !discard_marker_path(&race_a).exists(),
+            "real race A must remain untouched on rotate"
         );
-        assert!(finalized.exists(), "newest finalized .db must also survive");
 
         // Stopping on empty C marks C for discard too.
         drop(recorder);
@@ -4076,5 +4071,76 @@ mod tests {
             discard_marker_path(&empty_c).exists(),
             "empty recording must be marked discard on stop"
         );
+    }
+
+    #[test]
+    fn resolve_recordings_root_precedence_and_invalid_pointer_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_root = dir.path().join("default_recordings");
+        let custom_root = dir.path().join("custom_recordings");
+        let env_root = dir.path().join("env_recordings");
+        let pointer = dir.path().join("recordings_dir");
+
+        // Missing pointer file -> default
+        assert_eq!(
+            resolve_recordings_root(None, Some(&pointer), default_root.clone()),
+            default_root
+        );
+
+        // Blank / whitespace pointer file -> default
+        fs::write(&pointer, "   \r\n\t ").unwrap();
+        assert_eq!(
+            resolve_recordings_root(None, Some(&pointer), default_root.clone()),
+            default_root
+        );
+
+        // Relative pointer path -> default (Review Focus #5)
+        fs::write(&pointer, "relative/recordings\n").unwrap();
+        assert_eq!(
+            resolve_recordings_root(None, Some(&pointer), default_root.clone()),
+            default_root
+        );
+
+        // Valid absolute path with surrounding whitespace -> custom root
+        fs::write(&pointer, format!("  {}  \r\n", custom_root.display())).unwrap();
+        assert_eq!(
+            resolve_recordings_root(None, Some(&pointer), default_root.clone()),
+            custom_root
+        );
+
+        // Env override wins over pointer file and default
+        assert_eq!(
+            resolve_recordings_root(
+                Some(env_root.as_os_str()),
+                Some(&pointer),
+                default_root.clone()
+            ),
+            env_root
+        );
+    }
+
+    #[test]
+    fn set_recordings_root_override_writes_and_resets_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_root = dir.path().join("default_recordings");
+        let custom_root = dir.path().join("custom_recordings");
+        let pointer = dir.path().join("nested").join("recordings_dir");
+
+        set_recordings_root_override_at(&pointer, &default_root, Some(&custom_root)).unwrap();
+        assert!(pointer.is_file());
+        assert_eq!(
+            resolve_recordings_root(None, Some(&pointer), default_root.clone()),
+            custom_root
+        );
+
+        // Setting equal to default removes the pointer file
+        set_recordings_root_override_at(&pointer, &default_root, Some(&default_root)).unwrap();
+        assert!(!pointer.exists());
+
+        // Setting custom again then None removes the pointer file
+        set_recordings_root_override_at(&pointer, &default_root, Some(&custom_root)).unwrap();
+        assert!(pointer.exists());
+        set_recordings_root_override_at(&pointer, &default_root, None).unwrap();
+        assert!(!pointer.exists());
     }
 }

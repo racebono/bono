@@ -283,15 +283,19 @@ impl Simulator for LeMansUltimate {
         }
         let frequency = settings.opponent_frequency.get();
         let wheel_rate = settings.opponent_wheel_rate;
-        let max_mib = settings.recordings_max_mib;
         self.update_settings(
             "passing the recording settings to Le Mans Ultimate",
             move |json| {
                 json.insert("opponent_frequency".into(), frequency.into());
                 json.insert("opponent_wheel_rate".into(), wheel_rate.into());
-                json.insert("recordings_max_mib".into(), max_mib.into());
             },
         );
+    }
+
+    fn set_recordings_root(&mut self, root: &Path) {
+        self.dir = root.join("lmu");
+        self.settings = None;
+        self.ready = Probe::new(LOOK_EVERY);
     }
 
     fn pit(&self) -> Option<Arc<dyn PitService>> {
