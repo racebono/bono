@@ -1,0 +1,85 @@
+{
+  "name": "Okayama International Circuit - Full Course",
+  "country": "Japan",
+  "length": 3655,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "First Corner",
+      "start": 0.04104,
+      "end": 0.101231,
+      "marker": 0.071135
+    },
+    {
+      "number": 2,
+      "name": "Williams",
+      "start": 0.117647,
+      "end": 0.173943,
+      "marker": 0.145795
+    },
+    {
+      "number": 3,
+      "name": "Moss S",
+      "start": 0.191518,
+      "end": 0.269494,
+      "marker": 0.230506
+    },
+    {
+      "number": 4,
+      "name": "Attwood Curve",
+      "start": 0.281775,
+      "end": 0.3691,
+      "marker": 0.325437
+    },
+    {
+      "number": 5,
+      "name": "The Hairpin",
+      "start": 0.537389,
+      "end": 0.582763,
+      "marker": 0.560076
+    },
+    {
+      "number": 6,
+      "name": "Revolver",
+      "start": 0.589128,
+      "end": 0.621067,
+      "marker": 0.605097
+    },
+    {
+      "number": 7,
+      "name": "Piper",
+      "start": 0.625843,
+      "end": 0.668947,
+      "marker": 0.647395
+    },
+    {
+      "number": 8,
+      "name": "Redman Corner",
+      "start": 0.71679,
+      "end": 0.75082,
+      "marker": 0.733805
+    },
+    {
+      "number": 9,
+      "name": "Hobbs",
+      "start": 0.75286,
+      "end": 0.801642,
+      "marker": 0.777251
+    },
+    {
+      "number": 10,
+      "name": "Mike Knight Corner",
+      "start": 0.815885,
+      "end": 0.854462,
+      "marker": 0.835173
+    },
+    {
+      "number": 11,
+      "name": "Last Corner",
+      "start": 0.860902,
+      "end": 0.916977,
+      "marker": 0.888939
+    }
+  ]
+}

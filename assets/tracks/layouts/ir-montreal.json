@@ -1,0 +1,77 @@
+{
+  "name": "Circuit Gilles Villeneuve",
+  "country": "Canada",
+  "length": 4310,
+  "source": "Bono track catalog (MIT); CrewChiefV4 (MIT); bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.044084,
+      "end": 0.064965,
+      "marker": 0.054524
+    },
+    {
+      "number": 2,
+      "name": "Senna",
+      "start": 0.067285,
+      "end": 0.097448,
+      "marker": 0.082367
+    },
+    {
+      "number": 3,
+      "start": 0.154292,
+      "end": 0.174014,
+      "marker": 0.164153
+    },
+    {
+      "number": 4,
+      "start": 0.175174,
+      "end": 0.190255,
+      "marker": 0.182715
+    },
+    {
+      "number": 5,
+      "start": 0.218097,
+      "end": 0.257541,
+      "marker": 0.237819
+    },
+    {
+      "number": 6,
+      "start": 0.276102,
+      "end": 0.296984,
+      "marker": 0.286543
+    },
+    {
+      "number": 7,
+      "start": 0.297216,
+      "end": 0.329466,
+      "marker": 0.313341
+    },
+    {
+      "number": 8,
+      "start": 0.446636,
+      "end": 0.468677,
+      "marker": 0.457657
+    },
+    {
+      "number": 9,
+      "start": 0.46891,
+      "end": 0.491879,
+      "marker": 0.480394
+    },
+    {
+      "number": 10,
+      "name": "The Hairpin",
+      "start": 0.603248,
+      "end": 0.641531,
+      "marker": 0.62239
+    },
+    {
+      "number": 11,
+      "name": "Wall of Champions",
+      "start": 0.890951,
+      "end": 0.918794,
+      "marker": 0.904872
+    }
+  ]
+}

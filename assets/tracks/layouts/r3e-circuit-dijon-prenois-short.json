@@ -1,0 +1,56 @@
+{
+  "name": "Circuit Dijon-Prenois - Short",
+  "length": 3193.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1096,
+      "end": 0.2161,
+      "marker": 0.1628,
+      "number": 1,
+      "name": "Double-Droite de Villeroy"
+    },
+    {
+      "start": 0.2192,
+      "end": 0.3508,
+      "marker": 0.285,
+      "number": 2,
+      "name": "Sablières Esses"
+    },
+    {
+      "start": 0.3539,
+      "end": 0.4134,
+      "marker": 0.3836,
+      "number": 3,
+      "name": "Gauche de la Bretelle"
+    },
+    {
+      "start": 0.4328,
+      "end": 0.5136,
+      "marker": 0.4732,
+      "number": 4,
+      "name": "Double Gauche de la Bretelle"
+    },
+    {
+      "start": 0.5199,
+      "end": 0.5543,
+      "marker": 0.5371,
+      "number": 5,
+      "name": "Gorjolies"
+    },
+    {
+      "start": 0.5575,
+      "end": 0.6201,
+      "marker": 0.5888,
+      "number": 6,
+      "name": "Combe"
+    },
+    {
+      "start": 0.6467,
+      "end": 0.772,
+      "marker": 0.7094,
+      "number": 7,
+      "name": "Courbe de Pouas"
+    }
+  ]
+}

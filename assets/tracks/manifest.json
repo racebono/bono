@@ -1,0 +1,3685 @@
+{
+  "version": 1,
+  "tracks": {
+    "lmu": [
+      {
+        "trackName": "Algarve",
+        "layout": "algarve-gp",
+        "path": "layouts/algarve-gp.json"
+      },
+      {
+        "trackName": "Algarve International Circuit",
+        "layout": "algarve-gp",
+        "path": "layouts/algarve-gp.json"
+      },
+      {
+        "trackName": "Austin",
+        "layout": "cota-gp",
+        "path": "layouts/cota-gp.json"
+      },
+      {
+        "trackName": "Autodromo Enzo e Dino Ferrari",
+        "layout": "imola-gp",
+        "path": "layouts/imola-gp.json"
+      },
+      {
+        "trackName": "Autodromo Internazionale Enzo e Dino Ferrari",
+        "layout": "imola-gp",
+        "path": "layouts/imola-gp.json"
+      },
+      {
+        "trackName": "Autodromo Nazionale Monza",
+        "layout": "monza-gp",
+        "path": "layouts/monza-gp.json"
+      },
+      {
+        "trackName": "Autodromo Nazionale Monza (Curva Grande)",
+        "layout": "monza-curva-grande",
+        "path": "layouts/monza-curva-grande.json"
+      },
+      {
+        "trackName": "Autódromo Internacional do Algarve",
+        "layout": "algarve-gp",
+        "path": "layouts/algarve-gp.json"
+      },
+      {
+        "trackName": "Autódromo José Carlos Pace",
+        "layout": "interlagos-gp",
+        "path": "layouts/interlagos-gp.json"
+      },
+      {
+        "trackName": "Bahrain",
+        "layout": "bahrain-gp",
+        "path": "layouts/bahrain-gp.json"
+      },
+      {
+        "trackName": "Bahrain Endurance",
+        "layout": "bahrain-endurance",
+        "path": "layouts/bahrain-endurance.json"
+      },
+      {
+        "trackName": "Bahrain Endurance Circuit",
+        "layout": "bahrain-endurance",
+        "path": "layouts/bahrain-endurance.json"
+      },
+      {
+        "trackName": "Bahrain International Circuit",
+        "layout": "bahrain-gp",
+        "path": "layouts/bahrain-gp.json"
+      },
+      {
+        "trackName": "Bahrain International Circuit (Endurance)",
+        "layout": "bahrain-endurance",
+        "path": "layouts/bahrain-endurance.json"
+      },
+      {
+        "trackName": "Bahrain International Circuit (Outer)",
+        "layout": "bahrain-outer",
+        "path": "layouts/bahrain-outer.json"
+      },
+      {
+        "trackName": "Bahrain International Circuit (Paddock)",
+        "layout": "bahrain-paddock",
+        "path": "layouts/bahrain-paddock.json"
+      },
+      {
+        "trackName": "Bahrain Outer",
+        "layout": "bahrain-outer",
+        "path": "layouts/bahrain-outer.json"
+      },
+      {
+        "trackName": "Bahrain Outer Circuit",
+        "layout": "bahrain-outer",
+        "path": "layouts/bahrain-outer.json"
+      },
+      {
+        "trackName": "Bahrain Paddock",
+        "layout": "bahrain-paddock",
+        "path": "layouts/bahrain-paddock.json"
+      },
+      {
+        "trackName": "Bahrain Paddock Circuit",
+        "layout": "bahrain-paddock",
+        "path": "layouts/bahrain-paddock.json"
+      },
+      {
+        "trackName": "Barcelona",
+        "layout": "barcelona-gp-no-chicane",
+        "path": "layouts/barcelona-gp-no-chicane.json"
+      },
+      {
+        "trackName": "Catalunya",
+        "layout": "barcelona-gp-no-chicane",
+        "path": "layouts/barcelona-gp-no-chicane.json"
+      },
+      {
+        "trackName": "Circuit de Barcelona",
+        "layout": "barcelona-gp-no-chicane",
+        "path": "layouts/barcelona-gp-no-chicane.json"
+      },
+      {
+        "trackName": "Circuit de Barcelona-Catalunya",
+        "layout": "barcelona-gp-no-chicane",
+        "path": "layouts/barcelona-gp-no-chicane.json"
+      },
+      {
+        "trackName": "Circuit de la Sarthe",
+        "layout": "le-mans-sarthe",
+        "path": "layouts/le-mans-sarthe.json"
+      },
+      {
+        "trackName": "Circuit de la Sarthe (Mulsanne)",
+        "layout": "le-mans-sarthe-mulsanne",
+        "path": "layouts/le-mans-sarthe-mulsanne.json"
+      },
+      {
+        "trackName": "Circuit de La Sarthe Mulsanne Circuit",
+        "layout": "le-mans-sarthe-mulsanne",
+        "path": "layouts/le-mans-sarthe-mulsanne.json"
+      },
+      {
+        "trackName": "Circuit de Spa-Francorchamps",
+        "layout": "spa-gp",
+        "path": "layouts/spa-gp.json"
+      },
+      {
+        "trackName": "Circuit de Spa-Francorchamps (Endurance)",
+        "layout": "spa-endurance",
+        "path": "layouts/spa-endurance.json"
+      },
+      {
+        "trackName": "Circuit of the Americas",
+        "layout": "cota-gp",
+        "path": "layouts/cota-gp.json"
+      },
+      {
+        "trackName": "Circuit of the Americas (National)",
+        "layout": "cota-national",
+        "path": "layouts/cota-national.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard",
+        "layout": "paul-ricard-elms",
+        "path": "layouts/paul-ricard-elms.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - 1A",
+        "layout": "paul-ricard-1a",
+        "path": "layouts/paul-ricard-1a.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - 1A-V2-Short",
+        "layout": "paul-ricard-1a-v2-short",
+        "path": "layouts/paul-ricard-1a-v2-short.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - 3A",
+        "layout": "paul-ricard-3a",
+        "path": "layouts/paul-ricard-3a.json"
+      },
+      {
+        "trackName": "COTA",
+        "layout": "cota-gp",
+        "path": "layouts/cota-gp.json"
+      },
+      {
+        "trackName": "COTA National",
+        "layout": "cota-national",
+        "path": "layouts/cota-national.json"
+      },
+      {
+        "trackName": "COTA National Circuit",
+        "layout": "cota-national",
+        "path": "layouts/cota-national.json"
+      },
+      {
+        "trackName": "Daytona",
+        "layout": "daytona-road",
+        "path": "layouts/daytona-road.json"
+      },
+      {
+        "trackName": "Daytona International Speedway",
+        "layout": "daytona-road",
+        "path": "layouts/daytona-road.json"
+      },
+      {
+        "trackName": "Daytona International Speedway Road Course",
+        "layout": "daytona-road",
+        "path": "layouts/daytona-road.json"
+      },
+      {
+        "trackName": "Daytona Road Course",
+        "layout": "daytona-road",
+        "path": "layouts/daytona-road.json"
+      },
+      {
+        "trackName": "Fuji",
+        "layout": "fuji-gp",
+        "path": "layouts/fuji-gp.json"
+      },
+      {
+        "trackName": "Fuji International Speedway",
+        "layout": "fuji-gp",
+        "path": "layouts/fuji-gp.json"
+      },
+      {
+        "trackName": "Fuji International Speedway (Classic)",
+        "layout": "fuji-classic",
+        "path": "layouts/fuji-classic.json"
+      },
+      {
+        "trackName": "Fuji Speedway",
+        "layout": "fuji-gp",
+        "path": "layouts/fuji-gp.json"
+      },
+      {
+        "trackName": "Fuji Speedway Classic",
+        "layout": "fuji-classic",
+        "path": "layouts/fuji-classic.json"
+      },
+      {
+        "trackName": "Grand Prix of Long Beach",
+        "layout": "long-beach",
+        "path": "layouts/long-beach.json"
+      },
+      {
+        "trackName": "Imola",
+        "layout": "imola-gp",
+        "path": "layouts/imola-gp.json"
+      },
+      {
+        "trackName": "Indianapolis",
+        "layout": "indianapolis-road",
+        "path": "layouts/indianapolis-road.json"
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway",
+        "layout": "indianapolis-road",
+        "path": "layouts/indianapolis-road.json"
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway Road Course",
+        "layout": "indianapolis-road",
+        "path": "layouts/indianapolis-road.json"
+      },
+      {
+        "trackName": "Indianapolis Road Course",
+        "layout": "indianapolis-road",
+        "path": "layouts/indianapolis-road.json"
+      },
+      {
+        "trackName": "Interlagos",
+        "layout": "interlagos-gp",
+        "path": "layouts/interlagos-gp.json"
+      },
+      {
+        "trackName": "Jose Carlos Pace",
+        "layout": "interlagos-gp",
+        "path": "layouts/interlagos-gp.json"
+      },
+      {
+        "trackName": "Laguna Seca",
+        "layout": "laguna-seca",
+        "path": "layouts/laguna-seca.json"
+      },
+      {
+        "trackName": "Le Castellet",
+        "layout": "paul-ricard-elms",
+        "path": "layouts/paul-ricard-elms.json"
+      },
+      {
+        "trackName": "Le Mans",
+        "layout": "le-mans-sarthe",
+        "path": "layouts/le-mans-sarthe.json"
+      },
+      {
+        "trackName": "Long Beach",
+        "layout": "long-beach",
+        "path": "layouts/long-beach.json"
+      },
+      {
+        "trackName": "Long Beach Grand Prix",
+        "layout": "long-beach",
+        "path": "layouts/long-beach.json"
+      },
+      {
+        "trackName": "Long Beach Street Circuit",
+        "layout": "long-beach",
+        "path": "layouts/long-beach.json"
+      },
+      {
+        "trackName": "Lusail",
+        "layout": "lusail-gp",
+        "path": "layouts/lusail-gp.json"
+      },
+      {
+        "trackName": "Lusail International Circuit",
+        "layout": "lusail-gp",
+        "path": "layouts/lusail-gp.json"
+      },
+      {
+        "trackName": "Lusail International Circuit (Short)",
+        "layout": "lusail-short",
+        "path": "layouts/lusail-short.json"
+      },
+      {
+        "trackName": "Lusail Short",
+        "layout": "lusail-short",
+        "path": "layouts/lusail-short.json"
+      },
+      {
+        "trackName": "Lusail Short Circuit",
+        "layout": "lusail-short",
+        "path": "layouts/lusail-short.json"
+      },
+      {
+        "trackName": "Michelin Raceway Road Atlanta",
+        "layout": "road-atlanta-full",
+        "path": "layouts/road-atlanta-full.json"
+      },
+      {
+        "trackName": "Monza",
+        "layout": "monza-gp",
+        "path": "layouts/monza-gp.json"
+      },
+      {
+        "trackName": "Monza (Curva Grande)",
+        "layout": "monza-curva-grande",
+        "path": "layouts/monza-curva-grande.json"
+      },
+      {
+        "trackName": "Monza Curva Grande Circuit",
+        "layout": "monza-curva-grande",
+        "path": "layouts/monza-curva-grande.json"
+      },
+      {
+        "trackName": "Mulsanne Circuit",
+        "layout": "le-mans-sarthe-mulsanne",
+        "path": "layouts/le-mans-sarthe-mulsanne.json"
+      },
+      {
+        "trackName": "Paul Ricard",
+        "layout": "paul-ricard-elms",
+        "path": "layouts/paul-ricard-elms.json"
+      },
+      {
+        "trackName": "Paul Ricard - 1A",
+        "layout": "paul-ricard-1a",
+        "path": "layouts/paul-ricard-1a.json"
+      },
+      {
+        "trackName": "Paul Ricard - 1A-V2",
+        "layout": "paul-ricard-elms",
+        "path": "layouts/paul-ricard-elms.json"
+      },
+      {
+        "trackName": "Paul Ricard - 1A-V2-Short",
+        "layout": "paul-ricard-1a-v2-short",
+        "path": "layouts/paul-ricard-1a-v2-short.json"
+      },
+      {
+        "trackName": "Paul Ricard - 3A",
+        "layout": "paul-ricard-3a",
+        "path": "layouts/paul-ricard-3a.json"
+      },
+      {
+        "trackName": "Paul Ricard - ELMS",
+        "layout": "paul-ricard-elms",
+        "path": "layouts/paul-ricard-elms.json"
+      },
+      {
+        "trackName": "Portimao",
+        "layout": "algarve-gp",
+        "path": "layouts/algarve-gp.json"
+      },
+      {
+        "trackName": "Qatar",
+        "layout": "lusail-gp",
+        "path": "layouts/lusail-gp.json"
+      },
+      {
+        "trackName": "Road Atlanta",
+        "layout": "road-atlanta-full",
+        "path": "layouts/road-atlanta-full.json"
+      },
+      {
+        "trackName": "Sakhir",
+        "layout": "bahrain-gp",
+        "path": "layouts/bahrain-gp.json"
+      },
+      {
+        "trackName": "Sao Paulo",
+        "layout": "interlagos-gp",
+        "path": "layouts/interlagos-gp.json"
+      },
+      {
+        "trackName": "Sarthe",
+        "layout": "le-mans-sarthe",
+        "path": "layouts/le-mans-sarthe.json"
+      },
+      {
+        "trackName": "Sebring",
+        "layout": "sebring-international",
+        "path": "layouts/sebring-international.json"
+      },
+      {
+        "trackName": "Sebring International Raceway",
+        "layout": "sebring-international",
+        "path": "layouts/sebring-international.json"
+      },
+      {
+        "trackName": "Sebring International Raceway (School)",
+        "layout": "sebring-school",
+        "path": "layouts/sebring-school.json"
+      },
+      {
+        "trackName": "Sebring School",
+        "layout": "sebring-school",
+        "path": "layouts/sebring-school.json"
+      },
+      {
+        "trackName": "Sebring School Circuit",
+        "layout": "sebring-school",
+        "path": "layouts/sebring-school.json"
+      },
+      {
+        "trackName": "Silverstone",
+        "layout": "silverstone-gp",
+        "path": "layouts/silverstone-gp.json"
+      },
+      {
+        "trackName": "Silverstone Circuit",
+        "layout": "silverstone-gp",
+        "path": "layouts/silverstone-gp.json"
+      },
+      {
+        "trackName": "Silverstone Grand Prix Circuit",
+        "layout": "silverstone-gp",
+        "path": "layouts/silverstone-gp.json"
+      },
+      {
+        "trackName": "Silverstone Grand Prix Circuit - ELMS",
+        "layout": "silverstone-gp",
+        "path": "layouts/silverstone-gp.json"
+      },
+      {
+        "trackName": "Silverstone Grand Prix Circuit - WEC",
+        "layout": "silverstone-gp",
+        "path": "layouts/silverstone-gp.json"
+      },
+      {
+        "trackName": "Silverstone International",
+        "layout": "silverstone-international",
+        "path": "layouts/silverstone-international.json"
+      },
+      {
+        "trackName": "Silverstone International Circuit",
+        "layout": "silverstone-international",
+        "path": "layouts/silverstone-international.json"
+      },
+      {
+        "trackName": "Silverstone National",
+        "layout": "silverstone-national",
+        "path": "layouts/silverstone-national.json"
+      },
+      {
+        "trackName": "Silverstone National Circuit",
+        "layout": "silverstone-national",
+        "path": "layouts/silverstone-national.json"
+      },
+      {
+        "trackName": "Spa",
+        "layout": "spa-gp",
+        "path": "layouts/spa-gp.json"
+      },
+      {
+        "trackName": "Spa-Francorchamps",
+        "layout": "spa-gp",
+        "path": "layouts/spa-gp.json"
+      },
+      {
+        "trackName": "Watkins Glen",
+        "layout": "watkins-glen-boot",
+        "path": "layouts/watkins-glen-boot.json"
+      },
+      {
+        "trackName": "Watkins Glen Boot",
+        "layout": "watkins-glen-boot",
+        "path": "layouts/watkins-glen-boot.json"
+      },
+      {
+        "trackName": "Watkins Glen International",
+        "layout": "watkins-glen-boot",
+        "path": "layouts/watkins-glen-boot.json"
+      },
+      {
+        "trackName": "Watkins Glen International - Grand Prix",
+        "layout": "watkins-glen-boot",
+        "path": "layouts/watkins-glen-boot.json"
+      },
+      {
+        "trackName": "Watkins Glen International - Short",
+        "layout": "watkins-glen-short",
+        "path": "layouts/watkins-glen-short.json"
+      },
+      {
+        "trackName": "Watkins Glen Short",
+        "layout": "watkins-glen-short",
+        "path": "layouts/watkins-glen-short.json"
+      },
+      {
+        "trackName": "Watkins Glen Short Course",
+        "layout": "watkins-glen-short",
+        "path": "layouts/watkins-glen-short.json"
+      },
+      {
+        "trackName": "WeatherTech Raceway Laguna Seca",
+        "layout": "laguna-seca",
+        "path": "layouts/laguna-seca.json"
+      }
+    ],
+    "iracing": [
+      {
+        "trackId": "charlotte legendsoval",
+        "trackName": "[Legacy] Charlotte Motor Speedway - 2008 - Legends Oval",
+        "layout": "ir-charlotte-legendsoval",
+        "length": 431
+      },
+      {
+        "trackId": "charlotte quadoval",
+        "trackName": "[Legacy] Charlotte Motor Speedway - 2008 - Oval",
+        "layout": "ir-charlotte-quadoval",
+        "length": 2340
+      },
+      {
+        "trackId": "kentucky legend",
+        "trackName": "[Legacy] Kentucky Speedway - 2011 - Legends",
+        "layout": "ir-kentucky-legend",
+        "length": 375
+      },
+      {
+        "trackId": "kentucky oval",
+        "trackName": "[Legacy] Kentucky Speedway - 2011 - Oval",
+        "layout": "ir-kentucky-oval",
+        "length": 2349
+      },
+      {
+        "trackId": "michigan",
+        "trackName": "[Legacy] Michigan International Speedway - 2009",
+        "layout": "ir-michigan",
+        "length": 3221
+      },
+      {
+        "trackId": "phoenix oval",
+        "trackName": "[Legacy] Phoenix Raceway - 2008 - Oval",
+        "layout": "ir-phoenix-oval",
+        "length": 1623
+      },
+      {
+        "trackName": "[Legacy] Pocono Raceway - 2009 - East",
+        "trackId": "pocono east",
+        "layout": "ir-osm-pocono-east",
+        "path": "layouts/ir-osm-pocono-east.json"
+      },
+      {
+        "trackName": "[Legacy] Pocono Raceway - 2009 - International",
+        "trackId": "pocono international",
+        "layout": "ir-osm-pocono-international",
+        "path": "layouts/ir-osm-pocono-international.json"
+      },
+      {
+        "trackName": "[Legacy] Pocono Raceway - 2009 - North",
+        "trackId": "pocono north",
+        "layout": "ir-osm-pocono-north",
+        "path": "layouts/ir-osm-pocono-north.json"
+      },
+      {
+        "trackId": "pocono oval",
+        "trackName": "[Legacy] Pocono Raceway - 2009 - Oval",
+        "layout": "ir-pocono-oval",
+        "length": 4030
+      },
+      {
+        "trackName": "[Legacy] Pocono Raceway - 2009 - South",
+        "trackId": "pocono south",
+        "layout": "ir-osm-pocono-south",
+        "path": "layouts/ir-osm-pocono-south.json"
+      },
+      {
+        "trackId": "silverstone gp",
+        "trackName": "[Legacy] Silverstone Circuit - 2008 - Grand Prix",
+        "layout": "ir-silverstone-gp",
+        "length": 5050
+      },
+      {
+        "trackId": "silverstone historicgp",
+        "trackName": "[Legacy] Silverstone Circuit - 2008 - Historical Grand Prix",
+        "layout": "ir-silverstone-historicgp",
+        "length": 4990
+      },
+      {
+        "trackId": "silverstone international",
+        "trackName": "[Legacy] Silverstone Circuit - 2008 - International",
+        "layout": "ir-silverstone-international",
+        "length": 3568
+      },
+      {
+        "trackId": "silverstone national",
+        "trackName": "[Legacy] Silverstone Circuit - 2008 - National",
+        "layout": "ir-silverstone-national",
+        "length": 2609
+      },
+      {
+        "trackId": "silverstone southern",
+        "trackName": "[Legacy] Silverstone Circuit - 2008 - Southern",
+        "layout": "ir-silverstone-southern",
+        "length": 3125
+      },
+      {
+        "trackId": "texas legendsoval",
+        "trackName": "[Legacy] Texas Motor Speedway - 2009 - Legends Oval",
+        "layout": "ir-texas-legendsoval",
+        "length": 382
+      },
+      {
+        "trackId": "texas oval",
+        "trackName": "[Legacy] Texas Motor Speedway - 2009 - Oval",
+        "layout": "ir-texas-oval",
+        "length": 2352
+      },
+      {
+        "trackName": "[Legacy] Texas Motor Speedway - 2009 - Road Course Combined",
+        "trackId": "texas roadcourse",
+        "layout": "ir-osm-texas-roadcourse",
+        "path": "layouts/ir-osm-texas-roadcourse.json"
+      },
+      {
+        "trackName": "[Legacy] Texas Motor Speedway - 2009 - Road Course Long",
+        "trackId": "texas infieldrclong",
+        "layout": "ir-osm-texas-infieldrclong",
+        "path": "layouts/ir-osm-texas-infieldrclong.json"
+      },
+      {
+        "trackName": "[Legacy] Texas Motor Speedway - 2009 - Road Course Short A",
+        "trackId": "texas infieldrcshorta",
+        "layout": "ir-osm-texas-infieldrcshorta",
+        "path": "layouts/ir-osm-texas-infieldrcshorta.json"
+      },
+      {
+        "trackName": "[Legacy] Texas Motor Speedway - 2009 - Road Course Short B",
+        "trackId": "texas infieldrcshortb",
+        "layout": "ir-osm-texas-infieldrcshortb",
+        "path": "layouts/ir-osm-texas-infieldrcshortb.json"
+      },
+      {
+        "trackId": "adelaide",
+        "trackName": "Adelaide Street Circuit",
+        "layout": "ir-adelaide",
+        "length": 3213
+      },
+      {
+        "trackId": "algarve gp",
+        "trackName": "Algarve International Circuit - Grand Prix",
+        "layout": "algarve-gp",
+        "length": 4579
+      },
+      {
+        "trackName": "Algarve International Circuit - Grand Prix - Chicanes",
+        "trackId": "algarve gpchicane",
+        "layout": "ir-osm-algarve-gpchicane",
+        "path": "layouts/ir-osm-algarve-gpchicane.json"
+      },
+      {
+        "trackName": "Algarve International Circuit - Moto",
+        "trackId": "algarve moto",
+        "layout": "ir-osm-algarve-moto",
+        "path": "layouts/ir-osm-algarve-moto.json"
+      },
+      {
+        "trackName": "Algarve International Circuit - Moto - Chicanes",
+        "trackId": "algarve motochicane",
+        "layout": "ir-osm-algarve-motochicane",
+        "path": "layouts/ir-osm-algarve-motochicane.json"
+      },
+      {
+        "trackId": "california oval",
+        "trackName": "Auto Club Speedway - Oval",
+        "layout": "ir-california-oval",
+        "length": 3223
+      },
+      {
+        "trackId": "mugello gp",
+        "trackName": "Autodromo Internazionale del Mugello - Grand Prix",
+        "layout": "ir-mugello-gp",
+        "length": 5191
+      },
+      {
+        "trackId": "mugello short",
+        "trackName": "Autodromo Internazionale del Mugello - Short",
+        "layout": "ir-mugello-short",
+        "length": 2543
+      },
+      {
+        "trackId": "imola gp",
+        "trackName": "Autodromo Internazionale Enzo e Dino Ferrari - Grand Prix",
+        "layout": "imola-gp",
+        "length": 4862
+      },
+      {
+        "trackName": "Autodromo Internazionale Enzo e Dino Ferrari - Moto",
+        "trackId": "imola moto",
+        "layout": "ir-osm-imola-moto",
+        "path": "layouts/ir-osm-imola-moto.json"
+      },
+      {
+        "trackId": "monza combinedchicanes",
+        "trackName": "Autodromo Nazionale Monza - Combined",
+        "layout": "ir-monza-combinedchicanes",
+        "length": 10014
+      },
+      {
+        "trackId": "monza historic",
+        "trackName": "Autodromo Nazionale Monza - Combined without chicanes",
+        "layout": "ir-monza-historic",
+        "length": 9984
+      },
+      {
+        "trackId": "monza historicsecondchicane",
+        "trackName": "Autodromo Nazionale Monza - Combined without first chicane",
+        "layout": "ir-monza-historicsecondchicane",
+        "length": 9988
+      },
+      {
+        "trackId": "monza nochicane",
+        "trackName": "Autodromo Nazionale Monza - GP without chicanes",
+        "layout": "ir-monza-nochicane",
+        "length": 5720
+      },
+      {
+        "trackId": "monza gpsecondchicane",
+        "trackName": "Autodromo Nazionale Monza - GP without first chicane",
+        "layout": "ir-monza-gpsecondchicane",
+        "length": 5726
+      },
+      {
+        "trackId": "monza full",
+        "trackName": "Autodromo Nazionale Monza - Grand Prix",
+        "layout": "monza-gp",
+        "length": 5751
+      },
+      {
+        "trackId": "monza junior",
+        "trackName": "Autodromo Nazionale Monza - Junior",
+        "layout": "ir-monza-junior",
+        "length": 2403
+      },
+      {
+        "trackId": "monza ovalleft",
+        "trackName": "Autodromo Nazionale Monza - Oval - Left turning",
+        "layout": "ir-monza-ovalleft",
+        "length": 4263
+      },
+      {
+        "trackId": "monza oval",
+        "trackName": "Autodromo Nazionale Monza - Oval - Right turning",
+        "layout": "ir-monza-oval",
+        "length": 4267
+      },
+      {
+        "trackName": "Autódromo Hermanos Rodríguez - EV Circuit",
+        "trackId": "mexicocity ev",
+        "layout": "ir-osm-mexicocity-ev",
+        "path": "layouts/ir-osm-mexicocity-ev.json"
+      },
+      {
+        "trackId": "mexicocity gp",
+        "trackName": "Autódromo Hermanos Rodríguez - Grand Prix",
+        "layout": "ir-mexicocity-gp",
+        "length": 4239
+      },
+      {
+        "trackId": "mexicocity gphistoric",
+        "trackName": "Autódromo Hermanos Rodríguez - Grand Prix Historic",
+        "layout": "ir-mexicocity-gphistoric",
+        "length": 4180
+      },
+      {
+        "trackName": "Autódromo Hermanos Rodríguez - National",
+        "trackId": "mexicocity national",
+        "layout": "ir-osm-mexicocity-national",
+        "path": "layouts/ir-osm-mexicocity-national.json"
+      },
+      {
+        "trackName": "Autódromo Hermanos Rodríguez - National Historic",
+        "trackId": "mexicocity nationalhistoric",
+        "layout": "ir-osm-mexicocity-nationalhistoric",
+        "path": "layouts/ir-osm-mexicocity-nationalhistoric.json"
+      },
+      {
+        "trackName": "Autódromo Hermanos Rodríguez - Oval",
+        "trackId": "mexicocity oval",
+        "layout": "ir-oval-mexicocity-oval",
+        "path": "layouts/ir-oval-mexicocity-oval.json"
+      },
+      {
+        "trackName": "Autódromo Hermanos Rodríguez - Oval Stadium",
+        "trackId": "mexicocity ovalstadium",
+        "layout": "ir-osm-mexicocity-ovalstadium",
+        "path": "layouts/ir-osm-mexicocity-ovalstadium.json"
+      },
+      {
+        "trackId": "interlagos gp",
+        "trackName": "Autódromo José Carlos Pace - Grand Prix",
+        "layout": "interlagos-gp",
+        "length": 4223
+      },
+      {
+        "trackId": "interlagos moto",
+        "trackName": "Autódromo José Carlos Pace - Moto",
+        "layout": "ir-interlagos-moto",
+        "length": 4233
+      },
+      {
+        "trackId": "barber 2026",
+        "trackName": "Barber Motorsports Park",
+        "layout": "ir-barber-full",
+        "length": 3653
+      },
+      {
+        "trackId": "barber full",
+        "trackName": "Barber Motorsports Park - Full Course",
+        "layout": "ir-barber-full",
+        "length": 3660
+      },
+      {
+        "trackId": "brandshatch grandprix",
+        "trackName": "Brands Hatch Circuit - Grand Prix",
+        "layout": "ir-brandshatch-grandprix",
+        "length": 3885
+      },
+      {
+        "trackId": "brandshatch indy",
+        "trackName": "Brands Hatch Circuit - Indy",
+        "layout": "ir-brandshatch-indy",
+        "length": 1920
+      },
+      {
+        "trackId": "bristol dirt 2022",
+        "trackName": "Bristol Motor Speedway - Dirt",
+        "layout": "ir-bristol-dirt-2022",
+        "length": 814
+      },
+      {
+        "trackId": "bristol dirt",
+        "trackName": "Bristol Motor Speedway - Dirt - 2021",
+        "layout": "ir-bristol-dirt",
+        "length": 828
+      },
+      {
+        "trackId": "bristol",
+        "trackName": "Bristol Motor Speedway - Dual Pit Roads",
+        "layout": "ir-bristol",
+        "length": 828
+      },
+      {
+        "trackId": "bristol fullpit",
+        "trackName": "Bristol Motor Speedway - Single Pit Roads",
+        "layout": "ir-bristol-fullpit",
+        "length": 828
+      },
+      {
+        "trackId": "cadwell club",
+        "trackName": "Cadwell Park Circuit - Club",
+        "layout": "ir-cadwell-club",
+        "length": 2359
+      },
+      {
+        "trackId": "cadwell full",
+        "trackName": "Cadwell Park Circuit - Full",
+        "layout": "ir-cadwell-full",
+        "length": 3467
+      },
+      {
+        "trackId": "cadwell moto",
+        "trackName": "Cadwell Park Circuit - Moto",
+        "layout": "ir-cadwell-moto",
+        "length": 3479
+      },
+      {
+        "trackId": "cadwell woodlands",
+        "trackName": "Cadwell Park Circuit - Woodlands",
+        "layout": "ir-cadwell-woodlands",
+        "length": 1338
+      },
+      {
+        "trackId": "mosport",
+        "trackName": "Canadian Tire Motorsports Park",
+        "layout": "ir-mosport",
+        "length": 3914
+      },
+      {
+        "trackId": "cedarlake",
+        "trackName": "Cedar Lake Speedway",
+        "layout": "ir-cedarlake",
+        "length": 474
+      },
+      {
+        "trackName": "Charlotte Motor Speedway - Infield Road Course",
+        "trackId": "charlotte 2025 legendsrcshort",
+        "layout": "ir-osm-charlotte-2025-legendsrcshort",
+        "path": "layouts/ir-osm-charlotte-2025-legendsrcshort.json"
+      },
+      {
+        "trackName": "Charlotte Motor Speedway - Infield Road Course Long",
+        "trackId": "charlotte 2025 legendsrclong",
+        "layout": "ir-osm-charlotte-2025-legendsrclong",
+        "path": "layouts/ir-osm-charlotte-2025-legendsrclong.json"
+      },
+      {
+        "trackId": "charlotte 2025 legendsoval",
+        "trackName": "Charlotte Motor Speedway - Legends Oval",
+        "layout": "ir-charlotte-2025-legendsoval",
+        "length": 431
+      },
+      {
+        "trackId": "charlotte 2018 legendsoval",
+        "trackName": "Charlotte Motor Speedway - Legends Oval - 2018",
+        "layout": "ir-charlotte-2018-legendsoval",
+        "length": 430
+      },
+      {
+        "trackName": "Charlotte Motor Speedway - Legends Road Course 2025",
+        "trackId": "charlotte 2025 legendsrc2025",
+        "layout": "ir-osm-charlotte-2025-legendsrc2025",
+        "path": "layouts/ir-osm-charlotte-2025-legendsrc2025.json"
+      },
+      {
+        "trackId": "charlotte 2025 oval",
+        "trackName": "Charlotte Motor Speedway - Oval",
+        "layout": "ir-charlotte-2025-oval",
+        "length": 2345
+      },
+      {
+        "trackId": "charlotte 2018 oval",
+        "trackName": "Charlotte Motor Speedway - Oval - 2018",
+        "layout": "ir-charlotte-2018-oval",
+        "length": 2345
+      },
+      {
+        "trackId": "charlotte 2018 2019 roval",
+        "trackName": "Charlotte Motor Speedway - Roval",
+        "layout": "ir-charlotte-2018-2019-roval",
+        "length": 3600
+      },
+      {
+        "trackId": "charlotte 2018 roval",
+        "trackName": "Charlotte Motor Speedway - Roval - 2018",
+        "layout": "ir-charlotte-2018-roval",
+        "length": 3580
+      },
+      {
+        "trackId": "charlotte 2025 roval2019",
+        "trackName": "Charlotte Motor Speedway - Roval 2019",
+        "layout": "ir-charlotte-2025-roval2019",
+        "length": 3592
+      },
+      {
+        "trackId": "charlotte 2025 roval2025",
+        "trackName": "Charlotte Motor Speedway - Roval 2025",
+        "layout": "ir-charlotte-2025-roval2025",
+        "length": 3616
+      },
+      {
+        "trackId": "charlotte 2025 rovalnochicanes",
+        "trackName": "Charlotte Motor Speedway - Roval No Chicanes",
+        "layout": "ir-charlotte-2025-rovalnochicanes",
+        "length": 3573
+      },
+      {
+        "trackId": "chicagoland",
+        "trackName": "Chicagoland Speedway",
+        "layout": "ir-chicagoland",
+        "length": 2460
+      },
+      {
+        "trackId": "chilibowl",
+        "trackName": "Chili Bowl",
+        "layout": "ir-chilibowl",
+        "length": 279
+      },
+      {
+        "trackName": "Circuit de Barcelona Catalunya - Club",
+        "trackId": "barcelona club",
+        "layout": "ir-osm-barcelona-club",
+        "path": "layouts/ir-osm-barcelona-club.json"
+      },
+      {
+        "trackId": "barcelona gp",
+        "trackName": "Circuit de Barcelona Catalunya - Grand Prix",
+        "layout": "ir-barcelona-gp",
+        "length": 4574
+      },
+      {
+        "trackName": "Circuit de Barcelona Catalunya - Historic",
+        "trackId": "barcelona historic",
+        "layout": "barcelona-gp-no-chicane",
+        "length": 4675
+      },
+      {
+        "trackName": "Circuit de Barcelona Catalunya - Moto",
+        "trackId": "barcelona moto",
+        "layout": "ir-osm-barcelona-moto",
+        "path": "layouts/ir-osm-barcelona-moto.json"
+      },
+      {
+        "trackName": "Circuit de Barcelona Catalunya - National",
+        "trackId": "barcelona national",
+        "layout": "ir-osm-barcelona-national",
+        "path": "layouts/ir-osm-barcelona-national.json"
+      },
+      {
+        "trackId": "ledenon",
+        "trackName": "Circuit de Lédenon",
+        "layout": "ir-ledenon",
+        "length": 3081
+      },
+      {
+        "trackId": "magnycours gp",
+        "trackName": "Circuit de Nevers Magny-Cours - Grand Prix",
+        "layout": "ir-magnycours-gp",
+        "length": 4408
+      },
+      {
+        "trackId": "spa 2024 bike",
+        "trackName": "Circuit de Spa-Francorchamps - Bike",
+        "layout": "ir-spa-2024-bike",
+        "length": 6910
+      },
+      {
+        "trackId": "spa 2024 low",
+        "trackName": "Circuit de Spa-Francorchamps - Classic Pits",
+        "layout": "ir-spa-2024-low",
+        "length": 6929
+      },
+      {
+        "trackId": "spa low",
+        "trackName": "Circuit de Spa-Francorchamps - Classic Pits - 2010",
+        "layout": "ir-spa-2024-low",
+        "length": 6931
+      },
+      {
+        "trackId": "spa 2024 combined",
+        "trackName": "Circuit de Spa-Francorchamps - Endurance",
+        "layout": "ir-spa-2024-combined",
+        "length": 6929
+      },
+      {
+        "trackId": "spa combined",
+        "trackName": "Circuit de Spa-Francorchamps - Endurance - 2010",
+        "layout": "ir-spa-2024-combined",
+        "length": 6931
+      },
+      {
+        "trackId": "spa 2024 up",
+        "trackName": "Circuit de Spa-Francorchamps - Grand Prix Pits",
+        "layout": "ir-spa-2024-up",
+        "length": 6929
+      },
+      {
+        "trackId": "spa up",
+        "trackName": "Circuit de Spa-Francorchamps - Grand Prix Pits - 2010",
+        "layout": "spa-gp",
+        "length": 6931
+      },
+      {
+        "trackId": "lemans full",
+        "trackName": "Circuit des 24 Heures du Mans - 24 Heures du Mans",
+        "layout": "le-mans-sarthe",
+        "length": 13554
+      },
+      {
+        "trackName": "Circuit des 24 Heures du Mans - Bugatti Circuit",
+        "trackId": "lemans bugatti",
+        "layout": "ir-osm-lemans-bugatti",
+        "path": "layouts/ir-osm-lemans-bugatti.json"
+      },
+      {
+        "trackId": "lemans nochicane",
+        "trackName": "Circuit des 24 Heures du Mans - Historic",
+        "layout": "ir-lemans-nochicane",
+        "length": 13500
+      },
+      {
+        "trackId": "montreal",
+        "trackName": "Circuit Gilles Villeneuve",
+        "layout": "ir-montreal",
+        "length": 4310
+      },
+      {
+        "trackName": "Circuit of the Americas - East",
+        "trackId": "cota east",
+        "layout": "ir-osm-cota-east",
+        "path": "layouts/ir-osm-cota-east.json"
+      },
+      {
+        "trackId": "cota gp",
+        "trackName": "Circuit of the Americas - Grand Prix",
+        "layout": "cota-gp",
+        "length": 5414
+      },
+      {
+        "trackId": "cota nascarwest",
+        "trackName": "Circuit of the Americas - NASCAR West",
+        "layout": "ir-cota-nascarwest",
+        "length": 3777
+      },
+      {
+        "trackId": "cota west",
+        "trackName": "Circuit of the Americas - West",
+        "layout": "ir-cota-west",
+        "length": 3640
+      },
+      {
+        "trackName": "Circuit Park Zandvoort - Chicane - 2009",
+        "trackId": "zandvoort chicane",
+        "layout": "ir-osm-zandvoort-chicane",
+        "path": "layouts/ir-osm-zandvoort-chicane.json"
+      },
+      {
+        "trackId": "zandvoort grandprix",
+        "trackName": "Circuit Park Zandvoort - Grand Prix - 2009",
+        "layout": "ir-zandvoort-grandprix",
+        "length": 4249
+      },
+      {
+        "trackName": "Circuit Park Zandvoort - Nationaal - 2009",
+        "trackId": "zandvoort national",
+        "layout": "ir-osm-zandvoort-national",
+        "path": "layouts/ir-osm-zandvoort-national.json"
+      },
+      {
+        "trackName": "Circuit Park Zandvoort - Oostelijk - 2009",
+        "trackId": "zandvoort oostelijk",
+        "layout": "ir-osm-zandvoort-oostelijk",
+        "path": "layouts/ir-osm-zandvoort-oostelijk.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - East",
+        "trackId": "paulricard east",
+        "layout": "ir-osm-paulricard-east",
+        "path": "layouts/ir-osm-paulricard-east.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - East - Full Chicane",
+        "trackId": "paulricard eastfullchicane",
+        "layout": "ir-osm-paulricard-eastfullchicane",
+        "path": "layouts/ir-osm-paulricard-eastfullchicane.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - East - No Chicane",
+        "trackId": "paulricard eastnochicane",
+        "layout": "ir-osm-paulricard-eastnochicane",
+        "path": "layouts/ir-osm-paulricard-eastnochicane.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Grand Prix",
+        "trackId": "paulricard gp",
+        "layout": "ir-osm-paulricard-gp",
+        "path": "layouts/ir-osm-paulricard-gp.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Grand Prix - No Chicane",
+        "trackId": "paulricard gpnochicane",
+        "layout": "ir-osm-paulricard-gpnochicane",
+        "path": "layouts/ir-osm-paulricard-gpnochicane.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Grand Prix - Short",
+        "trackId": "paulricard gpshort",
+        "layout": "ir-osm-paulricard-gpshort",
+        "path": "layouts/ir-osm-paulricard-gpshort.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - High Speed",
+        "trackId": "paulricard highspeed",
+        "layout": "ir-osm-paulricard-highspeed",
+        "path": "layouts/ir-osm-paulricard-highspeed.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Moto",
+        "trackId": "paulricard moto",
+        "layout": "ir-osm-paulricard-moto",
+        "path": "layouts/ir-osm-paulricard-moto.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - West",
+        "trackId": "paulricard west",
+        "layout": "ir-osm-paulricard-west",
+        "path": "layouts/ir-osm-paulricard-west.json"
+      },
+      {
+        "trackName": "Circuit Paul Ricard - West Short",
+        "trackId": "paulricard westshort",
+        "layout": "ir-osm-paulricard-westshort",
+        "path": "layouts/ir-osm-paulricard-westshort.json"
+      },
+      {
+        "trackId": "zandvoort 2023 gp",
+        "trackName": "Circuit Zandvoort - Grand Prix",
+        "layout": "ir-zandvoort-grandprix",
+        "length": 4207
+      },
+      {
+        "trackName": "Circuit Zandvoort - Grand Prix w/chicane",
+        "trackId": "zandvoort 2023 gpchicane",
+        "layout": "ir-osm-zandvoort-2023-gpchicane",
+        "path": "layouts/ir-osm-zandvoort-2023-gpchicane.json"
+      },
+      {
+        "trackName": "Circuit Zandvoort - Nationaal",
+        "trackId": "zandvoort 2023 nationaal",
+        "layout": "ir-osm-zandvoort-2023-nationaal",
+        "path": "layouts/ir-osm-zandvoort-2023-nationaal.json"
+      },
+      {
+        "trackName": "Circuit Zandvoort - Oostelijk",
+        "trackId": "zandvoort 2023 oostelijk",
+        "layout": "ir-osm-zandvoort-2023-oostelijk",
+        "path": "layouts/ir-osm-zandvoort-2023-oostelijk.json"
+      },
+      {
+        "trackId": "zolder alt",
+        "trackName": "Circuit Zolder - Alternate",
+        "layout": "ir-zolder-alt",
+        "length": 3934
+      },
+      {
+        "trackId": "zolder gp",
+        "trackName": "Circuit Zolder - Grand Prix",
+        "layout": "ir-zolder-gp",
+        "length": 3954
+      },
+      {
+        "trackId": "jerez gp",
+        "trackName": "Circuito de Jerez - Ángel Nieto - Grand Prix",
+        "layout": "ir-jerez-gp",
+        "length": 4366
+      },
+      {
+        "trackId": "jerez moto",
+        "trackName": "Circuito de Jerez - Ángel Nieto - Moto",
+        "layout": "ir-jerez-moto",
+        "length": 4372
+      },
+      {
+        "trackName": "Circuito de Navarra - Speed Circuit",
+        "trackId": "navarra speedlong",
+        "layout": "ir-osm-navarra-speedlong",
+        "path": "layouts/ir-osm-navarra-speedlong.json"
+      },
+      {
+        "trackName": "Circuito de Navarra - Speed Circuit - Medium",
+        "trackId": "navarra speedmedium",
+        "layout": "ir-osm-navarra-speedmedium",
+        "path": "layouts/ir-osm-navarra-speedmedium.json"
+      },
+      {
+        "trackName": "Circuito de Navarra - Speed Circuit - Short",
+        "trackId": "navarra speedshort",
+        "layout": "ir-osm-navarra-speedshort",
+        "path": "layouts/ir-osm-navarra-speedshort.json"
+      },
+      {
+        "trackId": "concordhalf",
+        "trackName": "Concord Speedway",
+        "layout": "ir-concordhalf",
+        "length": 680
+      },
+      {
+        "trackId": "darlington",
+        "trackName": "Darlington Raceway",
+        "layout": "ir-darlington",
+        "length": 2106
+      },
+      {
+        "trackName": "Daytona International Speedway - Moto",
+        "trackId": "daytona 2011 bike",
+        "layout": "ir-osm-daytona-2011-bike",
+        "path": "layouts/ir-osm-daytona-2011-bike.json"
+      },
+      {
+        "trackName": "Daytona International Speedway - Moto - 2008",
+        "trackId": "daytona bike",
+        "layout": "ir-osm-daytona-bike",
+        "path": "layouts/ir-osm-daytona-bike.json"
+      },
+      {
+        "trackId": "daytona 2011 roadnascar2020",
+        "trackName": "Daytona International Speedway - NASCAR Road",
+        "layout": "ir-daytona-2011-roadnascar2020",
+        "length": 5699
+      },
+      {
+        "trackId": "daytona 2011 oval",
+        "trackName": "Daytona International Speedway - Oval",
+        "layout": "ir-daytona-2011-oval",
+        "length": 3993
+      },
+      {
+        "trackId": "daytona oval",
+        "trackName": "Daytona International Speedway - Oval - 2008",
+        "layout": "ir-daytona-oval",
+        "length": 3993
+      },
+      {
+        "trackId": "daytona 2011 road",
+        "trackName": "Daytona International Speedway - Road Course",
+        "layout": "daytona-road",
+        "length": 5687
+      },
+      {
+        "trackId": "daytona road",
+        "trackName": "Daytona International Speedway - Road Course - 2008",
+        "layout": "daytona-road",
+        "length": 5688
+      },
+      {
+        "trackId": "belleisle",
+        "trackName": "Detroit Grand Prix at Belle Isle - Belle Isle",
+        "layout": "ir-belleisle",
+        "length": 3756
+      },
+      {
+        "trackId": "donington gp",
+        "trackName": "Donington Park Racing Circuit - Grand Prix",
+        "layout": "ir-donington-gp",
+        "length": 3945
+      },
+      {
+        "trackId": "donington national",
+        "trackName": "Donington Park Racing Circuit - National",
+        "layout": "ir-donington-national",
+        "length": 3161
+      },
+      {
+        "trackId": "dover",
+        "trackName": "Dover Motor Speedway",
+        "layout": "ir-dover",
+        "length": 1637
+      },
+      {
+        "trackId": "atlanta legendsoval",
+        "trackName": "EchoPark Speedway (Atlanta) - Legends Oval - 2008",
+        "layout": "ir-atlanta-legendsoval",
+        "length": 384
+      },
+      {
+        "trackId": "atlanta 2022 oval",
+        "trackName": "EchoPark Speedway (Atlanta) - Oval",
+        "layout": "ir-atlanta-2022-oval",
+        "length": 2439
+      },
+      {
+        "trackId": "atlanta quadoval",
+        "trackName": "EchoPark Speedway (Atlanta) - Oval - 2008",
+        "layout": "ir-atlanta-quadoval",
+        "length": 2428
+      },
+      {
+        "trackName": "EchoPark Speedway (Atlanta) - Road - 2008",
+        "trackId": "atlanta roadcourse",
+        "layout": "ir-osm-atlanta-roadcourse",
+        "path": "layouts/ir-osm-atlanta-roadcourse.json"
+      },
+      {
+        "trackId": "eldora",
+        "trackName": "Eldora Speedway",
+        "layout": "ir-eldora",
+        "length": 712
+      },
+      {
+        "trackId": "fairbury",
+        "trackName": "Fairbury Speedway",
+        "layout": "ir-fairbury",
+        "length": 382
+      },
+      {
+        "trackId": "pevely",
+        "trackName": "Federated Auto Parts Raceway at I-55",
+        "layout": "ir-pevely",
+        "length": 440
+      },
+      {
+        "trackId": "fiveflags",
+        "trackName": "Five Flags Speedway",
+        "layout": "ir-fiveflags",
+        "length": 780
+      },
+      {
+        "trackName": "Fuji International Speedway - Grand Prix",
+        "trackId": "fuji gp",
+        "layout": "fuji-gp",
+        "length": 4563
+      },
+      {
+        "trackName": "Fuji International Speedway - No Chicane",
+        "trackId": "fuji nochicane",
+        "layout": "ir-osm-fuji-nochicane",
+        "path": "layouts/ir-osm-fuji-nochicane.json"
+      },
+      {
+        "trackId": "hickory",
+        "trackName": "Hickory Motor Speedway",
+        "layout": "ir-hickory",
+        "length": 545
+      },
+      {
+        "trackId": "hockenheim gp",
+        "trackName": "Hockenheimring Baden-Württemberg - Grand Prix",
+        "layout": "ir-hockenheim-gp",
+        "length": 4530
+      },
+      {
+        "trackId": "hockenheim nationala",
+        "trackName": "Hockenheimring Baden-Württemberg - National A",
+        "layout": "ir-hockenheim-nationala",
+        "length": 3654
+      },
+      {
+        "trackId": "hockenheim nationalb",
+        "trackName": "Hockenheimring Baden-Württemberg - National B",
+        "layout": "ir-hockenheim-nationalb",
+        "length": 3694
+      },
+      {
+        "trackId": "hockenheim outer",
+        "trackName": "Hockenheimring Baden-Württemberg - Outer",
+        "layout": "ir-hockenheim-outer",
+        "length": 4352
+      },
+      {
+        "trackId": "hockenheim pec peceast",
+        "trackName": "Hockenheimring Baden-Württemberg - Porsche Experience Center - East",
+        "layout": "ir-hockenheim-pec-peceast",
+        "length": 1657
+      },
+      {
+        "trackId": "hockenheim pec pechandling",
+        "trackName": "Hockenheimring Baden-Württemberg - Porsche Experience Center - Handling",
+        "layout": "ir-hockenheim-pec-pechandling",
+        "length": 2562
+      },
+      {
+        "trackId": "hockenheim pec pecouter",
+        "trackName": "Hockenheimring Baden-Württemberg - Porsche Experience Center - Outer",
+        "layout": "ir-hockenheim-pec-pecouter",
+        "length": 1471
+      },
+      {
+        "trackId": "hockenheim pec pecwest",
+        "trackName": "Hockenheimring Baden-Württemberg - Porsche Experience Center - West",
+        "layout": "ir-hockenheim-pec-pecwest",
+        "length": 955
+      },
+      {
+        "trackId": "hockenheim shorta",
+        "trackName": "Hockenheimring Baden-Württemberg - Short A",
+        "layout": "ir-hockenheim-shorta",
+        "length": 2583
+      },
+      {
+        "trackId": "hockenheim shortb",
+        "trackName": "Hockenheimring Baden-Württemberg - Short B",
+        "layout": "ir-hockenheim-shortb",
+        "length": 2569
+      },
+      {
+        "trackId": "homestead ovalindy",
+        "trackName": "Homestead Miami Speedway - Open Wheel Oval",
+        "layout": "ir-homestead-ovalindy",
+        "length": 2382
+      },
+      {
+        "trackId": "homestead oval",
+        "trackName": "Homestead Miami Speedway - Oval",
+        "layout": "ir-homestead-oval",
+        "length": 2382
+      },
+      {
+        "trackName": "Homestead Miami Speedway - Road Course A",
+        "trackId": "homestead roada",
+        "layout": "ir-osm-homestead-roada",
+        "path": "layouts/ir-osm-homestead-roada.json"
+      },
+      {
+        "trackName": "Homestead Miami Speedway - Road Course B",
+        "trackId": "homestead roadb",
+        "layout": "ir-osm-homestead-roadb",
+        "path": "layouts/ir-osm-homestead-roadb.json"
+      },
+      {
+        "trackId": "hungaroring",
+        "trackName": "Hungaroring",
+        "layout": "ir-hungaroring",
+        "length": 4328
+      },
+      {
+        "trackId": "husets",
+        "trackName": "Huset's Speedway",
+        "layout": "ir-husets",
+        "length": 424
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway - Bike - 2009",
+        "trackId": "indianapolis motogp",
+        "layout": "ir-osm-indianapolis-motogp",
+        "path": "layouts/ir-osm-indianapolis-motogp.json"
+      },
+      {
+        "trackId": "indianapolis 2022 ovalnascar",
+        "trackName": "Indianapolis Motor Speedway - NASCAR Oval",
+        "layout": "ir-indianapolis-2022-oval",
+        "length": 4041
+      },
+      {
+        "trackId": "indianapolis oval",
+        "trackName": "Indianapolis Motor Speedway - NASCAR Oval - 2009",
+        "layout": "ir-indianapolis-oval",
+        "length": 4045
+      },
+      {
+        "trackId": "indianapolis 2022 oval",
+        "trackName": "Indianapolis Motor Speedway - Open Wheel Oval",
+        "layout": "ir-indianapolis-2022-oval",
+        "length": 4041
+      },
+      {
+        "trackId": "indianapolis ovalindypit",
+        "trackName": "Indianapolis Motor Speedway - Open Wheel Oval - 2009",
+        "layout": "ir-indianapolis-ovalindypit",
+        "length": 4045
+      },
+      {
+        "trackId": "indianapolis 2022 road",
+        "trackName": "Indianapolis Motor Speedway - Road Course",
+        "layout": "indianapolis-road",
+        "length": 3845
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway - Road Course - 2009",
+        "trackId": "indianapolis road",
+        "layout": "ir-osm-indianapolis-road",
+        "path": "layouts/ir-osm-indianapolis-road.json"
+      },
+      {
+        "trackId": "iowa inflegends",
+        "trackName": "Iowa Speedway - Infield Legends - 2011",
+        "layout": "ir-iowa-inflegends",
+        "length": 307
+      },
+      {
+        "trackId": "iowa legends",
+        "trackName": "Iowa Speedway - Legends - 2011",
+        "layout": "ir-iowa-legends",
+        "length": 198
+      },
+      {
+        "trackId": "iowa 2025 oval",
+        "trackName": "Iowa Speedway - Oval",
+        "layout": "ir-iowa-2025-oval",
+        "length": 1424
+      },
+      {
+        "trackId": "iowa oval",
+        "trackName": "Iowa Speedway - Oval - 2011 - Oval - 2011",
+        "layout": "ir-iowa-oval",
+        "length": 1426
+      },
+      {
+        "trackName": "Iowa Speedway - Road Course - 2011",
+        "trackId": "iowa road",
+        "layout": "ir-osm-iowa-road",
+        "path": "layouts/ir-osm-iowa-road.json"
+      },
+      {
+        "trackId": "iracingss",
+        "trackName": "iRacing Superspeedway",
+        "layout": "ir-iracingss",
+        "length": 4744
+      },
+      {
+        "trackId": "irwindale inner",
+        "trackName": "Irwindale Speedway - Inner",
+        "layout": "ir-irwindale-inner",
+        "length": 488
+      },
+      {
+        "trackId": "irwindale outer",
+        "trackName": "Irwindale Speedway - Outer",
+        "layout": "ir-irwindale-outer",
+        "length": 752
+      },
+      {
+        "trackId": "irwindale outerinner",
+        "trackName": "Irwindale Speedway - Outer - Inner",
+        "layout": "ir-irwindale-outerinner",
+        "length": 642
+      },
+      {
+        "trackName": "Kansas Speedway - Infield Road Course",
+        "trackId": "kansas short",
+        "layout": "ir-osm-kansas-short",
+        "path": "layouts/ir-osm-kansas-short.json"
+      },
+      {
+        "trackId": "kansas oval",
+        "trackName": "Kansas Speedway - Oval",
+        "layout": "ir-kansas-oval",
+        "length": 2461
+      },
+      {
+        "trackName": "Kansas Speedway - Road Course",
+        "trackId": "kansas full",
+        "layout": "ir-osm-kansas-full",
+        "path": "layouts/ir-osm-kansas-full.json"
+      },
+      {
+        "trackId": "kentucky 2020 oval",
+        "trackName": "Kentucky Speedway - Oval",
+        "layout": "ir-kentucky-2020-oval",
+        "length": 2352
+      },
+      {
+        "trackId": "kern oval",
+        "trackName": "Kevin Harvick's Kern Raceway - Asphalt Track",
+        "layout": "ir-kern-oval",
+        "length": 849
+      },
+      {
+        "trackId": "kern dirtmini",
+        "trackName": "Kevin Harvick's Kern Raceway - Dirt Mini Oval",
+        "layout": "ir-kern-dirtmini",
+        "length": 221
+      },
+      {
+        "trackId": "kern dirt",
+        "trackName": "Kevin Harvick's Kern Raceway - Dirt Track",
+        "layout": "ir-kern-dirt",
+        "length": 459
+      },
+      {
+        "trackId": "kern legends",
+        "trackName": "Kevin Harvick's Kern Raceway - Legends",
+        "layout": "ir-kern-legends",
+        "length": 342
+      },
+      {
+        "trackId": "knockhill international",
+        "trackName": "Knockhill Racing Circuit - International",
+        "layout": "ir-knockhill-international",
+        "length": 2014
+      },
+      {
+        "trackName": "Knockhill Racing Circuit - International Reverse",
+        "trackId": "knockhill internationalrev",
+        "layout": "ir-osm-knockhill-internationalrev",
+        "path": "layouts/ir-osm-knockhill-internationalrev.json"
+      },
+      {
+        "trackName": "Knockhill Racing Circuit - National",
+        "trackId": "knockhill national",
+        "layout": "ir-osm-knockhill-national",
+        "path": "layouts/ir-osm-knockhill-national.json"
+      },
+      {
+        "trackName": "Knockhill Racing Circuit - National Reverse",
+        "trackId": "knockhill nationalrev",
+        "layout": "ir-osm-knockhill-nationalrev",
+        "path": "layouts/ir-osm-knockhill-nationalrev.json"
+      },
+      {
+        "trackId": "knockhill trioval",
+        "trackName": "Knockhill Racing Circuit - Tri-Oval",
+        "layout": "ir-knockhill-trioval",
+        "length": 367
+      },
+      {
+        "trackId": "knoxville",
+        "trackName": "Knoxville Raceway",
+        "layout": "ir-knoxville",
+        "length": 821
+      },
+      {
+        "trackId": "kokomo",
+        "trackName": "Kokomo Speedway - Tires in",
+        "layout": "ir-kokomo",
+        "length": 410
+      },
+      {
+        "trackId": "kokomo tiresout",
+        "trackName": "Kokomo Speedway - Tires out",
+        "layout": "ir-kokomo-tiresout",
+        "length": 410
+      },
+      {
+        "trackId": "lacoliseum",
+        "trackName": "LA Coliseum Raceway",
+        "layout": "ir-lacoliseum",
+        "length": 360
+      },
+      {
+        "trackId": "langley",
+        "trackName": "Langley Speedway",
+        "layout": "ir-langley",
+        "length": 576
+      },
+      {
+        "trackId": "lanier",
+        "trackName": "Lanier National Speedway - Asphalt",
+        "layout": "ir-lanier",
+        "length": 506
+      },
+      {
+        "trackId": "lanier dirt",
+        "trackName": "Lanier National Speedway - Dirt",
+        "layout": "ir-lanier-dirt",
+        "length": 527
+      },
+      {
+        "trackId": "vegas inflegends",
+        "trackName": "Las Vegas Motor Speedway - Infield Legends Oval",
+        "layout": "ir-vegas-inflegends",
+        "length": 553
+      },
+      {
+        "trackId": "vegas legends",
+        "trackName": "Las Vegas Motor Speedway - Legends Oval",
+        "layout": "ir-vegas-legends",
+        "length": 428
+      },
+      {
+        "trackId": "vegas oval",
+        "trackName": "Las Vegas Motor Speedway - Oval",
+        "layout": "ir-vegas-oval",
+        "length": 2449
+      },
+      {
+        "trackName": "Las Vegas Motor Speedway - Road Course Combined",
+        "trackId": "vegas roadcombined",
+        "layout": "ir-osm-vegas-roadcombined",
+        "path": "layouts/ir-osm-vegas-roadcombined.json"
+      },
+      {
+        "trackName": "Las Vegas Motor Speedway - Road Course Long",
+        "trackId": "vegas roadlong",
+        "layout": "ir-osm-vegas-roadlong",
+        "path": "layouts/ir-osm-vegas-roadlong.json"
+      },
+      {
+        "trackName": "Las Vegas Motor Speedway - Road Course Short",
+        "trackId": "vegas roadshort",
+        "layout": "ir-osm-vegas-roadshort",
+        "path": "layouts/ir-osm-vegas-roadshort.json"
+      },
+      {
+        "trackId": "lernerville",
+        "trackName": "Lernerville Speedway",
+        "layout": "ir-lernerville",
+        "length": 588
+      },
+      {
+        "trackId": "limaland",
+        "trackName": "Limaland Motorsports Park",
+        "layout": "ir-limaland",
+        "length": 427
+      },
+      {
+        "trackId": "limerock chicane",
+        "trackName": "Lime Rock Park - 2008 - Chicane",
+        "layout": "ir-limerock-chicane",
+        "length": 2360
+      },
+      {
+        "trackId": "limerock full",
+        "trackName": "Lime Rock Park - 2008 - Full Course",
+        "layout": "ir-limerock-full",
+        "length": 2360
+      },
+      {
+        "trackId": "limerock 2019 chicanes",
+        "trackName": "Lime Rock Park - Chicanes",
+        "layout": "ir-limerock-2019-chicanes",
+        "length": 2369
+      },
+      {
+        "trackId": "limerock 2019 classic",
+        "trackName": "Lime Rock Park - Classic",
+        "layout": "ir-limerock-2019-classic",
+        "length": 2351
+      },
+      {
+        "trackId": "limerock 2019 gp",
+        "trackName": "Lime Rock Park - Grand Prix",
+        "layout": "ir-limerock-2019-gp",
+        "length": 2336
+      },
+      {
+        "trackId": "limerock 2019 school",
+        "trackName": "Lime Rock Park - School",
+        "layout": "ir-limerock-2019-school",
+        "length": 2351
+      },
+      {
+        "trackId": "limerock 2019 chicanewestb",
+        "trackName": "Lime Rock Park - West Bend Chicane",
+        "layout": "ir-limerock-2019-chicanewestb",
+        "length": 2384
+      },
+      {
+        "trackId": "lincoln",
+        "trackName": "Lincoln Speedway",
+        "layout": "ir-lincoln",
+        "length": 566
+      },
+      {
+        "trackId": "longbeach",
+        "trackName": "Long Beach Street Circuit",
+        "layout": "long-beach",
+        "length": 3144
+      },
+      {
+        "trackId": "irp",
+        "trackName": "Lucas Oil Indianapolis Raceway Park - Oval",
+        "layout": "ir-irp",
+        "length": 1083
+      },
+      {
+        "trackId": "wheatland",
+        "trackName": "Lucas Oil Speedway - Dirt Oval",
+        "layout": "ir-wheatland",
+        "length": 562
+      },
+      {
+        "trackName": "Lånkebanen (Hell RX) - Road Long",
+        "trackId": "lankebanen road roadlong",
+        "layout": "ir-osm-lankebanen-road-roadlong",
+        "path": "layouts/ir-osm-lankebanen-road-roadlong.json"
+      },
+      {
+        "trackName": "Lånkebanen (Hell RX) - Road Short",
+        "trackId": "lankebanen road roadshort",
+        "layout": "ir-osm-lankebanen-road-roadshort",
+        "path": "layouts/ir-osm-lankebanen-road-roadshort.json"
+      },
+      {
+        "trackId": "martinsville",
+        "trackName": "Martinsville Speedway",
+        "layout": "ir-martinsville",
+        "length": 786
+      },
+      {
+        "trackName": "Miami International Autodrome - Extended Marina Loop",
+        "trackId": "miami exmarinaloop",
+        "layout": "ir-osm-miami-exmarinaloop",
+        "path": "layouts/ir-osm-miami-exmarinaloop.json"
+      },
+      {
+        "trackName": "Miami International Autodrome - Extended MIA Loop",
+        "trackId": "miami extendedmialoop",
+        "layout": "ir-osm-miami-extendedmialoop",
+        "path": "layouts/ir-osm-miami-extendedmialoop.json"
+      },
+      {
+        "trackId": "miami gp",
+        "trackName": "Miami International Autodrome - Grand Prix",
+        "layout": "ir-miami-gp",
+        "length": 5338
+      },
+      {
+        "trackName": "Miami International Autodrome - Marina Loop",
+        "trackId": "miami marinaloop",
+        "layout": "ir-osm-miami-marinaloop",
+        "path": "layouts/ir-osm-miami-marinaloop.json"
+      },
+      {
+        "trackName": "Miami International Autodrome - MIA Loop",
+        "trackId": "miami mialoop",
+        "layout": "ir-osm-miami-mialoop",
+        "path": "layouts/ir-osm-miami-mialoop.json"
+      },
+      {
+        "trackId": "michigan 2018",
+        "trackName": "Michigan International Speedway",
+        "layout": "ir-michigan-2018",
+        "length": 3221
+      },
+      {
+        "trackId": "midohio 2026 altoval",
+        "trackName": "Mid-Ohio Sports Car Course - Alt Oval",
+        "layout": "ir-midohio-altoval",
+        "length": 774
+      },
+      {
+        "trackId": "midohio altoval",
+        "trackName": "Mid-Ohio Sports Car Course - Alt Oval",
+        "layout": "ir-midohio-altoval",
+        "length": 792
+      },
+      {
+        "trackId": "midohio 2026 chicane",
+        "trackName": "Mid-Ohio Sports Car Course - Chicane",
+        "layout": "ir-midohio-chicane",
+        "length": 3557
+      },
+      {
+        "trackId": "midohio chicane",
+        "trackName": "Mid-Ohio Sports Car Course - Chicane",
+        "layout": "ir-midohio-chicane",
+        "length": 3578
+      },
+      {
+        "trackId": "midohio 2026 full",
+        "trackName": "Mid-Ohio Sports Car Course - Full Course",
+        "layout": "ir-midohio-2026-full",
+        "length": 3537
+      },
+      {
+        "trackId": "midohio full",
+        "trackName": "Mid-Ohio Sports Car Course - Full Course",
+        "layout": "ir-midohio-full",
+        "length": 3560
+      },
+      {
+        "trackId": "midohio 2026 oval",
+        "trackName": "Mid-Ohio Sports Car Course - Oval",
+        "layout": "ir-midohio-oval",
+        "length": 757
+      },
+      {
+        "trackId": "midohio oval",
+        "trackName": "Mid-Ohio Sports Car Course - Oval",
+        "layout": "ir-midohio-oval",
+        "length": 763
+      },
+      {
+        "trackId": "midohio 2026 short",
+        "trackName": "Mid-Ohio Sports Car Course - Short",
+        "layout": "ir-midohio-short",
+        "length": 2657
+      },
+      {
+        "trackId": "midohio short",
+        "trackName": "Mid-Ohio Sports Car Course - Short",
+        "layout": "ir-midohio-short",
+        "length": 2677
+      },
+      {
+        "trackId": "millbridge",
+        "trackName": "Millbridge Speedway",
+        "layout": "ir-millbridge",
+        "length": 205
+      },
+      {
+        "trackId": "misano club",
+        "trackName": "Misano World Circuit Marco Simoncelli - Club",
+        "layout": "ir-misano-club",
+        "length": 960
+      },
+      {
+        "trackId": "misano gp",
+        "trackName": "Misano World Circuit Marco Simoncelli - Grand Prix",
+        "layout": "ir-misano-gp",
+        "length": 4174
+      },
+      {
+        "trackId": "misano gp2007",
+        "trackName": "Misano World Circuit Marco Simoncelli - Grand Prix - 2007",
+        "layout": "ir-misano-gp2007",
+        "length": 4155
+      },
+      {
+        "trackId": "misano historicgp",
+        "trackName": "Misano World Circuit Marco Simoncelli - Grand Prix - Historic Reverse",
+        "layout": "ir-misano-historicgp",
+        "length": 3179
+      },
+      {
+        "trackId": "misano truck",
+        "trackName": "Misano World Circuit Marco Simoncelli - Truck",
+        "layout": "ir-misano-truck",
+        "length": 3995
+      },
+      {
+        "trackName": "Mobility Resort Motegi - East",
+        "trackId": "twinring east",
+        "layout": "ir-osm-twinring-east",
+        "path": "layouts/ir-osm-twinring-east.json"
+      },
+      {
+        "trackName": "Mobility Resort Motegi - Grand Prix",
+        "trackId": "twinring fullrc",
+        "layout": "ir-osm-twinring-fullrc",
+        "path": "layouts/ir-osm-twinring-fullrc.json"
+      },
+      {
+        "trackId": "twinring oval",
+        "trackName": "Mobility Resort Motegi - Oval",
+        "layout": "ir-twinring-oval",
+        "length": 2453
+      },
+      {
+        "trackName": "Mobility Resort Motegi - West",
+        "trackId": "twinring west",
+        "layout": "ir-osm-twinring-west",
+        "path": "layouts/ir-osm-twinring-west.json"
+      },
+      {
+        "trackId": "aragon gp",
+        "trackName": "MotorLand Aragón - Grand Prix",
+        "layout": "ir-aragon-gp",
+        "length": 5285
+      },
+      {
+        "trackId": "aragon moto",
+        "trackName": "MotorLand Aragón - Motorcycle Grand Prix",
+        "layout": "ir-aragon-moto",
+        "length": 5024
+      },
+      {
+        "trackName": "MotorLand Aragón - Motorcycle National",
+        "trackId": "aragon nationalmoto",
+        "layout": "ir-osm-aragon-nationalmoto",
+        "path": "layouts/ir-osm-aragon-nationalmoto.json"
+      },
+      {
+        "trackName": "MotorLand Aragón - National",
+        "trackId": "aragon national",
+        "layout": "ir-osm-aragon-national",
+        "path": "layouts/ir-osm-aragon-national.json"
+      },
+      {
+        "trackName": "MotorLand Aragón - Outer",
+        "trackId": "aragon outer",
+        "layout": "ir-osm-aragon-outer",
+        "path": "layouts/ir-osm-aragon-outer.json"
+      },
+      {
+        "trackId": "aragon tc",
+        "trackName": "MotorLand Aragón - Touring Car",
+        "layout": "ir-aragon-gp",
+        "length": 5285
+      },
+      {
+        "trackName": "MotorLand Aragón - West",
+        "trackId": "aragon west",
+        "layout": "ir-osm-aragon-west",
+        "path": "layouts/ir-osm-aragon-west.json"
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - Alternate",
+        "trackId": "oschersleben alt",
+        "layout": "ir-osm-oschersleben-alt",
+        "path": "layouts/ir-osm-oschersleben-alt.json"
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - B Course",
+        "trackId": "oschersleben bcourse",
+        "layout": "ir-osm-oschersleben-bcourse",
+        "path": "layouts/ir-osm-oschersleben-bcourse.json"
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - C Course",
+        "trackId": "oschersleben ccourse",
+        "layout": "ir-osm-oschersleben-ccourse",
+        "path": "layouts/ir-osm-oschersleben-ccourse.json"
+      },
+      {
+        "trackId": "oschersleben gp",
+        "trackName": "Motorsport Arena Oschersleben - Grand Prix",
+        "layout": "ir-oschersleben-gp",
+        "length": 3610
+      },
+      {
+        "trackId": "bathurst",
+        "trackName": "Mount Panorama Circuit",
+        "layout": "ir-bathurst",
+        "length": 6144
+      },
+      {
+        "trackId": "myrtlebeach",
+        "trackName": "Myrtle Beach Speedway",
+        "layout": "ir-myrtlebeach",
+        "length": 826
+      },
+      {
+        "trackId": "nashville mini",
+        "trackName": "Nashville Fairgrounds Speedway - Mini",
+        "layout": "ir-nashville-mini",
+        "length": 396
+      },
+      {
+        "trackId": "nashville oval",
+        "trackName": "Nashville Fairgrounds Speedway - Oval",
+        "layout": "ir-nashville-oval",
+        "length": 910
+      },
+      {
+        "trackId": "nashvilless",
+        "trackName": "Nashville Superspeedway",
+        "layout": "ir-nashvilless",
+        "length": 2093
+      },
+      {
+        "trackId": "newhampshire legends",
+        "trackName": "New Hampshire Motor Speedway - Legends",
+        "layout": "ir-newhampshire-legends",
+        "length": 389
+      },
+      {
+        "trackId": "newhampshire oval",
+        "trackName": "New Hampshire Motor Speedway - Oval",
+        "layout": "ir-newhampshire-oval",
+        "length": 1648
+      },
+      {
+        "trackName": "New Hampshire Motor Speedway - Road Course",
+        "trackId": "newhampshire chicane",
+        "layout": "ir-osm-newhampshire-chicane",
+        "path": "layouts/ir-osm-newhampshire-chicane.json"
+      },
+      {
+        "trackName": "New Hampshire Motor Speedway - Road Course with North Oval",
+        "trackId": "newhampshire northoval",
+        "layout": "ir-osm-newhampshire-northoval",
+        "path": "layouts/ir-osm-newhampshire-northoval.json"
+      },
+      {
+        "trackName": "New Hampshire Motor Speedway - Road Course with South Oval",
+        "trackId": "newhampshire southoval",
+        "layout": "ir-osm-newhampshire-southoval",
+        "path": "layouts/ir-osm-newhampshire-southoval.json"
+      },
+      {
+        "trackName": "New Jersey Motorsports Park - Thunderbolt",
+        "trackId": "newjersey full",
+        "layout": "ir-osm-newjersey-full",
+        "path": "layouts/ir-osm-newjersey-full.json"
+      },
+      {
+        "trackName": "New Jersey Motorsports Park - Thunderbolt w/both chicanes",
+        "trackId": "newjersey chicane",
+        "layout": "ir-osm-newjersey-chicane",
+        "path": "layouts/ir-osm-newjersey-chicane.json"
+      },
+      {
+        "trackName": "New Jersey Motorsports Park - Thunderbolt w/first chicane",
+        "trackId": "newjersey firstchicane",
+        "layout": "ir-osm-newjersey-firstchicane",
+        "path": "layouts/ir-osm-newjersey-firstchicane.json"
+      },
+      {
+        "trackName": "New Jersey Motorsports Park - Thunderbolt w/second chicane",
+        "trackId": "newjersey secondchicane",
+        "layout": "ir-osm-newjersey-secondchicane",
+        "path": "layouts/ir-osm-newjersey-secondchicane.json"
+      },
+      {
+        "trackId": "newsmyrna",
+        "trackName": "New Smyrna Speedway",
+        "layout": "ir-newsmyrna",
+        "length": 781
+      },
+      {
+        "trackId": "northwilkesboro 2025",
+        "trackName": "North Wilkesboro Speedway - Oval",
+        "layout": "ir-northwilkesboro-2025",
+        "length": 823
+      },
+      {
+        "trackId": "northwilkesboro",
+        "trackName": "North Wilkesboro Speedway - Oval - 1987",
+        "layout": "ir-northwilkesboro",
+        "length": 829
+      },
+      {
+        "trackId": "nurburgring combined",
+        "trackName": "Nürburgring Combined - Gesamtstrecke 24h",
+        "layout": "ir-nurburgring-combined",
+        "length": 25176
+      },
+      {
+        "trackId": "nurburgring combinedlong",
+        "trackName": "Nürburgring Combined - Gesamtstrecke Long",
+        "layout": "ir-nurburgring-combinedlong",
+        "length": 25655
+      },
+      {
+        "trackId": "nurburgring combinedshorta",
+        "trackName": "Nürburgring Combined - Gesamtstrecke Short w/out Arena",
+        "layout": "ir-nurburgring-combinedshorta",
+        "length": 23651
+      },
+      {
+        "trackId": "nurburgring combinedshortb",
+        "trackName": "Nürburgring Combined - Gesamtstrecke VLN",
+        "layout": "ir-nurburgring-combinedshortb",
+        "length": 24154
+      },
+      {
+        "trackName": "Nürburgring Grand-Prix-Strecke - BES/WEC",
+        "trackId": "nurburgring gpnochicane",
+        "layout": "ir-osm-nurburgring-gpnochicane",
+        "path": "layouts/ir-osm-nurburgring-gpnochicane.json"
+      },
+      {
+        "trackId": "nurburgring gp",
+        "trackName": "Nürburgring Grand-Prix-Strecke - Grand Prix",
+        "layout": "ir-nurburgring-gp",
+        "length": 5068
+      },
+      {
+        "trackId": "nurburgring gpshort",
+        "trackName": "Nürburgring Grand-Prix-Strecke - Grand Prix w/out Arena",
+        "layout": "ir-nurburgring-gpshort",
+        "length": 4567
+      },
+      {
+        "trackName": "Nürburgring Grand-Prix-Strecke - Kurzanbindung w/out Arena",
+        "trackId": "nurburgring sprintshort",
+        "layout": "ir-osm-nurburgring-sprintshort",
+        "path": "layouts/ir-osm-nurburgring-sprintshort.json"
+      },
+      {
+        "trackName": "Nürburgring Grand-Prix-Strecke - Müllenbachschleife",
+        "trackId": "nurburgring mullenbachschleife",
+        "layout": "ir-osm-nurburgring-mullenbachschleife",
+        "path": "layouts/ir-osm-nurburgring-mullenbachschleife.json"
+      },
+      {
+        "trackName": "Nürburgring Grand-Prix-Strecke - Sprintstrecke",
+        "trackId": "nurburgring sprintchicane",
+        "layout": "ir-osm-nurburgring-sprintchicane",
+        "path": "layouts/ir-osm-nurburgring-sprintchicane.json"
+      },
+      {
+        "trackId": "nurburgring nordschleife",
+        "trackName": "Nürburgring Nordschleife - Industriefahrten",
+        "layout": "ir-nurburgring-nordschleife",
+        "length": 20638
+      },
+      {
+        "trackId": "nurburgring nordschleifetourist",
+        "trackName": "Nürburgring Nordschleife - Touristenfahrten",
+        "layout": "ir-nurburgring-nordschleifetourist",
+        "length": 18910
+      },
+      {
+        "trackId": "okayama full",
+        "trackName": "Okayama International Circuit - Full Course",
+        "layout": "ir-okayama-full",
+        "length": 3655
+      },
+      {
+        "trackId": "okayama short",
+        "trackName": "Okayama International Circuit - Short",
+        "layout": "ir-okayama-short",
+        "length": 1929
+      },
+      {
+        "trackId": "oran gp",
+        "trackName": "Oran Park Raceway - Grand Prix",
+        "layout": "ir-oran-gp",
+        "length": 2601
+      },
+      {
+        "trackId": "oran moto",
+        "trackName": "Oran Park Raceway - Moto",
+        "layout": "ir-oran-moto",
+        "length": 2610
+      },
+      {
+        "trackId": "oran northa",
+        "trackName": "Oran Park Raceway - North A",
+        "layout": "ir-oran-northa",
+        "length": 1145
+      },
+      {
+        "trackId": "oran northb",
+        "trackName": "Oran Park Raceway - North B",
+        "layout": "ir-oran-northb",
+        "length": 777
+      },
+      {
+        "trackId": "oran south",
+        "trackName": "Oran Park Raceway - South",
+        "layout": "ir-oran-south",
+        "length": 1639
+      },
+      {
+        "trackName": "Oswego Speedway - Dirt",
+        "trackId": "oswego dirt",
+        "layout": "ir-oval-oswego-dirt",
+        "path": "layouts/ir-oval-oswego-dirt.json"
+      },
+      {
+        "trackName": "Oswego Speedway - Mini Oval",
+        "trackId": "oswego mini",
+        "layout": "ir-oval-oswego-mini",
+        "path": "layouts/ir-oval-oswego-mini.json"
+      },
+      {
+        "trackName": "Oswego Speedway - Oval",
+        "trackId": "oswego oval",
+        "layout": "ir-oval-oswego-oval",
+        "path": "layouts/ir-oval-oswego-oval.json"
+      },
+      {
+        "trackId": "oulton fosters",
+        "trackName": "Oulton Park Circuit - Fosters",
+        "layout": "ir-oulton-fosters",
+        "length": 2645
+      },
+      {
+        "trackName": "Oulton Park Circuit - Fosters w/Hislop",
+        "trackId": "oulton fosterswithhislop",
+        "layout": "ir-osm-oulton-fosterswithhislop",
+        "path": "layouts/ir-osm-oulton-fosterswithhislop.json"
+      },
+      {
+        "trackId": "oulton international",
+        "trackName": "Oulton Park Circuit - International",
+        "layout": "ir-oulton-international",
+        "length": 4286
+      },
+      {
+        "trackName": "Oulton Park Circuit - Intl w/no Chicanes",
+        "trackId": "oulton intnochicane",
+        "layout": "ir-osm-oulton-intnochicane",
+        "path": "layouts/ir-osm-oulton-intnochicane.json"
+      },
+      {
+        "trackId": "oulton inthislop",
+        "trackName": "Oulton Park Circuit - Intl w/out Brittens",
+        "layout": "ir-oulton-inthislop",
+        "length": 4278
+      },
+      {
+        "trackName": "Oulton Park Circuit - Intl w/out Hislop",
+        "trackId": "oulton intbrittens",
+        "layout": "ir-osm-oulton-intbrittens",
+        "path": "layouts/ir-osm-oulton-intbrittens.json"
+      },
+      {
+        "trackName": "Oulton Park Circuit - Island",
+        "trackId": "oulton island",
+        "layout": "ir-osm-oulton-island",
+        "path": "layouts/ir-osm-oulton-island.json"
+      },
+      {
+        "trackId": "oulton islandhistoric",
+        "trackName": "Oulton Park Circuit - Island Historic",
+        "layout": "ir-oulton-islandhistoric",
+        "length": 3531
+      },
+      {
+        "trackId": "oxford oval",
+        "trackName": "Oxford Plains Speedway",
+        "layout": "ir-oxford-oval",
+        "length": 563
+      },
+      {
+        "trackId": "phillipisland",
+        "trackName": "Phillip Island Circuit",
+        "layout": "ir-phillipisland",
+        "length": 4407
+      },
+      {
+        "trackId": "phoenix 2021 oval",
+        "trackName": "Phoenix Raceway - Oval",
+        "layout": "ir-phoenix-2021-oval",
+        "length": 1628
+      },
+      {
+        "trackId": "phoenix 2021 ovalopen",
+        "trackName": "Phoenix Raceway - Oval w/open dogleg",
+        "layout": "ir-phoenix-2021-ovalopen",
+        "length": 1628
+      },
+      {
+        "trackId": "pocono 2016",
+        "trackName": "Pocono Raceway",
+        "layout": "ir-pocono-2016",
+        "length": 4032
+      },
+      {
+        "trackId": "portroyal",
+        "trackName": "Port Royal Speedway",
+        "layout": "ir-portroyal",
+        "length": 804
+      },
+      {
+        "trackId": "portland full",
+        "trackName": "Portland International Raceway - Full Circuit",
+        "layout": "ir-portland-full",
+        "length": 3128
+      },
+      {
+        "trackId": "portland nochicane",
+        "trackName": "Portland International Raceway - No Chicane",
+        "layout": "ir-portland-nochicane",
+        "length": 3094
+      },
+      {
+        "trackId": "coronado",
+        "trackName": "Qualcomm Circuit (Naval Base Coronado)",
+        "layout": "ir-coronado",
+        "length": 5410
+      },
+      {
+        "trackId": "spielberg gp",
+        "trackName": "Red Bull Ring - Grand Prix",
+        "layout": "ir-spielberg-gp",
+        "length": 4283
+      },
+      {
+        "trackId": "spielberg national",
+        "trackName": "Red Bull Ring - National",
+        "layout": "ir-spielberg-national",
+        "length": 2312
+      },
+      {
+        "trackId": "spielberg north",
+        "trackName": "Red Bull Ring - North",
+        "layout": "ir-spielberg-north",
+        "length": 1830
+      },
+      {
+        "trackId": "richmond 2025",
+        "trackName": "Richmond Raceway",
+        "layout": "ir-richmond-2025",
+        "length": 1154
+      },
+      {
+        "trackId": "richmond",
+        "trackName": "Richmond Raceway - Richmond - 2007",
+        "layout": "ir-richmond",
+        "length": 1160
+      },
+      {
+        "trackId": "roadamerica 2026 bend",
+        "trackName": "Road America - Bend",
+        "layout": "ir-roadamerica-2026-bend",
+        "length": 6463
+      },
+      {
+        "trackId": "roadamerica bend",
+        "trackName": "Road America - Bend",
+        "layout": "ir-roadamerica-bend",
+        "length": 6477
+      },
+      {
+        "trackId": "roadamerica 2026 full",
+        "trackName": "Road America - Full Course",
+        "layout": "ir-roadamerica-2026-full",
+        "length": 6412
+      },
+      {
+        "trackId": "roadamerica full",
+        "trackName": "Road America - Full Course",
+        "layout": "ir-roadamerica-full",
+        "length": 6414
+      },
+      {
+        "trackName": "Road Atlanta - Club",
+        "trackId": "roadatlanta club",
+        "layout": "ir-osm-roadatlanta-club",
+        "path": "layouts/ir-osm-roadatlanta-club.json"
+      },
+      {
+        "trackId": "roadatlanta full",
+        "trackName": "Road Atlanta - Full Course",
+        "layout": "road-atlanta-full",
+        "length": 4057
+      },
+      {
+        "trackName": "Road Atlanta - Short",
+        "trackId": "roadatlanta short",
+        "layout": "ir-osm-roadatlanta-short",
+        "path": "layouts/ir-osm-roadatlanta-short.json"
+      },
+      {
+        "trackId": "rockingham 2025 oval",
+        "trackName": "Rockingham Speedway - Oval",
+        "layout": "ir-rockingham-oval",
+        "length": 1558
+      },
+      {
+        "trackId": "rockingham oval",
+        "trackName": "Rockingham Speedway - Oval - 2012",
+        "layout": "ir-rockingham-oval",
+        "length": 1563
+      },
+      {
+        "trackName": "Rockingham Speedway - Road Course",
+        "trackId": "rockingham road",
+        "layout": "ir-osm-rockingham-road",
+        "path": "layouts/ir-osm-rockingham-road.json"
+      },
+      {
+        "trackName": "Rockingham Speedway - Short Road Course",
+        "trackId": "rockingham shortroad",
+        "layout": "ir-osm-rockingham-shortroad",
+        "path": "layouts/ir-osm-rockingham-shortroad.json"
+      },
+      {
+        "trackName": "Rudskogen Motorsenter",
+        "trackId": "rudskogen",
+        "layout": "ir-osm-rudskogen",
+        "path": "layouts/ir-osm-rudskogen.json"
+      },
+      {
+        "trackId": "sachsenring",
+        "trackName": "Sachsenring",
+        "layout": "ir-sachsenring",
+        "length": 3593
+      },
+      {
+        "trackName": "Sandown International Motor Raceway",
+        "trackId": "sandown",
+        "layout": "ir-osm-sandown",
+        "path": "layouts/ir-osm-sandown.json"
+      },
+      {
+        "trackId": "sebring club",
+        "trackName": "Sebring International Raceway - Club",
+        "layout": "ir-sebring-club",
+        "length": 2652
+      },
+      {
+        "trackId": "sebring international",
+        "trackName": "Sebring International Raceway - International",
+        "layout": "sebring-international",
+        "length": 5794
+      },
+      {
+        "trackId": "sebring modified",
+        "trackName": "Sebring International Raceway - Modified",
+        "layout": "ir-sebring-modified",
+        "length": 3148
+      },
+      {
+        "trackName": "Shell V-Power Motorsport Park at The Bend - GT Circuit",
+        "trackId": "thebend gt",
+        "layout": "ir-osm-thebend-gt",
+        "path": "layouts/ir-osm-thebend-gt.json"
+      },
+      {
+        "trackId": "thebend international",
+        "trackName": "Shell V-Power Motorsport Park at The Bend - International Circuit",
+        "layout": "ir-thebend-international",
+        "length": 4884
+      },
+      {
+        "trackName": "Shell V-Power Motorsport Park at The Bend - West Circuit",
+        "trackId": "thebend west",
+        "layout": "ir-osm-thebend-west",
+        "path": "layouts/ir-osm-thebend-west.json"
+      },
+      {
+        "trackName": "Shell V-Power Motorsport Park at The Bend - West Plus Circuit",
+        "trackId": "thebend westplus",
+        "layout": "ir-osm-thebend-westplus",
+        "path": "layouts/ir-osm-thebend-westplus.json"
+      },
+      {
+        "trackId": "silverstone 2019 gp",
+        "trackName": "Silverstone Circuit - Grand Prix",
+        "layout": "silverstone-gp",
+        "length": 5796
+      },
+      {
+        "trackId": "silverstone 2019 international",
+        "trackName": "Silverstone Circuit - International",
+        "layout": "ir-silverstone-2019-international",
+        "length": 2936
+      },
+      {
+        "trackId": "silverstone 2019 national",
+        "trackName": "Silverstone Circuit - National",
+        "layout": "ir-silverstone-2019-national",
+        "length": 2600
+      },
+      {
+        "trackId": "slinger oval",
+        "trackName": "Slinger Speedway - Oval",
+        "layout": "ir-slinger-oval",
+        "length": 402
+      },
+      {
+        "trackId": "snetterton 100",
+        "trackName": "Snetterton Circuit - 100",
+        "layout": "ir-snetterton-100",
+        "length": 1536
+      },
+      {
+        "trackId": "snetterton 200",
+        "trackName": "Snetterton Circuit - 200",
+        "layout": "ir-snetterton-200",
+        "length": 3163
+      },
+      {
+        "trackId": "snetterton 300",
+        "trackName": "Snetterton Circuit - 300",
+        "layout": "ir-snetterton-300",
+        "length": 4735
+      },
+      {
+        "trackName": "Sonoma Raceway - Cup Long",
+        "trackId": "sonoma 2025 nascarlong",
+        "layout": "ir-osm-sonoma-2025-nascarlong",
+        "path": "layouts/ir-osm-sonoma-2025-nascarlong.json"
+      },
+      {
+        "trackName": "Sonoma Raceway - Cup Short",
+        "trackId": "sonoma 2025 nascarshort",
+        "layout": "ir-osm-sonoma-2025-nascarshort",
+        "path": "layouts/ir-osm-sonoma-2025-nascarshort.json"
+      },
+      {
+        "trackName": "Sonoma Raceway - Indycar 2005-2007",
+        "trackId": "sonoma 2025 irl05",
+        "layout": "ir-osm-sonoma-2025-irl05",
+        "path": "layouts/ir-osm-sonoma-2025-irl05.json"
+      },
+      {
+        "trackName": "Sonoma Raceway - Indycar 2008-2011",
+        "trackId": "sonoma 2025 irl08",
+        "layout": "ir-osm-sonoma-2025-irl08",
+        "path": "layouts/ir-osm-sonoma-2025-irl08.json"
+      },
+      {
+        "trackName": "Sonoma Raceway - Indycar 2012-2018",
+        "trackId": "sonoma 2025 irl12",
+        "layout": "ir-osm-sonoma-2025-irl12",
+        "path": "layouts/ir-osm-sonoma-2025-irl12.json"
+      },
+      {
+        "trackName": "Sonoma Raceway - Short",
+        "trackId": "sonoma 2025 short",
+        "layout": "ir-osm-sonoma-2025-short",
+        "path": "layouts/ir-osm-sonoma-2025-short.json"
+      },
+      {
+        "trackName": "Sonoma Raceway - Sportscar",
+        "trackId": "sonoma 2025 sportscar",
+        "layout": "ir-osm-sonoma-2025-sportscar",
+        "path": "layouts/ir-osm-sonoma-2025-sportscar.json"
+      },
+      {
+        "trackName": "Sonoma Raceway - Sportscar Alt",
+        "trackId": "sonoma 2025 sportscaralt",
+        "layout": "ir-osm-sonoma-2025-sportscaralt",
+        "path": "layouts/ir-osm-sonoma-2025-sportscaralt.json"
+      },
+      {
+        "trackId": "southboston",
+        "trackName": "South Boston Speedway",
+        "layout": "ir-southboston",
+        "length": 593
+      },
+      {
+        "trackId": "southernnational",
+        "trackName": "Southern National Motorsports Park",
+        "layout": "ir-southernnational",
+        "length": 572
+      },
+      {
+        "trackId": "stafford oval",
+        "trackName": "Stafford Motor Speedway - Full Course",
+        "layout": "ir-stafford-oval",
+        "length": 804
+      },
+      {
+        "trackName": "Summit Point Raceway - Jefferson Circuit",
+        "trackId": "summit jefferson",
+        "layout": "ir-osm-summit-jefferson",
+        "path": "layouts/ir-osm-summit-jefferson.json"
+      },
+      {
+        "trackName": "Summit Point Raceway - Jefferson Reverse",
+        "trackId": "summit jefferson rev",
+        "layout": "ir-osm-summit-jefferson-rev",
+        "path": "layouts/ir-osm-summit-jefferson-rev.json"
+      },
+      {
+        "trackName": "Summit Point Raceway - School",
+        "trackId": "summit summit raceway school",
+        "layout": "ir-osm-summit-summit-raceway-school",
+        "path": "layouts/ir-osm-summit-summit-raceway-school.json"
+      },
+      {
+        "trackName": "Summit Point Raceway - Short",
+        "trackId": "summit summit short",
+        "layout": "ir-osm-summit-summit-short",
+        "path": "layouts/ir-osm-summit-summit-short.json"
+      },
+      {
+        "trackName": "Summit Point Raceway - Summit Point Raceway",
+        "trackId": "summit summit raceway",
+        "layout": "ir-osm-summit-summit-raceway",
+        "path": "layouts/ir-osm-summit-summit-raceway.json"
+      },
+      {
+        "trackId": "suzuka east",
+        "trackName": "Suzuka International Racing Course - East",
+        "layout": "ir-suzuka-east",
+        "length": 2218
+      },
+      {
+        "trackId": "suzuka grandprix",
+        "trackName": "Suzuka International Racing Course - Grand Prix",
+        "layout": "ir-suzuka-grandprix",
+        "length": 5754
+      },
+      {
+        "trackId": "suzuka moto",
+        "trackName": "Suzuka International Racing Course - Moto",
+        "layout": "ir-suzuka-moto",
+        "length": 5758
+      },
+      {
+        "trackId": "suzuka west",
+        "trackName": "Suzuka International Racing Course - West",
+        "layout": "ir-suzuka-west",
+        "length": 3443
+      },
+      {
+        "trackId": "suzuka westchicane",
+        "trackName": "Suzuka International Racing Course - West w/chicane",
+        "layout": "ir-suzuka-westchicane",
+        "length": 3443
+      },
+      {
+        "trackId": "talladega",
+        "trackName": "Talladega Superspeedway",
+        "layout": "ir-talladega",
+        "length": 4273
+      },
+      {
+        "trackId": "texas 2020 legendsoval",
+        "trackName": "Texas Motor Speedway - Legends Oval",
+        "layout": "ir-texas-2020-legendsoval",
+        "length": 382
+      },
+      {
+        "trackId": "texas 2020 oval",
+        "trackName": "Texas Motor Speedway - Oval",
+        "layout": "ir-texas-2020-oval",
+        "length": 2352
+      },
+      {
+        "trackId": "bullring",
+        "trackName": "The Bullring",
+        "layout": "ir-bullring",
+        "length": 547
+      },
+      {
+        "trackId": "charlottedirt",
+        "trackName": "The Dirt Track at Charlotte",
+        "layout": "ir-charlottedirt",
+        "length": 621
+      },
+      {
+        "trackId": "milwaukee",
+        "trackName": "The Milwaukee Mile - Old",
+        "layout": "ir-milwaukee",
+        "length": 1615
+      },
+      {
+        "trackId": "milwaukee 2026 oval",
+        "trackName": "The Milwaukee Mile - Oval",
+        "layout": "ir-milwaukee-2026-oval",
+        "length": 1614
+      },
+      {
+        "trackName": "The Milwaukee Mile - Road",
+        "trackId": "milwaukee 2026 road",
+        "layout": "ir-osm-milwaukee-2026-road",
+        "path": "layouts/ir-osm-milwaukee-2026-road.json"
+      },
+      {
+        "trackId": "thompson",
+        "trackName": "Thompson Speedway Motorsports Park - Oval",
+        "layout": "ir-thompson",
+        "length": 852
+      },
+      {
+        "trackId": "thruxton",
+        "trackName": "Thruxton Circuit",
+        "layout": "ir-thruxton",
+        "length": 3739
+      },
+      {
+        "trackName": "Tsukuba Circuit - 1000 Chicane",
+        "trackId": "tsukuba 1kchicane",
+        "layout": "ir-osm-tsukuba-1kchicane",
+        "path": "layouts/ir-osm-tsukuba-1kchicane.json"
+      },
+      {
+        "trackName": "Tsukuba Circuit - 1000 Full",
+        "trackId": "tsukuba 1kfull",
+        "layout": "ir-osm-tsukuba-1kfull",
+        "path": "layouts/ir-osm-tsukuba-1kfull.json"
+      },
+      {
+        "trackName": "Tsukuba Circuit - 1000 Full Reverse",
+        "trackId": "tsukuba 1kfullreverse",
+        "layout": "ir-osm-tsukuba-1kfullreverse",
+        "path": "layouts/ir-osm-tsukuba-1kfullreverse.json"
+      },
+      {
+        "trackName": "Tsukuba Circuit - 1000 Outer",
+        "trackId": "tsukuba 1kouter",
+        "layout": "ir-osm-tsukuba-1kouter",
+        "path": "layouts/ir-osm-tsukuba-1kouter.json"
+      },
+      {
+        "trackId": "tsukuba 2kfull",
+        "trackName": "Tsukuba Circuit - 2000 Full",
+        "layout": "ir-tsukuba-2kfull",
+        "length": 2084
+      },
+      {
+        "trackName": "Tsukuba Circuit - 2000 Moto",
+        "trackId": "tsukuba 2kchicane",
+        "layout": "ir-osm-tsukuba-2kchicane",
+        "path": "layouts/ir-osm-tsukuba-2kchicane.json"
+      },
+      {
+        "trackName": "Tsukuba Circuit - 2000 Short",
+        "trackId": "tsukuba 2kshort",
+        "layout": "ir-osm-tsukuba-2kshort",
+        "path": "layouts/ir-osm-tsukuba-2kshort.json"
+      },
+      {
+        "trackId": "lakeland",
+        "trackName": "USA International Speedway - Asphalt",
+        "layout": "ir-lakeland",
+        "length": 977
+      },
+      {
+        "trackId": "lakeland dirt",
+        "trackName": "USA International Speedway - Dirt",
+        "layout": "ir-lakeland-dirt",
+        "length": 973
+      },
+      {
+        "trackId": "virginia 2022 full",
+        "trackName": "Virginia International Raceway - Full Course",
+        "layout": "ir-virginia-2022-full",
+        "length": 5217
+      },
+      {
+        "trackId": "virginia 2022 grand",
+        "trackName": "Virginia International Raceway - Grand Course",
+        "layout": "ir-virginia-2022-grand",
+        "length": 6569
+      },
+      {
+        "trackId": "virginia 2022 north",
+        "trackName": "Virginia International Raceway - North Course",
+        "layout": "ir-virginia-2022-north",
+        "length": 3622
+      },
+      {
+        "trackId": "virginia 2022 patriot",
+        "trackName": "Virginia International Raceway - Patriot Course",
+        "layout": "ir-virginia-2022-patriot",
+        "length": 1536
+      },
+      {
+        "trackId": "virginia 2022 south",
+        "trackName": "Virginia International Raceway - South Course",
+        "layout": "ir-virginia-2022-south",
+        "length": 2591
+      },
+      {
+        "trackId": "volusia",
+        "trackName": "Volusia Speedway Park",
+        "layout": "ir-volusia",
+        "length": 680
+      },
+      {
+        "trackId": "watkinsglen 2021 fullcourse",
+        "trackName": "Watkins Glen International - Boot",
+        "layout": "watkins-glen-boot",
+        "length": 5407
+      },
+      {
+        "trackId": "watkinsglen 2021 classic",
+        "trackName": "Watkins Glen International - Classic",
+        "layout": "ir-watkinsglen-2021-classic",
+        "length": 3882
+      },
+      {
+        "trackId": "watkinsglen 2021 fullnoloop",
+        "trackName": "Watkins Glen International - Classic Boot",
+        "layout": "ir-watkinsglen-2021-fullnoloop",
+        "length": 5396
+      },
+      {
+        "trackId": "watkinsglen 2021 cupcircuit",
+        "trackName": "Watkins Glen International - Cup",
+        "layout": "ir-watkinsglen-2021-cupcircuit",
+        "length": 3893
+      },
+      {
+        "trackId": "lagunaseca 2026",
+        "trackName": "WeatherTech Raceway at Laguna Seca - 2026",
+        "layout": "laguna-seca",
+        "length": 3556
+      },
+      {
+        "trackId": "lagunaseca",
+        "trackName": "WeatherTech Raceway at Laguna Seca - Full Course",
+        "layout": "laguna-seca",
+        "length": 3565
+      },
+      {
+        "trackId": "weedsport",
+        "trackName": "Weedsport Speedway",
+        "layout": "ir-weedsport",
+        "length": 542
+      },
+      {
+        "trackId": "williamsgrove",
+        "trackName": "Williams Grove Speedway",
+        "layout": "ir-williamsgrove",
+        "length": 831
+      },
+      {
+        "trackName": "Willow Springs International Raceway - Big Willow",
+        "trackId": "willow international",
+        "layout": "ir-osm-willow-international",
+        "path": "layouts/ir-osm-willow-international.json"
+      },
+      {
+        "trackName": "Winchester Speedway - Oval",
+        "trackId": "winchester",
+        "layout": "ir-oval-winchester",
+        "path": "layouts/ir-oval-winchester.json"
+      },
+      {
+        "trackId": "winton club",
+        "trackName": "Winton Motor Raceway - Club Circuit",
+        "layout": "ir-winton-club",
+        "length": 1989
+      },
+      {
+        "trackId": "winton national",
+        "trackName": "Winton Motor Raceway - National Circuit",
+        "layout": "ir-winton-national",
+        "length": 2946
+      },
+      {
+        "trackId": "gateway 2025 oval",
+        "trackName": "World Wide Technology Raceway (Gateway) - Oval",
+        "layout": "ir-gateway-2025-oval",
+        "length": 2012
+      },
+      {
+        "trackId": "gateway oval",
+        "trackName": "World Wide Technology Raceway (Gateway) - Oval",
+        "layout": "ir-gateway-oval",
+        "length": 2010
+      }
+    ],
+    "rrre": [
+      {
+        "trackName": "Adria International Raceway - 2003 - Full Circuit",
+        "layout": "r3e-adria-international-raceway-2003-full-circuit",
+        "layoutId": 13352
+      },
+      {
+        "trackName": "Anderstorp Motorbana - Grand Prix",
+        "layout": "r3e-anderstorp-motorbana-grand-prix",
+        "layoutId": 5301
+      },
+      {
+        "trackName": "Anderstorp Motorbana - South",
+        "layout": "r3e-anderstorp-motorbana-south",
+        "layoutId": 6164
+      },
+      {
+        "trackName": "Autodrom Most - Grand Prix",
+        "layout": "r3e-autodrom-most-grand-prix",
+        "layoutId": 7112
+      },
+      {
+        "trackName": "Autodromo di Monza - Grand Prix",
+        "layout": "monza-gp",
+        "layoutId": 1671
+      },
+      {
+        "trackName": "Autodromo di Monza - Junior",
+        "layout": "r3e-autodromo-di-monza-junior",
+        "layoutId": 1672
+      },
+      {
+        "trackName": "Autodromo Internacional do Algarve - Grand Prix",
+        "layout": "algarve-gp",
+        "layoutId": 1778
+      },
+      {
+        "trackName": "Autodromo Vallelunga Piero Taruffi - Chicane",
+        "layout": "r3e-autodromo-vallelunga-piero-taruffi-chicane",
+        "layoutId": 13339
+      },
+      {
+        "trackName": "Autodromo Vallelunga Piero Taruffi - Classic",
+        "layout": "r3e-autodromo-vallelunga-piero-taruffi-classic",
+        "layoutId": 13340
+      },
+      {
+        "trackName": "Autodromo Vallelunga Piero Taruffi - International",
+        "layout": "r3e-autodromo-vallelunga-piero-taruffi-international",
+        "layoutId": 13187
+      },
+      {
+        "trackName": "Autodromo Vallelunga Piero Taruffi - Short",
+        "layout": "r3e-autodromo-vallelunga-piero-taruffi-short",
+        "layoutId": 13338
+      },
+      {
+        "trackName": "Automotodróm Slovakia Ring - Grand Prix",
+        "layout": "r3e-automotodrom-slovakia-ring-grand-prix",
+        "layoutId": 2064
+      },
+      {
+        "trackName": "Autódromo Fernanda Pires da Silva - Grand Prix",
+        "layout": "r3e-autodromo-fernanda-pires-da-silva-grand-prix",
+        "layoutId": 2024
+      },
+      {
+        "trackName": "Autódromo Internazionale Enzo e Dino Ferrari - Grand Prix",
+        "layout": "imola-gp",
+        "layoutId": 1850
+      },
+      {
+        "trackName": "Autódromo José Carlos Pace - Grand Prix",
+        "layout": "interlagos-gp",
+        "layoutId": 10463
+      },
+      {
+        "trackName": "Bilster Berg - Gesamtstrecke",
+        "layout": "r3e-bilster-berg-gesamtstrecke",
+        "layoutId": 7819
+      },
+      {
+        "trackName": "Bilster Berg - Gesamtstrecke Schikane",
+        "layout": "r3e-bilster-berg-gesamtstrecke-schikane",
+        "layoutId": 8069
+      },
+      {
+        "trackName": "Bilster Berg - Ostschleife",
+        "layout": "r3e-bilster-berg-ostschleife",
+        "layoutId": 8070
+      },
+      {
+        "trackName": "Bilster Berg - Ostschleife Schikane",
+        "layout": "r3e-bilster-berg-ostschleife-schikane",
+        "layoutId": 8071
+      },
+      {
+        "trackName": "Bilster Berg - Westschleife",
+        "layout": "r3e-bilster-berg-westschleife",
+        "layoutId": 8095
+      },
+      {
+        "trackName": "Brands Hatch Circuit - Grand Prix - Grand Prix",
+        "layout": "r3e-brands-hatch-circuit-grand-prix-grand-prix",
+        "layoutId": 9473
+      },
+      {
+        "trackName": "Brands Hatch Circuit - Indy - Indy",
+        "layout": "r3e-brands-hatch-circuit-indy-indy",
+        "layoutId": 2520
+      },
+      {
+        "trackName": "Chang International Circuit - Full Circuit",
+        "layout": "r3e-chang-international-circuit-full-circuit",
+        "layoutId": 4253
+      },
+      {
+        "trackName": "Circuit de Charade - Grand Prix",
+        "layout": "r3e-circuit-de-charade-grand-prix",
+        "layoutId": 10904
+      },
+      {
+        "trackName": "Circuit de Spa-Francorchamps - 1995 - Grand Prix",
+        "layout": "r3e-circuit-de-spa-francorchamps-1995-grand-prix",
+        "layoutId": 13428
+      },
+      {
+        "trackName": "Circuit de Spa-Francorchamps - 2015 - Classic",
+        "layout": "r3e-circuit-de-spa-francorchamps-2015-classic",
+        "layoutId": 4542
+      },
+      {
+        "trackName": "Circuit de Spa-Francorchamps - 2015 - Grand Prix",
+        "layout": "spa-gp",
+        "layoutId": 3870
+      },
+      {
+        "trackName": "Circuit de Spa-Francorchamps - Modern - Grand Prix",
+        "layout": "spa-gp",
+        "layoutId": 13256
+      },
+      {
+        "trackName": "Circuit Dijon-Prenois - Grand Prix",
+        "layout": "r3e-circuit-dijon-prenois-grand-prix",
+        "layoutId": 13948
+      },
+      {
+        "trackName": "Circuit Dijon-Prenois - Short",
+        "layout": "r3e-circuit-dijon-prenois-short",
+        "layoutId": 14256
+      },
+      {
+        "trackName": "Circuit Paul Armagnac - Grand Prix Circuit",
+        "layout": "r3e-circuit-paul-armagnac-grand-prix-circuit",
+        "layoutId": 9659
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Solution 1A",
+        "layout": "paul-ricard-1a",
+        "layoutId": 11909
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Solution 1A-V2",
+        "layout": "paul-ricard-elms",
+        "layoutId": 4246
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Solution 1C-V2",
+        "layout": "r3e-circuit-paul-ricard-solution-1c-v2",
+        "layoutId": 4247
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Solution 2A short",
+        "layout": "r3e-circuit-paul-ricard-solution-2a-short",
+        "layoutId": 4248
+      },
+      {
+        "trackName": "Circuit Paul Ricard - Solution 3C",
+        "layout": "r3e-circuit-paul-ricard-solution-3c",
+        "layoutId": 2867
+      },
+      {
+        "trackName": "Circuit Zandvoort - 2019 - Grand Prix",
+        "layout": "r3e-circuit-zandvoort-2019-grand-prix",
+        "layoutId": 1678
+      },
+      {
+        "trackName": "Circuit Zandvoort - Modern - Grand Prix",
+        "layout": "r3e-circuit-zandvoort-modern-grand-prix",
+        "layoutId": 10782
+      },
+      {
+        "trackName": "Circuit Zandvoort - Modern - Short",
+        "layout": "r3e-circuit-zandvoort-modern-short",
+        "layoutId": 11090
+      },
+      {
+        "trackName": "Circuit Zolder - Grand Prix",
+        "layout": "r3e-circuit-zolder-grand-prix",
+        "layoutId": 1684
+      },
+      {
+        "trackName": "CREDITAS Autodrom Brno - Grand Prix",
+        "layout": "r3e-creditas-autodrom-brno-grand-prix",
+        "layoutId": 5298
+      },
+      {
+        "trackName": "CREDITAS Autodrom Brno - Grand Prix (Short Pit Entry)",
+        "layout": "r3e-creditas-autodrom-brno-grand-prix-short-pit-entry",
+        "layoutId": 9796
+      },
+      {
+        "trackName": "Daytona International Speedway - Road Course",
+        "layout": "daytona-road",
+        "layoutId": 8367
+      },
+      {
+        "trackName": "Daytona International Speedway - Speedway (Not Supported)",
+        "layout": "r3e-daytona-international-speedway-speedway-not-supported",
+        "layoutId": 8648
+      },
+      {
+        "trackName": "DEKRA Lausitzring - DEKRA Lausitzring - DTM Grand Prix Course",
+        "layout": "r3e-dekra-lausitzring-dekra-lausitzring-dtm-grand-prix-course",
+        "layoutId": 9055
+      },
+      {
+        "trackName": "DEKRA Lausitzring - DEKRA Lausitzring - DTM Short Course",
+        "layout": "r3e-dekra-lausitzring-dekra-lausitzring-dtm-short-course",
+        "layoutId": 2468
+      },
+      {
+        "trackName": "DEKRA Lausitzring - DEKRA Lausitzring - GP Course Oval T1",
+        "layout": "r3e-dekra-lausitzring-dekra-lausitzring-gp-course-oval-t1",
+        "layoutId": 10328
+      },
+      {
+        "trackName": "DEKRA Lausitzring - DEKRA Lausitzring - Grand Prix Course",
+        "layout": "r3e-dekra-lausitzring-dekra-lausitzring-grand-prix-course",
+        "layoutId": 6166
+      },
+      {
+        "trackName": "DEKRA Lausitzring - DEKRA Lausitzring - Short Course",
+        "layout": "r3e-dekra-lausitzring-dekra-lausitzring-short-course",
+        "layoutId": 3291
+      },
+      {
+        "trackName": "Donington Park - Grand Prix",
+        "layout": "r3e-donington-park-grand-prix",
+        "layoutId": 10394
+      },
+      {
+        "trackName": "Donington Park - National",
+        "layout": "r3e-donington-park-national",
+        "layoutId": 10725
+      },
+      {
+        "trackName": "Dubai Autodrome - Club Circuit",
+        "layout": "r3e-dubai-autodrome-club-circuit",
+        "layoutId": 7976
+      },
+      {
+        "trackName": "Dubai Autodrome - Grand Prix Circuit",
+        "layout": "r3e-dubai-autodrome-grand-prix-circuit",
+        "layoutId": 6587
+      },
+      {
+        "trackName": "Dubai Autodrome - International Circuit",
+        "layout": "r3e-dubai-autodrome-international-circuit",
+        "layoutId": 7978
+      },
+      {
+        "trackName": "Dubai Autodrome - National Circuit",
+        "layout": "r3e-dubai-autodrome-national-circuit",
+        "layoutId": 7977
+      },
+      {
+        "trackName": "Falkenbergs Motorbana - Grand Prix",
+        "layout": "r3e-falkenbergs-motorbana-grand-prix",
+        "layoutId": 6140
+      },
+      {
+        "trackName": "Gelleråsen Arena - Grand Prix Circuit",
+        "layout": "r3e-gellerasen-arena-grand-prix-circuit",
+        "layoutId": 5925
+      },
+      {
+        "trackName": "Gelleråsen Arena - Short Circuit",
+        "layout": "r3e-gellerasen-arena-short-circuit",
+        "layoutId": 6138
+      },
+      {
+        "trackName": "Guia Circuit - Grand Prix",
+        "layout": "r3e-guia-circuit-grand-prix",
+        "layoutId": 2123
+      },
+      {
+        "trackName": "Hockenheimring - 2001 - Grand Prix",
+        "layout": "r3e-hockenheimring-2001-grand-prix",
+        "layoutId": 12112
+      },
+      {
+        "trackName": "Hockenheimring - Modern - Grand Prix",
+        "layout": "r3e-hockenheimring-modern-grand-prix",
+        "layoutId": 1693
+      },
+      {
+        "trackName": "Hockenheimring - Modern - National",
+        "layout": "r3e-hockenheimring-modern-national",
+        "layoutId": 1763
+      },
+      {
+        "trackName": "Hockenheimring - Modern - Short",
+        "layout": "r3e-hockenheimring-modern-short",
+        "layoutId": 1764
+      },
+      {
+        "trackName": "Hungaroring - Grand Prix",
+        "layout": "r3e-hungaroring-grand-prix",
+        "layoutId": 1866
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway - 2012 - Grand Prix",
+        "layout": "r3e-indianapolis-motor-speedway-2012-grand-prix",
+        "layoutId": 1852
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway - Modern - Historic",
+        "layout": "r3e-indianapolis-motor-speedway-modern-historic",
+        "layoutId": 9957
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway - Modern - Oval",
+        "layout": "r3e-indianapolis-motor-speedway-modern-oval",
+        "layoutId": 9958
+      },
+      {
+        "trackName": "Indianapolis Motor Speedway - Modern - Road Course",
+        "layout": "indianapolis-road",
+        "layoutId": 9943
+      },
+      {
+        "trackName": "Knutstorp Ring - GP",
+        "layout": "r3e-knutstorp-ring-gp",
+        "layoutId": 6137
+      },
+      {
+        "trackName": "Mantorp Park - Long Circuit",
+        "layout": "r3e-mantorp-park-long-circuit",
+        "layoutId": 6010
+      },
+      {
+        "trackName": "Mantorp Park - Short Circuit",
+        "layout": "r3e-mantorp-park-short-circuit",
+        "layoutId": 6167
+      },
+      {
+        "trackName": "Mid-Ohio Sports Car Course - Chicane",
+        "layout": "r3e-mid-ohio-sports-car-course-chicane",
+        "layoutId": 1676
+      },
+      {
+        "trackName": "Mid-Ohio Sports Car Course - Full",
+        "layout": "r3e-mid-ohio-sports-car-course-full",
+        "layoutId": 1674
+      },
+      {
+        "trackName": "Mid-Ohio Sports Car Course - Short",
+        "layout": "r3e-mid-ohio-sports-car-course-short",
+        "layoutId": 1675
+      },
+      {
+        "trackName": "Moscow Raceway - FIM",
+        "layout": "r3e-moscow-raceway-fim",
+        "layoutId": 3683
+      },
+      {
+        "trackName": "Moscow Raceway - Full",
+        "layout": "r3e-moscow-raceway-full",
+        "layoutId": 3383
+      },
+      {
+        "trackName": "Moscow Raceway - Sprint",
+        "layout": "r3e-moscow-raceway-sprint",
+        "layoutId": 2473
+      },
+      {
+        "trackName": "Motorland Aragón - Fast Circuit",
+        "layout": "r3e-motorland-aragon-fast-circuit",
+        "layoutId": 9043
+      },
+      {
+        "trackName": "Motorland Aragón - Grand Prix",
+        "layout": "r3e-motorland-aragon-grand-prix",
+        "layoutId": 8704
+      },
+      {
+        "trackName": "Motorland Aragón - Motorcycle Grand Prix",
+        "layout": "r3e-motorland-aragon-motorcycle-grand-prix",
+        "layoutId": 9040
+      },
+      {
+        "trackName": "Motorland Aragón - WTCR",
+        "layout": "r3e-motorland-aragon-wtcr",
+        "layoutId": 9483
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - Legacy - A Course",
+        "layout": "r3e-motorsport-arena-oschersleben-legacy-a-course",
+        "layoutId": 2384
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - Legacy - B Course",
+        "layout": "r3e-motorsport-arena-oschersleben-legacy-b-course",
+        "layoutId": 7753
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - Legacy - Motorcycle A Course",
+        "layout": "r3e-motorsport-arena-oschersleben-legacy-motorcycle-a-course",
+        "layoutId": 7754
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - Motorsport Arena Oschersleben - Grand Prix",
+        "layout": "r3e-motorsport-arena-oschersleben-motorsport-arena-oschersleben-grand-prix",
+        "layoutId": 12506
+      },
+      {
+        "trackName": "Motorsport Arena Oschersleben - Motorsport Arena Oschersleben - Short",
+        "layout": "r3e-motorsport-arena-oschersleben-motorsport-arena-oschersleben-short",
+        "layoutId": 12572
+      },
+      {
+        "trackName": "Mount Panorama Circuit - Mount Panorama",
+        "layout": "r3e-mount-panorama-circuit-mount-panorama",
+        "layoutId": 1846
+      },
+      {
+        "trackName": "Ningbo International Circuit - Full circuit",
+        "layout": "r3e-ningbo-international-circuit-full-circuit",
+        "layoutId": 7273
+      },
+      {
+        "trackName": "Ningbo International Circuit - Full circuit no chicane",
+        "layout": "r3e-ningbo-international-circuit-full-circuit-no-chicane",
+        "layoutId": 8309
+      },
+      {
+        "trackName": "Ningbo International Circuit - Intermediate circuit",
+        "layout": "r3e-ningbo-international-circuit-intermediate-circuit",
+        "layoutId": 8310
+      },
+      {
+        "trackName": "Ningbo International Circuit - Intermediate circuit no chicane",
+        "layout": "r3e-ningbo-international-circuit-intermediate-circuit-no-chicane",
+        "layoutId": 8311
+      },
+      {
+        "trackName": "Norisring - Grand Prix",
+        "layout": "r3e-norisring-grand-prix",
+        "layoutId": 2518
+      },
+      {
+        "trackName": "Nürburgring - Grand Prix - Grand Prix",
+        "layout": "r3e-nurburgring-grand-prix-grand-prix",
+        "layoutId": 1691
+      },
+      {
+        "trackName": "Nürburgring - Grand Prix - Grand Prix Fast Chicane",
+        "layout": "r3e-nurburgring-grand-prix-grand-prix-fast-chicane",
+        "layoutId": 2010
+      },
+      {
+        "trackName": "Nürburgring - Grand Prix - Sprint Fast Chicane",
+        "layout": "r3e-nurburgring-grand-prix-sprint-fast-chicane",
+        "layoutId": 2011
+      },
+      {
+        "trackName": "Nürburgring - Nordschleife - 24 Hours",
+        "layout": "r3e-nurburgring-nordschleife-24-hours",
+        "layoutId": 5095
+      },
+      {
+        "trackName": "Nürburgring - Nordschleife - NLS",
+        "layout": "r3e-nurburgring-nordschleife-nls",
+        "layoutId": 4975
+      },
+      {
+        "trackName": "Nürburgring - Nordschleife - Nordschleife",
+        "layout": "r3e-nurburgring-nordschleife-nordschleife",
+        "layoutId": 2813
+      },
+      {
+        "trackName": "Nürburgring - Nordschleife - Tourist",
+        "layout": "r3e-nurburgring-nordschleife-tourist",
+        "layoutId": 5093
+      },
+      {
+        "trackName": "Red Bull Ring Spielberg - Grand Prix Circuit",
+        "layout": "r3e-red-bull-ring-spielberg-grand-prix-circuit",
+        "layoutId": 2556
+      },
+      {
+        "trackName": "Red Bull Ring Spielberg - Moto",
+        "layout": "r3e-red-bull-ring-spielberg-moto",
+        "layoutId": 11296
+      },
+      {
+        "trackName": "Red Bull Ring Spielberg - Südschleife National Circuit",
+        "layout": "r3e-red-bull-ring-spielberg-sudschleife-national-circuit",
+        "layoutId": 5794
+      },
+      {
+        "trackName": "Road America - Grand Prix",
+        "layout": "r3e-road-america-grand-prix",
+        "layoutId": 5276
+      },
+      {
+        "trackName": "Sachsenring - Grand Prix",
+        "layout": "r3e-sachsenring-grand-prix",
+        "layoutId": 3538
+      },
+      {
+        "trackName": "Salzburgring - Grand Prix",
+        "layout": "r3e-salzburgring-grand-prix",
+        "layoutId": 2026
+      },
+      {
+        "trackName": "Sepang International Circuit - Grand Prix",
+        "layout": "r3e-sepang-international-circuit-grand-prix",
+        "layoutId": 6341
+      },
+      {
+        "trackName": "Sepang International Circuit - North",
+        "layout": "r3e-sepang-international-circuit-north",
+        "layoutId": 6578
+      },
+      {
+        "trackName": "Sepang International Circuit - South",
+        "layout": "r3e-sepang-international-circuit-south",
+        "layoutId": 6579
+      },
+      {
+        "trackName": "Shanghai International Circuit - Grand Prix",
+        "layout": "r3e-shanghai-international-circuit-grand-prix",
+        "layoutId": 2027
+      },
+      {
+        "trackName": "Shanghai International Circuit - Intermediate (WTCC)",
+        "layout": "r3e-shanghai-international-circuit-intermediate-wtcc",
+        "layoutId": 4041
+      },
+      {
+        "trackName": "Shanghai International Circuit - West Long",
+        "layout": "r3e-shanghai-international-circuit-west-long",
+        "layoutId": 4042
+      },
+      {
+        "trackName": "Silverstone Circuit - 2001 - Grand Prix",
+        "layout": "r3e-silverstone-circuit-2001-grand-prix",
+        "layoutId": 12268
+      },
+      {
+        "trackName": "Silverstone Circuit - 2001 - National",
+        "layout": "r3e-silverstone-circuit-2001-national",
+        "layoutId": 12389
+      },
+      {
+        "trackName": "Silverstone Circuit - Modern - Grand Prix",
+        "layout": "silverstone-gp",
+        "layoutId": 4039
+      },
+      {
+        "trackName": "Silverstone Circuit - Modern - Historic Grand Prix",
+        "layout": "r3e-silverstone-circuit-modern-historic-grand-prix",
+        "layoutId": 5862
+      },
+      {
+        "trackName": "Silverstone Circuit - Modern - International",
+        "layout": "silverstone-international",
+        "layoutId": 5816
+      },
+      {
+        "trackName": "Silverstone Circuit - Modern - National",
+        "layout": "silverstone-national",
+        "layoutId": 5817
+      },
+      {
+        "trackName": "Silverstone Circuit - Stowe Circuit - Long",
+        "layout": "r3e-silverstone-circuit-stowe-circuit-long",
+        "layoutId": 6055
+      },
+      {
+        "trackName": "Sonoma Raceway - IRL",
+        "layout": "r3e-sonoma-raceway-irl",
+        "layoutId": 3913
+      },
+      {
+        "trackName": "Sonoma Raceway - Long",
+        "layout": "r3e-sonoma-raceway-long",
+        "layoutId": 3912
+      },
+      {
+        "trackName": "Sonoma Raceway - Sprint",
+        "layout": "r3e-sonoma-raceway-sprint",
+        "layoutId": 2016
+      },
+      {
+        "trackName": "Sonoma Raceway - WTCC",
+        "layout": "r3e-sonoma-raceway-wtcc",
+        "layoutId": 1854
+      },
+      {
+        "trackName": "Suzuka International Racing Course - East Course",
+        "layout": "r3e-suzuka-international-racing-course-east-course",
+        "layoutId": 2012
+      },
+      {
+        "trackName": "Suzuka International Racing Course - Grand Prix",
+        "layout": "r3e-suzuka-international-racing-course-grand-prix",
+        "layoutId": 1841
+      },
+      {
+        "trackName": "Suzuka International Racing Course - West Course",
+        "layout": "r3e-suzuka-international-racing-course-west-course",
+        "layoutId": 2013
+      },
+      {
+        "trackName": "TT Circuit Assen - Grand Prix",
+        "layout": "r3e-tt-circuit-assen-grand-prix",
+        "layoutId": 9985
+      },
+      {
+        "trackName": "Twin Ring Motegi - East Course",
+        "layout": "r3e-twin-ring-motegi-east-course",
+        "layoutId": 7027
+      },
+      {
+        "trackName": "Twin Ring Motegi - Road Course",
+        "layout": "r3e-twin-ring-motegi-road-course",
+        "layoutId": 6658
+      },
+      {
+        "trackName": "Twin Ring Motegi - West Course",
+        "layout": "r3e-twin-ring-motegi-west-course",
+        "layoutId": 7026
+      },
+      {
+        "trackName": "Vålerbanen - Full Circuit",
+        "layout": "r3e-valerbanen-full-circuit",
+        "layoutId": 9465
+      },
+      {
+        "trackName": "Watkins Glen International - Grand Prix",
+        "layout": "r3e-watkins-glen-international-grand-prix",
+        "layoutId": 9344
+      },
+      {
+        "trackName": "Watkins Glen International - Grand Prix with Inner Loop",
+        "layout": "watkins-glen-boot",
+        "layoutId": 9324
+      },
+      {
+        "trackName": "Watkins Glen International - Short Circuit",
+        "layout": "r3e-watkins-glen-international-short-circuit",
+        "layoutId": 9343
+      },
+      {
+        "trackName": "Watkins Glen International - Short with Inner loop",
+        "layout": "r3e-watkins-glen-international-short-with-inner-loop",
+        "layoutId": 9177
+      },
+      {
+        "trackName": "WeatherTech Raceway Laguna Seca - Modern - Grand Prix",
+        "layout": "laguna-seca",
+        "layoutId": 1856
+      },
+      {
+        "trackName": "Zhejiang International Circuit - Grand Prix",
+        "layout": "r3e-zhejiang-international-circuit-grand-prix",
+        "layoutId": 8075
+      },
+      {
+        "trackName": "Zhuhai International Circuit - Grand Prix",
+        "layout": "r3e-zhuhai-international-circuit-grand-prix",
+        "layoutId": 3464
+      }
+    ]
+  }
+}

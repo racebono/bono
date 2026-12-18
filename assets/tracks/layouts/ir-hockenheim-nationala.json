@@ -1,0 +1,104 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - National A",
+  "country": "Germany",
+  "length": 3654,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Nord Kurve",
+      "start": 0.053526,
+      "end": 0.096326,
+      "marker": 0.074926
+    },
+    {
+      "number": 2,
+      "start": 0.214006,
+      "end": 0.237967,
+      "marker": 0.225987
+    },
+    {
+      "number": 3,
+      "start": 0.239696,
+      "end": 0.25233,
+      "marker": 0.246013
+    },
+    {
+      "number": 4,
+      "start": 0.25276,
+      "end": 0.276683,
+      "marker": 0.264722
+    },
+    {
+      "number": 5,
+      "name": "Parabolica",
+      "start": 0.331691,
+      "end": 0.391899,
+      "marker": 0.361795
+    },
+    {
+      "number": 6,
+      "start": 0.438424,
+      "end": 0.478927,
+      "marker": 0.458675
+    },
+    {
+      "number": 7,
+      "name": "Mercedes",
+      "start": 0.512589,
+      "end": 0.531746,
+      "marker": 0.522167
+    },
+    {
+      "number": 8,
+      "start": 0.53202,
+      "end": 0.548166,
+      "marker": 0.540093
+    },
+    {
+      "number": 9,
+      "start": 0.55364,
+      "end": 0.597154,
+      "marker": 0.575397
+    },
+    {
+      "number": 10,
+      "name": "Mobil 1",
+      "start": 0.676793,
+      "end": 0.731801,
+      "marker": 0.704297
+    },
+    {
+      "number": 11,
+      "name": "Sachs",
+      "start": 0.772852,
+      "end": 0.808429,
+      "marker": 0.79064
+    },
+    {
+      "number": 12,
+      "start": 0.822113,
+      "end": 0.840175,
+      "marker": 0.831144
+    },
+    {
+      "number": 13,
+      "start": 0.84127,
+      "end": 0.860427,
+      "marker": 0.850848
+    },
+    {
+      "number": 14,
+      "start": 0.868637,
+      "end": 0.896004,
+      "marker": 0.882321
+    },
+    {
+      "number": 15,
+      "name": "Südkurve",
+      "start": 0.899015,
+      "end": 0.956486,
+      "marker": 0.92775
+    }
+  ]
+}

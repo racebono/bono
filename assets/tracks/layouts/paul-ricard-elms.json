@@ -1,0 +1,160 @@
+{
+  "name": "Circuit Paul Ricard (ELMS / 1A-V2)",
+  "country": "FR",
+  "length": 5842,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Verrerie",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.1031,
+      "marker": 0.1113,
+      "end": 0.1194
+    },
+    {
+      "number": 2,
+      "name": "Verrerie",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.1209,
+      "marker": 0.1291,
+      "end": 0.1372
+    },
+    {
+      "number": 3,
+      "name": "Sainte-Baume",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.2178,
+      "marker": 0.2277,
+      "end": 0.2376
+    },
+    {
+      "number": 4,
+      "name": "Sainte-Baume",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.2297,
+      "marker": 0.2396,
+      "end": 0.2495
+    },
+    {
+      "number": 5,
+      "name": "Camp",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.2522,
+      "marker": 0.2602,
+      "end": 0.2682
+    },
+    {
+      "number": 6,
+      "name": "Sainte-Baume Exit",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.2609,
+      "marker": 0.2807,
+      "end": 0.3005
+    },
+    {
+      "number": 7,
+      "name": "Hotel",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.3138,
+      "marker": 0.3218,
+      "end": 0.3298
+    },
+    {
+      "number": 8,
+      "name": "Chicane Nord",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.5012,
+      "marker": 0.5092,
+      "end": 0.5172
+    },
+    {
+      "number": 9,
+      "name": "Chicane Nord",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.5158,
+      "marker": 0.5238,
+      "end": 0.5318
+    },
+    {
+      "number": 10,
+      "name": "Signes",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.6607,
+      "marker": 0.6761,
+      "end": 0.6916
+    },
+    {
+      "number": 11,
+      "name": "Beausset",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.735,
+      "marker": 0.76,
+      "end": 0.785
+    },
+    {
+      "number": 12,
+      "name": "Bendor",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.8109,
+      "marker": 0.8268,
+      "end": 0.8427
+    },
+    {
+      "number": 13,
+      "name": "Garlaban",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.8437,
+      "marker": 0.8687,
+      "end": 0.8937
+    },
+    {
+      "number": 14,
+      "name": "Virage du Pont",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.9003,
+      "marker": 0.9158,
+      "end": 0.9313
+    },
+    {
+      "number": 15,
+      "name": "Virage du Pont",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.936,
+      "marker": 0.944,
+      "end": 0.952
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.952,
+      "end": 0.1031
+    },
+    {
+      "name": "Mistral Straight (South)",
+      "start": 0.3298,
+      "end": 0.5012
+    },
+    {
+      "name": "Mistral Straight (North)",
+      "start": 0.5318,
+      "end": 0.6607
+    }
+  ]
+}

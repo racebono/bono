@@ -1190,11 +1190,6 @@
         "es": "Error al borrar un archivo temporal",
         "ca": "Error en esborrar un fitxer temporal"
     },
-    "error.saving_tracks": {
-        "en": "Error saving the list of tracks",
-        "es": "Error al guardar la lista de circuitos",
-        "ca": "Error en desar la llista de circuits"
-    },
     "call.car_left": {
         "en": "car left",
         "es": "coche a la izquierda",

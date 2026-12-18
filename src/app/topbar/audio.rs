@@ -15,7 +15,6 @@ use crate::{
     error, language,
     synthesizer::{Drain, Drained, Speech, Synthesizer, VoiceLoad, plays_on},
     task::{MaybeDone, Task},
-    updating,
 };
 use bono_i18n::t;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -42,11 +41,14 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::oneshot::error::TryRecvError};
+use tokio::{
+    runtime::Handle,
+    sync::{oneshot::error::TryRecvError, watch},
+};
 
 pub(in crate::app) mod engine;
 mod gpu;
@@ -105,6 +107,10 @@ pub struct AudioTopbar {
     /// Listening to the microphone for the setup guide: `None` until it's asked for, and
     /// `Some(None)` if it couldn't
     meter: Option<Option<MicMeter>>,
+    /// Whether the Audio menu is currently open.
+    ui_open: bool,
+    /// Whether the setup guide is currently open.
+    guide_open: bool,
 }
 
 impl AudioTopbar {
@@ -149,7 +155,29 @@ impl AudioTopbar {
             transcription: None,
             discarded: false,
             meter: None,
+            ui_open: false,
+            guide_open: false,
         }
+    }
+
+    /// Marks the Audio menu closed so idle disk polling relaxes.
+    pub fn closed(&mut self) {
+        self.ui_open = false;
+        self.voices.closed();
+    }
+
+    /// Pauses menu-open disk polling and stops the onboarding mic level meter while hidden.
+    pub fn window_hidden(&mut self) {
+        self.closed();
+        self.stop_meter();
+    }
+
+    /// Keeps model-file disk polling fast while the setup guide is open, without flapping.
+    pub fn set_guide_open(&mut self, open: bool) {
+        self.guide_open = open;
+        self.voices.set_guide_open(open);
+        self.files
+            .set_fast_poll(self.guide_open || self.ui_open || self.has_pending_work());
     }
 
     /// Whether something here isn't set up yet: a device that won't open, no speech to text
@@ -180,6 +208,8 @@ impl AudioTopbar {
         }
         self.voices.poll(rt, config, synth);
         self.play_test(config);
+        self.files
+            .set_fast_poll(self.guide_open || self.ui_open || self.has_pending_work());
     }
 
     /// Says something in the engineer's voice for [`Self::guide_language`], on the speaker, as
@@ -204,6 +234,33 @@ impl AudioTopbar {
     /// Whether the test speech is being synthesized, or played.
     pub fn testing(&self) -> bool {
         self.test.is_some() || self.test_playback.is_some()
+    }
+
+    /// Whether low-latency audio/radio work is active (recording, beeping, transcribing, testing).
+    pub fn is_active(&mut self) -> bool {
+        self.recording() || self.beeping() || self.transcribing() || self.testing()
+    }
+
+    /// Whether non-realtime audio setup/loading/download/device-open work is in flight.
+    pub fn has_pending_work(&self) -> bool {
+        self.microphone.opening.is_some()
+            || self.speaker.opening.is_some()
+            || self.whisper.has_pending_work()
+            || self.voices.has_pending_work()
+    }
+
+    /// Compact snapshot of audio/device/STT/disk-scan state for on-demand UI redraw detection.
+    pub fn ui_state_key(&mut self, rt: &Handle) -> (bool, bool, bool, bool, bool, bool, u64, u64) {
+        (
+            self.microphone.get().is_some(),
+            self.speaker.get().is_some(),
+            self.whisper.ready(rt),
+            self.recording(),
+            self.transcribing(),
+            self.testing(),
+            self.files.generation(),
+            self.voices.disk_generation(),
+        )
     }
 
     /// Whether the microphone is open: the pilot is talking.
@@ -368,6 +425,8 @@ impl AudioTopbar {
         config: &mut Config,
         synth: &mut Synthesizer,
     ) {
+        self.ui_open = true;
+        self.files.set_fast_poll(true);
         let now = Instant::now();
         self.microphone.update(Kind::Recording, ss, ui, config, now);
         if self.speaker.update(Kind::Playback, ss, ui, config, now) {
@@ -1082,34 +1141,112 @@ mod hotplug_tests {
 }
 
 /// Whether configured model files are on disk, checked off the UI thread: a path is asked about
-/// from the UI, and polled in the background from then on.
+/// from the UI, and polled in the background from then on (fast while menus/downloads are active,
+/// relaxed while idle so Tokio's blocking pool can sleep).
 #[derive(Clone)]
 pub struct ModelFiles {
     asked: Arc<Mutex<HashSet<Utf8PathBuf>>>,
     /// Whether each is a file, and when the check that found out started
-    found: tokio::sync::watch::Receiver<HashMap<Utf8PathBuf, (bool, Instant)>>,
+    found: watch::Receiver<HashMap<Utf8PathBuf, (bool, Instant)>>,
+    /// `(fast_poll, refresh_seq)`: coordinated through a watch channel to avoid lost wakeups.
+    control: watch::Sender<(bool, u64)>,
+    generation: Arc<AtomicU64>,
 }
 
 impl ModelFiles {
+    const FAST_INTERVAL: Duration = Duration::from_millis(1234);
+    const IDLE_INTERVAL: Duration = Duration::from_secs(30);
+
     pub fn new() -> Self {
         let asked = Arc::new(Mutex::new(HashSet::<Utf8PathBuf>::new()));
-        let found = updating(Duration::from_millis(1234), HashMap::new(), {
+        let (send, found) = watch::channel(HashMap::new());
+        let (control, mut control_rx) = watch::channel((true, 0u64));
+        let generation = Arc::new(AtomicU64::new(0));
+        {
             let asked = asked.clone();
-            move |started| {
-                let paths = asked.lock().unwrap().iter().cloned().collect::<Vec<_>>();
-                async move {
-                    let mut found = HashMap::with_capacity(paths.len());
-                    for path in paths {
-                        let file = tokio::fs::metadata(&path)
-                            .await
-                            .is_ok_and(|metadata| metadata.is_file());
-                        found.insert(path, (file, started));
+            let generation = generation.clone();
+            tokio::task::spawn(async move {
+                loop {
+                    let (_, mut seen_seq) = *control_rx.borrow_and_update();
+                    let paths = asked.lock().unwrap().iter().cloned().collect::<Vec<_>>();
+                    let started = Instant::now();
+                    let found = if paths.is_empty() {
+                        HashMap::new()
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            let mut found = HashMap::with_capacity(paths.len());
+                            for path in paths {
+                                let file = std::fs::metadata(&path)
+                                    .is_ok_and(|metadata| metadata.is_file());
+                                found.insert(path, (file, started));
+                            }
+                            found
+                        })
+                        .await
+                        .unwrap_or_default()
+                    };
+                    if send.send(found).is_err() {
+                        return;
                     }
-                    found
+                    generation.fetch_add(1, Ordering::Release);
+                    loop {
+                        let (fast, seq) = *control_rx.borrow_and_update();
+                        if seq != seen_seq {
+                            break;
+                        }
+                        let delay = if fast {
+                            Self::FAST_INTERVAL
+                        } else {
+                            Self::IDLE_INTERVAL
+                        };
+                        let changed = tokio::select! {
+                            _ = tokio::time::sleep(delay) => false,
+                            res = control_rx.changed() => {
+                                if res.is_err() {
+                                    return;
+                                }
+                                true
+                            }
+                            _ = send.closed() => return,
+                        };
+                        if !changed {
+                            break;
+                        }
+                        let (now_fast, now_seq) = *control_rx.borrow_and_update();
+                        if now_seq != seen_seq || (now_fast && !fast) {
+                            break;
+                        }
+                        seen_seq = now_seq;
+                    }
                 }
+            });
+        }
+        Self {
+            asked,
+            found,
+            control,
+            generation,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn set_fast_poll(&self, fast: bool) {
+        self.control.send_if_modified(|state| {
+            if state.0 == fast {
+                return false;
             }
+            state.0 = fast;
+            true
         });
-        Self { asked, found }
+    }
+
+    /// Triggers an immediate disk scan (e.g., right after a model download or deletion finishes).
+    pub fn refresh(&self) {
+        self.control
+            .send_modify(|state| state.1 = state.1.wrapping_add(1));
     }
 
     /// Whether `path` is a file, as of the last check: `None` until it's been checked.
@@ -1129,7 +1266,9 @@ impl ModelFiles {
         if let Some(&found) = self.found.borrow().get(path) {
             return Some(found);
         }
-        self.asked.lock().unwrap().insert(path.to_path_buf());
+        if self.asked.lock().unwrap().insert(path.to_path_buf()) {
+            self.refresh();
+        }
         None
     }
 
@@ -1342,6 +1481,36 @@ mod model_files_tests {
         assert!(check().await);
         std::fs::remove_file(&path).unwrap();
         assert!(!check().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_wakes_idle_poller_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("model.bin")).unwrap();
+        let files = ModelFiles::new();
+        let mut found = files.found.clone();
+
+        // Register path and wait for the initial scan (idle mode: 30 s cadence).
+        assert_eq!(files.checked(&path), None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while files.checked(&path).is_none() {
+                found.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("initial scan timed out");
+        assert_eq!(files.checked(&path), Some(false));
+
+        // Create the file and trigger an explicit refresh: should observe it well before 30 s.
+        std::fs::write(&path, b"ok").unwrap();
+        files.refresh();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while files.checked(&path) != Some(true) {
+                found.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("refresh did not wake idle ModelFiles poller promptly");
     }
 }
 

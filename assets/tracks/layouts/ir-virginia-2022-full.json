@@ -1,0 +1,112 @@
+{
+  "name": "Virginia International Raceway - Full Course",
+  "country": "USA",
+  "length": 5217,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Horseshoe",
+      "start": 0.065172,
+      "end": 0.097757,
+      "marker": 0.081464
+    },
+    {
+      "number": 2,
+      "name": "NASCAR Bend",
+      "start": 0.151428,
+      "end": 0.174046,
+      "marker": 0.162737
+    },
+    {
+      "number": 3,
+      "name": "Left Hook",
+      "start": 0.187847,
+      "end": 0.208166,
+      "marker": 0.198007
+    },
+    {
+      "number": 4,
+      "start": 0.212766,
+      "end": 0.227909,
+      "marker": 0.220337
+    },
+    {
+      "number": 5,
+      "start": 0.2281,
+      "end": 0.247269,
+      "marker": 0.237684
+    },
+    {
+      "number": 6,
+      "name": "Snake",
+      "start": 0.24746,
+      "end": 0.277938,
+      "marker": 0.262699
+    },
+    {
+      "number": 7,
+      "start": 0.35461,
+      "end": 0.368028,
+      "marker": 0.361319
+    },
+    {
+      "number": 8,
+      "start": 0.368986,
+      "end": 0.398697,
+      "marker": 0.383841
+    },
+    {
+      "number": 9,
+      "start": 0.400613,
+      "end": 0.434541,
+      "marker": 0.417577
+    },
+    {
+      "number": 10,
+      "name": "South Bend",
+      "start": 0.440866,
+      "end": 0.476327,
+      "marker": 0.458597
+    },
+    {
+      "number": 11,
+      "name": "Oak Tree",
+      "start": 0.504888,
+      "end": 0.546674,
+      "marker": 0.525781
+    },
+    {
+      "number": 12,
+      "start": 0.766724,
+      "end": 0.780525,
+      "marker": 0.773625
+    },
+    {
+      "number": 13,
+      "name": "Roller Coaster",
+      "start": 0.782059,
+      "end": 0.79931,
+      "marker": 0.790684
+    },
+    {
+      "number": 14,
+      "start": 0.801227,
+      "end": 0.818478,
+      "marker": 0.809852
+    },
+    {
+      "number": 15,
+      "start": 0.833813,
+      "end": 0.849147,
+      "marker": 0.84148
+    },
+    {
+      "number": 16,
+      "name": "Hog Pen",
+      "start": 0.856814,
+      "end": 0.89515,
+      "marker": 0.875982
+    }
+  ]
+}

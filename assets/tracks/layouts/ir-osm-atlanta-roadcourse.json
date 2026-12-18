@@ -1,0 +1,97 @@
+{
+  "name": "EchoPark Speedway (Atlanta) - Road - 2008",
+  "length": 3873.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0767,
+      "marker": 0.1878,
+      "end": 0.2134,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 2,
+      "start": 0.2657,
+      "marker": 0.2683,
+      "end": 0.2785,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.3386,
+      "marker": 0.3437,
+      "end": 0.3488,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.3539,
+      "marker": 0.3641,
+      "end": 0.3692,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.3718,
+      "marker": 0.4178,
+      "end": 0.428,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.4983,
+      "marker": 0.5034,
+      "end": 0.5506,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.6554,
+      "marker": 0.6631,
+      "end": 0.6695,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.6707,
+      "marker": 0.6746,
+      "end": 0.6822,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.6861,
+      "marker": 0.704,
+      "end": 0.7167,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.7282,
+      "marker": 0.7589,
+      "end": 0.7678,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.7806,
+      "marker": 0.81,
+      "end": 0.9224,
+      "direction": 0,
+      "scale": 5
+    }
+  ],
+  "pitentry": 0.7752,
+  "pitexit": 0.2248
+}

@@ -2,7 +2,7 @@
 //! its own background thread so localhost HTTP stalls never block SQLite writes or plugin shutdown.
 
 use crate::{
-    ThreadExit,
+    LocalApi, ThreadExit,
     car_numbers::{CarNumbers, CarSnapshot},
     event, forecast, signal_stop,
 };
@@ -29,14 +29,36 @@ pub struct WebRead {
     pub event: Option<Event>,
 }
 
-/// The forecast, and the event only if the forecast answered, so an API that doesn't answer costs
-/// no more than the forecast's timeouts.
+/// Reads both the forecast and the event independently, so one failing or unavailable endpoint
+/// doesn't skip the other, stopping early if shutdown begins.
 pub fn read_web(
+    stopped: impl Fn() -> bool,
     forecast: impl FnOnce() -> Option<Vec<bono_forecast_point>>,
     event: impl FnOnce() -> Option<Event>,
 ) -> WebRead {
+    if stopped() {
+        return WebRead {
+            cars: None,
+            forecast: None,
+            event: None,
+        };
+    }
     let forecast = forecast();
-    let event = if forecast.is_some() { event() } else { None };
+    if stopped() {
+        return WebRead {
+            cars: None,
+            forecast: None,
+            event: None,
+        };
+    }
+    let event = event();
+    if stopped() {
+        return WebRead {
+            cars: None,
+            forecast: None,
+            event: None,
+        };
+    }
     WebRead {
         cars: None,
         forecast,
@@ -66,14 +88,22 @@ pub struct WebPoller {
 }
 
 impl WebPoller {
-    pub fn start(numbers: Arc<CarNumbers>, sink: RecorderSink) -> Self {
+    pub fn start(numbers: Arc<CarNumbers>, api: LocalApi, sink: RecorderSink) -> Self {
         Self::with(POLL, numbers, sink, move |session_time| {
-            let cars = CarNumbers::fetch();
+            if api.is_stopped() {
+                return WebRead {
+                    cars: None,
+                    forecast: None,
+                    event: None,
+                };
+            }
+            let cars = CarNumbers::fetch(&api);
             let mut read = read_web(
-                || forecast::fetch(session_time),
-                || event::fetch(session_time),
+                || api.is_stopped(),
+                || forecast::fetch(&api, session_time),
+                || event::fetch(&api, session_time),
             );
-            read.cars = cars;
+            read.cars = (!api.is_stopped()).then_some(cars).flatten();
             read
         })
     }
@@ -253,10 +283,21 @@ mod tests {
     }
 
     #[test]
-    fn web_poller_skips_event_when_forecast_is_silent() {
-        let read = read_web(|| None, || panic!("asked for the event"));
+    fn web_poller_fetches_event_independently_when_forecast_is_silent() {
+        let mut race = bono_event_session::default();
+        race.session_type = Some("race".to_owned()).into();
+        let read = read_web(
+            || false,
+            || None,
+            || {
+                Some(Event {
+                    sessions: vec![race],
+                    rules: Vec::new(),
+                })
+            },
+        );
         assert!(read.forecast.is_none());
-        assert!(read.event.is_none());
+        assert_eq!(read.event.map(|e| e.sessions.len()), Some(1));
     }
 
     #[test]

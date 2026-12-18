@@ -1,0 +1,122 @@
+{
+  "name": "Autodromo Vallelunga Piero Taruffi - Chicane",
+  "length": 4110.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0973,
+      "marker": 0.1338,
+      "end": 0.1374,
+      "direction": 1,
+      "scale": 5,
+      "name": "Curvone"
+    },
+    {
+      "number": 2,
+      "start": 0.1532,
+      "marker": 0.1556,
+      "end": 0.1739,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.2395,
+      "marker": 0.2505,
+      "end": 0.2882,
+      "direction": 1,
+      "scale": 2,
+      "name": "Cimini 1"
+    },
+    {
+      "number": 4,
+      "start": 0.3064,
+      "marker": 0.3234,
+      "end": 0.3295,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 5,
+      "start": 0.4608,
+      "marker": 0.4864,
+      "end": 0.5046,
+      "direction": 1,
+      "scale": 2,
+      "name": "Campagnano"
+    },
+    {
+      "number": 6,
+      "start": 0.5776,
+      "marker": 0.5861,
+      "end": 0.5946,
+      "direction": 0,
+      "scale": 1,
+      "name": "Soratte"
+    },
+    {
+      "number": 7,
+      "start": 0.6311,
+      "marker": 0.6372,
+      "end": 0.642,
+      "direction": 0,
+      "scale": 1,
+      "name": "Trincea"
+    },
+    {
+      "number": 8,
+      "start": 0.6432,
+      "marker": 0.6457,
+      "end": 0.6493,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.6931,
+      "marker": 0.7101,
+      "end": 0.7308,
+      "direction": 1,
+      "scale": 2,
+      "name": "Semaforo"
+    },
+    {
+      "number": 10,
+      "start": 0.7539,
+      "marker": 0.7636,
+      "end": 0.7746,
+      "direction": 0,
+      "scale": 1,
+      "name": "Tornantino"
+    },
+    {
+      "number": 11,
+      "start": 0.8025,
+      "marker": 0.8123,
+      "end": 0.822,
+      "direction": 0,
+      "scale": 2,
+      "name": "Esse"
+    },
+    {
+      "number": 12,
+      "start": 0.8269,
+      "marker": 0.8366,
+      "end": 0.8475,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 13,
+      "start": 0.8949,
+      "marker": 0.9132,
+      "end": 0.9484,
+      "direction": 1,
+      "scale": 3,
+      "name": "Roma"
+    }
+  ],
+  "pitentry": 0.865,
+  "pitexit": 0.0414
+}

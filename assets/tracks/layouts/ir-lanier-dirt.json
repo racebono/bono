@@ -1,0 +1,32 @@
+{
+  "name": "Lanier National Speedway - Dirt",
+  "country": "USA",
+  "length": 527,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100569,
+      "end": 0.250474,
+      "marker": 0.175522
+    },
+    {
+      "number": 2,
+      "start": 0.252372,
+      "end": 0.402277,
+      "marker": 0.327324
+    },
+    {
+      "number": 3,
+      "start": 0.603416,
+      "end": 0.753321,
+      "marker": 0.678368
+    },
+    {
+      "number": 4,
+      "start": 0.755218,
+      "end": 0.905123,
+      "marker": 0.830171
+    }
+  ]
+}

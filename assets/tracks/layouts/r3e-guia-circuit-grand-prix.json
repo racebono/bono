@@ -1,0 +1,158 @@
+{
+  "name": "Guia Circuit - Grand Prix",
+  "length": 6120.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.009,
+      "end": 0.0319,
+      "marker": 0.0204,
+      "number": 1,
+      "name": "Reservoir Bend"
+    },
+    {
+      "start": 0.1438,
+      "end": 0.1658,
+      "marker": 0.1548,
+      "number": 2,
+      "name": "Mandarin Bend"
+    },
+    {
+      "start": 0.2859,
+      "end": 0.2925,
+      "marker": 0.2892,
+      "number": 3,
+      "name": "Lisboa"
+    },
+    {
+      "start": 0.3031,
+      "end": 0.317,
+      "marker": 0.31,
+      "number": 4
+    },
+    {
+      "start": 0.3301,
+      "end": 0.3489,
+      "marker": 0.3395,
+      "number": 5
+    },
+    {
+      "start": 0.3489,
+      "end": 0.3725,
+      "marker": 0.3607,
+      "number": 6
+    },
+    {
+      "start": 0.3824,
+      "end": 0.3995,
+      "marker": 0.391,
+      "number": 7
+    },
+    {
+      "start": 0.4052,
+      "end": 0.4167,
+      "marker": 0.411,
+      "number": 8
+    },
+    {
+      "start": 0.4167,
+      "end": 0.4314,
+      "marker": 0.4241,
+      "number": 9,
+      "name": "Maternity Bend"
+    },
+    {
+      "start": 0.4534,
+      "end": 0.473,
+      "marker": 0.4632,
+      "number": 10,
+      "name": "Teddy Yip Bend"
+    },
+    {
+      "start": 0.4845,
+      "end": 0.4975,
+      "marker": 0.491,
+      "number": 11
+    },
+    {
+      "start": 0.5033,
+      "end": 0.5408,
+      "marker": 0.522,
+      "number": 12,
+      "name": "Solitude Esses"
+    },
+    {
+      "start": 0.5507,
+      "end": 0.5629,
+      "marker": 0.5568,
+      "number": 13
+    },
+    {
+      "start": 0.5629,
+      "end": 0.5711,
+      "marker": 0.567,
+      "number": 14
+    },
+    {
+      "start": 0.576,
+      "end": 0.6087,
+      "marker": 0.5923,
+      "number": 15
+    },
+    {
+      "start": 0.6087,
+      "end": 0.6217,
+      "marker": 0.6152,
+      "number": 16,
+      "name": "Moorish Hill"
+    },
+    {
+      "start": 0.6356,
+      "end": 0.6454,
+      "marker": 0.6405,
+      "number": 17,
+      "name": "Dona Maria"
+    },
+    {
+      "start": 0.6781,
+      "end": 0.7002,
+      "marker": 0.6892,
+      "number": 18,
+      "name": "Dona Maria 2"
+    },
+    {
+      "start": 0.7271,
+      "end": 0.7377,
+      "marker": 0.7324,
+      "number": 19,
+      "name": "Melco Hairpin"
+    },
+    {
+      "start": 0.7541,
+      "end": 0.7655,
+      "marker": 0.7598,
+      "number": 20
+    },
+    {
+      "start": 0.7745,
+      "end": 0.7941,
+      "marker": 0.7843,
+      "number": 21,
+      "name": "Black Sands"
+    },
+    {
+      "start": 0.8309,
+      "end": 0.8521,
+      "marker": 0.8415,
+      "number": 22,
+      "name": "Fisherman's Bend"
+    },
+    {
+      "start": 0.9485,
+      "end": 0.9526,
+      "marker": 0.9506,
+      "number": 23,
+      "name": "R Bend"
+    }
+  ]
+}

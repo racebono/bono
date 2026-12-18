@@ -153,6 +153,37 @@ impl Onboarding {
         self.step.is_some()
     }
 
+    /// Advances onboarding's own simulator lookups/installs while the guide is open or an
+    /// in-flight plugin install/lookup is still finishing after close, closing periodic polling
+    /// whenever another step is showing.
+    pub fn poll(&mut self, rt: &Handle, simulators: &mut ActiveSimulator) {
+        if self.step != Some(Step::Simulator) {
+            self.simulators.closed();
+        }
+        if self.is_open() || self.simulators.has_pending_work() {
+            self.simulators.poll(rt, simulators);
+        }
+    }
+
+    /// Cancels any pending button rebind and pauses menu-open simulator polling while hidden,
+    /// preserving any displayed plugin install status/error message across minimize/occlusion.
+    pub fn window_hidden(&mut self) {
+        self.talk_button.cancel();
+        self.session_button.cancel();
+        self.simulators.window_hidden();
+    }
+
+    /// Whether onboarding has a simulator lookup or plugin install in flight (including one
+    /// started before the guide was skipped or closed).
+    pub fn has_pending_work(&self) -> bool {
+        self.simulators.has_pending_work()
+    }
+
+    /// Monotonic counter incremented when onboarding's simulator lookups/installs complete.
+    pub fn simulators_generation(&self) -> u64 {
+        self.simulators.generation()
+    }
+
     /// Whether a button being changed waits for a press.
     pub fn changing_button(&self) -> bool {
         self.talk_button.is_waiting() || self.session_button.is_waiting()
@@ -300,6 +331,9 @@ impl Onboarding {
                 self.simulators.closed();
             }
             None => {}
+        }
+        if self.step != Some(Step::Simulator) {
+            self.simulators.closed();
         }
     }
 

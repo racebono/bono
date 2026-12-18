@@ -21,11 +21,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MENU_URL: &str = "http://localhost:6397/rest/garage/PitMenu/receivePitMenu";
-const LOAD_URL: &str = "http://localhost:6397/rest/garage/PitMenu/loadPitMenu";
-const STANDINGS_URL: &str = "http://localhost:6397/rest/watch/standings";
+/// Origin of LMU's local web API, matching `lmu/src/lib.rs`. LMU binds IPv4-only on loopback:
+/// using the IPv4 literal avoids Windows resolving `localhost` to `[::1]` first and waiting for
+/// IPv6 to refuse before falling back.
+const LMU_REST_ORIGIN: &str = "http://127.0.0.1:6397";
+
+const MENU_PATH: &str = "/rest/garage/PitMenu/receivePitMenu";
+const LOAD_PATH: &str = "/rest/garage/PitMenu/loadPitMenu";
+const STANDINGS_PATH: &str = "/rest/watch/standings";
 /// The garage's tyre screen, with the weekend's tyre allocation. LMU answers 404 outside a session
-const TYRES_URL: &str = "http://localhost:6397/rest/garage/UIScreen/TireManagement";
+const TYRES_PATH: &str = "/rest/garage/UIScreen/TireManagement";
+
+fn rest_url(path: &str) -> String {
+    format!("{LMU_REST_ORIGIN}{path}")
+}
 
 /// How long each step of a web API request may take. It's on this PC: anything slower means it
 /// isn't answering.
@@ -72,7 +81,7 @@ impl LmuPit {
 
     /// Where the player's car is now (unknown in the garage, which LMU calls NONE too)
     fn position(&self) -> anyhow::Result<Position> {
-        let standings = self.get(STANDINGS_URL)?;
+        let standings = self.get(&rest_url(STANDINGS_PATH))?;
         Ok(player(&standings)?.map_or(Position::Unknown, car_position))
     }
 
@@ -86,22 +95,22 @@ impl LmuPit {
 
 impl PitService for LmuPit {
     fn read(&self) -> anyhow::Result<PitMenu> {
-        let rows = self.get(MENU_URL)?;
-        let standings = self.get(STANDINGS_URL)?;
+        let rows = self.get(&rest_url(MENU_PATH))?;
+        let standings = self.get(&rest_url(STANDINGS_PATH))?;
         parse(&rows, &standings)
     }
 
     /// A single read of the menu before writing it back: reads of `REPLACE BRAKES:` were checked
     /// to agree with each other, so the row is written back as read unless the change sets it.
     fn write(&self, menu: &PitMenu, change: &Resolved) -> anyhow::Result<()> {
-        let rows = self.get(MENU_URL)?;
+        let rows = self.get(&rest_url(MENU_PATH))?;
         let out = apply(&rows, menu, change)?;
         if !changes_anything(&rows, &out) {
             return Ok(());
         }
         // The whole array: LMU crashes on a bare row
         let body = serde_json::to_string(&out)?;
-        (self.agent.post(LOAD_URL))
+        (self.agent.post(rest_url(LOAD_PATH)))
             .header("Content-Type", "application/json")
             .send(body)
             .map_err(not_answering)?;
@@ -150,7 +159,7 @@ impl PitService for LmuPit {
 
     /// One request, which takes LMU about a third of a second
     fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
-        new_tyres_left(&self.get(TYRES_URL)?, in_garage)
+        new_tyres_left(&self.get(&rest_url(TYRES_PATH))?, in_garage)
     }
 }
 
@@ -241,7 +250,8 @@ fn not_answering(error: ureq::Error) -> anyhow::Error {
 /// the environment and no redirects, so nothing else is looked up or asked, and each of connecting,
 /// sending, waiting for the answer and reading it gets `step`. Finding the host gets no timeout:
 /// ureq documents that a timeout covering the lookup may make it look the host up on a thread of
-/// its own. Windows answers for localhost itself.
+/// its own. Requests go to `LMU_REST_ORIGIN` (`127.0.0.1`), an IPv4 literal, so no hostname
+/// lookup is needed and Windows doesn't try IPv6 `[::1]` first against LMU's IPv4-only server.
 fn local_agent(step: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .proxy(None)
@@ -1088,5 +1098,25 @@ mod tests {
         let rows = serde_json::json!([{"name": "VIRTUAL ENERGY:", "currentSetting": 3, "settings": [{"text": "0%"}]}]);
         assert!(parse(&rows, &serde_json::json!([])).is_err());
         assert!(parse(&serde_json::json!({}), &serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn rest_url_uses_ipv4_loopback_origin() {
+        assert_eq!(
+            rest_url(MENU_PATH),
+            "http://127.0.0.1:6397/rest/garage/PitMenu/receivePitMenu"
+        );
+        assert_eq!(
+            rest_url(LOAD_PATH),
+            "http://127.0.0.1:6397/rest/garage/PitMenu/loadPitMenu"
+        );
+        assert_eq!(
+            rest_url(STANDINGS_PATH),
+            "http://127.0.0.1:6397/rest/watch/standings"
+        );
+        assert_eq!(
+            rest_url(TYRES_PATH),
+            "http://127.0.0.1:6397/rest/garage/UIScreen/TireManagement"
+        );
     }
 }

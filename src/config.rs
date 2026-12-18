@@ -401,18 +401,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         voices.insert(lang, model.clone());
         self.voices.set(voices);
-
-        let inner = synth
-            .inner
-            .entry(lang)
-            .or_insert_with(|| SynthesizerInner::new(rt.clone()));
-        // One that stopped (or panicked) won't load anything: it's started again
-        if inner.stopped() {
-            let stopped = std::mem::replace(inner, SynthesizerInner::new(rt.clone()));
-            // Dropping it joins its thread
-            rt.spawn_blocking(move || drop(stopped));
-        }
-        inner.set_model(Some(model), *self.voice_gpu());
+        synth.set_voice_model(rt, lang, model, *self.voice_gpu());
     }
 
     /// Takes `lang`'s voice out of the settings. Returns what spoke it: dropping it waits until the
@@ -425,7 +414,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         voices.remove(&lang)?;
         self.voices.set(voices);
-        synth.inner.remove(&lang)
+        synth.remove_language(lang)
     }
 
     /// Removes the languages whose voice is `model`. Returns what spoke them: dropping it waits
@@ -438,7 +427,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         let removed = voices.extract_if(.., |_, path| path == model);
         let workers = removed
-            .filter_map(|(lang, _)| synth.inner.remove(&lang))
+            .filter_map(|(lang, _)| synth.remove_language(lang))
             .collect();
         self.voices.set(voices);
         workers

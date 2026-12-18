@@ -1,0 +1,58 @@
+{
+  "name": "Watkins Glen International - Cup",
+  "country": "USA",
+  "length": 3893,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.067814,
+      "end": 0.108913,
+      "marker": 0.088364
+    },
+    {
+      "number": 2,
+      "start": 0.152068,
+      "end": 0.208066,
+      "marker": 0.180067
+    },
+    {
+      "number": 3,
+      "start": 0.223735,
+      "end": 0.275366,
+      "marker": 0.24955
+    },
+    {
+      "number": 4,
+      "start": 0.282558,
+      "end": 0.345235,
+      "marker": 0.313897
+    },
+    {
+      "number": 5,
+      "name": "Inner Loop",
+      "start": 0.475212,
+      "end": 0.513743,
+      "marker": 0.494477
+    },
+    {
+      "number": 6,
+      "name": "Outer Loop",
+      "start": 0.51888,
+      "end": 0.64038,
+      "marker": 0.57963
+    },
+    {
+      "number": 10,
+      "start": 0.789879,
+      "end": 0.84562,
+      "marker": 0.81775
+    },
+    {
+      "number": 11,
+      "start": 0.875931,
+      "end": 0.926792,
+      "marker": 0.901361
+    }
+  ]
+}

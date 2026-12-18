@@ -1,0 +1,32 @@
+{
+  "name": "Martinsville Speedway",
+  "country": "USA",
+  "length": 786,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.124682,
+      "end": 0.24173,
+      "marker": 0.183206
+    },
+    {
+      "number": 2,
+      "start": 0.243003,
+      "end": 0.362595,
+      "marker": 0.302799
+    },
+    {
+      "number": 3,
+      "start": 0.484733,
+      "end": 0.603053,
+      "marker": 0.543893
+    },
+    {
+      "number": 4,
+      "start": 0.604326,
+      "end": 0.861323,
+      "marker": 0.732824
+    }
+  ]
+}

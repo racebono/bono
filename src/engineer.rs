@@ -940,6 +940,20 @@ impl Engineer {
         self.turn.is_some()
     }
 
+    /// Whether the engineer has an active turn, pending synthesis/playback, parked speech, or beep
+    /// that needs low-latency main-loop polling even when the window is minimized or idle.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.turn.is_some()
+            || self.scheduled.is_some()
+            || self.hearing.is_some()
+            || !self.synthesizing.is_empty()
+            || self.scheduler.has_pending()
+            || !self.incoming.is_empty()
+            || !self.line.is_empty()
+            || self.beeping
+    }
+
     /// Whether an answer is being spoken, or is about to be: anything in the line, or waiting
     /// to join it. A scheduled answer or a commentary remark counts only once it's started: one
     /// waiting, which may yet be dropped as out of date, doesn't hold up the spotter's calls.
@@ -1188,6 +1202,16 @@ impl Engineer {
             .heard_language()
             .map(language::voice_code)
             .unwrap_or_else(|| self.last_lang(config))
+    }
+
+    /// The installed voice language the engineer will currently speak in, if any.
+    #[inline]
+    pub fn active_voice(&self, config: &Config) -> Option<ArrayStr<2>> {
+        let lang = config
+            .get()
+            .engineer_reply_language()
+            .unwrap_or_else(|| self.language(config));
+        self.voice(config, lang)
     }
 
     /// The language the pilot last asked in. Until they have: the app's, if it has a voice, or else
@@ -3514,9 +3538,11 @@ fn spoken_transcript<'a>(calls: impl IntoIterator<Item = &'a String>) -> SpokenT
 /// How the engineer calls corners: by number unless the pilot asked for their names
 const CORNERS_BY_NUMBER: &str = "Call corners by their number (\"turn 5\"), not their name, even \
      when the track data has one, unless the pilot named the corner first. If the pilot asks \
-     what a corner is called, tell them its name.";
+     what a corner is called, tell them its name. Never call \"braking zone N\" a turn number \
+     (in any language): say \"braking zone N\" or its sector/distance.";
 const CORNERS_BY_NAME: &str = "Call corners by their name (\"Tertre Rouge\") when the track data \
-     has one, and by their number (\"turn 5\") only when it doesn't.";
+     has one, and by their number (\"turn 5\") only when it doesn't. Never call \"braking zone N\" \
+     a turn number (in any language): say \"braking zone N\" or its sector/distance.";
 
 /// What the model is told when a change it made to request `id` didn't apply: the request was
 /// gone by the time its reply finished.

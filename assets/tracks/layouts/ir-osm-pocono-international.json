@@ -1,0 +1,73 @@
+{
+  "name": "[Legacy] Pocono Raceway - 2009 - International",
+  "length": 4070.9,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.17,
+      "marker": 0.1984,
+      "end": 0.2021,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 2,
+      "start": 0.207,
+      "marker": 0.2809,
+      "end": 0.2932,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.5298,
+      "marker": 0.5963,
+      "end": 0.6074,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 4,
+      "start": 0.7479,
+      "marker": 0.7651,
+      "end": 0.7676,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 5,
+      "start": 0.7713,
+      "marker": 0.8169,
+      "end": 0.8193,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 6,
+      "start": 0.8329,
+      "marker": 0.8354,
+      "end": 0.8477,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 7,
+      "start": 0.8514,
+      "marker": 0.8538,
+      "end": 0.8637,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 8,
+      "start": 0.8686,
+      "marker": 0.8711,
+      "end": 0.8822,
+      "direction": 0,
+      "scale": 4
+    }
+  ],
+  "pitentry": 0.9113,
+  "pitexit": 0.0887
+}

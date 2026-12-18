@@ -1,0 +1,97 @@
+{
+  "name": "Moscow Raceway - Full",
+  "length": 3953.1,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0506,
+      "end": 0.0683,
+      "marker": 0.0595,
+      "number": 1
+    },
+    {
+      "start": 0.0961,
+      "end": 0.129,
+      "marker": 0.1126,
+      "number": 2
+    },
+    {
+      "start": 0.1568,
+      "end": 0.2125,
+      "marker": 0.1846,
+      "number": 3
+    },
+    {
+      "start": 0.2327,
+      "end": 0.2631,
+      "marker": 0.2479,
+      "number": 4
+    },
+    {
+      "start": 0.2732,
+      "end": 0.2833,
+      "marker": 0.2782,
+      "number": 5
+    },
+    {
+      "start": 0.3187,
+      "end": 0.3493,
+      "marker": 0.334,
+      "number": 6
+    },
+    {
+      "start": 0.3946,
+      "end": 0.4073,
+      "marker": 0.401,
+      "number": 7
+    },
+    {
+      "start": 0.4149,
+      "end": 0.4275,
+      "marker": 0.4212,
+      "number": 8
+    },
+    {
+      "start": 0.4351,
+      "end": 0.4553,
+      "marker": 0.4452,
+      "number": 9
+    },
+    {
+      "start": 0.4806,
+      "end": 0.4958,
+      "marker": 0.4882,
+      "number": 10
+    },
+    {
+      "start": 0.5085,
+      "end": 0.5338,
+      "marker": 0.5212,
+      "number": 11
+    },
+    {
+      "start": 0.5515,
+      "end": 0.5717,
+      "marker": 0.5616,
+      "number": 12
+    },
+    {
+      "start": 0.6096,
+      "end": 0.6324,
+      "marker": 0.621,
+      "number": 13
+    },
+    {
+      "start": 0.6451,
+      "end": 0.6779,
+      "marker": 0.6615,
+      "number": 14
+    },
+    {
+      "start": 0.9233,
+      "end": 0.9461,
+      "marker": 0.9347,
+      "number": 15
+    }
+  ]
+}

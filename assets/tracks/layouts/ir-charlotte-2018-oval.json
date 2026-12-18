@@ -1,0 +1,39 @@
+{
+  "name": "Charlotte Motor Speedway - Oval - 2018",
+  "country": "USA",
+  "length": 2345,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.130064,
+      "end": 0.246055,
+      "marker": 0.18806
+    },
+    {
+      "number": 2,
+      "start": 0.246482,
+      "end": 0.398721,
+      "marker": 0.322601
+    },
+    {
+      "number": 3,
+      "start": 0.61791,
+      "end": 0.73774,
+      "marker": 0.677825
+    },
+    {
+      "number": 4,
+      "start": 0.738166,
+      "end": 0.852878,
+      "marker": 0.795522
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.911301,
+      "end": 0.99403,
+      "marker": 0.952665
+    }
+  ]
+}

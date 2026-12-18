@@ -1,0 +1,159 @@
+{
+  "name": "Ningbo International Circuit - Intermediate circuit no chicane",
+  "length": 3470.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0778,
+      "marker": 0.0821,
+      "end": 0.085,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1326,
+      "marker": 0.1398,
+      "end": 0.1542,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.1743,
+      "marker": 0.1787,
+      "end": 0.1916,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.206,
+      "marker": 0.219,
+      "end": 0.2248,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3227,
+      "marker": 0.3314,
+      "end": 0.3371,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.3386,
+      "marker": 0.3631,
+      "end": 0.3847,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.3991,
+      "marker": 0.4049,
+      "end": 0.4092,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.4149,
+      "marker": 0.4193,
+      "end": 0.4236,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.4294,
+      "marker": 0.4351,
+      "end": 0.4394,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.5187,
+      "marker": 0.5389,
+      "end": 0.5489,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.6685,
+      "marker": 0.6743,
+      "end": 0.6815,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.729,
+      "marker": 0.7348,
+      "end": 0.7391,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.7406,
+      "marker": 0.7463,
+      "end": 0.7579,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 14,
+      "start": 0.778,
+      "marker": 0.7823,
+      "end": 0.7867,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 15,
+      "start": 0.7924,
+      "marker": 0.8011,
+      "end": 0.8241,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 16,
+      "start": 0.84,
+      "marker": 0.8544,
+      "end": 0.8659,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 17,
+      "start": 0.9005,
+      "marker": 0.9077,
+      "end": 0.9149,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 18,
+      "start": 0.9307,
+      "marker": 0.9336,
+      "end": 0.9437,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 19,
+      "start": 0.9524,
+      "marker": 0.9668,
+      "end": 0.9783,
+      "direction": 0,
+      "scale": 2
+    }
+  ]
+}

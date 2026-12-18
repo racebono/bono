@@ -1,10 +1,11 @@
 use crate::{
+    account::Status as AccountStatus,
     app::{chat::Chat, onboarding::Onboarding, topbar::Topbar},
     button::{Button, ButtonWatcher, Joysticks},
     config::{Config, RawConfig},
     engineer::Engineer,
     recordings::RecordingsManager,
-    sim::{ActiveSimulator, SimulatorSettings, replay},
+    sim::{ActiveSimulator, PitKeyStatus, SimulatorSettings, replay},
     spotter::Spotter,
     synthesizer::Synthesizer,
     track::TrackSync,
@@ -13,22 +14,21 @@ use anyhow::Context as AnyhowContext;
 use camino::{Utf8Path, Utf8PathBuf};
 use egui::FontFamily;
 use egui_sdl3::EguiCanvas;
-use futures::FutureExt;
 use sdl3::{
-    AudioSubsystem, Error, EventSubsystem, JoystickSubsystem,
+    AudioSubsystem, Error, EventSubsystem, JoystickSubsystem, Sdl,
     event::{Event, WindowEvent},
     filesystem::get_pref_path,
     get_error,
     render::WindowCanvas,
     sys::render::SDL_Renderer,
 };
-use sdl3_main::AppResult;
 use std::{
     ffi::c_int,
     num::NonZeroU32,
     ops::{Deref, DerefMut},
+    process::ExitCode,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
 
@@ -36,15 +36,165 @@ mod chat;
 mod onboarding;
 mod topbar;
 
+/// Minimum interval between presented UI frames (~60 Hz). Prevents uncapped spin loops when
+/// `SDL_RenderPresent` returns immediately (e.g., DXGI occlusion or driver-forced VSync off).
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Main-loop wakeup cap while a simulator is running or audio/engineer/spotter work is active.
+const ACTIVE_BACKGROUND_POLL: Duration = Duration::from_millis(16);
+/// Main-loop wakeup cap while visible progress bars or non-realtime setup tasks are in flight.
+const PROGRESS_POLL: Duration = Duration::from_millis(100);
+/// Main-loop wakeup cap when completely idle (SDL input, window, and joystick events wake sooner).
+const IDLE_BACKGROUND_POLL: Duration = Duration::from_millis(250);
+
+/// Tracks window visibility and on-demand repaint deadlines so idle, minimized, or occluded
+/// windows skip `egui` layout/painting/presenting without starving background work.
+pub(crate) struct RenderScheduler {
+    minimized: bool,
+    hidden: bool,
+    occluded: bool,
+    dirty: bool,
+    next_repaint: Option<Instant>,
+    last_present: Option<Instant>,
+}
+
+impl RenderScheduler {
+    pub(crate) fn new() -> Self {
+        Self {
+            minimized: false,
+            hidden: false,
+            occluded: false,
+            dirty: true,
+            next_repaint: None,
+            last_present: None,
+        }
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        !self.minimized && !self.hidden && !self.occluded
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(crate) fn on_window_event(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Minimized => self.minimized = true,
+            WindowEvent::Hidden => self.hidden = true,
+            WindowEvent::Occluded => self.occluded = true,
+            WindowEvent::Restored | WindowEvent::Maximized => {
+                self.minimized = false;
+                self.occluded = false;
+                self.dirty = true;
+            }
+            WindowEvent::Shown => {
+                self.hidden = false;
+                self.occluded = false;
+                self.dirty = true;
+            }
+            WindowEvent::Exposed
+            | WindowEvent::Resized(..)
+            | WindowEvent::PixelSizeChanged(..)
+            | WindowEvent::Moved(..)
+            | WindowEvent::DisplayChanged(..)
+            | WindowEvent::ICCProfChanged => {
+                self.occluded = false;
+                self.dirty = true;
+            }
+            WindowEvent::FocusGained
+            | WindowEvent::FocusLost
+            | WindowEvent::MouseEnter
+            | WindowEvent::MouseLeave => {
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the UI should run, paint, and present at `now`.
+    pub(crate) fn should_render(&self, now: Instant) -> bool {
+        if !self.is_visible() {
+            return false;
+        }
+        let wanted = self.dirty || self.next_repaint.is_some_and(|at| now >= at);
+        if !wanted {
+            return false;
+        }
+        self.last_present
+            .is_none_or(|last| now.saturating_duration_since(last) >= MIN_FRAME_INTERVAL)
+    }
+
+    /// Records a completed frame and schedules egui's requested next repaint (if finite).
+    pub(crate) fn did_render(&mut self, now: Instant, repaint_delay: Duration) {
+        self.dirty = false;
+        self.last_present = Some(now);
+        self.next_repaint = (repaint_delay < Duration::MAX)
+            .then(|| now.checked_add(repaint_delay))
+            .flatten();
+    }
+
+    /// How long the main loop may block in `SDL_WaitEventTimeout` before the next background
+    /// tick or scheduled UI frame is due.
+    pub(crate) fn wait_timeout(&self, now: Instant, background_poll: Duration) -> Duration {
+        let mut wait = background_poll;
+        if self.is_visible() {
+            let earliest = self
+                .last_present
+                .map_or(now, |last| last + MIN_FRAME_INTERVAL);
+            let render_at = if self.dirty {
+                Some(earliest)
+            } else {
+                self.next_repaint.map(|next| next.max(earliest))
+            };
+            if let Some(at) = render_at {
+                wait = wait.min(at.saturating_duration_since(now));
+            }
+        }
+        wait
+    }
+}
+
+/// Snapshot of UI-visible state mutated by background ticks, used to invalidate on-demand rendering.
+#[derive(PartialEq, Eq)]
+struct UiSnapshot {
+    sim_name: Option<&'static str>,
+    sim_plugin_outdated: bool,
+    sim_pit_key: Option<PitKeyStatus>,
+    chat_len: usize,
+    chat_total_bytes: usize,
+    engineer_thinking: bool,
+    analyst_entitled: bool,
+    settings_setup: bool,
+    audio_setup: bool,
+    audio_ui_key: (bool, bool, bool, bool, bool, bool, u64, u64),
+    provider_setup: bool,
+    simulators_setup: bool,
+    simulators_gen: u64,
+    onboarding_simulators_gen: u64,
+    synth_validation_gen: u64,
+    account_signed_in: Option<bool>,
+    account_busy: bool,
+    update_key: (u8, bool, bool, u16),
+    onboarding_open: bool,
+    text_scale_bits: u32,
+}
+
 pub struct App {
     state: AppState,
     ui: EguiCanvas,
     closing: Option<tokio::task::JoinHandle<()>>,
+    render: RenderScheduler,
+    last_ui_snapshot: Option<UiSnapshot>,
+    had_progress_ui: bool,
 }
 
 impl App {
     /// With `replay`, plays a saved recording instead of following the games.
-    pub async fn new(rt: &Handle, replay: Option<replay::Options>) -> anyhow::Result<Self> {
+    pub async fn new(
+        sdl: &Sdl,
+        rt: &Handle,
+        replay: Option<replay::Options>,
+    ) -> anyhow::Result<Self> {
         let base_path = cfg_select! {
             debug_assertions => Utf8Path::new(env!("CARGO_MANIFEST_DIR")),
             _ => <&'static Utf8Path>::try_from(sdl3::filesystem::get_base_path()?)?
@@ -60,14 +210,7 @@ impl App {
         let assets_path = base_path.join("assets");
         log::debug!("Assets Path: {assets_path}");
 
-        // The talk and session buttons are pressed while the game has focus: without this, SDL
-        // only reports joystick (wheel) buttons to a focused window
-        if !sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1") {
-            log::warn!("Wheel buttons won't work while the game has focus");
-        }
-
         // Initialize audio here (before loading config) so that audio device finder works correctly
-        let sdl = sdl3::init()?;
         let audio = sdl.audio()?;
         let video = sdl.video()?;
         let joystick = sdl.joystick()?;
@@ -108,7 +251,7 @@ impl App {
         };
         let (config, tracks, account) = tokio::join!(
             load_config(&pref_path),
-            TrackSync::new(client.clone(), pref_path.as_std_path()),
+            TrackSync::new(assets_path.as_std_path(), pref_path.as_std_path()),
             account,
         );
         let config = config?;
@@ -151,6 +294,9 @@ impl App {
         );
         drop(guard);
 
+        let last_onboarding_sim_gen = gui.onboarding.simulators_generation();
+        let was_onboarding_open = gui.onboarding.is_open();
+
         return Ok(Self {
             state: AppState {
                 subsystems,
@@ -160,6 +306,8 @@ impl App {
                 synth,
                 simulators,
                 applied_settings: None,
+                last_onboarding_sim_gen,
+                was_onboarding_open,
                 tracks,
                 account,
                 engineer,
@@ -168,40 +316,109 @@ impl App {
             },
             ui,
             closing: None,
+            render: RenderScheduler::new(),
+            last_ui_snapshot: None,
+            had_progress_ui: false,
         });
     }
 
-    pub fn iterate(&mut self, rt: &Handle) -> AppResult {
+    pub fn wait_timeout(&mut self) -> Duration {
+        if self.closing.is_some() {
+            return ACTIVE_BACKGROUND_POLL;
+        }
+        let background_poll = if self.state.has_active_background_work() {
+            ACTIVE_BACKGROUND_POLL
+        } else if self.render.is_visible() && self.state.has_progress_ui() {
+            PROGRESS_POLL
+        } else {
+            IDLE_BACKGROUND_POLL
+        };
+        self.render.wait_timeout(Instant::now(), background_poll)
+    }
+
+    pub fn iterate(&mut self, rt: &Handle) -> Option<ExitCode> {
         if let Some(closing) = &self.closing {
             return if closing.is_finished() && self.state.gui.topbar.audio.shutdown_ready() {
-                AppResult::Success
+                Some(ExitCode::SUCCESS)
             } else {
-                AppResult::Continue
+                None
             };
         }
-        self.ui.run(|ctx| {
-            // Must happen before the root `Ui` is built, since it copies the style on creation
-            let text_scale = *self.state.config.get().text_scale();
-            if self.state.gui.applied_text_scale != Some(text_scale) {
-                set_text_scale(ctx, text_scale);
-                self.state.gui.applied_text_scale = Some(text_scale);
+
+        // Always tick background subsystems regardless of window visibility or UI dirtiness
+        // so PTT/audio, spotter, engineer, and simulator tracking stay responsive while
+        // minimized or occluded behind VR.
+        self.state.tick_background(rt, self.render.is_visible());
+
+        let snapshot = self.state.ui_snapshot(rt);
+        if self.last_ui_snapshot.as_ref() != Some(&snapshot) {
+            self.render.mark_dirty();
+        }
+        let has_progress = self.state.has_progress_ui();
+        if self.had_progress_ui != has_progress {
+            // Falling edge (true -> false) guarantees a final frame when an async task finishes
+            // without flipping a coarse badge (e.g., download finishing or provider check completing).
+            self.render.mark_dirty();
+            self.had_progress_ui = has_progress;
+        }
+        let now = Instant::now();
+        if self.render.is_visible()
+            && has_progress
+            && self
+                .render
+                .last_present
+                .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_POLL)
+        {
+            self.render.mark_dirty();
+        }
+
+        if self.render.should_render(now) {
+            let mut typed = None;
+            self.ui.run(|ctx| {
+                // Must happen before the root `Ui` is built, since it copies the style on creation
+                let text_scale = *self.state.config.get().text_scale();
+                if self.state.gui.applied_text_scale != Some(text_scale) {
+                    set_text_scale(ctx, text_scale);
+                    self.state.gui.applied_text_scale = Some(text_scale);
+                }
+
+                // egui-sdl3 only hands us the `Context`, so build a root `Ui` the same way `Context::run_ui` does
+                let mut root_ui = egui::Ui::new(
+                    ctx.clone(),
+                    egui::Id::new("root"),
+                    egui::UiBuilder::new()
+                        .layer_id(egui::LayerId::background())
+                        .max_rect(ctx.viewport_rect()),
+                );
+
+                typed = self.state.draw_ui(rt, &mut root_ui);
+            });
+
+            self.ui.paint();
+            self.ui.present();
+            self.render
+                .did_render(Instant::now(), self.ui.repaint_delay());
+
+            if let Some(question) = typed {
+                self.state.engineer.ask_text(
+                    rt,
+                    self.state.simulators.current_mut(),
+                    &self.state.config,
+                    &mut self.state.synth,
+                    question,
+                );
+                self.render.mark_dirty();
             }
+            let after = self.state.ui_snapshot(rt);
+            // If widgets mutated state after earlier UI drew (e.g., text scale, locale,
+            // button rebind, modal close), schedule a follow-up frame immediately.
+            if after != snapshot {
+                self.render.mark_dirty();
+            }
+            self.last_ui_snapshot = Some(after);
+        }
 
-            // egui-sdl3 only hands us the `Context`, so build a root `Ui` the same way `Context::run_ui` does
-            let mut root_ui = egui::Ui::new(
-                ctx.clone(),
-                egui::Id::new("root"),
-                egui::UiBuilder::new()
-                    .layer_id(egui::LayerId::background())
-                    .max_rect(ctx.viewport_rect()),
-            );
-
-            self.state.update(rt, &mut root_ui);
-        });
-
-        self.ui.paint();
-        self.ui.present();
-        AppResult::Continue
+        None
     }
 
     /// The app is quitting: what the website holds for it is given back.
@@ -216,10 +433,13 @@ impl App {
             return;
         }
         self.ui.painter.canvas.window_mut().hide();
+        self.render.on_window_event(&WindowEvent::Hidden);
+        self.state.gui.window_hidden();
         self.state.gui.topbar.audio.begin_shutdown();
         let engineer = self.state.engineer.quit(rt);
         let simulators = self.state.simulators.shutdown();
         let recordings = self.state.recordings.take().map(RecordingsManager::shutdown);
+        self.state.synth.clear_pending();
         let voices = std::mem::take(&mut self.state.synth.inner);
         let speech = rt.spawn_blocking(move || drop(voices));
         self.closing = Some(rt.spawn(async move {
@@ -234,13 +454,33 @@ impl App {
         }));
     }
 
-    pub fn event(&mut self, rt: &Handle, event: Event) -> AppResult {
+    pub fn event(&mut self, rt: &Handle, event: Event) -> Option<ExitCode> {
         if matches!(event, Event::Quit { .. }) {
             self.begin_quit(rt);
-            return AppResult::Continue;
+            return None;
         }
         if self.closing.is_some() {
-            return AppResult::Continue;
+            return None;
+        }
+        if let Event::Window {
+            window_id,
+            win_event,
+            ..
+        } = &event
+            && *window_id == self.ui.painter.canvas.window().id()
+        {
+            if matches!(win_event, WindowEvent::CloseRequested) {
+                self.begin_quit(rt);
+                return None;
+            }
+            let was_visible = self.render.is_visible();
+            self.render.on_window_event(win_event);
+            if was_visible && !self.render.is_visible() {
+                self.state.gui.window_hidden();
+            }
+            if let WindowEvent::Resized(w, h) = *win_event {
+                self.config.on_resize(w, h);
+            }
         }
         self.state.joysticks.event(&event);
         match event {
@@ -253,6 +493,7 @@ impl App {
                 if state.gui.topbar.audio.microphone_removed(&state.config, which) {
                     self.state.engineer.microphone_removed();
                 }
+                self.render.mark_dirty();
             }
             Event::AudioDeviceRemoved {
                 which,
@@ -260,6 +501,7 @@ impl App {
                 ..
             } => {
                 self.state.speaker_removed(which);
+                self.render.mark_dirty();
             }
             Event::AudioDeviceAdded { iscapture, .. } => {
                 let state = &mut self.state;
@@ -268,6 +510,7 @@ impl App {
                     &state.subsystems.audio,
                     &state.config.get(),
                 );
+                self.render.mark_dirty();
             }
             _ => {}
         }
@@ -275,35 +518,35 @@ impl App {
         let changes_button = self.state.gui.changing_button()
             && matches!(event, Event::KeyDown { .. } | Event::JoyButtonDown { .. });
         // A text field taking the event mustn't leave the microphone open
-        let consumed = self.ui.on_event(&event).consumed
+        let response = self.ui.on_event(&event);
+        if response.repaint {
+            self.render.mark_dirty();
+        }
+        let consumed = response.consumed
             && !(self.state.gui.topbar.audio.whisper).ends_recording(&self.state.config, &event);
-        if changes_button || consumed {
-            return AppResult::Continue;
+        if changes_button {
+            // Joystick/wheel presses don't set `response.repaint`, so wake rendering explicitly
+            // to poll `ChangeButton` and display the new binding immediately.
+            self.render.mark_dirty();
+            return None;
+        }
+        if consumed {
+            return None;
         }
 
         let new_session = (self.state.config.get().session_button().as_ref())
             .is_some_and(|button| button.pressed(&event));
         if new_session {
             self.state.engineer.new_session();
-            return AppResult::Continue;
+            self.render.mark_dirty();
+            return None;
         }
 
-        if !self.state.gui.event(rt, &self.state.config, &event) {
-            match event {
-                Event::Window {
-                    window_id,
-                    win_event,
-                    ..
-                } if window_id == self.ui.painter.canvas.window().id() => match win_event {
-                    WindowEvent::Resized(w, h) => self.config.on_resize(w, h),
-                    _ => {}
-                },
-                Event::Quit { .. } => return AppResult::Success,
-                _ => {}
-            }
+        if self.state.gui.event(rt, &self.state.config, &event) {
+            self.render.mark_dirty();
         }
 
-        return AppResult::Continue;
+        None
     }
 }
 
@@ -334,6 +577,10 @@ pub struct AppState {
     simulators: ActiveSimulator,
     /// The recording settings last passed to the simulators
     applied_settings: Option<(NonZeroU32, f64, bool, u64)>,
+    /// Tracks onboarding's simulator lookup/install generation so `Topbar.simulators` refreshes too.
+    last_onboarding_sim_gen: u64,
+    /// Tracks whether onboarding was open on the previous tick so closing refreshes `Topbar.simulators`.
+    was_onboarding_open: bool,
     /// Keeps the running simulator's track description next to its database
     tracks: TrackSync,
     // FIXME: Do we want this to be `MaybeDone`?
@@ -358,7 +605,30 @@ impl AppState {
         self.spotter.speaker_removed(which);
     }
 
-    fn update(&mut self, rt: &Handle, ui: &mut egui::Ui) {
+    /// Whether latency-sensitive background subsystems are active (a simulator is running, or
+    /// audio/engineer/spotter work is in progress).
+    fn has_active_background_work(&mut self) -> bool {
+        self.simulators.current().is_some()
+            || self.gui.topbar.audio.is_active()
+            || self.engineer.is_active()
+            || self.spotter.is_busy()
+    }
+
+    /// Whether non-realtime UI background tasks (downloads, model/voice loading, updates,
+    /// account login, provider lookups, simulator plugin lookups/installs) are in flight.
+    fn has_progress_ui(&self) -> bool {
+        self.gui.topbar.audio.has_pending_work()
+            || self.gui.topbar.update.has_pending_work()
+            || self.gui.topbar.account.is_busy()
+            || self.gui.topbar.simulators.has_pending_work()
+            || self.gui.topbar.provider.has_pending_work()
+            || self.gui.onboarding.has_pending_work()
+            || self.synth.is_loading()
+    }
+
+    /// Runs every non-UI subsystem: simulator detection, telemetry tracks, audio/STT/voice/update
+    /// polling, radio transcription handoff, engineer, and spotter.
+    fn tick_background(&mut self, rt: &Handle, window_visible: bool) {
         self.update_simulators();
         if let Some(recordings) = &mut self.recordings {
             let sim_running = self.simulators.any_running();
@@ -374,6 +644,27 @@ impl AppState {
         let auto_session = *self.config.get().auto_session();
         self.engineer
             .follow_recording(rt, self.simulators.current_mut(), auto_session);
+        self.gui.onboarding.poll(rt, &mut self.simulators);
+        let onboarding_open = self.gui.onboarding.is_open();
+        let onboarding_sim_gen = self.gui.onboarding.simulators_generation();
+        if onboarding_sim_gen != self.last_onboarding_sim_gen
+            || (self.was_onboarding_open && !onboarding_open)
+        {
+            self.last_onboarding_sim_gen = onboarding_sim_gen;
+            self.gui.topbar.simulators.invalidate();
+        }
+        self.was_onboarding_open = onboarding_open;
+        self.gui
+            .topbar
+            .audio
+            .set_guide_open(window_visible && onboarding_open);
+        self.gui.topbar.poll(
+            rt,
+            &self.subsystems,
+            &self.config,
+            &mut self.synth,
+            &mut self.simulators,
+        );
 
         // Its answer waits while the pilot talks, and for the closing beep after: told first, so the
         // answer doesn't carry on in between. Both are told before what was heard: the pilot
@@ -413,7 +704,23 @@ impl AppState {
             self.gui.topbar.audio.speaker.get(),
             &mut self.engineer,
         );
-        let typed = self.gui.update(
+        // Never unload voices mid-session while a simulator is running; when idle, keep the
+        // engineer's and spotter's active languages loaded alongside the primary voice.
+        if self.simulators.current().is_none() {
+            let mut keep_loaded = Vec::with_capacity(2);
+            if let Some(lang) = self.engineer.active_voice(&self.config) {
+                keep_loaded.push(lang);
+            }
+            if let Some(lang) = self.spotter.active_voice(&self.config, &self.engineer) {
+                keep_loaded.push(lang);
+            }
+            self.synth
+                .unload_idle(rt, &self.config.get(), &keep_loaded, Instant::now());
+        }
+    }
+
+    fn draw_ui(&mut self, rt: &Handle, ui: &mut egui::Ui) -> Option<String> {
+        self.gui.update(
             rt,
             &self.subsystems,
             ui,
@@ -422,17 +729,56 @@ impl AppState {
             &mut self.simulators,
             &self.engineer,
             self.account.as_ref(),
-        );
+        )
+    }
 
-        // A question typed in the chat
-        if let Some(question) = typed {
-            self.engineer.ask_text(
-                rt,
-                self.simulators.current_mut(),
-                &self.config,
-                &mut self.synth,
-                question,
-            );
+    fn ui_snapshot(&mut self, rt: &Handle) -> UiSnapshot {
+        let sim = self.simulators.current();
+        let sim_name = sim.map(|sim| sim.name());
+        let sim_plugin_outdated = sim.is_some_and(|sim| sim.plugin_outdated());
+        let sim_pit_key = sim.and_then(|sim| sim.pit_key());
+
+        let chat = self.engineer.chat();
+        let chat_total_bytes: usize = chat
+            .iter()
+            .map(|entry| entry.text.len() + entry.detail.as_ref().map_or(0, String::len))
+            .sum();
+
+        let settings_setup = self.config.get().talk_button().is_none();
+        let audio_setup = self.gui.topbar.audio.needs_setup(&self.config, &self.synth);
+        let audio_ui_key = self.gui.topbar.audio.ui_state_key(rt);
+        let provider_setup = self.gui.topbar.provider.needs_setup(rt, &self.config);
+        let simulators_setup = self.gui.topbar.simulators.needs_setup();
+        let simulators_gen = self.gui.topbar.simulators.generation();
+        let onboarding_simulators_gen = self.gui.onboarding.simulators_generation();
+        let synth_validation_gen = self.synth.validation_generation();
+        let account_signed_in = self
+            .account
+            .as_ref()
+            .map(|account| matches!(account.status(), AccountStatus::SignedIn(_)));
+        let text_scale_bits = self.config.get().text_scale().to_bits();
+
+        UiSnapshot {
+            sim_name,
+            sim_plugin_outdated,
+            sim_pit_key,
+            chat_len: chat.len(),
+            chat_total_bytes,
+            engineer_thinking: self.engineer.is_thinking(),
+            analyst_entitled: self.engineer.analyst_entitled(),
+            settings_setup,
+            audio_setup,
+            audio_ui_key,
+            provider_setup,
+            simulators_setup,
+            simulators_gen,
+            onboarding_simulators_gen,
+            synth_validation_gen,
+            account_signed_in,
+            account_busy: self.gui.topbar.account.is_busy(),
+            update_key: self.gui.topbar.update.ui_state_key(),
+            onboarding_open: self.gui.onboarding.is_open(),
+            text_scale_bits,
         }
     }
 
@@ -464,8 +810,8 @@ impl AppState {
         }
         self.applied_settings = Some(applied);
 
-        // Only looks: a change waiting is taken, otherwise it's looked for again next frame
-        if let Some(current) = self.simulators.changed().now_or_never() {
+        // Synchronous check: no boxed futures or tokio timer churn on every tick.
+        if let Some(current) = self.simulators.poll_changed() {
             match current {
                 Some(simulator) => log::info!("{} is running", simulator.name()),
                 None => log::info!("No simulator is running"),
@@ -475,6 +821,8 @@ impl AppState {
             for simulator in self.simulators.simulators() {
                 simulator.release_if_stopped();
             }
+            // Refresh installed simulator plugin status once the running state flips.
+            self.gui.topbar.simulators.invalidate();
         }
     }
 }
@@ -575,6 +923,12 @@ impl Gui {
         question
     }
 
+    /// Cancels pending button rebinds and pauses menu-open polling when the window becomes hidden.
+    fn window_hidden(&mut self) {
+        self.topbar.window_hidden();
+        self.onboarding.window_hidden();
+    }
+
     /// Whether a button being changed waits for a press.
     fn changing_button(&self) -> bool {
         self.topbar.settings.changing_button() || self.onboarding.changing_button()
@@ -600,7 +954,7 @@ fn set_text_scale(ctx: &egui::Context, scale: f32) {
 }
 
 #[inline]
-fn set_vsync(canvas: &mut WindowCanvas, vsync: c_int) -> Result<(), Error> {
+pub(crate) fn set_vsync(canvas: &mut WindowCanvas, vsync: c_int) -> Result<(), Error> {
     unsafe extern "C" {
         fn SDL_SetRenderVSync(renderer: *mut SDL_Renderer, vsync: c_int) -> bool;
     }
@@ -639,4 +993,80 @@ fn load_fonts() -> anyhow::Result<egui::FontDefinitions> {
         .insert(0, "proggy-forever".into());
 
     Ok(fonts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_scheduler_skips_when_clean_or_minimized_and_caps_frame_rate() {
+        let t0 = Instant::now();
+        let mut sched = RenderScheduler::new();
+
+        // Initial frame is dirty and renders immediately.
+        assert!(sched.should_render(t0));
+        assert_eq!(sched.wait_timeout(t0, IDLE_BACKGROUND_POLL), Duration::ZERO);
+
+        // After presenting an idle frame (Duration::MAX), no further frames run until dirty.
+        sched.did_render(t0, Duration::MAX);
+        assert!(!sched.should_render(t0 + Duration::from_secs(1)));
+        assert_eq!(
+            sched.wait_timeout(t0 + Duration::from_millis(5), IDLE_BACKGROUND_POLL),
+            IDLE_BACKGROUND_POLL
+        );
+        // Active background work tightens the wait timeout without forcing a UI repaint.
+        assert_eq!(
+            sched.wait_timeout(t0 + Duration::from_millis(5), ACTIVE_BACKGROUND_POLL),
+            ACTIVE_BACKGROUND_POLL
+        );
+        assert!(!sched.should_render(t0 + Duration::from_millis(20)));
+
+        // A spinner/animation (repaint_delay = ZERO) is still capped by MIN_FRAME_INTERVAL
+        // so occluded/VSync-off DXGI presents cannot spin uncapped.
+        sched.did_render(t0 + Duration::from_millis(20), Duration::ZERO);
+        assert!(!sched.should_render(t0 + Duration::from_millis(25)));
+        assert_eq!(
+            sched.wait_timeout(t0 + Duration::from_millis(25), IDLE_BACKGROUND_POLL),
+            MIN_FRAME_INTERVAL - Duration::from_millis(5)
+        );
+        assert!(sched.should_render(t0 + Duration::from_millis(20) + MIN_FRAME_INTERVAL));
+
+        // Minimizing suppresses rendering even with a pending repaint, keeping background cadence.
+        sched.on_window_event(&WindowEvent::Minimized);
+        assert!(!sched.is_visible());
+        assert!(!sched.should_render(t0 + Duration::from_secs(1)));
+        assert_eq!(
+            sched.wait_timeout(t0 + Duration::from_millis(25), ACTIVE_BACKGROUND_POLL),
+            ACTIVE_BACKGROUND_POLL
+        );
+
+        // Restoring marks visible and dirty immediately.
+        sched.on_window_event(&WindowEvent::Restored);
+        assert!(sched.is_visible());
+        assert!(sched.should_render(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn render_scheduler_respects_occluded_and_exposed() {
+        let t0 = Instant::now();
+        let mut sched = RenderScheduler::new();
+        sched.did_render(t0, Duration::from_millis(50));
+
+        sched.on_window_event(&WindowEvent::Occluded);
+        assert!(!sched.is_visible());
+        assert!(!sched.should_render(t0 + Duration::from_secs(1)));
+
+        sched.on_window_event(&WindowEvent::Exposed);
+        assert!(sched.is_visible());
+        assert!(sched.should_render(t0 + Duration::from_secs(1)));
+
+        // Overflowing finite repaint_delay treats as idle instead of spinning immediately.
+        sched.did_render(t0, Duration::from_secs(u64::MAX / 2));
+        assert!(!sched.should_render(t0 + Duration::from_secs(1)));
+        assert_eq!(
+            sched.wait_timeout(t0 + Duration::from_millis(5), IDLE_BACKGROUND_POLL),
+            IDLE_BACKGROUND_POLL
+        );
+    }
 }

@@ -1,0 +1,81 @@
+{
+  "name": "Phillip Island Circuit",
+  "country": "Australia",
+  "length": 4407,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.089768,
+      "end": 0.166344,
+      "marker": 0.128056
+    },
+    {
+      "number": 2,
+      "name": "The Loop",
+      "start": 0.1766,
+      "end": 0.281171,
+      "marker": 0.228886
+    },
+    {
+      "number": 3,
+      "start": 0.319091,
+      "end": 0.385733,
+      "marker": 0.352412
+    },
+    {
+      "number": 4,
+      "start": 0.412427,
+      "end": 0.44752,
+      "marker": 0.429973
+    },
+    {
+      "number": 5,
+      "start": 0.448885,
+      "end": 0.467527,
+      "marker": 0.458206
+    },
+    {
+      "number": 6,
+      "start": 0.470731,
+      "end": 0.530512,
+      "marker": 0.500622
+    },
+    {
+      "number": 7,
+      "start": 0.537266,
+      "end": 0.570674,
+      "marker": 0.55397
+    },
+    {
+      "number": 8,
+      "start": 0.584396,
+      "end": 0.630606,
+      "marker": 0.607501
+    },
+    {
+      "number": 9,
+      "start": 0.641045,
+      "end": 0.734921,
+      "marker": 0.687983
+    },
+    {
+      "number": 10,
+      "start": 0.739862,
+      "end": 0.766229,
+      "marker": 0.753045
+    },
+    {
+      "number": 11,
+      "start": 0.77,
+      "end": 0.826614,
+      "marker": 0.798307
+    },
+    {
+      "number": 12,
+      "start": 0.842707,
+      "end": 0.93688,
+      "marker": 0.889793
+    }
+  ]
+}

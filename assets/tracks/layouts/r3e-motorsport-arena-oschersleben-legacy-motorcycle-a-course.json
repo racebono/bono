@@ -1,0 +1,73 @@
+{
+  "name": "Motorsport Arena Oschersleben - Legacy - Motorcycle A Course",
+  "length": 3670.4,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1022,
+      "end": 0.1308,
+      "marker": 0.1165,
+      "number": 1
+    },
+    {
+      "start": 0.1321,
+      "end": 0.1989,
+      "marker": 0.1655,
+      "number": 2,
+      "name": "Hotel"
+    },
+    {
+      "start": 0.2534,
+      "end": 0.3065,
+      "marker": 0.28,
+      "number": 3,
+      "name": "Hasseröder"
+    },
+    {
+      "start": 0.3705,
+      "end": 0.4564,
+      "marker": 0.4134,
+      "number": 4,
+      "name": "Triple"
+    },
+    {
+      "start": 0.4577,
+      "end": 0.519,
+      "marker": 0.4884,
+      "number": 5
+    },
+    {
+      "start": 0.5381,
+      "end": 0.5694,
+      "marker": 0.5537,
+      "number": 6,
+      "name": "Schikane"
+    },
+    {
+      "start": 0.5708,
+      "end": 0.6185,
+      "marker": 0.5947,
+      "number": 7
+    },
+    {
+      "start": 0.7411,
+      "end": 0.7983,
+      "marker": 0.7697,
+      "number": 8,
+      "name": "Shell-S"
+    },
+    {
+      "start": 0.8419,
+      "end": 0.8678,
+      "marker": 0.8548,
+      "number": 9
+    },
+    {
+      "start": 0.895,
+      "end": 0.9372,
+      "marker": 0.9161,
+      "number": 10,
+      "name": "Sachsen-Anhalt-Kurve"
+    }
+  ]
+}

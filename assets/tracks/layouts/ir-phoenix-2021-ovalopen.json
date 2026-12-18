@@ -1,0 +1,38 @@
+{
+  "name": "Phoenix Raceway - Oval w/open dogleg",
+  "country": "USA",
+  "length": 1628,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "name": "The Kink",
+      "start": 0.033784,
+      "end": 0.101966,
+      "marker": 0.067875
+    },
+    {
+      "number": 1,
+      "start": 0.27027,
+      "end": 0.406634,
+      "marker": 0.338452
+    },
+    {
+      "number": 2,
+      "start": 0.407248,
+      "end": 0.531327,
+      "marker": 0.469287
+    },
+    {
+      "number": 3,
+      "start": 0.761671,
+      "end": 0.861179,
+      "marker": 0.811425
+    },
+    {
+      "number": 4,
+      "start": 0.861794,
+      "end": 0.997543,
+      "marker": 0.929668
+    }
+  ]
+}

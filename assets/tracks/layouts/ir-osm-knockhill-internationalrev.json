@@ -1,0 +1,88 @@
+{
+  "name": "Knockhill Racing Circuit - International Reverse",
+  "length": 2013.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1597,
+      "marker": 0.1794,
+      "end": 0.2039,
+      "direction": 0,
+      "scale": 1,
+      "name": "Taylor's Hairpin"
+    },
+    {
+      "number": 2,
+      "start": 0.4104,
+      "marker": 0.4276,
+      "end": 0.4448,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.4595,
+      "marker": 0.4718,
+      "end": 0.5111,
+      "direction": 0,
+      "scale": 2,
+      "name": "Clark's"
+    },
+    {
+      "number": 4,
+      "start": 0.6069,
+      "marker": 0.6266,
+      "end": 0.6315,
+      "direction": 0,
+      "scale": 2,
+      "name": "Arnold Clark Chicane"
+    },
+    {
+      "number": 5,
+      "start": 0.634,
+      "marker": 0.6389,
+      "end": 0.6561,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.6757,
+      "marker": 0.688,
+      "end": 0.7003,
+      "direction": 0,
+      "scale": 2,
+      "name": "Butcher's"
+    },
+    {
+      "number": 7,
+      "start": 0.7323,
+      "marker": 0.7495,
+      "end": 0.7642,
+      "direction": 0,
+      "scale": 1,
+      "name": "Scotsman"
+    },
+    {
+      "number": 8,
+      "start": 0.7961,
+      "marker": 0.8158,
+      "end": 0.8355,
+      "direction": 1,
+      "scale": 3,
+      "name": "Leslie's"
+    },
+    {
+      "number": 9,
+      "start": 0.8404,
+      "marker": 0.8551,
+      "end": 0.8699,
+      "direction": 0,
+      "scale": 2,
+      "name": "Duffus Dip"
+    }
+  ],
+  "pitentry": 0.8993,
+  "pitexit": 0.0909
+}

@@ -1,0 +1,86 @@
+{
+  "name": "Hungaroring - Grand Prix",
+  "length": 4328.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1271,
+      "end": 0.1502,
+      "marker": 0.1386,
+      "number": 1
+    },
+    {
+      "start": 0.238,
+      "end": 0.2773,
+      "marker": 0.2576,
+      "number": 2
+    },
+    {
+      "start": 0.2911,
+      "end": 0.3119,
+      "marker": 0.3015,
+      "number": 3
+    },
+    {
+      "start": 0.3997,
+      "end": 0.4205,
+      "marker": 0.4101,
+      "number": 4
+    },
+    {
+      "start": 0.4482,
+      "end": 0.4852,
+      "marker": 0.4667,
+      "number": 5
+    },
+    {
+      "start": 0.5337,
+      "end": 0.5591,
+      "marker": 0.5464,
+      "number": 6,
+      "name": "The Chicane"
+    },
+    {
+      "start": 0.5846,
+      "end": 0.5984,
+      "marker": 0.5915,
+      "number": 7
+    },
+    {
+      "start": 0.6123,
+      "end": 0.6354,
+      "marker": 0.6239,
+      "number": 8
+    },
+    {
+      "start": 0.6608,
+      "end": 0.6816,
+      "marker": 0.6712,
+      "number": 9
+    },
+    {
+      "start": 0.6978,
+      "end": 0.7255,
+      "marker": 0.7117,
+      "number": 10
+    },
+    {
+      "start": 0.7994,
+      "end": 0.8179,
+      "marker": 0.8086,
+      "number": 11
+    },
+    {
+      "start": 0.8503,
+      "end": 0.8849,
+      "marker": 0.8676,
+      "number": 12
+    },
+    {
+      "start": 0.9127,
+      "end": 0.9635,
+      "marker": 0.9381,
+      "number": 13
+    }
+  ]
+}

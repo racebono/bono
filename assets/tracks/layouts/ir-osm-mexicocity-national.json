@@ -1,0 +1,129 @@
+{
+  "name": "Autódromo Hermanos Rodríguez - National",
+  "length": 3845,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0921,
+      "marker": 0.096,
+      "end": 0.0985,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.0998,
+      "marker": 0.1011,
+      "end": 0.105,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.3099,
+      "marker": 0.3164,
+      "end": 0.3242,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.3332,
+      "marker": 0.3397,
+      "end": 0.3449,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3475,
+      "marker": 0.3527,
+      "end": 0.3605,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.5122,
+      "marker": 0.5225,
+      "end": 0.5524,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.5692,
+      "marker": 0.577,
+      "end": 0.5848,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5952,
+      "marker": 0.6016,
+      "end": 0.612,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.6146,
+      "marker": 0.6302,
+      "end": 0.6405,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.6678,
+      "marker": 0.6768,
+      "end": 0.682,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.6833,
+      "marker": 0.6872,
+      "end": 0.6898,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.6911,
+      "marker": 0.695,
+      "end": 0.7002,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.7054,
+      "marker": 0.7106,
+      "end": 0.7209,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 14,
+      "start": 0.7404,
+      "marker": 0.7521,
+      "end": 0.7598,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 15,
+      "start": 0.8688,
+      "marker": 0.9608,
+      "end": 0.9829,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.939,
+  "pitexit": 0.0921
+}

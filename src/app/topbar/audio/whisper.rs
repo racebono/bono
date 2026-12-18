@@ -98,6 +98,10 @@ pub struct Whisper {
     client: reqwest::Client,
     files: super::ModelFiles,
     parakeet: parakeet::Files,
+    /// Whether any STT download was active on the previous poll (to trigger an immediate disk refresh).
+    had_active_download: bool,
+    /// Whether any STT deletion task was running on the previous poll (to settle post-delete immediately).
+    had_running_deletion: bool,
 }
 
 impl Whisper {
@@ -165,6 +169,8 @@ impl Whisper {
             pref_path,
             threads,
             files,
+            had_active_download: false,
+            had_running_deletion: false,
         }
     }
 
@@ -690,13 +696,34 @@ impl Whisper {
             ctx.update(rt);
         }
         let gpu = *config.get().whisper_gpu();
-        // While a model is deleted, a check from before may still find it: what's loaded stays
+        // While a model is deleted, a check from before may still find it: what's loaded stays.
+        // Settle deletions on every catalog model too so closing the menu doesn't leave them pending.
         self.parakeet.shown_on_disk(rt, &self.files);
         let files = self.files.clone();
-        let turbo_deleted = (self.recommended(rt)).is_some_and(|model| {
-            model.on_disk(rt, &files);
-            model.deletion.pending()
-        });
+        let mut turbo_deleted = false;
+        let mut any_downloading = self.parakeet.progress().is_some();
+        let mut any_running_deletion = self.parakeet.deletion_running();
+        if let Some(catalog) = self.catalog_mut(rt) {
+            for model in catalog {
+                if model.deletion.pending() {
+                    let _ = model.on_disk(rt, &files);
+                    any_running_deletion |= model.deletion.running();
+                }
+                if model.file == RECOMMENDED {
+                    turbo_deleted = model.deletion.pending();
+                }
+                if model.download().is_some() {
+                    any_downloading = true;
+                }
+            }
+        }
+        if (self.had_active_download && !any_downloading)
+            || (self.had_running_deletion && !any_running_deletion)
+        {
+            self.files.refresh();
+        }
+        self.had_active_download = any_downloading;
+        self.had_running_deletion = any_running_deletion;
         let deleting = self.parakeet.deleting() || turbo_deleted;
         let target = self.target(&config.get(), getting).filter(|_| !deleting);
         if let Some(target) = target {
@@ -921,6 +948,28 @@ impl Whisper {
             true => Engine::Parakeet,
             false => Engine::Whisper,
         })
+    }
+
+    /// Whether the speech-to-text catalog, model load, download, deletion, or unstarted setup is in flight.
+    /// Failed setup downloads (`setup_started == true` with no active download) or an unavailable
+    /// Whisper catalog do not count as pending.
+    pub fn has_pending_work(&self) -> bool {
+        let pending_setup = match self.setup {
+            Some(Engine::Parakeet) => !self.setup_started,
+            Some(Engine::Whisper) => {
+                !self.setup_started
+                    && matches!(&self.catalog, MaybeDone::Done(Some(catalog))
+                        if catalog.iter().any(|model| model.file == RECOMMENDED))
+            }
+            None => false,
+        };
+        self.loading()
+            || pending_setup
+            || self.parakeet.deleting()
+            || matches!(self.catalog, MaybeDone::Task(_))
+            || self.parakeet.progress().is_some()
+            || matches!(&self.catalog, MaybeDone::Done(Some(catalog))
+                if catalog.iter().any(|m| m.download().is_some() || m.deletion.pending()))
     }
 
     fn loading(&self) -> bool {
@@ -2528,7 +2577,28 @@ mod tests {
             client: reqwest::Client::new(),
             files: super::super::ModelFiles::new(),
             parakeet: parakeet::Files::new(pref_path),
+            had_active_download: false,
+            had_running_deletion: false,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_or_unavailable_setup_does_not_keep_pending_work_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let pref = Utf8Path::from_path(dir.path()).unwrap();
+        let mut stt = whisper(pref);
+
+        // Unavailable Whisper catalog (`Done(None)`) cannot start Whisper setup.
+        stt.setup = Some(Engine::Whisper);
+        assert!(!stt.has_pending_work());
+
+        // Parakeet setup waiting for initial disk scan IS pending until started.
+        stt.setup = Some(Engine::Parakeet);
+        assert!(stt.has_pending_work());
+
+        // Once started with no active download (e.g., download failed), it stops being pending.
+        stt.setup_started = true;
+        assert!(!stt.has_pending_work());
     }
 
     async fn config(dir: &Path) -> Config {

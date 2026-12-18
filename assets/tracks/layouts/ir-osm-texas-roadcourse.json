@@ -1,0 +1,89 @@
+{
+  "name": "[Legacy] Texas Motor Speedway - 2009 - Road Course Combined",
+  "length": 3658.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.996,
+      "marker": 0.0027,
+      "end": 0.0081,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 2,
+      "start": 0.0659,
+      "marker": 0.0727,
+      "end": 0.0794,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.1238,
+      "marker": 0.2032,
+      "end": 0.2503,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 4,
+      "start": 0.2544,
+      "marker": 0.2571,
+      "end": 0.2921,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 5,
+      "start": 0.3324,
+      "marker": 0.3594,
+      "end": 0.3701,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.4186,
+      "marker": 0.4307,
+      "end": 0.4724,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.6043,
+      "marker": 0.6151,
+      "end": 0.6568,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.677,
+      "marker": 0.6824,
+      "end": 0.6904,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 9,
+      "start": 0.7053,
+      "marker": 0.7174,
+      "end": 0.7362,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.7739,
+      "marker": 0.8708,
+      "end": 0.9502,
+      "direction": 0,
+      "scale": 5
+    }
+  ],
+  "pitentry": 0.9475,
+  "pitexit": 0.0538
+}

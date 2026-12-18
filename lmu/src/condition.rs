@@ -10,7 +10,7 @@
 //! the telemetry, so it's a handful of questions a session. The setup's steering wheel range also
 //! stands in for the one the plugin interface often reports as 0 (see `garage::wheel_range`).
 
-use crate::garage;
+use crate::{LocalApi, garage};
 use bono_sim::{
     setup::{Setup, SetupSource},
     sys::bono_telemetry,
@@ -26,7 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const URL: &str = "http://localhost:6397/rest/garage/getVehicleCondition";
+const PATH: &str = "/rest/garage/getVehicleCondition";
+/// Per-phase I/O timeout for the 1 s damage poll.
+const TIMEOUT: Duration = Duration::from_millis(400);
 /// How often it's asked while the player drives.
 const POLL: Duration = Duration::from_secs(1);
 /// An answer older than this isn't used: the web API stopped answering, so it may be out of date.
@@ -89,15 +91,12 @@ pub struct VehicleCondition {
 
 impl VehicleCondition {
     /// Starts asking the web API. If its thread can't start, the damage stays unknown.
-    pub fn start() -> Self {
-        // Asked every second: anything slow means it isn't answering. About 1.5 s in all
-        let agent = crate::local_agent(Duration::from_millis(400));
-        // The setup's answer is longer, and it's asked rarely. About 3 s in all
-        let setup_agent = crate::local_agent(Duration::from_millis(750));
+    pub fn start(api: LocalApi) -> Self {
+        let condition_api = api.clone();
         Self::with(
             POLL,
-            move || fetch(&agent),
-            move || garage::fetch(&setup_agent),
+            move || fetch(&condition_api),
+            move || garage::fetch(&api),
         )
     }
 
@@ -242,11 +241,11 @@ impl VehicleCondition {
 }
 
 impl Drop for VehicleCondition {
-    /// Waits for the thread, as the DLL may be unloaded next. This runs on the game's thread when the
-    /// game closes: a request in flight holds it for up to the request's timeouts, about 1.5 s (3 s
-    /// for the setup's), and
-    /// only if the web API stops answering just then. Not waiting would leave the thread running code
-    /// that is gone.
+    /// Waits for the thread, as the DLL may be unloaded next. This runs on the game's thread when
+    /// the game closes; `bono_lmu_close` shuts down the shared `LocalApi` first so no further
+    /// requests start and at most one in-progress connect (`CONNECT_TIMEOUT`) or active read
+    /// (`TIMEOUT` / `DEFAULT_STEP_TIMEOUT`) can wait. Not waiting would leave the thread running
+    /// code that is gone.
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
             self.stop();
@@ -345,14 +344,8 @@ impl Shared {
     }
 }
 
-fn fetch(agent: &ureq::Agent) -> Option<Condition> {
-    let body = agent
-        .get(URL)
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
+fn fetch(api: &LocalApi) -> Option<Condition> {
+    let body = api.get_with_timeout(PATH, TIMEOUT)?;
     parse(&body)
 }
 

@@ -1,0 +1,115 @@
+{
+  "name": "MotorLand Aragón - National",
+  "length": 2594,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.9976,
+      "marker": 0.0109,
+      "end": 0.0241,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.0473,
+      "marker": 0.0587,
+      "end": 0.0776,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.106,
+      "marker": 0.123,
+      "end": 0.1363,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.1439,
+      "marker": 0.1647,
+      "end": 0.1723,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2196,
+      "marker": 0.2272,
+      "end": 0.2347,
+      "direction": 0,
+      "scale": 1,
+      "name": "Variante FIA"
+    },
+    {
+      "number": 6,
+      "start": 0.2385,
+      "marker": 0.2461,
+      "end": 0.2556,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.2896,
+      "marker": 0.2991,
+      "end": 0.3067,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 8,
+      "start": 0.3389,
+      "marker": 0.3445,
+      "end": 0.3521,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.4979,
+      "marker": 0.5111,
+      "end": 0.5244,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.5414,
+      "marker": 0.5509,
+      "end": 0.5603,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.6114,
+      "marker": 0.6209,
+      "end": 0.6361,
+      "direction": 0,
+      "scale": 3,
+      "name": "Variante FIM"
+    },
+    {
+      "number": 12,
+      "start": 0.8632,
+      "marker": 0.8746,
+      "end": 0.8859,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.92,
+      "marker": 0.9333,
+      "end": 0.9768,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.6761,
+  "pitexit": 0.9716
+}

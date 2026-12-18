@@ -68,6 +68,15 @@ pub(crate) fn telemetry_text(text: &str) -> String {
     quoted(text, TELEMETRY_TEXT_CHARS)
 }
 
+/// Characters that could break single-line output or spoof text direction at the model boundary.
+pub(crate) fn is_unsafe_telemetry_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+}
+
 /// [`telemetry_text`], cut after `max_chars` characters
 pub(crate) fn quoted(text: &str, max_chars: usize) -> String {
     let mut escaped = String::from("\"");
@@ -75,9 +84,7 @@ pub(crate) fn quoted(text: &str, max_chars: usize) -> String {
         match c {
             '\"' => escaped.push_str("\\\""),
             '\\' => escaped.push_str("\\\\"),
-            c if c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') =>
-            {
+            c if is_unsafe_telemetry_char(c) => {
                 let _ = write!(escaped, "\\u{{{:04x}}}", c as u32);
             }
             c => escaped.push(c),
@@ -2131,9 +2138,9 @@ fn service_details(me: &Row) -> Vec<String> {
 // --------------------------------------------------------------------------- track description
 
 // The app may save the track's description next to the database as track.json at the start of
-// each session, from Lovely Sim Racing's lovely-track-data (CC BY-NC-SA 4.0). Positions in it are
+// each session, from Bono's bundled track catalog (`assets/tracks/`). Positions in it are
 // fractions of the lap from the start/finish line.
-const TRACK_SOURCE: &str = "Lovely Sim Racing, lovely-track-data (github.com/Lovely-Sim-Racing/lovely-track-data), CC BY-NC-SA 4.0";
+const TRACK_SOURCE: &str = "Bono track catalog (MIT / ODbL; see assets/tracks/ATTRIBUTION.md)";
 
 /// Turn "scale": 1 (hairpin) to 6 (wide).
 fn tightness(scale: i64) -> Option<&'static str> {
@@ -2315,12 +2322,14 @@ fn num(value: &Json, key: &str) -> Option<f64> {
 /// among all the description's turns, named or not. Not escaped: corners are stored under it.
 fn turn_label(index: usize, turn: &Json) -> String {
     let label = [
-        turn.get("number").filter(|n| !n.is_null()).map(|n| {
-            format!(
-                "T{}",
-                n.as_str().map_or_else(|| n.to_string(), str::to_owned)
-            )
-        }),
+        turn.get("number")
+            .filter(|n| !n.is_null() && n.as_str() != Some(""))
+            .map(|n| {
+                format!(
+                    "T{}",
+                    n.as_str().map_or_else(|| n.to_string(), str::to_owned)
+                )
+            }),
         turn.get("name")
             .and_then(Json::as_str)
             .filter(|n| !n.is_empty())
@@ -4523,8 +4532,8 @@ mod tests {
     fn unnamed_turns_are_numbered_among_all_the_turns() {
         let mut track = serde_json::json!({
             "turn": [
-                {"name": "", "start": 0.1, "end": 0.2},
-                {"name": "Hotel", "start": 0.3, "end": 0.4},
+                {"number": "", "name": "", "start": 0.1, "end": 0.2},
+                {"number": "", "name": "Hotel", "start": 0.3, "end": 0.4},
                 // Not placed, so no corner: still the lap's third turn
                 {"marker": 0.5},
                 {"number": null, "start": 0.6, "end": 0.7, "direction": 1},

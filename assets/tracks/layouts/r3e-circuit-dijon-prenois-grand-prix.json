@@ -1,0 +1,63 @@
+{
+  "name": "Circuit Dijon-Prenois - Grand Prix",
+  "length": 3717.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0942,
+      "end": 0.1856,
+      "marker": 0.1399,
+      "number": 1,
+      "name": "Double-Droite de Villeroy"
+    },
+    {
+      "start": 0.1883,
+      "end": 0.3013,
+      "marker": 0.2448,
+      "number": 2,
+      "name": "Sablières Esses"
+    },
+    {
+      "start": 0.304,
+      "end": 0.3726,
+      "marker": 0.3383,
+      "number": 3,
+      "name": "Gauche de la Bretelle"
+    },
+    {
+      "start": 0.4157,
+      "end": 0.4775,
+      "marker": 0.4466,
+      "number": 4,
+      "name": "Parabolique"
+    },
+    {
+      "start": 0.5219,
+      "end": 0.5784,
+      "marker": 0.5502,
+      "number": 5,
+      "name": "Double Gauche de la Bretelle"
+    },
+    {
+      "start": 0.5798,
+      "end": 0.6147,
+      "marker": 0.5973,
+      "number": 6,
+      "name": "Gorjolies"
+    },
+    {
+      "start": 0.6188,
+      "end": 0.6726,
+      "marker": 0.6457,
+      "number": 7,
+      "name": "Combe"
+    },
+    {
+      "start": 0.6968,
+      "end": 0.8152,
+      "marker": 0.756,
+      "number": 8,
+      "name": "Courbe de Pouas"
+    }
+  ]
+}

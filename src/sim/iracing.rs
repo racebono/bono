@@ -40,7 +40,7 @@ impl IRacing {
 
 impl SimulatorInfo for IRacing {
     const NAME: &'static str = "iRacing";
-    /// Lovely Sim Racing's track data's id for it
+    /// Bono track catalog id for it
     const TRACK_DATA_ID: &'static str = "iracing";
     /// Mostly installed with its own launcher; Steam reporting it running isn't needed to follow
     /// it, since its process is

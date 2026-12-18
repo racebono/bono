@@ -1,0 +1,56 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - Porsche Experience Center - East",
+  "country": "Germany",
+  "length": 1657,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.113458,
+      "end": 0.184671,
+      "marker": 0.149065
+    },
+    {
+      "number": 2,
+      "start": 0.214243,
+      "end": 0.271575,
+      "marker": 0.242909
+    },
+    {
+      "number": 3,
+      "start": 0.33796,
+      "end": 0.427278,
+      "marker": 0.382619
+    },
+    {
+      "number": 4,
+      "start": 0.621605,
+      "end": 0.669885,
+      "marker": 0.645745
+    },
+    {
+      "number": 5,
+      "start": 0.670489,
+      "end": 0.705492,
+      "marker": 0.68799
+    },
+    {
+      "number": 6,
+      "start": 0.706095,
+      "end": 0.806276,
+      "marker": 0.756186
+    },
+    {
+      "number": 7,
+      "start": 0.841883,
+      "end": 0.871454,
+      "marker": 0.856669
+    },
+    {
+      "number": 8,
+      "start": 0.872058,
+      "end": 0.913096,
+      "marker": 0.892577
+    }
+  ]
+}

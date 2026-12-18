@@ -1,0 +1,39 @@
+{
+  "name": "Charlotte Motor Speedway - Oval",
+  "country": "USA",
+  "length": 2345,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099787,
+      "end": 0.249467,
+      "marker": 0.174627
+    },
+    {
+      "number": 2,
+      "start": 0.249893,
+      "end": 0.399147,
+      "marker": 0.32452
+    },
+    {
+      "number": 3,
+      "start": 0.598721,
+      "end": 0.748401,
+      "marker": 0.673561
+    },
+    {
+      "number": 4,
+      "start": 0.748827,
+      "end": 0.898081,
+      "marker": 0.823454
+    },
+    {
+      "number": 5,
+      "name": "The Kink",
+      "start": 0.936887,
+      "end": 0.990618,
+      "marker": 0.963753
+    }
+  ]
+}

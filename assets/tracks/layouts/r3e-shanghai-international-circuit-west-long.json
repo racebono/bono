@@ -1,0 +1,135 @@
+{
+  "name": "Shanghai International Circuit - West Long",
+  "length": 3100.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1285,
+      "marker": 0.1333,
+      "end": 0.1397,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.2923,
+      "marker": 0.3003,
+      "end": 0.3083,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.334,
+      "marker": 0.3405,
+      "end": 0.3437,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.3453,
+      "marker": 0.3485,
+      "end": 0.3533,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.3549,
+      "marker": 0.3613,
+      "end": 0.3694,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.4352,
+      "marker": 0.4416,
+      "end": 0.4448,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.4464,
+      "marker": 0.4481,
+      "end": 0.4577,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.4705,
+      "marker": 0.4786,
+      "end": 0.4802,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.4818,
+      "marker": 0.485,
+      "end": 0.4914,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.493,
+      "marker": 0.4994,
+      "end": 0.5091,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 11,
+      "start": 0.5203,
+      "marker": 0.5251,
+      "end": 0.5396,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 12,
+      "start": 0.546,
+      "marker": 0.5524,
+      "end": 0.5556,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.5573,
+      "marker": 0.5621,
+      "end": 0.591,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.7564,
+      "marker": 0.7676,
+      "end": 0.7789,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.7885,
+      "marker": 0.7949,
+      "end": 0.803,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 16,
+      "start": 0.88,
+      "marker": 0.8881,
+      "end": 0.8961,
+      "direction": 0,
+      "scale": 1
+    }
+  ]
+}

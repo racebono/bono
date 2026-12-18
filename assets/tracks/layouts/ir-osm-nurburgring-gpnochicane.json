@@ -1,0 +1,134 @@
+{
+  "name": "Nürburgring Grand-Prix-Strecke - BES/WEC",
+  "length": 5072.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0713,
+      "marker": 0.0772,
+      "end": 0.0958,
+      "direction": 1,
+      "scale": 1,
+      "name": "Variante 24h-Rennen"
+    },
+    {
+      "number": 2,
+      "start": 0.1016,
+      "marker": 0.1232,
+      "end": 0.1319,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1417,
+      "marker": 0.1642,
+      "end": 0.1769,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.1789,
+      "marker": 0.1867,
+      "end": 0.1955,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 5,
+      "start": 0.2717,
+      "marker": 0.2795,
+      "end": 0.2942,
+      "direction": 0,
+      "scale": 3,
+      "name": "Ford-Kurve"
+    },
+    {
+      "number": 6,
+      "start": 0.3049,
+      "marker": 0.3128,
+      "end": 0.3274,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.4183,
+      "marker": 0.4261,
+      "end": 0.4496,
+      "direction": 1,
+      "scale": 2,
+      "name": "Goodyear-Kehre"
+    },
+    {
+      "number": 8,
+      "start": 0.5004,
+      "marker": 0.5043,
+      "end": 0.5229,
+      "direction": 0,
+      "scale": 3,
+      "name": "Michael-Schumacher-S"
+    },
+    {
+      "number": 9,
+      "start": 0.5258,
+      "marker": 0.5346,
+      "end": 0.5415,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.6118,
+      "marker": 0.6187,
+      "end": 0.6275,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.649,
+      "marker": 0.6549,
+      "end": 0.6744,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.737,
+      "marker": 0.7448,
+      "end": 0.7555,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 13,
+      "start": 0.8347,
+      "marker": 0.8386,
+      "end": 0.8435,
+      "direction": 0,
+      "scale": 2,
+      "name": "NGK-Schikane"
+    },
+    {
+      "number": 14,
+      "start": 0.8454,
+      "marker": 0.8494,
+      "end": 0.8601,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 15,
+      "start": 0.8836,
+      "marker": 0.8982,
+      "end": 0.9129,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.8573,
+  "pitexit": 0.0499
+}

@@ -1,0 +1,39 @@
+{
+  "name": "Kansas Speedway - Oval",
+  "country": "USA",
+  "length": 2461,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099959,
+      "end": 0.249898,
+      "marker": 0.174929
+    },
+    {
+      "number": 2,
+      "start": 0.250305,
+      "end": 0.399837,
+      "marker": 0.325071
+    },
+    {
+      "number": 3,
+      "start": 0.599756,
+      "end": 0.749695,
+      "marker": 0.674726
+    },
+    {
+      "number": 4,
+      "start": 0.750102,
+      "end": 0.899634,
+      "marker": 0.824868
+    },
+    {
+      "number": 5,
+      "name": "Tri-Oval",
+      "start": 0.947582,
+      "end": 0.997156,
+      "marker": 0.972369
+    }
+  ]
+}

@@ -1,21 +1,16 @@
 //! The player's garage setup, from LMU's own local web API (the one its UI uses): the plugin
 //! interface has none. Only `condition`'s thread asks it, at the moments it names.
 
+use crate::LocalApi;
 use bono_sim::setup::{Setting, Setup};
 use serde_json::{Map, Value};
 
-const URL: &str = "http://localhost:6397/rest/garage/getPlayerGarageData";
+const PATH: &str = "/rest/garage/getPlayerGarageData";
 
 /// The garage setup now, or `None` if the web API didn't answer with one. It blocks for the
 /// request, so it's only for `condition`'s thread.
-pub fn fetch(agent: &ureq::Agent) -> Option<Setup> {
-    let body = agent
-        .get(URL)
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
+pub fn fetch(api: &LocalApi) -> Option<Setup> {
+    let body = api.get(PATH)?;
     parse(&body)
 }
 

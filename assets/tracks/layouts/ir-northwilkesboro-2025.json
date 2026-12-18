@@ -1,0 +1,32 @@
+{
+  "name": "North Wilkesboro Speedway - Oval",
+  "country": "USA",
+  "length": 823,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100851,
+      "end": 0.251519,
+      "marker": 0.176185
+    },
+    {
+      "number": 2,
+      "start": 0.252734,
+      "end": 0.403402,
+      "marker": 0.328068
+    },
+    {
+      "number": 3,
+      "start": 0.605103,
+      "end": 0.755772,
+      "marker": 0.680437
+    },
+    {
+      "number": 4,
+      "start": 0.756987,
+      "end": 0.907655,
+      "marker": 0.832321
+    }
+  ]
+}

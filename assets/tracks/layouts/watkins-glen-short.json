@@ -1,0 +1,91 @@
+{
+  "name": "Watkins Glen International (Short)",
+  "country": "US",
+  "length": 3948,
+  "pitentry": 0.9136,
+  "pitexit": 0.0864,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Ninety",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.0343,
+      "marker": 0.0407,
+      "end": 0.0572
+    },
+    {
+      "number": 2,
+      "name": "The Esses",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.1105,
+      "marker": 0.1296,
+      "end": 0.1677
+    },
+    {
+      "number": 3,
+      "name": "The Esses",
+      "direction": 0,
+      "scale": 5,
+      "start": 0.1817,
+      "marker": 0.188,
+      "end": 0.2211
+    },
+    {
+      "number": 4,
+      "name": "The Esses",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.2363,
+      "marker": 0.2674,
+      "end": 0.2986
+    },
+    {
+      "name": "Inner Loop",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.4333,
+      "marker": 0.466,
+      "end": 0.4917
+    },
+    {
+      "number": 5,
+      "name": "Outer Loop",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.5069,
+      "marker": 0.5895,
+      "end": 0.5997
+    },
+    {
+      "number": 6,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.756,
+      "marker": 0.7814,
+      "end": 0.789
+    },
+    {
+      "number": 7,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8373,
+      "marker": 0.8436,
+      "end": 0.8678
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.8678,
+      "end": 0.0343
+    },
+    {
+      "name": "Backstretch",
+      "start": 0.2986,
+      "end": 0.4333
+    }
+  ]
+}

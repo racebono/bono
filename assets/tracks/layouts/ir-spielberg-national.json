@@ -1,0 +1,47 @@
+{
+  "name": "Red Bull Ring - National",
+  "country": "Austria",
+  "length": 2312,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Niki Lauda",
+      "start": 0.166955,
+      "end": 0.222751,
+      "marker": 0.194853
+    },
+    {
+      "number": 2,
+      "start": 0.331747,
+      "end": 0.421713,
+      "marker": 0.37673
+    },
+    {
+      "number": 3,
+      "start": 0.430363,
+      "end": 0.488754,
+      "marker": 0.459559
+    },
+    {
+      "number": 4,
+      "start": 0.489187,
+      "end": 0.57526,
+      "marker": 0.532223
+    },
+    {
+      "number": 5,
+      "name": "Jochen Rindtbocht",
+      "start": 0.741782,
+      "end": 0.810121,
+      "marker": 0.775952
+    },
+    {
+      "number": 6,
+      "name": "A1",
+      "start": 0.834775,
+      "end": 0.908304,
+      "marker": 0.87154
+    }
+  ]
+}

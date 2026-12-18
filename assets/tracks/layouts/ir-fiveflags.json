@@ -1,0 +1,32 @@
+{
+  "name": "Five Flags Speedway",
+  "country": "USA",
+  "length": 780,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1,
+      "end": 0.25,
+      "marker": 0.175
+    },
+    {
+      "number": 2,
+      "start": 0.251282,
+      "end": 0.4,
+      "marker": 0.325641
+    },
+    {
+      "number": 3,
+      "start": 0.6,
+      "end": 0.75,
+      "marker": 0.675
+    },
+    {
+      "number": 4,
+      "start": 0.751282,
+      "end": 0.9,
+      "marker": 0.825641
+    }
+  ]
+}

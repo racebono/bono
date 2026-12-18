@@ -3,7 +3,6 @@ use rand::{
     distr::{Distribution, Uniform},
     rngs::{ThreadRng, Xoshiro128PlusPlus},
 };
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use wide::f32x4;
 
@@ -459,19 +458,19 @@ fn sum_squares_scalar(pre: &[f32], post: &[f32]) -> f32 {
 }
 
 // The vector math is written directly inside these `#[target_feature]` functions because
-// closures inherit their target features, so the intrinsics in rayon's `fold`/`reduce` get
-// inlined. Through a generic helper or `Add`/`Mul` impls they'd be compiled without the
-// features, turning every vector operation into a function call.
+// closures inherit their target features, so the intrinsics in `fold` get inlined. Through a
+// generic helper or `Add`/`Mul` impls they'd be compiled without the features, turning every
+// vector operation into a function call.
+// Runs sequentially rather than via Rayon: audio slices are short and initializing Rayon's
+// global pool permanently spawns one OS thread per logical core.
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 fn sum_squares_16(samples: &[f32]) -> f32 {
     let (pre, samples, post) = unsafe { samples.align_to::<__m512>() };
-    let zero = || _mm512_setzero_ps();
     let sum = samples
-        .par_iter()
-        .fold(zero, |acc, &x| _mm512_fmadd_ps(x, x, acc))
-        .reduce(zero, |lhs, rhs| _mm512_add_ps(lhs, rhs));
+        .iter()
+        .fold(_mm512_setzero_ps(), |acc, &x| _mm512_fmadd_ps(x, x, acc));
     return sum_squares_scalar(pre, post) + reduce_add_16(sum);
 }
 
@@ -479,11 +478,9 @@ fn sum_squares_16(samples: &[f32]) -> f32 {
 #[target_feature(enable = "avx")]
 fn sum_squares_8(samples: &[f32]) -> f32 {
     let (pre, samples, post) = unsafe { samples.align_to::<__m256>() };
-    let zero = || _mm256_setzero_ps();
-    let sum = samples
-        .par_iter()
-        .fold(zero, |acc, &x| _mm256_add_ps(acc, _mm256_mul_ps(x, x)))
-        .reduce(zero, |lhs, rhs| _mm256_add_ps(lhs, rhs));
+    let sum = samples.iter().fold(_mm256_setzero_ps(), |acc, &x| {
+        _mm256_add_ps(acc, _mm256_mul_ps(x, x))
+    });
     return sum_squares_scalar(pre, post) + reduce_add_8(sum);
 }
 
@@ -491,21 +488,17 @@ fn sum_squares_8(samples: &[f32]) -> f32 {
 #[target_feature(enable = "fma")]
 fn sum_squares_8_fma(samples: &[f32]) -> f32 {
     let (pre, samples, post) = unsafe { samples.align_to::<__m256>() };
-    let zero = || _mm256_setzero_ps();
     let sum = samples
-        .par_iter()
-        .fold(zero, |acc, &x| _mm256_fmadd_ps(x, x, acc))
-        .reduce(zero, |lhs, rhs| _mm256_add_ps(lhs, rhs));
+        .iter()
+        .fold(_mm256_setzero_ps(), |acc, &x| _mm256_fmadd_ps(x, x, acc));
     return sum_squares_scalar(pre, post) + reduce_add_8(sum);
 }
 
 fn sum_squares_4(samples: &[f32]) -> f32 {
     let (pre, samples, post) = unsafe { samples.align_to::<f32x4>() };
-    let zero = || f32x4::splat(0.0);
     let sum = samples
-        .par_iter()
-        .fold(zero, |acc, &x| x.mul_add(x, acc))
-        .reduce(zero, |lhs, rhs| lhs + rhs);
+        .iter()
+        .fold(f32x4::splat(0.0), |acc, &x| x.mul_add(x, acc));
     return sum_squares_scalar(pre, post) + unsafe { reduce_add(sum) };
 }
 

@@ -1,0 +1,64 @@
+{
+  "name": "Snetterton Circuit - 200",
+  "country": "England",
+  "length": 3163,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Riches",
+      "start": 0.093266,
+      "end": 0.175466,
+      "marker": 0.134366
+    },
+    {
+      "number": 2,
+      "name": "Wilson",
+      "start": 0.232374,
+      "end": 0.252924,
+      "marker": 0.242649
+    },
+    {
+      "number": 3,
+      "name": "Chapman Curve",
+      "start": 0.253241,
+      "end": 0.268732,
+      "marker": 0.260986
+    },
+    {
+      "number": 4,
+      "name": "Brundle",
+      "start": 0.532722,
+      "end": 0.572242,
+      "marker": 0.552482
+    },
+    {
+      "number": 5,
+      "name": "Nelson",
+      "start": 0.575403,
+      "end": 0.607019,
+      "marker": 0.591211
+    },
+    {
+      "number": 6,
+      "name": "Bomb Hole",
+      "start": 0.635473,
+      "end": 0.695542,
+      "marker": 0.665507
+    },
+    {
+      "number": 7,
+      "name": "Coram",
+      "start": 0.705027,
+      "end": 0.822004,
+      "marker": 0.763516
+    },
+    {
+      "number": 8,
+      "name": "Murrays",
+      "start": 0.825166,
+      "end": 0.866266,
+      "marker": 0.845716
+    }
+  ]
+}

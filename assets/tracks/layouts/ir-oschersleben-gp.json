@@ -1,0 +1,74 @@
+{
+  "name": "Motorsport Arena Oschersleben - Grand Prix",
+  "country": "Germany",
+  "length": 3610,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.110803,
+      "end": 0.139889,
+      "marker": 0.125346
+    },
+    {
+      "number": 2,
+      "name": "Hotel",
+      "start": 0.141274,
+      "end": 0.207756,
+      "marker": 0.174515
+    },
+    {
+      "number": 3,
+      "name": "Hasseroder",
+      "start": 0.265928,
+      "end": 0.304709,
+      "marker": 0.285319
+    },
+    {
+      "number": 4,
+      "name": "Triple",
+      "start": 0.385042,
+      "end": 0.466759,
+      "marker": 0.4259
+    },
+    {
+      "number": 5,
+      "start": 0.468144,
+      "end": 0.516898,
+      "marker": 0.492521
+    },
+    {
+      "number": 6,
+      "name": "Schikane",
+      "start": 0.535734,
+      "end": 0.578947,
+      "marker": 0.557341
+    },
+    {
+      "number": 7,
+      "start": 0.581717,
+      "end": 0.612188,
+      "marker": 0.596953
+    },
+    {
+      "number": 8,
+      "name": "Shell S",
+      "start": 0.744321,
+      "end": 0.806371,
+      "marker": 0.775346
+    },
+    {
+      "number": 9,
+      "start": 0.844321,
+      "end": 0.876731,
+      "marker": 0.860526
+    },
+    {
+      "number": 10,
+      "name": "Sachsen-Anhalt Kurve",
+      "start": 0.898615,
+      "end": 0.933795,
+      "marker": 0.916205
+    }
+  ]
+}

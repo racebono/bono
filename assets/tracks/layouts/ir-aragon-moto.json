@@ -1,0 +1,110 @@
+{
+  "name": "MotorLand Aragón - Motorcycle Grand Prix",
+  "country": "Spain",
+  "length": 5024,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.069068,
+      "end": 0.096537,
+      "marker": 0.082803
+    },
+    {
+      "number": 2,
+      "start": 0.106489,
+      "end": 0.135947,
+      "marker": 0.121218
+    },
+    {
+      "number": 3,
+      "start": 0.159236,
+      "end": 0.191083,
+      "marker": 0.175159
+    },
+    {
+      "number": 4,
+      "start": 0.207006,
+      "end": 0.238854,
+      "marker": 0.22293
+    },
+    {
+      "number": 5,
+      "start": 0.248806,
+      "end": 0.270701,
+      "marker": 0.259753
+    },
+    {
+      "number": 6,
+      "start": 0.274682,
+      "end": 0.292596,
+      "marker": 0.283639
+    },
+    {
+      "number": 7,
+      "start": 0.320462,
+      "end": 0.348328,
+      "marker": 0.334395
+    },
+    {
+      "number": 8,
+      "start": 0.394108,
+      "end": 0.411624,
+      "marker": 0.402866
+    },
+    {
+      "number": 9,
+      "start": 0.414013,
+      "end": 0.433121,
+      "marker": 0.423567
+    },
+    {
+      "number": 10,
+      "start": 0.445064,
+      "end": 0.492237,
+      "marker": 0.46865
+    },
+    {
+      "number": 11,
+      "start": 0.525677,
+      "end": 0.553145,
+      "marker": 0.539411
+    },
+    {
+      "number": 12,
+      "start": 0.590565,
+      "end": 0.614252,
+      "marker": 0.602408
+    },
+    {
+      "number": 13,
+      "start": 0.620223,
+      "end": 0.64371,
+      "marker": 0.631967
+    },
+    {
+      "number": 14,
+      "start": 0.667396,
+      "end": 0.685111,
+      "marker": 0.676254
+    },
+    {
+      "number": 15,
+      "start": 0.689092,
+      "end": 0.704817,
+      "marker": 0.696955
+    },
+    {
+      "number": 16,
+      "start": 0.889729,
+      "end": 0.921178,
+      "marker": 0.905454
+    },
+    {
+      "number": 17,
+      "start": 0.921576,
+      "end": 0.960589,
+      "marker": 0.941083
+    }
+  ]
+}

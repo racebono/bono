@@ -1,0 +1,55 @@
+{
+  "name": "Zhuhai International Circuit - Grand Prix",
+  "length": 4319.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0938,
+      "end": 0.125,
+      "marker": 0.1094,
+      "number": 1
+    },
+    {
+      "start": 0.1875,
+      "end": 0.2014,
+      "marker": 0.1945,
+      "number": 2
+    },
+    {
+      "start": 0.257,
+      "end": 0.2686,
+      "marker": 0.2628,
+      "number": 3
+    },
+    {
+      "start": 0.4052,
+      "end": 0.426,
+      "marker": 0.4156,
+      "number": 4
+    },
+    {
+      "start": 0.5534,
+      "end": 0.5673,
+      "marker": 0.5604,
+      "number": 5
+    },
+    {
+      "start": 0.5974,
+      "end": 0.6159,
+      "marker": 0.6067,
+      "number": 6
+    },
+    {
+      "start": 0.727,
+      "end": 0.7606,
+      "marker": 0.7438,
+      "number": 7
+    },
+    {
+      "start": 0.8891,
+      "end": 0.9099,
+      "marker": 0.8995,
+      "number": 8
+    }
+  ]
+}

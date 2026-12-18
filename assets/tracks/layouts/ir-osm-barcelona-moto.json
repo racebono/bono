@@ -1,0 +1,145 @@
+{
+  "name": "Circuit de Barcelona Catalunya - Moto",
+  "length": 4571.5,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1476,
+      "marker": 0.1552,
+      "end": 0.1661,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.1683,
+      "marker": 0.1814,
+      "end": 0.1869,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.2022,
+      "marker": 0.2142,
+      "end": 0.2886,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.3367,
+      "marker": 0.3432,
+      "end": 0.3946,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.4274,
+      "marker": 0.4405,
+      "end": 0.4514,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.4788,
+      "marker": 0.4973,
+      "end": 0.505,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 7,
+      "start": 0.5225,
+      "marker": 0.5301,
+      "end": 0.54,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5422,
+      "marker": 0.5509,
+      "end": 0.5575,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 9,
+      "start": 0.5935,
+      "marker": 0.6099,
+      "end": 0.6263,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.728,
+      "marker": 0.7356,
+      "end": 0.7444,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.7597,
+      "marker": 0.7706,
+      "end": 0.7739,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 12,
+      "start": 0.7772,
+      "marker": 0.7892,
+      "end": 0.8067,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 13,
+      "start": 0.8089,
+      "marker": 0.811,
+      "end": 0.8154,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 14,
+      "start": 0.8198,
+      "marker": 0.8406,
+      "end": 0.846,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 15,
+      "start": 0.8537,
+      "marker": 0.8591,
+      "end": 0.8668,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 16,
+      "start": 0.8679,
+      "marker": 0.8701,
+      "end": 0.8734,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 17,
+      "start": 0.8897,
+      "marker": 0.8963,
+      "end": 0.9236,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.9486,
+  "pitexit": 0.0372
+}

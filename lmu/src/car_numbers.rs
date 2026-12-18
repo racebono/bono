@@ -2,15 +2,15 @@
 //! have them. They're fetched on the web poller thread and only read when scoring arrives, so the
 //! game's threads never wait on the web API.
 
+use crate::LocalApi;
 use bono_sim::sys::bono_standing;
 use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
-    time::Duration,
 };
 
-const URL: &str = "http://localhost:6397/rest/watch/standings";
+const PATH: &str = "/rest/watch/standings";
 
 /// Each slot's car and its number, as of the last answer.
 #[derive(Default)]
@@ -36,14 +36,8 @@ impl CarSnapshot {
 impl CarNumbers {
     /// Fetches car numbers from LMU's local web API without mutating `CarNumbers`. Returns `None`
     /// if the web API doesn't answer (in time) or returns no cars.
-    pub fn fetch() -> Option<CarSnapshot> {
-        // About 3 s in all
-        let agent = crate::local_agent(Duration::from_millis(750));
-        let body = agent
-            .get(URL)
-            .call()
-            .ok()
-            .and_then(|mut response| response.body_mut().read_to_string().ok())?;
+    pub fn fetch(api: &LocalApi) -> Option<CarSnapshot> {
+        let body = api.get(PATH)?;
         let cars = parse(&body);
         (!cars.is_empty()).then_some(CarSnapshot(cars))
     }

@@ -1,28 +1,36 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use crate::{app::App, config::ArrayStr};
+use crate::{
+    app::{App, RenderScheduler, set_vsync},
+    config::ArrayStr,
+};
 use bono_i18n::t;
 use sdl3::{
-    event::Event,
+    Sdl,
+    event::{Event, WindowEvent},
     filesystem::get_pref_path,
     messagebox::{MessageBoxFlag, show_simple_message_box},
-    sys::{events::SDL_Event, guid::SDL_GUID},
+    sys::guid::SDL_GUID,
 };
-use sdl3_main::{AppResult, MainThreadData, MainThreadToken, app_impl};
 use sha2::Digest;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    ffi::c_void,
     fmt::Display,
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     path::{Path, PathBuf},
-    pin::pin,
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::ThreadId,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncWriteExt, runtime::Runtime, time::MissedTickBehavior};
+use tokio::{
+    io::AsyncWriteExt,
+    runtime::{Handle, Runtime},
+};
 
 #[doc(hidden)]
 pub extern crate std;
@@ -47,41 +55,90 @@ mod task;
 mod track;
 mod update;
 
-struct AppImpl {
-    app: MainThreadData<RefCell<Lifecycle>>,
-    rt: ManuallyDrop<Runtime>,
-}
-
 enum Lifecycle {
-    Loading(task::LocalTask<anyhow::Result<App>>),
+    Loading {
+        task: task::LocalTask<anyhow::Result<App>>,
+        polled: bool,
+    },
     Running(App),
     Failed(StartupError),
     Stopped,
+}
+
+impl Lifecycle {
+    fn wait_timeout(&mut self) -> Duration {
+        match self {
+            Lifecycle::Loading { polled: false, .. } => Duration::ZERO,
+            Lifecycle::Loading { polled: true, .. } => Duration::from_millis(16),
+            Lifecycle::Running(app) => app.wait_timeout(),
+            Lifecycle::Failed(screen) => screen.wait_timeout(),
+            Lifecycle::Stopped => Duration::ZERO,
+        }
+    }
 }
 
 /// Fatal startup errors still need a live, responsive window until the user dismisses them.
 struct StartupError {
     ui: egui_sdl3::EguiCanvas,
     message: String,
+    render: RenderScheduler,
 }
 
 impl StartupError {
-    fn new(error: anyhow::Error) -> anyhow::Result<Self> {
+    fn new(sdl: &Sdl, error: anyhow::Error) -> anyhow::Result<Self> {
         let message = format!("{error:#}");
         log::error!("{}: {message}", t!("error.initializing"));
-        let video = sdl3::init()?.video()?;
+        let video = sdl.video()?;
         let window = video
             .window(t!("error.initializing"), 640, 360)
             .resizable()
             .high_pixel_density()
             .build()?;
+        let mut ui = egui_sdl3::EguiCanvas::new(window);
+        let _ = set_vsync(&mut ui.painter.canvas, 1);
         Ok(Self {
-            ui: egui_sdl3::EguiCanvas::new(window),
+            ui,
             message,
+            render: RenderScheduler::new(),
         })
     }
 
-    fn iterate(&mut self) -> AppResult {
+    fn wait_timeout(&self) -> Duration {
+        self.render
+            .wait_timeout(Instant::now(), Duration::from_millis(250))
+    }
+
+    fn on_event(&mut self, event: &Event) -> Option<ExitCode> {
+        if matches!(
+            event,
+            Event::Quit { .. }
+                | Event::Window {
+                    win_event: WindowEvent::CloseRequested,
+                    ..
+                }
+        ) {
+            return Some(ExitCode::FAILURE);
+        }
+        if let Event::Window {
+            window_id,
+            win_event,
+            ..
+        } = event
+            && *window_id == self.ui.painter.canvas.window().id()
+        {
+            self.render.on_window_event(win_event);
+        }
+        if self.ui.on_event(event).repaint {
+            self.render.mark_dirty();
+        }
+        None
+    }
+
+    fn iterate(&mut self) -> Option<ExitCode> {
+        let now = Instant::now();
+        if !self.render.should_render(now) {
+            return None;
+        }
         let mut dismissed = false;
         self.ui.run(|ctx| {
             let mut ui = egui::Ui::new(
@@ -99,143 +156,325 @@ impl StartupError {
         });
         self.ui.paint();
         self.ui.present();
-        if dismissed {
-            AppResult::Failure
-        } else {
-            AppResult::Continue
-        }
+        self.render
+            .did_render(Instant::now(), self.ui.repaint_delay());
+        dismissed.then_some(ExitCode::FAILURE)
     }
 }
 
-impl Drop for AppImpl {
-    fn drop(&mut self) {
-        {
-            let _guard = self.rt.enter();
-            // SDL objects are disposed on their owning thread while their worker runtime is alive.
-            let _ = self.app.get_on_main_thread(|app| {
-                drop(std::mem::replace(
-                    &mut *app.borrow_mut(),
-                    Lifecycle::Stopped,
-                ));
-            });
-        }
-        // Normal shutdown has already awaited required work through App::iterate. Never join
-        // leftover runtime tasks on the UI thread (also covers an OS-forced early exit).
-        unsafe { ManuallyDrop::take(&mut self.rt) }.shutdown_background();
-    }
+/// Shared main-thread state accessed from the event loop and from SDL's documented
+/// `SDL_EVENT_WINDOW_EXPOSED` (`data1 == 1`) live-resize event watch during OS modal loops
+/// (e.g., Windows drag/resize/system-menu loops where `wait_event_timeout` blocks until release).
+struct LiveResizeContext {
+    main_thread: ThreadId,
+    sdl: Sdl,
+    rt: Handle,
+    lifecycle: RefCell<Lifecycle>,
+    exit_code: Cell<Option<ExitCode>>,
+    in_watch: Cell<bool>,
 }
 
-#[app_impl]
-impl AppImpl {
-    fn app_init() -> Option<Box<Self>> {
-        if let Err(e) = setup_logger() {
-            eprintln!("failed to set up logger: {e}");
-        }
-        log::info!("bono {}", env!("BONO_VERSION"));
-        if let Err(e) = bono_sim::recorder::ensure_vfs() {
-            log::error!("Failed to register bono-vfs: {e}");
-        }
-        let replay = match sim::replay::Options::parse(std::env::args_os().skip(1)) {
-            Ok(replay) => replay,
-            Err(e) => {
-                error_blocking("Replay", e);
-                return None;
-            }
+/// Unregisters `live_resize_watch` before [`LiveResizeContext`] is dropped.
+struct LiveResizeWatch {
+    userdata: *mut c_void,
+}
+
+impl LiveResizeWatch {
+    fn register(ctx: &LiveResizeContext) -> Option<Self> {
+        let userdata = std::ptr::from_ref(ctx) as *mut c_void;
+        let ok = unsafe {
+            sdl3::sys::events::SDL_AddEventWatch(Some(live_resize_watch), userdata)
         };
-        if let Some(options) = replay.as_ref().filter(|options| options.list) {
-            // Reads the recording here, on the main thread: no window exists yet, and Bono exits
-            // once the list is dismissed, so nothing waits on it
-            match sim::replay::list(&options.file) {
-                Ok(text) => {
-                    let _ =
-                        show_simple_message_box(MessageBoxFlag::INFORMATION, "Replay", &text, None);
-                }
-                Err(e) => error_blocking("Replay", format!("{e:#}")),
-            }
+        if !ok {
+            log::warn!(
+                "Failed to register live-resize event watch: {}",
+                sdl3::get_error()
+            );
             return None;
         }
-        match init(MainThreadToken::get()?, replay) {
-            Ok(app) => Some(Box::new(app)),
-            Err(e) => {
-                error_blocking(t!("error.initializing"), e);
-                None
-            }
+        Some(Self { userdata })
+    }
+}
+
+impl Drop for LiveResizeWatch {
+    fn drop(&mut self) {
+        unsafe {
+            sdl3::sys::events::SDL_RemoveEventWatch(Some(live_resize_watch), self.userdata);
         }
     }
+}
 
-    fn app_iterate(&self) -> AppResult {
-        let Some(token) = MainThreadToken::get() else {
-            return AppResult::Continue;
-        };
-
-        let _guard = self.rt.enter();
-        let mut state = self.app.get(token).borrow_mut();
-        if let Lifecycle::Loading(task) = &mut *state {
-            match task.update(self.rt.handle()) {
-                None => return AppResult::Continue,
-                Some(Ok(app)) => *state = Lifecycle::Running(app),
-                Some(Err(e)) => match StartupError::new(e) {
-                    Ok(screen) => *state = Lifecycle::Failed(screen),
-                    Err(e) => {
-                        log::error!("Unable to display startup error: {e}");
-                        return AppResult::Failure;
-                    }
-                },
-            }
-        }
-        match &mut *state {
-            Lifecycle::Running(app) => app.iterate(self.rt.handle()),
-            Lifecycle::Loading(_) => AppResult::Continue,
-            Lifecycle::Failed(screen) => screen.iterate(),
-            Lifecycle::Stopped => AppResult::Success,
-        }
+fn dispatch_event(lifecycle: &mut Lifecycle, rt: &Handle, event: Event) -> Option<ExitCode> {
+    match lifecycle {
+        Lifecycle::Running(app) => app.event(rt, event),
+        Lifecycle::Loading { .. } if matches!(event, Event::Quit { .. }) => Some(ExitCode::SUCCESS),
+        Lifecycle::Loading { .. } => None,
+        Lifecycle::Failed(screen) => screen.on_event(&event),
+        Lifecycle::Stopped => Some(ExitCode::SUCCESS),
     }
+}
 
-    fn app_event(&self, event: &SDL_Event) -> AppResult {
-        let event = Event::from_ll(*event);
-        let mut result = AppResult::Continue;
-        let handle = self.rt.handle().clone();
-
-        if !self.app.get_on_main_thread(|app| {
-            let _guard = handle.enter();
-            result = match &mut *app.borrow_mut() {
-                Lifecycle::Running(app) => app.event(&handle, event),
-                Lifecycle::Loading(_) if matches!(event, Event::Quit { .. }) => AppResult::Success,
-                Lifecycle::Loading(_) => AppResult::Continue,
-                Lifecycle::Failed(screen) => {
-                    if matches!(
-                        event,
-                        Event::Quit { .. }
-                            | Event::Window {
-                                win_event: sdl3::event::WindowEvent::CloseRequested,
-                                ..
-                            }
-                    ) {
-                        AppResult::Failure
-                    } else {
-                        let _ = screen.ui.on_event(&event);
-                        AppResult::Continue
-                    }
+fn step_lifecycle(lifecycle: &mut Lifecycle, sdl: &Sdl, rt: &Handle) -> Option<ExitCode> {
+    if let Lifecycle::Loading { task, polled } = lifecycle {
+        *polled = true;
+        match task.update(rt) {
+            None => return None,
+            Some(Ok(app)) => *lifecycle = Lifecycle::Running(app),
+            Some(Err(e)) => match StartupError::new(sdl, e) {
+                Ok(screen) => *lifecycle = Lifecycle::Failed(screen),
+                Err(e) => {
+                    log::error!("Unable to display startup error: {e}");
+                    return Some(ExitCode::FAILURE);
                 }
-                Lifecycle::Stopped => AppResult::Success,
-            };
-        }) {
-            error_blocking(t!("error.title"), t!("error.handling_event"));
-            return AppResult::Failure;
+            },
         }
+    }
+    match lifecycle {
+        Lifecycle::Running(app) => app.iterate(rt),
+        Lifecycle::Loading { .. } => None,
+        Lifecycle::Failed(screen) => screen.iterate(),
+        Lifecycle::Stopped => Some(ExitCode::SUCCESS),
+    }
+}
 
-        return result;
+/// Pulls one already-queued event from SDL without pumping OS messages (safe inside an event watch).
+fn peep_queued_event() -> Option<Event> {
+    let mut raw = MaybeUninit::<sdl3::sys::events::SDL_Event>::uninit();
+    let count = unsafe {
+        sdl3::sys::events::SDL_PeepEvents(
+            raw.as_mut_ptr(),
+            1,
+            sdl3::sys::events::SDL_GETEVENT,
+            sdl3::sys::events::SDL_EVENT_FIRST.0,
+            sdl3::sys::events::SDL_EVENT_LAST.0,
+        )
+    };
+    if count > 0 {
+        Some(Event::from_ll(unsafe { raw.assume_init() }))
+    } else {
+        None
+    }
+}
+
+/// Keeps background subsystems (PTT/joystick, audio, engineer, spotter, simulators) and live
+/// resize redraws ticking during OS modal drag/resize/system-menu loops.
+///
+/// Relies on SDL3's documented guarantee that `SDL_EVENT_WINDOW_EXPOSED` (with `data1 == 1` for
+/// live-resize updates) is delivered on the main thread and may redraw directly from an event watch.
+unsafe extern "C" fn live_resize_watch(
+    userdata: *mut c_void,
+    event: *mut sdl3::sys::events::SDL_Event,
+) -> bool {
+    if userdata.is_null() || event.is_null() {
+        return true;
+    }
+    let raw = unsafe { *event };
+    if unsafe { raw.r#type } != sdl3::sys::events::SDL_EVENT_WINDOW_EXPOSED.0
+        || unsafe { raw.window.data1 } != 1
+    {
+        return true;
+    }
+    // SAFETY: `LiveResizeWatch::drop` unregisters this callback before `LiveResizeContext` is
+    // dropped, and `main_thread` guards access to the `!Sync` cells below.
+    let ctx = unsafe { &*(userdata as *const LiveResizeContext) };
+    if std::thread::current().id() != ctx.main_thread
+        || ctx.in_watch.get()
+        || ctx.exit_code.get().is_some()
+    {
+        return true;
+    }
+    let Ok(mut lifecycle) = ctx.lifecycle.try_borrow_mut() else {
+        return true;
+    };
+    struct Reset<'a>(&'a Cell<bool>);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    ctx.in_watch.set(true);
+    let _reset = Reset(&ctx.in_watch);
+
+    let _guard = ctx.rt.enter();
+    // Explicitly poll open joysticks via SDL3's documented API rather than relying on SDL's
+    // internal live-resize maintenance hook, so wheel PTT stays responsive during modal loops.
+    unsafe {
+        sdl3::sys::joystick::SDL_UpdateJoysticks();
+    }
+    for queued in std::iter::from_fn(peep_queued_event) {
+        if let Some(code) = dispatch_event(&mut lifecycle, &ctx.rt, queued) {
+            ctx.exit_code.set(Some(code));
+            return true;
+        }
+    }
+    if let Some(code) = dispatch_event(&mut lifecycle, &ctx.rt, Event::from_ll(raw)) {
+        ctx.exit_code.set(Some(code));
+        return true;
+    }
+    if let Some(code) = step_lifecycle(&mut lifecycle, &ctx.sdl, &ctx.rt) {
+        ctx.exit_code.set(Some(code));
+    }
+    true
+}
+
+fn main() -> ExitCode {
+    if let Err(e) = setup_logger() {
+        eprintln!("failed to set up logger: {e}");
+    }
+    log::info!("bono {}", env!("BONO_VERSION"));
+    if let Err(e) = bono_sim::recorder::ensure_vfs() {
+        log::error!("Failed to register bono-vfs: {e}");
+    }
+    let replay = match sim::replay::Options::parse(std::env::args_os().skip(1)) {
+        Ok(replay) => replay,
+        Err(e) => {
+            error_blocking("Replay", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(options) = replay.as_ref().filter(|options| options.list) {
+        // Reads the recording here, on the main thread: no window exists yet, and Bono exits
+        // once the list is dismissed, so nothing waits on it
+        match sim::replay::list(&options.file) {
+            Ok(text) => {
+                let _ =
+                    show_simple_message_box(MessageBoxFlag::INFORMATION, "Replay", &text, None);
+            }
+            Err(e) => error_blocking("Replay", format!("{e:#}")),
+        }
+        return ExitCode::SUCCESS;
     }
 
-    fn app_quit(&self) {
-        let _guard = self.rt.enter();
-        let Some(token) = MainThreadToken::get() else {
-            return;
+    // The talk and session buttons are pressed while the game has focus: without this, SDL
+    // only reports joystick (wheel) buttons to a focused window
+    if !sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1") {
+        log::warn!("Wheel buttons won't work while the game has focus");
+    }
+
+    let sdl = match sdl3::init() {
+        Ok(sdl) => sdl,
+        Err(e) => {
+            error_blocking(t!("error.initializing"), e);
+            return ExitCode::FAILURE;
+        }
+    };
+    // Bono only handles joystick buttons and hotplug, never axes/hats/balls/battery.
+    // Disabling axis motion prevents noisy sim-rig pedals/wheels from waking `wait_event_timeout`
+    // hundreds of times per second while idle.
+    unsafe {
+        use sdl3::sys::events::{
+            SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_JOYSTICK_BALL_MOTION,
+            SDL_EVENT_JOYSTICK_BATTERY_UPDATED, SDL_EVENT_JOYSTICK_HAT_MOTION,
+            SDL_SetEventEnabled,
         };
-        if let Lifecycle::Running(app) = &mut *self.app.get(token).borrow_mut() {
-            app.quit(self.rt.handle());
+        for event_type in [
+            SDL_EVENT_JOYSTICK_AXIS_MOTION,
+            SDL_EVENT_JOYSTICK_BALL_MOTION,
+            SDL_EVENT_JOYSTICK_HAT_MOTION,
+            SDL_EVENT_JOYSTICK_BATTERY_UPDATED,
+        ] {
+            SDL_SetEventEnabled(event_type.0, false);
         }
     }
+    let mut event_pump = match sdl.event_pump() {
+        Ok(pump) => pump,
+        Err(e) => {
+            error_blocking(t!("error.initializing"), e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut rt = match build_runtime() {
+        Ok(rt) => ManuallyDrop::new(rt),
+        Err(e) => {
+            error_blocking(t!("error.initializing"), e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Cap Rayon's global thread pool before any dependency (`lingua`, `tokenizers`) initializes it.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build_global();
+
+    let loading = {
+        let _guard = rt.enter();
+        let handle = rt.handle().clone();
+        let sdl = sdl.clone();
+        // SDL work stays on the main thread; each iteration only polls ready startup work.
+        // File and credential operations yield to workers instead of blocking event delivery.
+        task::LocalTask::spawn_local(async move { App::new(&sdl, &handle, replay).await })
+    };
+    let ctx = Box::new(LiveResizeContext {
+        main_thread: std::thread::current().id(),
+        sdl: sdl.clone(),
+        rt: rt.handle().clone(),
+        lifecycle: RefCell::new(Lifecycle::Loading {
+            task: loading,
+            polled: false,
+        }),
+        exit_code: Cell::new(None),
+        in_watch: Cell::new(false),
+    });
+
+    let exit_code = {
+        let _live_resize_watch = LiveResizeWatch::register(&ctx);
+        loop {
+            if let Some(code) = ctx.exit_code.get() {
+                break code;
+            }
+            let wait = ctx.lifecycle.borrow_mut().wait_timeout();
+            let first = if wait.is_zero() {
+                event_pump.poll_event()
+            } else {
+                // Clamp sub-millisecond waits to 1 ms so wait_event_timeout blocks instead of polling.
+                event_pump.wait_event_timeout(wait.max(Duration::from_millis(1)))
+            };
+            if let Some(code) = ctx.exit_code.get() {
+                break code;
+            }
+
+            let _guard = rt.enter();
+            let mut quit = None;
+            for event in first
+                .into_iter()
+                .chain(std::iter::from_fn(|| event_pump.poll_event()))
+            {
+                let mut lifecycle = ctx.lifecycle.borrow_mut();
+                quit = dispatch_event(&mut lifecycle, rt.handle(), event);
+                if quit.is_some() {
+                    break;
+                }
+            }
+            if let Some(code) = quit.or_else(|| ctx.exit_code.get()) {
+                break code;
+            }
+
+            let done = {
+                let mut lifecycle = ctx.lifecycle.borrow_mut();
+                step_lifecycle(&mut lifecycle, &sdl, rt.handle())
+            };
+            if let Some(code) = done.or_else(|| ctx.exit_code.get()) {
+                break code;
+            }
+        }
+    };
+
+    {
+        let _guard = rt.enter();
+        let mut lifecycle = ctx.lifecycle.borrow_mut();
+        if let Lifecycle::Running(app) = &mut *lifecycle {
+            app.quit(rt.handle());
+        }
+        // SDL objects are disposed on their owning thread while their worker runtime is alive.
+        drop(std::mem::replace(&mut *lifecycle, Lifecycle::Stopped));
+    }
+    drop(ctx);
+    drop(event_pump);
+    drop(sdl);
+    // Normal shutdown has already awaited required work through App::iterate. Never join
+    // leftover runtime tasks on the UI thread (also covers an OS-forced early exit).
+    unsafe { ManuallyDrop::take(&mut rt) }.shutdown_background();
+    exit_code
 }
 
 fn setup_logger() -> anyhow::Result<()> {
@@ -270,19 +509,15 @@ fn setup_logger() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn init(token: MainThreadToken, replay: Option<sim::replay::Options>) -> anyhow::Result<AppImpl> {
-    let rt = Runtime::new()?;
-    let handle = rt.handle().clone();
-    let _guard = rt.enter();
-    // SDL work stays on the main thread; each iteration only polls ready startup work.
-    // File and credential operations yield to workers instead of blocking event delivery.
-    let loading = task::LocalTask::spawn_local(async move { App::new(&handle, replay).await });
-    let app = MainThreadData::new(token, RefCell::new(Lifecycle::Loading(loading)));
-    drop(_guard);
-    Ok(AppImpl {
-        app,
-        rt: ManuallyDrop::new(rt),
-    })
+fn build_runtime() -> std::io::Result<Runtime> {
+    // Bono's async work is lightweight I/O (HTTP, watch channels, task coordination); heavy CPU
+    // and SQLite work runs on blocking or dedicated worker threads. Capping reactor workers keeps
+    // idle thread count small on high-core-count CPUs without limiting throughput.
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
 }
 
 pub(crate) fn error(title: &'static str, message: impl Display) {
@@ -643,38 +878,6 @@ mod download_tests {
     async fn download_creates_missing_temp_file() {
         download_over_temp(None, b"new model").await;
     }
-}
-
-pub(crate) fn updating<Fut>(
-    interval: Duration,
-    initial: Fut::Output,
-    mut f: impl FnMut(Instant) -> Fut + Send + 'static,
-) -> tokio::sync::watch::Receiver<Fut::Output>
-where
-    Fut: Future + Send,
-    Fut::Output: Send + Sync + 'static,
-{
-    let (send, recv) = tokio::sync::watch::channel(initial);
-    let mut interval = tokio::time::interval(interval);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    tokio::task::spawn(async move {
-        let mut closed = pin!(send.closed());
-
-        loop {
-            let instant = tokio::select! {
-                instant = interval.tick() => instant,
-                _ = closed.as_mut() => return,
-            };
-
-            tokio::select! {
-                value = pin!(f(instant.into_std())) => if send.send(value).is_err() {
-                    return
-                },
-                _ = closed.as_mut() => return,
-            }
-        }
-    });
-    return recv;
 }
 
 #[cfg(test)]

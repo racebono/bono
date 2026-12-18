@@ -1,0 +1,97 @@
+{
+  "name": "Adelaide Street Circuit",
+  "country": "Australia",
+  "length": 3213,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Senna Chicane",
+      "start": 0.068472,
+      "end": 0.086835,
+      "marker": 0.077653
+    },
+    {
+      "number": 2,
+      "start": 0.087146,
+      "end": 0.10582,
+      "marker": 0.096483
+    },
+    {
+      "number": 3,
+      "start": 0.113601,
+      "end": 0.146281,
+      "marker": 0.129941
+    },
+    {
+      "number": 4,
+      "name": "Wakefield",
+      "start": 0.208528,
+      "end": 0.23685,
+      "marker": 0.222689
+    },
+    {
+      "number": 5,
+      "start": 0.256769,
+      "end": 0.280112,
+      "marker": 0.268441
+    },
+    {
+      "number": 6,
+      "start": 0.305011,
+      "end": 0.323685,
+      "marker": 0.314348
+    },
+    {
+      "number": 7,
+      "start": 0.34765,
+      "end": 0.37037,
+      "marker": 0.35901
+    },
+    {
+      "number": 8,
+      "start": 0.538438,
+      "end": 0.580454,
+      "marker": 0.559446
+    },
+    {
+      "number": 9,
+      "name": "Dequetteville Hairpin",
+      "start": 0.679427,
+      "end": 0.705571,
+      "marker": 0.692499
+    },
+    {
+      "number": 10,
+      "start": 0.719265,
+      "end": 0.734516,
+      "marker": 0.726891
+    },
+    {
+      "number": 11,
+      "name": "Race Course",
+      "start": 0.756303,
+      "end": 0.774977,
+      "marker": 0.76564
+    },
+    {
+      "number": 12,
+      "start": 0.796763,
+      "end": 0.81855,
+      "marker": 0.807656
+    },
+    {
+      "number": 13,
+      "start": 0.845938,
+      "end": 0.878618,
+      "marker": 0.862278
+    },
+    {
+      "number": 14,
+      "name": "Mistral Hairpin",
+      "start": 0.902583,
+      "end": 0.943044,
+      "marker": 0.922814
+    }
+  ]
+}

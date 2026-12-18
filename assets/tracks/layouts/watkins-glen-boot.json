@@ -1,0 +1,126 @@
+{
+  "name": "Watkins Glen International (Boot)",
+  "country": "US",
+  "length": 5552,
+  "pitentry": 0.9379,
+  "pitexit": 0.0621,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "The Ninety",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.0238,
+      "marker": 0.0292,
+      "end": 0.0411
+    },
+    {
+      "number": 2,
+      "name": "The Esses",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.0795,
+      "marker": 0.0923,
+      "end": 0.1206
+    },
+    {
+      "number": 3,
+      "name": "The Esses",
+      "direction": 0,
+      "scale": 5,
+      "start": 0.1306,
+      "marker": 0.1352,
+      "end": 0.1581
+    },
+    {
+      "number": 4,
+      "name": "The Esses",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.1699,
+      "marker": 0.1924,
+      "end": 0.2147
+    },
+    {
+      "name": "Inner Loop",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.3115,
+      "marker": 0.3342,
+      "end": 0.3536
+    },
+    {
+      "number": 5,
+      "name": "Outer Loop",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.3645,
+      "marker": 0.3919,
+      "end": 0.4212
+    },
+    {
+      "number": 6,
+      "name": "The Chute",
+      "direction": 0,
+      "scale": 3,
+      "start": 0.4632,
+      "marker": 0.4851,
+      "end": 0.5043
+    },
+    {
+      "number": 7,
+      "name": "The Toe",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.5555,
+      "marker": 0.5674,
+      "end": 0.5993
+    },
+    {
+      "number": 8,
+      "name": "The Heel",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.6907,
+      "marker": 0.6989,
+      "end": 0.7163
+    },
+    {
+      "number": 9,
+      "direction": 0,
+      "scale": 2,
+      "start": 0.7501,
+      "marker": 0.7556,
+      "end": 0.7766
+    },
+    {
+      "number": 10,
+      "direction": 0,
+      "scale": 3,
+      "start": 0.825,
+      "marker": 0.8424,
+      "end": 0.8487
+    },
+    {
+      "number": 11,
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8826,
+      "marker": 0.888,
+      "end": 0.9054
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9054,
+      "end": 0.0238
+    },
+    {
+      "name": "Backstretch",
+      "start": 0.2147,
+      "end": 0.3115
+    }
+  ]
+}
