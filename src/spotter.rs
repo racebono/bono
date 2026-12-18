@@ -2287,7 +2287,8 @@ impl Logic {
 
     /// Rain and track wetness changing band, and running onto a wet patch while the track is dry.
     /// A change within `weather_repeat` of the last call is called once that's passed, if it still
-    /// holds.
+    /// holds. Switched off, changes are followed at once, so none is called late when it's
+    /// switched back on.
     fn weather(
         &mut self,
         config: &SpotterConfig,
@@ -2306,9 +2307,12 @@ impl Logic {
         match (self.rain_band, rain) {
             (None, _) => self.rain_band = rain,
             (Some(was), Some(now))
-                if now != was && t - self.last_rain_call >= *config.weather_repeat() =>
+                if now != was
+                    && (!*config.weather()
+                        || t - self.last_rain_call >= *config.weather_repeat()) =>
             {
                 if *config.weather() {
+                    self.last_rain_call = t;
                     calls.raise(
                         match () {
                             _ if was == 0 => "rain starting",
@@ -2320,7 +2324,6 @@ impl Logic {
                     );
                 }
                 self.rain_band = rain;
-                self.last_rain_call = t;
             }
             _ => {}
         }
@@ -2334,9 +2337,12 @@ impl Logic {
         match (self.track_band, track) {
             (None, _) => self.track_band = track,
             (Some(was), Some(now))
-                if now != was && t - self.last_track_call >= *config.weather_repeat() =>
+                if now != was
+                    && (!*config.weather()
+                        || t - self.last_track_call >= *config.weather_repeat()) =>
             {
                 if *config.weather() {
+                    self.last_track_call = t;
                     calls.raise(
                         match () {
                             _ if was == 0 => "track getting wet",
@@ -2348,7 +2354,6 @@ impl Logic {
                     );
                 }
                 self.track_band = track;
-                self.last_track_call = t;
             }
             _ => {}
         }
@@ -2362,8 +2367,8 @@ impl Logic {
         {
             if *config.weather() {
                 calls.raise("wet patch", false);
+                self.last_patch_call = t;
             }
-            self.last_patch_call = t;
         }
         self.prev_wet = wet_wheels;
 
@@ -6529,6 +6534,64 @@ mod tests {
                 ["rain getting heavier"]
             );
         }
+    }
+
+    #[test]
+    fn weather_changes_while_switched_off_are_never_called_late() {
+        let mut config = SpotterConfig::default();
+        config.weather.set(false);
+        let mut logic = Logic::default();
+        let mut step = |cfg: &SpotterConfig, t: f64, level: f64, wet_wheels: usize| {
+            let s = Scoring {
+                session_type: Some("race".into()),
+                phase: Some("green".into()),
+                rain: Some(level),
+                wetness: Some(level),
+                ..Scoring::default()
+            };
+            let w = Wheels {
+                wet: wet_wheels,
+                ..Wheels::default()
+            };
+            texts(logic.update(cfg, &player(t), &[], &w, Some(&s)))
+        };
+        assert!(step(&config, 0.0, 0.0, 0).is_empty());
+        // Two changes within `weather_repeat`, and a wet patch, all while it's off
+        assert!(step(&config, 100.0, 0.1, 2).is_empty());
+        assert!(step(&config, 110.0, 0.4, 0).is_empty());
+        config.weather.set(true);
+        // The second one isn't called once `weather_repeat` has passed since the first
+        assert!(step(&config, 120.0, 0.4, 0).is_empty());
+        assert!(step(&config, 165.0, 0.4, 0).is_empty());
+        // New changes are
+        assert_eq!(step(&config, 166.0, 0.0, 0), ["rain stopped", "track dry"]);
+    }
+
+    #[test]
+    fn silent_weather_changes_do_not_hold_back_new_ones() {
+        let mut config = SpotterConfig::default();
+        config.weather.set(false);
+        let mut logic = Logic::default();
+        let mut step = |cfg: &SpotterConfig, t: f64, rain: f64, wet_wheels: usize| {
+            let s = Scoring {
+                session_type: Some("race".into()),
+                phase: Some("green".into()),
+                rain: Some(rain),
+                wetness: Some(0.0),
+                ..Scoring::default()
+            };
+            let w = Wheels {
+                wet: wet_wheels,
+                ..Wheels::default()
+            };
+            texts(logic.update(cfg, &player(t), &[], &w, Some(&s)))
+        };
+        assert!(step(&config, 0.0, 0.0, 0).is_empty());
+        assert!(step(&config, 100.0, 0.1, 2).is_empty());
+        assert!(step(&config, 105.0, 0.1, 0).is_empty());
+        config.weather.set(true);
+        assert_eq!(step(&config, 110.0, 0.4, 0), ["rain getting heavier"]);
+        assert_eq!(step(&config, 120.0, 0.4, 2), ["wet patch"]);
     }
 
     #[test]
