@@ -714,10 +714,26 @@ settings! {
         /// The time of each of the pilot's laps in qualifying, said once it's over (not for laps
         /// invalidated, or through the pit lane). Said even when it's quiet in qualifying
         pub qualifying_lap_times: bool = false,
+        /// Cars alongside: car left, car right, three wide, still there, clear
+        pub traffic: bool = true,
         /// The race going green: at the start, and as it restarts after a red flag
         pub race_starts: bool = true,
-        /// Local yellows in the pilot's sector or the next. Full course yellows are always called
+        /// Full course yellows, green flag restarts, and red flags
+        pub full_course_yellow: bool = true,
+        /// Local yellows in the pilot's sector or the next
         pub yellow_flags: bool = true,
+        /// Blue flags for faster traffic approaching
+        pub blue_flags: bool = true,
+        /// Penalties issued to the player
+        pub penalties: bool = true,
+        /// Invalidated laps (including post-line and next-lap carry-over verdicts)
+        pub lap_invalidated: bool = true,
+        /// Pit lane speed limiter off warning
+        pub pit_limiter: bool = true,
+        /// Punctures, detached parts, and engine overheating
+        pub car_damage: bool = true,
+        /// Rain, track wetness, wet patches, and rain forecast calls
+        pub weather: bool = true,
     }
 }
 
@@ -1426,5 +1442,54 @@ mod tests {
         assert!(!saved.contains("whisper_model"));
         assert!(!saved.contains("whisper_gpu"));
         assert!(!saved.contains("min_confidence"));
+    }
+
+    #[test]
+    fn spotter_callout_toggles_default_true_and_round_trip() {
+        let mut config = serde_json::from_str::<RawConfig>("{}").unwrap();
+        assert!(*config.spotter.traffic());
+        assert!(*config.spotter.full_course_yellow());
+        assert!(*config.spotter.blue_flags());
+        assert!(*config.spotter.penalties());
+        assert!(*config.spotter.lap_invalidated());
+        assert!(*config.spotter.pit_limiter());
+        assert!(*config.spotter.car_damage());
+        assert!(*config.spotter.weather());
+        assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
+
+        config.spotter.traffic.set(false);
+        config.spotter.full_course_yellow.set(false);
+        config.spotter.blue_flags.set(false);
+        config.spotter.penalties.set(false);
+        config.spotter.lap_invalidated.set(false);
+        config.spotter.pit_limiter.set(false);
+        config.spotter.car_damage.set(false);
+        config.spotter.weather.set(false);
+
+        let saved = serde_json::to_string(&config).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            json["spotter"],
+            serde_json::json!({
+                "traffic": false,
+                "full_course_yellow": false,
+                "blue_flags": false,
+                "penalties": false,
+                "lap_invalidated": false,
+                "pit_limiter": false,
+                "car_damage": false,
+                "weather": false,
+            })
+        );
+
+        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
+        assert!(!*loaded.spotter.traffic());
+        assert!(!*loaded.spotter.full_course_yellow());
+        assert!(!*loaded.spotter.blue_flags());
+        assert!(!*loaded.spotter.penalties());
+        assert!(!*loaded.spotter.lap_invalidated());
+        assert!(!*loaded.spotter.pit_limiter());
+        assert!(!*loaded.spotter.car_damage());
+        assert!(!*loaded.spotter.weather());
     }
 }
