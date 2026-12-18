@@ -1659,9 +1659,9 @@ impl Writer {
         let mut pending_scoring: Vec<(i64, bono_session_info, Vec<bono_standing>)> = Vec::new();
 
         loop {
-            let step = {
+            let (step, has_player_rows) = {
                 let mut writers = SessionWriters::new(&conn)?;
-                self.write_loop(
+                let step = self.write_loop(
                     &conn,
                     &current_path,
                     &mut writers,
@@ -1677,12 +1677,14 @@ impl Writer {
                     &mut pending_boundaries,
                     &mut pending_telemetry,
                     &mut pending_scoring,
-                )
+                );
+                let has_player_rows = writers.telemetry.last_player_row().is_some();
+                (step, has_player_rows)
             };
             match step {
                 Ok(LoopExit::Stopped) => {
                     drop(conn);
-                    if pending_user_clear(&self.settings_path, shared) {
+                    if pending_user_clear(&self.settings_path, shared) || !has_player_rows {
                         let _ = fs::write(discard_marker_path(&current_path), b"");
                     }
                     remove_active_json_if_owned(&self.dir, &current_path);
@@ -1701,6 +1703,9 @@ impl Writer {
                 }) => {
                     // Close old container ONLY AFTER the new container and active.json are live.
                     drop(conn);
+                    if !has_player_rows {
+                        let _ = fs::write(discard_marker_path(&current_path), b"");
+                    }
                     prune_closed_recordings(&self.dir, &path, shared.max_bytes());
                     current_path = path;
                     conn = new_conn;
@@ -4020,5 +4025,56 @@ mod tests {
         );
         assert!(newest_live.exists(), "newest closed recording must be preserved");
         assert!(active.exists(), "active recording must be preserved");
+    }
+
+    #[test]
+    fn empty_recording_is_marked_discard_on_rotate_and_stop_so_real_race_survives_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        // Zero cap forces pruning on every rotation, testing protection guarantees directly.
+        fs::write(dir.path().join(SETTINGS), r#"{"recordings_max_mib": 0}"#).unwrap();
+
+        let finalized = dir.path().join("20261217-070000Z-00000001.db");
+        fs::write(&finalized, vec![1u8; 4096]).unwrap();
+
+        let recorder = Recorder::new(dir.path()).unwrap();
+        // Weekend A: pilot drives (has player telemetry).
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 10.0));
+        recorder.flush();
+        let race_a = recorder.active_path().expect("race A path");
+
+        // Weekend B: pilot loads a track but never drives (0 player rows).
+        recorder.clear();
+        recorder.push_scoring(session("Monza", "practice", 5.0), vec![standing(1, true, 0.0)]);
+        recorder.flush();
+        let empty_b = recorder.active_path().expect("empty B path");
+        assert_ne!(race_a, empty_b);
+        assert!(
+            !discard_marker_path(&race_a).exists(),
+            "recording with player rows must not be marked discard on rotate"
+        );
+
+        // Weekend C: rotating away from empty B marks B discard so B is pruned first and A stays
+        // protected as the newest non-discarded closed recording.
+        recorder.clear();
+        recorder.flush();
+        let empty_c = recorder.active_path().expect("empty C path");
+        assert_ne!(empty_b, empty_c);
+        assert!(
+            !empty_b.exists(),
+            "empty B marked discard on rotate should be pruned under cap instead of displacing A"
+        );
+        assert!(
+            race_a.exists(),
+            "real race A must survive rotation past an empty session"
+        );
+        assert!(finalized.exists(), "newest finalized .db must also survive");
+
+        // Stopping on empty C marks C for discard too.
+        drop(recorder);
+        assert!(
+            discard_marker_path(&empty_c).exists(),
+            "empty recording must be marked discard on stop"
+        );
     }
 }

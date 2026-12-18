@@ -1843,4 +1843,65 @@ mod tests {
         );
         assert!(active.exists());
     }
+
+    #[test]
+    fn running_sim_preserves_real_closed_live_race_when_newer_empty_session_rotates() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        fs::create_dir_all(&lmu_dir).unwrap();
+
+        let finalized = lmu_dir.join("20261217-070000Z-cccc0001.db");
+        create_live_bvfs_db(&finalized, 10);
+
+        let recorder = Recorder::new(lmu_dir.clone()).unwrap();
+        let mut mgr = RecordingsManager::start_with_options(
+            root.path().to_path_buf(),
+            test_options(Some(100)),
+        );
+
+        // Weekend A: pilot drives (real player telemetry).
+        let mut s1 = bono_session_info::default();
+        s1.track = Some("Spa".to_owned()).into();
+        s1.session_time = Some(10.0).into();
+        recorder.push_scoring(s1, vec![sample_standing(1, true)]);
+        assert!(recorder.wants_telemetry(1, 10.0, 55.0));
+        recorder.push_telemetry(&sample_telemetry(1, true, 10.0));
+        recorder.flush();
+        let race_a = recorder.active_path().expect("race A");
+        mgr.sync(true, Some(&race_a), 2048);
+
+        // Weekend B: pilot loads a track without leaving the garage (0 player telemetry).
+        recorder.clear();
+        let mut s2 = bono_session_info::default();
+        s2.track = Some("Monza".to_owned()).into();
+        s2.session_time = Some(5.0).into();
+        recorder.push_scoring(s2, vec![sample_standing(1, true)]);
+        recorder.flush();
+        let empty_b = recorder.active_path().expect("empty B");
+        mgr.sync(true, Some(&empty_b), 2048);
+
+        // Weekend C: rotating away from empty B marks B `.discard` so RecordingsManager deletes B
+        // and keeps A protected as newest_overall (alongside `finalized`).
+        recorder.clear();
+        recorder.flush();
+        let active_c = recorder.active_path().expect("active C");
+        mgr.sync(true, Some(&active_c), 2048);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !empty_b.exists() && !discard_marker_path(&empty_b).exists()
+            }),
+            "empty B marked discard on rotate should be deleted while sim runs"
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            race_a.exists(),
+            "real race A must NOT be deleted when a newer empty session rotates past it"
+        );
+        assert!(finalized.exists(), "newest finalized .db must also survive");
+        assert!(active_c.exists(), "active recording C must survive");
+
+        drop(recorder);
+        drop(mgr);
+    }
 }
