@@ -6,7 +6,7 @@ use crate::{
     app::{
         Subsystems,
         topbar::{
-            Topbar,
+            SETUP_COLOR, Topbar,
             audio::{
                 AudioTopbar, SetupItem, SetupState, app_language,
                 engine::{self, Engine},
@@ -352,6 +352,23 @@ impl Onboarding {
         };
         if languages_spoken(ui, &mut self.search, heard, &voices, &mut ticked) {
             self.ticked = Some(ticked.clone());
+        }
+        if let Some(langs) = welcome_conflict(&ticked, app_language(config.get().locale())) {
+            let languages = langs
+                .into_iter()
+                .map(language::ui_name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(egui_phosphor::bold::WARNING).color(SETUP_COLOR));
+                ui.label(t!(
+                    "onboarding.languages_conflict",
+                    languages = languages,
+                    menu = t!("engineer"),
+                    setting = t!("engineer.heard_language")
+                ));
+            });
         }
 
         let (answer, engine) = plan(&config.get(), audio, synth, &ticked);
@@ -956,6 +973,18 @@ fn answer(
     }
 }
 
+/// Languages ticked in the welcome step that cannot be auto-detected together.
+fn welcome_conflict(ticked: &BTreeSet<ArrayStr<2>>, app: ArrayStr<2>) -> Option<Vec<ArrayStr<2>>> {
+    if ticked.len() <= 1 {
+        return None;
+    }
+    let voices = ticked.iter().copied().collect::<Vec<_>>();
+    match engine::wanted(None, &voices, app).1 {
+        engine::Why::NeedsHeardLanguage(langs) => Some(langs),
+        engine::Why::Known(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1064,31 @@ mod tests {
         // While Japanese's is set up, it counts
         assert_eq!(wanted(&[EN, JA]), Engine::SenseVoice);
         assert_eq!(wanted(&[EN]), Engine::Parakeet);
+    }
+
+    #[test]
+    fn picks_parakeet_or_sensevoice_for_ticked_languages() {
+        assert_eq!(engine::wanted(None, &[ES], EN).0, Engine::Parakeet);
+        assert_eq!(engine::wanted(None, &[JA], EN).0, Engine::SenseVoice);
+        assert_eq!(
+            engine::wanted(None, &[EN, JA], EN),
+            (Engine::SenseVoice, engine::Why::Known(vec![EN, JA]))
+        );
+        assert!(matches!(
+            engine::wanted(None, &[ES, JA], EN).1,
+            engine::Why::NeedsHeardLanguage(_)
+        ));
+    }
+
+    #[test]
+    fn japanese_is_in_onboarding_languages_and_conflicts_are_flagged() {
+        assert!(language::SUPPORTED.iter().any(|l| l.code == "ja"));
+        assert!(!language::SUPPORTED.iter().any(|l| l.code == "ca"));
+        assert_eq!(welcome_conflict(&BTreeSet::from([EN, JA]), EN), None);
+        assert_eq!(welcome_conflict(&BTreeSet::from([ES]), EN), None);
+        assert_eq!(
+            welcome_conflict(&BTreeSet::from([ES, JA]), EN),
+            Some(vec![ES, JA])
+        );
     }
 }

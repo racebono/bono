@@ -1,8 +1,15 @@
 //! The engineer: how it talks on the radio.
 
 use crate::{
-    app::topbar::pick,
-    config::{ArrayStr, Config, EngineerStyle, ModelProvider},
+    app::topbar::{
+        SETUP_COLOR,
+        audio::{
+            app_language,
+            engine::{self, Why},
+        },
+        pick,
+    },
+    config::{ArrayStr, Config, EngineerStyle, ModelProvider, RawConfig},
     language,
 };
 use bono_i18n::t;
@@ -35,31 +42,12 @@ impl EngineerTopbar {
             .on_hover_text(t!("engineer.spoken_language_hover"))
             .changed();
 
-            let mut languages = (0..=whisper_rs::get_lang_max_id())
-                .filter_map(|id| {
-                    let code = ArrayStr::from_str(whisper_rs::get_lang_str(id)?)?;
-                    let localized = language::ui_name(code);
-                    let name = if localized == &*code {
-                        let name = whisper_rs::get_lang_str_full(id).unwrap_or(&code);
-                        let mut chars = name.chars();
-                        chars
-                            .next()
-                            .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-                            .unwrap_or_default()
-                    } else {
-                        localized
-                    };
-                    Some((Some(code), name))
-                })
-                .collect::<Vec<_>>();
-            languages.sort_by(|a, b| a.1.cmp(&b.1));
-            languages.insert(0, (None, t!("engineer.detect_language").to_owned()));
             changed |= pick(
                 ui,
                 t!("engineer.heard_language"),
                 *raw.heard_language(),
                 &mut raw.heard_language,
-                languages,
+                heard_language_options(),
                 |lang| {
                     lang.map(language::ui_name)
                         .unwrap_or_else(|| t!("engineer.detect_language").into())
@@ -69,6 +57,17 @@ impl EngineerTopbar {
             .changed();
             changed
         });
+        if let Some(langs) = heard_language_conflict(&config.get()) {
+            let languages = langs
+                .into_iter()
+                .map(language::ui_name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(egui_phosphor::bold::WARNING).color(SETUP_COLOR));
+                ui.label(t!("engineer.heard_language_conflict", languages = languages));
+            });
+        }
         config.maybe_update(|raw| {
             let name = |style: &EngineerStyle| match style {
                 EngineerStyle::Spicy => t!("engineer.style_spicy"),
@@ -125,5 +124,76 @@ impl EngineerTopbar {
                     })
             });
         }
+    }
+}
+
+fn heard_language_options() -> Vec<(Option<ArrayStr<2>>, String)> {
+    let mut languages = language::SUPPORTED
+        .iter()
+        .filter_map(|entry| {
+            let code = ArrayStr::from_str(entry.code)?;
+            Some((Some(code), language::ui_name(code)))
+        })
+        .collect::<Vec<_>>();
+    languages.sort_by(|a, b| a.1.cmp(&b.1));
+    languages.insert(0, (None, t!("engineer.detect_language").to_owned()));
+    languages
+}
+
+fn heard_language_conflict(raw: &RawConfig) -> Option<Vec<ArrayStr<2>>> {
+    let voices = raw.voices().keys().copied().collect::<Vec<_>>();
+    heard_language_conflict_for(*raw.heard_language(), &voices, app_language(raw.locale()))
+}
+
+fn heard_language_conflict_for(
+    heard: Option<ArrayStr<2>>,
+    voices: &[ArrayStr<2>],
+    app: ArrayStr<2>,
+) -> Option<Vec<ArrayStr<2>>> {
+    if heard.is_some() {
+        return None;
+    }
+    match engine::wanted(None, voices, app).1 {
+        Why::NeedsHeardLanguage(langs) => Some(langs),
+        Why::Known(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arrstr;
+
+    #[test]
+    fn heard_language_options_lists_only_supported_languages() {
+        let options = heard_language_options();
+        assert_eq!(options.len(), language::SUPPORTED.len() + 1);
+        assert_eq!(options[0].0, None);
+        assert!(options.iter().any(|(code, _)| *code == Some(arrstr!("ja"))));
+        assert!(!options.iter().any(|(code, _)| *code == Some(arrstr!("ca"))));
+        assert!(!options.iter().any(|(code, _)| *code == Some(arrstr!("no"))));
+    }
+
+    #[test]
+    fn heard_language_conflict_detects_incompatible_voices() {
+        let mut raw = crate::config::RawConfig::default();
+        assert_eq!(heard_language_conflict(&raw), None);
+        // Simulate Spanish + Japanese voices installed without a fixed heard language
+        let voices = vec![arrstr!("es"), arrstr!("ja")];
+        assert_eq!(
+            heard_language_conflict_for(None, &voices, arrstr!("en")),
+            Some(vec![arrstr!("es"), arrstr!("ja")])
+        );
+        // English + Japanese is compatible (SenseVoice)
+        assert_eq!(
+            heard_language_conflict_for(None, &[arrstr!("en"), arrstr!("ja")], arrstr!("en")),
+            None
+        );
+        // Picking a heard language resolves the conflict
+        raw.heard_language.set(Some(arrstr!("ja")));
+        assert_eq!(
+            heard_language_conflict_for(*raw.heard_language(), &voices, arrstr!("en")),
+            None
+        );
     }
 }

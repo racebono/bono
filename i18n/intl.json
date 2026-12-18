@@ -80,8 +80,12 @@
         "es": "El idioma en el que responde siempre el ingeniero. Elige un idioma con una voz instalada o sigue el idioma del piloto. A partir de la siguiente pregunta"
     },
     "engineer.heard_language_hover": {
-        "en": "The language the pilot speaks. Choosing one skips speech language detection. Automatic also skips detection with only one voice language installed. Languages other than English require a multilingual speech-to-text model",
-        "es": "El idioma que habla el piloto. Elegir uno omite la detección de idioma. Automático también omite la detección si solo hay un idioma de voz instalado. Los idiomas distintos del inglés requieren un modelo de voz a texto multilingüe"
+        "en": "The language the pilot speaks. Choosing one skips speech language detection. Automatic also skips detection with only one voice language installed",
+        "es": "El idioma que habla el piloto. Elegir uno omite la detección de idioma. Automático también omite la detección si solo hay un idioma de voz instalado"
+    },
+    "engineer.heard_language_conflict": {
+        "en": "{languages} can't be auto-detected together. Pick the language you're speaking above.",
+        "es": "{languages} no se pueden detectar automáticamente a la vez. Elige arriba el idioma en el que hablas."
     },
     "engineer.corner_names": {
         "en": "Call corners by their names",
@@ -712,42 +716,6 @@
         "en": "Text To Speech",
         "es": "Texto a voz"
     },
-    "audio.language_confidence": {
-        "en": "Language confidence",
-        "es": "Confianza en el idioma"
-    },
-    "audio.language_confidence_hover": {
-        "en": "How sure it must be of the language you spoke in, among those with a voice. Less sure of every one, what you said is ignored (e.g. noise)",
-        "es": "Cuánta seguridad necesita sobre el idioma en el que hablaste, entre los que tienen voz. Con menos seguridad en todos, lo que dijiste se ignora (p. ej. ruido)"
-    },
-    "audio.whisper_gpu": {
-        "en": "Use the GPU",
-        "es": "Usar la GPU"
-    },
-    "audio.whisper_gpu_hover": {
-        "en": "Speech to text runs on the graphics card, which is quicker unless the simulator keeps it busy. Off, it runs on the processor",
-        "es": "La voz a texto se ejecuta en la tarjeta gráfica, que es más rápida salvo que el simulador la tenga ocupada. Desactivado, se ejecuta en el procesador"
-    },
-    "audio.model": {
-        "en": "Model",
-        "es": "Modelo"
-    },
-    "audio.quantization": {
-        "en": "Quantization",
-        "es": "Cuantización"
-    },
-    "audio.languages": {
-        "en": "Languages",
-        "es": "Idiomas"
-    },
-    "audio.english_only": {
-        "en": "English",
-        "es": "Inglés"
-    },
-    "audio.all_languages": {
-        "en": "All",
-        "es": "Todos"
-    },
     "audio.use": {
         "en": "Use",
         "es": "Usar"
@@ -763,18 +731,6 @@
     "audio.delete_voice_in_use": {
         "en": "It's in use: Bono will no longer speak {language}",
         "es": "Está en uso: Bono dejará de hablar {language}"
-    },
-    "audio.stt_automatic": {
-        "en": "Automatic",
-        "es": "Automático"
-    },
-    "audio.stt_recommended": {
-        "en": "recommended",
-        "es": "recomendado"
-    },
-    "audio.stt_choose": {
-        "en": "Choose a model",
-        "es": "Elegir un modelo"
     },
     "audio.stt_using": {
         "en": "Using {engine}",
@@ -792,34 +748,6 @@
         "en": "SenseVoiceSmall by FunAudioLLM (Alibaba), Apache-2.0. ONNX export by sherpa-onnx.",
         "es": "SenseVoiceSmall de FunAudioLLM (Alibaba), Apache-2.0. Conversión a ONNX de sherpa-onnx."
     },
-    "audio.stt_parakeet": {
-        "en": "Parakeet hears {languages}, and runs on the processor, so it doesn't slow the simulator down.",
-        "es": "Parakeet entiende {languages} y se ejecuta en el procesador, así que no ralentiza el simulador."
-    },
-    "audio.stt_doesnt_hear": {
-        "en": "{engine} doesn't hear {languages}.",
-        "es": "{engine} no entiende {languages}."
-    },
-    "audio.stt_hear_only_question": {
-        "en": "Only speak {language}?",
-        "es": "¿Solo hablas {language}?"
-    },
-    "audio.stt_hear_only": {
-        "en": "Hear {language} only",
-        "es": "Entender solo {language}"
-    },
-    "audio.stt_point": {
-        "en": "Choose one in {menu} › {setting} to use Parakeet.",
-        "es": "Elige uno en {menu} › {setting} para usar Parakeet."
-    },
-    "audio.stt_ambiguous": {
-        "en": "{languages} can't be told apart from the text Parakeet writes.",
-        "es": "{languages} no se pueden distinguir por el texto que escribe Parakeet."
-    },
-    "audio.stt_any": {
-        "en": "Replies are always in the same language, so any language may be spoken.",
-        "es": "Las respuestas están siempre en el mismo idioma, así que se puede hablar en cualquiera."
-    },
     "audio.stt_still": {
         "en": "Still using {engine}",
         "es": "Aún se usa {engine}"
@@ -827,10 +755,6 @@
     "audio.stt_none": {
         "en": "Nothing can hear you yet.",
         "es": "Aún no hay nada que te entienda."
-    },
-    "audio.stt_whisper_does": {
-        "en": "Whisper does:",
-        "es": "Whisper sí:"
     },
     "audio.stt_download": {
         "en": "Download, {size}",
@@ -843,14 +767,6 @@
     "audio.stt_credit": {
         "en": "Parakeet TDT 0.6B v3 by NVIDIA, CC-BY-4.0. ONNX conversion by istupakov.",
         "es": "Parakeet TDT 0.6B v3 de NVIDIA, CC-BY-4.0. Conversión a ONNX de istupakov."
-    },
-    "audio.stt_unavailable": {
-        "en": "Whisper large-v3-turbo can't be found to download.",
-        "es": "No se encuentra Whisper large-v3-turbo para descargarlo."
-    },
-    "audio.stt_european": {
-        "en": "25 European",
-        "es": "25 europeos"
     },
     "audio.voice": {
         "en": "Voice",
@@ -911,10 +827,6 @@
     "error.tts_catalog": {
         "en": "Error fetching text to speech catalog",
         "es": "Error al obtener el catálogo de texto a voz"
-    },
-    "error.stt_catalog": {
-        "en": "Error fetching speech to text catalog",
-        "es": "Error al obtener el catálogo de voz a texto"
     },
     "error.recording": {
         "en": "Error beginning microphone recording",
@@ -1571,6 +1483,10 @@
     "onboarding.welcome_body": {
         "en": "Bono is your race engineer: ask it about your race, by voice or typing, and hear the answers on the radio. This guide sets up what it needs.",
         "es": "Bono es tu ingeniero de carrera: pregúntale por tu carrera, hablando o escribiendo, y escucha las respuestas por radio. Esta guía configura lo que necesita."
+    },
+    "onboarding.languages_conflict": {
+        "en": "{languages} can't be auto-detected together. You'll need to pick a language in {menu} › {setting}.",
+        "es": "{languages} no se pueden detectar automáticamente a la vez. Tendrás que elegir un idioma en {menu} › {setting}."
     },
     "onboarding.downloads_title": {
         "en": "Downloads",

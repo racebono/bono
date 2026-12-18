@@ -300,7 +300,7 @@ impl Topbar {
 }
 
 /// The warning sign's color
-const SETUP_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 190, 0);
+pub(super) const SETUP_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 190, 0);
 
 /// `text`, after a yellow warning sign when what it names isn't set up yet (for a menu, something
 /// in it).
