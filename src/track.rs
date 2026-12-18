@@ -812,7 +812,7 @@ mod tests {
     async fn sync_redoes_lookup_when_track_length_arrives() {
         use crate::sqlite::Database;
         use bono_sim::{
-            recorder::{DATABASE, Recorder},
+            recorder::{Recorder, open_read_write},
             sys::bono_session_info,
         };
 
@@ -829,16 +829,18 @@ mod tests {
 
         let game = tempfile::tempdir().unwrap();
         // First session row has track name without a valid lap length.
-        let recorder = Recorder::new(game.path(), None).unwrap();
+        let recorder = Recorder::new(game.path()).unwrap();
         let mut s1 = bono_session_info::default();
         s1.track = Some("Silverstone".to_owned()).into();
         s1.track_length = None.into();
         recorder.push_scoring(s1, Vec::new());
+        recorder.flush();
+        let db_path = recorder.active_path().unwrap();
         drop(recorder);
 
         let one = std::num::NonZeroUsize::new(1).unwrap();
         let db = Pool::new(
-            Database::read_only(Arc::new(game.path().join(DATABASE))),
+            Database::read_only(Arc::new(db_path.clone())),
             one,
             one,
         );
@@ -854,7 +856,7 @@ mod tests {
         assert!(game.path().join(TRACK_FILE).exists());
 
         // Later session row reports the National length (2638 m), incompatible with GP (5891 m).
-        let writer = rusqlite::Connection::open(game.path().join(DATABASE)).unwrap();
+        let writer = open_read_write(&db_path).unwrap();
         writer
             .execute(
                 "INSERT INTO session (track, track_length) VALUES (?1, ?2)",
@@ -879,7 +881,7 @@ mod tests {
     async fn sync_reports_found_false_when_track_is_missing_and_removes_stale_file() {
         use crate::sqlite::Database;
         use bono_sim::{
-            recorder::{DATABASE, Recorder},
+            recorder::Recorder,
             sys::bono_session_info,
         };
 
@@ -897,18 +899,16 @@ mod tests {
             .await
             .unwrap();
 
-        let recorder = Recorder::new(game.path(), None).unwrap();
+        let recorder = Recorder::new(game.path()).unwrap();
         let mut session = bono_session_info::default();
         session.track = Some("Unknown Circuit".to_owned()).into();
         recorder.push_scoring(session, Vec::new());
+        recorder.flush();
+        let db_path = recorder.active_path().unwrap();
         drop(recorder);
 
         let one = std::num::NonZeroUsize::new(1).unwrap();
-        let db = Pool::new(
-            Database::read_only(Arc::new(game.path().join(DATABASE))),
-            one,
-            one,
-        );
+        let db = Pool::new(Database::read_only(Arc::new(db_path)), one, one);
         let manifest = Arc::new(Mutex::new(Manifest::new(catalog.path().to_owned(), None)));
         let track_data = Arc::new(Mutex::new(TrackData::new("lmu")));
 

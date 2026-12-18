@@ -240,6 +240,9 @@ pub struct Engineer {
     /// Proactive calls that played before the pilot's first question opened a session,
     /// drained into the first [`SpokenTranscript`] so follow-ups like "Why box now?" see them
     played_before_session: VecDeque<String>,
+    /// Conversation transcript carried across a same-simulator weekend rotation when
+    /// `auto_session` is off (the old `Session` is dropped to release its database pool).
+    carried_transcript: Option<CarriedTranscript>,
     /// Bono Cloud's session lease for the signed-in account (its user id), which the
     /// conversation and the race analyst share: ended here, once the game's over, neither uses
     /// it, the account changes, or the app quits
@@ -749,6 +752,16 @@ impl Playback {
     }
 }
 
+struct CarriedTranscript {
+    sim: &'static str,
+    model: ModelConfig,
+    has_pit: bool,
+    corner_names: bool,
+    style: EngineerStyle,
+    user: Option<String>,
+    transcript: SpokenTranscript,
+}
+
 struct Session {
     /// The database the tool reads
     db: PathBuf,
@@ -820,6 +833,7 @@ impl Engineer {
             car_trouble_since_s: None,
             pilot_asked_s: None,
             played_before_session: VecDeque::new(),
+            carried_transcript: None,
             cloud_lease: None,
             client,
             account,
@@ -1336,6 +1350,7 @@ impl Engineer {
         self.stop();
         self.new_session = true;
         self.played_before_session.clear();
+        self.carried_transcript = None;
         self.clear_requests();
         // About the conversation that's over
         self.unheard.clear();
@@ -1518,10 +1533,29 @@ impl Engineer {
             pilot_asked: self.pilot_asked,
             quiet,
         };
-        let (session, before) = (&self.session, &self.played_before_session);
+        let auto_session = *config_now.auto_session();
+        let sim_id = sim.map(Sim::id);
+        let (session, carried, before) = (
+            &self.session,
+            &self.carried_transcript,
+            &self.played_before_session,
+        );
         let said = || match session {
             Some(session) => lock(&session.transcript).for_commentary(),
-            None => spoken_transcript(before).for_commentary(),
+            None => {
+                let mut transcript = (!auto_session)
+                    .then(|| carried.as_ref())
+                    .flatten()
+                    .filter(|c| sim_id == Some(c.sim))
+                    .map_or_else(
+                        || SpokenTranscript::new(ANSWER_EXCHANGES),
+                        |c| c.transcript.clone(),
+                    );
+                for text in before {
+                    transcript.push_proactive_call(text.clone());
+                }
+                transcript.for_commentary()
+            }
         };
         let remarks = self.commentary.update(rt, input, said);
         if !enabled || !self.commentary.is_running() {
@@ -2021,7 +2055,7 @@ impl Engineer {
     /// Follows the running simulator's recording, as soon as it has one and however far into a
     /// session that is. Called every frame: asking the simulator for its recording doesn't block,
     /// and starting or dropping the tool does its work on other threads.
-    pub fn follow_recording(&mut self, rt: &Handle, sim: Option<&mut Sim>) {
+    pub fn follow_recording(&mut self, rt: &Handle, sim: Option<&mut Sim>, auto_session: bool) {
         let recording = sim.and_then(|sim| {
             let (id, pit) = (sim.id(), sim.pit());
             sim.database().map(|pool| (id, pool, pit))
@@ -2033,13 +2067,39 @@ impl Engineer {
                 .as_ref()
                 .is_none_or(|(_, pool, _)| session.db != pool.database().path())
         }) {
+            let carried = (!auto_session && !self.new_session)
+                .then(|| {
+                    let (new_sim, _, _) = recording.as_ref()?;
+                    let session = self.session.as_ref()?;
+                    (session.sim == *new_sim).then(|| CarriedTranscript {
+                        sim: session.sim,
+                        model: session.model.clone(),
+                        has_pit: session.has_pit,
+                        corner_names: session.corner_names,
+                        style: session.style,
+                        user: session.user.clone(),
+                        transcript: lock(&session.transcript).clone(),
+                    })
+                })
+                .flatten();
             let tone = self.interruption_owes_tone();
             self.stop();
             self.drop_session(rt);
-            self.notice(t!("engineer.sim_stopped"));
+            self.carried_transcript = carried;
+            // Live weekend rotation switches to a new file while the simulator is still running:
+            // only announce that the simulator stopped when no recording is active.
+            if recording.is_none() {
+                self.notice(t!("engineer.sim_stopped"));
+            }
             if tone {
                 self.no_beep();
             }
+        } else if recording.as_ref().is_none_or(|(sim_id, _, _)| {
+            self.carried_transcript
+                .as_ref()
+                .is_some_and(|c| c.sim != *sim_id)
+        }) {
+            self.carried_transcript = None;
         }
         match recording {
             Some((sim_id, pool, pit)) => {
@@ -2079,16 +2139,34 @@ impl Engineer {
     fn drop_tool(&mut self, rt: &Handle) {
         if let Some(tool) = self.tool.take() {
             rt.spawn_blocking(move || drop(tool));
-            // The game's over: so is its lease. The race analyst stops first, so a wake of its
-            // can't start the lease again for the old game, and so does the commentary.
+            // Drop any parked or unstarted proactive calls and commentary remarks from the old
+            // recording before stopping the workers, so stale speech cannot release into a rotated
+            // weekend and outcomes are reported cleanly.
+            self.synthesizing
+                .retain(|(parked, _)| !matches!(parked, Parked::Call(_)));
+            if let Some(outcome) = self.scheduler.drop_proactive() {
+                self.report(outcome);
+            }
+            self.drop_waiting_calls(|_, _| true);
+            self.drop_waiting_remark();
+            // The game's over (or rotated to a new weekend): so is its lease. The race analyst
+            // stops first, so a wake of its can't start the lease again for the old game, and so
+            // does the commentary.
             self.analyst.stop();
             self.commentary.stop();
             if let Some((_, lease)) = &self.cloud_lease {
                 lease.end();
             }
-            // Registered with the tool that's gone
+            // Registered with the tool that's gone, and per-recording clock/quiet state must not
+            // carry across a weekend rotation.
             self.registered.clear();
             self.progress = None;
+            self.played_before_session.clear();
+            (self.quiet, self.pilot_asked) = (QuietState::default(), false);
+            self.last_car_trouble = (false, false, false);
+            self.car_trouble_since_s = None;
+            self.pilot_asked_s = None;
+            self.epoch_crossed = false;
             self.clear_requests();
         }
     }
@@ -2098,6 +2176,7 @@ impl Engineer {
     /// last pool reference once its recording stops being followed.
     fn drop_session(&mut self, rt: &Handle) {
         self.played_before_session.clear();
+        self.carried_transcript = None;
         // Its turn goes with it: it runs again on the next conversation
         self.drop_scheduled();
         let aborted = std::mem::take(&mut self.aborted);
@@ -3252,9 +3331,47 @@ impl Engineer {
 
     /// A new [`SpokenTranscript`], seeded with any proactive calls or commentary remarks the pilot
     /// already heard before the first question opened a session
+    #[cfg(test)]
     fn take_spoken_transcript(&mut self) -> SpokenTranscript {
         let transcript = spoken_transcript(&self.played_before_session);
         self.played_before_session.clear();
+        transcript
+    }
+
+    /// A new [`SpokenTranscript`] for a session starting now, carrying the previous same-simulator
+    /// session's transcript across a weekend rotation when `auto_session` is off.
+    #[allow(clippy::too_many_arguments)]
+    fn take_session_transcript(
+        &mut self,
+        sim: &'static str,
+        model: &ModelConfig,
+        has_pit: bool,
+        corner_names: bool,
+        style: EngineerStyle,
+        user: Option<&str>,
+        auto_session: bool,
+    ) -> SpokenTranscript {
+        let is_cloud = matches!(model.provider(), ModelProvider::BonoCloud);
+        let mut transcript = self
+            .carried_transcript
+            .take()
+            .filter(|c| {
+                !auto_session
+                    && !self.new_session
+                    && c.sim == sim
+                    && c.model == *model
+                    && c.has_pit == has_pit
+                    && c.style == style
+                    && c.user.as_deref() == user
+                    && (!is_cloud || c.corner_names == corner_names)
+            })
+            .map_or_else(
+                || SpokenTranscript::new(ANSWER_EXCHANGES),
+                |c| c.transcript,
+            );
+        for text in self.played_before_session.drain(..) {
+            transcript.push_proactive_call(text);
+        }
         transcript
     }
 
@@ -3322,7 +3439,16 @@ impl Engineer {
             }
         };
 
-        let transcript = Arc::new(std::sync::Mutex::new(self.take_spoken_transcript()));
+        let auto_session = *config.get().auto_session();
+        let transcript = Arc::new(std::sync::Mutex::new(self.take_session_transcript(
+            sim,
+            &model,
+            has_pit,
+            corner_names,
+            style,
+            user.as_deref(),
+            auto_session,
+        )));
         let db = pool.database().path().to_owned();
         log::info!("Engineer session started on {}", db.display());
         let starts = Arc::<AtomicU32>::default();
@@ -3400,6 +3526,7 @@ impl Engineer {
 }
 
 /// A [`SpokenTranscript`] with only the `calls` the pilot heard before they asked anything
+#[cfg(test)]
 fn spoken_transcript<'a>(calls: impl IntoIterator<Item = &'a String>) -> SpokenTranscript {
     let mut transcript = SpokenTranscript::new(ANSWER_EXCHANGES);
     for text in calls {
@@ -5095,17 +5222,17 @@ mod tests {
         assert!(engineer.tool.is_none());
 
         // No simulator yet
-        engineer.follow_recording(&rt, None);
+        engineer.follow_recording(&rt, None, true);
         assert!(engineer.tool.is_none());
 
         // Opened mid-session, or the game's just started: followed with no question asked
         let mut sim = crate::sim::recording(pool("a.db"));
-        engineer.follow_recording(&rt, Some(&mut *sim));
+        engineer.follow_recording(&rt, Some(&mut *sim), true);
         let first = engineer.tool.clone().expect("following the recording");
         assert!(engineer.session.is_none());
 
         // Frame after frame, and for a conversation, it's the same one: what it's read is kept
-        engineer.follow_recording(&rt, Some(&mut *sim));
+        engineer.follow_recording(&rt, Some(&mut *sim), true);
         assert!(engineer.tool.as_ref().unwrap().is_same(&first));
         let same = pool("a.db");
         assert!(
@@ -5124,7 +5251,7 @@ mod tests {
         assert!(!other.is_same(&rescoped));
 
         // The simulator gone: it lets go
-        engineer.follow_recording(&rt, None);
+        engineer.follow_recording(&rt, None, true);
         assert!(engineer.tool.is_none());
     }
 
@@ -5294,7 +5421,7 @@ mod tests {
             let original = pool("a.db");
             let mut sim = crate::sim::recording(original.clone());
             let mut engineer = Engineer::new(reqwest::Client::new(), None);
-            engineer.follow_recording(&rt, Some(&mut *sim));
+            engineer.follow_recording(&rt, Some(&mut *sim), true);
             let first = engineer.tool.clone().unwrap();
             let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
                 ANSWER_EXCHANGES,
@@ -5323,20 +5450,226 @@ mod tests {
                 })),
                 starts: Arc::default(),
             });
-            engineer.follow_recording(&rt, Some(&mut *sim));
+            engineer.follow_recording(&rt, Some(&mut *sim), true);
             assert!(engineer.session.is_some());
             if switch {
                 let mut other = crate::sim::recording(pool("b.db"));
-                engineer.follow_recording(&rt, Some(&mut *other));
+                engineer.follow_recording(&rt, Some(&mut *other), true);
             } else {
-                engineer.follow_recording(&rt, None);
+                engineer.follow_recording(&rt, None, true);
                 assert!(engineer.tool.is_none());
             }
             assert!(engineer.session.is_none());
-            engineer.follow_recording(&rt, Some(&mut *sim));
+            engineer.follow_recording(&rt, Some(&mut *sim), true);
             assert!(!engineer.tool.as_ref().unwrap().is_same(&first));
             engineer.quit(&rt).await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follow_recording_rotation_does_not_emit_sim_stopped() {
+        let rt = tokio::runtime::Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let pool = |name: &str| {
+            let one = NonZeroUsize::new(1).unwrap();
+            Pool::new(
+                Database::read_only(Arc::new(dir.path().join(name))),
+                one,
+                one,
+            )
+        };
+        let make_session = |db: PathBuf, tool: EngineerTool| {
+            let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
+                ANSWER_EXCHANGES,
+            )));
+            let mut tools = Tools::default();
+            tools.insert(ScheduleTool::NAME, ScheduleTool::new(tool.clone()));
+            Session {
+                db,
+                model: ModelConfig::default(),
+                sim: "lmu",
+                has_pit: false,
+                corner_names: false,
+                style: EngineerStyle::Spicy,
+                user: None,
+                transcript: transcript.clone(),
+                state: Arc::new(tokio::sync::Mutex::new(SessionState {
+                    answers: Box::new(IdleAnswers),
+                    tools,
+                    lease: None,
+                    transcript,
+                    schedule_tool: ScheduleTool::new(tool.clone()),
+                    pit_tool: None,
+                    tool,
+                    pool: pool("a.live.db"),
+                    sim: "lmu",
+                    weekend: None,
+                    starts: Arc::default(),
+                })),
+                starts: Arc::default(),
+            }
+        };
+        let _ = rt;
+
+        // 1. Live rotation (a.live.db -> b.live.db while simulator still running): drops session silently.
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        let original = pool("a.live.db");
+        let mut sim_a = crate::sim::recording(original.clone());
+        engineer.follow_recording(&rt, Some(&mut *sim_a), true);
+        let tool = engineer.tool.clone().unwrap();
+        engineer.session = Some(make_session(
+            original.database().path().to_owned(),
+            tool,
+        ));
+        let mut sim_b = crate::sim::recording(pool("b.live.db"));
+        engineer.follow_recording(&rt, Some(&mut *sim_b), true);
+        assert!(engineer.session.is_none());
+        assert!(
+            !engineer
+                .chat
+                .iter()
+                .any(|e| e.speaker == Speaker::Notice && e.text == t!("engineer.sim_stopped")),
+            "live rotation should not emit engineer.sim_stopped"
+        );
+        engineer.quit(&rt).await.unwrap();
+
+        // 2. Simulator stopped (recording == None): still emits engineer.sim_stopped.
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.follow_recording(&rt, Some(&mut *sim_a), true);
+        let tool = engineer.tool.clone().unwrap();
+        engineer.session = Some(make_session(
+            original.database().path().to_owned(),
+            tool,
+        ));
+        engineer.follow_recording(&rt, None, true);
+        assert!(engineer.session.is_none());
+        assert!(
+            engineer
+                .chat
+                .iter()
+                .any(|e| e.speaker == Speaker::Notice && e.text == t!("engineer.sim_stopped")),
+            "stopping simulator must still emit engineer.sim_stopped"
+        );
+        engineer.quit(&rt).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follow_recording_rotation_clears_scheduler_and_respects_auto_session() {
+        let rt = tokio::runtime::Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let pool = |name: &str| {
+            let one = NonZeroUsize::new(1).unwrap();
+            Pool::new(
+                Database::read_only(Arc::new(dir.path().join(name))),
+                one,
+                one,
+            )
+        };
+
+        for auto_session in [false, true] {
+            let json = serde_json::json!({
+                "auto_session": auto_session,
+                "model": { "provider": "ollama" },
+            });
+            let config = Config::from_raw(serde_json::from_value(json).unwrap());
+            let mut engineer = Engineer::new(reqwest::Client::new(), None);
+            engineer.answers_factory = Some(Box::new(|| Box::new(IdleAnswers)));
+
+            let pool_a = pool("a.live.db");
+            let mut sim_a = crate::sim::recording(pool_a.clone());
+            engineer.follow_recording(&rt, Some(&mut *sim_a), auto_session);
+            engineer
+                .follow_session(&rt, &config, sim_a.id(), pool_a.clone(), None)
+                .unwrap();
+            lock(&engineer.session.as_ref().unwrap().transcript)
+                .push_exchange("How are the tires?".into(), "Looking steady.".into());
+
+            // Park stale weekend-1 proactive call, commentary remark, and clock/trouble state.
+            let now = engineer.now();
+            engineer
+                .scheduler
+                .enqueue_proactive(proactive_call(1, CallPriority::Normal), now);
+            engineer.scheduler.enqueue_commentary(remark(2), now);
+            engineer.pilot_asked_s = Some(3500.0);
+            engineer.car_trouble_since_s = Some(3400.0);
+            engineer.last_car_trouble = (true, false, false);
+            engineer.pilot_asked = true;
+            engineer
+                .played_before_session
+                .push_back("Old weekend call".into());
+
+            // Rotate to weekend 2 on the same simulator.
+            let pool_b = pool("b.live.db");
+            let mut sim_b = crate::sim::recording(pool_b.clone());
+            engineer.follow_recording(&rt, Some(&mut *sim_b), auto_session);
+
+            // Stale parked speech and per-recording clock state must be cleared on rotation.
+            assert!(engineer.scheduler.drop_proactive().is_none());
+            assert!(engineer.scheduler.drop_commentary().is_none());
+            assert_eq!(engineer.pilot_asked_s, None);
+            assert_eq!(engineer.car_trouble_since_s, None);
+            assert_eq!(engineer.last_car_trouble, (false, false, false));
+            assert!(!engineer.pilot_asked);
+            assert!(engineer.played_before_session.is_empty());
+            assert!(
+                engineer.outcomes.iter().any(|o| o.id == 1 && o.status == CallStatus::Dropped),
+                "stale proactive call must be reported Dropped on rotation"
+            );
+            assert!(
+                engineer.remark_outcomes.contains(&(2, CommentaryOutcome::Dropped)),
+                "stale commentary remark must be reported Dropped on rotation"
+            );
+
+            // Opening the next session on b.live.db must keep the transcript iff !auto_session.
+            engineer
+                .follow_session(&rt, &config, sim_b.id(), pool_b.clone(), None)
+                .unwrap();
+            let entries = lock(&engineer.session.as_ref().unwrap().transcript).for_answer();
+            assert_eq!(
+                entries.is_empty(),
+                auto_session,
+                "auto_session={auto_session}: transcript carry mismatch: {entries:?}"
+            );
+            engineer.quit(&rt).await.unwrap();
+        }
+
+        // Pressing "New session" (or hitting ContextWindowExceeded) before a weekend rotation must
+        // never resurrect the cleared transcript even when `auto_session` is false.
+        let json = serde_json::json!({
+            "auto_session": false,
+            "model": { "provider": "ollama" },
+        });
+        let config = Config::from_raw(serde_json::from_value(json).unwrap());
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.answers_factory = Some(Box::new(|| Box::new(IdleAnswers)));
+
+        let pool_a = pool("a_cleared.live.db");
+        let mut sim_a = crate::sim::recording(pool_a.clone());
+        engineer.follow_recording(&rt, Some(&mut *sim_a), false);
+        engineer
+            .follow_session(&rt, &config, sim_a.id(), pool_a.clone(), None)
+            .unwrap();
+        lock(&engineer.session.as_ref().unwrap().transcript)
+            .push_exchange("Old question?".into(), "Old answer.".into());
+        engineer.new_session();
+
+        let pool_b = pool("b_cleared.live.db");
+        let mut sim_b = crate::sim::recording(pool_b.clone());
+        engineer.follow_recording(&rt, Some(&mut *sim_b), false);
+        assert!(
+            engineer.carried_transcript.is_none(),
+            "new_session must prevent carrying the cleared transcript across rotation"
+        );
+        engineer
+            .follow_session(&rt, &config, sim_b.id(), pool_b.clone(), None)
+            .unwrap();
+        assert!(
+            lock(&engineer.session.as_ref().unwrap().transcript)
+                .for_answer()
+                .is_empty(),
+            "cleared conversation must stay empty after weekend rotation"
+        );
+        engineer.quit(&rt).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5627,7 +5960,7 @@ mod tests {
             let db = match recorded {
                 true => {
                     record_race(dir.path());
-                    dir.path().join(DATABASE)
+                    bono_sim::recorder::latest_recording(dir.path()).unwrap()
                 }
                 false => dir.path().join("a.db"),
             };
@@ -5643,7 +5976,7 @@ mod tests {
             // Scheduled answers' speech comes when the test says
             engineer.synthesis = Some(Vec::new());
             // Followed as the app does every frame, and used by the conversation
-            engineer.follow_recording(rt, Some(&mut *sim));
+            engineer.follow_recording(rt, Some(&mut *sim), *config.get().auto_session());
             let tool = engineer.tool.clone().unwrap();
             let schedule_tool = ScheduleTool::new(tool.clone());
             let mut tools = Tools::default();
@@ -5991,7 +6324,9 @@ mod tests {
 
         /// The recording, to write to as the simulator would.
         fn recording(&self) -> rusqlite::Connection {
-            rusqlite::Connection::open(self._dir.path().join(DATABASE)).unwrap()
+            let path = bono_sim::recorder::latest_recording(self._dir.path())
+                .unwrap_or_else(|| self._dir.path().join(DATABASE));
+            bono_sim::recorder::open_read_write(&path).unwrap()
         }
 
         /// A change to request #1 that didn't apply, as it ended while the turn ran: returns the
@@ -6014,7 +6349,7 @@ mod tests {
     /// laps recorded, going 36 km/h.
     fn record_race(dir: &std::path::Path) {
         use bono_sim::sys::{bono_standing, bono_telemetry};
-        let recorder = Recorder::new(dir, None).unwrap();
+        let recorder = Recorder::new(dir).unwrap();
         for t in 0..10 {
             let t = f64::from(t);
             let laps = 2;
@@ -6284,7 +6619,7 @@ mod tests {
         let mut scripted = Scripted::recorded();
         scripted.add("Tell me when I'm past 100.", when_fast());
         let _entered = scripted.runtime.enter();
-        (scripted.engineer).follow_recording(scripted.runtime.handle(), None);
+        (scripted.engineer).follow_recording(scripted.runtime.handle(), None, true);
         assert!(scripted.pending().is_empty());
         assert!(scripted.engineer.registered.is_empty());
         assert!(scripted.engineer.progress.is_none());
@@ -9004,7 +9339,7 @@ mod tests {
         // The recording's gone
         |s| {
             let _entered = s.runtime.enter();
-            s.engineer.follow_recording(s.runtime.handle(), None);
+            s.engineer.follow_recording(s.runtime.handle(), None, true);
         },
         // The game stopped
         |s| {
@@ -9719,7 +10054,7 @@ mod tests {
         );
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
         let mut sim = crate::sim::recording(pool);
-        engineer.follow_recording(&rt, Some(&mut *sim));
+        engineer.follow_recording(&rt, Some(&mut *sim), true);
         assert!(engineer.tool.is_some());
         let shutdown = engineer.quit(&rt);
         assert!(engineer.tool.is_none());
@@ -9752,10 +10087,10 @@ mod tests {
 
         for auto_session in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let recorder = Recorder::new(dir.path(), None).unwrap();
+            let recorder = Recorder::new(dir.path()).unwrap();
             recorder.push_scoring(session("practice", 1), Vec::new());
-            // Written by the recorder's thread, soon
-            let path = dir.path().join(DATABASE);
+            recorder.flush();
+            let path = recorder.active_path().unwrap();
             let one = NonZeroUsize::new(1).unwrap();
             let pool = Pool::new(Database::read_only(Arc::new(path)), one, one);
 
@@ -9819,8 +10154,14 @@ mod tests {
             assert_eq!(state.starts.load(atomic::Ordering::Relaxed), 0);
             assert_eq!(lock(&transcript).for_answer().len(), 2);
 
-            // A new weekend clears the recording, even back at the same track and session
+            // A new weekend clears the recording by rotating to a new `.live.db` with a new epoch,
+            // even back at the same track and session
             recorder.clear();
+            recorder.flush();
+            let rotated = recorder.active_path().unwrap();
+            assert_ne!(rotated, state.pool.database().path());
+            let pool = Pool::new(Database::read_only(Arc::new(rotated)), one, one);
+            state.pool = pool.clone();
             // Noticed before any scoring comes in (the game paused, say)
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut started_over = false;

@@ -9,6 +9,7 @@ use crate::{
     },
     config::{Config, RawConfig, Setting},
     engineer::Engineer,
+    recordings::RecordingsManager,
     sim::{ActiveSimulator, PitKeyStatus, Sim, key_name},
     synthesizer::Synthesizer,
 };
@@ -44,6 +45,13 @@ pub struct Topbar {
     pub update: UpdateTopbar,
     /// "Clear data" was clicked: asking before clearing
     confirm_clear: bool,
+}
+
+/// Actions requested by top-bar clicks that open app-level modals.
+#[derive(Default, Clone, Copy)]
+pub struct TopbarAction {
+    pub open_guide: bool,
+    pub open_recordings: bool,
 }
 
 impl Topbar {
@@ -100,7 +108,8 @@ impl Topbar {
         self.provider.poll(rt);
     }
 
-    /// Returns whether the setup guide was asked for.
+    /// Draws the top bar and returns any modal actions requested by user clicks.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         rt: &Handle,
@@ -111,23 +120,29 @@ impl Topbar {
         simulators: &mut ActiveSimulator,
         engineer: &Engineer,
         account: Option<&crate::account::Account>,
-    ) -> bool {
+        recordings: Option<&RecordingsManager>,
+    ) -> TopbarAction {
         // Every menu with something in it that isn't set up yet
-        let settings_setup = config.get().talk_button().is_none();
+        let settings_setup = config.get().talk_button().is_none()
+            || recordings.is_some_and(RecordingsManager::is_root_unavailable);
         let audio_setup = self.audio.needs_setup(config, synth);
         let provider_setup = self.provider.needs_setup(rt, config);
         let simulators_setup = self.simulators.needs_setup();
 
-        let mut guide = false;
+        let mut action = TopbarAction::default();
         egui::Panel::top("tobpar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 let (_, settings) = MenuButton::new(setup_label(settings_setup, t!("settings")))
                     .config(
                         MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
                     )
-                    .ui(ui, |ui| self.settings.update(rt, ss, ui, config));
-                guide = settings.as_ref().is_some_and(|settings| settings.inner);
-                if settings.is_none() {
+                    .ui(ui, |ui| {
+                        self.settings.update(rt, ss, ui, config, recordings)
+                    });
+                if let Some(settings) = settings {
+                    action.open_guide |= settings.inner.open_guide;
+                    action.open_recordings |= settings.inner.open_recordings;
+                } else {
                     self.settings.closed();
                 }
 
@@ -205,9 +220,46 @@ impl Topbar {
                         self.confirm_clear = true;
                     }
 
-                    ui.label(
-                        simulator.map_or(t!("topbar.no_simulator"), |simulator| simulator.name()),
-                    );
+                    if simulator.is_none()
+                        && let Some(snap) =
+                            recordings.and_then(RecordingsManager::finalization_progress)
+                    {
+                        let frac = snap.overall_fraction();
+                        let pct = (frac * 100.0).round() as u32;
+                        let total = snap.files_total.max(1);
+                        let current = (snap.files_done + 1).min(total);
+                        let label = if total > 1 {
+                            t!(
+                                "recordings.optimizing_many",
+                                done = current,
+                                total = total,
+                                percent = pct
+                            )
+                        } else {
+                            t!("recordings.optimizing_one", percent = pct)
+                        };
+                        let bar = egui::ProgressBar::new(frac)
+                            .desired_width(160.0)
+                            .text(label)
+                            .animate(snap.chunks_total == 0);
+                        let resp = ui
+                            .add(bar)
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(t!(
+                                "recordings.optimizing_hover",
+                                done = current,
+                                total = total
+                            ));
+                        if resp.clicked() {
+                            action.open_recordings = true;
+                        }
+                    } else {
+                        ui.label(
+                            simulator
+                                .map_or(t!("topbar.no_simulator"), |simulator| simulator.name()),
+                        );
+                    }
                     if simulator.is_some_and(|simulator| simulator.plugin_outdated()) {
                         ui.colored_label(ui.visuals().warn_fg_color, t!("topbar.plugin_outdated"))
                             .on_hover_text(t!("topbar.plugin_outdated_hover"));
@@ -243,7 +295,7 @@ impl Topbar {
                 None => self.confirm_clear = false,
             }
         }
-        guide
+        action
     }
 }
 

@@ -1376,4 +1376,48 @@ mod tests {
         );
         assert_eq!(sets(&conn), 0);
     }
+
+    #[test]
+    fn bono_schema_matches_precision_profile_bono_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.live.db");
+        let conn = crate::recorder::open_read_write(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        create_tables(&conn).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(conn);
+
+        let db = bono_vfs::schema::Db::open(
+            path.to_str().unwrap(),
+            1, // SQLITE_OPEN_READONLY
+            Some(bono_vfs::VFS_NAME),
+        )
+        .unwrap();
+        // SAFETY: `db` is exclusively used on this thread.
+        let schema = unsafe { bono_vfs::schema::Schema::read(db.handle()) }.unwrap();
+        drop(db);
+
+        let st = bono_vfs::storage::FileStorage(std::fs::File::open(&path).unwrap());
+        let container = bono_vfs::container::Container::open(
+            &st,
+            Box::new(bono_vfs::oslock::OsLock::new(&path)),
+            bono_vfs::container::Options::default(),
+        )
+        .unwrap();
+        let bs = container.block_size(&st).unwrap().unwrap() as u64;
+        let pages = container.size(&st).unwrap() / bs;
+        let mut header_buf = [std::mem::MaybeUninit::uninit(); 100];
+        let (header, ok) = container.read(&st, 0, &mut header_buf).unwrap();
+        assert!(ok);
+
+        let spec = bono_vfs::precision::Spec::bono_split(0, -2);
+        assert_eq!(spec.opponent_shift, -2);
+        let profile = bono_vfs::precision::Profile::build(&schema, &spec, header, pages);
+        assert!(
+            profile.skipped.is_empty(),
+            "unexpected skipped columns: {:?}",
+            profile.skipped
+        );
+        assert_eq!(profile.applied.len(), 91, "{:?}", profile.applied);
+    }
 }

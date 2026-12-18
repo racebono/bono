@@ -65,9 +65,10 @@ results and judge.
 
 - **The telemetry is local.** It lives in the recorder's SQLite on the pilot's PC. Server-side
   parts get uploaded digests, or call back to the desktop as today's tool calls do.
-- **The recording only lasts a weekend.** The game deletes `telemetry.db` when it closes, as the
-  race estimators thread reports. Any history older than the current weekend needs another source
-  (see **Race history**).
+- **One recording file covers one weekend.** Each weekend rotates to a fresh `bono-vfs` container
+  under `%LOCALAPPDATA%\bono\recordings\<sim>\` (or a user-chosen folder), finalized after the
+  simulator exits and managed through the Recordings window. Cross-weekend history still needs a
+  multi-recording reader or cloud store (see **Race history**).
 - **Bono Cloud's request settings live in bono-web**, not in this repo:
   - the request code: `src/lib/cloud-protocol.ts` and `src/lib/cloud-api.ts`;
   - the effort: `CLOUD_REASONING_EFFORT` in `wrangler.jsonc`;
@@ -237,14 +238,17 @@ then the answer path and proactive calls. Evaluation runs throughout.
 
 **Decided:**
 - **What's saved.** Bono Cloud accounts will be able to save Bono's whole telemetry recordings
-  (`telemetry.db`), not race results.
-- **How they're stored.** Recordings are compressed with sqmicro (`D:\Projects\sqmicro`,
-  `github.com/racebono/sqmicro`). It is a SQLite VFS that keeps the file compressed with Zstandard,
-  at about a third of plain SQLite's size.
+  (the finalized `.db` containers), not just race results.
+- **How they're stored.** Recordings are stored with `bono-vfs`
+  (`github.com/racebono/bono-vfs`), a SQLite VFS backed by a log-structured compressed container
+  using the `Spec::bono_split(0, -2)` precision profile (~45–58× smaller than plain SQLite, around
+  0.7 GiB per 24 h of racing). While a simulator is running, Bono optimizes closed chunks in the
+  background; once idle, it finalizes `.live.db` containers to `.db` and keeps them locally under
+  `%LOCALAPPDATA%\bono\recordings\<sim>\` (or the custom folder chosen in the Recordings window)
+  until the pilot deletes them.
 - **Which accounts.** It may not be offered to every account; that is still to be decided.
-- **Reading without downloading (planned).** sqmicro will get HTTP range reads like bono-export's
-  (`D:\Projects\bono-export`): a query fetches only the byte ranges it reads from a saved
-  recording, not the whole file.
+- **Reading without downloading (planned).** `bono-vfs` containers can be paired with HTTP range
+  reads so a query fetches only the byte ranges it reads from a saved recording, not the whole file.
 
 **What it's for in v2.** Where an account has saved recordings, the engineer's history comes from
 them. Each recording holds every car in the session, not just ours. The strategy engine can then
@@ -259,12 +263,13 @@ player's car only.
   no history.
 - **This page** owns the cloud store itself, for now:
   - which accounts get it, and whether the pilot opts in;
-  - when a recording uploads. The game deletes `telemetry.db` when it closes, so the upload, or a
-    copy kept for it, has to come first.
-  - how the engineer finds and reads history across many recordings, and the server-side schema
-    in bono-web that serves it;
-  - how a saved recording records its sqmicro format version. sqmicro is at 0.1, and its file
-    format may still change.
+  - when a finalized local `.db` recording uploads (now that recordings are kept locally under
+    `%LOCALAPPDATA%\bono\recordings\` rather than deleted on game exit, upload can happen after
+    idle finalization without racing simulator shutdown);
+  - how the engineer finds and reads history across many recordings, and the server-side API that
+    serves it;
+  - how a saved recording records its `bono-vfs` container format version (`bono-vfs` is at 0.1,
+    and its file format may still change).
 
 ## Connections still to settle
 

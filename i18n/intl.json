@@ -2468,5 +2468,305 @@
         "en": "OK",
         "es": "Aceptar",
         "ca": "D'acord"
+    },
+    "recordings": {
+        "en": "Recordings",
+        "es": "Grabaciones",
+        "ca": "Enregistraments"
+    },
+    "recordings.title": {
+        "en": "Recordings",
+        "es": "Grabaciones",
+        "ca": "Enregistraments"
+    },
+    "recordings.folder": {
+        "en": "Folder",
+        "es": "Carpeta",
+        "ca": "Carpeta"
+    },
+    "recordings.change_folder": {
+        "en": "Change folder…",
+        "es": "Cambiar carpeta…",
+        "ca": "Canvia la carpeta…"
+    },
+    "recordings.reset_folder": {
+        "en": "Reset to default",
+        "es": "Restablecer",
+        "ca": "Restableix"
+    },
+    "recordings.open_folder": {
+        "en": "Open folder",
+        "es": "Abrir carpeta",
+        "ca": "Obre la carpeta"
+    },
+    "recordings.env_override": {
+        "en": "Controlled by BONO_RECORDINGS_DIR environment variable",
+        "es": "Controlado por la variable de entorno BONO_RECORDINGS_DIR",
+        "ca": "Controlat per la variable d'entorn BONO_RECORDINGS_DIR"
+    },
+    "recordings.sim_running_folder_hover": {
+        "en": "Close the running simulator to change the recordings folder",
+        "es": "Cierra el simulador en ejecución para cambiar la carpeta de grabaciones",
+        "ca": "Tanca el simulador en execució per canviar la carpeta d'enregistraments"
+    },
+    "recordings.total": {
+        "en": "Total: {size} ({count})",
+        "es": "Total: {size} ({count})",
+        "ca": "Total: {size} ({count})"
+    },
+    "recordings.col_date": {
+        "en": "Date",
+        "es": "Fecha",
+        "ca": "Data"
+    },
+    "recordings.col_sim": {
+        "en": "Simulator",
+        "es": "Simulador",
+        "ca": "Simulador"
+    },
+    "recordings.col_session_info": {
+        "en": "Track / Car",
+        "es": "Circuito / Coche",
+        "ca": "Circuit / Cotxe"
+    },
+    "recordings.col_sessions": {
+        "en": "Sessions",
+        "es": "Sesiones",
+        "ca": "Sessions"
+    },
+    "recordings.col_size": {
+        "en": "Size",
+        "es": "Tamaño",
+        "ca": "Mida"
+    },
+    "recordings.status_recording": {
+        "en": "Recording",
+        "es": "Grabando",
+        "ca": "Enregistrant"
+    },
+    "recordings.status_pending": {
+        "en": "Pending",
+        "es": "Pendiente",
+        "ca": "Pendent"
+    },
+    "recordings.status_unreadable": {
+        "en": "Unreadable",
+        "es": "Ilegible",
+        "ca": "Il·legible"
+    },
+    "recordings.empty": {
+        "en": "No saved recordings yet.",
+        "es": "Aún no hay grabaciones guardadas.",
+        "ca": "Encara no hi ha enregistraments desats."
+    },
+    "recordings.scanning": {
+        "en": "Scanning recordings…",
+        "es": "Buscando grabaciones…",
+        "ca": "Cercant enregistraments…"
+    },
+    "recordings.refresh": {
+        "en": "Refresh",
+        "es": "Actualizar",
+        "ca": "Actualitza"
+    },
+    "recordings.close": {
+        "en": "Close",
+        "es": "Cerrar",
+        "ca": "Tanca"
+    },
+    "recordings.delete_hover": {
+        "en": "Delete recording ({size})",
+        "es": "Eliminar grabación ({size})",
+        "ca": "Suprimeix l'enregistrament ({size})"
+    },
+    "recordings.delete_active_hover": {
+        "en": "Cannot delete an active recording",
+        "es": "No se puede eliminar una grabación activa",
+        "ca": "No es pot suprimir un enregistrament actiu"
+    },
+    "recordings.confirm_delete_title": {
+        "en": "Delete recording?",
+        "es": "¿Eliminar grabación?",
+        "ca": "Vols suprimir l'enregistrament?"
+    },
+    "recordings.confirm_delete_body": {
+        "en": "Permanently delete {label} ({date}, {size})? This cannot be undone.",
+        "es": "¿Eliminar permanentemente {label} ({date}, {size})? Esta acción no se puede deshacer.",
+        "ca": "Vols suprimir permanentment {label} ({date}, {size})? Aquesta acció no es pot desfer."
+    },
+    "recordings.delete_confirm": {
+        "en": "Delete",
+        "es": "Eliminar",
+        "ca": "Suprimeix"
+    },
+    "recordings.optimizing_one": {
+        "en": "Optimizing {percent}%",
+        "es": "Optimizando {percent}%",
+        "ca": "Optimitzant {percent}%"
+    },
+    "recordings.optimizing_many": {
+        "en": "Optimizing {done}/{total} · {percent}%",
+        "es": "Optimizando {done}/{total} · {percent}%",
+        "ca": "Optimitzant {done}/{total} · {percent}%"
+    },
+    "recordings.optimizing_banner": {
+        "en": "Optimizing recordings ({done} of {total})…",
+        "es": "Optimizando grabaciones ({done} de {total})…",
+        "ca": "Optimitzant enregistraments ({done} de {total})…"
+    },
+    "recordings.optimizing_hover": {
+        "en": "Compressing saved telemetry ({done} of {total}). Click to open Recordings.",
+        "es": "Comprimiendo telemetría guardada ({done} de {total}). Haz clic para abrir Grabaciones.",
+        "ca": "Comprimint la telemetria desada ({done} de {total}). Fes clic per obrir Enregistraments."
+    },
+    "recordings.move_title": {
+        "en": "Change recordings folder",
+        "es": "Cambiar carpeta de grabaciones",
+        "ca": "Canvia la carpeta d'enregistraments"
+    },
+    "recordings.move_body": {
+        "en": "The current folder contains {count} saved recording(s) ({size}). Do you want to move them to the new folder or leave them where they are?",
+        "es": "La carpeta actual contiene {count} grabación(es) guardada(s) ({size}). ¿Quieres moverlas a la nueva carpeta o dejarlas donde están?",
+        "ca": "La carpeta actual conté {count} enregistrament(s) desat(s) ({size}). Vols moure'ls a la nova carpeta o deixar-los on són?"
+    },
+    "recordings.move_from": {
+        "en": "Current: {path}",
+        "es": "Actual: {path}",
+        "ca": "Actual: {path}"
+    },
+    "recordings.move_to": {
+        "en": "New: {path}",
+        "es": "Nueva: {path}",
+        "ca": "Nova: {path}"
+    },
+    "recordings.move_action": {
+        "en": "Move recordings",
+        "es": "Mover grabaciones",
+        "ca": "Mou els enregistraments"
+    },
+    "recordings.keep_action": {
+        "en": "Keep in old folder",
+        "es": "Dejar en la carpeta anterior",
+        "ca": "Deixa'ls a la carpeta anterior"
+    },
+    "recordings.move_nested_hover": {
+        "en": "Cannot move files when the new folder is inside or contains the current folder",
+        "es": "No se pueden mover archivos si la nueva carpeta está dentro o contiene la actual",
+        "ca": "No es poden moure fitxers si la carpeta nova és dins o conté l'actual"
+    },
+    "recordings.moving_progress": {
+        "en": "Moving {done} of {total} recordings…",
+        "es": "Moviendo {done} de {total} grabaciones…",
+        "ca": "Movent {done} de {total} enregistraments…"
+    },
+    "recordings.move_failed": {
+        "en": "Could not change recordings folder: {error}",
+        "es": "No se pudo cambiar la carpeta de grabaciones: {error}",
+        "ca": "No s'ha pogut canviar la carpeta d'enregistraments: {error}"
+    },
+    "recordings.move_leftover_warning": {
+        "en": "Switched folder, but {count} original file(s) could not be removed from the previous folder because another program had them open.",
+        "es": "Carpeta cambiada, pero {count} archivo(s) original(es) no pudieron eliminarse de la carpeta anterior porque otro programa los tenía abiertos.",
+        "ca": "Carpeta canviada, però {count} fitxer(s) original(s) no s'han pogut suprimir de la carpeta anterior perquè un altre programa els tenia oberts."
+    },
+    "recordings.move_rollback_warning": {
+        "en": "{error} ({count} file(s) could not be restored automatically.)",
+        "es": "{error} ({count} archivo(s) no pudieron restaurarse automáticamente.)",
+        "ca": "{error} ({count} fitxer(s) no s'han pogut restaurar automàticament.)"
+    },
+    "recordings.unavailable_hover": {
+        "en": "Recordings folder is unavailable. Click to choose another folder.",
+        "es": "La carpeta de grabaciones no está disponible. Haz clic para elegir otra carpeta.",
+        "ca": "La carpeta d'enregistraments no està disponible. Fes clic per triar-ne una altra."
+    },
+    "recordings.unavailable_banner": {
+        "en": "This recordings folder is currently unavailable. Telemetry won't be recorded until it is reconnected or you choose another folder.",
+        "es": "Esta carpeta de grabaciones no está disponible en este momento. No se grabará telemetría hasta que se vuelva a conectar o elijas otra carpeta.",
+        "ca": "Aquesta carpeta d'enregistraments no està disponible ara mateix. No s'enregistrarà telemetria fins que es torni a connectar o en triïs una altra."
+    },
+    "recordings.err_sim_running": {
+        "en": "Close the running simulator before changing the recordings folder.",
+        "es": "Cierra el simulador en ejecución antes de cambiar la carpeta de grabaciones.",
+        "ca": "Tanca el simulador en execució abans de canviar la carpeta d'enregistraments."
+    },
+    "recordings.err_not_absolute": {
+        "en": "Destination path must be an absolute folder path.",
+        "es": "La ruta de destino debe ser una carpeta absoluta.",
+        "ca": "La ruta de destinació ha de ser una carpeta absoluta."
+    },
+    "recordings.err_network_path": {
+        "en": "Network folders are not supported for live recordings. Choose a local drive.",
+        "es": "No se admiten carpetas de red para grabaciones en directo. Elige una unidad local.",
+        "ca": "No s'admeten carpetes de xarxa per a enregistraments en directe. Tria una unitat local."
+    },
+    "recordings.err_unwritable": {
+        "en": "Destination folder is not writable: {error}",
+        "es": "No se puede escribir en la carpeta de destino: {error}",
+        "ca": "No es pot escriure a la carpeta de destinació: {error}"
+    },
+    "recordings.err_collision": {
+        "en": "Destination already contains {path}.",
+        "es": "La carpeta de destino ya contiene {path}.",
+        "ca": "La carpeta de destinació ja conté {path}."
+    },
+    "recordings.err_cancelled": {
+        "en": "Move was cancelled because a simulator started or Bono is closing. Your recordings remain in the current folder.",
+        "es": "El traslado se canceló porque se inició un simulador o Bono se está cerrando. Tus grabaciones permanecen en la carpeta actual.",
+        "ca": "El trasllat s'ha cancel·lat perquè s'ha iniciat un simulador o Bono s'està tancant. Els teus enregistraments romanen a la carpeta actual."
+    },
+    "recordings.err_persist": {
+        "en": "Could not save recordings folder setting: {error}",
+        "es": "No se pudo guardar la configuración de la carpeta de grabaciones: {error}",
+        "ca": "No s'ha pogut desar la configuració de la carpeta d'enregistraments: {error}"
+    },
+    "recordings.err_manager_stopped": {
+        "en": "The recordings manager stopped unexpectedly.",
+        "es": "El gestor de grabaciones se detuvo inesperadamente.",
+        "ca": "El gestor d'enregistraments s'ha aturat inesperadament."
+    },
+    "recordings.err_count_failed": {
+        "en": "Could not inspect the current recordings folder: {error}",
+        "es": "No se pudo inspeccionar la carpeta de grabaciones actual: {error}",
+        "ca": "No s'ha pogut inspeccionar la carpeta d'enregistraments actual: {error}"
+    },
+    "recordings.err_delete_invalid": {
+        "en": "Cannot delete a file outside the managed recordings folders.",
+        "es": "No se puede eliminar un archivo fuera de las carpetas de grabaciones.",
+        "ca": "No es pot suprimir un fitxer fora de les carpetes d'enregistraments."
+    },
+    "recordings.err_delete_not_found": {
+        "en": "That recording no longer exists on disk.",
+        "es": "Esa grabación ya no existe en el disco.",
+        "ca": "Aquest enregistrament ja no existeix al disc."
+    },
+    "recordings.same_folder": {
+        "en": "That folder is already the active recordings folder.",
+        "es": "Esa carpeta ya es la carpeta activa de grabaciones.",
+        "ca": "Aquesta carpeta ja és la carpeta activa d'enregistraments."
+    },
+    "recordings.session_test": {
+        "en": "Test",
+        "es": "Pruebas",
+        "ca": "Proves"
+    },
+    "recordings.session_practice": {
+        "en": "Practice",
+        "es": "Práctica",
+        "ca": "Pràctica"
+    },
+    "recordings.session_qualifying": {
+        "en": "Qualifying",
+        "es": "Clasificación",
+        "ca": "Classificació"
+    },
+    "recordings.session_warmup": {
+        "en": "Warmup",
+        "es": "Calentamiento",
+        "ca": "Escalfament"
+    },
+    "recordings.session_race": {
+        "en": "Race",
+        "es": "Carrera",
+        "ca": "Cursa"
     }
 }

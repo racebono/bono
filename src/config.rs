@@ -1307,4 +1307,11 @@ mod tests {
         assert_eq!(*loaded.spotter.language(), Some(crate::arrstr!("es")));
         assert_eq!(loaded.spotter, disabled.spotter);
     }
+
+    #[test]
+    fn legacy_recordings_max_mib_in_config_json_is_ignored() {
+        let loaded = serde_json::from_str::<RawConfig>(r#"{"recordings_max_mib": 4096}"#).unwrap();
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert!(!saved.contains("recordings_max_mib"));
+    }
 }

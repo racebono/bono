@@ -44,6 +44,7 @@ mod i18n;
 mod language;
 mod logger;
 mod provider;
+mod recordings;
 mod sim;
 mod spotter;
 mod sqlite;
@@ -321,6 +322,9 @@ fn main() -> ExitCode {
         eprintln!("failed to set up logger: {e}");
     }
     log::info!("bono {}", env!("BONO_VERSION"));
+    if let Err(e) = bono_sim::recorder::ensure_vfs() {
+        log::error!("Failed to register bono-vfs: {e}");
+    }
     let replay = match sim::replay::Options::parse(std::env::args_os().skip(1)) {
         Ok(replay) => replay,
         Err(e) => {

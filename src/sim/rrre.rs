@@ -16,7 +16,7 @@ use bono_sim::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 use sys::*;
@@ -59,6 +59,10 @@ impl Simulator for RaceRoom {
 
     fn clear(&mut self) {
         self.0.clear();
+    }
+
+    fn set_recordings_root(&mut self, root: &Path) {
+        self.0.set_recordings_root(root);
     }
 }
 
@@ -1201,7 +1205,7 @@ mod sys {
 mod tests {
     use super::*;
     use crate::sim::memory::record;
-    use bono_sim::recorder::{DATABASE, Recorder};
+    use bono_sim::recorder::Recorder;
     use std::time::Duration;
 
     fn name(s: &str) -> [u8; 64] {
@@ -1589,7 +1593,7 @@ mod tests {
     #[test]
     fn records_into_the_database() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         let mut converter = Converter::default();
         let start = Instant::now();
         for step in 0..10 {
@@ -1602,9 +1606,11 @@ mod tests {
                 .unwrap();
             record(&recorder, update);
         }
+        recorder.flush();
         drop(recorder);
 
-        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        let path = bono_sim::recorder::latest_recording(dir.path()).unwrap();
+        let conn = bono_sim::recorder::open_read_only(&path).unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!(
             conn.query_row("SELECT track FROM session LIMIT 1", [], |row| row

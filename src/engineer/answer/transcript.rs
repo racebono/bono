@@ -34,6 +34,7 @@ pub struct TranscriptEntry {
 }
 
 /// One thing kept, oldest first in [`SpokenTranscript`]
+#[derive(Clone)]
 enum Said {
     /// The pilot's question and the engineer's spoken answer
     Exchange { user: String, assistant: String },
@@ -46,6 +47,7 @@ enum Said {
 /// Calls stay in order between the exchanges and are trimmed with them, oldest first. As many calls
 /// as exchanges are kept at most: the transcript stays bounded when the pilot says nothing for a
 /// long time, and an engineer who talks a lot doesn't forget what the pilot said.
+#[derive(Clone)]
 pub struct SpokenTranscript {
     max_exchanges: usize,
     said: VecDeque<Said>,

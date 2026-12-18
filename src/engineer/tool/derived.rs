@@ -1007,11 +1007,13 @@ fn file_uri(path: &Path) -> String {
             c => uri.push(c),
         }
     }
-    uri.push_str("?mode=ro");
+    uri.push_str("?mode=ro&vfs=bvfs");
     uri
 }
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
+    bono_sim::recorder::ensure_vfs()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     // The default flags let `ATTACH` take a URI
     let conn = Connection::open_in_memory()?;
     // The writer can briefly hold the database (a checkpoint, clearing it): wait for it
@@ -1139,9 +1141,11 @@ impl Data {
     }
 
     /// Runs the analyst's `query` on the derived tables alone (`ENGINEER_V2_ANALYST.md`: no raw
-    /// telemetry), as `sql` runs the model's but without `PRAGMA`. The recording is detached while
-    /// it runs, so no statement can read it, however it's written; [`authorize`] still keeps it to
-    /// reading, and from attaching the recording again.
+    /// telemetry), as `sql` runs the model's but without `PRAGMA` or `pragma_*` functions.
+    ///
+    /// The recording is detached while it runs so no statement (including `NATURAL JOIN` and
+    /// `USING`, for which SQLite builds join columns without invoking `SQLITE_READ`) can read it;
+    /// [`authorize_analyst`] still keeps the query read-only and forbids `ATTACH` / `PRAGMA`.
     fn analyst_sql(
         &mut self,
         shared: &Shared,
@@ -1173,7 +1177,7 @@ impl Data {
         conn.flush_prepared_statement_cache();
         conn.execute("DETACH DATABASE recording", [])?;
         let (header, limit) = (derived_header(&self.stream), Some(limit));
-        let result = guarded(conn, || {
+        let result = guarded_with(conn, authorize_analyst, || {
             run_query(conn, &header, query, limit, note.as_deref(), abandoned)
         });
         // Whatever the query did
@@ -1554,11 +1558,14 @@ fn read_only(query: &str) -> anyhow::Result<&str> {
     Ok(query)
 }
 
-/// Runs `run` on the connection as the model's queries get it: only allowed to read (see
-/// [`authorize`]), and with values capped. Put back afterwards, even when it fails: the thread's
-/// own writes need it.
-fn guarded<T>(conn: &Connection, run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    conn.authorizer(Some(authorize))?;
+/// Runs `run` on the connection with the given SQLite authorizer and value size cap, restoring
+/// defaults afterwards even on error.
+fn guarded_with<T>(
+    conn: &Connection,
+    authorizer: fn(AuthContext<'_>) -> Authorization,
+    run: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    conn.authorizer(Some(authorizer))?;
     let result = (|| {
         let previous = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)?;
         let result = run();
@@ -1567,6 +1574,13 @@ fn guarded<T>(conn: &Connection, run: impl FnOnce() -> anyhow::Result<T>) -> any
     })();
     conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     result
+}
+
+/// Runs `run` on the connection as the model's queries get it: only allowed to read (see
+/// [`authorize`]), and with values capped. Put back afterwards, even when it fails: the thread's
+/// own writes need it.
+fn guarded<T>(conn: &Connection, run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    guarded_with(conn, authorize, run)
 }
 
 /// Whether a condition's statement returns at least one row, stopped once it's taken
@@ -1619,6 +1633,23 @@ fn without_leading_comments(mut query: &str) -> &str {
         } else {
             return query;
         }
+    }
+}
+
+/// What the analyst's query may do while `recording` is detached: read-only access to the
+/// in-memory derived tables without `PRAGMA` or `pragma_*` table-valued functions.
+fn authorize_analyst(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        AuthAction::Read { table_name, .. }
+            if table_name.to_ascii_lowercase().starts_with("pragma_") =>
+        {
+            Authorization::Deny
+        }
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive => Authorization::Allow,
+        _ => Authorization::Deny,
     }
 }
 
@@ -11568,7 +11599,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn cars_now_gives_each_cars_gap_to_the_player() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(
             "UPDATE standings SET laps_behind_leader = 0, time_behind_leader = 0.0 WHERE vehicle_id = 1;
              UPDATE standings SET laps_behind_leader = 0, time_behind_leader = 1.5 WHERE vehicle_id = 2;
@@ -12231,11 +12262,11 @@ mod tests {
     fn a_path_becomes_a_read_only_uri() {
         assert_eq!(
             file_uri(Path::new("/a b/c#1?.db")),
-            "file:///a b/c%231%3f.db?mode=ro"
+            "file:///a b/c%231%3f.db?mode=ro&vfs=bvfs"
         );
         assert_eq!(
             file_uri(Path::new(r"D:\Games\100%\telemetry.db")).replace('\\', "/"),
-            "file:///D:/Games/100%25/telemetry.db?mode=ro"
+            "file:///D:/Games/100%25/telemetry.db?mode=ro&vfs=bvfs"
         );
     }
 
@@ -12589,7 +12620,7 @@ mod tests {
         let (dir, engineer, _refits) = changing_practice("");
         assert_eq!(complete_laps(&engineer).await, 3.0);
         // LMU loading another event: every row deleted, and a new epoch begun in the same breath
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         bono_sim::sql::clear_tables(&conn, Some(i64::MAX)).unwrap();
         drop(conn);
         query(&engineer, "SELECT 1").await;
@@ -12673,7 +12704,7 @@ mod tests {
     async fn wheel_stats_average_the_live_carcass_temperatures() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry_wheel SET tire_carcass_temperature = 103;
              UPDATE telemetry_wheel SET tire_carcass_temperature = -273.15 \
@@ -12702,7 +12733,7 @@ mod tests {
     async fn wheel_stats_carry_each_wheels_grip_force() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry_wheel SET lateral_force = NULL, longitudinal_force = NULL;
              UPDATE telemetry_wheel SET lateral_force = 3000, longitudinal_force = -4000 \
@@ -12729,7 +12760,7 @@ mod tests {
     async fn a_last_tyre_reading_has_its_age_and_is_no_laps_wear() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry_wheel SET tire_wear = 0.97, tire_carcass_temperature = 80,
                  tire_cold_pressure = 172,
@@ -12887,7 +12918,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reference_trace_uses_invalidated_only_when_no_clean_trace_is_usable() {
         let (dir, _engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         let mut invalid = lap_with(false, false, (1.0, 0.9));
         invalid.lap = 3;
         invalid.start = Some(0.0);
@@ -12956,7 +12987,7 @@ mod tests {
     async fn clean_evidence_replaces_an_invalidated_braking_zone_layout_once() {
         let (dir, original) = race();
         drop(original);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(TABLES).unwrap();
         conn.execute("UPDATE telemetry SET brake = CASE WHEN lap_distance BETWEEN 100 AND 145 THEN 1 ELSE 0 END WHERE vehicle_id = 1 AND lap = 1", []).unwrap();
         let mut invalid = lap_with(false, false, (1.0, 0.9));
@@ -13008,7 +13039,7 @@ mod tests {
     async fn a_lap_end_gap_of_zero_is_to_no_car() {
         let (dir, original) = race();
         drop(original);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(
             "UPDATE telemetry SET gap_to_place_ahead = 0.0, gap_to_place_behind = 1.5 \
              WHERE vehicle_id = 1;",
@@ -13029,7 +13060,7 @@ mod tests {
     async fn invalidated_laps_still_supply_corners_without_a_track_description() {
         let (dir, original) = race();
         drop(original);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("UPDATE telemetry SET lap_invalidated = 1", [])
             .unwrap();
         let engineer = reopen(&dir);
@@ -13045,7 +13076,7 @@ mod tests {
     async fn lap_without_an_official_time_is_invalid() {
         let (dir, original) = race();
         drop(original);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(
             "UPDATE session SET session_type = 'practice';
              UPDATE standings SET lap_time_counts = 1, phase = 'green', finish_status = 'none';
@@ -13082,7 +13113,7 @@ mod tests {
         for phase in ["under_blue", "under_yellow"] {
             let (dir, original) = race();
             drop(original);
-            let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            let conn = super::super::tests::open_recording(dir.path());
             conn.execute_batch(&format!(
                 "UPDATE session SET session_type = 'practice';
                  UPDATE standings SET lap_time_counts = 1, phase = '{phase}', finish_status = 'none';
@@ -14648,7 +14679,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_short_session_doesnt_stop_the_tables() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         // A session of just over a second, then another
         for t in [0.0, 0.5, 1.6, 0.0, 0.5] {
             conn.execute(
@@ -14675,7 +14706,7 @@ mod tests {
         let (dir, engineer) = race();
         let count = "SELECT COUNT(*) FROM lap_stats WHERE vehicle_id = 2";
         assert_eq!(number(&engineer, count).await, 4.0);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         // A late row of the lap just ended changes nothing
         conn.execute(
             "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_start_time, lap_distance) VALUES (2, 0, 311, 3, 200, 999)",
@@ -14919,7 +14950,7 @@ mod tests {
     async fn caution_laps_are_left_out_of_the_stints_baseline() {
         use bono_sim::sql::{EpochReason, begin_epoch};
         let (dir, engineer) = race();
-        let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let mut conn = super::super::tests::open_recording(dir.path());
         let session = |conn: &Connection, t: f64, yellow: &str| {
             conn.execute(
                 "INSERT INTO session (session_time, session_type, full_course_yellow) \
@@ -15149,7 +15180,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_query_is_told_when_the_current_state_tables_are_empty() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("UPDATE telemetry SET is_player = 0", [])
             .unwrap();
         let out = run(
@@ -15428,7 +15459,7 @@ mod tests {
             &[("A", Some("2"))],
         );
         // The next session: the player's clock starts again
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("UPDATE setup_set SET session_type = 'practice'", [])
             .unwrap();
         conn.execute(
@@ -15475,7 +15506,7 @@ mod tests {
             (Some("a.sto"), Some(false), Some("garage")),
             &[("A", Some("1"))],
         );
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         // The next session: the others drive while the player is in the garage
         let row = |vehicle: i64, t: f64| {
             conn.execute(
@@ -15535,7 +15566,7 @@ mod tests {
             (Some("a.sto"), Some(false), Some("garage")),
             &[("A", Some("1"))],
         );
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         let row = |vehicle: i64, t: f64| {
             conn.execute(
                 "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_distance, speed) \
@@ -15598,7 +15629,7 @@ mod tests {
             sys::{bono_session_info, bono_standing, bono_telemetry},
         };
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         let mut session = bono_session_info::default();
         session.session_type = Some("practice".to_owned()).into();
         let player = |vehicle: i64| {
@@ -15641,7 +15672,7 @@ mod tests {
         let set = (Some("a.sto"), Some(false), Some("garage"));
         write_setup_set(&dir, Some(1), 2, set, &[("A", Some("1"))]);
         write_setup_set(&dir, Some(1), 3, set, &[("A", Some("2"))]);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("UPDATE setup_set SET session_type = 'practice'", [])
             .unwrap();
         // Qualifying, as scoring names it; the player hasn't driven in it yet
@@ -15672,7 +15703,7 @@ mod tests {
         let set = (Some("a.sto"), Some(false), Some("garage"));
         write_setup_set(&dir, Some(1), 2, set, &[("A", Some("1"))]);
         write_setup_set(&dir, Some(1), 3, set, &[("A", Some("2"))]);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("UPDATE setup_set SET session_type = 'practice'", [])
             .unwrap();
         // Qualifying, as scoring names it, its clock a few seconds in
@@ -15779,7 +15810,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn recordings_without_setup_tables_have_no_setup() {
         let (dir, engineer) = race();
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch("DROP TABLE setup; DROP TABLE setup_set;")
             .unwrap();
         let out = run(
@@ -15891,7 +15922,7 @@ mod tests {
         // (a) Short on both fuel and VE: verify stops_needed, *_to_finish_*, and *_deficit_*
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("UPDATE session SET session_end_time = 5000.0", [])
             .unwrap();
         conn.execute(
@@ -15954,7 +15985,7 @@ mod tests {
             assert!(line.contains(&part), "{part} not in {line}");
         }
         // Not for another car the player has since been put in
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute(
             "INSERT INTO telemetry (epoch, vehicle_id, is_player, session_time) \
              SELECT epoch, 2, 1, session_time FROM telemetry ORDER BY id DESC LIMIT 1",
@@ -15993,7 +16024,7 @@ mod tests {
         // (b) Fuel-limited with tank_capacity_l = NULL and 0.0 when short: stops_needed is NULL
         drop(engineer);
         for cap_sql in ["NULL", "0.0"] {
-            let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            let conn = super::super::tests::open_recording(dir.path());
             conn.execute(
                 "UPDATE telemetry SET virtual_energy = NULL WHERE vehicle_id = 1",
                 [],
@@ -16024,7 +16055,7 @@ mod tests {
         // (c) Enough fuel to finish (margin_laps >= 0) with full_stint_laps == None
         // (fuel-only, virtual_energy = NULL, tank_capacity_l = NULL or 0): stops_needed = 0
         for cap_sql in ["NULL", "0.0"] {
-            let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            let conn = super::super::tests::open_recording(dir.path());
             conn.execute("UPDATE session SET session_end_time = 1800.0", [])
                 .unwrap();
             conn.execute(
@@ -16486,6 +16517,7 @@ mod tests {
             "SELECT * FROM weather_now",
             "SELECT COUNT(*) FROM cars_now",
             "WITH laps AS (SELECT lap FROM main.lap_stats) SELECT MAX(lap) FROM laps",
+            "WITH laps AS (SELECT lap FROM main.lap_stats) SELECT COUNT(*) FROM laps",
         ] {
             let out = engineer.analyst_sql(allowed.into(), 10).await;
             assert!(out.is_ok(), "{allowed}: {out:?}");
@@ -16498,8 +16530,10 @@ mod tests {
         for denied in [
             "SELECT id FROM recording.telemetry LIMIT 1",
             "SELECT id FROM telemetry LIMIT 1",
+            "SELECT 1 FROM telemetry LIMIT 1",
             "SELECT COUNT(*) FROM telemetry",
             "SELECT COUNT(*) FROM RECORDING.Telemetry",
+            "SELECT COUNT(*) FROM (SELECT 1 FROM telemetry)",
             "SELECT l.lap FROM lap_stats l JOIN telemetry t ON t.id = l.first_id",
             "SELECT lap FROM lap_stats WHERE first_id IN (SELECT id FROM standings)",
             "SELECT name FROM recording.sqlite_master",
@@ -16508,6 +16542,7 @@ mod tests {
              FULL JOIN recording.telemetry USING (lap_distance) \
              WHERE lap_distance IS NOT NULL ORDER BY lap_distance DESC LIMIT 3",
             "PRAGMA table_info(telemetry)",
+            "SELECT * FROM pragma_table_list",
         ] {
             let out = engineer.analyst_sql(denied.into(), 10).await;
             assert!(out.is_err(), "{denied}: {out:?}");
@@ -16617,7 +16652,7 @@ mod tests {
             .await,
             4.0
         );
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         // An opponent's clock alone doesn't start one
         conn.execute(
             "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap) VALUES (2, 0, 0, 1)",
@@ -16661,7 +16696,7 @@ mod tests {
             .await,
             4.0
         );
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         // Another session: no row of it yet, the player's or anyone's
         bono_sim::sql::begin_epoch(&conn, i64::MAX, bono_sim::sql::EpochReason::Session).unwrap();
         engineer.sync().await.unwrap();
@@ -16697,7 +16732,7 @@ mod tests {
     async fn a_session_in_the_file_before_this_one_is_skipped() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute(
             "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_start_time) VALUES (1, 1, 0, 1, 0)",
             [],
@@ -16755,7 +16790,7 @@ mod tests {
         assert!((last - 34.8).abs() < 1e-9, "{last}");
 
         // A local yellow in the second sector
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute(
             "UPDATE session_sector SET local_yellow = 1 \
              WHERE session_id = (SELECT MAX(id) FROM session) AND sector = 1",
@@ -16799,7 +16834,7 @@ mod tests {
         );
 
         // Lines out of the window, or never crossed: what was seen of them this session stands
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("UPDATE telemetry SET sector = 0", []).unwrap();
         drop(conn);
         let track = run(&engineer, serde_json::json!({"command": "track"})).await;
@@ -17088,7 +17123,7 @@ mod tests {
     /// The player's car `t` seconds into the session with `laps` laps completed, going `speed`
     /// m/s, written straight into the recording in one transaction.
     fn append(dir: &tempfile::TempDir, t: f64, laps: i64, speed: f64) {
-        let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let mut conn = super::super::tests::open_recording(dir.path());
         let tx = conn.transaction().unwrap();
         append_rows(&tx, t, laps, speed);
         tx.commit().unwrap();
@@ -17149,7 +17184,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn publishes_progress_once_caught_up() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         let weekend = recorder.epoch();
         for t in 0..10 {
             drive(&recorder, "practice", t as f64, 2);
@@ -17196,10 +17231,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn weekend_changes_on_clear() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         for t in 0..5 {
             drive(&recorder, "race", t as f64, 0);
         }
+        recorder.flush();
         let engineer = reopen(&dir);
         let before = tick_until(&engineer, |progress| {
             progress.session_type.as_deref() == Some("race")
@@ -17212,13 +17248,15 @@ mod tests {
         for t in 10..15 {
             drive(&recorder, "race", t as f64, 1);
         }
+        recorder.flush();
+        // Clearing rotates to a fresh `.live.db` container with the new `cleared` epoch.
+        let engineer = reopen(&dir);
         let after = tick_until(&engineer, |progress| {
             progress.weekend.is_some() && progress.weekend != before.weekend
         })
         .await;
         assert_eq!(after.weekend, Some(cleared));
         assert!(after.weekend > before.weekend);
-        assert_eq!(after.new_epochs, ["cleared"]);
         drop(recorder);
     }
 
@@ -17231,7 +17269,7 @@ mod tests {
         assert!(first.new_epochs.is_empty(), "{first:?}");
 
         // A session change, then the writer resuming, both before the next snapshot
-        let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let mut conn = super::super::tests::open_recording(dir.path());
         let tx = conn.transaction().unwrap();
         begin_epoch(&tx, i64::MAX - 1, EpochReason::Session).unwrap();
         begin_epoch(&tx, i64::MAX, EpochReason::Resumed).unwrap();
@@ -17253,7 +17291,7 @@ mod tests {
 
         let (dir, engineer) = race();
         let first = tick(&engineer).await;
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         let epoch = i64::MAX - 10;
         begin_epoch(&conn, epoch, EpochReason::Session).unwrap();
 
@@ -17284,7 +17322,7 @@ mod tests {
     async fn a_recording_without_epochs_has_no_weekend() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute("DROP TABLE epoch", []).unwrap();
         drop(conn);
 
@@ -17477,7 +17515,7 @@ mod tests {
         let first = tick(&engineer).await;
         assert!(!first.checked.is_empty());
 
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         begin_epoch(&conn, i64::MAX, EpochReason::Resumed).unwrap();
         drop(conn);
         // Only the ones checked since have a result
@@ -17550,7 +17588,10 @@ mod tests {
     async fn no_progress_while_behind_or_failing() {
         let (dir, engineer) = race();
         drop(engineer);
-        let shared = shared_for(dir.path().join(DATABASE));
+        let shared = shared_for(
+            bono_sim::recorder::latest_recording(dir.path())
+                .unwrap_or_else(|| dir.path().join(DATABASE)),
+        );
         let mut data = Data {
             conn: open(&shared.path).unwrap(),
             stream: Stream::default(),
@@ -17582,7 +17623,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn session_type_comes_from_the_sessions_scoring() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         for t in 0..5 {
             drive(&recorder, "practice", t as f64, 0);
         }
@@ -17711,7 +17752,7 @@ mod tests {
 
     /// Runs `sql` on the recording in `dir`.
     fn edit_recording(dir: &tempfile::TempDir, sql: &str) {
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch(sql).unwrap();
     }
 
@@ -17947,7 +17988,7 @@ mod tests {
         reason: bono_sim::sql::EpochReason,
         kind: &str,
     ) {
-        let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let mut conn = super::super::tests::open_recording(dir.path());
         let tx = conn.transaction().unwrap();
         bono_sim::sql::begin_epoch(&tx, id, reason).unwrap();
         session_rows(&tx, kind);
@@ -18058,7 +18099,7 @@ mod tests {
     /// at 400 m, then the next lap's first row: in one transaction, carrying on from the row at 0 m
     /// of the first lap.
     fn race_laps(dir: &tempfile::TempDir, laps: std::ops::RangeInclusive<i64>, speed: f64) {
-        let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let mut conn = super::super::tests::open_recording(dir.path());
         let tx = conn.transaction().unwrap();
         let lap_time = 1000.0 / speed;
         let start = |lap: i64| 10.0 + (lap - 1) as f64 * lap_time;
@@ -18114,7 +18155,7 @@ mod tests {
 
         // The race, in the same car on the same track: its first row, 10 s in on the line
         {
-            let mut conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+            let mut conn = super::super::tests::open_recording(dir.path());
             let tx = conn.transaction().unwrap();
             bono_sim::sql::begin_epoch(&tx, i64::MAX, bono_sim::sql::EpochReason::Session)
                 .unwrap();
@@ -18241,7 +18282,7 @@ mod tests {
         assert_eq!(complete_laps(&engineer).await, 3.0);
 
         // The same race, its clock gone back: the epoch first, its scoring after
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         bono_sim::sql::begin_epoch(&conn, i64::MAX, bono_sim::sql::EpochReason::ClockRollback)
             .unwrap();
         let laps = "SELECT session_type, session_number, this_session, COUNT(*) FROM earlier_laps \
@@ -18262,7 +18303,7 @@ mod tests {
         assert_eq!(complete_laps(&engineer).await, 3.0);
 
         // Qualifying on softs and then the race, both before the stream reads on
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         bono_sim::sql::begin_epoch(&conn, i64::MAX - 1, bono_sim::sql::EpochReason::Session)
             .unwrap();
         session_rows(&conn, "qualifying");
@@ -18297,7 +18338,7 @@ mod tests {
         );
 
         // The recording cleared for another event: a newer epoch, the oldest one left
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         clear_tables(&conn, Some(i64::MAX)).unwrap();
         session_rows(&conn, "practice");
         assert_eq!(
@@ -18313,7 +18354,7 @@ mod tests {
         assert_eq!(complete_laps(&engineer).await, 3.0);
 
         // Cleared straight after the practice's laps: they're the last event's
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         bono_sim::sql::clear_tables(&conn, Some(i64::MAX)).unwrap();
         session_rows(&conn, "practice");
         assert_eq!(
@@ -18443,7 +18484,7 @@ mod tests {
             12.0
         );
 
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         clear_tables(&conn, Some(i64::MAX)).unwrap();
         session_rows(&conn, "practice");
         assert_eq!(
@@ -18477,7 +18518,7 @@ mod tests {
             "qualifying",
         );
         // A lap of qualifying, and the rival out too
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         append_rows(&conn, 110.0, 1, 10.0);
         conn.execute_batch(
             "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, speed) \
@@ -19632,7 +19673,7 @@ mod tests {
         assert_eq!(complete_laps(&engineer).await, 3.0);
 
         // Qualifying under way, the player still in the garage: scored, but no telemetry
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         bono_sim::sql::begin_epoch(&conn, i64::MAX, bono_sim::sql::EpochReason::Session).unwrap();
         conn.execute_batch(
             "INSERT INTO session (session_time, session_type, session_number, track, \
@@ -19675,7 +19716,7 @@ mod tests {
     async fn forecast_now_is_written_before_the_player_drives() {
         let (dir, engineer) = race();
         // Qualifying under way, the player still in the garage: scored, but no telemetry
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         bono_sim::sql::begin_epoch(&conn, i64::MAX, bono_sim::sql::EpochReason::Session).unwrap();
         conn.execute_batch(
             "INSERT INTO session (session_time, session_type, session_end_time, phase) \
@@ -19703,7 +19744,7 @@ mod tests {
     async fn throttled_opponent_wheels_still_populate_lap_wear_and_wheels_now() {
         let (dir, engineer) = race();
         drop(engineer);
-        let conn = Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = super::super::tests::open_recording(dir.path());
         let rival: i64 = conn
             .query_row(
                 "SELECT vehicle_id FROM telemetry WHERE is_player = 0 LIMIT 1",

@@ -45,6 +45,7 @@ struct Shared {
     /// Set without the state's lock, as `VehicleCondition`'s is: a wake-up sent just before the
     /// thread waits is missed, and it stops at its next poll instead
     stop: AtomicBool,
+    exit: crate::ThreadExit,
 }
 
 /// The web API's continuous rain, as of its last answer.
@@ -59,15 +60,21 @@ impl RainReading {
         Self::with(POLL, move || fetch(&api))
     }
 
-    fn with(poll: Duration, mut fetch: impl FnMut() -> Option<f64> + Send + 'static) -> Self {
+    pub(crate) fn with(poll: Duration, mut fetch: impl FnMut() -> Option<f64> + Send + 'static) -> Self {
         let shared = Arc::new(Shared::default());
         let thread = {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("bono-lmu-rain".into())
-                .spawn(move || shared.run(poll, &mut fetch))
+                .spawn(move || {
+                    let _signal = shared.exit.guard();
+                    shared.run(poll, &mut fetch);
+                })
                 .ok()
         };
+        if thread.is_none() {
+            shared.exit.mark_done();
+        }
         Self { shared, thread }
     }
 
@@ -98,8 +105,14 @@ impl RainReading {
 
     /// Asks the thread to stop after any request in flight, without waiting for it.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_all();
+        crate::signal_stop(&self.shared.stop, &self.shared.state, &self.shared.wake);
+    }
+
+    /// Waits until the polling thread finishes or `deadline` passes. Joins and returns `true` if
+    /// stopped in time; otherwise detaches and returns `false`.
+    pub fn wait_until(&mut self, deadline: Instant) -> bool {
+        self.stop();
+        self.shared.exit.wait_and_join(&mut self.thread, deadline)
     }
 }
 
@@ -109,8 +122,8 @@ impl Drop for RainReading {
     /// `LocalApi` first so no further requests start and at most one in-progress connect
     /// (`CONNECT_TIMEOUT`) or active read (`DEFAULT_STEP_TIMEOUT`) can wait.
     fn drop(&mut self) {
-        self.stop();
         if let Some(thread) = self.thread.take() {
+            self.stop();
             // Caught, as in `Recorder`'s drop: joining a thread the system already ended can panic
             let _ = catch_unwind(AssertUnwindSafe(|| thread.join()));
         }

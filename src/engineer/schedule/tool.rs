@@ -655,17 +655,15 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> tool::Engineer {
         let two = NonZeroUsize::new(2).unwrap();
-        tool::Engineer::new(Pool::new(
-            Database::read_only(Arc::new(dir.path().join(DATABASE))),
-            two,
-            two,
-        ))
+        let path = bono_sim::recorder::latest_recording(dir.path())
+            .unwrap_or_else(|| dir.path().join(DATABASE));
+        tool::Engineer::new(Pool::new(Database::read_only(Arc::new(path)), two, two))
     }
 
     /// A tool over a recorded race, once the data thread has published progress
     async fn recorded() -> (tempfile::TempDir, tool::Engineer, ScheduleTool) {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         for t in 0..10 {
             let t = f64::from(t);
             let laps = 2;
@@ -693,6 +691,7 @@ mod tests {
                 recorder.push_telemetry(&telemetry);
             }
         }
+        recorder.flush();
         drop(recorder);
         let engineer = open(&dir);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -746,7 +745,9 @@ mod tests {
         let (dir, engineer, tool) = recorded().await;
         engineer.publish_progress().await.unwrap();
         engineer.progress().unwrap();
-        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        let path = bono_sim::recorder::latest_recording(dir.path())
+            .unwrap_or_else(|| dir.path().join(DATABASE));
+        let conn = bono_sim::recorder::open_read_write(&path).unwrap();
         begin_epoch(&conn, i64::MAX, EpochReason::Session).unwrap();
         engineer.publish_progress().await.unwrap();
         // Its baseline is the snapshot the engineer hasn't stepped through yet

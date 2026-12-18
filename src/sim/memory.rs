@@ -1,17 +1,18 @@
 //! Recording a game that has no plugins, but publishes its state in shared memory (RaceRoom,
 //! iRacing): a thread of ours reads it while the game runs and records it like LMU's plugin does
-//! (`bono_sim::recorder`), into a folder of the app's own. The recording is deleted once the game
-//! closes.
+//! (`bono_sim::recorder`), into `%LOCALAPPDATA%\bono\recordings\<sim>\` with unique per-weekend
+//! `.live.db` containers and an atomic `active.json` pointer. Closed recordings are finalized and
+//! retained by `RecordingsManager`.
 //!
 //! Each game reads its memory with a [`Source`]; the rest (the reader thread, the recorder, the
-//! settings the app passes it, cleaning up) is the same for all of them.
+//! settings the app passes it) is the same for all of them.
 
 use crate::{
     sim::{SimulatorSettings, probe::Probe},
     sqlite::{Database, pool::Pool},
 };
 use bono_sim::{
-    recorder::{DATABASE, Recorder, SETTINGS, try_remove_database},
+    recorder::{Recorder, SETTINGS, active_database, recordings_dir},
     setup::Setup,
     sql::{EpochReason, Event},
     sys::{bono_session_info, bono_standing, bono_telemetry},
@@ -38,11 +39,7 @@ pub(super) const SCORING_EVERY: Duration = Duration::from_millis(200);
 /// How long before looking for the shared memory again, while the game hasn't made it yet.
 pub(super) const RETRY: Duration = Duration::from_secs(1);
 
-/// Once the game closes, how long the database is left for the connections still reading it.
-const REMOVE_FOR: Duration = Duration::from_secs(60);
-const REMOVE_EVERY: Duration = Duration::from_secs(1);
-/// While the game runs, how often the recording's folder is looked at again: for the earlier
-/// recording to remove before reading, then for the new one.
+/// While the game runs, how often `active.json` is probed for the live `.live.db` path.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// How a game's shared memory is read, on the reader thread. Made anew for each run of the game.
@@ -108,6 +105,8 @@ pub(super) struct Update {
 pub(super) struct Recording {
     /// The game's name, for the log
     name: &'static str,
+    /// Subdirectory under the shared recordings root (e.g. `iracing`, `raceroom`)
+    folder: &'static str,
     /// Where the recording goes
     dir: PathBuf,
     /// Makes the source each reader reads the game with
@@ -116,38 +115,49 @@ pub(super) struct Recording {
     reader: Option<Reader>,
     /// Set once the last stopped reader has let go of the recording
     stopped: Option<Arc<AtomicBool>>,
-    /// Deleting the last stopped recording, cancelled when recording restarts so it can't delete
-    /// the new one
-    cleanup: Option<tokio::task::JoinHandle<()>>,
     /// The database being recorded, read-only
     live: Option<Pool>,
     /// Hands changes to settings.json to the task writing them. Started with the first change
     settings: Option<mpsc::UnboundedSender<SettingsChange>>,
-    /// Whether an earlier run's recording was removed (in the background), before reading
-    cleaned: Probe<bool>,
-    /// Whether the recording is there, as last looked up in the background since reading started
-    ready: Probe<bool>,
+    /// The active recording path from `active.json`, as last looked up in the background
+    ready: Probe<Option<PathBuf>>,
 }
 
 impl Recording {
-    /// Records `name` into `folder`, under the temporary directory, reading it with what `source`
-    /// makes.
-    pub fn new(name: &'static str, folder: &str, source: fn() -> Box<dyn Source>) -> Self {
-        Self::in_dir(name, std::env::temp_dir().join("bono").join(folder), source)
+    /// Records `name` into `folder` under the shared recordings root, reading it with what
+    /// `source` makes.
+    pub fn new(name: &'static str, folder: &'static str, source: fn() -> Box<dyn Source>) -> Self {
+        Self::in_dir(name, folder, recordings_dir(folder), source)
     }
 
-    fn in_dir(name: &'static str, dir: PathBuf, source: fn() -> Box<dyn Source>) -> Self {
+    fn in_dir(
+        name: &'static str,
+        folder: &'static str,
+        dir: PathBuf,
+        source: fn() -> Box<dyn Source>,
+    ) -> Self {
         Self {
             name,
+            folder,
             dir,
             source,
             reader: None,
             stopped: None,
-            cleanup: None,
             live: None,
             settings: None,
-            cleaned: Probe::new(LOOK_EVERY),
             ready: Probe::new(LOOK_EVERY),
+        }
+    }
+
+    pub fn set_recordings_root(&mut self, root: &Path) {
+        self.dir = root.join(self.folder);
+        self.settings = None;
+        self.ready = Probe::new(LOOK_EVERY);
+        if let Some(reader) = self.reader.take() {
+            self.stopped = Some(reader.stop());
+        }
+        if let Some(pool) = self.live.take() {
+            tokio::task::spawn_blocking(move || drop(pool));
         }
     }
 
@@ -179,25 +189,15 @@ impl Recording {
     }
 
     /// The database being recorded while the game runs (once it's on track), started on the first
-    /// call it does. Not running, the reader stops and the recording is deleted.
+    /// call it does. Not running, the reader stops and connections are dropped off the UI thread.
     pub fn database(&mut self, running: bool) -> Option<&Pool> {
         if !running {
-            // Stopped without waiting: the recorder writes what it has and lets go of the file on
-            // its own thread, and nothing deletes or restarts the recording until it has.
-            // Its recording is deleted once it has, whether or not it was served yet
             if let Some(reader) = self.reader.take() {
                 self.stopped = Some(reader.stop());
-                let (pool, stopped) = (self.live.take(), self.stopped.clone());
-                if let Some(old) = self.cleanup.replace(tokio::spawn(remove_when_closed(
-                    self.name,
-                    self.dir.clone(),
-                    pool,
-                    stopped,
-                ))) {
-                    old.abort();
-                }
             }
-            self.cleaned.reset_when_idle();
+            if let Some(pool) = self.live.take() {
+                tokio::task::spawn_blocking(move || drop(pool));
+            }
             self.ready.reset();
             return None;
         }
@@ -212,35 +212,27 @@ impl Recording {
                 return None;
             }
             self.stopped = None;
-            // Removed below instead, before the new recording starts. A removal already under way
-            // only stops at its next await, so try again on a later call until it has.
-            if let Some(cleanup) = &self.cleanup {
-                cleanup.abort();
-                if !cleanup.is_finished() {
-                    return None;
-                }
-                self.cleanup = None;
-            }
-            // Cleanup must complete before recording starts, and never runs on the UI thread.
-            let (dir, name) = (self.dir.clone(), self.name);
-            let cleaned = self.cleaned.get(move || {
-                try_remove_database(&dir)
-                    .inspect_err(|e| log::warn!("Couldn't remove {name}'s previous recording: {e}"))
-                    .is_ok()
-            });
-            if cleaned != Some(&true) {
-                return None;
-            }
             self.reader = Some(Reader::start(self.name, self.dir.clone(), (self.source)()));
         }
 
-        let path = self.dir.join(DATABASE);
-        let ready = self.ready.get({
-            let path = path.clone();
-            move || path.is_file()
-        });
-        if ready != Some(&true) {
+        let dir = self.dir.clone();
+        let path = self.ready.get(move || active_database(&dir)).cloned().flatten();
+        let Some(path) = path else {
+            if let Some(pool) = self.live.take() {
+                tokio::task::spawn_blocking(move || drop(pool));
+            }
             return None;
+        };
+
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|pool| pool.database().path() != &path)
+        {
+            // Weekend rotated or user cleared: release old pool off the UI thread.
+            if let Some(pool) = self.live.take() {
+                tokio::task::spawn_blocking(move || drop(pool));
+            }
         }
         Some(self.live.get_or_insert_with(|| {
             Pool::new(Database::read_only(Arc::new(path)), MAX_IDLE, MAX_OPEN)
@@ -297,40 +289,6 @@ async fn write_settings(
     tokio::fs::write(&temp, serde_json::to_vec_pretty(&settings)?).await?;
     tokio::fs::rename(&temp, &path).await?;
     Ok(())
-}
-
-/// Deletes the database in `dir` once nothing has it open, after the reader that recorded it has
-/// stopped (`stopped`). `pool` is the app's connections to it, if it was served.
-async fn remove_when_closed(
-    name: &'static str,
-    dir: PathBuf,
-    pool: Option<Pool>,
-    stopped: Option<Arc<AtomicBool>>,
-) {
-    drop(pool);
-    if let Some(stopped) = stopped {
-        while !stopped.load(Ordering::Acquire) {
-            tokio::time::sleep(REMOVE_EVERY).await;
-        }
-    }
-
-    let mut waited = Duration::ZERO;
-    loop {
-        tokio::time::sleep(REMOVE_EVERY).await;
-        waited += REMOVE_EVERY;
-        match try_remove_database(&dir) {
-            Ok(()) => return,
-            Err(e) if waited >= REMOVE_FOR => {
-                log::warn!(
-                    "Couldn't remove {name}'s recording in {} (is another program reading \
-                     it?): {e}. It's replaced the next time the game records",
-                    dir.display()
-                );
-                return;
-            }
-            Err(_) => {}
-        }
-    }
 }
 
 /// The thread reading the game into the recorder, told to stop when dropped. Never joined: it
@@ -434,8 +392,8 @@ fn read(name: &str, dir: &Path, stop: &AtomicBool, mut source: Box<dyn Source>) 
         // A failed writer resumes the same recording, preserving earlier sessions.
         if recorder.as_ref().is_none_or(Recorder::failed) {
             let result = match &mut recorder {
-                Some(recorder) => recorder.restart(None),
-                None => Recorder::new(dir, None).map(|new| recorder = Some(new)),
+                Some(recorder) => recorder.restart(),
+                None => Recorder::new(dir).map(|new| recorder = Some(new)),
             };
             if let Err(e) = result {
                 pending_setup = update.setup.take();
@@ -506,18 +464,7 @@ mod tests {
     }
 
     fn recording(dir: &Path) -> Recording {
-        Recording::in_dir("Test", dir.to_path_buf(), || Box::new(Absent))
-    }
-
-    async fn wait_for_reader(sim: &mut Recording) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while sim.reader.is_none() {
-                sim.database(true);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("reader never started after cleanup");
+        Recording::in_dir("Test", "test", dir.to_path_buf(), || Box::new(Absent))
     }
 
     #[tokio::test]
@@ -549,39 +496,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removes_previous_recording_before_starting_reader() {
+    async fn recording_hot_switches_on_active_json_rotation() {
+        use bono_sim::recorder::{ACTIVE_FILE, ActiveRecording};
+
         let dir = tempfile::tempdir().unwrap();
-        for suffix in ["", "-wal", "-shm"] {
-            std::fs::write(dir.path().join(format!("{DATABASE}{suffix}")), "old run").unwrap();
-        }
+        let file_a = dir.path().join("20261217-100000Z-aaaa1111.live.db");
+        let file_b = dir.path().join("20261217-100500Z-bbbb2222.live.db");
+        std::fs::write(&file_a, b"a").unwrap();
+        std::fs::write(&file_b, b"b").unwrap();
+
+        let publish = |name: &str| {
+            let rec = ActiveRecording {
+                file: name.into(),
+                pid: std::process::id(),
+                started_at_unix: 1,
+            };
+            std::fs::write(
+                dir.path().join(ACTIVE_FILE),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+        };
+        publish("20261217-100000Z-aaaa1111.live.db");
+
         let mut sim = recording(dir.path());
+        sim.ready = Probe::new(Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first_path = loop {
+            if let Some(pool) = sim.database(true) {
+                break pool.database().path().to_path_buf();
+            }
+            assert!(Instant::now() < deadline, "never picked up file_a");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(first_path, file_a);
 
-        // Removed in the background: nothing's served meanwhile
-        assert!(sim.database(true).is_none());
-        assert!(sim.reader.is_none());
-        while sim.reader.is_none() {
-            assert!(sim.database(true).is_none());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(sim.live.is_none());
-        for suffix in ["", "-wal", "-shm"] {
-            assert!(!dir.path().join(format!("{DATABASE}{suffix}")).exists());
-        }
-    }
-
-    #[tokio::test]
-    async fn does_not_start_reader_when_previous_recording_cannot_be_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        // A directory at the database path makes removal fail without relying on file locks.
-        std::fs::create_dir(dir.path().join(DATABASE)).unwrap();
-        let mut sim = recording(dir.path());
-
-        for _ in 0..20 {
-            assert!(sim.database(true).is_none());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(sim.reader.is_none());
-        assert!(sim.live.is_none());
+        // Rotate active.json to file_b while sim keeps running.
+        publish("20261217-100500Z-bbbb2222.live.db");
+        let second_path = loop {
+            if let Some(pool) = sim.database(true)
+                && pool.database().path() != file_a
+            {
+                break pool.database().path().to_path_buf();
+            }
+            assert!(Instant::now() < deadline, "never hot-switched to file_b");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(second_path, file_b);
+        // Old container remains untouched on disk for RecordingsManager to finalize/discard.
+        assert!(file_a.exists());
+        sim.database(false);
     }
 
     /// A reader whose thread is still finishing until `done` is set.
@@ -607,18 +571,14 @@ mod tests {
         assert!(stop.load(Ordering::Relaxed));
         assert!(sim.reader.is_none());
 
-        // The old recorder may still have the file: it isn't removed nor recorded over yet
-        std::fs::write(dir.path().join(DATABASE), "old run").unwrap();
+        // The old reader is still stopping: no new reader starts yet
         assert!(sim.database(true).is_none());
         assert!(sim.reader.is_none());
-        assert!(dir.path().join(DATABASE).exists());
 
         done.store(true, Ordering::Release);
         assert!(sim.database(true).is_none());
-        wait_for_reader(&mut sim).await;
         assert!(sim.reader.is_some());
         assert!(sim.stopped.is_none());
-        assert!(!dir.path().join(DATABASE).exists());
         sim.database(false);
     }
 
@@ -684,12 +644,13 @@ mod tests {
 
         let deadline = Instant::now() + RETRY * 10;
         let sets = || -> i64 {
-            rusqlite::Connection::open_with_flags(
-                folder.join(DATABASE),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .and_then(|conn| conn.query_row("SELECT count(*) FROM setup_set", [], |r| r.get(0)))
-            .unwrap_or(0)
+            active_database(&folder)
+                .and_then(|path| bono_sim::recorder::open_read_only(&path).ok())
+                .and_then(|conn| {
+                    conn.query_row("SELECT count(*) FROM setup_set", [], |r| r.get(0))
+                        .ok()
+                })
+                .unwrap_or(0)
         };
         while sets() == 0 {
             assert!(Instant::now() < deadline, "the setup was never recorded");
@@ -702,7 +663,7 @@ mod tests {
     #[test]
     fn record_hands_the_event_over() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         let mut race = bono_sim::sys::bono_event_session::default();
         race.session_type = Some("race".to_owned()).into();
         race.session_number = Some(1).into();
@@ -723,9 +684,11 @@ mod tests {
                 }),
             },
         );
+        recorder.flush();
+        let path = recorder.active_path().unwrap();
         drop(recorder);
 
-        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        let conn = bono_sim::recorder::open_read_only(&path).unwrap();
         let sessions: i64 = conn
             .query_row("SELECT count(*) FROM event_session", [], |r| r.get(0))
             .unwrap();
@@ -745,65 +708,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restarting_cancels_the_cleanup_of_the_last_recording() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut sim = recording(dir.path());
-        let cleanup = tokio::spawn(std::future::pending());
-        let aborted = cleanup.abort_handle();
-        sim.cleanup = Some(cleanup);
+    async fn set_recordings_root_stops_running_reader_so_it_restarts_in_new_root() {
+        let old_root = tempfile::tempdir().unwrap();
+        let new_root = tempfile::tempdir().unwrap();
+        let mut recording = Recording::new("Test", "iracing", || Box::new(Absent));
+        recording.dir = old_root.path().join("iracing");
+        let _ = recording.database(true);
+        assert!(recording.reader.is_some());
 
-        // Not started until the cleanup has actually stopped
-        assert!(sim.database(true).is_none());
-        assert!(sim.reader.is_none());
-        while !aborted.is_finished() {
-            tokio::task::yield_now().await;
+        recording.set_recordings_root(new_root.path());
+        assert_eq!(recording.dir, new_root.path().join("iracing"));
+        assert!(recording.reader.is_none());
+        let done = recording.stopped.as_ref().expect("previous reader stopping");
+        let start = Instant::now();
+        while !done.load(Ordering::Acquire) {
+            assert!(start.elapsed() < RETRY * 5, "reader didn't stop");
+            std::thread::yield_now();
         }
-        assert!(sim.database(true).is_none());
-        assert!(sim.cleanup.is_none());
-        wait_for_reader(&mut sim).await;
-        assert!(sim.reader.is_some());
-        sim.database(false);
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn removes_a_recording_never_served_once_its_reader_stops() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(DATABASE), "recording").unwrap();
-        let mut sim = recording(dir.path());
-        let (reader, done) = finishing_reader();
-        sim.reader = Some(reader);
-        assert!(sim.live.is_none());
-
-        sim.database(false);
-        done.store(true, Ordering::Release);
-        let cleanup = sim.cleanup.take().expect("no cleanup started");
-        cleanup.await.unwrap();
-        assert!(!dir.path().join(DATABASE).exists());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn removes_the_recording_only_after_the_reader_stopped() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(DATABASE);
-        std::fs::write(&path, "recording").unwrap();
-        let pool = Pool::new(
-            Database::read_only(Arc::new(path.clone())),
-            MAX_IDLE,
-            MAX_OPEN,
-        );
-        let done = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(remove_when_closed(
-            "Test",
-            dir.path().to_path_buf(),
-            Some(pool),
-            Some(done.clone()),
-        ));
-
-        tokio::time::sleep(REMOVE_EVERY * 5).await;
-        assert!(path.exists());
-
-        done.store(true, Ordering::Release);
-        task.await.unwrap();
-        assert!(!path.exists());
+        // Next `database(true)` restarts the reader cleanly in `new_root`.
+        let _ = recording.database(true);
+        assert!(recording.reader.is_some());
+        let _ = recording.database(false);
     }
 }

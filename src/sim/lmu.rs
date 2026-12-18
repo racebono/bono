@@ -1,9 +1,7 @@
-//! Le Mans Ultimate, installed by Steam. Its plugin (`lmu/`) writes
-//! `UserData\bono\telemetry.db` in the game's folder while the game runs, a weekend at a time, and
-//! deletes it when the game closes. It can't while this app still has it open (Windows doesn't
-//! delete open files), and the app only lets go once it sees the game closed, which is after: so the
-//! app deletes it then. A file left behind anyway (a crash, or another program had it open) only
-//! counts while the game runs, and the plugin replaces it the next time the pilot drives.
+//! Le Mans Ultimate, installed by Steam. Its plugin (`lmu/`) writes `bvfs` `.live.db` containers
+//! under `%LOCALAPPDATA%\bono\recordings\lmu\` with an atomic `active.json` pointer while the game
+//! runs, rotating per weekend instead of running `VACUUM`. Closed containers are finalized and
+//! retained by `RecordingsManager`.
 
 use crate::{
     sim::{
@@ -13,7 +11,7 @@ use crate::{
     sqlite::{Database, pool::Pool},
     task::MaybeDone,
 };
-use bono_sim::recorder::{DATABASE, SETTINGS, try_remove_database};
+use bono_sim::recorder::{SETTINGS, active_database, recordings_dir};
 use futures::FutureExt;
 use serde_json::{Map, Value};
 use std::{
@@ -35,18 +33,11 @@ mod pit;
 mod plugin;
 
 const STEAM_APP_ID: u32 = 2399420;
-/// The plugin's folder, in the game's UserData folder.
-const FOLDER: &str = "bono";
 
 const MAX_IDLE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const MAX_OPEN: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
-/// Once the game closes, how long the database is left for the connections still reading it to
-/// finish (an answer being written, say) before giving up on deleting it.
-const REMOVE_FOR: Duration = Duration::from_secs(60);
-const REMOVE_EVERY: Duration = Duration::from_secs(1);
-/// While the game runs, how often the game's folder (which may mean Steam's libraries) and the
-/// plugin's are looked at again for the database.
+/// While the game runs, how often `active.json` in the recordings directory is probed.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// While the game runs, how often the plugin is looked at again: once a run would do, as the game
 /// keeps the one it loaded, but the app may not see the game stop between two runs.
@@ -55,9 +46,11 @@ const PLUGIN_LOOK_EVERY: Duration = Duration::from_secs(30);
 pub struct LeMansUltimate {
     /// Where the game is, and whether it's running
     game: Game,
+    /// Where the plugin writes its `.live.db` containers, `active.json`, and reads `settings.json`
+    dir: PathBuf,
     /// The database the plugin is writing right now, read-only
     live: Option<Pool>,
-    /// Where the plugin's database is, if it's there, as last looked up in the background while
+    /// Where the plugin's active database is, if any, as last looked up in the background while
     /// the game runs
     ready: Probe<Option<PathBuf>>,
     /// Hands changes to settings.json to the task writing them, which makes them one at a time and
@@ -96,8 +89,13 @@ struct SettingsChange {
 
 impl LeMansUltimate {
     pub fn new(game: Game) -> Self {
+        Self::in_dir(game, recordings_dir("lmu"))
+    }
+
+    fn in_dir(game: Game, dir: PathBuf) -> Self {
         let pit_requests = Arc::new(AtomicBool::new(true));
         Self {
+            dir,
             live: None,
             ready: Probe::new(LOOK_EVERY),
             settings: None,
@@ -186,8 +184,8 @@ impl LeMansUltimate {
         self.plugin_outdated == Some(false)
     }
 
-    /// Changes settings.json in the background, keeping what else is in it (the plugin acts on any
-    /// value that changes). Does nothing if the game isn't installed.
+    /// Changes settings.json in the recordings folder in the background, keeping what else is in
+    /// it (the plugin acts on any value that changes).
     fn update_settings(
         &mut self,
         purpose: &'static str,
@@ -195,16 +193,9 @@ impl LeMansUltimate {
     ) {
         let settings = self.settings.get_or_insert_with(|| {
             let (send, mut recv) = mpsc::unbounded_channel::<SettingsChange>();
-            let game = self.game.clone();
+            let folder = self.dir.clone();
             tokio::spawn(async move {
                 while let Some(SettingsChange { change, purpose }) = recv.recv().await {
-                    // Discovery may read Steam's library files, so it belongs on a worker too.
-                    let game = game.clone();
-                    let folder = tokio::task::spawn_blocking(move || {
-                        Some(game.install_dir()?.join("UserData").join(FOLDER))
-                    })
-                    .await;
-                    let Ok(Some(folder)) = folder else { continue };
                     if let Err(e) = write_settings(&folder, change).await {
                         log::error!("Error {purpose}: {e}");
                     }
@@ -233,13 +224,13 @@ impl Simulator for LeMansUltimate {
     /// The database the plugin is writing right now, or `None` when the game isn't installed, isn't
     /// running, or hasn't written one yet (the pilot hasn't loaded a session).
     fn database(&mut self, running: bool) -> Option<&Pool> {
-        // Looked up in the background: finding the game may search Steam's libraries. With an
-        // outdated plugin, or before it's known not to be, there's no session to follow
+        // Looked up in the background via `active.json` + PID liveness. With an outdated plugin,
+        // or before it's known not to be, there's no session to follow.
         let path = if running {
             let current = self.plugin_current();
-            let game = self.game.clone();
+            let dir = self.dir.clone();
             self.ready
-                .get(move || database_path(&game))
+                .get(move || active_database(&dir))
                 .cloned()
                 .flatten()
                 .filter(|_| current)
@@ -256,19 +247,10 @@ impl Simulator for LeMansUltimate {
         };
 
         let Some(path) = path else {
-            // The game closed: our connections close, and the file the plugin couldn't delete while
-            // they were open goes
+            // Release connections off the UI thread; closed containers are finalized and retained
+            // by RecordingsManager.
             if let Some(pool) = self.live.take() {
-                if !running && let Some(dir) = pool.database().path().parent() {
-                    let game = self.game.clone();
-                    tokio::spawn(remove_when_closed(dir.to_owned(), pool, move || {
-                        game.is_running()
-                    }));
-                } else {
-                    // The database can disappear while the game still runs. Closing the last
-                    // pool reference joins its SQLite workers, so this branch needs a worker too.
-                    tokio::task::spawn_blocking(move || drop(pool));
-                }
+                tokio::task::spawn_blocking(move || drop(pool));
             }
             return None;
         };
@@ -278,8 +260,7 @@ impl Simulator for LeMansUltimate {
             .as_ref()
             .is_some_and(|pool| pool.database().path() != &path)
         {
-            // Steam's installation folder changed. Closing joins the connections' threads;
-            // release them off the UI thread without deleting a possibly active recording.
+            // Weekend rotated to a fresh `.live.db` container: release old pool off the UI thread.
             if let Some(pool) = self.live.take() {
                 tokio::task::spawn_blocking(move || drop(pool));
             }
@@ -309,6 +290,12 @@ impl Simulator for LeMansUltimate {
                 json.insert("opponent_wheel_rate".into(), wheel_rate.into());
             },
         );
+    }
+
+    fn set_recordings_root(&mut self, root: &Path) {
+        self.dir = root.join("lmu");
+        self.settings = None;
+        self.ready = Probe::new(LOOK_EVERY);
     }
 
     fn pit(&self) -> Option<Arc<dyn PitService>> {
@@ -390,41 +377,6 @@ impl Drop for LeMansUltimate {
     }
 }
 
-/// Deletes the database in `dir` once nothing has it open: the pool's connections close as the ones
-/// in use are returned (the engineer's last answer, say). Stops once `in_use` (e.g. the game started
-/// again, since its plugin replaces the file itself).
-async fn remove_when_closed(dir: PathBuf, pool: Pool, in_use: impl Fn() -> bool) {
-    drop(pool);
-
-    let mut waited = Duration::ZERO;
-    loop {
-        tokio::time::sleep(REMOVE_EVERY).await;
-        waited += REMOVE_EVERY;
-        if in_use() {
-            return;
-        }
-
-        match try_remove_database(&dir) {
-            Ok(()) => {
-                log::debug!(
-                    "Removed the recording Le Mans Ultimate left in {}",
-                    dir.display()
-                );
-                return;
-            }
-            Err(e) if waited >= REMOVE_FOR => {
-                log::warn!(
-                    "Couldn't remove the recording Le Mans Ultimate left in {} (is another program \
-                     reading it?): {e}. The game replaces it the next time it records",
-                    dir.display()
-                );
-                return;
-            }
-            Err(_) => {}
-        }
-    }
-}
-
 /// The plugin in the game's folder, and the one that comes with the app.
 async fn plugin_status(game: Game) -> PluginStatus {
     // Finding the game may search Steam's libraries
@@ -433,18 +385,6 @@ async fn plugin_status(game: Game) -> PluginStatus {
         .ok()
         .flatten();
     plugin::status(install_dir).await
-}
-
-/// The plugin's database, if the game is installed and the file is there. Blocks: may search
-/// Steam's libraries.
-fn database_path(game: &Game) -> Option<PathBuf> {
-    Some(
-        game.install_dir()?
-            .join("UserData")
-            .join(FOLDER)
-            .join(DATABASE),
-    )
-    .filter(|path| path.is_file())
 }
 
 /// Changes settings.json in `folder`, keeping what else is in it.

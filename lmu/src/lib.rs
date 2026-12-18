@@ -4,9 +4,9 @@
 #![cfg(windows)]
 
 use bono_sim::{
-    recorder::{self, Recorder, WebRead, WebSource},
-    sql::{EpochReason, Event},
-    sys::{bono_forecast_point, bono_session_info, bono_standing, bono_telemetry},
+    recorder::{self, Recorder},
+    sql::EpochReason,
+    sys::{bono_session_info, bono_standing, bono_telemetry},
 };
 use std::{
     ffi::OsString,
@@ -15,10 +15,11 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 mod car_numbers;
@@ -30,12 +31,98 @@ mod garage;
 mod lap_validity;
 mod rain;
 mod track_limits;
+mod web;
 
 use car_numbers::CarNumbers;
 use condition::VehicleCondition;
 use lap_validity::LapValidity;
 use rain::RainReading;
 use track_limits::TrackLimits;
+use web::WebPoller;
+
+/// Total wall-clock budget `bono_lmu_close` spends waiting for all plugin threads on exit.
+const CLOSE_BUDGET: Duration = Duration::from_millis(500);
+
+/// Signals a worker thread to stop without blocking indefinitely if the OS terminated that thread
+/// while it held `state`. Short-circuits repeat calls so shutdown stays within `CLOSE_BUDGET`.
+pub(crate) fn signal_stop<T>(stop: &AtomicBool, state: &Mutex<T>, wake: &Condvar) {
+    if stop.swap(true, Ordering::AcqRel) {
+        wake.notify_all();
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(20);
+    for attempt in 0u32.. {
+        if !matches!(state.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if attempt < 4 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    wake.notify_all();
+}
+
+/// Completion signal for bounded plugin shutdown waits.
+#[derive(Default)]
+pub(crate) struct ThreadExit {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+pub(crate) struct ExitGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let (done, cv) = &*self.0;
+        *done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+}
+
+impl ThreadExit {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn guard(&self) -> ExitGuard {
+        ExitGuard(self.done.clone())
+    }
+
+    pub fn mark_done(&self) {
+        let (done, cv) = &*self.done;
+        *done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+
+    pub fn wait_and_join(&self, thread: &mut Option<JoinHandle<()>>, deadline: Instant) -> bool {
+        let (done_lock, cv) = &*self.done;
+        let mut done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = cv
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            done = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        let finished = *done;
+        drop(done);
+        if let Some(handle) = thread.take()
+            && finished
+        {
+            let _ = catch_unwind(AssertUnwindSafe(|| handle.join()));
+        }
+        finished
+    }
+}
 
 /// What `bono_lmu_recorder*` points to.
 pub struct LmuRecorder {
@@ -45,30 +132,10 @@ pub struct LmuRecorder {
     condition: VehicleCondition,
     lap_validity: LapValidity,
     rain: RainReading,
+    web: WebPoller,
     api: LocalApi,
     /// The game's build, from the plugin's `Startup`.
     game_build: Option<NonZeroI64>,
-}
-
-/// What the recorder's writer thread reads from the web API now and then. Closing the recorder
-/// shuts down `api` before joining the writer on the game's thread, so remaining requests in this
-/// pass are skipped and at most one in-flight connect (`CONNECT_TIMEOUT`) or active read
-/// (`DEFAULT_STEP_TIMEOUT`, or ~0 ms if the peer closes on FIN) can run during shutdown.
-fn web_api(numbers: Arc<CarNumbers>, api: LocalApi) -> WebSource {
-    Box::new(move |session_time| {
-        if api.is_stopped() {
-            return WebRead {
-                forecast: None,
-                event: None,
-            };
-        }
-        numbers.refresh(&api);
-        read_web(
-            || api.is_stopped(),
-            || forecast::fetch(&api, session_time),
-            || event::fetch(&api, session_time),
-        )
-    })
 }
 
 /// Origin of LMU's local web API. LMU binds IPv4-only on loopback: using the IPv4 literal avoids
@@ -89,36 +156,6 @@ const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_millis(750);
 
 fn rest_url(path: &str) -> String {
     format!("{LMU_REST_ORIGIN}{path}")
-}
-
-/// Reads both the forecast and the event independently, so one failing or unavailable endpoint
-/// doesn't skip the other, stopping early if shutdown begins.
-fn read_web(
-    stopped: impl Fn() -> bool,
-    forecast: impl FnOnce() -> Option<Vec<bono_forecast_point>>,
-    event: impl FnOnce() -> Option<Event>,
-) -> WebRead {
-    if stopped() {
-        return WebRead {
-            forecast: None,
-            event: None,
-        };
-    }
-    let forecast = forecast();
-    if stopped() {
-        return WebRead {
-            forecast: None,
-            event: None,
-        };
-    }
-    let event = event();
-    if stopped() {
-        return WebRead {
-            forecast: None,
-            event: None,
-        };
-    }
-    WebRead { forecast, event }
 }
 
 /// Shared client for LMU's local web API. Clones share the underlying `ureq` connection pool and
@@ -205,29 +242,28 @@ impl LocalApi {
 }
 
 /// # Safety
-/// `dir` must be valid for reads of `len` UTF-16 units. `game_build` is the game's build from the
-/// plugin's `Startup`, 0 if it never came.
+/// `game_build` is the game's build from the plugin's `Startup`, 0 if it never came.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bono_lmu_open(
-    dir: *const u16,
-    len: usize,
-    game_build: i64,
-) -> *mut LmuRecorder {
-    let dir = unsafe { path(dir, len) };
+pub unsafe extern "C" fn bono_lmu_open(game_build: i64) -> *mut LmuRecorder {
     guard(std::ptr::null_mut(), || {
+        let dir = recorder::recordings_dir("lmu");
         let numbers = Arc::new(CarNumbers::default());
         let api = LocalApi::new();
-        match Recorder::new(dir, Some(web_api(numbers.clone(), api.clone()))) {
-            Ok(recorder) => Box::into_raw(Box::new(LmuRecorder {
-                recorder,
-                numbers,
-                track_limits: TrackLimits::default(),
-                condition: VehicleCondition::start(api.clone()),
-                lap_validity: LapValidity::default(),
-                rain: RainReading::start(api.clone()),
-                api,
-                game_build: NonZeroI64::new(game_build).filter(|build| build.get() > 0),
-            })),
+        match Recorder::new(dir) {
+            Ok(recorder) => {
+                let web = WebPoller::start(numbers.clone(), api.clone(), recorder.sink());
+                Box::into_raw(Box::new(LmuRecorder {
+                    recorder,
+                    numbers,
+                    track_limits: TrackLimits::default(),
+                    condition: VehicleCondition::start(api.clone()),
+                    lap_validity: LapValidity::default(),
+                    rain: RainReading::start(api.clone()),
+                    web,
+                    api,
+                    game_build: NonZeroI64::new(game_build).filter(|build| build.get() > 0),
+                }))
+            }
             Err(_) => std::ptr::null_mut(),
         }
     })
@@ -240,28 +276,60 @@ pub unsafe extern "C" fn bono_lmu_restart(recorder: *mut LmuRecorder) {
     let LmuRecorder {
         recorder,
         numbers,
+        web,
         api,
         ..
     } = unsafe { &mut *recorder };
     guard((), || {
-        let _ = recorder.restart(Some(web_api(numbers.clone(), api.clone())));
+        if recorder.restart().is_ok() {
+            // Rebind the web poller to the restarted recorder's new Shared queue.
+            web.stop();
+            if !web.wait_until(Instant::now() + Duration::from_millis(50)) {
+                pin_self_dll();
+            }
+            *web = WebPoller::start(numbers.clone(), api.clone(), recorder.sink());
+        }
     })
 }
 
-/// Shuts down all local web API requests and background threads, joins them so no code remains
-/// running in the DLL when `bono_lmu_close` returns, and removes the database once closed.
-fn close_recorder(recorder: LmuRecorder) {
-    let dir = recorder.recorder.dir().to_owned();
-    // Shut down the shared local web API first so no further requests start and active sockets
-    // receive FIN across the writer, damage, and rain threads. Then signal the polling threads
-    // before dropping `recorder` (which joins all three threads) so any in-progress connect
-    // (`CONNECT_TIMEOUT`) or silently stalled read (at most one `step`) winds down concurrently
-    // instead of sequentially, and the database is closed before it's deleted.
-    recorder.api.shutdown();
-    recorder.condition.stop();
-    recorder.rain.stop();
-    drop(recorder);
-    recorder::remove_database(&dir);
+/// Stops all plugin threads concurrently within a single shared wall-clock budget, cancelling
+/// active local web API sockets first so healthy HTTP threads exit promptly. Returns `true` if
+/// every thread joined within `budget`, or `false` if any thread was detached on timeout.
+fn close_with_budget(mut lmu: LmuRecorder, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    lmu.api.shutdown();
+    lmu.recorder.stop();
+    lmu.web.stop();
+    lmu.condition.stop();
+    lmu.rain.stop();
+
+    // Bitwise `&` ensures every thread is waited/detached against the shared deadline.
+    let all_stopped = lmu.recorder.wait_until(deadline)
+        & lmu.web.wait_until(deadline)
+        & lmu.condition.wait_until(deadline)
+        & lmu.rain.wait_until(deadline);
+    drop(lmu);
+    all_stopped
+}
+
+fn pin_self_dll() {
+    use windows_sys::Win32::{
+        Foundation::HMODULE,
+        System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+            GetModuleHandleExW,
+        },
+    };
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: `bono_lmu_close` resides in this DLL image; pinning keeps the DLL mapped until the
+    // host process exits so detached threads never execute unmapped code.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            bono_lmu_close as *const () as windows_sys::core::PCWSTR,
+            &mut module,
+        );
+    }
 }
 
 /// # Safety
@@ -269,7 +337,11 @@ fn close_recorder(recorder: LmuRecorder) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bono_lmu_close(recorder: *mut LmuRecorder) {
     let recorder = unsafe { Box::from_raw(recorder) };
-    guard((), move || close_recorder(*recorder))
+    guard((), move || {
+        if !close_with_budget(*recorder, CLOSE_BUDGET) {
+            pin_self_dll();
+        }
+    })
 }
 
 /// # Safety
@@ -380,15 +452,21 @@ pub unsafe extern "C" fn bono_lmu_clear(recorder: *const LmuRecorder) {
         condition,
         lap_validity,
         rain,
+        web,
         ..
     } = unsafe { &*recorder };
     guard((), || {
-        numbers.clear();
         track_limits.clear();
         condition.clear();
         lap_validity.clear();
         rain.clear();
-        recorder.clear()
+        // Hold `web.state` while bumping generation, clearing `numbers`, and clearing `recorder`
+        // so neither an in-flight pre-clear fetch nor an immediate post-clear fetch can race with
+        // rotation or repopulate stale weekend data.
+        web.clear_with(|| {
+            numbers.clear();
+            recorder.clear();
+        });
     })
 }
 
@@ -449,12 +527,14 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bono_sim::sys::bono_event_session;
+    use bono_sim::{
+        sql::Event,
+        sys::{bono_event_session, bono_forecast_point},
+    };
     use std::{
         io::{Read as _, Write as _},
         net::{TcpListener, TcpStream},
         sync::mpsc,
-        time::Instant,
     };
 
     /// A server that accepts connections, optionally reads request bytes and writes `response`,
@@ -482,7 +562,7 @@ mod tests {
 
     #[test]
     fn fetch_failing_keeps_the_forecast() {
-        let read = read_web(
+        let read = web::read_web(
             || false,
             || Some(vec![bono_forecast_point::default()]),
             || None,
@@ -497,7 +577,7 @@ mod tests {
             sessions: vec![bono_event_session::default()],
             ..Event::default()
         };
-        let read = read_web(|| false, || None, || Some(event));
+        let read = web::read_web(|| false, || None, || Some(event));
         assert!(read.forecast.is_none());
         assert_eq!(read.event.map(|event| event.sessions.len()), Some(1));
     }
@@ -505,7 +585,7 @@ mod tests {
     #[test]
     fn read_web_skips_remaining_fetches_once_stopped() {
         // Already stopped before starting: neither fetch runs
-        let read = read_web(
+        let read = web::read_web(
             || true,
             || panic!("forecast called after stop"),
             || panic!("event called after stop"),
@@ -515,7 +595,7 @@ mod tests {
 
         // Stopped during forecast: event is skipped and partial result is discarded
         let stop = AtomicBool::new(false);
-        let read = read_web(
+        let read = web::read_web(
             || stop.load(Ordering::Acquire),
             || {
                 stop.store(true, Ordering::Release);
@@ -528,7 +608,7 @@ mod tests {
 
         // Stopped during event: both results are discarded so shutdown writes nothing
         let stop = AtomicBool::new(false);
-        let read = read_web(
+        let read = web::read_web(
             || stop.load(Ordering::Acquire),
             || Some(vec![bono_forecast_point::default()]),
             || {
@@ -550,8 +630,6 @@ mod tests {
 
     #[test]
     fn shutdown_sends_fin_and_interrupts_response_headers() {
-        // A server that accepts the request and holds it open until it observes the client's FIN
-        // (from `Agent::shutdown()`) instead of waiting out a 10 s header timeout.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/rest/test", listener.local_addr().unwrap());
         let (received_tx, received_rx) = mpsc::channel();
@@ -586,8 +664,6 @@ mod tests {
 
     #[test]
     fn shutdown_sends_fin_and_interrupts_body_read() {
-        // A server that sends headers + partial body, then closes once it observes the client's
-        // FIN (from `Agent::shutdown()`) instead of waiting out a 10 s body timeout.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/rest/test", listener.local_addr().unwrap());
         let (sent_tx, sent_rx) = mpsc::channel();
@@ -600,7 +676,6 @@ mod tests {
                 .unwrap();
             stream.flush().unwrap();
             sent_tx.send(()).unwrap();
-            // Wait for the client's FIN from `api.shutdown()`, then close our side.
             while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
         });
 
@@ -627,8 +702,6 @@ mod tests {
 
     #[test]
     fn shutdown_bounds_silent_peer_to_one_step() {
-        // Even if a peer ignores our TCP FIN while a Winsock `recv()` is already blocked,
-        // shutdown limits the wait to that single `recv()` step and skips every later request.
         let (url, accepted) = stalling_server(b"");
         let api = LocalApi::new();
         let second_called = Arc::new(AtomicBool::new(false));
@@ -636,7 +709,7 @@ mod tests {
             let api = api.clone();
             let second_called = second_called.clone();
             std::thread::spawn(move || {
-                read_web(
+                web::read_web(
                     || api.is_stopped(),
                     || {
                         assert_eq!(api.get_url(&url, Duration::from_millis(200)), None);
@@ -700,71 +773,128 @@ mod tests {
     }
 
     #[test]
-    fn close_recorder_cancels_in_flight_web_api_and_joins_fast() {
-        let (url, accepted) = stalling_server(b"");
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "bono-lmu-close-test-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn close_within_budget_joins_healthy_threads_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
+        let sink = recorder.sink();
+        let numbers = Arc::new(CarNumbers::default());
+        let api = LocalApi::new();
+        let lmu = LmuRecorder {
+            recorder,
+            numbers: numbers.clone(),
+            track_limits: TrackLimits::default(),
+            condition: VehicleCondition::with(Duration::from_secs(10), || None, || None),
+            lap_validity: LapValidity::default(),
+            rain: RainReading::with(Duration::from_secs(10), || None),
+            web: web::WebPoller::with(Duration::from_secs(10), numbers, sink, |_| web::WebRead {
+                cars: None,
+                forecast: None,
+                event: None,
+            }),
+            api,
+            game_build: None,
+        };
+        let started = std::time::Instant::now();
+        let all_stopped = close_with_budget(lmu, Duration::from_millis(500));
+        assert!(all_stopped);
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
 
+    #[test]
+    fn close_within_budget_cancels_in_flight_web_api_and_skips_subsequent_requests() {
+        let (url, accepted) = stalling_server(b"");
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
+        let sink = recorder.sink();
+        let numbers = Arc::new(CarNumbers::default());
         let api = LocalApi::new();
         let second_called = Arc::new(AtomicBool::new(false));
-        let web: WebSource = {
-            let api = api.clone();
-            let second_called = second_called.clone();
-            let url = url.clone();
-            Box::new(move |_| {
-                read_web(
-                    || api.is_stopped(),
-                    || {
-                        let first = api.get_url(&url, DEFAULT_STEP_TIMEOUT);
-                        assert!(first.is_none());
-                        None
-                    },
-                    || {
-                        second_called.store(true, Ordering::Relaxed);
-                        None
-                    },
-                )
-            })
-        };
-        let recorder = LmuRecorder {
-            recorder: Recorder::new(&dir, Some(web)).unwrap(),
-            numbers: Arc::new(CarNumbers::default()),
+        let lmu = LmuRecorder {
+            recorder,
+            numbers: numbers.clone(),
             track_limits: TrackLimits::default(),
             condition: VehicleCondition::start(api.clone()),
             lap_validity: LapValidity::default(),
             rain: RainReading::start(api.clone()),
+            web: {
+                let api = api.clone();
+                let second_called = second_called.clone();
+                let url = url.clone();
+                web::WebPoller::with(Duration::from_secs(10), numbers, sink, move |_| {
+                    web::read_web(
+                        || api.is_stopped(),
+                        || {
+                            assert_eq!(api.get_url(&url, Duration::from_millis(200)), None);
+                            None
+                        },
+                        || {
+                            second_called.store(true, Ordering::Relaxed);
+                            None
+                        },
+                    )
+                })
+            },
             api,
             game_build: None,
         };
 
-        // Trigger the writer thread's first web pass and wait for it to stall in HTTP I/O
-        recorder
-            .recorder
-            .push_scoring(bono_session_info::default(), Vec::new());
         let _conn = accepted.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let start = Instant::now();
-        close_recorder(recorder);
+        let all_stopped = close_with_budget(lmu, CLOSE_BUDGET);
         let elapsed = start.elapsed();
 
-        let db_removed = !dir.join(recorder::DATABASE).exists();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(db_removed, "database should be removed after closing");
+        assert!(all_stopped, "200ms stalled web API should stop within 500ms budget");
         assert!(
             !second_called.load(Ordering::Relaxed),
-            "subsequent web request ran after close_recorder started"
+            "subsequent web request ran after close_with_budget started"
         );
         assert!(
-            elapsed < Duration::from_secs(2),
-            "close_recorder waited {:?} on a stalled web API",
+            elapsed < Duration::from_millis(450),
+            "close_with_budget waited {:?} on a 200ms stalled web API",
             elapsed
+        );
+    }
+
+    #[test]
+    fn close_within_budget_returns_in_500ms_when_http_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
+        let sink = recorder.sink();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let numbers = Arc::new(CarNumbers::default());
+        let api = LocalApi::new();
+        let lmu = LmuRecorder {
+            recorder,
+            numbers: numbers.clone(),
+            track_limits: TrackLimits::default(),
+            condition: VehicleCondition::with(Duration::from_secs(10), || None, || None),
+            lap_validity: LapValidity::default(),
+            rain: RainReading::with(Duration::from_secs(10), || None),
+            web: web::WebPoller::with(Duration::from_secs(10), numbers, sink, move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                web::WebRead {
+                    cars: None,
+                    forecast: None,
+                    event: None,
+                }
+            }),
+            api,
+            game_build: None,
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let started = std::time::Instant::now();
+        let all_stopped = close_with_budget(lmu, Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+
+        assert!(!all_stopped, "expected timeout when web poller is hung");
+        assert!(
+            elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(900),
+            "unexpected close duration: {elapsed:?}"
         );
     }
 }
