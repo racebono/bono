@@ -1,5 +1,7 @@
 //! Live optimization, post-close finalization, and discard/empty cleanup of telemetry recordings.
 
+pub mod index;
+
 use bono_sim::recorder::{
     LIVE_SUFFIX, discard_marker_path, ensure_vfs, is_pid_alive, normalize_path_lexically,
     open_read_write, paths_equivalent, read_active, remove_database, remove_recording_files,
