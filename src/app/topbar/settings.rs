@@ -1,8 +1,12 @@
 use crate::{
-    app::{Subsystems, topbar::setup_label},
+    app::{
+        Subsystems,
+        topbar::{TopbarAction, setup_label},
+    },
     button::ConfigButton,
     config::{Config, RawConfig},
     error, guid_to_str,
+    recordings::RecordingsManager,
     task::LocalTask,
 };
 use bono_i18n::{locales, t};
@@ -30,14 +34,15 @@ impl SettingsTopbar {
         self.talk_button.is_waiting() || self.session_button.is_waiting()
     }
 
-    /// Returns whether the setup guide was asked for.
+    /// Returns any modal actions requested by buttons in the Settings menu.
     pub fn update(
         &mut self,
         rt: &Handle,
         ss: &Subsystems,
         ui: &mut egui::Ui,
         config: &mut Config,
-    ) -> bool {
+        recordings: Option<&RecordingsManager>,
+    ) -> TopbarAction {
         let (talk, session) = {
             let config = config.get();
             (
@@ -134,8 +139,20 @@ impl SettingsTopbar {
         });
 
         ui.separator();
-        let guide = ui.button(t!("settings.setup_guide")).clicked();
-        if guide {
+        let mut open_recordings = false;
+        if let Some(recordings) = recordings {
+            let root_unavailable = recordings.is_root_unavailable();
+            let mut btn = ui.button(setup_label(root_unavailable, t!("recordings")));
+            if root_unavailable {
+                btn = btn.on_hover_text(t!("recordings.unavailable_hover"));
+            }
+            if btn.clicked() {
+                open_recordings = true;
+                ui.close();
+            }
+        }
+        let open_guide = ui.button(t!("settings.setup_guide")).clicked();
+        if open_guide {
             ui.close();
         }
 
@@ -149,7 +166,10 @@ impl SettingsTopbar {
                 }
             });
         }
-        guide
+        TopbarAction {
+            open_guide,
+            open_recordings,
+        }
     }
 }
 

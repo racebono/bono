@@ -423,7 +423,7 @@ impl RecordingsWindow {
         let mut delete_candidate: Option<DeleteConfirm> = None;
 
         let modal = egui::Modal::new(egui::Id::new("recordings")).show(ctx, |ui| {
-            let max_width = (ctx.content_rect().width() - 40.0).clamp(440.0, 800.0);
+            let max_width = (ctx.content_rect().width() - 32.0).clamp(440.0, 860.0);
             ui.set_width(max_width);
 
             // Title bar
@@ -646,9 +646,10 @@ impl RecordingsWindow {
         finalization: Option<&FinalizationSnapshot>,
         delete_candidate: &mut Option<DeleteConfirm>,
     ) {
+        let em = ui.text_style_height(&egui::TextStyle::Body);
         egui::ScrollArea::horizontal()
             .id_salt("recordings_table_hscroll")
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 egui_extras::TableBuilder::new(ui)
                     .id_salt("recordings_table")
@@ -658,13 +659,13 @@ impl RecordingsWindow {
                     .max_scroll_height(table_height)
                     .auto_shrink([false, false])
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::exact(112.0).clip(true)) // Date
-                    .column(Column::exact(64.0).clip(true)) // Simulator
-                    .column(Column::remainder().at_least(96.0).clip(true)) // Track / Car
-                    .column(Column::exact(108.0).clip(true)) // Sessions
-                    .column(Column::exact(64.0).clip(true)) // Size
-                    .column(Column::exact(102.0).clip(true)) // Status + Delete
-                    .header(22.0, |mut header| {
+                    .column(Column::exact((em * 8.4).max(120.0)).clip(true)) // Date
+                    .column(Column::exact((em * 5.0).max(72.0)).clip(true)) // Simulator
+                    .column(Column::remainder().at_least((em * 7.5).max(110.0)).clip(true)) // Track / Car
+                    .column(Column::exact((em * 9.5).max(128.0)).clip(true)) // Sessions
+                    .column(Column::exact((em * 4.2).max(62.0)).clip(true)) // Size
+                    .column(Column::exact((em * 7.4).max(110.0)).clip(true)) // Status + Delete
+                    .header((em * 1.4).max(22.0), |mut header| {
                         for title in [
                             t!("recordings.col_date"),
                             t!("recordings.col_sim"),
@@ -681,9 +682,9 @@ impl RecordingsWindow {
                     .body(|mut body| {
                         for entry in entries {
                             let row_height = if entry.car.is_some() || entry.unreadable {
-                                36.0
+                                (em * 2.3).max(36.0)
                             } else {
-                                26.0
+                                (em * 1.7).max(26.0)
                             };
                             body.row(row_height, |mut row| {
                                 row.col(|ui| {
@@ -766,14 +767,14 @@ impl RecordingsWindow {
 
                                             if entry.is_active {
                                                 ui.colored_label(
-                                                    ui.visuals().selection.bg_fill,
+                                                    ui.visuals().hyperlink_color,
                                                     t!("recordings.status_recording"),
                                                 );
                                             } else if let Some(snap) = optimizing_row {
                                                 let frac = snap.file_fraction();
                                                 let pct = (frac * 100.0).round() as u32;
                                                 egui::ProgressBar::new(frac)
-                                                    .desired_width(58.0)
+                                                    .desired_width((em * 3.8).max(58.0))
                                                     .text(format!("{pct}%"))
                                                     .animate(snap.chunks_total == 0)
                                                     .ui(ui);

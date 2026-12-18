@@ -123,7 +123,8 @@ impl Topbar {
         recordings: Option<&RecordingsManager>,
     ) -> TopbarAction {
         // Every menu with something in it that isn't set up yet
-        let settings_setup = config.get().talk_button().is_none();
+        let settings_setup = config.get().talk_button().is_none()
+            || recordings.is_some_and(RecordingsManager::is_root_unavailable);
         let audio_setup = self.audio.needs_setup(config, synth);
         let provider_setup = self.provider.needs_setup(rt, config);
         let simulators_setup = self.simulators.needs_setup();
@@ -135,9 +136,13 @@ impl Topbar {
                     .config(
                         MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
                     )
-                    .ui(ui, |ui| self.settings.update(rt, ss, ui, config));
-                action.open_guide = settings.as_ref().is_some_and(|settings| settings.inner);
-                if settings.is_none() {
+                    .ui(ui, |ui| {
+                        self.settings.update(rt, ss, ui, config, recordings)
+                    });
+                if let Some(settings) = settings {
+                    action.open_guide |= settings.inner.open_guide;
+                    action.open_recordings |= settings.inner.open_recordings;
+                } else {
                     self.settings.closed();
                 }
 
@@ -185,17 +190,6 @@ impl Topbar {
                     self.simulators.closed();
                 }
 
-                if let Some(recordings) = recordings {
-                    let root_unavailable = recordings.is_root_unavailable();
-                    let mut btn = ui.button(setup_label(root_unavailable, t!("recordings")));
-                    if root_unavailable {
-                        btn = btn.on_hover_text(t!("recordings.unavailable_hover"));
-                    }
-                    if btn.clicked() {
-                        action.open_recordings = true;
-                    }
-                }
-
                 MenuButton::new(t!("account"))
                     .config(
                         MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
@@ -226,9 +220,46 @@ impl Topbar {
                         self.confirm_clear = true;
                     }
 
-                    ui.label(
-                        simulator.map_or(t!("topbar.no_simulator"), |simulator| simulator.name()),
-                    );
+                    if simulator.is_none()
+                        && let Some(snap) =
+                            recordings.and_then(RecordingsManager::finalization_progress)
+                    {
+                        let frac = snap.overall_fraction();
+                        let pct = (frac * 100.0).round() as u32;
+                        let total = snap.files_total.max(1);
+                        let current = (snap.files_done + 1).min(total);
+                        let label = if total > 1 {
+                            t!(
+                                "recordings.optimizing_many",
+                                done = current,
+                                total = total,
+                                percent = pct
+                            )
+                        } else {
+                            t!("recordings.optimizing_one", percent = pct)
+                        };
+                        let bar = egui::ProgressBar::new(frac)
+                            .desired_width(160.0)
+                            .text(label)
+                            .animate(snap.chunks_total == 0);
+                        let resp = ui
+                            .add(bar)
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(t!(
+                                "recordings.optimizing_hover",
+                                done = current,
+                                total = total
+                            ));
+                        if resp.clicked() {
+                            action.open_recordings = true;
+                        }
+                    } else {
+                        ui.label(
+                            simulator
+                                .map_or(t!("topbar.no_simulator"), |simulator| simulator.name()),
+                        );
+                    }
                     if simulator.is_some_and(|simulator| simulator.plugin_outdated()) {
                         ui.colored_label(ui.visuals().warn_fg_color, t!("topbar.plugin_outdated"))
                             .on_hover_text(t!("topbar.plugin_outdated_hover"));
@@ -252,39 +283,6 @@ impl Topbar {
                                 .on_hover_text(t!("topbar.pit_key_unreadable_hover"));
                         }
                         Some(PitKeyStatus::Off) | None => {}
-                    }
-                    if let Some(snap) = recordings.and_then(RecordingsManager::finalization_progress)
-                    {
-                        let frac = snap.overall_fraction();
-                        let pct = (frac * 100.0).round() as u32;
-                        let total = snap.files_total.max(1);
-                        let current = (snap.files_done + 1).min(total);
-                        let label = if total > 1 {
-                            t!(
-                                "recordings.optimizing_many",
-                                done = current,
-                                total = total,
-                                percent = pct
-                            )
-                        } else {
-                            t!("recordings.optimizing_one", percent = pct)
-                        };
-                        let bar = egui::ProgressBar::new(frac)
-                            .desired_width(145.0)
-                            .text(label)
-                            .animate(snap.chunks_total == 0);
-                        let resp = ui
-                            .add(bar)
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(t!(
-                                "recordings.optimizing_hover",
-                                done = current,
-                                total = total
-                            ));
-                        if resp.clicked() {
-                            action.open_recordings = true;
-                        }
                     }
                 });
             });
