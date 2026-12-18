@@ -473,9 +473,7 @@ impl Recorder {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let setup = lock(&self.setup).clone();
         let session = lock(&self.shared.session).clone();
-        let resume_file = lock(&self.shared.active_path).clone();
         let queue = {
             let old = lock(&self.shared.queue);
             Queue {
@@ -486,6 +484,10 @@ impl Recorder {
                 ..Queue::default()
             }
         };
+        let setup = (!queue.clear).then(|| lock(&self.setup).clone()).flatten();
+        let resume_file = (!queue.clear)
+            .then(|| lock(&self.shared.active_path).clone())
+            .flatten();
         let mut restarted = Self::start(
             self.dir.clone(),
             resume_file,
@@ -505,6 +507,9 @@ impl Recorder {
             self.shared.player_id.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        // Hand ownership of `active_path` to the restarted recorder before dropping `self` so old
+        // `Recorder::drop` cannot remove the `active.json` the new writer just published.
+        *lock(&self.shared.active_path) = None;
         *self = restarted;
         *lock(&self.shared.session) = session;
         if let Some((setup, pushed)) = setup {
@@ -542,7 +547,7 @@ impl Recorder {
         #[cfg(test)] fail_next_rotate: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
         let settings = Settings::read(&dir.join(SETTINGS));
-        let queue = match queue {
+        let mut queue = match queue {
             Some(queue) => queue,
             None => {
                 let epoch = next_epoch(0);
@@ -554,6 +559,9 @@ impl Recorder {
                 }
             }
         };
+        // Kept true until the writer finishes opening/reopening its initial database and enters
+        // the write loop, so `flush()` never returns before `active_path` is published.
+        queue.writing = true;
         let exit = Arc::new((Mutex::new(false), Condvar::new()));
         let shared = Arc::new(Shared {
             queue: Mutex::new(queue),
@@ -595,6 +603,7 @@ impl Recorder {
                     if !matches!(result, Ok(Ok(()))) {
                         shared.failed.store(true, Ordering::Relaxed);
                     }
+                    lock(&shared.queue).writing = false;
                     shared.flushed.notify_all();
                 }
             })?;
@@ -622,8 +631,19 @@ impl Recorder {
 
     /// Signals the writer thread to stop without waiting.
     pub fn stop(&self) {
-        let _queue = lock(&self.shared.queue);
+        // Store `stop` before touching `queue` so a thread the OS already killed holding `queue`
+        // cannot hang exit; the bounded `try_lock` still prevents a lost condvar wakeup when the
+        // writer is alive.
         self.shared.stop.store(true, Ordering::Release);
+        for _ in 0..20 {
+            if !matches!(
+                self.shared.queue.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.shared.wake.notify_one();
     }
 
@@ -1010,13 +1030,16 @@ impl Drop for Recorder {
             // drop could meet another one while unwinding, which aborts the game
             let _ = catch_unwind(AssertUnwindSafe(|| thread.join()));
         }
-        // If the writer thread exited via error or panic (and was not detached on a bounded
-        // shutdown timeout), clear `active.json` so an in-process recorder never leaves a stale
-        // live-PID pointer behind.
+        // If the writer thread exited (including via error or panic, and not detached on a bounded
+        // shutdown timeout), apply any final pending user Clear and clear `active.json` so an
+        // in-process recorder never leaves a stale live-PID pointer behind.
         if *lock(&self.shared.exit.0)
             && let Some(active) = lock(&self.shared.active_path).clone()
             && let Some(dir) = active.parent()
         {
+            if pending_user_clear(&self.dir.join(SETTINGS), &self.shared) {
+                let _ = fs::write(discard_marker_path(&active), b"");
+            }
             remove_active_json_if_owned(dir, &active);
         }
     }
@@ -1038,9 +1061,9 @@ struct Shared {
     /// The `.live.db` container currently open (kept on failure so `restart()` resumes the same file)
     active_path: Mutex<Option<PathBuf>>,
     failed: AtomicBool,
-    /// Set without the queue's lock, so stopping can't wait for a lock a thread the system ended
-    /// still holds. A wake-up sent just before the writer waits is missed: it stops at its next
-    /// look at settings.json instead
+    /// Set before touching `queue` (followed by a bounded `try_lock` + `notify_one`), so a thread
+    /// the OS already terminated while holding `queue` cannot hang exit, while healthy threads
+    /// still wake immediately without missing the condvar notification.
     stop: AtomicBool,
     /// Signalled once the writer thread exits (even on panic), for bounded shutdown waits
     exit: Arc<(Mutex<bool>, Condvar)>,
@@ -1333,24 +1356,46 @@ impl Writer {
         let mut last_event: Option<Event> = None;
         let mut last_forecast: Option<Vec<bono_forecast_point>> = None;
 
-        // Open initial container (resuming on restart if one already exists and wasn't cleared).
-        let (mut current_path, mut conn, mut written) = match self.resume_file.take() {
-            Some(path) if path.is_file() => {
+        // Open initial container (resuming on restart if one already exists and wasn't cleared; a
+        // pending clear starts fresh so an unopenable prior container never blocks later weekends).
+        let pending_clear = {
+            let mut queue = lock(&shared.queue);
+            if queue.clear {
+                queue.clear = false;
+                let cleared_epoch = queue
+                    .boundaries
+                    .iter()
+                    .position(|(_, reason)| *reason == EpochReason::Cleared)
+                    .map(|idx| queue.boundaries.remove(idx).0)
+                    .unwrap_or(queue.epoch);
+                Some(cleared_epoch)
+            } else {
+                None
+            }
+        };
+        let (mut current_path, mut conn, mut written) = match (pending_clear, self.resume_file.take())
+        {
+            (Some(cleared_epoch), _) => {
+                let (path, conn) =
+                    open_fresh_database(&self.dir, cleared_epoch, EpochReason::Cleared, shared)?;
+                (path, conn, Some(cleared_epoch))
+            }
+            (None, Some(path)) if path.is_file() => {
                 let conn = reopen_database(&self.dir, &path, shared)?;
                 let active = sql::active_epoch(&conn)?.id;
                 (path, conn, active)
             }
-            _ => {
+            (None, _) => {
                 let (init_epoch, init_reason) = {
                     let mut queue = lock(&shared.queue);
-                    let boundary = if !queue.boundaries.is_empty() {
+                    if !queue.boundaries.is_empty() {
                         queue.boundaries.remove(0)
                     } else {
                         (queue.epoch, EpochReason::Start)
-                    };
-                    boundary
+                    }
                 };
-                let (path, conn) = open_fresh_database(&self.dir, init_epoch, init_reason, shared)?;
+                let (path, conn) =
+                    open_fresh_database(&self.dir, init_epoch, init_reason, shared)?;
                 (path, conn, Some(init_epoch))
             }
         };
@@ -1386,6 +1431,9 @@ impl Writer {
             match step {
                 Ok(LoopExit::Stopped) => {
                     drop(conn);
+                    if pending_user_clear(&self.settings_path, shared) {
+                        let _ = fs::write(discard_marker_path(&current_path), b"");
+                    }
                     remove_active_json_if_owned(&self.dir, &current_path);
                     return Ok(());
                 }
@@ -1463,7 +1511,11 @@ impl Writer {
                     carried_forecast.take(),
                 )
             } else {
-                let queue = lock(&shared.queue);
+                let mut queue = lock(&shared.queue);
+                if queue.writing {
+                    queue.writing = false;
+                    shared.flushed.notify_all();
+                }
                 let (queue, _) = shared
                     .wake
                     .wait_timeout_while(queue, SETTINGS_CHECK, |queue| {
@@ -1575,7 +1627,13 @@ impl Writer {
                 user_clear = true;
             }
 
-            if clear && !stopping {
+            if clear {
+                if stopping {
+                    let mut queue = lock(&shared.queue);
+                    queue.writing = false;
+                    shared.flushed.notify_all();
+                    return Ok(LoopExit::Stopped);
+                }
                 let cleared_epoch = boundaries
                     .iter()
                     .find(|(_, reason)| *reason == EpochReason::Cleared)
@@ -1781,6 +1839,17 @@ impl Writer {
         // A file written anew, without a count, asks for nothing
         return clear != seen && clear != 0;
     }
+}
+
+/// Checks `settings.json` unconditionally (ignoring the 2 s poll throttle) for a pending user
+/// Clear request on shutdown, updating `clear_requests` so repeated checks don't double-fire.
+fn pending_user_clear(settings_path: &Path, shared: &Shared) -> bool {
+    let settings = Settings::read(settings_path);
+    let Some(clear) = settings.clear else {
+        return false;
+    };
+    let seen = std::mem::replace(&mut lock(&shared.queue).clear_requests, clear);
+    clear != seen && clear != 0
 }
 
 /// Writes a setup, dated by the rows written so far: the latest of any car's, and the player's.
@@ -3398,5 +3467,138 @@ mod tests {
         assert!(!dir.path().join(ACTIVE_FILE).exists());
         let conn = open_read_only(&path).unwrap();
         assert!(telemetry_times(&conn).len() <= MAX_BATCH_TELEMETRY);
+    }
+
+    #[test]
+    fn empty_clear_rotation_flush_returns_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
+        recorder.flush();
+        let started = Instant::now();
+        recorder.clear();
+        recorder.flush();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "empty clear rotation flush stalled for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn restart_preserves_restarted_active_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut recorder = Recorder::start_inner(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            0.0,
+            None,
+            fail.clone(),
+        )
+        .unwrap();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 10.0));
+        recorder.flush();
+        let first = recorder.active_path().expect("first active path");
+
+        // Force writer failure on clear rotation, then restart; active.json must survive drop of
+        // the old Recorder handle.
+        fail.store(true, Ordering::Relaxed);
+        recorder.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.failed() {
+            assert!(Instant::now() < deadline, "writer never failed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        recorder.restart().unwrap();
+        recorder.flush();
+        let active = active_database(dir.path()).expect("active.json must remain present after restart");
+        assert_ne!(active, first);
+    }
+
+    #[test]
+    fn clear_followed_by_stop_does_not_write_cleared_epoch_to_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recorder, go) = held(dir.path());
+        let old_path = recorder.active_path().expect("old active path");
+        recorder.clear();
+        recorder.stop();
+        go.send(()).unwrap();
+        drop(recorder);
+
+        let conn = open_read_only(&old_path).unwrap();
+        assert_eq!(
+            reasons(&conn),
+            ["start"],
+            "stop after clear must not write a trailing Cleared epoch into the old weekend file"
+        );
+    }
+
+    #[test]
+    fn clear_and_restart_recovers_from_unopenable_previous_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut recorder = Recorder::start_inner(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            0.0,
+            None,
+            fail.clone(),
+        )
+        .unwrap();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 10.0));
+        recorder.flush();
+        let broken = recorder.active_path().expect("active path");
+
+        // Trigger failure so writer exits and releases file handles, then corrupt the old file.
+        fail.store(true, Ordering::Relaxed);
+        recorder.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !recorder.failed() {
+            assert!(Instant::now() < deadline, "writer never failed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(&broken, b"CORRUPTED_CONTAINER_BYTES").unwrap();
+
+        // Restarting with the pending clear must skip reopening `broken` and open a fresh container.
+        recorder.restart().unwrap();
+        recorder.push_scoring(session("Monza", "race", 20.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 20.0));
+        recorder.flush();
+        let recovered = recorder.active_path().expect("recovered active path");
+        assert_ne!(recovered, broken);
+        drop(recorder);
+
+        let conn = open_read_only(&recovered).unwrap();
+        assert_eq!(reasons(&conn), ["cleared"]);
+        assert_eq!(
+            telemetry_times(&conn)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>(),
+            [20.0]
+        );
+    }
+
+    #[test]
+    fn settings_clear_right_before_stop_still_writes_discard_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
+        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
+        record(&recorder, &telemetry(1, 10.0));
+        recorder.flush();
+        let path = recorder.active_path().expect("active path");
+
+        // Write Clear into settings.json and stop immediately (well within 2 s SETTINGS_CHECK).
+        fs::write(dir.path().join(SETTINGS), r#"{"clear": 1}"#).unwrap();
+        drop(recorder);
+
+        assert!(
+            discard_marker_path(&path).exists(),
+            "clear requested right before exit must still mark the recording for discard"
+        );
     }
 }

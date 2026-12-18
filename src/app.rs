@@ -144,11 +144,9 @@ impl App {
             true => engineer,
             false => engineer.with_weather_dir(pref_path.join("weather").into()),
         };
-        let recordings_root =
-            bono_sim::recorder::recordings_root_with_fallback(pref_path.as_std_path().join("recordings"));
         let recordings = RecordingsManager::start_if_live(
             replaying,
-            recordings_root,
+            bono_sim::recorder::recordings_root(),
             *guard.recordings_max_mib(),
         );
         drop(guard);

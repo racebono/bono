@@ -15,7 +15,7 @@ sha2 = "0.10"
 md-5 = "0.10"
 webbrowser = "1"
 bono-sim = { path = "sim" }
-bono-vfs = { git = "https://github.com/racebono/bono-vfs", rev = "7d56fedb163331fb2d58d692ee887e425fd11dc9", default-features = false, features = ["optimize"] }
+bono-vfs = { git = "https://github.com/racebono/bono-vfs", rev = "bdaddcf40039880d0a7212f3b6760c41b0feabab", default-features = false, features = ["optimize"] }
 bono-i18n = { path = "i18n" }
 pin-project = "1.1.13"
 rusqlite = { version = "0.40.2", features = ["bundled", "column_metadata", "hooks", "limits"] }

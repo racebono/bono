@@ -343,8 +343,8 @@ pub unsafe extern "C" fn bono_lmu_clear(recorder: *const LmuRecorder) {
         condition.clear();
         lap_validity.clear();
         rain.clear();
-        web.clear();
-        recorder.clear()
+        recorder.clear();
+        web.clear()
     })
 }
 

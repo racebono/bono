@@ -7,7 +7,7 @@ publish = false
 # The simulator data shared by the app and the simulator plugins: the C structs in `include/bono`,
 # the database schema they're stored in, and the recorder the plugins write it with.
 [dependencies]
-bono-vfs = { git = "https://github.com/racebono/bono-vfs", rev = "7d56fedb163331fb2d58d692ee887e425fd11dc9", default-features = false }
+bono-vfs = { git = "https://github.com/racebono/bono-vfs", rev = "bdaddcf40039880d0a7212f3b6760c41b0feabab", default-features = false }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

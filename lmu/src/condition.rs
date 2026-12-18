@@ -230,8 +230,16 @@ impl VehicleCondition {
 impl VehicleCondition {
     /// Asks the thread to stop after any request in flight, without waiting for it.
     pub fn stop(&self) {
-        let _state = lock(&self.shared.state);
         self.shared.stop.store(true, Ordering::Release);
+        for _ in 0..20 {
+            if !matches!(
+                self.shared.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.shared.wake.notify_all();
     }
 

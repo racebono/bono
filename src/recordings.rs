@@ -496,9 +496,17 @@ impl WorkerState {
             return;
         }
 
-        // Step 2: RW open (recovers any crash-left WAL without -shm) + player-row check.
-        match check_player_rows(&path) {
+        // Step 2: RW open (recovers any crash-left WAL without -shm) + cancellable player-row check.
+        match check_player_rows(&path, &self.shared) {
             PlayerCheck::HasRows => {}
+            PlayerCheck::Paused => {
+                log::debug!("Player-row check paused cooperatively for {}", path.display());
+                if let Some(e) = self.pending.get_mut(&path) {
+                    e.attempts = 0;
+                    e.next_try = Instant::now();
+                }
+                return;
+            }
             PlayerCheck::Empty => {
                 match remove_recording_files(&path) {
                     Ok(()) => {
@@ -576,9 +584,13 @@ impl WorkerState {
                 self.pending.remove(&path);
                 return;
             }
-            Err(VfsError::Sqlite(11 | 26)) => {
+            Err(VfsError::Sqlite(code))
+                if code == rusqlite::ffi::SQLITE_CORRUPT
+                    || code == rusqlite::ffi::SQLITE_NOTADB
+                    || code == rusqlite::ffi::SQLITE_IOERR_CORRUPTFS =>
+            {
                 log::warn!(
-                    "Skipping corrupt SQLite recording {} during finalization",
+                    "Skipping corrupt SQLite recording {} during finalization (code {code})",
                     path.display()
                 );
                 self.skipped.insert(path.clone());
@@ -707,21 +719,22 @@ impl WorkerState {
             }
         }
 
-        // Oldest first.
+        // Oldest first. Compute total across all finished recordings, then remove the newest from
+        // deletion candidates unconditionally so a failed delete of an older locked file can never
+        // advance the loop onto the newest recording.
         files.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
 
         let mut total: u64 = files.iter().map(|f| f.size).sum();
         let cap = self.max_bytes;
-        let mut remaining = files.len();
+        files.pop();
 
         for file in files {
-            if remaining <= 1 || total <= cap {
+            if total <= cap {
                 break;
             }
             match remove_recording_files(&file.path) {
                 Ok(()) => {
                     total = total.saturating_sub(file.size);
-                    remaining -= 1;
                     log::info!(
                         "Pruned old recording {} ({} bytes; retention cap {} bytes)",
                         file.path.display(),
@@ -842,19 +855,23 @@ fn file_startup_grace_remaining(path: &Path, grace: Duration) -> Duration {
 enum PlayerCheck {
     HasRows,
     Empty,
+    Paused,
     Corrupt,
     Busy,
 }
 
-fn check_player_rows(path: &Path) -> PlayerCheck {
+fn is_corrupt_sqlite_error(err: rusqlite::ffi::Error) -> bool {
+    matches!(err.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+        || err.extended_code == rusqlite::ffi::SQLITE_IOERR_CORRUPTFS
+}
+
+fn check_player_rows(path: &Path, shared: &Arc<Shared>) -> PlayerCheck {
+    if shared.app_quit.load(Ordering::Acquire) || shared.sim_running.load(Ordering::Acquire) {
+        return PlayerCheck::Paused;
+    }
     let conn = match open_read_write(path) {
         Ok(c) => c,
-        Err(rusqlite::Error::SqliteFailure(err, _))
-            if matches!(
-                err.code,
-                ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
-            ) =>
-        {
+        Err(rusqlite::Error::SqliteFailure(err, _)) if is_corrupt_sqlite_error(err) => {
             return PlayerCheck::Corrupt;
         }
         Err(rusqlite::Error::SqliteFailure(err, _))
@@ -874,7 +891,14 @@ fn check_player_rows(path: &Path) -> PlayerCheck {
         }
     };
     let _ = conn.busy_timeout(Duration::from_millis(500));
-    match conn.query_row("SELECT 1 FROM telemetry WHERE is_player = 1 LIMIT 1", [], |_| {
+    let cancel = shared.clone();
+    let _ = conn.progress_handler(
+        1_000,
+        Some(move || {
+            cancel.app_quit.load(Ordering::Relaxed) || cancel.sim_running.load(Ordering::Relaxed)
+        }),
+    );
+    let result = match conn.query_row("SELECT 1 FROM telemetry WHERE is_player = 1 LIMIT 1", [], |_| {
         Ok(())
     }) {
         Ok(()) => PlayerCheck::HasRows,
@@ -885,11 +909,11 @@ fn check_player_rows(path: &Path) -> PlayerCheck {
             PlayerCheck::Empty
         }
         Err(rusqlite::Error::SqliteFailure(err, _))
-            if matches!(
-                err.code,
-                ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
-            ) =>
+            if err.code == ErrorCode::OperationInterrupted =>
         {
+            PlayerCheck::Paused
+        }
+        Err(rusqlite::Error::SqliteFailure(err, _)) if is_corrupt_sqlite_error(err) => {
             PlayerCheck::Corrupt
         }
         Err(rusqlite::Error::SqliteFailure(err, _))
@@ -901,7 +925,9 @@ fn check_player_rows(path: &Path) -> PlayerCheck {
             log::debug!("Player-row check error on {}: {e}", path.display());
             PlayerCheck::Busy
         }
-    }
+    };
+    let _ = conn.progress_handler(0, None::<fn() -> bool>);
+    result
 }
 
 fn is_retryable_io(err: &std::io::Error) -> bool {
@@ -1157,7 +1183,7 @@ mod tests {
         // Settings::recording (tail_chunks: 2) has chunk 0 eligible to STRUCT-encode.
         let min_logical = 2 * 8 * 1024 * 1024 + 4096;
         let mut t = 1.0;
-        for _ in 0..30 {
+        for _ in 0..50 {
             for _ in 0..1_000 {
                 if recorder.wants_telemetry(1, t, 55.0) {
                     recorder.push_telemetry(&sample_telemetry(1, true, t));
@@ -1576,5 +1602,77 @@ mod tests {
             "corrupt .live.db must be skipped so retention still prunes old finalized .db files"
         );
         assert!(corrupt.exists(), "corrupt .live.db is skipped without data loss");
+    }
+
+    #[test]
+    fn corrupt_bvfs_container_does_not_starve_retention_pruning() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        let corrupt = lmu_dir.join("20261217-120400Z-ffff0011.live.db");
+        create_live_bvfs_db(&corrupt, 20);
+
+        // Preserve the BONOVFS1 superblock header so bvfs opens it, then corrupt container payload
+        // bytes so bvfs returns SQLITE_IOERR_CORRUPTFS rather than plain SQLITE_NOTADB.
+        let mut bytes = fs::read(&corrupt).unwrap();
+        assert!(bytes.starts_with(b"BONOVFS1"));
+        assert!(bytes.len() > 20_000);
+        for b in &mut bytes[16_384..] {
+            *b ^= 0xFF;
+        }
+        fs::write(&corrupt, &bytes).unwrap();
+
+        let old = lmu_dir.join("20261217-080000Z-ffff0012.db");
+        let newer = lmu_dir.join("20261217-090000Z-ffff0013.db");
+        fs::write(&old, vec![1u8; 2000]).unwrap();
+        fs::write(&newer, vec![2u8; 2000]).unwrap();
+
+        // Long retry interval ensures passing proves immediate Corrupt classification rather than
+        // waiting out 12 retries.
+        let mut opts = test_options(Some(100));
+        opts.retry_initial = Duration::from_secs(30);
+        let _mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), opts);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || !old.exists() && newer.exists()),
+            "corrupt bvfs container (SQLITE_IOERR_CORRUPTFS) must be skipped immediately so retention prunes"
+        );
+        assert!(corrupt.exists());
+    }
+
+    #[test]
+    fn retention_never_deletes_newest_when_older_file_is_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        let oldest = lmu_dir.join("20261217-080000Z-aaaa0011.db");
+        let middle = lmu_dir.join("20261217-090000Z-aaaa0012.db");
+        let newest = lmu_dir.join("20261217-100000Z-aaaa0013.db");
+        create_live_bvfs_db(&oldest, 5);
+        create_live_bvfs_db(&middle, 5);
+        create_live_bvfs_db(&newest, 5);
+
+        // Hold oldest open in SQLite (simulates `--replay oldest.db` on Windows where removal fails).
+        let locked = open_read_only(&oldest).unwrap();
+        locked.execute_batch("BEGIN;").unwrap();
+        let _: i64 = locked
+            .query_row("SELECT COUNT(*) FROM telemetry", [], |r| r.get(0))
+            .unwrap();
+
+        // Cap of 100 bytes: middle must be pruned, oldest cannot be deleted while open, and newest
+        // MUST NEVER be deleted even though total still exceeds cap.
+        let _mgr = RecordingsManager::start_with_options(
+            root.path().to_path_buf(),
+            test_options(Some(100)),
+        );
+
+        assert!(
+            wait_until(Duration::from_secs(5), || !middle.exists()),
+            "unlocked older recording should still be pruned"
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            newest.exists(),
+            "newest finalized recording must NEVER be deleted when an older file fails to delete"
+        );
+        drop(locked);
     }
 }

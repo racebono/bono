@@ -46,6 +46,9 @@ struct Shared {
 struct State {
     /// Set on startup and `clear()` so the poller fetches immediately without waiting `POLL`.
     refresh_now: bool,
+    /// Bumped on `clear()` so any in-flight HTTP fetch from the previous weekend is discarded
+    /// rather than written into the rotated recording.
+    generation: u64,
 }
 
 pub struct WebPoller {
@@ -74,7 +77,10 @@ impl WebPoller {
         mut fetch: impl FnMut(f64) -> WebRead + Send + 'static,
     ) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State { refresh_now: true }),
+            state: Mutex::new(State {
+                refresh_now: true,
+                generation: 0,
+            }),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             exit: ThreadExit::new(),
@@ -99,17 +105,24 @@ impl WebPoller {
     pub fn clear(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.refresh_now = true;
+        state.generation = state.generation.wrapping_add(1);
         self.shared.wake.notify_all();
     }
 
     /// Signals the polling thread to stop without waiting.
     pub fn stop(&self) {
-        let _state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        // Store `stop` before touching `state` so a thread the OS already killed holding `state`
+        // cannot hang exit; the bounded `try_lock` still prevents a lost condvar wakeup.
         self.shared.stop.store(true, Ordering::Release);
+        for _ in 0..20 {
+            if !matches!(
+                self.shared.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.shared.wake.notify_all();
     }
 
@@ -152,11 +165,13 @@ impl Shared {
                 return;
             }
             state.refresh_now = false;
+            let generation = state.generation;
             drop(state);
 
             let session_time = sink.session_time();
             let read = fetch(session_time);
-            if !self.stop.load(Ordering::Relaxed) {
+            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.stop.load(Ordering::Acquire) && state.generation == generation {
                 if let Some(points) = read.forecast {
                     sink.push_forecast(points);
                 }
@@ -164,7 +179,6 @@ impl Shared {
                     sink.push_event(event);
                 }
             }
-            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -233,5 +247,57 @@ mod tests {
         let read = read_web(|| None, || panic!("asked for the event"));
         assert!(read.forecast.is_none());
         assert!(read.event.is_none());
+    }
+
+    #[test]
+    fn web_poller_drops_in_flight_fetch_when_cleared_mid_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+
+        let poller = WebPoller::with(Duration::from_secs(30), recorder.sink(), move |t| {
+            let call = calls_clone.fetch_add(1, Ordering::Relaxed);
+            if call == 0 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            let mut point = bono_forecast_point::default();
+            point.session_time = Some(t).into();
+            point.sky_text = Some(if call == 0 { "Stale" } else { "Fresh" }.to_owned()).into();
+            WebRead {
+                forecast: Some(vec![point]),
+                event: None,
+            }
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first fetch never started");
+        recorder.clear();
+        poller.clear();
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "post-clear fetch never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(poller);
+        recorder.flush();
+        let path = recorder.active_path().unwrap();
+        drop(recorder);
+
+        let conn = open_read_only(&path).unwrap();
+        let skies: Vec<String> = conn
+            .prepare("SELECT sky_text FROM forecast ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(skies, vec!["Fresh"]);
     }
 }
