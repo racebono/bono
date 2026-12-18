@@ -46,8 +46,10 @@ pub struct Voices {
     /// The recommended voices the setup guide asked for
     setup: Vec<Setup>,
     files: super::ModelFiles,
-    /// Whether the Voices menu is currently open
+    /// Whether the legacy Voices submenu is currently open
     menu_open: bool,
+    /// Whether the Speech & Voices settings tab is currently open
+    ui_open: bool,
     /// Whether the setup guide is currently open
     guide_open: bool,
     /// Whether any catalog voice download was active on the previous poll (to trigger a post-download refresh).
@@ -116,6 +118,7 @@ impl Voices {
             catalog: Self::fetch_catalog(pref_path.clone(), client.clone(), 3),
             pref_path,
             menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -125,6 +128,16 @@ impl Voices {
     /// Marks the Voices menu closed so catalog disk polling pauses when no setup/download is active.
     pub fn closed(&mut self) {
         self.menu_open = false;
+    }
+
+    /// Keeps catalog disk polling active while the Speech & Voices settings tab is open.
+    pub fn set_ui_open(&mut self, open: bool) {
+        self.ui_open = open;
+    }
+
+    #[cfg(test)]
+    pub(super) fn ui_open_for_test(&self) -> bool {
+        self.ui_open
     }
 
     /// Keeps catalog disk polling active while the setup guide is open.
@@ -169,6 +182,7 @@ impl Voices {
 
         let pending_setup = has_pending_setup(&self.setup, catalog);
         let active_disk = self.menu_open
+            || self.ui_open
             || self.guide_open
             || pending_setup
             || any_downloading
@@ -1197,6 +1211,7 @@ mod tests {
             setup: Vec::new(),
             files: crate::app::topbar::audio::ModelFiles::new(),
             menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -1256,6 +1271,7 @@ mod tests {
             setup: Vec::new(),
             files: crate::app::topbar::audio::ModelFiles::new(),
             menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -1296,6 +1312,7 @@ mod tests {
             }],
             files: crate::app::topbar::audio::ModelFiles::new(),
             menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -1334,6 +1351,7 @@ mod tests {
             }],
             files: crate::app::topbar::audio::ModelFiles::new(),
             menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,

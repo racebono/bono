@@ -59,6 +59,14 @@
         "en": "Engineer",
         "es": "Ingeniero"
     },
+    "engineer.section_languages": {
+        "en": "Languages",
+        "es": "Idiomas"
+    },
+    "engineer.section_behavior": {
+        "en": "Behavior",
+        "es": "Comportamiento"
+    },
     "engineer.spoken_language": {
         "en": "Spoken language",
         "es": "Idioma de respuesta"
@@ -236,6 +244,10 @@
         "en": "Simulators",
         "es": "Simuladores"
     },
+    "simulators.section_telemetry": {
+        "en": "Telemetry & pit control",
+        "es": "Telemetría y boxes"
+    },
     "simulators.running": {
         "en": "Running",
         "es": "En marcha"
@@ -343,6 +355,50 @@
     "cancel": {
         "en": "Cancel",
         "es": "Cancelar"
+    },
+    "settings.tab_general": {
+        "en": "General",
+        "es": "General"
+    },
+    "settings.tab_speech": {
+        "en": "Speech & Voices",
+        "es": "Voz e idiomas"
+    },
+    "settings.tab_engineer": {
+        "en": "Engineer",
+        "es": "Ingeniero"
+    },
+    "settings.tab_provider": {
+        "en": "Provider",
+        "es": "Proveedor"
+    },
+    "settings.tab_account": {
+        "en": "Account",
+        "es": "Cuenta"
+    },
+    "settings.tab_updates": {
+        "en": "Updates",
+        "es": "Actualizaciones"
+    },
+    "settings.section_controls": {
+        "en": "Controls",
+        "es": "Controles"
+    },
+    "settings.section_interface": {
+        "en": "Interface",
+        "es": "Interfaz"
+    },
+    "settings.section_data": {
+        "en": "Data & setup",
+        "es": "Datos y configuración"
+    },
+    "settings.recordings_button": {
+        "en": "Recordings…",
+        "es": "Grabaciones…"
+    },
+    "settings.setup_guide_button": {
+        "en": "Setup guide…",
+        "es": "Guía de configuración…"
     },
     "settings.change_talk": {
         "en": "Change talk button",
@@ -500,13 +556,93 @@
         "en": "In races, says when a car closes to within a second behind. Doesn't affect the calls for cars alongside",
         "es": "En carrera, avisa cuando un coche se acerca a menos de un segundo por detrás. No afecta a los avisos de coches a tu lado"
     },
+    "spotter.section_sessions": {
+        "en": "Sessions",
+        "es": "Sesiones"
+    },
+    "spotter.section_traffic": {
+        "en": "Traffic & racing",
+        "es": "Tráfico y carrera"
+    },
+    "spotter.section_flags": {
+        "en": "Flags & rules",
+        "es": "Banderas y normas"
+    },
+    "spotter.section_car_track": {
+        "en": "Car & track",
+        "es": "Coche y pista"
+    },
+    "spotter.traffic": {
+        "en": "Cars alongside",
+        "es": "Coches a tu lado"
+    },
+    "spotter.traffic_hover": {
+        "en": "Calls cars beside you: car left, car right, three wide, still there, and clear",
+        "es": "Avisa de los coches a tu lado: coche a la izquierda, a la derecha, en paralelo, sigue ahí y libre"
+    },
+    "spotter.full_course_yellow": {
+        "en": "Full course yellow & red flags",
+        "es": "Amarilla global y bandera roja"
+    },
+    "spotter.full_course_yellow_hover": {
+        "en": "Calls full course yellows, green flag restarts, and red flags",
+        "es": "Avisa de amarillas en todo el circuito, salidas tras bandera verde y banderas rojas"
+    },
     "spotter.yellow_flags": {
         "en": "Yellow flags",
         "es": "Banderas amarillas"
     },
     "spotter.yellow_flags_hover": {
-        "en": "Says \"yellow flag on track\" for a local yellow in your sector or the next one. Full course yellows are always called",
-        "es": "Dice \"bandera amarilla en pista\" cuando hay una amarilla local en tu sector o en el siguiente. Las amarillas en todo el circuito se avisan siempre"
+        "en": "Says \"yellow flag on track\" for a local yellow in your sector or the next one",
+        "es": "Dice \"bandera amarilla en pista\" cuando hay una amarilla local en tu sector o en el siguiente"
+    },
+    "spotter.blue_flags": {
+        "en": "Blue flags",
+        "es": "Banderas azules"
+    },
+    "spotter.blue_flags_hover": {
+        "en": "Says \"blue flag\" when faster traffic is approaching to lap you",
+        "es": "Dice \"bandera azul\" cuando se acerca tráfico más rápido para doblarte"
+    },
+    "spotter.penalties": {
+        "en": "Penalties",
+        "es": "Sanciones"
+    },
+    "spotter.penalties_hover": {
+        "en": "Says \"penalty\" when you receive a new penalty",
+        "es": "Dice \"sanción\" cuando recibes una nueva sanción"
+    },
+    "spotter.lap_invalidated": {
+        "en": "Invalidated laps",
+        "es": "Vueltas invalidadas"
+    },
+    "spotter.lap_invalidated_hover": {
+        "en": "Calls when your current lap (or the next lap too) is invalidated",
+        "es": "Avisa cuando se invalida tu vuelta actual (o también la siguiente)"
+    },
+    "spotter.pit_limiter": {
+        "en": "Pit limiter",
+        "es": "Limitador de boxes"
+    },
+    "spotter.pit_limiter_hover": {
+        "en": "Says \"limiter, limiter\" if you're in the pit lane with the speed limiter off",
+        "es": "Dice \"limitador, limitador\" si estás en el pit lane con el limitador desactivado"
+    },
+    "spotter.car_damage": {
+        "en": "Damage & overheating",
+        "es": "Daños y sobrecalentamiento"
+    },
+    "spotter.car_damage_hover": {
+        "en": "Calls punctures, detached parts, and engine overheating",
+        "es": "Avisa de pinchazos, piezas desprendidas y sobrecalentamiento del motor"
+    },
+    "spotter.weather": {
+        "en": "Weather & track conditions",
+        "es": "Clima y estado de pista"
+    },
+    "spotter.weather_hover": {
+        "en": "Calls rain changes, track wetness, wet patches, and incoming rain forecasts",
+        "es": "Avisa de cambios de lluvia, humedad de pista, zonas mojadas y previsión de lluvia"
     },
     "spotter.qualifying_lap_times": {
         "en": "Lap times in qualifying",
@@ -652,6 +788,10 @@
         "en": "Model: {model}",
         "es": "Modelo: {model}"
     },
+    "provider.model_label": {
+        "en": "Model",
+        "es": "Modelo"
+    },
     "provider.looking_for_models": {
         "en": "Looking for models",
         "es": "Buscando modelos"
@@ -691,6 +831,62 @@
     "effort.max": {
         "en": "max",
         "es": "máximo"
+    },
+    "audio.section_volume": {
+        "en": "Volume",
+        "es": "Volumen"
+    },
+    "audio.section_voice": {
+        "en": "Voice & radio",
+        "es": "Voz y radio"
+    },
+    "audio.section_devices": {
+        "en": "Devices",
+        "es": "Dispositivos"
+    },
+    "audio.speech_and_voices": {
+        "en": "Speech & voices…",
+        "es": "Voz e idiomas…"
+    },
+    "audio.test_voice": {
+        "en": "Test voice",
+        "es": "Probar voz"
+    },
+    "audio.no_speaker_hover": {
+        "en": "No speaker is available",
+        "es": "No hay ningún altavoz disponible"
+    },
+    "speech.section_recognition": {
+        "en": "Speech recognition",
+        "es": "Reconocimiento de voz"
+    },
+    "speech.section_voices": {
+        "en": "Languages & voices",
+        "es": "Idiomas y voces"
+    },
+    "speech.search_languages": {
+        "en": "Search languages…",
+        "es": "Buscar idiomas…"
+    },
+    "speech.no_matching_languages": {
+        "en": "No matching languages.",
+        "es": "No hay idiomas que coincidan."
+    },
+    "speech.select_language": {
+        "en": "Select a language to manage its voices.",
+        "es": "Elige un idioma para gestionar sus voces."
+    },
+    "speech.installed_voice": {
+        "en": "Installed",
+        "es": "Instalada"
+    },
+    "speech.catalog_failed": {
+        "en": "Couldn't load the voice catalog.",
+        "es": "No se pudo cargar el catálogo de voces."
+    },
+    "speech.stt_needs_heard_language": {
+        "en": "{languages} can't be auto-detected together. Pick the language you speak:",
+        "es": "{languages} no se pueden detectar automáticamente a la vez. Elige el idioma en el que hablas:"
     },
     "audio.system_default": {
         "en": "System default",
@@ -1543,8 +1739,8 @@
         "es": "Buscándolo…"
     },
     "onboarding.unavailable": {
-        "en": "Couldn't look it up: download it later from the Audio menu",
-        "es": "No se pudo encontrar: descárgalo más tarde desde el menú Audio"
+        "en": "Couldn't look it up: download it later from Settings › Speech & Voices",
+        "es": "No se pudo encontrar: descárgalo más tarde desde Ajustes › Voz e idiomas"
     },
     "onboarding.ready": {
         "en": "Ready",
@@ -1607,8 +1803,8 @@
         "es": "Con una cuenta de Bono, el ingeniero puede pensar con Bono Cloud: no hay nada más que configurar."
     },
     "onboarding.account_optional": {
-        "en": "An account is optional: skip this step with \"Next\", and log in later from the Account menu.",
-        "es": "La cuenta es opcional: salta este paso con \"Siguiente\" e inicia sesión más tarde desde el menú Cuenta."
+        "en": "An account is optional: skip this step with \"Next\", and log in later from Settings › Account.",
+        "es": "La cuenta es opcional: salta este paso con \"Siguiente\" e inicia sesión más tarde desde Ajustes › Cuenta."
     },
     "onboarding.provider_title": {
         "en": "The engineer's brain",
@@ -1695,8 +1891,8 @@
         "es": "Voz: {name}"
     },
     "onboarding.no_voice": {
-        "en": "No voice for this language yet: it's still downloading, or pick one in Audio › Voice",
-        "es": "Aún no hay voz para este idioma: todavía se está descargando, o elige una en Audio › Voz"
+        "en": "No voice for this language yet: it's still downloading, or pick one in Settings › Speech & Voices",
+        "es": "Aún no hay voz para este idioma: todavía se está descargando, o elige una en Ajustes › Voz e idiomas"
     },
     "onboarding.test_voice": {
         "en": "Test the voice",
@@ -1851,8 +2047,8 @@
         "es": "Nueva versión disponible"
     },
     "update.popup_body": {
-        "en": "{version} is available (you have {current}). Download it now? You can install it from the Update menu once it's downloaded.",
-        "es": "{version} está disponible (tienes la {current}). ¿Quieres descargarla ahora? Cuando se haya descargado, podrás instalarla desde el menú Actualizar."
+        "en": "{version} is available (you have {current}). Download it now? You can install it from Settings › Updates once it's downloaded.",
+        "es": "{version} está disponible (tienes la {current}). ¿Quieres descargarla ahora? Cuando se haya descargado, podrás instalarla desde Ajustes › Actualizaciones."
     },
     "update.later": {
         "en": "Not now",

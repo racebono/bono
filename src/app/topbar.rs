@@ -185,7 +185,7 @@ impl Topbar {
                     .config(
                         MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
                     )
-                    .ui(ui, |ui| self.simulators.update(rt, ui, simulators));
+                    .ui(ui, |ui| self.simulators.update(rt, ui, simulators, config));
                 if sims.is_none() {
                     self.simulators.closed();
                 }
@@ -301,6 +301,11 @@ impl Topbar {
 
 /// The warning sign's color
 pub(super) const SETUP_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 190, 0);
+
+/// Muted section heading used inside topbar dropdowns and Settings tabs.
+pub(super) fn section_header(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).small().strong().weak());
+}
 
 /// `text`, after a yellow warning sign when what it names isn't set up yet (for a menu, something
 /// in it).
