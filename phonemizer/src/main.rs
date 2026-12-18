@@ -33,7 +33,8 @@ const USAGE: &str = "usage: bono-phonemizer --voice <voice> <text>...\n       \
                      bono-phonemizer --serve";
 
 /// espeak-ng keeps unsynchronized C global state (initialized once, then voice + clause decoder).
-/// Serializing here keeps `--serve` single-threaded and makes parallel unit tests sound.
+/// `--serve` handles one request at a time; the lock provides lazy init and makes parallel unit
+/// tests sound.
 static ESPEAK: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 #[derive(Default, Deserialize)]

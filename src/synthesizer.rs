@@ -2010,7 +2010,13 @@ mod tests {
         for (key, text) in said {
             let ja = text["ja"].as_str().unwrap_or_else(|| panic!("no {key}"));
             assert!(!ja.contains(|c: char| c.is_ascii_alphabetic()), "{key}: {ja}");
-            assert!(!phonemize_japanese(ja).unwrap().is_empty(), "{key}: {ja}");
+            let filled = ja.replace("{}", "5");
+            let sentences = phonemize_japanese(&filled).unwrap();
+            assert!(!sentences.is_empty(), "{key}: {filled}");
+            if key.starts_with("call.") {
+                assert_eq!(sentences.len(), 1, "{key}: {filled} -> {sentences:?}");
+            }
         }
+        assert_eq!(phonemize_japanese("1分42秒3").unwrap().len(), 1);
     }
 }
