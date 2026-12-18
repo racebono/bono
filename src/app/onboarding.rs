@@ -369,7 +369,7 @@ impl Onboarding {
                 ui.label(t!(
                     "onboarding.languages_conflict",
                     languages = languages,
-                    menu = t!("engineer"),
+                    menu = format!("{} › {}", t!("settings"), t!("settings.tab_engineer")),
                     setting = t!("engineer.heard_language")
                 ));
             });
@@ -401,7 +401,7 @@ impl Onboarding {
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            self.simulators.update(rt, ui, simulators);
+            self.simulators.update_plugins(rt, ui, simulators);
         });
         // Games found by their process alone (iRacing) aren't looked for on the disk
         let running = simulators.simulators().any(|sim| sim.is_running());

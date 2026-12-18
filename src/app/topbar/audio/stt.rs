@@ -7,7 +7,8 @@ use crate::{
             parakeet::{self, Parakeet},
             sensevoice::{self, SenseVoice, Transcript},
         },
-        setup_label, size_text,
+        engineer::heard_language_combo,
+        section_header, size_text,
     },
     button::ConfigButton,
     config::{ArrayStr, Config, RawConfig},
@@ -106,22 +107,46 @@ impl Stt {
         }
     }
 
-    /// The Speech To Text menu. `getting`: the languages whose voice is being set up.
-    pub fn update(
+    /// Renders the inline Speech Recognition card for `Settings → Speech & Voices`.
+    pub fn update_panel(
         &mut self,
         rt: &Handle,
         config: &mut Config,
         ui: &mut egui::Ui,
         getting: &[ArrayStr<2>],
     ) {
-        let label = setup_label(self.missing(&config.get(), getting), t!("audio.speech_to_text"));
-        ui.menu_button(label, |ui| {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_header(ui, t!("speech.section_recognition"));
+            ui.add_space(2.0);
             self.note(rt, config, ui, getting);
         });
     }
 
+    /// Conflicting languages when `Why::NeedsHeardLanguage` is active (`heard_language == None`
+    /// with an incompatible mix of installed or currently-downloading voices).
+    pub fn heard_language_conflict(
+        &self,
+        config: &RawConfig,
+        getting: &[ArrayStr<2>],
+    ) -> Option<Vec<ArrayStr<2>>> {
+        if config.heard_language().is_some() {
+            return None;
+        }
+        match self.wanted(config, getting).1 {
+            Why::NeedsHeardLanguage(langs) => Some(langs),
+            Why::Known(_) => None,
+        }
+    }
+
     /// What engine is active or needed, why, and download / cleanup controls.
-    fn note(&mut self, rt: &Handle, config: &Config, ui: &mut egui::Ui, getting: &[ArrayStr<2>]) {
+    fn note(
+        &mut self,
+        rt: &Handle,
+        config: &mut Config,
+        ui: &mut egui::Ui,
+        getting: &[ArrayStr<2>],
+    ) {
         let wanted = self.wanted(&config.get(), getting);
         let active_engine = self.engine();
         let failed = self.failed();
@@ -130,14 +155,14 @@ impl Stt {
         match engine::note(wanted, active_engine, failed) {
             Note::Using(engine, why) => {
                 ui.strong(t!("audio.stt_using", engine = engine_name(engine)));
-                why_text(ui, engine, &why);
+                why_text(ui, engine, &why, config);
             }
             Note::Missing { wanted, used, why } => {
                 match used {
                     Some(used) => warning(ui, t!("audio.stt_still", engine = engine_name(used))),
                     None => warning(ui, t!("audio.stt_none").into()),
                 }
-                why_text(ui, wanted, &why);
+                why_text(ui, wanted, &why, config);
                 self.download_control(ui, wanted);
             }
             Note::Failed(engine) => {
@@ -620,7 +645,7 @@ fn language_names(langs: &[ArrayStr<2>]) -> String {
         .join(", ")
 }
 
-fn why_text(ui: &mut egui::Ui, engine: Engine, why: &Why) {
+fn why_text(ui: &mut egui::Ui, engine: Engine, why: &Why, config: &mut Config) {
     match why {
         Why::Known(langs) => {
             ui.label(t!(
@@ -633,12 +658,11 @@ fn why_text(ui: &mut egui::Ui, engine: Engine, why: &Why) {
             warning(
                 ui,
                 t!(
-                    "audio.stt_needs_heard_language",
-                    languages = language_names(langs),
-                    menu = t!("engineer"),
-                    setting = t!("engineer.heard_language")
+                    "speech.stt_needs_heard_language",
+                    languages = language_names(langs)
                 ),
             );
+            heard_language_combo(ui, "stt_inline_heard_language", config);
         }
     }
 }

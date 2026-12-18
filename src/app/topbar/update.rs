@@ -5,12 +5,11 @@ use crate::{
     update::{self, Channel, Release, Staging},
 };
 use bono_i18n::t;
-use egui::IntoAtoms;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
 /// The color of the sign on the menu once a new version is ready to install
-const READY_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
+pub(in crate::app) const READY_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
 
 /// What a check found: how the last installation failed, if it did, and the newest version on
 /// this build's channel, if it's newer, with whether it's downloaded.
@@ -156,17 +155,6 @@ impl UpdateTopbar {
         (tag, self.popup, self.failure_popup, progress)
     }
 
-    /// The menu's label: with a sign when a new version is ready to install.
-    pub fn label(&self) -> egui::Atoms<'static> {
-        let mut atoms = t!("update").into_atoms();
-        if self.ready() {
-            atoms.push_left(
-                egui::RichText::new(egui_phosphor::bold::ARROW_CIRCLE_UP).color(READY_COLOR),
-            );
-        }
-        atoms
-    }
-
     /// Follows what's going on, even while the menu is closed.
     pub fn poll(&mut self, rt: &Handle, ss: &Subsystems) {
         let state = std::mem::replace(&mut self.state, State::Unsupported);
@@ -268,8 +256,8 @@ impl UpdateTopbar {
         };
     }
 
-    pub fn update(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(320.0);
+    /// Renders the `Settings → Updates` tab using the full available modal width.
+    pub fn update_modal(&mut self, ui: &mut egui::Ui) {
         let channel = match Channel::current() {
             Channel::Stable => t!("update.stable"),
             Channel::Nightly => t!("update.nightly"),

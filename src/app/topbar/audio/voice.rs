@@ -4,7 +4,7 @@
 use crate::{
     Download,
     app::topbar::{
-        audio::{Deletion, SetupItem, SetupState, scroll_bar_beside},
+        audio::{Deletion, SetupItem, SetupState},
         setup_label, size_text,
     },
     config::{ArrayStr, Config, RawConfig},
@@ -14,7 +14,7 @@ use crate::{
     task::MaybeDone,
 };
 use bono_i18n::t;
-use camino::{Utf8Component, Utf8Path};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use egui::{RichText, Widget};
 use egui_extras::Column;
 use serde::Deserialize;
@@ -31,6 +31,71 @@ use tokio::{runtime::Handle, sync::watch};
 const CATALOG_URL: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/main/voices.json";
 const FILE_URL: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/main/";
 
+/// UI state for the searchable language & Piper voice browser in Settings → Speech & Voices.
+#[derive(Default)]
+pub struct SpeechBrowserState {
+    pub search: String,
+    pub selected: Option<ArrayStr<2>>,
+}
+
+/// Filters `language::SUPPORTED` case-insensitively by English name, native name, localized UI
+/// name, or 2-letter code, pinning languages present in `installed` above uninstalled ones and
+/// ordering each group deterministically by English name.
+pub(crate) fn filter_and_sort_languages(
+    query: &str,
+    installed: &BTreeMap<ArrayStr<2>, Utf8PathBuf>,
+) -> Vec<ArrayStr<2>> {
+    let needle = query.trim().to_lowercase();
+    let mut matches: Vec<&'static language::SupportedLanguage> = language::SUPPORTED
+        .iter()
+        .filter(|entry| {
+            if needle.is_empty() {
+                return true;
+            }
+            let code_match = entry.code.to_lowercase().contains(&needle);
+            let english_match = entry.english.to_lowercase().contains(&needle);
+            let native_match = entry.native.to_lowercase().contains(&needle);
+            let ui_match = ArrayStr::<2>::from_str(entry.code)
+                .is_some_and(|code| language::ui_name(code).to_lowercase().contains(&needle));
+            code_match || english_match || native_match || ui_match
+        })
+        .collect();
+    matches.sort_by(|lhs, rhs| {
+        let lhs_installed =
+            ArrayStr::<2>::from_str(lhs.code).is_some_and(|code| installed.contains_key(&code));
+        let rhs_installed =
+            ArrayStr::<2>::from_str(rhs.code).is_some_and(|code| installed.contains_key(&code));
+        rhs_installed
+            .cmp(&lhs_installed)
+            .then_with(|| lhs.english.cmp(rhs.english))
+    });
+    matches
+        .into_iter()
+        .filter_map(|entry| ArrayStr::<2>::from_str(entry.code))
+        .collect()
+}
+
+/// Keeps `current` if it is in `visible`, otherwise falls back to the first visible language
+/// (or `None` when `visible` is empty).
+pub(crate) fn resolve_selected_language(
+    current: Option<ArrayStr<2>>,
+    visible: &[ArrayStr<2>],
+) -> Option<ArrayStr<2>> {
+    current
+        .filter(|code| visible.contains(code))
+        .or_else(|| visible.first().copied())
+}
+
+/// Formats a language label for the voice browser, omitting the parenthesized native name when
+/// it duplicates the English name or when the active font stack lacks its glyphs.
+fn format_language_name(english: &str, native: &str, can_draw_native: bool) -> String {
+    if native.is_empty() || native == english || !can_draw_native {
+        english.to_owned()
+    } else {
+        format!("{english} ({native})")
+    }
+}
+
 /// The recommended voice for the app's language (`locale`, e.g. `en-US`): its language, and its name
 /// in the catalog.
 pub(in crate::app) fn recommended(locale: &str) -> Option<(ArrayStr<2>, &'static str)> {
@@ -46,8 +111,8 @@ pub struct Voices {
     /// The recommended voices the setup guide asked for
     setup: Vec<Setup>,
     files: super::ModelFiles,
-    /// Whether the Voices menu is currently open
-    menu_open: bool,
+    /// Whether the Speech & Voices settings tab is currently open
+    ui_open: bool,
     /// Whether the setup guide is currently open
     guide_open: bool,
     /// Whether any catalog voice download was active on the previous poll (to trigger a post-download refresh).
@@ -115,16 +180,21 @@ impl Voices {
             files,
             catalog: Self::fetch_catalog(pref_path.clone(), client.clone(), 3),
             pref_path,
-            menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
         };
     }
 
-    /// Marks the Voices menu closed so catalog disk polling pauses when no setup/download is active.
-    pub fn closed(&mut self) {
-        self.menu_open = false;
+    /// Keeps catalog disk polling active while the Speech & Voices settings tab is open.
+    pub fn set_ui_open(&mut self, open: bool) {
+        self.ui_open = open;
+    }
+
+    #[cfg(test)]
+    pub(super) fn ui_open_for_test(&self) -> bool {
+        self.ui_open
     }
 
     /// Keeps catalog disk polling active while the setup guide is open.
@@ -168,7 +238,7 @@ impl Voices {
         self.had_running_deletion = any_running_deletion;
 
         let pending_setup = has_pending_setup(&self.setup, catalog);
-        let active_disk = self.menu_open
+        let active_disk = self.ui_open
             || self.guide_open
             || pending_setup
             || any_downloading
@@ -320,108 +390,146 @@ impl Voices {
         })
     }
 
-    pub fn update(
+    /// Renders the searchable 25-language browser and inline 6-column Piper voice table for
+    /// `Settings → Speech & Voices`.
+    pub fn update_browser(
         &mut self,
         rt: &Handle,
         config: &mut Config,
         ui: &mut egui::Ui,
         synth: &mut Synthesizer,
+        browser: &mut SpeechBrowserState,
     ) {
-        // The languages whose voice won't load
-        let load_failed: Vec<ArrayStr<2>> = (config.get().voices().keys().copied())
-            .filter(|&lang| synth.load(lang) == Some(VoiceLoad::Failed))
-            .collect();
-        let pending = self.catalog.update(rt).is_none();
-        let failed = matches!(self.catalog, MaybeDone::Done(None));
-        if pending || failed {
-            ui.menu_button(
-                setup_label(
-                    config.get().voices().is_empty()
-                        || (config.get().voices().values()).any(|path| !self.files.voice(path))
-                        || !load_failed.is_empty(),
-                    t!("audio.text_to_speech"),
-                ),
-                |ui| {
-                    if ui
-                        .add_enabled(failed, egui::Button::new(t!("onboarding.retry")))
-                        .clicked()
-                    {
-                        self.retry_catalog();
-                    }
-                    if pending {
-                        ui.spinner();
-                    }
-                },
-            );
-            return;
-        }
-        let client = &self.client;
-        let catalog = match self.catalog.update(rt) {
-            Some(Some(catalog)) => Some(catalog),
-            Some(None) | None => None,
+        let (installed_voices, suggested) = {
+            let raw = config.get();
+            let suggested = ArrayStr::<2>::from_str(raw.locale().split('-').next().unwrap_or_default());
+            (raw.voices().clone(), suggested)
         };
+        let no_voices = installed_voices.is_empty();
+        let visible = filter_and_sort_languages(&browser.search, &installed_voices);
+        let active = resolve_selected_language(browser.selected, &visible);
+        if browser.selected.is_none() && active.is_some() {
+            browser.selected = active;
+        }
 
-        // Without any voice, the app's language is the one to get one for
-        let missing = config.get().voices().is_empty()
-            || config
-                .get()
-                .voices()
-                .values()
-                .any(|path| !self.files.voice(path));
-        let locale = config.get().locale().clone();
-        let suggested = ArrayStr::<2>::from_str(locale.split('-').next().unwrap_or_default());
+        ui.add(
+            egui::TextEdit::singleline(&mut browser.search)
+                .hint_text(t!("speech.search_languages"))
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(4.0);
 
-        let setup = &mut self.setup;
-        let mut menu_open = false;
-        ui.add_enabled_ui(catalog.is_some(), |ui| {
-            let label = setup_label(
-                missing || !load_failed.is_empty(),
-                t!("audio.text_to_speech"),
-            );
-            let menu = ui.menu_button(label, |ui| {
-                let Some(catalog) = catalog else {
-                    return;
-                };
-                catalog.set_disk_polling(true);
-
-                // Copied out so the poller isn't blocked while the menu is drawn
-                let on_disk = catalog.on_disk.borrow().clone();
-
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if visible.is_empty() {
+                ui.weak(t!("speech.no_matching_languages"));
+            } else {
+                let body_font = egui::TextStyle::Body.resolve(ui.style());
                 egui::ScrollArea::vertical()
-                    .max_height(400.0)
+                    .id_salt("speech-language-list")
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for language in &mut catalog.languages {
-                            let has_voice = config.get().voices().contains_key(&language.code);
-                            let mut label = RichText::new(format!(
-                                "{} ({})",
-                                language.name_english, language.name_native
-                            ));
-                            if has_voice {
-                                label = label.strong();
+                        for &code in &visible {
+                            let Some(entry) = language::supported(code) else {
+                                continue;
+                            };
+                            let installed_path = installed_voices.get(&code);
+                            let voice_missing =
+                                installed_path.is_some_and(|path| !self.files.voice(path));
+                            let load_failed = synth.load(code) == Some(VoiceLoad::Failed);
+                            let needs_attention = (no_voices && Some(code) == suggested)
+                                || voice_missing
+                                || load_failed;
+
+                            let can_draw_native = ui
+                                .ctx()
+                                .fonts_mut(|fonts| fonts.has_glyphs(&body_font, entry.native));
+                            let display_name =
+                                format_language_name(entry.english, entry.native, can_draw_native);
+                            let mut text = RichText::new(display_name);
+                            if installed_path.is_some() {
+                                text = text.strong();
                             }
 
-                            let label = setup_label(
-                                (missing && Some(language.code) == suggested)
-                                    || load_failed.contains(&language.code),
-                                label,
-                            );
-                            ui.menu_button(label, |ui| {
-                                language.update(
-                                    rt,
-                                    ui,
-                                    client,
-                                    config,
-                                    on_disk.as_ref(),
-                                    synth,
-                                    setup,
-                                );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        active == Some(code),
+                                        setup_label(needs_attention, text),
+                                    )
+                                    .clicked()
+                                {
+                                    browser.selected = Some(code);
+                                }
+                                if let Some(path) = installed_path {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let badge = path
+                                                .file_stem()
+                                                .unwrap_or_else(|| t!("speech.installed_voice"));
+                                            ui.weak(badge);
+                                        },
+                                    );
+                                }
                             });
                         }
                     });
-            });
-            menu_open = menu.inner.is_some();
+            }
         });
-        self.menu_open = menu_open;
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        let pending = self.catalog.update(rt).is_none();
+        let failed = matches!(self.catalog, MaybeDone::Done(None));
+        if pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t!("onboarding.looking_up"));
+            });
+            return;
+        }
+        if failed {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, t!("speech.catalog_failed"));
+                if ui.button(t!("onboarding.retry")).clicked() {
+                    self.retry_catalog();
+                }
+            });
+            return;
+        }
+
+        let client = &self.client;
+        let setup = &mut self.setup;
+        let Some(Some(catalog)) = self.catalog.update(rt) else {
+            return;
+        };
+        catalog.set_disk_polling(true);
+        let on_disk = catalog.on_disk.borrow().clone();
+
+        let Some(selected) = active else {
+            ui.weak(t!("speech.select_language"));
+            return;
+        };
+        let Some(language) = catalog.languages.iter_mut().find(|l| l.code == selected) else {
+            ui.weak(t!("speech.select_language"));
+            return;
+        };
+        let body_font = egui::TextStyle::Body.resolve(ui.style());
+        let can_draw_native = ui
+            .ctx()
+            .fonts_mut(|fonts| fonts.has_glyphs(&body_font, &language.name_native));
+        let heading = format_language_name(
+            &language.name_english,
+            &language.name_native,
+            can_draw_native,
+        );
+        ui.strong(heading);
+        ui.add_space(4.0);
+        language.update_inline(rt, ui, client, config, on_disk.as_ref(), synth, setup);
     }
 
     /// Whether a voice is still being deleted.
@@ -739,7 +847,8 @@ struct Language {
 }
 
 impl Language {
-    fn update(
+    #[allow(clippy::too_many_arguments)]
+    fn update_inline(
         &mut self,
         rt: &Handle,
         ui: &mut egui::Ui,
@@ -751,31 +860,40 @@ impl Language {
     ) {
         let code = self.code;
         let voices = &mut self.voices;
+        let em = ui.text_style_height(&egui::TextStyle::Body);
+        let header_height = (em * 1.4).max(20.0);
+        let row_height = (em * 1.45).max(20.0);
 
-        scroll_bar_beside(ui);
-        egui_extras::TableBuilder::new(ui)
-            .id_salt(("piper-voices", code))
-            .striped(true)
-            .columns(Column::auto(), 5)
-            .column(Column::remainder())
-            .header(20.0, |mut header| {
-                for title in [
-                    t!("audio.voice"),
-                    t!("audio.region"),
-                    t!("audio.quality"),
-                    t!("audio.speakers"),
-                    t!("audio.size"),
-                ] {
-                    header.col(|ui| {
-                        ui.strong(title);
-                    });
-                }
-            })
-            .body(|mut body| {
-                config.maybe_update(|config| {
-                    let mut updated = false;
-                    for voice in voices {
-                        body.row(18.0, |mut row| {
+        egui::ScrollArea::horizontal()
+            .id_salt(("piper-voices-hscroll", code))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui_extras::TableBuilder::new(ui)
+                    .id_salt(("piper-voices", code))
+                    .vscroll(false)
+                    .striped(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .columns(Column::auto(), 5)
+                    .column(Column::auto().at_least(100.0))
+                    .header(header_height, |mut header| {
+                        for title in [
+                            t!("audio.voice"),
+                            t!("audio.region"),
+                            t!("audio.quality"),
+                            t!("audio.speakers"),
+                            t!("audio.size"),
+                        ] {
+                            header.col(|ui| {
+                                ui.strong(title);
+                            });
+                        }
+                        header.col(|_| {});
+                    })
+                    .body(|mut body| {
+                        config.maybe_update(|config| {
+                            let mut updated = false;
+                            for voice in voices {
+                                body.row(row_height, |mut row| {
                             row.col(|ui| {
                                 ui.label(&voice.name);
                             });
@@ -813,6 +931,7 @@ impl Language {
                             row.col(|ui| {
                                 if let Some(progress) = voice.progress() {
                                     egui::ProgressBar::new(progress as f32)
+                                        .desired_width(100.0)
                                         .show_percentage()
                                         .ui(ui);
                                     return;
@@ -860,6 +979,7 @@ impl Language {
                     }
                     return updated;
                 });
+            });
             });
     }
 }
@@ -1196,7 +1316,7 @@ mod tests {
             client: reqwest::Client::new(),
             setup: Vec::new(),
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -1255,7 +1375,7 @@ mod tests {
             client: reqwest::Client::new(),
             setup: Vec::new(),
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -1295,7 +1415,7 @@ mod tests {
                 replace_since: None,
             }],
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -1333,7 +1453,7 @@ mod tests {
                 replace_since: None,
             }],
             files: crate::app::topbar::audio::ModelFiles::new(),
-            menu_open: false,
+            ui_open: false,
             guide_open: false,
             had_active_download: false,
             had_running_deletion: false,
@@ -1364,5 +1484,109 @@ mod tests {
         let voice = voice("en.onnx".into());
         assert!(voice.is_named("en_US-mike-medium"));
         assert!(!voice.is_named("mike-medium"));
+    }
+
+    #[test]
+    fn filter_and_sort_languages_pins_installed_matches_english_native_code_and_handles_empty() {
+        let installed = BTreeMap::from([
+            (arrstr!("ja"), Utf8PathBuf::from("ja.onnx")),
+            (arrstr!("es"), Utf8PathBuf::from("es.onnx")),
+        ]);
+
+        let all = filter_and_sort_languages("", &installed);
+        assert_eq!(all.len(), language::SUPPORTED.len());
+        // Installed languages are pinned first, ordered alphabetically by English name.
+        assert_eq!(&all[..2], &[arrstr!("ja"), arrstr!("es")]);
+        // Uninstalled languages follow, also ordered alphabetically by English name (Bulgarian first).
+        assert_eq!(all[2], arrstr!("bg"));
+        assert!(!all[2..].contains(&arrstr!("ja")));
+        assert!(!all[2..].contains(&arrstr!("es")));
+
+        // Case-insensitive matching on English name, Unicode native name, and 2-letter code.
+        assert_eq!(filter_and_sort_languages("jap", &installed), vec![arrstr!("ja")]);
+        assert_eq!(filter_and_sort_languages("日本", &installed), vec![arrstr!("ja")]);
+        assert_eq!(filter_and_sort_languages("españ", &installed), vec![arrstr!("es")]);
+        assert_eq!(filter_and_sort_languages("ESPAÑ", &installed), vec![arrstr!("es")]);
+        assert_eq!(filter_and_sort_languages("PL", &installed), vec![arrstr!("pl")]);
+        assert_eq!(filter_and_sort_languages("  pl  ", &installed), vec![arrstr!("pl")]);
+
+        // Zero-match query returns empty cleanly.
+        let empty = filter_and_sort_languages("zzzz", &installed);
+        assert!(empty.is_empty());
+
+        // Selected-language resolution preserves visible selection, falls back when hidden, and
+        // returns None when no languages match.
+        assert_eq!(
+            resolve_selected_language(Some(arrstr!("es")), &all),
+            Some(arrstr!("es"))
+        );
+        assert_eq!(
+            resolve_selected_language(None, &all),
+            Some(arrstr!("ja"))
+        );
+        assert_eq!(
+            resolve_selected_language(Some(arrstr!("es")), &[arrstr!("ja")]),
+            Some(arrstr!("ja"))
+        );
+        assert_eq!(resolve_selected_language(Some(arrstr!("es")), &empty), None);
+        assert_eq!(resolve_selected_language(None, &empty), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inline_voice_table_has_finite_width_inside_horizontal_scroll() {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, b"{}").unwrap();
+        let mut config = Config::new(&config_path).await.unwrap();
+        let mut synth = Synthesizer::default();
+        let mut setup = Vec::new();
+        let client = reqwest::Client::new();
+        let path = Utf8PathBuf::try_from(dir.path().join("es.onnx")).unwrap();
+        let mut lang = Language {
+            code: arrstr!("es"),
+            name_english: "Spanish".into(),
+            name_native: "Español".into(),
+            voices: vec![voice(&path)],
+        };
+        let on_disk = (vec![true], Instant::now());
+
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    let resp = ui.vertical(|ui| {
+                        lang.update_inline(
+                            &rt,
+                            ui,
+                            &client,
+                            &mut config,
+                            Some(&on_disk),
+                            &mut synth,
+                            &mut setup,
+                        );
+                    });
+                    widths.push(resp.response.rect.width());
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            widths.iter().all(|w| w.is_finite() && *w > 0.0 && *w < 10_000.0),
+            "expected finite bounded table width, got {widths:?}"
+        );
+    }
+
+    #[test]
+    fn format_language_name_falls_back_when_native_glyphs_missing() {
+        assert_eq!(format_language_name("English", "English", true), "English");
+        assert_eq!(
+            format_language_name("Chinese", "中文", true),
+            "Chinese (中文)"
+        );
+        assert_eq!(format_language_name("Chinese", "中文", false), "Chinese");
+        assert_eq!(format_language_name("Spanish", "", true), "Spanish");
     }
 }

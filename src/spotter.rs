@@ -522,7 +522,18 @@ impl Spotter {
                 && key.speed == now.speed
         });
 
+        let (traffic, race_starts) = {
+            let spotter = &config.get().spotter;
+            (*spotter.traffic(), *spotter.race_starts())
+        };
         for text in WARM {
+            let enabled = match text {
+                "green, green, green" => race_starts,
+                _ => traffic,
+            };
+            if !enabled {
+                continue;
+            }
             let words = translate(text, lang).to_owned();
             let key = Self::key(config, lang, words.clone());
             if self.cache.contains_key(&key)
@@ -1687,8 +1698,11 @@ struct Logic {
     lap_timed: Option<(f64, f64)>,
     /// When the player's lap last ended
     lap_started: Option<f64>,
-    /// The player's lap was called invalidated as it was driven (where its line is checked)
+    /// The player's lap was already handled as invalidated while driven (even if muted/suppressed)
     lap_called: bool,
+    /// Whether an invalidation call was actually announced for the player's current lap (controls
+    /// "next lap invalidated" wording when a cut carries over)
+    lap_said: bool,
     /// The player's lap began where its line is checked: the simulator says whether laps count
     /// (LMU), not a race, the session green and the player not finished, seen from its start
     lap_judged: bool,
@@ -1727,6 +1741,7 @@ impl Default for Logic {
             lap_timed: None,
             lap_started: None,
             lap_called: false,
+            lap_said: false,
             lap_judged: false,
             line_check: None,
             qualifying: false,
@@ -1740,8 +1755,10 @@ impl Default for Logic {
 struct LineCheck {
     /// When it ended
     at: f64,
-    /// It was called invalidated as it was driven
+    /// It was already handled as invalidated as it was driven (even if suppressed)
     called: bool,
+    /// An invalidation call was actually announced for this lap
+    said: bool,
     /// Through the pit lane: no time for that
     pit: bool,
     /// Its time came
@@ -1790,6 +1807,7 @@ impl Logic {
                 lap_timed: self.lap_timed,
                 lap_started: self.lap_started,
                 lap_called: self.lap_called,
+                lap_said: self.lap_said,
                 lap_judged: self.lap_judged,
                 qualifying: true,
                 muted: true,
@@ -1871,7 +1889,7 @@ impl Logic {
         }
         if let Some(scoring) = scoring {
             self.lap_times(config, scoring, p.in_pit_lane, t, &mut calls);
-            self.line_calls(player.lap_invalidated, t, &mut calls);
+            self.line_calls(config, player.lap_invalidated, t, &mut calls);
             if afresh {
                 self.prev_scoring = None;
             }
@@ -1887,7 +1905,10 @@ impl Logic {
             && self.line_check.is_none()
             && !self.lap_called
         {
-            calls.raise("lap invalidated", false);
+            if *config.lap_invalidated() {
+                calls.raise("lap invalidated", false);
+                self.lap_said = true;
+            }
             self.lap_called = true;
         }
 
@@ -1941,40 +1962,51 @@ impl Logic {
             Side::Left => "car left",
             Side::Right => "car right",
         };
+        let call_traffic = *config.traffic();
         // What's alongside was said this update
         let mut stated = true;
         if let Some(&first) = became.first() {
-            calls.raise(
-                if three_wide(after) {
-                    three_wide_call(after)
-                } else {
-                    side_call(first)
-                },
-                true,
-            );
+            if call_traffic {
+                calls.raise(
+                    if three_wide(after) {
+                        three_wide_call(after)
+                    } else {
+                        side_call(first)
+                    },
+                    true,
+                );
+            }
         } else if three_wide(after) && !three_wide(before) {
             // A second car joined one already alongside on the same side
-            calls.raise(three_wide_call(after), true);
+            if call_traffic {
+                calls.raise(three_wide_call(after), true);
+            }
         } else if three_wide(before) && !three_wide(after) && clears.is_empty() {
             // One of two went (from one side, or too soon to call clear): the other's still there
-            if let Some(side) = Side::BOTH.into_iter().find(|s| after[s.index()] > 0) {
+            if call_traffic
+                && let Some(side) = Side::BOTH.into_iter().find(|s| after[s.index()] > 0)
+            {
                 calls.raise(side_call(side), true);
             }
         } else {
             stated = false;
         }
 
-        match clears.as_slice() {
-            // Both went: one that went too soon to call clear is clear all the same, and a
-            // one-sided clear would leave a queued three wide to it
-            [_, ..] if cleared.len() == 2 => calls.raise("clear all round", true),
-            [Side::Left] => calls.raise("clear left", true),
-            [Side::Right] => calls.raise("clear right", true),
-            _ => {}
+        if call_traffic {
+            match clears.as_slice() {
+                // Both went: one that went too soon to call clear is clear all the same, and a
+                // one-sided clear would leave a queued three wide to it
+                [_, ..] if cleared.len() == 2 => calls.raise("clear all round", true),
+                [Side::Left] => calls.raise("clear left", true),
+                [Side::Right] => calls.raise("clear right", true),
+                _ => {}
+            }
         }
         // A car each side became two on one: still three wide
         if became.is_empty() && !cleared.is_empty() && three_wide(after) {
-            calls.raise(three_wide_call(after), true);
+            if call_traffic {
+                calls.raise(three_wide_call(after), true);
+            }
             stated = true;
         }
         // A reminder due now would replace what was just said in the queue: it waits
@@ -1992,13 +2024,15 @@ impl Logic {
                 && t - last >= *config.still_there_every()
             {
                 self.last_still[side.index()] = Some(t);
-                calls.raise(
-                    match side {
-                        Side::Left => "still there left",
-                        Side::Right => "still there right",
-                    },
-                    true,
-                );
+                if call_traffic {
+                    calls.raise(
+                        match side {
+                            Side::Left => "still there left",
+                            Side::Right => "still there right",
+                        },
+                        true,
+                    );
+                }
             }
         }
     }
@@ -2019,25 +2053,32 @@ impl Logic {
         let rose = |now: bool, before: bool| now && !before;
 
         for (wheel, flat) in wheels.flat.iter().enumerate() {
-            if flat.unwrap_or(false) && !self.prev_flat[wheel].unwrap_or(false) {
+            if *config.car_damage()
+                && flat.unwrap_or(false)
+                && !self.prev_flat[wheel].unwrap_or(false)
+            {
                 calls.raise(PUNCTURES[wheel], false);
             }
         }
-        if rose(p.parts_detached, prev.parts_detached) {
+        if *config.car_damage() && rose(p.parts_detached, prev.parts_detached) {
             calls.raise("parts off the car", false);
         }
-        if rose(p.engine_overheating, prev.engine_overheating) {
+        if *config.car_damage() && rose(p.engine_overheating, prev.engine_overheating) {
             calls.raise("engine overheating", false);
         }
         // In the pit lane with the limiter off: on the way in, or switched off on the way through
-        if p.car.in_pit_lane
+        if *config.pit_limiter()
+            && p.car.in_pit_lane
             && p.limiter == Some(false)
             && (rose(p.car.in_pit_lane, prev.car.in_pit_lane) || prev.limiter.unwrap_or(false))
         {
             calls.raise("limiter, limiter", true);
         }
         // Where laps' lines are checked, it's said after the line's check (see `update`)
-        if !line_checked && rose(p.lap_invalidated, prev.lap_invalidated) {
+        if *config.lap_invalidated()
+            && !line_checked
+            && rose(p.lap_invalidated, prev.lap_invalidated)
+        {
             calls.raise("lap invalidated", false);
         }
 
@@ -2108,11 +2149,13 @@ impl Logic {
             self.line_check = now.lap_time_counts.is_some().then(|| LineCheck {
                 at: t,
                 called: self.lap_called,
+                said: self.lap_said,
                 pit: self.lap_in_pit_lane,
                 timed: self.lap_timed.is_some_and(|(at, _)| t - at <= LAP_MATCH),
                 judged: self.lap_judged,
             });
             self.lap_called = false;
+            self.lap_said = false;
             self.lap_judged = now.lap_time_counts.is_some()
                 && now.session_type.as_deref() != Some("race")
                 && now.phase.as_deref() == Some("green")
@@ -2150,7 +2193,13 @@ impl Logic {
     /// Once the player's last lap has had its chance to get a time, the lap lost without being
     /// called (no time, not through the pit lane), and the lap begun if it's already lost too
     /// (`invalidated`: LMU carries a late or serious cut over to the next lap).
-    fn line_calls(&mut self, invalidated: bool, t: f64, calls: &mut Calls) {
+    fn line_calls(
+        &mut self,
+        config: &SpotterConfig,
+        invalidated: bool,
+        t: f64,
+        calls: &mut Calls,
+    ) {
         let Some(check) = self.line_check.filter(|check| t - check.at > LAP_MATCH) else {
             return;
         };
@@ -2160,13 +2209,17 @@ impl Logic {
             return;
         }
         let lost = check.judged && !check.timed && !check.pit && !check.called;
-        match (lost, invalidated) {
-            (true, true) => calls.raise("lap invalidated, next lap too", false),
-            (true, false) => calls.raise("lap invalidated", false),
-            // "Next" only after the lap before was called: otherwise this is the first said of it
-            (false, true) if check.called => calls.raise("next lap invalidated", false),
-            (false, true) => calls.raise("lap invalidated", false),
-            (false, false) => {}
+        if *config.lap_invalidated() {
+            match (lost, invalidated) {
+                (true, true) => calls.raise("lap invalidated, next lap too", false),
+                (true, false) => calls.raise("lap invalidated", false),
+                // "Next" only after the lap before was actually announced: otherwise this is the
+                // first said of it
+                (false, true) if check.said => calls.raise("next lap invalidated", false),
+                (false, true) => calls.raise("lap invalidated", false),
+                (false, false) => {}
+            }
+            self.lap_said |= invalidated;
         }
         self.lap_called |= invalidated;
     }
@@ -2194,7 +2247,9 @@ impl Logic {
         // Until the race is held up again: a new caution or a red flag is called as it ends
         self.start_caution &= now.phase.as_deref() == Some("green");
         if caution(&now.full_course_yellow) && !caution(&last.full_course_yellow) {
-            calls.raise("full course yellow", true);
+            if *config.full_course_yellow() {
+                calls.raise("full course yellow", true);
+            }
         } else if caution(&last.full_course_yellow)
             && now.full_course_yellow.as_deref() == Some("none")
         {
@@ -2203,20 +2258,29 @@ impl Logic {
             let said_by_the_start = calls_starts
                 && (started || matches!(now.phase.as_deref(), Some("formation_lap" | "countdown")));
             // The caution ending as the session's stopped isn't a restart: it's still red
-            if !said_by_the_start && now.phase.as_deref() != Some("stopped") {
+            if *config.full_course_yellow()
+                && !said_by_the_start
+                && now.phase.as_deref() != Some("stopped")
+            {
                 calls.raise("green flag, green flag", true);
             }
         }
-        if now.phase.as_deref() == Some("stopped") && last.phase.as_deref() != Some("stopped") {
+        if *config.full_course_yellow()
+            && now.phase.as_deref() == Some("stopped")
+            && last.phase.as_deref() != Some("stopped")
+        {
             calls.raise("red flag", true);
         }
         if *config.yellow_flags() && now.yellow && !last.yellow {
             calls.raise("yellow flag on track", false);
         }
-        if now.flag.as_deref() == Some("blue") && last.flag.as_deref() != Some("blue") {
+        if *config.blue_flags()
+            && now.flag.as_deref() == Some("blue")
+            && last.flag.as_deref() != Some("blue")
+        {
             calls.raise("blue flag", false);
         }
-        if now.penalties.unwrap_or(0) > last.penalties.unwrap_or(0) {
+        if *config.penalties() && now.penalties.unwrap_or(0) > last.penalties.unwrap_or(0) {
             calls.raise("penalty", false);
         }
     }
@@ -2244,15 +2308,17 @@ impl Logic {
             (Some(was), Some(now))
                 if now != was && t - self.last_rain_call >= *config.weather_repeat() =>
             {
-                calls.raise(
-                    match () {
-                        _ if was == 0 => "rain starting",
-                        _ if now == 0 => "rain stopped",
-                        _ if now > was => "rain getting heavier",
-                        _ => "rain easing",
-                    },
-                    false,
-                );
+                if *config.weather() {
+                    calls.raise(
+                        match () {
+                            _ if was == 0 => "rain starting",
+                            _ if now == 0 => "rain stopped",
+                            _ if now > was => "rain getting heavier",
+                            _ => "rain easing",
+                        },
+                        false,
+                    );
+                }
                 self.rain_band = rain;
                 self.last_rain_call = t;
             }
@@ -2270,15 +2336,17 @@ impl Logic {
             (Some(was), Some(now))
                 if now != was && t - self.last_track_call >= *config.weather_repeat() =>
             {
-                calls.raise(
-                    match () {
-                        _ if was == 0 => "track getting wet",
-                        _ if now == 0 => "track dry",
-                        _ if now > was => "track getting wetter",
-                        _ => "track drying",
-                    },
-                    false,
-                );
+                if *config.weather() {
+                    calls.raise(
+                        match () {
+                            _ if was == 0 => "track getting wet",
+                            _ if now == 0 => "track dry",
+                            _ if now > was => "track getting wetter",
+                            _ => "track drying",
+                        },
+                        false,
+                    );
+                }
                 self.track_band = track;
                 self.last_track_call = t;
             }
@@ -2292,7 +2360,9 @@ impl Logic {
             && self.track_band.unwrap_or(0) <= 1
             && t - self.last_patch_call >= *config.wet_patch_repeat()
         {
-            calls.raise("wet patch", false);
+            if *config.weather() {
+                calls.raise("wet patch", false);
+            }
             self.last_patch_call = t;
         }
         self.prev_wet = wet_wheels;
@@ -2336,10 +2406,12 @@ impl Logic {
             if !self.forecast_called.insert(point) {
                 return;
             }
-            match minutes.round() as i64 {
-                ..=1 => calls.raise("rain likely in about a minute", false),
-                minutes => {
-                    calls.raise_number("rain likely in about {} minutes", Some(minutes), false)
+            if *config.weather() {
+                match minutes.round() as i64 {
+                    ..=1 => calls.raise("rain likely in about a minute", false),
+                    minutes => {
+                        calls.raise_number("rain likely in about {} minutes", Some(minutes), false)
+                    }
                 }
             }
             return;
@@ -6046,6 +6118,506 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn new_callout_toggles_suppress_their_exact_calls() {
+        let race = |phase: &str| Scoring {
+            session_type: Some("race".into()),
+            phase: Some(phase.into()),
+            ..Scoring::default()
+        };
+
+        // 1. traffic = false suppresses all alongside/still-there/clear calls
+        {
+            let mut config = SpotterConfig::default();
+            config.traffic.set(false);
+            let mut logic = Logic::default();
+            let s = race("green");
+            let mut step = |t: f64, alongside: [u8; 2]| {
+                let mut p = player(t);
+                p.alongside = Some(alongside);
+                texts(logic.update(&config, &p, &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(0.0, [0, 0]).is_empty());
+            assert!(step(1.0, [1, 0]).is_empty()); // car left
+            assert!(step(7.5, [1, 0]).is_empty()); // still there left
+            assert!(step(8.0, [1, 1]).is_empty()); // three wide
+            assert!(step(9.0, [0, 1]).is_empty()); // clear left
+            assert!(step(15.5, [0, 1]).is_empty()); // still there right
+            assert!(step(16.0, [0, 0]).is_empty()); // clear right
+            assert!(step(17.0, [1, 1]).is_empty()); // three wide
+            assert!(step(18.0, [0, 0]).is_empty()); // clear all round
+        }
+
+        // 2. full_course_yellow = false suppresses FCY, green flag restart, and red flag,
+        //    while race_starts = true still calls green, green, green.
+        {
+            let mut config = SpotterConfig::default();
+            config.full_course_yellow.set(false);
+            let mut logic = Logic::default();
+            let mut step = |t: f64, phase: &str, fcy: &str| {
+                let s = Scoring {
+                    session_type: Some("race".into()),
+                    phase: Some(phase.into()),
+                    full_course_yellow: Some(fcy.into()),
+                    ..Scoring::default()
+                };
+                texts(logic.update(&config, &player(t), &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(0.0, "formation_lap", "none").is_empty());
+            assert_eq!(step(1.0, "green", "none"), ["green, green, green"]);
+            assert!(step(2.0, "full_course_yellow", "full").is_empty()); // full course yellow
+            assert!(step(3.0, "green", "none").is_empty()); // green flag, green flag
+            assert!(step(4.0, "stopped", "none").is_empty()); // red flag
+            assert_eq!(step(5.0, "green", "none"), ["green, green, green"]); // restart after red
+        }
+
+        // 3. blue_flags = false suppresses blue flag
+        {
+            let mut config = SpotterConfig::default();
+            config.blue_flags.set(false);
+            let mut logic = Logic::default();
+            let s0 = Scoring {
+                flag: Some("none".into()),
+                ..race("green")
+            };
+            let s1 = Scoring {
+                flag: Some("blue".into()),
+                ..race("green")
+            };
+            assert!(texts(logic.update(&config, &player(0.0), &[], &Wheels::default(), Some(&s0))).is_empty());
+            assert!(texts(logic.update(&config, &player(1.0), &[], &Wheels::default(), Some(&s1))).is_empty());
+        }
+
+        // 4. penalties = false suppresses penalty
+        {
+            let mut config = SpotterConfig::default();
+            config.penalties.set(false);
+            let mut logic = Logic::default();
+            let s0 = Scoring {
+                penalties: Some(0),
+                ..race("green")
+            };
+            let s1 = Scoring {
+                penalties: Some(1),
+                ..race("green")
+            };
+            assert!(texts(logic.update(&config, &player(0.0), &[], &Wheels::default(), Some(&s0))).is_empty());
+            assert!(texts(logic.update(&config, &player(1.0), &[], &Wheels::default(), Some(&s1))).is_empty());
+        }
+
+        // 5. lap_invalidated = false suppresses direct (line_checked false & true) and post-line verdicts
+        {
+            let mut config = SpotterConfig::default();
+            config.lap_invalidated.set(false);
+
+            // Direct without line_checked
+            let mut logic = Logic::default();
+            let s = Scoring {
+                session_type: Some("practice".into()),
+                phase: Some("green".into()),
+                ..Scoring::default()
+            };
+            assert!(texts(logic.update(&config, &player(0.0), &[], &Wheels::default(), Some(&s))).is_empty());
+            let mut p = player(1.0);
+            p.lap_invalidated = true;
+            assert!(texts(logic.update(&config, &p, &[], &Wheels::default(), Some(&s))).is_empty());
+
+            // Line-checked direct + post-line verdicts (lost, lost+next, next after called)
+            let mut logic = Logic::default();
+            let mut line_step = |t: f64, laps: i64, last: Option<f64>, invalidated: bool| {
+                let s = Scoring {
+                    session_type: Some("practice".into()),
+                    phase: Some("green".into()),
+                    laps_completed: Some(laps),
+                    last_lap_time: last,
+                    lap_time_counts: Some(true),
+                    finish_status: Some("none".into()),
+                    ..Scoring::default()
+                };
+                let mut p = player(t);
+                p.lap_invalidated = invalidated;
+                texts(logic.update(&config, &p, &[], &Wheels::default(), Some(&s)))
+            };
+            // Direct mid-lap invalidation + next-lap carry-over
+            assert!(line_step(0.0, 0, None, false).is_empty());
+            assert!(line_step(10.0, 1, None, false).is_empty());
+            assert!(line_step(50.0, 1, None, true).is_empty()); // direct lap invalidated
+            assert!(line_step(110.0, 2, None, false).is_empty());
+            assert!(line_step(110.2, 2, None, true).is_empty());
+            assert!(line_step(114.0, 2, None, true).is_empty()); // next lap invalidated
+            // Uncalled lost lap + next lap invalidated
+            assert!(line_step(210.0, 3, None, false).is_empty());
+            assert!(line_step(214.0, 3, None, false).is_empty()); // lap invalidated
+            assert!(line_step(310.0, 4, None, true).is_empty());
+            assert!(line_step(314.0, 4, None, true).is_empty()); // lap invalidated, next lap too
+        }
+
+        // 6. pit_limiter = false suppresses limiter, limiter
+        {
+            let mut config = SpotterConfig::default();
+            config.pit_limiter.set(false);
+            let mut logic = Logic::default();
+            let s = race("green");
+            let mut p0 = player(0.0);
+            p0.limiter = Some(false);
+            let mut p1 = player(1.0);
+            p1.car.in_pit_lane = true;
+            p1.limiter = Some(false);
+            assert!(texts(logic.update(&config, &p0, &[], &Wheels::default(), Some(&s))).is_empty());
+            assert!(texts(logic.update(&config, &p1, &[], &Wheels::default(), Some(&s))).is_empty());
+        }
+
+        // 7. car_damage = false suppresses all 4 punctures, parts off, and overheating
+        {
+            let mut config = SpotterConfig::default();
+            config.car_damage.set(false);
+            let mut logic = Logic::default();
+            let s = race("green");
+            let p0 = player(0.0);
+            let w0 = Wheels {
+                flat: [Some(false); 4],
+                wet: 0,
+            };
+            assert!(texts(logic.update(&config, &p0, &[], &w0, Some(&s))).is_empty());
+
+            let mut p1 = player(1.0);
+            p1.parts_detached = true;
+            p1.engine_overheating = true;
+            let w1 = Wheels {
+                flat: [Some(true); 4],
+                wet: 0,
+            };
+            assert!(texts(logic.update(&config, &p1, &[], &w1, Some(&s))).is_empty());
+        }
+
+        // 8. weather = false suppresses rain, track wetness, wet patch, and forecast calls
+        {
+            let mut config = SpotterConfig::default();
+            config.weather.set(false);
+            let mut logic = Logic::default();
+            let mut step = |t: f64, rain: f64, wetness: f64, wet_wheels: usize, forecast: Vec<(f64, f64)>| {
+                let s = Scoring {
+                    session_type: Some("race".into()),
+                    phase: Some("green".into()),
+                    rain: Some(rain),
+                    wetness: Some(wetness),
+                    session_end_time: Some(3600.0),
+                    forecast,
+                    ..Scoring::default()
+                };
+                let w = Wheels {
+                    wet: wet_wheels,
+                    ..Wheels::default()
+                };
+                texts(logic.update(&config, &player(t), &[], &w, Some(&s)))
+            };
+            assert!(step(0.0, 0.0, 0.0, 0, vec![(1.0, 0.8)]).is_empty());
+            assert!(step(3060.0, 0.0, 0.0, 0, vec![(1.0, 0.8)]).is_empty()); // forecast
+            assert!(step(3061.0, 0.1, 0.1, 2, vec![]).is_empty()); // rain starting, track getting wet, wet patch
+            assert!(step(3130.0, 0.4, 0.4, 0, vec![]).is_empty()); // heavier, wetter
+            assert!(step(3200.0, 0.1, 0.1, 0, vec![]).is_empty()); // easing, drying
+            assert!(step(3270.0, 0.0, 0.0, 0, vec![]).is_empty()); // stopped, dry
+        }
+    }
+
+    #[test]
+    fn reenabling_toggles_mid_condition_emits_no_stale_calls() {
+        let race = |phase: &str| Scoring {
+            session_type: Some("race".into()),
+            phase: Some(phase.into()),
+            ..Scoring::default()
+        };
+
+        // 1. traffic: car moves alongside while off -> re-enable while still alongside -> no stale call -> clears -> returns -> calls
+        {
+            let mut config = SpotterConfig::default();
+            config.traffic.set(false);
+            let mut logic = Logic::default();
+            let s = race("green");
+            let mut step = |cfg: &SpotterConfig, t: f64, alongside: [u8; 2]| {
+                let mut p = player(t);
+                p.alongside = Some(alongside);
+                texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(&config, 0.0, [0, 0]).is_empty());
+            assert!(step(&config, 1.0, [1, 0]).is_empty());
+            config.traffic.set(true);
+            assert!(step(&config, 2.0, [1, 0]).is_empty());
+            assert_eq!(step(&config, 3.0, [0, 0]), ["clear left"]);
+            assert_eq!(step(&config, 4.0, [1, 0]), ["car left"]);
+        }
+
+        // 2. full_course_yellow: FCY starts while off -> re-enable during FCY -> no stale call -> green restart calls -> new FCY calls
+        {
+            let mut config = SpotterConfig::default();
+            config.full_course_yellow.set(false);
+            let mut logic = Logic::default();
+            let mut step = |cfg: &SpotterConfig, t: f64, phase: &str, fcy: &str| {
+                let s = Scoring {
+                    session_type: Some("race".into()),
+                    phase: Some(phase.into()),
+                    full_course_yellow: Some(fcy.into()),
+                    ..Scoring::default()
+                };
+                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(&config, 0.0, "green", "none").is_empty());
+            assert!(step(&config, 1.0, "full_course_yellow", "full").is_empty());
+            config.full_course_yellow.set(true);
+            assert!(step(&config, 2.0, "full_course_yellow", "full").is_empty());
+            assert_eq!(step(&config, 3.0, "green", "none"), ["green flag, green flag"]);
+            assert_eq!(step(&config, 4.0, "full_course_yellow", "full"), ["full course yellow"]);
+        }
+
+        // 3. blue_flags: blue flag rises while off -> re-enable while still blue -> no stale call -> clears -> rises again -> calls
+        {
+            let mut config = SpotterConfig::default();
+            config.blue_flags.set(false);
+            let mut logic = Logic::default();
+            let mut step = |cfg: &SpotterConfig, t: f64, flag: &str| {
+                let s = Scoring {
+                    flag: Some(flag.into()),
+                    ..race("green")
+                };
+                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(&config, 0.0, "none").is_empty());
+            assert!(step(&config, 1.0, "blue").is_empty());
+            config.blue_flags.set(true);
+            assert!(step(&config, 2.0, "blue").is_empty());
+            assert!(step(&config, 3.0, "none").is_empty());
+            assert_eq!(step(&config, 4.0, "blue"), ["blue flag"]);
+        }
+
+        // 4. penalties: penalty rises while off -> re-enable at same count -> no stale call -> increments -> calls
+        {
+            let mut config = SpotterConfig::default();
+            config.penalties.set(false);
+            let mut logic = Logic::default();
+            let mut step = |cfg: &SpotterConfig, t: f64, count: i64| {
+                let s = Scoring {
+                    penalties: Some(count),
+                    ..race("green")
+                };
+                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(&config, 0.0, 0).is_empty());
+            assert!(step(&config, 1.0, 1).is_empty());
+            config.penalties.set(true);
+            assert!(step(&config, 2.0, 1).is_empty());
+            assert_eq!(step(&config, 3.0, 2), ["penalty"]);
+        }
+
+        // 5. lap_invalidated: invalidation happens while off -> re-enable while still invalidated -> no stale call -> new lap invalidates -> calls
+        {
+            let mut config = SpotterConfig::default();
+            config.lap_invalidated.set(false);
+            let mut logic = Logic::default();
+            let mut step = |cfg: &SpotterConfig, t: f64, laps: i64, invalidated: bool| {
+                let s = Scoring {
+                    session_type: Some("practice".into()),
+                    phase: Some("green".into()),
+                    laps_completed: Some(laps),
+                    lap_time_counts: Some(true),
+                    finish_status: Some("none".into()),
+                    ..Scoring::default()
+                };
+                let mut p = player(t);
+                p.lap_invalidated = invalidated;
+                texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(&config, 0.0, 0, false).is_empty());
+            assert!(step(&config, 10.0, 1, false).is_empty());
+            assert!(step(&config, 50.0, 1, true).is_empty());
+            config.lap_invalidated.set(true);
+            assert!(step(&config, 60.0, 1, true).is_empty());
+            // Crossing the line with lap already called (while off) must not emit stale lap invalidated
+            assert!(step(&config, 110.0, 2, false).is_empty());
+            assert!(step(&config, 114.0, 2, false).is_empty());
+            // A fresh invalidation on the new lap fires normally
+            assert_eq!(step(&config, 150.0, 2, true), ["lap invalidated"]);
+        }
+
+        // 6. pit_limiter: enters pit with limiter off while toggle off -> re-enable while still off -> no stale call -> limiter on then off -> calls
+        {
+            let mut config = SpotterConfig::default();
+            config.pit_limiter.set(false);
+            let mut logic = Logic::default();
+            let s = race("green");
+            let mut step = |cfg: &SpotterConfig, t: f64, in_pit: bool, limiter: bool| {
+                let mut p = player(t);
+                p.car.in_pit_lane = in_pit;
+                p.limiter = Some(limiter);
+                texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
+            };
+            assert!(step(&config, 0.0, false, false).is_empty());
+            assert!(step(&config, 1.0, true, false).is_empty());
+            config.pit_limiter.set(true);
+            assert!(step(&config, 2.0, true, false).is_empty());
+            assert!(step(&config, 3.0, true, true).is_empty());
+            assert_eq!(step(&config, 4.0, true, false), ["limiter, limiter"]);
+        }
+
+        // 7. car_damage: puncture + overheating rise while off -> re-enable while still active -> no stale call -> new puncture calls
+        {
+            let mut config = SpotterConfig::default();
+            config.car_damage.set(false);
+            let mut logic = Logic::default();
+            let s = race("green");
+            let w0 = Wheels {
+                flat: [Some(false); 4],
+                wet: 0,
+            };
+            assert!(texts(logic.update(&config, &player(0.0), &[], &w0, Some(&s))).is_empty());
+
+            let mut p1 = player(1.0);
+            p1.engine_overheating = true;
+            let w1 = Wheels {
+                flat: [Some(true), Some(false), Some(false), Some(false)],
+                wet: 0,
+            };
+            assert!(texts(logic.update(&config, &p1, &[], &w1, Some(&s))).is_empty());
+
+            config.car_damage.set(true);
+            let mut p2 = player(2.0);
+            p2.engine_overheating = true;
+            assert!(texts(logic.update(&config, &p2, &[], &w1, Some(&s))).is_empty());
+
+            let w3 = Wheels {
+                flat: [Some(true), Some(true), Some(false), Some(false)],
+                wet: 0,
+            };
+            let mut p3 = player(3.0);
+            p3.engine_overheating = true;
+            assert_eq!(
+                texts(logic.update(&config, &p3, &[], &w3, Some(&s))),
+                ["puncture front right"]
+            );
+        }
+
+        // 8. weather: rain + wetness + forecast enter while off -> re-enable while steady -> no stale call -> next rain band calls
+        {
+            let mut config = SpotterConfig::default();
+            config.weather.set(false);
+            let mut logic = Logic::default();
+            let mut step = |cfg: &SpotterConfig, t: f64, rain: f64, wetness: f64, forecast: Vec<(f64, f64)>| {
+                let s = Scoring {
+                    session_type: Some("race".into()),
+                    phase: Some("green".into()),
+                    rain: Some(rain),
+                    wetness: Some(wetness),
+                    session_end_time: Some(3600.0),
+                    forecast,
+                    ..Scoring::default()
+                };
+                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
+            };
+            // Forecast point crosses lead time while weather is off
+            assert!(step(&config, 0.0, 0.0, 0.0, vec![(1.0, 0.8)]).is_empty());
+            assert!(step(&config, 3060.0, 0.0, 0.0, vec![(1.0, 0.8)]).is_empty());
+            // Rain enters light band and track enters damp while weather is off
+            assert!(step(&config, 3061.0, 0.1, 0.1, vec![(1.0, 0.8)]).is_empty());
+
+            config.weather.set(true);
+            // Steady state after re-enabling emits nothing (no stale rain, track, or forecast call)
+            assert!(step(&config, 3062.0, 0.1, 0.1, vec![(1.0, 0.8)]).is_empty());
+            // Even when rain stops later, the already-consumed forecast point does not re-fire
+            assert_eq!(
+                step(&config, 3130.0, 0.4, 0.1, vec![(1.0, 0.8)]),
+                ["rain getting heavier"]
+            );
+        }
+    }
+
+    #[test]
+    fn warm_skips_disabled_traffic_and_race_start_phrases() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let config = runtime
+            .block_on(Config::new(dir.path().join("config.json")))
+            .unwrap();
+        let mut synth = Synthesizer::new(runtime.handle(), &config.get());
+        let lang = arrstr!("en");
+
+        // traffic = false, race_starts = true -> only "green, green, green"
+        config.update(|raw| {
+            raw.spotter.traffic.set(false);
+            raw.spotter.race_starts.set(true);
+        });
+        let mut spotter = Spotter::new();
+        spotter.warm(runtime.handle(), &config, &mut synth, lang);
+        let words: Vec<_> = spotter.warming.iter().map(|(k, _)| k.words.as_str()).collect();
+        assert_eq!(words, ["green, green, green"]);
+
+        // traffic = true, race_starts = false -> only the 6 traffic phrases
+        config.update(|raw| {
+            raw.spotter.traffic.set(true);
+            raw.spotter.race_starts.set(false);
+        });
+        let mut spotter = Spotter::new();
+        spotter.warm(runtime.handle(), &config, &mut synth, lang);
+        let words: Vec<_> = spotter.warming.iter().map(|(k, _)| k.words.as_str()).collect();
+        assert_eq!(
+            words,
+            [
+                "car left",
+                "car right",
+                "three wide",
+                "clear left",
+                "clear right",
+                "clear all round",
+            ]
+        );
+
+        // Both false -> nothing queued
+        config.update(|raw| {
+            raw.spotter.traffic.set(false);
+            raw.spotter.race_starts.set(false);
+        });
+        let mut spotter = Spotter::new();
+        spotter.warm(runtime.handle(), &config, &mut synth, lang);
+        assert!(spotter.warming.is_empty());
+    }
+
+    #[test]
+    fn suppressed_lap_invalidation_carrying_over_does_not_say_next_lap() {
+        let mut config = SpotterConfig::default();
+        config.lap_invalidated.set(false);
+        let mut logic = Logic::default();
+        let mut step = |cfg: &SpotterConfig, t: f64, laps: i64, invalidated: bool| {
+            let s = Scoring {
+                session_type: Some("practice".into()),
+                phase: Some("green".into()),
+                laps_completed: Some(laps),
+                lap_time_counts: Some(true),
+                finish_status: Some("none".into()),
+                ..Scoring::default()
+            };
+            let mut p = player(t);
+            p.lap_invalidated = invalidated;
+            texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
+        };
+
+        // Lap 1 invalidated while toggle is off -> suppressed, no call
+        assert!(step(&config, 0.0, 0, false).is_empty());
+        assert!(step(&config, 10.0, 1, false).is_empty());
+        assert!(step(&config, 50.0, 1, true).is_empty());
+
+        // Toggle re-enabled before crossing the line; cut carries over into lap 2.
+        // Lap 1 was never announced, so lap 2 says "lap invalidated" (not "next lap invalidated")
+        // and lap 1 is not called late.
+        config.lap_invalidated.set(true);
+        assert!(step(&config, 110.0, 2, false).is_empty());
+        assert!(step(&config, 110.2, 2, true).is_empty());
+        assert_eq!(step(&config, 114.0, 2, true), ["lap invalidated"]);
+
+        // Now lap 2 WAS announced: carrying over into lap 3 says "next lap invalidated".
+        assert!(step(&config, 210.0, 3, false).is_empty());
+        assert!(step(&config, 210.2, 3, true).is_empty());
+        assert_eq!(step(&config, 214.0, 3, true), ["next lap invalidated"]);
     }
 
     /// Prints every call the spotter makes over a recording (`EVAL_DB`), e.g. my-engineer's race

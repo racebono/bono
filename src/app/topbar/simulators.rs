@@ -3,12 +3,15 @@
 //! the one that comes with the app.
 
 use crate::{
-    app::topbar::setup_label,
+    app::topbar::{section_header, setup_label},
+    config::Config,
     sim::{ActiveSimulator, PluginStatus},
     task::MaybeDone,
 };
 use bono_i18n::t;
+use bono_sim::recorder::{MAX_OPPONENT_WHEEL_HZ, MIN_OPPONENT_WHEEL_HZ};
 use std::{
+    num::NonZeroU32,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -155,7 +158,13 @@ impl SimulatorsTopbar {
         }
     }
 
-    pub fn update(&mut self, rt: &Handle, ui: &mut egui::Ui, simulators: &mut ActiveSimulator) {
+    /// Renders the simulator list and plugin install/update controls (also used by Onboarding).
+    pub fn update_plugins(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        simulators: &mut ActiveSimulator,
+    ) {
         if !self.open {
             self.open = true;
             self.looked = None;
@@ -241,6 +250,58 @@ impl SimulatorsTopbar {
         if let Some(sim) = install.and_then(|i| simulators.simulators().nth(i)) {
             self.install = Some((sim.name(), sim.install_plugin()));
         }
+    }
+
+    /// Renders the Simulators topbar dropdown: simulator/plugin list plus telemetry & pit controls.
+    pub fn update(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        simulators: &mut ActiveSimulator,
+        config: &mut Config,
+    ) {
+        self.update_plugins(rt, ui, simulators);
+
+        ui.separator();
+        section_header(ui, t!("simulators.section_telemetry"));
+        config.maybe_update(|raw| {
+            let mut changed = raw
+                .opponent_frequency
+                .edit(*raw.opponent_frequency(), |frequency| {
+                    let mut updates = frequency.get();
+                    let field = ui
+                        .add(
+                            egui::DragValue::new(&mut updates)
+                                .range(1..=60)
+                                .prefix(t!("settings.opponents_prefix"))
+                                .suffix(t!("settings.opponents_suffix")),
+                        )
+                        .on_hover_text(t!("settings.opponents_hover"));
+                    let changed = field.changed() && updates != frequency.get();
+                    if let Some(updates) = NonZeroU32::new(updates) {
+                        *frequency = updates;
+                    }
+                    changed
+                });
+            changed |= raw
+                .opponent_wheel_rate
+                .edit(raw.opponent_wheel_hz(), |rate| {
+                    ui.add(
+                        egui::Slider::new(rate, MIN_OPPONENT_WHEEL_HZ..=MAX_OPPONENT_WHEEL_HZ)
+                            .step_by(0.05)
+                            .suffix(" Hz")
+                            .text(t!("settings.opponent_wheels")),
+                    )
+                    .on_hover_text(t!("settings.opponent_wheels_hover"))
+                    .changed()
+                });
+            changed |= raw.pit_requests.edit(*raw.pit_requests(), |on| {
+                ui.checkbox(on, t!("settings.pit_requests"))
+                    .on_hover_text(t!("settings.pit_requests_hover"))
+                    .changed()
+            });
+            changed
+        });
     }
 
     /// Pauses periodic disk polling while the window is hidden/occluded without forgetting a
