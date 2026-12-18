@@ -123,10 +123,20 @@ impl Stt {
         });
     }
 
-    /// Whether `Why::NeedsHeardLanguage` is active (automatic heard language with incompatible voices).
-    pub fn needs_heard_language(&self, config: &RawConfig, getting: &[ArrayStr<2>]) -> bool {
-        config.heard_language().is_none()
-            && matches!(self.wanted(config, getting).1, Why::NeedsHeardLanguage(_))
+    /// Conflicting languages when `Why::NeedsHeardLanguage` is active (`heard_language == None`
+    /// with an incompatible mix of installed or currently-downloading voices).
+    pub fn heard_language_conflict(
+        &self,
+        config: &RawConfig,
+        getting: &[ArrayStr<2>],
+    ) -> Option<Vec<ArrayStr<2>>> {
+        if config.heard_language().is_some() {
+            return None;
+        }
+        match self.wanted(config, getting).1 {
+            Why::NeedsHeardLanguage(langs) => Some(langs),
+            Why::Known(_) => None,
+        }
     }
 
     /// What engine is active or needed, why, and download / cleanup controls.

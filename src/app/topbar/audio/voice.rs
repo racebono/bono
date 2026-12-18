@@ -859,7 +859,7 @@ impl Language {
                     .striped(true)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .columns(Column::auto(), 5)
-                    .column(Column::remainder())
+                    .column(Column::auto().at_least(100.0))
                     .header(header_height, |mut header| {
                         for title in [
                             t!("audio.voice"),
@@ -916,6 +916,7 @@ impl Language {
                             row.col(|ui| {
                                 if let Some(progress) = voice.progress() {
                                     egui::ProgressBar::new(progress as f32)
+                                        .desired_width(100.0)
                                         .show_percentage()
                                         .ui(ui);
                                     return;
@@ -1514,5 +1515,52 @@ mod tests {
         );
         assert_eq!(resolve_selected_language(Some(arrstr!("es")), &empty), None);
         assert_eq!(resolve_selected_language(None, &empty), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inline_voice_table_has_finite_width_inside_horizontal_scroll() {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, b"{}").unwrap();
+        let mut config = Config::new(&config_path).await.unwrap();
+        let mut synth = Synthesizer::default();
+        let mut setup = Vec::new();
+        let client = reqwest::Client::new();
+        let path = Utf8PathBuf::try_from(dir.path().join("es.onnx")).unwrap();
+        let mut lang = Language {
+            code: arrstr!("es"),
+            name_english: "Spanish".into(),
+            name_native: "Español".into(),
+            voices: vec![voice(&path)],
+        };
+        let on_disk = (vec![true], Instant::now());
+
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    let resp = ui.vertical(|ui| {
+                        lang.update_inline(
+                            &rt,
+                            ui,
+                            &client,
+                            &mut config,
+                            Some(&on_disk),
+                            &mut synth,
+                            &mut setup,
+                        );
+                    });
+                    widths.push(resp.response.rect.width());
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            widths.iter().all(|w| w.is_finite() && *w > 0.0 && *w < 10_000.0),
+            "expected finite bounded table width, got {widths:?}"
+        );
     }
 }

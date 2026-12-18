@@ -206,18 +206,24 @@ impl SettingsWindow {
                     egui::vec2(rail_width, body_height),
                     egui::Layout::top_down_justified(egui::Align::LEFT),
                     |ui| {
-                        for tab in SettingsTab::ALL {
-                            let atoms = tab_label(
-                                tab,
-                                general_setup,
-                                speech_setup,
-                                provider_setup,
-                                update_ready,
-                            );
-                            if ui.selectable_label(self.tab == tab, atoms).clicked() {
-                                selected_tab = Some(tab);
-                            }
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-tab-rail")
+                            .max_height(body_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for tab in SettingsTab::ALL {
+                                    let atoms = tab_label(
+                                        tab,
+                                        general_setup,
+                                        speech_setup,
+                                        provider_setup,
+                                        update_ready,
+                                    );
+                                    if ui.selectable_label(self.tab == tab, atoms).clicked() {
+                                        selected_tab = Some(tab);
+                                    }
+                                }
+                            });
                     },
                 );
 
@@ -244,12 +250,12 @@ impl SettingsWindow {
                                 );
                             }
                             SettingsTab::Engineer => {
-                                let needs_heard = topbar.audio.needs_heard_language(config);
+                                let conflict = topbar.audio.heard_language_conflict(config);
                                 topbar.engineer.update_modal(
                                     ui,
                                     config,
                                     engineer.analyst_entitled(),
-                                    needs_heard,
+                                    conflict.as_deref(),
                                 );
                             }
                             SettingsTab::Provider => {

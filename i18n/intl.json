@@ -928,10 +928,6 @@
         "en": "{engine} hears {languages} on the processor, so it doesn't slow the simulator down.",
         "es": "{engine} entiende {languages} en el procesador, así que no ralentiza el simulador."
     },
-    "audio.stt_needs_heard_language": {
-        "en": "{languages} can't be auto-detected together. Pick one in {menu} › {setting}.",
-        "es": "{languages} no se pueden detectar automáticamente a la vez. Elige uno en {menu} › {setting}."
-    },
     "audio.stt_credit_sensevoice": {
         "en": "SenseVoiceSmall by FunAudioLLM (Alibaba), FunASR Model License 1.1. ONNX export by sherpa-onnx.",
         "es": "SenseVoiceSmall de FunAudioLLM (Alibaba), FunASR Model License 1.1. Conversión a ONNX de sherpa-onnx."
@@ -1503,8 +1499,8 @@
         "es": "No se entendió nada por radio: repítelo, un poco más alto o más cerca del micrófono"
     },
     "engineer.still_not_understood": {
-        "en": "Still nothing understood on the radio: check the microphone in Audio › Microphone, or lower Language confidence in Audio › Speech To Text",
-        "es": "Sigue sin entenderse nada por radio: revisa el micrófono en Audio › Micrófono, o baja la Confianza en el idioma en Audio › Voz a texto"
+        "en": "Still nothing understood on the radio: check the microphone in Audio › Microphone, or check Settings › Speech & Voices",
+        "es": "Sigue sin entenderse nada por radio: revisa el micrófono en Audio › Micrófono o revisa Ajustes › Voz e idiomas"
     },
     "engineer.error_hearing": {
         "en": "Error hearing the radio: {error}",
@@ -1515,24 +1511,24 @@
         "es": "No hay micrófono para escuchar la radio: elige uno en Audio › Micrófono"
     },
     "engineer.no_stt_model": {
-        "en": "No speech to text model to hear the radio with: check Audio › Speech To Text",
-        "es": "No hay modelo de voz a texto para escuchar la radio: revisa Audio › Voz a texto"
+        "en": "No speech to text model to hear the radio with: check Settings › Speech & Voices",
+        "es": "No hay modelo de voz a texto para escuchar la radio: revisa Ajustes › Voz e idiomas"
     },
     "engineer.stt_loading": {
         "en": "The speech to text model is still loading: try again in a moment",
         "es": "El modelo de voz a texto todavía se está cargando: inténtalo de nuevo en un momento"
     },
     "engineer.stt_unsupported_language": {
-        "en": "The speech to text model in use can't hear {language}: get one that can in Audio › Speech To Text, or change Engineer › Heard language",
-        "es": "El modelo de voz a texto en uso no puede escuchar {language}: consigue uno que sí en Audio › Voz a texto, o cambia Ingeniero › Idioma de entrada"
+        "en": "The speech to text model in use can't hear {language}: get one that can in Settings › Speech & Voices, or change Settings › Engineer › Heard language",
+        "es": "El modelo de voz a texto en uso no puede escuchar {language}: consigue uno que sí en Ajustes › Voz e idiomas, o cambia Ajustes › Ingeniero › Idioma de entrada"
     },
     "engineer.no_voice_for": {
-        "en": "Heard in {language}: \"{text}\". There's no voice to answer in {language}: get one in Audio › Text To Speech",
-        "es": "Se oyó en {language}: «{text}». No hay voz para responder en {language}: descarga una en Audio › Texto a voz"
+        "en": "Heard in {language}: \"{text}\". There's no voice to answer in {language}: get one in Settings › Speech & Voices",
+        "es": "Se oyó en {language}: «{text}». No hay voz para responder en {language}: descarga una en Ajustes › Voz e idiomas"
     },
     "engineer.no_voices": {
-        "en": "The engineer has no voice to answer with: get one in Audio › Text To Speech",
-        "es": "El ingeniero no tiene voz para responder: descarga una en Audio › Texto a voz"
+        "en": "The engineer has no voice to answer with: get one in Settings › Speech & Voices",
+        "es": "El ingeniero no tiene voz para responder: descarga una en Ajustes › Voz e idiomas"
     },
     "provider.claude_unreachable": {
         "en": "Couldn't reach the Claude API",

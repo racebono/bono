@@ -1698,8 +1698,11 @@ struct Logic {
     lap_timed: Option<(f64, f64)>,
     /// When the player's lap last ended
     lap_started: Option<f64>,
-    /// The player's lap was called invalidated as it was driven (where its line is checked)
+    /// The player's lap was already handled as invalidated while driven (even if muted/suppressed)
     lap_called: bool,
+    /// Whether an invalidation call was actually announced for the player's current lap (controls
+    /// "next lap invalidated" wording when a cut carries over)
+    lap_said: bool,
     /// The player's lap began where its line is checked: the simulator says whether laps count
     /// (LMU), not a race, the session green and the player not finished, seen from its start
     lap_judged: bool,
@@ -1738,6 +1741,7 @@ impl Default for Logic {
             lap_timed: None,
             lap_started: None,
             lap_called: false,
+            lap_said: false,
             lap_judged: false,
             line_check: None,
             qualifying: false,
@@ -1751,8 +1755,10 @@ impl Default for Logic {
 struct LineCheck {
     /// When it ended
     at: f64,
-    /// It was called invalidated as it was driven
+    /// It was already handled as invalidated as it was driven (even if suppressed)
     called: bool,
+    /// An invalidation call was actually announced for this lap
+    said: bool,
     /// Through the pit lane: no time for that
     pit: bool,
     /// Its time came
@@ -1801,6 +1807,7 @@ impl Logic {
                 lap_timed: self.lap_timed,
                 lap_started: self.lap_started,
                 lap_called: self.lap_called,
+                lap_said: self.lap_said,
                 lap_judged: self.lap_judged,
                 qualifying: true,
                 muted: true,
@@ -1900,6 +1907,7 @@ impl Logic {
         {
             if *config.lap_invalidated() {
                 calls.raise("lap invalidated", false);
+                self.lap_said = true;
             }
             self.lap_called = true;
         }
@@ -2141,11 +2149,13 @@ impl Logic {
             self.line_check = now.lap_time_counts.is_some().then(|| LineCheck {
                 at: t,
                 called: self.lap_called,
+                said: self.lap_said,
                 pit: self.lap_in_pit_lane,
                 timed: self.lap_timed.is_some_and(|(at, _)| t - at <= LAP_MATCH),
                 judged: self.lap_judged,
             });
             self.lap_called = false;
+            self.lap_said = false;
             self.lap_judged = now.lap_time_counts.is_some()
                 && now.session_type.as_deref() != Some("race")
                 && now.phase.as_deref() == Some("green")
@@ -2203,11 +2213,13 @@ impl Logic {
             match (lost, invalidated) {
                 (true, true) => calls.raise("lap invalidated, next lap too", false),
                 (true, false) => calls.raise("lap invalidated", false),
-                // "Next" only after the lap before was called: otherwise this is the first said of it
-                (false, true) if check.called => calls.raise("next lap invalidated", false),
+                // "Next" only after the lap before was actually announced: otherwise this is the
+                // first said of it
+                (false, true) if check.said => calls.raise("next lap invalidated", false),
                 (false, true) => calls.raise("lap invalidated", false),
                 (false, false) => {}
             }
+            self.lap_said |= invalidated;
         }
         self.lap_called |= invalidated;
     }
@@ -6568,6 +6580,44 @@ mod tests {
         let mut spotter = Spotter::new();
         spotter.warm(runtime.handle(), &config, &mut synth, lang);
         assert!(spotter.warming.is_empty());
+    }
+
+    #[test]
+    fn suppressed_lap_invalidation_carrying_over_does_not_say_next_lap() {
+        let mut config = SpotterConfig::default();
+        config.lap_invalidated.set(false);
+        let mut logic = Logic::default();
+        let mut step = |cfg: &SpotterConfig, t: f64, laps: i64, invalidated: bool| {
+            let s = Scoring {
+                session_type: Some("practice".into()),
+                phase: Some("green".into()),
+                laps_completed: Some(laps),
+                lap_time_counts: Some(true),
+                finish_status: Some("none".into()),
+                ..Scoring::default()
+            };
+            let mut p = player(t);
+            p.lap_invalidated = invalidated;
+            texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
+        };
+
+        // Lap 1 invalidated while toggle is off -> suppressed, no call
+        assert!(step(&config, 0.0, 0, false).is_empty());
+        assert!(step(&config, 10.0, 1, false).is_empty());
+        assert!(step(&config, 50.0, 1, true).is_empty());
+
+        // Toggle re-enabled before crossing the line; cut carries over into lap 2.
+        // Lap 1 was never announced, so lap 2 says "lap invalidated" (not "next lap invalidated")
+        // and lap 1 is not called late.
+        config.lap_invalidated.set(true);
+        assert!(step(&config, 110.0, 2, false).is_empty());
+        assert!(step(&config, 110.2, 2, true).is_empty());
+        assert_eq!(step(&config, 114.0, 2, true), ["lap invalidated"]);
+
+        // Now lap 2 WAS announced: carrying over into lap 3 says "next lap invalidated".
+        assert!(step(&config, 210.0, 3, false).is_empty());
+        assert!(step(&config, 210.2, 3, true).is_empty());
+        assert_eq!(step(&config, 214.0, 3, true), ["next lap invalidated"]);
     }
 
     /// Prints every call the spotter makes over a recording (`EVAL_DB`), e.g. my-engineer's race

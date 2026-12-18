@@ -1,15 +1,8 @@
 //! The engineer: how it talks on the radio.
 
 use crate::{
-    app::topbar::{
-        SETUP_COLOR,
-        audio::{
-            app_language,
-            engine::{self, Why},
-        },
-        combo, section_header,
-    },
-    config::{ArrayStr, Config, EngineerStyle, ModelProvider, RawConfig},
+    app::topbar::{SETUP_COLOR, combo, section_header},
+    config::{ArrayStr, Config, EngineerStyle, ModelProvider},
     language,
 };
 use bono_i18n::t;
@@ -24,7 +17,7 @@ impl EngineerTopbar {
         ui: &mut egui::Ui,
         config: &mut Config,
         analyst_entitled: bool,
-        needs_heard_language: bool,
+        heard_language_conflict: Option<&[ArrayStr<2>]>,
     ) {
         section_header(ui, t!("engineer.section_languages"));
         ui.add_space(2.0);
@@ -52,13 +45,8 @@ impl EngineerTopbar {
         });
         heard_language_combo(ui, "engineer_heard_language", config);
 
-        if let Some(langs) = heard_language_conflict(&config.get()) {
-            show_heard_language_conflict(ui, &langs);
-        } else if needs_heard_language {
-            let langs: Vec<_> = config.get().voices().keys().copied().collect();
-            if !langs.is_empty() {
-                show_heard_language_conflict(ui, &langs);
-            }
+        if let Some(langs) = heard_language_conflict {
+            show_heard_language_conflict(ui, langs);
         }
 
         ui.add_space(6.0);
@@ -176,29 +164,19 @@ fn heard_language_options() -> Vec<(Option<ArrayStr<2>>, String)> {
     languages
 }
 
-fn heard_language_conflict(raw: &RawConfig) -> Option<Vec<ArrayStr<2>>> {
-    let voices = raw.voices().keys().copied().collect::<Vec<_>>();
-    heard_language_conflict_for(*raw.heard_language(), &voices, app_language(raw.locale()))
-}
-
-fn heard_language_conflict_for(
-    heard: Option<ArrayStr<2>>,
-    voices: &[ArrayStr<2>],
-    app: ArrayStr<2>,
-) -> Option<Vec<ArrayStr<2>>> {
-    if heard.is_some() {
-        return None;
-    }
-    match engine::wanted(None, voices, app).1 {
-        Why::NeedsHeardLanguage(langs) => Some(langs),
-        Why::Known(_) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arrstr;
+    use crate::{
+        app::topbar::audio::{
+            ModelFiles,
+            stt::Stt,
+        },
+        arrstr,
+        config::RawConfig,
+    };
+    use camino::Utf8Path;
+    use std::sync::Arc;
 
     #[test]
     fn heard_language_options_lists_only_supported_languages() {
@@ -210,26 +188,37 @@ mod tests {
         assert!(!options.iter().any(|(code, _)| *code == Some(arrstr!("no"))));
     }
 
-    #[test]
-    fn heard_language_conflict_detects_incompatible_voices() {
-        let mut raw = crate::config::RawConfig::default();
-        assert_eq!(heard_language_conflict(&raw), None);
-        // Simulate Spanish + Japanese voices installed without a fixed heard language
-        let voices = vec![arrstr!("es"), arrstr!("ja")];
+    #[tokio::test(flavor = "multi_thread")]
+    async fn heard_language_conflict_includes_pending_voice_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let pref = Arc::from(Utf8Path::from_path(dir.path()).unwrap());
+        let stt = Stt::new(&pref, reqwest::Client::new(), None, ModelFiles::new());
+        let raw = RawConfig::default();
+
+        // No installed voices, no downloads -> no conflict
+        assert_eq!(stt.heard_language_conflict(&raw, &[]), None);
+
+        // Pending incompatible downloads alone (nothing installed yet) still report both languages
         assert_eq!(
-            heard_language_conflict_for(None, &voices, arrstr!("en")),
+            stt.heard_language_conflict(&raw, &[arrstr!("es"), arrstr!("ja")]),
             Some(vec![arrstr!("es"), arrstr!("ja")])
         );
-        // English + Japanese is compatible (SenseVoice)
+
+        // Installed Spanish + pending Japanese reports both languages
+        let raw: RawConfig = serde_json::from_str(r#"{"voices":{"es":"es.onnx"}}"#).unwrap();
         assert_eq!(
-            heard_language_conflict_for(None, &[arrstr!("en"), arrstr!("ja")], arrstr!("en")),
-            None
+            stt.heard_language_conflict(&raw, &[arrstr!("ja")]),
+            Some(vec![arrstr!("es"), arrstr!("ja")])
         );
-        // Picking a heard language resolves the conflict
+
+        // Compatible pair (English + Japanese) has no conflict
+        let raw: RawConfig = serde_json::from_str(r#"{"voices":{"en":"en.onnx"}}"#).unwrap();
+        assert_eq!(stt.heard_language_conflict(&raw, &[arrstr!("ja")]), None);
+
+        // Fixing heard_language resolves any conflict
+        let mut raw: RawConfig =
+            serde_json::from_str(r#"{"voices":{"es":"es.onnx","ja":"ja.onnx"}}"#).unwrap();
         raw.heard_language.set(Some(arrstr!("ja")));
-        assert_eq!(
-            heard_language_conflict_for(*raw.heard_language(), &voices, arrstr!("en")),
-            None
-        );
+        assert_eq!(stt.heard_language_conflict(&raw, &[]), None);
     }
 }

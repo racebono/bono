@@ -54,7 +54,7 @@ use tokio::{
 pub(in crate::app) mod engine;
 mod parakeet;
 mod sensevoice;
-mod stt;
+pub(super) mod stt;
 pub(in crate::app) mod voice;
 
 pub(in crate::app) use voice::SpeechBrowserState;
@@ -474,11 +474,11 @@ impl AudioTopbar {
         Some(heard)
     }
 
-    /// Whether `Why::NeedsHeardLanguage` is currently active (automatic heard language with an
-    /// incompatible voice mix).
-    pub fn needs_heard_language(&self, config: &Config) -> bool {
+    /// Conflicting languages when `Why::NeedsHeardLanguage` is currently active (automatic heard
+    /// language with an incompatible mix of installed or downloading voices).
+    pub fn heard_language_conflict(&self, config: &Config) -> Option<Vec<ArrayStr<2>>> {
         self.stt
-            .needs_heard_language(&config.get(), &self.voices.getting())
+            .heard_language_conflict(&config.get(), &self.voices.getting())
     }
 
     /// Renders the `Settings → Speech & Voices` tab content (Speech Recognition card + searchable
