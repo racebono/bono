@@ -348,9 +348,15 @@ enum SummaryRead {
 
 fn classify_sqlite_err(err: &rusqlite::Error, is_live: bool, has_wal: bool) -> SummaryRead {
     if let rusqlite::Error::SqliteFailure(code, _) = err {
+        if code.extended_code == rusqlite::ffi::SQLITE_IOERR_CORRUPTFS {
+            return SummaryRead::Corrupt;
+        }
         if matches!(
             code.code,
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
+                | rusqlite::ErrorCode::CannotOpen
+                | rusqlite::ErrorCode::SystemIoFailure
         ) {
             return SummaryRead::Busy;
         }

@@ -90,6 +90,9 @@ enum FolderModal {
     },
     Failed {
         message: String,
+        /// When counting the old folder failed (e.g. locked drive or path replaced by a file),
+        /// lets the user explicitly choose to switch to the new folder without moving.
+        switch_without_moving: Option<(PathBuf, bool)>,
     },
 }
 
@@ -273,6 +276,7 @@ impl RecordingsWindow {
                                         "recordings.err_count_failed",
                                         error = io_err
                                     ),
+                                    switch_without_moving: Some((new_root, reset_to_default)),
                                 });
                             }
                             Err(join_err) => {
@@ -281,6 +285,7 @@ impl RecordingsWindow {
                                         "recordings.err_count_failed",
                                         error = join_err
                                     ),
+                                    switch_without_moving: Some((new_root, reset_to_default)),
                                 });
                             }
                         }
@@ -302,7 +307,10 @@ impl RecordingsWindow {
                     }
                     Ok(Err(err)) => {
                         let message = format_move_error(&err);
-                        next_modal = Some(FolderModal::Failed { message });
+                        next_modal = Some(FolderModal::Failed {
+                            message,
+                            switch_without_moving: None,
+                        });
                         trigger_rescan = true;
                         self.scan_gen = self.scan_gen.wrapping_add(1);
                     }
@@ -313,6 +321,7 @@ impl RecordingsWindow {
                                 "recordings.move_failed",
                                 error = t!("recordings.err_manager_stopped")
                             ),
+                            switch_without_moving: None,
                         });
                         self.scan_gen = self.scan_gen.wrapping_add(1);
                     }
@@ -897,12 +906,22 @@ impl RecordingsWindow {
                         .animate(total == 0)
                         .ui(ui);
                 }
-                FolderModal::Failed { message } => {
+                FolderModal::Failed {
+                    message,
+                    switch_without_moving,
+                } => {
                     ui.colored_label(ui.visuals().error_fg_color, message);
                     ui.add_space(8.0);
-                    if ui.button(t!("recordings.close")).clicked() {
-                        action = Action::Cancel;
-                    }
+                    ui.horizontal(|ui| {
+                        if switch_without_moving.is_some()
+                            && ui.button(t!("recordings.keep_action")).clicked()
+                        {
+                            action = Action::Keep;
+                        }
+                        if ui.button(t!("recordings.close")).clicked() {
+                            action = Action::Cancel;
+                        }
+                    });
                 }
             }
         });
@@ -922,12 +941,19 @@ impl RecordingsWindow {
             }
             Action::Move | Action::Keep => {
                 let move_existing = matches!(action, Action::Move);
-                if let Some(FolderModal::Confirm {
-                    new_root,
-                    reset_to_default,
-                    ..
-                }) = self.folder_modal.take()
-                {
+                let target = match self.folder_modal.take() {
+                    Some(FolderModal::Confirm {
+                        new_root,
+                        reset_to_default,
+                        ..
+                    }) => Some((new_root, reset_to_default)),
+                    Some(FolderModal::Failed {
+                        switch_without_moving: Some((new_root, reset_to_default)),
+                        ..
+                    }) if !move_existing => Some((new_root, reset_to_default)),
+                    _ => None,
+                };
+                if let Some((new_root, reset_to_default)) = target {
                     let progress = Arc::new(MoveProgress::default());
                     let rx = mgr.change_root(
                         new_root,
@@ -1165,8 +1191,14 @@ mod tests {
             assert!(win.poll(rt.handle(), Some(&mgr), None, false).is_none());
         }
         assert!(
-            matches!(win.folder_modal, Some(FolderModal::Failed { .. })),
-            "count failure must show Failed modal instead of silently switching root"
+            matches!(
+                win.folder_modal,
+                Some(FolderModal::Failed {
+                    switch_without_moving: Some(_),
+                    ..
+                })
+            ),
+            "count failure must show Failed modal with explicit switch-without-moving recovery option"
         );
         assert_eq!(mgr.root(), old_root);
     }

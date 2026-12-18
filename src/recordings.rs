@@ -854,7 +854,10 @@ impl WorkerState {
         let mut copied_files: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         if move_existing {
-            let groups = collect_movable_groups(&self.root);
+            let groups = match collect_movable_groups(&self.root) {
+                Ok(groups) => groups,
+                Err(e) => return Err(MoveError::new(MoveErrorKind::Io(e.to_string()))),
+            };
             let total = groups.len();
             let total_bytes: u64 = groups.iter().map(|g| g.total_bytes).sum();
             progress.files_total.store(total, Ordering::Relaxed);
@@ -895,31 +898,29 @@ impl WorkerState {
                     });
                 }
                 let dst_dir = new_root.join(group.sim);
-                match move_recording_group(
+                if let Err(e) = move_recording_group(
                     &group.files,
                     &dst_dir,
                     progress,
                     &cancel_check,
                     &self.shared.app_quit,
+                    &mut renamed_files,
+                    &mut copied_files,
                 ) {
-                    Ok(MovedGroup::Renamed(pairs)) => renamed_files.extend(pairs),
-                    Ok(MovedGroup::Copied(pairs)) => copied_files.extend(pairs),
-                    Err(e) => {
-                        let rollback_failed =
-                            rollback_move(&renamed_files, &copied_files, &self.shared.app_quit);
-                        if moved > 0 {
-                            self.shared.bump_generation();
-                        }
-                        let kind = if e.kind() == ErrorKind::Interrupted {
-                            MoveErrorKind::Cancelled
-                        } else {
-                            MoveErrorKind::Io(e.to_string())
-                        };
-                        return Err(MoveError {
-                            kind,
-                            rollback_failed,
-                        });
+                    let rollback_failed =
+                        rollback_move(&renamed_files, &copied_files, &self.shared.app_quit);
+                    if !renamed_files.is_empty() || !copied_files.is_empty() {
+                        self.shared.bump_generation();
                     }
+                    let kind = if e.kind() == ErrorKind::Interrupted {
+                        MoveErrorKind::Cancelled
+                    } else {
+                        MoveErrorKind::Io(e.to_string())
+                    };
+                    return Err(MoveError {
+                        kind,
+                        rollback_failed,
+                    });
                 }
                 moved += 1;
                 progress.files_done.store(moved, Ordering::Relaxed);
@@ -1510,14 +1511,20 @@ struct MovableGroup {
     total_bytes: u64,
 }
 
-fn collect_movable_groups(root: &Path) -> Vec<MovableGroup> {
+fn collect_movable_groups(root: &Path) -> io::Result<Vec<MovableGroup>> {
+    // Verify the source root itself is readable so an unplugged drive never looks like an empty
+    // move that silently flips the root pointer.
+    let _ = fs::read_dir(root)?;
     let mut groups = Vec::new();
     for sim in SIM_FOLDERS {
         let sim_dir = root.join(sim);
-        let Ok(entries) = fs::read_dir(&sim_dir) else {
-            continue;
+        let entries = match fs::read_dir(&sim_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = entry_res?;
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -1525,9 +1532,7 @@ fn collect_movable_groups(root: &Path) -> Vec<MovableGroup> {
             if !(name.ends_with(LIVE_SUFFIX) || name.ends_with(".db")) {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
+            let meta = entry.metadata()?;
             if !meta.is_file() {
                 continue;
             }
@@ -1537,11 +1542,14 @@ fn collect_movable_groups(root: &Path) -> Vec<MovableGroup> {
                 let mut sidecar = path.as_os_str().to_owned();
                 sidecar.push(suffix);
                 let sidecar_path = PathBuf::from(sidecar);
-                if let Ok(sm) = fs::metadata(&sidecar_path)
-                    && sm.is_file()
-                {
-                    total_bytes = total_bytes.saturating_add(sm.len());
-                    files.push(sidecar_path);
+                match fs::metadata(&sidecar_path) {
+                    Ok(sm) if sm.is_file() => {
+                        total_bytes = total_bytes.saturating_add(sm.len());
+                        files.push(sidecar_path);
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
                 }
             }
             groups.push(MovableGroup {
@@ -1551,7 +1559,7 @@ fn collect_movable_groups(root: &Path) -> Vec<MovableGroup> {
             });
         }
     }
-    groups
+    Ok(groups)
 }
 
 fn is_cross_device_error(err: &io::Error) -> bool {
@@ -1567,11 +1575,6 @@ fn is_cross_device_error(err: &io::Error) -> bool {
     {
         false
     }
-}
-
-enum MovedGroup {
-    Renamed(Vec<(PathBuf, PathBuf)>),
-    Copied(Vec<(PathBuf, PathBuf)>),
 }
 
 fn retry_io_if_sharing<T>(quit: &AtomicBool, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -1628,12 +1631,13 @@ fn move_recording_group(
     progress: &MoveProgress,
     cancelled: &impl Fn() -> bool,
     quit: &AtomicBool,
-) -> io::Result<MovedGroup> {
-    let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
+    renamed_files: &mut Vec<(PathBuf, PathBuf)>,
+    copied_files: &mut Vec<(PathBuf, PathBuf)>,
+) -> io::Result<()> {
+    let start_len = renamed_files.len();
     let mut total_bytes = 0u64;
     for src in files {
         if cancelled() {
-            let _ = rollback_move(&renamed, &[], quit);
             return Err(io::Error::new(ErrorKind::Interrupted, "move cancelled"));
         }
         let name = src
@@ -1641,7 +1645,6 @@ fn move_recording_group(
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing filename"))?;
         let dst = dst_dir.join(name);
         if dst.exists() {
-            let _ = rollback_move(&renamed, &[], quit);
             return Err(io::Error::new(
                 ErrorKind::AlreadyExists,
                 format!("destination already exists: {}", dst.display()),
@@ -1650,17 +1653,16 @@ fn move_recording_group(
         let len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
         match retry_io_if_sharing(quit, || fs::rename(src, &dst)) {
             Ok(()) => {
-                renamed.push((src.clone(), dst));
+                renamed_files.push((src.clone(), dst));
                 total_bytes = total_bytes.saturating_add(len);
             }
-            Err(e) if is_cross_device_error(&e) => {
-                let _ = rollback_move(&renamed, &[], quit);
+            Err(e) if is_cross_device_error(&e) && renamed_files.len() == start_len => {
                 let copied =
-                    move_group_by_copy_cancellable(files, dst_dir, progress, cancelled)?;
-                return Ok(MovedGroup::Copied(copied));
+                    move_group_by_copy_cancellable(files, dst_dir, progress, cancelled, quit)?;
+                copied_files.extend(copied);
+                return Ok(());
             }
             Err(e) => {
-                let _ = rollback_move(&renamed, &[], quit);
                 return Err(e);
             }
         }
@@ -1668,7 +1670,7 @@ fn move_recording_group(
     progress
         .bytes_done
         .fetch_add(total_bytes, Ordering::Relaxed);
-    Ok(MovedGroup::Renamed(renamed))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1677,7 +1679,8 @@ fn move_group_by_copy(
     dst_dir: &Path,
     progress: &MoveProgress,
 ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-    move_group_by_copy_cancellable(files, dst_dir, progress, || false)
+    let quit = AtomicBool::new(false);
+    move_group_by_copy_cancellable(files, dst_dir, progress, || false, &quit)
 }
 
 /// Copies a recording group across devices via `.moving` staging files and atomically renames each
@@ -1688,6 +1691,7 @@ fn move_group_by_copy_cancellable(
     dst_dir: &Path,
     progress: &MoveProgress,
     cancelled: impl Fn() -> bool,
+    quit: &AtomicBool,
 ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(files.len());
     let mut buf = vec![0u8; MOVE_COPY_CHUNK_BYTES];
@@ -1746,7 +1750,7 @@ fn move_group_by_copy_cancellable(
     // Rename all staged files into place; rollback on any rename error.
     let mut finalized: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
     for (idx, (src, dst, tmp)) in staged.iter().enumerate() {
-        if let Err(e) = fs::rename(tmp, dst) {
+        if let Err(e) = retry_io_if_sharing(quit, || fs::rename(tmp, dst)) {
             for (_, f) in &finalized {
                 let _ = fs::remove_file(f);
             }
@@ -2934,6 +2938,24 @@ mod tests {
     }
 
     #[test]
+    fn change_root_move_fails_instead_of_flipping_when_old_root_vanishes() {
+        let base = tempfile::tempdir().unwrap();
+        let old_root = base.path().join("vanished_old");
+        let new_root = base.path().join("dest");
+
+        let mut opts = test_options();
+        opts.persist_override = Some(Arc::new(|_| Ok(())));
+        let mgr = RecordingsManager::start_with_options(old_root.clone(), opts);
+        let err = mgr
+            .change_root(new_root, false, true, Arc::new(MoveProgress::default()))
+            .recv()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err.kind, MoveErrorKind::Io(_)));
+        assert_eq!(mgr.root(), old_root, "missing source root must abort a move");
+    }
+
+    #[test]
     fn move_group_by_copy_cancels_cleanly_on_interrupt_without_temp_files() {
         let base = tempfile::tempdir().unwrap();
         let src_dir = base.path().join("cancel_src");
@@ -2945,12 +2967,14 @@ mod tests {
         fs::write(&src_main, vec![5u8; 2 * 1024 * 1024]).unwrap();
         let progress = Arc::new(MoveProgress::default());
         let cancel = AtomicBool::new(true);
+        let quit = AtomicBool::new(false);
 
         let err = move_group_by_copy_cancellable(
             &[src_main.clone()],
             &dst_dir,
             &progress,
             || cancel.load(Ordering::Relaxed),
+            &quit,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Interrupted);
