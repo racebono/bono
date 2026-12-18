@@ -606,7 +606,7 @@
     },
     "spotter.penalties_hover": {
         "en": "Says \"penalty\" when you receive a new penalty",
-        "es": "Dice \"sanción\" cuando recibes una nueva sanción"
+        "es": "Dice \"penalización\" cuando recibes una nueva sanción"
     },
     "spotter.lap_invalidated": {
         "en": "Invalidated laps",
