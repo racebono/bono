@@ -194,7 +194,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.bin");
         std::fs::write(&path, []).unwrap();
-        // As whisper.cpp opens models: inherited, and not shared for deletion
+        // As a native library may open models: inherited, and not shared for deletion
         let file = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)

@@ -1,8 +1,8 @@
 //! New versions of the app: finding one on this build's release channel, downloading it, and
 //! installing it over this installation.
 //!
-//! Stable builds follow stable releases and nightly builds follow nightlies. Settings, Whisper
-//! models and Piper voices live in the per-user preference directory, not in the installation,
+//! Stable builds follow stable releases and nightly builds follow nightlies. Settings, speech
+//! to text models and Piper voices live in the per-user preference directory, not in the installation,
 //! so replacing the installation's files carries them over untouched.
 //!
 //! Downloads are kept in the installation's `update/` folder, named after their release's tag:

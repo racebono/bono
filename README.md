@@ -178,7 +178,7 @@ The optional `all-languages` feature expands language detection for typed questi
 cargo xtask dist
 ```
 
-This builds release binaries and recreates `dist/` with the application, assets, phonemizer, espeak-ng data and license, and (on Windows) the LMU plugin. Windows packaging therefore requires the LMU installation and SDK headers.
+This builds release binaries and recreates `dist/` with the application, assets, phonemizer, espeak-ng data and license, third-party notices, and (on Windows) the LMU plugin. Windows packaging therefore requires the LMU installation and SDK headers.
 
 Windows packaging also includes app-local x64 Visual C++ runtime DLLs for the application and phonemizer. Visual C++ redistributables are located through `VCToolsRedistDir` or Visual Studio (`vswhere`). Missing required runtimes stop packaging. The Visual C++ installer is included in `dist/prerequisites`: run it before using the LMU plugin, which is loaded by the game process. Speech-to-text models and Piper voices are downloaded by the application.
 
@@ -225,5 +225,5 @@ Settings are saved as `config.json` in SDL's per-user preference directory for o
 The main project is licensed under the [MIT License](LICENSE). The separate `bono-phonemizer` helper links espeak-ng and is licensed under [GPL-3.0-or-later](phonemizer/COPYING). Downloaded voice models and other third-party dependencies carry their own licenses:
 
 - Parakeet TDT 0.6B v3 is by NVIDIA, under CC-BY-4.0; its ONNX conversion is by istupakov.
-- SenseVoiceSmall is by FunAudioLLM (Alibaba), under Apache-2.0; its ONNX export is by sherpa-onnx.
-- Japanese phonemization uses `jpreprocess` (BSD-3-Clause) with the bundled NAIST-JDIC dictionary (NAIST / EDRDG).
+- SenseVoiceSmall is by FunAudioLLM (Alibaba), under the [FunASR Model License 1.1](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE); its ONNX export is by sherpa-onnx.
+- Japanese phonemization uses `jpreprocess` (BSD-3-Clause) with the bundled NAIST-JDIC dictionary (NAIST, the UniDic Consortium and lindera-ipadic-neologd). Their notices are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which is included in releases.

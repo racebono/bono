@@ -26,7 +26,7 @@ pub const SIZE: u64 = 239_549_735;
 
 const FOLDER: &str = "sensevoice/sensevoice-small-int8";
 
-/// SenseVoiceSmall by FunAudioLLM (Apache-2.0), INT8 ONNX export by k2-fsa/sherpa-onnx.
+/// SenseVoiceSmall by FunAudioLLM (FunASR Model License 1.1), INT8 ONNX export by k2-fsa/sherpa-onnx.
 const URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/";
 
 struct File {

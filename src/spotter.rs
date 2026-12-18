@@ -5794,7 +5794,6 @@ mod tests {
             call(102_349).words(arrstr!("es")),
             "tiempo de vuelta 1 42,3"
         );
-        assert_eq!(call(102_349).words(arrstr!("ca")), "temps de volta 1 42,3");
         assert_eq!(call(102_349).words(arrstr!("it")), "tempo sul giro 1 42,3");
         // Without a translation, in English, read with the voice's own decimal separator
         assert_eq!(call(102_349).words(arrstr!("fr")), "lap time 1 42,3");
@@ -5952,7 +5951,6 @@ mod tests {
         );
         assert_eq!(call.words(arrstr!("fr")), "rain likely in about 4 minutes");
         assert_eq!(translate("car left", arrstr!("es")), "coche a la izquierda");
-        assert_eq!(translate("car left", arrstr!("ca")), "cotxe a l'esquerra");
     }
 
     #[tokio::test]

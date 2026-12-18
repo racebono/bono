@@ -415,7 +415,7 @@ impl AudioTopbar {
                 log::info!("Pilot ({lang}, without a voice): {text}")
             }
             Heard::Nothing => log::info!("Nothing understood on the radio"),
-            Heard::NoVoice(_) => log::info!("No voice to answer the radio with"),
+            Heard::NoVoice => log::info!("No voice to answer the radio with"),
             Heard::UnsupportedLanguage(lang) => {
                 log::info!("The speech to text model in use cannot hear {lang}")
             }

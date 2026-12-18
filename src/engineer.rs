@@ -102,10 +102,9 @@ pub enum Heard {
     Unvoiced { text: String, lang: ArrayStr<2> },
     /// Nothing understood: noise, silence, or a language too unclear
     Nothing,
-    /// There's no voice to answer with: none at all (`None`), or none for the only language the
-    /// speech to text model understands
-    NoVoice(Option<ArrayStr<2>>),
-    /// A fixed input language requires a multilingual model, but the loaded one is English-only.
+    /// There's no voice to answer with
+    NoVoice,
+    /// The speech to text model in use can't hear the language expected
     UnsupportedLanguage(ArrayStr<2>),
     /// The pilot stopped too soon to have said anything: likely pressed by accident
     TooShort,
@@ -119,7 +118,7 @@ pub enum Heard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotListening {
     NoMicrophone,
-    /// No speech to text model is picked, or it couldn't be loaded
+    /// No speech to text model is on disk, or it couldn't be loaded
     NoModel,
     /// The speech to text model is still loading
     Loading,
@@ -1985,16 +1984,8 @@ impl Engineer {
                 });
                 self.no_beep();
             }
-            Heard::NoVoice(lang) => {
-                self.notice(match lang {
-                    Some(lang) => {
-                        t!(
-                            "engineer.no_voice_for_model",
-                            language = language::ui_name(lang)
-                        )
-                    }
-                    None => t!("engineer.no_voices").to_owned(),
-                });
+            Heard::NoVoice => {
+                self.notice(t!("engineer.no_voices"));
                 self.no_beep();
             }
             Heard::UnsupportedLanguage(lang) => {
@@ -4056,52 +4047,6 @@ mod tests {
                 Some(arrstr!("fr"))
             );
         }
-    }
-
-    #[test]
-    fn nynorsk_input_uses_the_norwegian_voice_for_replies_and_the_spotter() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let rt = runtime.handle();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(
-            &path,
-            r#"{
-            "voices": {"en": "en.onnx", "no": "no.onnx"},
-            "heard_language": "nn"
-        }"#,
-        )
-        .unwrap();
-        let config = runtime.block_on(Config::new(&path)).unwrap();
-        let mut synth = Synthesizer::new(rt, &crate::config::RawConfig::default());
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        for radio in [false, true] {
-            let text = "Kor mykje drivstoff har eg att?".to_owned();
-            if radio {
-                engineer.hear(
-                    rt,
-                    None,
-                    &config,
-                    &mut synth,
-                    Heard::Question {
-                        text,
-                        lang: Some(arrstr!("nn")),
-                        released: Instant::now(),
-                    },
-                );
-            } else {
-                engineer.ask_text(rt, None, &config, &mut synth, text);
-            }
-            assert_eq!(engineer.language(&config), arrstr!("no"));
-            assert_eq!(
-                engineer.voice(&config, engineer.language(&config)),
-                Some(arrstr!("no"))
-            );
-            assert!(synth.inner.contains_key(&arrstr!("no")));
-            assert!(!synth.inner.contains_key(&arrstr!("en")));
-        }
-        engineer.stop();
     }
 
     fn sentences(lengths: &[usize]) -> SentenceQueue {

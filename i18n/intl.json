@@ -481,8 +481,8 @@
         "es": "{language} (sin voz)"
     },
     "spotter.language_hover": {
-        "en": "The language of its calls: the pilot's is the last one they asked the engineer in. Calls are said in Catalan, Spanish, Italian or English; other languages' voices say them in English",
-        "es": "El idioma de sus avisos: el del piloto es el último en el que preguntó al ingeniero. Los avisos se dicen en catalán, español, italiano o inglés; con las voces de otros idiomas, se dicen en inglés"
+        "en": "The language of its calls: the pilot's is the last one they asked the engineer in. Calls are said in Spanish, Italian or English; other languages' voices say them in English",
+        "es": "El idioma de sus avisos: el del piloto es el último en el que preguntó al ingeniero. Los avisos se dicen en español, italiano o inglés; con las voces de otros idiomas, se dicen en inglés"
     },
     "spotter.race_starts": {
         "en": "Race starts",
@@ -725,8 +725,8 @@
         "es": "Borrar ({size})"
     },
     "audio.delete_in_use": {
-        "en": "It's in use: use another model to delete this one",
-        "es": "Está en uso: usa otro modelo para borrar este"
+        "en": "It's in use, so it can't be deleted",
+        "es": "Está en uso, así que no se puede borrar"
     },
     "audio.delete_voice_in_use": {
         "en": "It's in use: Bono will no longer speak {language}",
@@ -737,16 +737,16 @@
         "es": "Usando {engine}"
     },
     "audio.stt_listening": {
-        "en": "{engine} listens for {languages} on the processor, so it doesn't slow the simulator down.",
-        "es": "{engine} escucha {languages} en el procesador, así que no ralentiza el simulador."
+        "en": "{engine} hears {languages} on the processor, so it doesn't slow the simulator down.",
+        "es": "{engine} entiende {languages} en el procesador, así que no ralentiza el simulador."
     },
     "audio.stt_needs_heard_language": {
         "en": "{languages} can't be auto-detected together. Pick one in {menu} › {setting}.",
         "es": "{languages} no se pueden detectar automáticamente a la vez. Elige uno en {menu} › {setting}."
     },
     "audio.stt_credit_sensevoice": {
-        "en": "SenseVoiceSmall by FunAudioLLM (Alibaba), Apache-2.0. ONNX export by sherpa-onnx.",
-        "es": "SenseVoiceSmall de FunAudioLLM (Alibaba), Apache-2.0. Conversión a ONNX de sherpa-onnx."
+        "en": "SenseVoiceSmall by FunAudioLLM (Alibaba), FunASR Model License 1.1. ONNX export by sherpa-onnx.",
+        "es": "SenseVoiceSmall de FunAudioLLM (Alibaba), FunASR Model License 1.1. Conversión a ONNX de sherpa-onnx."
     },
     "audio.stt_still": {
         "en": "Still using {engine}",
@@ -1285,8 +1285,8 @@
         "es": "No hay micrófono para escuchar la radio: elige uno en Audio › Micrófono"
     },
     "engineer.no_stt_model": {
-        "en": "No speech to text model to hear the radio with: pick one in Audio › Speech To Text",
-        "es": "No hay modelo de voz a texto para escuchar la radio: elige uno en Audio › Voz a texto"
+        "en": "No speech to text model to hear the radio with: check Audio › Speech To Text",
+        "es": "No hay modelo de voz a texto para escuchar la radio: revisa Audio › Voz a texto"
     },
     "engineer.stt_loading": {
         "en": "The speech to text model is still loading: try again in a moment",
@@ -1299,10 +1299,6 @@
     "engineer.no_voice_for": {
         "en": "Heard in {language}: \"{text}\". There's no voice to answer in {language}: get one in Audio › Text To Speech",
         "es": "Se oyó en {language}: «{text}». No hay voz para responder en {language}: descarga una en Audio › Texto a voz"
-    },
-    "engineer.no_voice_for_model": {
-        "en": "The speech to text model only understands {language}, and there's no voice for it: get one in Audio › Text To Speech, or pick another model in Audio › Speech To Text",
-        "es": "El modelo de voz a texto solo entiende {language}, y no hay voz para ese idioma: descarga una en Audio › Texto a voz, o elige otro modelo en Audio › Voz a texto"
     },
     "engineer.no_voices": {
         "en": "The engineer has no voice to answer with: get one in Audio › Text To Speech",

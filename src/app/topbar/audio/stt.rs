@@ -16,7 +16,7 @@ use crate::{
     task::{JoinHandle, MaybeDone, spawn, spawn_blocking},
 };
 use bono_i18n::t;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use egui::Widget;
 use sdl3::{
     audio::{AudioFormat, AudioRecordingCallback, AudioSpec, AudioStream},
@@ -30,7 +30,7 @@ use std::{
     mem::MaybeUninit,
     num::{NonZero, NonZeroUsize},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -145,24 +145,22 @@ impl Stt {
                 if ui.button(t!("onboarding.retry")).clicked() {
                     self.load_engine(engine);
                 }
+                if engine != wanted_engine {
+                    self.download_control(ui, wanted_engine);
+                }
             }
         }
 
         ui.weak(engine_credit(wanted_engine));
 
         // Let users delete any downloaded engine that isn't currently active (or that failed).
-        let files = self.files.clone();
-        let parakeet_on_disk = self.parakeet.shown_on_disk(rt, &files) == Some(true);
-        let sensevoice_on_disk = self.sensevoice.shown_on_disk(rt, &files) == Some(true);
-        if parakeet_on_disk || sensevoice_on_disk {
+        let deletable = [Engine::Parakeet, Engine::SenseVoice]
+            .into_iter()
+            .filter(|&engine| self.deletable(rt, engine))
+            .collect::<Vec<_>>();
+        if !deletable.is_empty() {
             ui.separator();
-            for (engine, on_disk) in [
-                (Engine::Parakeet, parakeet_on_disk),
-                (Engine::SenseVoice, sensevoice_on_disk),
-            ] {
-                if !on_disk {
-                    continue;
-                }
+            for engine in deletable {
                 let in_use = active_engine == Some(engine) && !failed;
                 ui.horizontal(|ui| {
                     ui.label(engine_name(engine));
@@ -185,6 +183,25 @@ impl Stt {
         }
     }
 
+    /// Whether the menu offers to delete `engine`'s model: also what an unfinished download left.
+    fn deletable(&mut self, rt: &Handle, engine: Engine) -> bool {
+        let files = &self.files;
+        let found = |path: &Utf8PathBuf| files.checked(path) == Some(true);
+        let (shown, progress, any) = match engine {
+            Engine::Parakeet => (
+                self.parakeet.shown_on_disk(rt, files),
+                self.parakeet.progress(),
+                self.parakeet.paths().iter().any(found),
+            ),
+            Engine::SenseVoice => (
+                self.sensevoice.shown_on_disk(rt, files),
+                self.sensevoice.progress(),
+                self.sensevoice.paths().iter().any(found),
+            ),
+        };
+        shown.is_some() && progress.is_none() && any
+    }
+
     fn download_control(&mut self, ui: &mut egui::Ui, engine: Engine) {
         let progress = match engine {
             Engine::Parakeet => self.parakeet.progress(),
@@ -194,6 +211,9 @@ impl Stt {
             egui::ProgressBar::new(progress as f32)
                 .show_percentage()
                 .ui(ui);
+        } else if self.on_disk(engine) != Some(false) {
+            // Not checked yet, or about to be loaded: it may be there
+            ui.spinner();
         } else {
             let label = t!(
                 "audio.stt_download",
@@ -752,6 +772,8 @@ struct LoadedModel {
     engine: LoadedEngine,
     /// The last recording finished: earlier ones still waiting aren't heard.
     latest: AtomicU64,
+    /// Held while a recording is transcribed: the others wait for their turn.
+    turn: Mutex<()>,
 }
 
 impl LoadedModel {
@@ -759,6 +781,7 @@ impl LoadedModel {
         Self {
             engine,
             latest: AtomicU64::new(0),
+            turn: Mutex::new(()),
         }
     }
 }
@@ -857,6 +880,8 @@ impl LoadedModel {
             log::debug!("Only silence on the radio");
             return Ok(Heard::Nothing);
         }
+        // A newer recording may finish while this one waits, so that's checked afterwards
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         if self.latest.load(Ordering::Relaxed) != ticket {
             return Ok(Heard::Nothing);
         }
@@ -964,7 +989,7 @@ fn transcription_problem(
     voices: &[ArrayStr<2>],
 ) -> Option<Heard> {
     if voices.is_empty() {
-        return Some(Heard::NoVoice(None));
+        return Some(Heard::NoVoice);
     }
     let unknown = match only_language(heard_language, voices) {
         Some(lang) => Some(lang),
@@ -1213,6 +1238,64 @@ mod tests {
     }
 
     #[test]
+    fn losing_focus_finishes_a_key_recording() {
+        let key = ConfigButton::Key(Scancode::Space);
+        let focus_lost = Event::Window {
+            timestamp: 0,
+            window_id: 1,
+            win_event: WindowEvent::FocusLost,
+        };
+        let joystick = ConfigButton::Joystick {
+            guid: sdl3::sys::guid::SDL_GUID { data: [0; 16] },
+            button: 0,
+        };
+        for toggle in [false, true] {
+            assert_eq!(
+                talk(Some(&key), &focus_lost, Some(None), toggle),
+                Talk::Finish
+            );
+            assert_eq!(talk(Some(&key), &focus_lost, None, toggle), Talk::Ignore);
+            // Joysticks are heard in the background
+            assert_eq!(
+                talk(Some(&joystick), &focus_lost, Some(Some(7.into())), toggle),
+                Talk::Ignore
+            );
+        }
+    }
+
+    /// Sends the thread it's dropped on.
+    struct DropThread(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+    impl Drop for DropThread {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn dropping_frees_on_a_worker() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let (send, recv) = std::sync::mpsc::channel();
+        drop(DropInBackground::new(DropThread(send)));
+        let dropped_on = recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(dropped_on, std::thread::current().id());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_setup_does_not_keep_pending_work_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let pref = Arc::<Utf8Path>::from(Utf8Path::from_path(dir.path()).unwrap());
+        let mut stt = Stt::new(&pref, reqwest::Client::new(), None, ModelFiles::new());
+        // Waiting for the first disk check
+        stt.setup(Some(Engine::Parakeet));
+        assert!(stt.has_pending_work());
+        // Started, with no active download: it failed
+        stt.setup_started = true;
+        assert!(!stt.has_pending_work());
+    }
+
+    #[test]
     fn forgotten_only_applies_to_toggled_recordings() {
         assert!(!forgotten(false, TALK_LIMIT + Duration::from_secs(10)));
         assert!(!forgotten(true, TALK_LIMIT - Duration::from_secs(1)));
@@ -1243,7 +1326,7 @@ mod tests {
     fn transcription_problem_checks_voices_and_engine_support() {
         assert!(matches!(
             transcription_problem(Engine::Parakeet, None, &[]),
-            Some(Heard::NoVoice(None))
+            Some(Heard::NoVoice)
         ));
         assert!(matches!(
             transcription_problem(Engine::Parakeet, Some(JA), &[EN, JA]),
@@ -1316,7 +1399,7 @@ mod tests {
     async fn target_switches_between_parakeet_and_sensevoice_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         let pref = Arc::<Utf8Path>::from(Utf8Path::from_path(dir.path()).unwrap());
-        let stt = Stt::new(&pref, reqwest::Client::new(), None, ModelFiles::new());
+        let mut stt = Stt::new(&pref, reqwest::Client::new(), None, ModelFiles::new());
         let config = Config::new(dir.path().join("config.json")).await.unwrap();
         config.update(|raw| raw.heard_language.set(Some(JA)));
 
@@ -1334,9 +1417,19 @@ mod tests {
         wait_for(&|| stt.target(&config.get(), &[]) == Some(None));
         assert!(stt.missing(&config.get(), &[]));
 
-        // Create Parakeet files -> fallback target becomes Parakeet while SenseVoice is still missing
+        assert!(!stt.deletable(&Handle::current(), Engine::Parakeet));
+
+        // One of Parakeet's files (an unfinished download) isn't enough, but can be deleted
         std::fs::create_dir_all(stt.parakeet.folder()).unwrap();
-        for path in stt.parakeet.paths() {
+        let [encoder, rest @ ..] = stt.parakeet.paths();
+        std::fs::write(&encoder, []).unwrap();
+        stt.files.refresh();
+        wait_for(&|| stt.files.checked(&encoder) == Some(true));
+        assert_eq!(stt.target(&config.get(), &[]), Some(None));
+        assert!(stt.deletable(&Handle::current(), Engine::Parakeet));
+
+        // Create the rest -> fallback target becomes Parakeet while SenseVoice is still missing
+        for path in rest {
             std::fs::write(&path, []).unwrap();
         }
         stt.files.refresh();

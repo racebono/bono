@@ -1381,6 +1381,19 @@ mod tests {
         assert_eq!(*raw.heard_language(), None);
         assert_eq!(*raw.spoken_language(), None);
         assert_eq!(*raw.spotter.language(), None);
+        drop(raw);
+
+        // Saved without being changed by hand
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::fs::read_to_string(&path).is_ok_and(|saved| saved.contains("ca-ES")) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = load_config(&path).await.unwrap();
+        assert_eq!(saved.locale(), "en-US");
+        assert_eq!(saved.voices(), config.get().voices());
     }
 
     #[tokio::test]

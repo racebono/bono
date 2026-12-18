@@ -292,6 +292,15 @@ mod tests {
         // Every codepoint emitted by Piper's OpenJTalk->IPA+prosody mapping must exist in
         // ja_JP-hi_fi_captain-medium.onnx.json's single-codepoint `phoneme_id_map`.
         let allowed = "aiɯeokɡszdtnhɸbpmjɾwvɴʔʲʷɕʑ↑↓#,.?";
+        let phones = [
+            "a", "i", "u", "e", "o", "k", "ky", "kw", "g", "gy", "gw", "s", "sh", "z", "j", "t",
+            "ts", "ty", "ch", "d", "dy", "n", "ny", "h", "hy", "f", "b", "by", "p", "py", "m",
+            "my", "y", "r", "ry", "w", "v", "N", "cl",
+        ];
+        for phone in phones {
+            let ipa = openjtalk_to_ipa(phone).unwrap();
+            assert!(ipa.chars().all(|c| allowed.contains(c)), "{phone}: {ipa}");
+        }
         for sentence in phonemize("左フロントの温度は95.5度。次でピットインする？").unwrap() {
             for c in sentence.chars() {
                 assert!(

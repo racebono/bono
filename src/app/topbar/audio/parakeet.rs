@@ -8,7 +8,7 @@ use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use std::{
     num::NonZeroUsize,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 use tokio::runtime::Handle;
 
@@ -56,7 +56,6 @@ const FILES: [File; 3] = [
 /// The model's files, and their downloads.
 pub struct Files {
     folder: Utf8PathBuf,
-    model: Arc<Utf8Path>,
     files: [File; 3],
     /// `None` for those that were on disk when the downloads started
     downloads: Option<[Option<Download>; 3]>,
@@ -69,19 +68,12 @@ impl Files {
     }
 
     fn with(pref_path: &Utf8Path, files: [File; 3]) -> Self {
-        let folder = pref_path.join(FOLDER);
         Self {
-            model: folder.join(files[0].local).into(),
-            folder,
+            folder: pref_path.join(FOLDER),
             files,
             downloads: None,
             deletion: Deletion::default(),
         }
-    }
-
-    /// The encoder, which is the model's path in the settings when it's picked.
-    pub fn model(&self) -> &Arc<Utf8Path> {
-        &self.model
     }
 
     pub fn folder(&self) -> &Utf8Path {
@@ -363,7 +355,6 @@ pub(super) mod tests {
         std::fs::create_dir_all(files.folder()).unwrap();
         until(|| files.on_disk(&on_disk) == Some(false)).await;
         let [a, b, c] = files.paths();
-        assert_eq!(a, **files.model());
         std::fs::write(a, "").unwrap();
         std::fs::write(b, "").unwrap();
         // Long enough for a check to have seen them
