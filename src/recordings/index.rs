@@ -65,12 +65,15 @@ pub struct RecordingEntry {
 pub struct ScanResult {
     pub entries: Vec<RecordingEntry>,
     pub total_bytes: u64,
+    pub root_exists: bool,
 }
 
 #[derive(Clone, Debug)]
 struct CachedMeta {
     main_len: u64,
     modified: Option<SystemTime>,
+    wal_len: u64,
+    wal_modified: Option<SystemTime>,
     last_read: Instant,
     track: Option<String>,
     car: Option<String>,
@@ -86,6 +89,10 @@ pub struct ScanCache {
 }
 
 impl ScanCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     #[cfg(test)]
     pub fn reads(&self) -> usize {
         self.reads
@@ -99,6 +106,7 @@ pub fn scan_recordings(
     active_db: Option<&Path>,
     cache: &mut ScanCache,
 ) -> ScanResult {
+    let root_exists = root.is_dir();
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut total_bytes = 0u64;
@@ -133,6 +141,7 @@ pub fn scan_recordings(
 
             let main_len = meta.len();
             let modified = meta.modified().ok();
+            let (wal_len, wal_modified) = wal_metadata(&path);
             let size_bytes = recording_disk_bytes(&path, main_len);
             total_bytes = total_bytes.saturating_add(size_bytes);
 
@@ -148,29 +157,67 @@ pub fn scan_recordings(
             });
             let date_display = format_local_timestamp(timestamp_unix);
 
-            let cached = match cache.entries.get(&path) {
-                Some(entry)
-                    if (entry.main_len == main_len && entry.modified == modified)
-                        || (is_active
-                            && now.saturating_duration_since(entry.last_read)
-                                < ACTIVE_REREAD_INTERVAL) =>
-                {
-                    entry.clone()
+            let prior = cache.entries.get(&path).cloned();
+            let cache_hit = prior.as_ref().is_some_and(|entry| {
+                let unchanged = entry.main_len == main_len
+                    && entry.modified == modified
+                    && entry.wal_len == wal_len
+                    && entry.wal_modified == wal_modified;
+                if unchanged {
+                    return true;
                 }
-                _ => {
-                    cache.reads += 1;
-                    let summary = read_sqlite_summary(&path);
-                    let fresh = CachedMeta {
-                        main_len,
-                        modified,
-                        last_read: now,
-                        track: summary.track,
-                        car: summary.car,
-                        sessions: summary.sessions,
-                        unreadable: summary.unreadable,
-                    };
-                    cache.entries.insert(path.clone(), fresh.clone());
-                    fresh
+                // For an actively written recording whose track is already known, throttle SQLite
+                // re-reads to avoid opening the DB on every scan while still picking up initial
+                // scoring immediately once `-wal` grows.
+                is_active
+                    && entry.track.is_some()
+                    && now.saturating_duration_since(entry.last_read) < ACTIVE_REREAD_INTERVAL
+            });
+
+            let (track, car, sessions, unreadable) = if cache_hit {
+                let entry = prior.unwrap();
+                (entry.track, entry.car, entry.sessions, entry.unreadable)
+            } else {
+                cache.reads += 1;
+                match read_sqlite_summary(&path, is_live, wal_len > 0) {
+                    SummaryRead::Ok(summary) => {
+                        let fresh = CachedMeta {
+                            main_len,
+                            modified,
+                            wal_len,
+                            wal_modified,
+                            last_read: now,
+                            track: summary.track.clone(),
+                            car: summary.car.clone(),
+                            sessions: summary.sessions.clone(),
+                            unreadable: false,
+                        };
+                        cache.entries.insert(path.clone(), fresh);
+                        (summary.track, summary.car, summary.sessions, false)
+                    }
+                    SummaryRead::Busy => {
+                        // Do not mark unreadable or permanently cache transient lock contention;
+                        // preserve any previously read valid metadata until the next scan retries.
+                        match prior.filter(|p| !p.unreadable) {
+                            Some(entry) => (entry.track, entry.car, entry.sessions, false),
+                            None => (None, None, Vec::new(), false),
+                        }
+                    }
+                    SummaryRead::Corrupt => {
+                        let fresh = CachedMeta {
+                            main_len,
+                            modified,
+                            wal_len,
+                            wal_modified,
+                            last_read: now,
+                            track: None,
+                            car: None,
+                            sessions: Vec::new(),
+                            unreadable: true,
+                        };
+                        cache.entries.insert(path.clone(), fresh);
+                        (None, None, Vec::new(), true)
+                    }
                 }
             };
 
@@ -181,13 +228,13 @@ pub fn scan_recordings(
                 sim,
                 timestamp_unix,
                 date_display,
-                track: cached.track,
-                car: cached.car,
-                sessions: cached.sessions,
+                track,
+                car,
+                sessions,
                 size_bytes,
                 is_live,
                 is_active,
-                unreadable: cached.unreadable,
+                unreadable,
             });
         }
     }
@@ -202,6 +249,7 @@ pub fn scan_recordings(
     ScanResult {
         entries,
         total_bytes,
+        root_exists,
     }
 }
 
@@ -238,6 +286,15 @@ pub fn count_recordings(root: &Path) -> (usize, u64) {
     (count, bytes)
 }
 
+fn wal_metadata(main_path: &Path) -> (u64, Option<SystemTime>) {
+    let mut wal = main_path.as_os_str().to_owned();
+    wal.push("-wal");
+    match fs::metadata(Path::new(&wal)) {
+        Ok(meta) if meta.is_file() => (meta.len(), meta.modified().ok()),
+        _ => (0, None),
+    }
+}
+
 fn recording_disk_bytes(main_path: &Path, main_len: u64) -> u64 {
     let mut total = main_len;
     for suffix in ["-wal", "-shm", "-bvlock"] {
@@ -256,17 +313,35 @@ struct SqliteSummary {
     track: Option<String>,
     car: Option<String>,
     sessions: Vec<String>,
-    unreadable: bool,
 }
 
-fn read_sqlite_summary(path: &Path) -> SqliteSummary {
-    let Ok(conn) = open_read_only(path) else {
-        return SqliteSummary {
-            track: None,
-            car: None,
-            sessions: Vec::new(),
-            unreadable: true,
-        };
+enum SummaryRead {
+    Ok(SqliteSummary),
+    Busy,
+    Corrupt,
+}
+
+fn classify_sqlite_err(err: &rusqlite::Error, is_live: bool, has_wal: bool) -> SummaryRead {
+    if let rusqlite::Error::SqliteFailure(code, _) = err {
+        if matches!(
+            code.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ) {
+            return SummaryRead::Busy;
+        }
+        // Crash-left `.live.db` with `-wal` and missing `-shm` returns SQLITE_READONLY_RECOVERY on
+        // RO opens until `RecordingsManager` recovers it RW during finalization.
+        if is_live && has_wal && code.code == rusqlite::ErrorCode::ReadOnly {
+            return SummaryRead::Busy;
+        }
+    }
+    SummaryRead::Corrupt
+}
+
+fn read_sqlite_summary(path: &Path, is_live: bool, has_wal: bool) -> SummaryRead {
+    let conn = match open_read_only(path) {
+        Ok(conn) => conn,
+        Err(e) => return classify_sqlite_err(&e, is_live, has_wal),
     };
     let _ = conn.busy_timeout(Duration::from_millis(200));
 
@@ -278,14 +353,7 @@ fn read_sqlite_summary(path: &Path) -> SqliteSummary {
     let track = match track_res {
         Ok(val) => Some(val),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(_) => {
-            return SqliteSummary {
-                track: None,
-                car: None,
-                sessions: Vec::new(),
-                unreadable: true,
-            };
-        }
+        Err(e) => return classify_sqlite_err(&e, is_live, has_wal),
     };
 
     let car_res = conn.query_row(
@@ -296,67 +364,38 @@ fn read_sqlite_summary(path: &Path) -> SqliteSummary {
     let car = match car_res {
         Ok(val) => Some(val),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(_) => {
-            return SqliteSummary {
-                track: None,
-                car: None,
-                sessions: Vec::new(),
-                unreadable: true,
-            };
-        }
+        Err(e) => return classify_sqlite_err(&e, is_live, has_wal),
     };
 
     let mut sessions = Vec::new();
     let mut seen = HashSet::new();
-    match conn.prepare(
+    let mut stmt = match conn.prepare(
         "SELECT session_type FROM session WHERE session_type IS NOT NULL AND session_type != '' ORDER BY id ASC",
     ) {
-        Ok(mut stmt) => match stmt.query_map([], |row| row.get::<_, String>(0)) {
-            Ok(rows) => {
-                for row in rows {
-                    match row {
-                        Ok(kind) => {
-                            let key = kind.to_ascii_lowercase();
-                            if seen.insert(key) {
-                                sessions.push(kind);
-                            }
-                        }
-                        Err(_) => {
-                            return SqliteSummary {
-                                track: None,
-                                car: None,
-                                sessions: Vec::new(),
-                                unreadable: true,
-                            };
-                        }
-                    }
+        Ok(stmt) => stmt,
+        Err(e) => return classify_sqlite_err(&e, is_live, has_wal),
+    };
+    let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+        Ok(rows) => rows,
+        Err(e) => return classify_sqlite_err(&e, is_live, has_wal),
+    };
+    for row in rows {
+        match row {
+            Ok(kind) => {
+                let key = kind.to_ascii_lowercase();
+                if seen.insert(key) {
+                    sessions.push(kind);
                 }
             }
-            Err(_) => {
-                return SqliteSummary {
-                    track: None,
-                    car: None,
-                    sessions: Vec::new(),
-                    unreadable: true,
-                };
-            }
-        },
-        Err(_) => {
-            return SqliteSummary {
-                track: None,
-                car: None,
-                sessions: Vec::new(),
-                unreadable: true,
-            };
+            Err(e) => return classify_sqlite_err(&e, is_live, has_wal),
         }
     }
 
-    SqliteSummary {
+    SummaryRead::Ok(SqliteSummary {
         track,
         car,
         sessions,
-        unreadable: false,
-    }
+    })
 }
 
 /// Formats Unix seconds as local wall-clock `YYYY-MM-DD HH:MM` via SDL3's thread-safe
@@ -514,5 +553,76 @@ mod tests {
         let (count, bytes) = count_recordings(root.path());
         assert_eq!(count, 2);
         assert_eq!(bytes, 3500);
+    }
+
+    #[test]
+    fn scan_recordings_invalidates_cache_when_wal_grows() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu = root.path().join("lmu");
+        fs::create_dir_all(&lmu).unwrap();
+        let live = lmu.join("20261218-120000Z-77770001.live.db");
+
+        // Create live DB with tables but zero scoring rows and autocheckpoint disabled so later
+        // writes land only in `-wal` without touching the main `.live.db` file.
+        let conn = open_read_write(&live).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        sql::create_tables(&conn).unwrap();
+        sql::begin_epoch(&conn, 1, EpochReason::Start).unwrap();
+
+        let mut cache = ScanCache::default();
+        let before = scan_recordings(root.path(), Some(&live), &mut cache);
+        assert_eq!(before.entries.len(), 1);
+        assert_eq!(before.entries[0].track, None);
+        assert!(!before.entries[0].unreadable);
+
+        // Append scoring rows into `-wal`.
+        let mut writer = ScoringWriter::new(&conn).unwrap();
+        let mut s = bono_session_info::default();
+        s.track = Some("Monza".to_owned()).into();
+        s.session_type = Some("qualifying".to_owned()).into();
+        s.session_time = Some(12.0).into();
+        let mut st = bono_standing::default();
+        st.vehicle_id = Some(1).into();
+        st.is_player = Some(true).into();
+        st.vehicle = Some("Ferrari 499P".to_owned()).into();
+        writer.write(1, s, vec![st]).unwrap();
+        drop(writer);
+
+        // Even while `is_active` and main file unchanged, `-wal` growth with missing track must
+        // re-read and populate metadata.
+        let after = scan_recordings(root.path(), Some(&live), &mut cache);
+        assert_eq!(after.entries[0].track.as_deref(), Some("Monza"));
+        assert_eq!(after.entries[0].car.as_deref(), Some("Ferrari 499P"));
+        assert_eq!(after.entries[0].sessions, vec!["qualifying"]);
+        drop(conn);
+    }
+
+    #[test]
+    fn scan_recordings_does_not_cache_busy_lock_as_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu = root.path().join("lmu");
+        let rec = lmu.join("20261218-120100Z-88880001.db");
+        create_session_db(&rec, "Le Mans", "Toyota GR010", &["race"]);
+
+        // Hold an EXCLUSIVE lock so read-only queries hit SQLITE_BUSY after busy_timeout.
+        let locker = open_read_write(&rec).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let mut cache = ScanCache::default();
+        let during_lock = scan_recordings(root.path(), None, &mut cache);
+        assert_eq!(during_lock.entries.len(), 1);
+        assert!(
+            !during_lock.entries[0].unreadable,
+            "transient SQLITE_BUSY must not mark recording unreadable"
+        );
+
+        drop(locker);
+
+        // Next scan must retry (not stuck on cached error) and read metadata cleanly.
+        let after_unlock = scan_recordings(root.path(), None, &mut cache);
+        assert!(!after_unlock.entries[0].unreadable);
+        assert_eq!(after_unlock.entries[0].track.as_deref(), Some("Le Mans"));
+        assert_eq!(after_unlock.entries[0].car.as_deref(), Some("Toyota GR010"));
     }
 }

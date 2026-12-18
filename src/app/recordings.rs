@@ -28,9 +28,10 @@ pub struct RecordingsWindow {
     scan_gen: u64,
     last_manager_gen: Option<u64>,
     last_sim_running: Option<bool>,
+    last_active_db: Option<PathBuf>,
     deleting: HashMap<PathBuf, oneshot::Receiver<Result<(), String>>>,
     confirm_delete: Option<DeleteConfirm>,
-    folder_picker_request: Option<PathBuf>,
+    folder_picker_request: Option<Option<String>>,
     folder_picker_rx: Option<oneshot::Receiver<Result<Option<PathBuf>, String>>>,
     folder_modal: Option<FolderModal>,
     error_message: Option<String>,
@@ -46,6 +47,7 @@ impl Default for RecordingsWindow {
             scan_gen: 0,
             last_manager_gen: None,
             last_sim_running: None,
+            last_active_db: None,
             deleting: HashMap::new(),
             confirm_delete: None,
             folder_picker_request: None,
@@ -130,8 +132,9 @@ impl RecordingsWindow {
         )
     }
 
-    /// Takes a pending native folder picker request to invoke on the main thread with the SDL window.
-    pub fn take_folder_picker_request(&mut self) -> Option<PathBuf> {
+    /// Takes a pending native folder picker request (`Some(default_location)` where the inner
+    /// `Option<String>` is passed to SDL3's `SDL_ShowOpenFolderDialog`).
+    pub fn take_folder_picker_request(&mut self) -> Option<Option<String>> {
         self.folder_picker_request.take()
     }
 
@@ -298,17 +301,19 @@ impl RecordingsWindow {
             self.folder_modal = Some(modal);
         }
 
-        // 5. Auto-rescan while open when manager generation or sim running state changes.
+        // 5. Auto-rescan while open when manager generation, sim state, or active_db changes.
         if self.open
             && let Some(mgr) = recordings
         {
             let manager_gen = mgr.generation();
             let needs_scan = trigger_rescan
                 || self.last_manager_gen != Some(manager_gen)
-                || self.last_sim_running != Some(sim_running);
+                || self.last_sim_running != Some(sim_running)
+                || self.last_active_db.as_deref() != active_db;
             if needs_scan && self.scan_task.is_none() {
                 self.last_manager_gen = Some(manager_gen);
                 self.last_sim_running = Some(sim_running);
+                self.last_active_db = active_db.map(Path::to_path_buf);
                 self.start_scan(rt, mgr.root(), active_db.map(Path::to_path_buf));
             }
         }
@@ -442,7 +447,8 @@ impl RecordingsWindow {
                     change_btn = change_btn.on_disabled_hover_text(disabled_folder_tip);
                 }
                 if change_btn.clicked() {
-                    self.folder_picker_request = Some(root.clone());
+                    let root_exists = self.scan_result.as_ref().is_some_and(|s| s.root_exists);
+                    self.folder_picker_request = Some(dialog_default_location(&root, root_exists));
                 }
 
                 let mut reset_btn = ui.add_enabled(
@@ -518,18 +524,13 @@ impl RecordingsWindow {
                     );
                 }
                 Some(scan) => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("recordings_table_scroll")
-                        .max_height(table_height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_table(
-                                ui,
-                                &scan.entries,
-                                finalization.as_ref(),
-                                &mut delete_candidate,
-                            );
-                        });
+                    self.draw_table(
+                        ui,
+                        table_height,
+                        &scan.entries,
+                        finalization.as_ref(),
+                        &mut delete_candidate,
+                    );
                 }
             }
 
@@ -570,6 +571,10 @@ impl RecordingsWindow {
         }
         if refresh_requested && self.scan_task.is_none() {
             self.error_message = None;
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             self.start_scan(rt, mgr.root(), active_db.map(Path::to_path_buf));
         }
         if let Some(candidate) = delete_candidate {
@@ -593,6 +598,7 @@ impl RecordingsWindow {
     fn draw_table(
         &self,
         ui: &mut egui::Ui,
+        table_height: f32,
         entries: &[RecordingEntry],
         finalization: Option<&FinalizationSnapshot>,
         delete_candidate: &mut Option<DeleteConfirm>,
@@ -601,6 +607,9 @@ impl RecordingsWindow {
             .id_salt("recordings_table")
             .striped(true)
             .resizable(false)
+            .min_scrolled_height(table_height.min(200.0))
+            .max_scroll_height(table_height)
+            .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(120.0)) // Date
             .column(Column::exact(72.0)) // Simulator
@@ -934,17 +943,34 @@ pub fn format_sessions(sessions: &[String]) -> String {
         .join(", ")
 }
 
+/// Prepares a safe `default_location` string for SDL3's `SDL_ShowOpenFolderDialog`.
+///
+/// On Windows, SDL3's modern folder dialog splits `default_location` at the last path separator
+/// and falls back to the legacy `SHBrowseForFolderW` tree dialog if the folder does not exist or
+/// if a drive root (`D:\`) gets truncated to `D:`. Returning `None` in those cases opens the
+/// modern dialog cleanly at the OS default; appending a trailing separator opens directly inside
+/// an existing non-root directory.
+pub fn dialog_default_location(root: &Path, root_exists: bool) -> Option<String> {
+    if !root_exists || root.parent().is_none() {
+        return None;
+    }
+    let text = root.to_str()?;
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{trimmed}{}", std::path::MAIN_SEPARATOR))
+}
+
 /// Opens a native, non-blocking OS folder picker parented to `window` via SDL3's documented
 /// `SDL_ShowOpenFolderDialog` C API. Must be called from the main thread.
 pub fn show_open_folder_dialog(
     window: &sdl3::video::Window,
-    default_location: &Path,
+    default_location: Option<&str>,
 ) -> oneshot::Receiver<Result<Option<PathBuf>, String>> {
     let (tx, rx) = oneshot::channel();
     let userdata = Box::into_raw(Box::new(tx)) as *mut c_void;
-    let default_c = default_location
-        .to_str()
-        .and_then(|s| CString::new(s).ok());
+    let default_c = default_location.and_then(|s| CString::new(s).ok());
     let default_ptr = default_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
 
     // SAFETY: called on the main thread per SDL3 docs; `userdata` is reclaimed exactly once inside
@@ -1015,6 +1041,7 @@ fn open_in_file_manager(path: &Path) {
 mod tests {
     use super::*;
     use crate::recordings::{RootChangeInvalid, validate_root_change};
+    use std::fs;
 
     #[test]
     fn format_size_bytes_scales_kb_mb_gb() {
@@ -1057,5 +1084,60 @@ mod tests {
             Err(RootChangeInvalid::NestedFolder)
         );
         assert!(validate_root_change(&old_root, &base.path().join("other"), true).is_ok());
+    }
+
+    #[test]
+    fn dialog_default_location_skips_missing_or_drive_root_and_adds_separator() {
+        let existing = Path::new(if cfg!(windows) {
+            r"C:\Users\Alex\AppData\Local\bono\recordings"
+        } else {
+            "/tmp/bono/recordings"
+        });
+        assert_eq!(dialog_default_location(existing, false), None);
+
+        let drive_root = Path::new(if cfg!(windows) { r"D:\" } else { "/" });
+        assert_eq!(dialog_default_location(drive_root, true), None);
+
+        let formatted = dialog_default_location(existing, true).expect("existing non-root path");
+        assert!(formatted.ends_with(std::path::MAIN_SEPARATOR));
+    }
+
+    #[test]
+    fn recordings_window_rescans_when_active_db_rotates_while_open() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let lmu = root.path().join("lmu");
+        fs::create_dir_all(&lmu).unwrap();
+        let live1 = lmu.join("20261218-130000Z-99990001.live.db");
+        let live2 = lmu.join("20261218-130500Z-99990002.live.db");
+        fs::write(&live1, b"").unwrap();
+        fs::write(&live2, b"").unwrap();
+
+        let mgr = RecordingsManager::start(root.path().to_path_buf());
+        let mut win = RecordingsWindow::default();
+        win.open();
+
+        // First poll starts scan for active_db = Some(live1).
+        let _ = win.poll(rt.handle(), Some(&mgr), Some(&live1), true);
+        while win.scan_task.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = win.poll(rt.handle(), Some(&mgr), Some(&live1), true);
+        }
+        let gen1 = win.scan_gen;
+
+        // Rotating active_db -> live2 while sim stays running must trigger a rescan.
+        let _ = win.poll(rt.handle(), Some(&mgr), Some(&live2), true);
+        assert!(
+            win.scan_task.is_some(),
+            "rotating active_db while window is open must trigger a fresh scan"
+        );
+        while win.scan_task.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = win.poll(rt.handle(), Some(&mgr), Some(&live2), true);
+        }
+        assert!(win.scan_gen > gen1);
     }
 }

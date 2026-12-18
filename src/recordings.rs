@@ -617,18 +617,29 @@ impl WorkerState {
         {
             return Err("Cannot delete an active recording".into());
         }
-        if !path.exists() {
+        let target = if path.exists() {
+            path.to_path_buf()
+        } else if name.ends_with(LIVE_SUFFIX)
+            && let Some(promoted) = finalized_path(path)
+            && promoted.exists()
+        {
+            promoted
+        } else {
             self.pending.remove(path);
             self.skipped.remove(path);
             return Err("Recording no longer exists at that path".into());
-        }
+        };
+        remove_recording_files(&target).map_err(|e| e.to_string())?;
         self.pending.remove(path);
+        self.pending.remove(&target);
         self.skipped.remove(path);
-        remove_recording_files(path).map_err(|e| e.to_string())?;
+        self.skipped.remove(&target);
         let _ = fs::remove_file(discard_marker_path(path));
+        let _ = fs::remove_file(discard_marker_path(&target));
         cleanup_stale_active_json(path);
+        cleanup_stale_active_json(&target);
         self.shared.bump_generation();
-        log::info!("Deleted recording {}", path.display());
+        log::info!("Deleted recording {}", target.display());
         Ok(())
     }
 
@@ -702,8 +713,24 @@ impl WorkerState {
                 }
             }
 
+            let cancel_check = || {
+                self.shared.sim_running.load(Ordering::SeqCst)
+                    || self.shared.app_quit.load(Ordering::SeqCst)
+            };
+
             let mut moved = 0usize;
             for group in &groups {
+                if cancel_check() || any_folder_has_live_active(&self.root) {
+                    if moved > 0 {
+                        self.shared.bump_generation();
+                    }
+                    return Err(MoveError {
+                        moved,
+                        total,
+                        message: "Move cancelled because a simulator started or Bono is closing"
+                            .into(),
+                    });
+                }
                 let dst_dir = new_root.join(group.sim);
                 if let Err(e) = fs::create_dir_all(&dst_dir) {
                     if moved > 0 {
@@ -715,7 +742,9 @@ impl WorkerState {
                         message: format!("Could not create {}: {e}", dst_dir.display()),
                     });
                 }
-                if let Err(e) = move_recording_group(&group.files, &dst_dir, progress) {
+                if let Err(e) =
+                    move_recording_group(&group.files, &dst_dir, progress, &cancel_check)
+                {
                     if moved > 0 {
                         self.shared.bump_generation();
                     }
@@ -728,6 +757,24 @@ impl WorkerState {
                 moved += 1;
                 progress.files_done.store(moved, Ordering::Relaxed);
             }
+        }
+
+        // Re-check before persisting the pointer file and flipping `self.root` in case a
+        // simulator launched or Bono started quitting during the move.
+        if self.shared.sim_running.load(Ordering::SeqCst)
+            || self.shared.app_quit.load(Ordering::SeqCst)
+            || any_folder_has_live_active(&self.root)
+        {
+            let moved = progress.files_done.load(Ordering::Relaxed);
+            let total = progress.files_total.load(Ordering::Relaxed);
+            if moved > 0 {
+                self.shared.bump_generation();
+            }
+            return Err(MoveError {
+                moved,
+                total,
+                message: "Cannot change the recordings folder while a simulator is running".into(),
+            });
         }
 
         let target = (!reset_to_default).then_some(new_root.as_path());
@@ -1329,10 +1376,17 @@ fn move_recording_group(
     files: &[PathBuf],
     dst_dir: &Path,
     progress: &MoveProgress,
+    cancelled: &impl Fn() -> bool,
 ) -> io::Result<()> {
     let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
     let mut total_bytes = 0u64;
     for src in files {
+        if cancelled() {
+            for (orig, moved) in renamed.into_iter().rev() {
+                let _ = fs::rename(moved, orig);
+            }
+            return Err(io::Error::new(ErrorKind::Interrupted, "move cancelled"));
+        }
         let name = src
             .file_name()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing filename"))?;
@@ -1356,7 +1410,7 @@ fn move_recording_group(
                 for (orig, moved) in renamed.into_iter().rev() {
                     let _ = fs::rename(moved, orig);
                 }
-                return move_group_by_copy(files, dst_dir, progress);
+                return move_group_by_copy_cancellable(files, dst_dir, progress, cancelled);
             }
             Err(e) => {
                 for (orig, moved) in renamed.into_iter().rev() {
@@ -1372,16 +1426,32 @@ fn move_recording_group(
     Ok(())
 }
 
+#[cfg(test)]
 fn move_group_by_copy(
     files: &[PathBuf],
     dst_dir: &Path,
     progress: &MoveProgress,
+) -> io::Result<()> {
+    move_group_by_copy_cancellable(files, dst_dir, progress, || false)
+}
+
+fn move_group_by_copy_cancellable(
+    files: &[PathBuf],
+    dst_dir: &Path,
+    progress: &MoveProgress,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
     let mut buf = vec![0u8; MOVE_COPY_CHUNK_BYTES];
 
     // Copy every file in the group into `<dst>.moving` first.
     for src in files {
+        if cancelled() {
+            for (_, tmp) in &staged {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(io::Error::new(ErrorKind::Interrupted, "move cancelled"));
+        }
         let name = src
             .file_name()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing filename"))?;
@@ -1402,6 +1472,9 @@ fn move_group_by_copy(
             let mut reader = fs::File::open(src)?;
             let mut writer = fs::File::create(&tmp)?;
             loop {
+                if cancelled() {
+                    return Err(io::Error::new(ErrorKind::Interrupted, "move cancelled"));
+                }
                 let n = reader.read(&mut buf)?;
                 if n == 0 {
                     break;
@@ -2497,5 +2570,53 @@ mod tests {
         assert_eq!(fs::read(dst_dir.join("20261218-120000Z-44440001.db")).unwrap(), vec![7u8; 4096]);
         assert_eq!(fs::read(dst_dir.join("20261218-120000Z-44440001.db-wal")).unwrap(), vec![9u8; 1024]);
         assert_eq!(xdev_progress.bytes_done.load(Ordering::Relaxed), 5120);
+    }
+
+    #[test]
+    fn move_group_by_copy_cancels_cleanly_on_interrupt_without_temp_files() {
+        let base = tempfile::tempdir().unwrap();
+        let src_dir = base.path().join("cancel_src");
+        let dst_dir = base.path().join("cancel_dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_main = src_dir.join("20261218-120500Z-55550001.db");
+        fs::write(&src_main, vec![5u8; 2 * 1024 * 1024]).unwrap();
+        let progress = Arc::new(MoveProgress::default());
+        let cancel = AtomicBool::new(true);
+
+        let err = move_group_by_copy_cancellable(
+            &[src_main.clone()],
+            &dst_dir,
+            &progress,
+            || cancel.load(Ordering::Relaxed),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+        assert!(src_main.exists(), "source must stay intact on cancellation");
+        assert!(
+            fs::read_dir(&dst_dir).unwrap().next().is_none(),
+            "destination must not retain partial or .moving files after cancel"
+        );
+    }
+
+    #[test]
+    fn delete_live_path_deletes_promoted_db_when_finalized_meanwhile() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        fs::create_dir_all(&lmu_dir).unwrap();
+
+        // Simulate a recording whose `.live.db` finished promoting to `.db` while the delete
+        // confirmation popup was open.
+        let stale_live_path = lmu_dir.join("20261218-121000Z-66660001.live.db");
+        let promoted_path = lmu_dir.join("20261218-121000Z-66660001.db");
+        create_live_bvfs_db(&promoted_path, 10);
+
+        let mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
+        mgr.delete(stale_live_path).recv().unwrap().unwrap();
+        assert!(
+            !promoted_path.exists(),
+            "deleting a .live.db path that just promoted to .db must remove the promoted .db"
+        );
     }
 }

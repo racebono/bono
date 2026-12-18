@@ -139,7 +139,7 @@ pub fn resolve_recordings_root(
         && let Ok(raw) = fs::read_to_string(pointer)
     {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !trimmed.contains(['\n', '\r', '\0']) {
             let candidate = PathBuf::from(trimmed);
             if candidate.is_absolute() {
                 return candidate;
@@ -4096,6 +4096,17 @@ mod tests {
 
         // Relative pointer path -> default (Review Focus #5)
         fs::write(&pointer, "relative/recordings\n").unwrap();
+        assert_eq!(
+            resolve_recordings_root(None, Some(&pointer), default_root.clone()),
+            default_root
+        );
+
+        // Multiline / NUL corrupted pointer file -> default (Final review finding)
+        fs::write(
+            &pointer,
+            format!("{}\n{}\n", custom_root.display(), env_root.display()),
+        )
+        .unwrap();
         assert_eq!(
             resolve_recordings_root(None, Some(&pointer), default_root.clone()),
             default_root
