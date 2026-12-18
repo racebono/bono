@@ -6,7 +6,7 @@ use bono_sim::recorder::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     mem::MaybeUninit,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -65,7 +65,6 @@ pub struct RecordingEntry {
 pub struct ScanResult {
     pub entries: Vec<RecordingEntry>,
     pub total_bytes: u64,
-    pub root_exists: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +105,6 @@ pub fn scan_recordings(
     active_db: Option<&Path>,
     cache: &mut ScanCache,
 ) -> ScanResult {
-    let root_exists = root.is_dir();
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut total_bytes = 0u64;
@@ -181,11 +179,15 @@ pub fn scan_recordings(
                 cache.reads += 1;
                 match read_sqlite_summary(&path, is_live, wal_len > 0) {
                     SummaryRead::Ok(summary) => {
+                        // Re-read `-wal` metadata after closing SQLite: on Windows, opening a
+                        // WAL-mode `.db` read-only can create an empty `-wal` that cannot be
+                        // unlinked on close, which would otherwise miss the cache on the next scan.
+                        let (post_wal_len, post_wal_modified) = wal_metadata(&path);
                         let fresh = CachedMeta {
                             main_len,
                             modified,
-                            wal_len,
-                            wal_modified,
+                            wal_len: post_wal_len,
+                            wal_modified: post_wal_modified,
                             last_read: now,
                             track: summary.track.clone(),
                             car: summary.car.clone(),
@@ -204,11 +206,12 @@ pub fn scan_recordings(
                         }
                     }
                     SummaryRead::Corrupt => {
+                        let (post_wal_len, post_wal_modified) = wal_metadata(&path);
                         let fresh = CachedMeta {
                             main_len,
                             modified,
-                            wal_len,
-                            wal_modified,
+                            wal_len: post_wal_len,
+                            wal_modified: post_wal_modified,
                             last_read: now,
                             track: None,
                             car: None,
@@ -249,20 +252,40 @@ pub fn scan_recordings(
     ScanResult {
         entries,
         total_bytes,
-        root_exists,
     }
 }
 
 /// Fast filesystem-only count and total on-disk byte size of non-discarded recordings under `root`.
-pub fn count_recordings(root: &Path) -> (usize, u64) {
+///
+/// Missing `root` or missing simulator subdirectories count as `0` (so a user can still switch away
+/// from a not-yet-created or unplugged drive), while real filesystem I/O errors are propagated.
+pub fn count_recordings(root: &Path) -> io::Result<(usize, u64)> {
+    match fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("{} is not a directory", root.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e),
+    }
     let mut count = 0usize;
     let mut bytes = 0u64;
     for sim in RecordingSim::ALL {
         let sim_dir = root.join(sim.folder());
-        let Ok(read_dir) = fs::read_dir(&sim_dir) else {
-            continue;
+        let read_dir = match fs::read_dir(&sim_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
-        for entry in read_dir.flatten() {
+        for entry_res in read_dir {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -273,8 +296,10 @@ pub fn count_recordings(root: &Path) -> (usize, u64) {
             if discard_marker_path(&path).exists() {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
-                continue;
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             };
             if !meta.is_file() {
                 continue;
@@ -283,7 +308,7 @@ pub fn count_recordings(root: &Path) -> (usize, u64) {
             bytes = bytes.saturating_add(recording_disk_bytes(&path, meta.len()));
         }
     }
-    (count, bytes)
+    Ok((count, bytes))
 }
 
 fn wal_metadata(main_path: &Path) -> (u64, Option<SystemTime>) {
@@ -550,9 +575,45 @@ mod tests {
         fs::write(lmu.join(ACTIVE_FILE), b"{}").unwrap();
         fs::write(lmu.join("track.json"), b"{}").unwrap();
 
-        let (count, bytes) = count_recordings(root.path());
+        let (count, bytes) = count_recordings(root.path()).unwrap();
         assert_eq!(count, 2);
         assert_eq!(bytes, 3500);
+
+        // Missing root returns Ok((0, 0)) so a pilot can switch away from an unplugged drive.
+        assert_eq!(
+            count_recordings(&root.path().join("nonexistent")).unwrap(),
+            (0, 0)
+        );
+        // Non-directory root propagates an error instead of silently returning (0, 0).
+        let file_root = root.path().join("not_a_dir");
+        fs::write(&file_root, b"x").unwrap();
+        assert!(count_recordings(&file_root).is_err());
+    }
+
+    #[test]
+    fn scan_recordings_caches_wal_mode_db_without_preexisting_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu = root.path().join("lmu");
+        let rec = lmu.join("20261218-121500Z-99990001.db");
+        create_session_db(&rec, "Imola", "BMW M Hybrid V8", &["race"]);
+        // Remove any `-wal`/`-shm` sidecars to mimic a freshly finalized recording.
+        let _ = fs::remove_file(format!("{}-wal", rec.display()));
+        let _ = fs::remove_file(format!("{}-shm", rec.display()));
+
+        let mut cache = ScanCache::default();
+        let first = scan_recordings(root.path(), None, &mut cache);
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(first.entries[0].track.as_deref(), Some("Imola"));
+        assert_eq!(cache.reads(), 1);
+
+        // Second scan must hit cache even if Windows read-only SQLite created an empty `-wal`.
+        let second = scan_recordings(root.path(), None, &mut cache);
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(
+            cache.reads(),
+            1,
+            "second scan of finalized WAL DB must hit cache without re-reading SQLite"
+        );
     }
 
     #[test]

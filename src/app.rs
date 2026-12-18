@@ -184,6 +184,7 @@ struct UiSnapshot {
     onboarding_open: bool,
     recordings_ui_key: (bool, u64, u8, bool),
     recordings_gen: u64,
+    recordings_root_unavailable: bool,
     recordings_finalizing: Option<(usize, usize, u64, u64)>,
     text_scale_bits: u32,
 }
@@ -321,7 +322,6 @@ impl App {
                 engineer,
                 spotter: Spotter::new(),
                 recordings,
-                pending_recordings_root: None,
             },
             ui,
             closing: None,
@@ -408,14 +408,13 @@ impl App {
             self.render
                 .did_render(Instant::now(), self.ui.repaint_delay());
 
-            if let Some(default_dir) = self
+            if self
                 .state
                 .gui
                 .recordings_window
                 .take_folder_picker_request()
             {
-                let rx =
-                    show_open_folder_dialog(self.ui.painter.canvas.window(), default_dir.as_deref());
+                let rx = show_open_folder_dialog(self.ui.painter.canvas.window());
                 self.state.gui.recordings_window.start_folder_picker(rx);
                 self.render.mark_dirty();
             }
@@ -610,8 +609,6 @@ pub struct AppState {
     spotter: Spotter,
     /// Optimizes live recordings, finalizes closed ones when idle, and manages folder moves/deletes
     recordings: Option<RecordingsManager>,
-    /// Deferred recordings root switch waiting for a simulator that started mid-switch to exit
-    pending_recordings_root: Option<std::path::PathBuf>,
 }
 
 impl AppState {
@@ -657,12 +654,6 @@ impl AppState {
     /// Runs every non-UI subsystem: simulator detection, telemetry tracks, audio/STT/voice/update
     /// polling, radio transcription handoff, engineer, and spotter.
     fn tick_background(&mut self, rt: &Handle, window_visible: bool) {
-        if !self.simulators.any_running()
-            && let Some(new_root) = self.pending_recordings_root.take()
-        {
-            self.simulators.set_recordings_root(&new_root);
-            self.applied_settings = None;
-        }
         self.update_simulators();
         let sim_running = self.simulators.any_running();
         let active_db = self
@@ -679,12 +670,8 @@ impl AppState {
             active_db.as_deref(),
             sim_running,
         ) {
-            if !self.simulators.any_running() {
-                self.simulators.set_recordings_root(&new_root);
-                self.applied_settings = None;
-            } else {
-                self.pending_recordings_root = Some(new_root);
-            }
+            self.simulators.set_recordings_root(&new_root);
+            self.applied_settings = None;
         }
         self.tracks.update(rt, self.simulators.current_mut());
         let auto_session = *self.config.get().auto_session();
@@ -818,6 +805,10 @@ impl AppState {
             .recordings
             .as_ref()
             .map_or(0, RecordingsManager::generation);
+        let recordings_root_unavailable = self
+            .recordings
+            .as_ref()
+            .is_some_and(RecordingsManager::is_root_unavailable);
         let recordings_finalizing = self
             .recordings
             .as_ref()
@@ -846,6 +837,7 @@ impl AppState {
             onboarding_open: self.gui.onboarding.is_open(),
             recordings_ui_key,
             recordings_gen,
+            recordings_root_unavailable,
             recordings_finalizing,
             text_scale_bits,
         }

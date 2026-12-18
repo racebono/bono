@@ -185,10 +185,15 @@ impl Topbar {
                     self.simulators.closed();
                 }
 
-                if recordings.is_some()
-                    && ui.button(t!("recordings")).clicked()
-                {
-                    action.open_recordings = true;
+                if let Some(recordings) = recordings {
+                    let root_unavailable = recordings.is_root_unavailable();
+                    let mut btn = ui.button(setup_label(root_unavailable, t!("recordings")));
+                    if root_unavailable {
+                        btn = btn.on_hover_text(t!("recordings.unavailable_hover"));
+                    }
+                    if btn.clicked() {
+                        action.open_recordings = true;
+                    }
                 }
 
                 MenuButton::new(t!("account"))

@@ -1,7 +1,8 @@
 //! Recordings modal window, native folder picker, move-or-keep modal, and delete confirmation.
 
 use crate::recordings::{
-    FinalizationSnapshot, MoveError, MoveProgress, RecordingsManager, RootChangeInvalid,
+    ChangeRootOutcome, DeleteError, FinalizationSnapshot, MoveError, MoveErrorKind, MoveProgress,
+    RecordingsManager, RootChangeInvalid,
     index::{RecordingEntry, ScanCache, ScanResult, count_recordings, scan_recordings},
     validate_root_change,
 };
@@ -11,7 +12,8 @@ use egui::Widget;
 use egui_extras::Column;
 use std::{
     collections::HashMap,
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, c_char, c_int, c_void},
+    io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     ptr,
@@ -22,6 +24,7 @@ use tokio::runtime::Handle;
 /// Dedicated modal window for browsing, deleting, and relocating saved telemetry recordings.
 pub struct RecordingsWindow {
     open: bool,
+    default_root: Option<PathBuf>,
     cache: Arc<Mutex<ScanCache>>,
     scan_task: Option<tokio::task::JoinHandle<ScanResult>>,
     scan_result: Option<ScanResult>,
@@ -29,9 +32,9 @@ pub struct RecordingsWindow {
     last_manager_gen: Option<u64>,
     last_sim_running: Option<bool>,
     last_active_db: Option<PathBuf>,
-    deleting: HashMap<PathBuf, oneshot::Receiver<Result<(), String>>>,
+    deleting: HashMap<PathBuf, oneshot::Receiver<Result<(), DeleteError>>>,
     confirm_delete: Option<DeleteConfirm>,
-    folder_picker_request: Option<Option<String>>,
+    folder_picker_request: bool,
     folder_picker_rx: Option<oneshot::Receiver<Result<Option<PathBuf>, String>>>,
     folder_modal: Option<FolderModal>,
     error_message: Option<String>,
@@ -41,6 +44,7 @@ impl Default for RecordingsWindow {
     fn default() -> Self {
         Self {
             open: false,
+            default_root: None,
             cache: Arc::new(Mutex::new(ScanCache::default())),
             scan_task: None,
             scan_result: None,
@@ -50,7 +54,7 @@ impl Default for RecordingsWindow {
             last_active_db: None,
             deleting: HashMap::new(),
             confirm_delete: None,
-            folder_picker_request: None,
+            folder_picker_request: false,
             folder_picker_rx: None,
             folder_modal: None,
             error_message: None,
@@ -70,7 +74,7 @@ enum FolderModal {
         old_root: PathBuf,
         new_root: PathBuf,
         reset_to_default: bool,
-        task: tokio::task::JoinHandle<(usize, u64)>,
+        task: tokio::task::JoinHandle<io::Result<(usize, u64)>>,
     },
     Confirm {
         old_root: PathBuf,
@@ -82,7 +86,7 @@ enum FolderModal {
     },
     Moving {
         progress: Arc<MoveProgress>,
-        rx: oneshot::Receiver<Result<PathBuf, MoveError>>,
+        rx: oneshot::Receiver<Result<ChangeRootOutcome, MoveError>>,
     },
     Failed {
         message: String,
@@ -107,7 +111,7 @@ impl RecordingsWindow {
     pub fn has_pending_work(&self) -> bool {
         self.scan_task.is_some()
             || !self.deleting.is_empty()
-            || self.folder_picker_request.is_some()
+            || self.folder_picker_request
             || self.folder_picker_rx.is_some()
             || matches!(
                 self.folder_modal,
@@ -132,10 +136,9 @@ impl RecordingsWindow {
         )
     }
 
-    /// Takes a pending native folder picker request (`Some(default_location)` where the inner
-    /// `Option<String>` is passed to SDL3's `SDL_ShowOpenFolderDialog`).
-    pub fn take_folder_picker_request(&mut self) -> Option<Option<String>> {
-        self.folder_picker_request.take()
+    /// Returns whether the user requested opening the native OS folder picker.
+    pub fn take_folder_picker_request(&mut self) -> bool {
+        std::mem::take(&mut self.folder_picker_request)
     }
 
     /// Installs the receiver returned by [`show_open_folder_dialog`].
@@ -174,10 +177,7 @@ impl RecordingsWindow {
                 Ok(res) => finished_deletes.push((path.clone(), res)),
                 Err(oneshot::TryRecvError::Empty) => {}
                 Err(oneshot::TryRecvError::Disconnected) => {
-                    finished_deletes.push((
-                        path.clone(),
-                        Err("Recordings manager stopped before deletion finished".into()),
-                    ));
+                    finished_deletes.push((path.clone(), Err(DeleteError::ManagerStopped)));
                 }
             }
         }
@@ -194,7 +194,7 @@ impl RecordingsWindow {
                     trigger_rescan = true;
                 }
                 Err(err) => {
-                    self.error_message = Some(err);
+                    self.error_message = Some(format_delete_error(&err));
                     self.scan_gen = self.scan_gen.wrapping_add(1);
                 }
             }
@@ -240,40 +240,63 @@ impl RecordingsWindow {
                         task,
                     }) = self.folder_modal.take()
                     {
-                        let (count, total_bytes) = rt.block_on(task).unwrap_or((0, 0));
-                        if count == 0 {
-                            if let Some(mgr) = recordings {
-                                let progress = Arc::new(MoveProgress::default());
-                                let rx = mgr.change_root(
+                        match rt.block_on(task) {
+                            Ok(Ok((0, _))) => {
+                                if let Some(mgr) = recordings {
+                                    let progress = Arc::new(MoveProgress::default());
+                                    let rx = mgr.change_root(
+                                        new_root,
+                                        reset_to_default,
+                                        false,
+                                        progress.clone(),
+                                    );
+                                    next_modal = Some(FolderModal::Moving { progress, rx });
+                                }
+                            }
+                            Ok(Ok((count, total_bytes))) => {
+                                let nested_blocks_move = matches!(
+                                    validate_root_change(&old_root, &new_root, true),
+                                    Err(RootChangeInvalid::NestedFolder)
+                                );
+                                next_modal = Some(FolderModal::Confirm {
+                                    old_root,
                                     new_root,
                                     reset_to_default,
-                                    false,
-                                    progress.clone(),
-                                );
-                                next_modal = Some(FolderModal::Moving { progress, rx });
+                                    count,
+                                    total_bytes,
+                                    nested_blocks_move,
+                                });
                             }
-                        } else {
-                            let nested_blocks_move = matches!(
-                                validate_root_change(&old_root, &new_root, true),
-                                Err(RootChangeInvalid::NestedFolder)
-                            );
-                            next_modal = Some(FolderModal::Confirm {
-                                old_root,
-                                new_root,
-                                reset_to_default,
-                                count,
-                                total_bytes,
-                                nested_blocks_move,
-                            });
+                            Ok(Err(io_err)) => {
+                                next_modal = Some(FolderModal::Failed {
+                                    message: t!(
+                                        "recordings.err_count_failed",
+                                        error = io_err
+                                    ),
+                                });
+                            }
+                            Err(join_err) => {
+                                next_modal = Some(FolderModal::Failed {
+                                    message: t!(
+                                        "recordings.err_count_failed",
+                                        error = join_err
+                                    ),
+                                });
+                            }
                         }
                         self.scan_gen = self.scan_gen.wrapping_add(1);
                     }
                 }
                 FolderModal::Moving { rx, .. } => match rx.try_recv() {
-                    Ok(Ok(new_root)) => {
+                    Ok(Ok(outcome)) => {
                         self.folder_modal = None;
-                        self.error_message = None;
-                        switched_root = Some(new_root);
+                        self.error_message = (outcome.leftover_sources > 0).then(|| {
+                            t!(
+                                "recordings.move_leftover_warning",
+                                count = outcome.leftover_sources
+                            )
+                        });
+                        switched_root = Some(outcome.new_root);
                         trigger_rescan = true;
                         self.scan_gen = self.scan_gen.wrapping_add(1);
                     }
@@ -288,7 +311,7 @@ impl RecordingsWindow {
                         next_modal = Some(FolderModal::Failed {
                             message: t!(
                                 "recordings.move_failed",
-                                error = "recordings manager stopped"
+                                error = t!("recordings.err_manager_stopped")
                             ),
                         });
                         self.scan_gen = self.scan_gen.wrapping_add(1);
@@ -339,15 +362,8 @@ impl RecordingsWindow {
         let old_root = mgr.root();
         match validate_root_change(&old_root, &new_root, false) {
             Ok(()) => {}
-            Err(RootChangeInvalid::SameFolder) => {
-                self.error_message = Some(t!("recordings.same_folder").to_owned());
-                return;
-            }
-            Err(RootChangeInvalid::NotAbsolute | RootChangeInvalid::NestedFolder) => {
-                self.error_message = Some(t!(
-                    "recordings.move_failed",
-                    error = "invalid destination folder"
-                ));
+            Err(err) => {
+                self.error_message = Some(format_root_invalid(err));
                 return;
             }
         }
@@ -380,9 +396,13 @@ impl RecordingsWindow {
         };
 
         let root = mgr.root();
-        let default_root = default_recordings_root();
+        let default_root = self
+            .default_root
+            .get_or_insert_with(default_recordings_root)
+            .clone();
         let env_override = env_recordings_dir();
         let is_default_root = paths_equivalent(&root, &default_root);
+        let root_unavailable = mgr.is_root_unavailable();
         let finalization = mgr.finalization_progress();
         let picker_or_move_busy =
             self.folder_picker_rx.is_some() || self.folder_modal.is_some();
@@ -394,7 +414,7 @@ impl RecordingsWindow {
         let mut delete_candidate: Option<DeleteConfirm> = None;
 
         let modal = egui::Modal::new(egui::Id::new("recordings")).show(ctx, |ui| {
-            let max_width = (ctx.content_rect().width() - 40.0).clamp(480.0, 780.0);
+            let max_width = (ctx.content_rect().width() - 40.0).clamp(440.0, 800.0);
             ui.set_width(max_width);
 
             // Title bar
@@ -425,6 +445,17 @@ impl RecordingsWindow {
             if env_override.is_some() {
                 ui.weak(t!("recordings.env_override"));
             }
+            if root_unavailable {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "{} {}",
+                        egui_phosphor::bold::WARNING,
+                        t!("recordings.unavailable_banner")
+                    ),
+                );
+            }
 
             ui.add_space(4.0);
 
@@ -447,8 +478,7 @@ impl RecordingsWindow {
                     change_btn = change_btn.on_disabled_hover_text(disabled_folder_tip);
                 }
                 if change_btn.clicked() {
-                    let root_exists = self.scan_result.as_ref().is_some_and(|s| s.root_exists);
-                    self.folder_picker_request = Some(dialog_default_location(&root, root_exists));
+                    self.folder_picker_request = true;
                 }
 
                 let mut reset_btn = ui.add_enabled(
@@ -462,7 +492,13 @@ impl RecordingsWindow {
                     reset_requested = true;
                 }
 
-                if ui.button(t!("recordings.open_folder")).clicked() {
+                if ui
+                    .add_enabled(
+                        !root_unavailable,
+                        egui::Button::new(t!("recordings.open_folder")),
+                    )
+                    .clicked()
+                {
                     let open_path = root.clone();
                     rt.spawn_blocking(move || open_in_file_manager(&open_path));
                 }
@@ -500,7 +536,7 @@ impl RecordingsWindow {
             ui.separator();
 
             // Recordings table
-            let table_height = (ctx.content_rect().height() - 280.0).clamp(160.0, 420.0);
+            let table_height = (ctx.content_rect().height() - 260.0).clamp(100.0, 420.0);
             match &self.scan_result {
                 None => {
                     ui.allocate_ui_with_layout(
@@ -536,9 +572,7 @@ impl RecordingsWindow {
 
             if let Some(err) = self.error_message.clone() {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                });
+                ui.colored_label(ui.visuals().error_fg_color, err);
             }
 
             ui.separator();
@@ -603,135 +637,146 @@ impl RecordingsWindow {
         finalization: Option<&FinalizationSnapshot>,
         delete_candidate: &mut Option<DeleteConfirm>,
     ) {
-        egui_extras::TableBuilder::new(ui)
-            .id_salt("recordings_table")
-            .striped(true)
-            .resizable(false)
-            .min_scrolled_height(table_height.min(200.0))
-            .max_scroll_height(table_height)
+        egui::ScrollArea::horizontal()
+            .id_salt("recordings_table_hscroll")
             .auto_shrink([false, false])
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(120.0)) // Date
-            .column(Column::exact(72.0)) // Simulator
-            .column(Column::remainder().at_least(160.0)) // Track / Car
-            .column(Column::exact(130.0)) // Sessions
-            .column(Column::exact(72.0)) // Size
-            .column(Column::exact(118.0)) // Status + Delete
-            .header(22.0, |mut header| {
-                for title in [
-                    t!("recordings.col_date"),
-                    t!("recordings.col_sim"),
-                    t!("recordings.col_session_info"),
-                    t!("recordings.col_sessions"),
-                    t!("recordings.col_size"),
-                    "",
-                ] {
-                    header.col(|ui| {
-                        ui.strong(title);
-                    });
-                }
-            })
-            .body(|mut body| {
-                for entry in entries {
-                    let row_height = if entry.car.is_some() || entry.unreadable {
-                        36.0
-                    } else {
-                        26.0
-                    };
-                    body.row(row_height, |mut row| {
-                        row.col(|ui| {
-                            ui.label(&entry.date_display)
-                                .on_hover_text(&entry.file_name);
-                        });
-                        row.col(|ui| {
-                            ui.label(entry.sim.display_name());
-                        });
-                        row.col(|ui| {
-                            ui.vertical(|ui| {
-                                if entry.unreadable {
-                                    ui.add(egui::Label::new(&entry.file_name).truncate())
-                                        .on_hover_text(&entry.file_name);
-                                    ui.colored_label(
-                                        ui.visuals().warn_fg_color,
-                                        t!("recordings.status_unreadable"),
-                                    );
-                                } else {
-                                    let track = entry.track.as_deref().unwrap_or("—");
-                                    ui.add(egui::Label::new(track).truncate())
-                                        .on_hover_text(track);
-                                    if let Some(car) = &entry.car {
-                                        ui.add(
-                                            egui::Label::new(egui::RichText::new(car).weak().small())
-                                                .truncate(),
-                                        )
-                                        .on_hover_text(car);
-                                    }
-                                }
+            .show(ui, |ui| {
+                egui_extras::TableBuilder::new(ui)
+                    .id_salt("recordings_table")
+                    .striped(true)
+                    .resizable(false)
+                    .min_scrolled_height(table_height.min(180.0))
+                    .max_scroll_height(table_height)
+                    .auto_shrink([false, false])
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::exact(112.0).clip(true)) // Date
+                    .column(Column::exact(64.0).clip(true)) // Simulator
+                    .column(Column::remainder().at_least(96.0).clip(true)) // Track / Car
+                    .column(Column::exact(108.0).clip(true)) // Sessions
+                    .column(Column::exact(64.0).clip(true)) // Size
+                    .column(Column::exact(102.0).clip(true)) // Status + Delete
+                    .header(22.0, |mut header| {
+                        for title in [
+                            t!("recordings.col_date"),
+                            t!("recordings.col_sim"),
+                            t!("recordings.col_session_info"),
+                            t!("recordings.col_sessions"),
+                            t!("recordings.col_size"),
+                            "",
+                        ] {
+                            header.col(|ui| {
+                                ui.strong(title);
                             });
-                        });
-                        row.col(|ui| {
-                            let sessions = format_sessions(&entry.sessions);
-                            ui.add(egui::Label::new(&sessions).truncate())
-                                .on_hover_text(&sessions);
-                        });
-                        row.col(|ui| {
-                            ui.label(format_size_bytes(entry.size_bytes));
-                        });
-                        row.col(|ui| {
-                            let is_deleting = self.deleting.contains_key(&entry.path);
-                            let optimizing_row = finalization
-                                .filter(|snap| paths_equivalent(&snap.current_file, &entry.path));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if is_deleting {
-                                        ui.spinner();
-                                        return;
-                                    }
-                                    let size = format_size_bytes(entry.size_bytes);
-                                    let btn = ui
-                                        .add_enabled(
-                                            !entry.is_active,
-                                            egui::Button::new(egui_phosphor::bold::TRASH),
-                                        )
-                                        .on_hover_text(t!("recordings.delete_hover", size = size))
-                                        .on_disabled_hover_text(t!(
-                                            "recordings.delete_active_hover"
-                                        ));
-                                    if btn.clicked() {
-                                        let label = entry
-                                            .track
-                                            .clone()
-                                            .unwrap_or_else(|| entry.file_name.clone());
-                                        *delete_candidate = Some(DeleteConfirm {
-                                            path: entry.path.clone(),
-                                            label,
-                                            date: entry.date_display.clone(),
-                                            size_bytes: entry.size_bytes,
-                                        });
-                                    }
+                        }
+                    })
+                    .body(|mut body| {
+                        for entry in entries {
+                            let row_height = if entry.car.is_some() || entry.unreadable {
+                                36.0
+                            } else {
+                                26.0
+                            };
+                            body.row(row_height, |mut row| {
+                                row.col(|ui| {
+                                    ui.label(&entry.date_display)
+                                        .on_hover_text(&entry.file_name);
+                                });
+                                row.col(|ui| {
+                                    ui.label(entry.sim.display_name());
+                                });
+                                row.col(|ui| {
+                                    ui.vertical(|ui| {
+                                        if entry.unreadable {
+                                            ui.add(egui::Label::new(&entry.file_name).truncate())
+                                                .on_hover_text(&entry.file_name);
+                                            ui.colored_label(
+                                                ui.visuals().warn_fg_color,
+                                                t!("recordings.status_unreadable"),
+                                            );
+                                        } else {
+                                            let track = entry.track.as_deref().unwrap_or("—");
+                                            ui.add(egui::Label::new(track).truncate())
+                                                .on_hover_text(track);
+                                            if let Some(car) = &entry.car {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(car).weak().small(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(car);
+                                            }
+                                        }
+                                    });
+                                });
+                                row.col(|ui| {
+                                    let sessions = format_sessions(&entry.sessions);
+                                    ui.add(egui::Label::new(&sessions).truncate())
+                                        .on_hover_text(&sessions);
+                                });
+                                row.col(|ui| {
+                                    ui.label(format_size_bytes(entry.size_bytes));
+                                });
+                                row.col(|ui| {
+                                    let is_deleting = self.deleting.contains_key(&entry.path);
+                                    let optimizing_row = finalization.filter(|snap| {
+                                        paths_equivalent(&snap.current_file, &entry.path)
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if is_deleting {
+                                                ui.spinner();
+                                                return;
+                                            }
+                                            let size = format_size_bytes(entry.size_bytes);
+                                            let btn = ui
+                                                .add_enabled(
+                                                    !entry.is_active,
+                                                    egui::Button::new(egui_phosphor::bold::TRASH),
+                                                )
+                                                .on_hover_text(t!(
+                                                    "recordings.delete_hover",
+                                                    size = size
+                                                ))
+                                                .on_disabled_hover_text(t!(
+                                                    "recordings.delete_active_hover"
+                                                ));
+                                            if btn.clicked() {
+                                                let label = entry
+                                                    .track
+                                                    .clone()
+                                                    .unwrap_or_else(|| entry.file_name.clone());
+                                                *delete_candidate = Some(DeleteConfirm {
+                                                    path: entry.path.clone(),
+                                                    label,
+                                                    date: entry.date_display.clone(),
+                                                    size_bytes: entry.size_bytes,
+                                                });
+                                            }
 
-                                    if entry.is_active {
-                                        ui.colored_label(
-                                            ui.visuals().selection.bg_fill,
-                                            t!("recordings.status_recording"),
-                                        );
-                                    } else if let Some(snap) = optimizing_row {
-                                        let frac = snap.file_fraction();
-                                        let pct = (frac * 100.0).round() as u32;
-                                        egui::ProgressBar::new(frac)
-                                            .desired_width(64.0)
-                                            .text(format!("{pct}%"))
-                                            .animate(snap.chunks_total == 0)
-                                            .ui(ui);
-                                    } else if entry.is_live {
-                                        ui.weak(t!("recordings.status_pending"));
-                                    }
-                                },
-                            );
-                        });
+                                            if entry.is_active {
+                                                ui.colored_label(
+                                                    ui.visuals().selection.bg_fill,
+                                                    t!("recordings.status_recording"),
+                                                );
+                                            } else if let Some(snap) = optimizing_row {
+                                                let frac = snap.file_fraction();
+                                                let pct = (frac * 100.0).round() as u32;
+                                                egui::ProgressBar::new(frac)
+                                                    .desired_width(58.0)
+                                                    .text(format!("{pct}%"))
+                                                    .animate(snap.chunks_total == 0)
+                                                    .ui(ui);
+                                            } else if entry.is_live {
+                                                ui.weak(t!("recordings.status_pending"));
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        }
                     });
-                }
             });
     }
 
@@ -897,16 +942,49 @@ impl RecordingsWindow {
     }
 }
 
+fn format_root_invalid(err: RootChangeInvalid) -> String {
+    match err {
+        RootChangeInvalid::SameFolder => t!("recordings.same_folder").to_owned(),
+        RootChangeInvalid::NotAbsolute => t!("recordings.err_not_absolute").to_owned(),
+        RootChangeInvalid::NestedFolder => t!("recordings.move_nested_hover").to_owned(),
+        RootChangeInvalid::NetworkPath => t!("recordings.err_network_path").to_owned(),
+    }
+}
+
+fn format_delete_error(err: &DeleteError) -> String {
+    match err {
+        DeleteError::InvalidPath => t!("recordings.err_delete_invalid").to_owned(),
+        DeleteError::ActiveRecording => t!("recordings.delete_active_hover").to_owned(),
+        DeleteError::NotFound => t!("recordings.err_delete_not_found").to_owned(),
+        DeleteError::ManagerStopped => t!("recordings.err_manager_stopped").to_owned(),
+        DeleteError::Io(msg) => msg.clone(),
+    }
+}
+
 fn format_move_error(err: &MoveError) -> String {
-    if err.moved > 0 && err.total > 0 {
+    let detail = match &err.kind {
+        MoveErrorKind::SimRunning => t!("recordings.err_sim_running").to_owned(),
+        MoveErrorKind::Invalid(invalid) => format_root_invalid(*invalid),
+        MoveErrorKind::DestinationUnwritable(e) => {
+            t!("recordings.err_unwritable", error = e)
+        }
+        MoveErrorKind::Collision(path) => {
+            t!("recordings.err_collision", path = path.display())
+        }
+        MoveErrorKind::Cancelled => t!("recordings.err_cancelled").to_owned(),
+        MoveErrorKind::PersistFailed(e) => t!("recordings.err_persist", error = e),
+        MoveErrorKind::ManagerStopped => t!("recordings.err_manager_stopped").to_owned(),
+        MoveErrorKind::Io(e) => e.clone(),
+    };
+    let base = t!("recordings.move_failed", error = detail);
+    if err.rollback_failed > 0 {
         t!(
-            "recordings.move_failed_partial",
-            moved = err.moved,
-            total = err.total,
-            error = err.message
+            "recordings.move_rollback_warning",
+            error = base,
+            count = err.rollback_failed
         )
     } else {
-        t!("recordings.move_failed", error = err.message)
+        base
     }
 }
 
@@ -943,45 +1021,24 @@ pub fn format_sessions(sessions: &[String]) -> String {
         .join(", ")
 }
 
-/// Prepares a safe `default_location` string for SDL3's `SDL_ShowOpenFolderDialog`.
-///
-/// On Windows, SDL3's modern folder dialog splits `default_location` at the last path separator
-/// and falls back to the legacy `SHBrowseForFolderW` tree dialog if the folder does not exist or
-/// if a drive root (`D:\`) gets truncated to `D:`. Returning `None` in those cases opens the
-/// modern dialog cleanly at the OS default; appending a trailing separator opens directly inside
-/// an existing non-root directory.
-pub fn dialog_default_location(root: &Path, root_exists: bool) -> Option<String> {
-    if !root_exists || root.parent().is_none() {
-        return None;
-    }
-    let text = root.to_str()?;
-    let trimmed = text.trim_end_matches(['\\', '/']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(format!("{trimmed}{}", std::path::MAIN_SEPARATOR))
-}
-
 /// Opens a native, non-blocking OS folder picker parented to `window` via SDL3's documented
-/// `SDL_ShowOpenFolderDialog` C API. Must be called from the main thread.
+/// `SDL_ShowOpenFolderDialog` C API (passing `NULL` for `default_location`, which SDL3 documents
+/// explicitly). Must be called from the main thread.
 pub fn show_open_folder_dialog(
     window: &sdl3::video::Window,
-    default_location: Option<&str>,
 ) -> oneshot::Receiver<Result<Option<PathBuf>, String>> {
     let (tx, rx) = oneshot::channel();
     let userdata = Box::into_raw(Box::new(tx)) as *mut c_void;
-    let default_c = default_location.and_then(|s| CString::new(s).ok());
-    let default_ptr = default_c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
 
     // SAFETY: called on the main thread per SDL3 docs; `userdata` is reclaimed exactly once inside
     // `folder_dialog_callback` (which SDL3 documents as invoked once, possibly from another thread,
-    // and `oneshot::Sender` is `Send`).
+    // and `oneshot::Sender` is `Send`); `default_location` is NULL per `SDL_dialog.h`.
     unsafe {
         sdl3::sys::dialog::SDL_ShowOpenFolderDialog(
             Some(folder_dialog_callback),
             userdata,
             window.raw(),
-            default_ptr,
+            ptr::null(),
             false,
         );
     }
@@ -1062,7 +1119,8 @@ mod tests {
             "warmup".into(),
             "custom_heat".into(),
         ]);
-        assert!(joined.contains("Practice") || !joined.is_empty());
+        assert!(joined.contains(t!("recordings.session_practice")));
+        assert!(joined.contains(t!("recordings.session_race")));
         assert!(joined.contains("custom_heat"));
         assert_eq!(format_sessions(&[]), "—");
     }
@@ -1087,19 +1145,30 @@ mod tests {
     }
 
     #[test]
-    fn dialog_default_location_skips_missing_or_drive_root_and_adds_separator() {
-        let existing = Path::new(if cfg!(windows) {
-            r"C:\Users\Alex\AppData\Local\bono\recordings"
-        } else {
-            "/tmp/bono/recordings"
-        });
-        assert_eq!(dialog_default_location(existing, false), None);
+    fn failed_count_task_shows_error_modal_instead_of_switching_root() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let old_root = base.path().join("file_not_dir");
+        let new_root = base.path().join("dest");
+        fs::write(&old_root, b"not a directory").unwrap();
 
-        let drive_root = Path::new(if cfg!(windows) { r"D:\" } else { "/" });
-        assert_eq!(dialog_default_location(drive_root, true), None);
+        let mgr = RecordingsManager::start(old_root.clone());
+        let mut win = RecordingsWindow::default();
+        win.open();
+        win.begin_folder_change(rt.handle(), &mgr, new_root, false);
 
-        let formatted = dialog_default_location(existing, true).expect("existing non-root path");
-        assert!(formatted.ends_with(std::path::MAIN_SEPARATOR));
+        while matches!(win.folder_modal, Some(FolderModal::Counting { .. })) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(win.poll(rt.handle(), Some(&mgr), None, false).is_none());
+        }
+        assert!(
+            matches!(win.folder_modal, Some(FolderModal::Failed { .. })),
+            "count failure must show Failed modal instead of silently switching root"
+        );
+        assert_eq!(mgr.root(), old_root);
     }
 
     #[test]

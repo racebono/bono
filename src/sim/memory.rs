@@ -153,6 +153,12 @@ impl Recording {
         self.dir = root.join(self.folder);
         self.settings = None;
         self.ready = Probe::new(LOOK_EVERY);
+        if let Some(reader) = self.reader.take() {
+            self.stopped = Some(reader.stop());
+        }
+        if let Some(pool) = self.live.take() {
+            tokio::task::spawn_blocking(move || drop(pool));
+        }
     }
 
     /// Changes settings.json in the background, keeping what else is in it (the recorder acts on
@@ -699,5 +705,30 @@ mod tests {
             assert!(start.elapsed() < RETRY * 5, "reader didn't stop");
             std::thread::yield_now();
         }
+    }
+
+    #[tokio::test]
+    async fn set_recordings_root_stops_running_reader_so_it_restarts_in_new_root() {
+        let old_root = tempfile::tempdir().unwrap();
+        let new_root = tempfile::tempdir().unwrap();
+        let mut recording = Recording::new("Test", "iracing", || Box::new(Absent));
+        recording.dir = old_root.path().join("iracing");
+        let _ = recording.database(true);
+        assert!(recording.reader.is_some());
+
+        recording.set_recordings_root(new_root.path());
+        assert_eq!(recording.dir, new_root.path().join("iracing"));
+        assert!(recording.reader.is_none());
+        let done = recording.stopped.as_ref().expect("previous reader stopping");
+        let start = Instant::now();
+        while !done.load(Ordering::Acquire) {
+            assert!(start.elapsed() < RETRY * 5, "reader didn't stop");
+            std::thread::yield_now();
+        }
+
+        // Next `database(true)` restarts the reader cleanly in `new_root`.
+        let _ = recording.database(true);
+        assert!(recording.reader.is_some());
+        let _ = recording.database(false);
     }
 }

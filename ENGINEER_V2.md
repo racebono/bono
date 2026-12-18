@@ -243,9 +243,9 @@ then the answer path and proactive calls. Evaluation runs throughout.
   (`github.com/racebono/bono-vfs`), a SQLite VFS backed by a log-structured compressed container
   using the `Spec::bono_split(0, -2)` precision profile (~45–58× smaller than plain SQLite, around
   0.7 GiB per 24 h of racing). While a simulator is running, Bono optimizes closed chunks in the
-  background; once idle, it finalizes `.live.db` containers to `.db` and retains them locally under
-  `%LOCALAPPDATA%\bono\recordings\<sim>\` within a configurable disk cap (2 GiB by default, always
-  keeping at least the newest finished recording).
+  background; once idle, it finalizes `.live.db` containers to `.db` and keeps them locally under
+  `%LOCALAPPDATA%\bono\recordings\<sim>\` (or the custom folder chosen in the Recordings window)
+  until the pilot deletes them.
 - **Which accounts.** It may not be offered to every account; that is still to be decided.
 - **Reading without downloading (planned).** `bono-vfs` containers can be paired with HTTP range
   reads so a query fetches only the byte ranges it reads from a saved recording, not the whole file.

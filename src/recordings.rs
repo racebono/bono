@@ -15,7 +15,7 @@ use bono_vfs::{
 use rusqlite::ErrorCode;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
+    fmt, fs,
     io::{self, ErrorKind, Read, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -88,12 +88,101 @@ impl MoveProgress {
     }
 }
 
+/// Outcome of a successful recordings-root switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeRootOutcome {
+    pub new_root: PathBuf,
+    /// Number of cross-device source files that could not be removed from the old folder after the
+    /// copy and root switch succeeded (for example, because another program held them open).
+    pub leftover_sources: usize,
+}
+
+/// Typed failure returned by [`RecordingsManager::delete`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteError {
+    InvalidPath,
+    ActiveRecording,
+    NotFound,
+    ManagerStopped,
+    Io(String),
+}
+
+impl fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => f.write_str("Refusing to delete path outside managed recordings folders"),
+            Self::ActiveRecording => f.write_str("Cannot delete an active recording"),
+            Self::NotFound => f.write_str("Recording no longer exists at that path"),
+            Self::ManagerStopped => f.write_str("Recordings manager is shutting down"),
+            Self::Io(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Reason a recordings-root switch or move failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveErrorKind {
+    SimRunning,
+    Invalid(RootChangeInvalid),
+    DestinationUnwritable(String),
+    Collision(PathBuf),
+    Cancelled,
+    PersistFailed(String),
+    ManagerStopped,
+    Io(String),
+}
+
 /// Error returned when switching/moving the recordings root fails.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveError {
-    pub moved: usize,
-    pub total: usize,
-    pub message: String,
+    pub kind: MoveErrorKind,
+    /// Number of already-moved files whose rollback rename failed (normally `0`).
+    pub rollback_failed: usize,
+}
+
+impl MoveError {
+    fn new(kind: MoveErrorKind) -> Self {
+        Self {
+            kind,
+            rollback_failed: 0,
+        }
+    }
+}
+
+impl fmt::Display for MoveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            MoveErrorKind::SimRunning => {
+                f.write_str("Cannot change the recordings folder while a simulator is running")
+            }
+            MoveErrorKind::Invalid(RootChangeInvalid::NotAbsolute) => {
+                f.write_str("Destination path must be absolute")
+            }
+            MoveErrorKind::Invalid(RootChangeInvalid::SameFolder) => {
+                f.write_str("Selected folder is already the current recordings folder")
+            }
+            MoveErrorKind::Invalid(RootChangeInvalid::NestedFolder) => f.write_str(
+                "Cannot move recordings into a folder nested inside or containing the current folder",
+            ),
+            MoveErrorKind::Invalid(RootChangeInvalid::NetworkPath) => f.write_str(
+                "Network folders are not supported for live SQLite WAL recordings",
+            ),
+            MoveErrorKind::DestinationUnwritable(e) => {
+                write!(f, "Destination folder is not writable: {e}")
+            }
+            MoveErrorKind::Collision(path) => {
+                write!(f, "Destination already contains {}", path.display())
+            }
+            MoveErrorKind::Cancelled => {
+                f.write_str("Move cancelled because a simulator started or Bono is closing")
+            }
+            MoveErrorKind::PersistFailed(e) => {
+                write!(f, "Could not save recordings folder setting: {e}")
+            }
+            MoveErrorKind::ManagerStopped => f.write_str("Recordings manager is shutting down"),
+            MoveErrorKind::Io(e) => f.write_str(e),
+        }
+    }
 }
 
 /// Validation failures for a requested recordings-root change.
@@ -102,9 +191,12 @@ pub enum RootChangeInvalid {
     NotAbsolute,
     SameFolder,
     NestedFolder,
+    NetworkPath,
 }
 
 /// Validates that `new_root` is an acceptable target folder relative to `old_root`.
+///
+/// Purely lexical (no filesystem or OS I/O), so it is safe to call from the UI thread.
 pub fn validate_root_change(
     old_root: &Path,
     new_root: &Path,
@@ -113,11 +205,89 @@ pub fn validate_root_change(
     if !new_root.is_absolute() {
         return Err(RootChangeInvalid::NotAbsolute);
     }
+    if is_unc_path(new_root) {
+        return Err(RootChangeInvalid::NetworkPath);
+    }
     if paths_equivalent(old_root, new_root) {
         return Err(RootChangeInvalid::SameFolder);
     }
     if move_existing && (is_nested_path(old_root, new_root) || is_nested_path(new_root, old_root)) {
         return Err(RootChangeInvalid::NestedFolder);
+    }
+    Ok(())
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Detects UNC shares and (on Windows) mapped network drives via `GetDriveTypeW` (`DRIVE_REMOTE`).
+/// Must run off the UI thread.
+fn is_network_path(path: &Path) -> bool {
+    if is_unc_path(path) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        // Win32 `DRIVE_REMOTE` return value documented for `GetDriveTypeW`.
+        const DRIVE_REMOTE: u32 = 4;
+        if let Some(Component::Prefix(p)) = path.components().next()
+            && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = p.kind()
+        {
+            let root: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
+            // SAFETY: `root` is a valid NUL-terminated UTF-16 root path ("X:\\").
+            return unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE;
+        }
+    }
+    false
+}
+
+/// Checks off the UI thread whether `root` is reachable (exists and is readable, or has an existing
+/// directory ancestor so `create_dir_all` can create it when a simulator starts).
+fn is_root_available(root: &Path) -> bool {
+    if root.is_dir() {
+        return fs::read_dir(root).is_ok();
+    }
+    if root.exists() {
+        return false;
+    }
+    root.ancestors()
+        .skip(1)
+        .find(|p| p.exists())
+        .is_some_and(|p| p.is_dir())
+}
+
+/// Ensures `root` and its simulator subdirectories exist and accept file creation.
+fn probe_root_writable(root: &Path) -> io::Result<()> {
+    fs::create_dir_all(root)?;
+    let probe_name = format!(".bono-write-probe-{}", std::process::id());
+    for sim in SIM_FOLDERS {
+        let sim_dir = root.join(sim);
+        fs::create_dir_all(&sim_dir)?;
+        let probe = sim_dir.join(&probe_name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&probe)?;
+        file.write_all(b"")?;
+        drop(file);
+        let _ = fs::remove_file(&probe);
     }
     Ok(())
 }
@@ -171,6 +341,7 @@ struct Shared {
     sim_running: AtomicBool,
     app_quit: AtomicBool,
     cancel_finalize: AtomicBool,
+    root_unavailable: AtomicBool,
     pending_commands: AtomicUsize,
     generation: AtomicU64,
     root: Mutex<PathBuf>,
@@ -197,14 +368,14 @@ enum Command {
     },
     Delete {
         path: PathBuf,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(), DeleteError>>,
     },
     ChangeRoot {
         new_root: PathBuf,
         reset_to_default: bool,
         move_existing: bool,
         progress: Arc<MoveProgress>,
-        reply: oneshot::Sender<Result<PathBuf, MoveError>>,
+        reply: oneshot::Sender<Result<ChangeRootOutcome, MoveError>>,
     },
     Shutdown,
 }
@@ -275,6 +446,7 @@ impl RecordingsManager {
             sim_running: AtomicBool::new(false),
             app_quit: AtomicBool::new(false),
             cancel_finalize: AtomicBool::new(false),
+            root_unavailable: AtomicBool::new(false),
             pending_commands: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             root: Mutex::new(root.clone()),
@@ -304,6 +476,12 @@ impl RecordingsManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether the active recordings folder is currently unreachable (for example, an unplugged
+    /// external drive).
+    pub fn is_root_unavailable(&self) -> bool {
+        self.shared.root_unavailable.load(Ordering::Acquire)
     }
 
     /// Monotonic counter incremented when recordings change on disk (finalized, deleted, auto-cleaned,
@@ -339,10 +517,10 @@ impl RecordingsManager {
     }
 
     /// Cooperatively deletes a saved recording (cancelling finalization first if needed).
-    pub fn delete(&self, path: PathBuf) -> oneshot::Receiver<Result<(), String>> {
+    pub fn delete(&self, path: PathBuf) -> oneshot::Receiver<Result<(), DeleteError>> {
         let (reply, rx) = oneshot::channel();
         let Some(tx) = &self.tx else {
-            let _ = reply.send(Err("Recordings manager is shutting down".into()));
+            let _ = reply.send(Err(DeleteError::ManagerStopped));
             return rx;
         };
         self.shared.pending_commands.fetch_add(1, Ordering::SeqCst);
@@ -360,14 +538,10 @@ impl RecordingsManager {
         reset_to_default: bool,
         move_existing: bool,
         progress: Arc<MoveProgress>,
-    ) -> oneshot::Receiver<Result<PathBuf, MoveError>> {
+    ) -> oneshot::Receiver<Result<ChangeRootOutcome, MoveError>> {
         let (reply, rx) = oneshot::channel();
         let Some(tx) = &self.tx else {
-            let _ = reply.send(Err(MoveError {
-                moved: 0,
-                total: 0,
-                message: "Recordings manager is shutting down".into(),
-            }));
+            let _ = reply.send(Err(MoveError::new(MoveErrorKind::ManagerStopped)));
             return rx;
         };
         self.shared.pending_commands.fetch_add(1, Ordering::SeqCst);
@@ -472,6 +646,10 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
     if options.cleanup_legacy_temp {
         cleanup_legacy_temp_recordings();
     }
+
+    shared
+        .root_unavailable
+        .store(!is_root_available(&root), Ordering::Release);
 
     let mut state = WorkerState {
         root,
@@ -592,22 +770,22 @@ impl WorkerState {
         }
     }
 
-    fn handle_delete(&mut self, path: &Path) -> Result<(), String> {
+    fn handle_delete(&mut self, path: &Path) -> Result<(), DeleteError> {
         let Some(parent) = path.parent() else {
-            return Err("Invalid recording path".into());
+            return Err(DeleteError::InvalidPath);
         };
         let in_managed_sim = SIM_FOLDERS
             .iter()
             .any(|sim| paths_equivalent(parent, &self.root.join(sim)));
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            return Err("Invalid recording filename".into());
+            return Err(DeleteError::InvalidPath);
         };
         if !in_managed_sim
             || name.contains('/')
             || name.contains('\\')
             || !(name.ends_with(LIVE_SUFFIX) || name.ends_with(".db"))
         {
-            return Err("Refusing to delete path outside managed recordings folders".into());
+            return Err(DeleteError::InvalidPath);
         }
         if self
             .live
@@ -615,7 +793,7 @@ impl WorkerState {
             .is_some_and(|l| paths_equivalent(&l.path, path))
             || file_active_owner(path) != ActiveOwner::None
         {
-            return Err("Cannot delete an active recording".into());
+            return Err(DeleteError::ActiveRecording);
         }
         let target = if path.exists() {
             path.to_path_buf()
@@ -627,9 +805,10 @@ impl WorkerState {
         } else {
             self.pending.remove(path);
             self.skipped.remove(path);
-            return Err("Recording no longer exists at that path".into());
+            return Err(DeleteError::NotFound);
         };
-        remove_recording_files(&target).map_err(|e| e.to_string())?;
+        retry_io_if_sharing(&self.shared.app_quit, || remove_recording_files(&target))
+            .map_err(|e| DeleteError::Io(e.to_string()))?;
         self.pending.remove(path);
         self.pending.remove(&target);
         self.skipped.remove(path);
@@ -649,41 +828,30 @@ impl WorkerState {
         reset_to_default: bool,
         move_existing: bool,
         progress: &MoveProgress,
-    ) -> Result<PathBuf, MoveError> {
+    ) -> Result<ChangeRootOutcome, MoveError> {
         if self.sim_running
             || self.shared.sim_running.load(Ordering::SeqCst)
             || self.live.is_some()
             || any_folder_has_live_active(&self.root)
         {
-            return Err(MoveError {
-                moved: 0,
-                total: 0,
-                message: "Cannot change the recordings folder while a simulator is running".into(),
-            });
+            return Err(MoveError::new(MoveErrorKind::SimRunning));
         }
         if let Err(err) = validate_root_change(&self.root, &new_root, move_existing) {
-            let message = match err {
-                RootChangeInvalid::NotAbsolute => "Destination path must be absolute",
-                RootChangeInvalid::SameFolder => {
-                    "Selected folder is already the current recordings folder"
-                }
-                RootChangeInvalid::NestedFolder => {
-                    "Cannot move recordings into a folder nested inside or containing the current folder"
-                }
-            };
-            return Err(MoveError {
-                moved: 0,
-                total: 0,
-                message: message.into(),
-            });
+            return Err(MoveError::new(MoveErrorKind::Invalid(err)));
         }
-        if let Err(e) = fs::create_dir_all(&new_root) {
-            return Err(MoveError {
-                moved: 0,
-                total: 0,
-                message: format!("Could not create destination folder: {e}"),
-            });
+        if is_network_path(&new_root) {
+            return Err(MoveError::new(MoveErrorKind::Invalid(
+                RootChangeInvalid::NetworkPath,
+            )));
         }
+        if let Err(e) = probe_root_writable(&new_root) {
+            return Err(MoveError::new(MoveErrorKind::DestinationUnwritable(
+                e.to_string(),
+            )));
+        }
+
+        let mut renamed_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut copied_files: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         if move_existing {
             let groups = collect_movable_groups(&self.root);
@@ -694,21 +862,16 @@ impl WorkerState {
             progress.bytes_total.store(total_bytes, Ordering::Relaxed);
             progress.bytes_done.store(0, Ordering::Relaxed);
 
-            // Pre-flight collision check so we never partially move into an occupied destination.
+            // Pre-flight collision check so we never overwrite or partially move into an occupied
+            // destination.
             for group in &groups {
                 let dst_dir = new_root.join(group.sim);
                 for src in &group.files {
-                    if let Some(name) = src.file_name()
-                        && dst_dir.join(name).exists()
-                    {
-                        return Err(MoveError {
-                            moved: 0,
-                            total,
-                            message: format!(
-                                "Destination already contains {}",
-                                dst_dir.join(name).display()
-                            ),
-                        });
+                    if let Some(name) = src.file_name() {
+                        let dst = dst_dir.join(name);
+                        if dst.exists() {
+                            return Err(MoveError::new(MoveErrorKind::Collision(dst)));
+                        }
                     }
                 }
             }
@@ -721,38 +884,42 @@ impl WorkerState {
             let mut moved = 0usize;
             for group in &groups {
                 if cancel_check() || any_folder_has_live_active(&self.root) {
+                    let rollback_failed =
+                        rollback_move(&renamed_files, &copied_files, &self.shared.app_quit);
                     if moved > 0 {
                         self.shared.bump_generation();
                     }
                     return Err(MoveError {
-                        moved,
-                        total,
-                        message: "Move cancelled because a simulator started or Bono is closing"
-                            .into(),
+                        kind: MoveErrorKind::Cancelled,
+                        rollback_failed,
                     });
                 }
                 let dst_dir = new_root.join(group.sim);
-                if let Err(e) = fs::create_dir_all(&dst_dir) {
-                    if moved > 0 {
-                        self.shared.bump_generation();
+                match move_recording_group(
+                    &group.files,
+                    &dst_dir,
+                    progress,
+                    &cancel_check,
+                    &self.shared.app_quit,
+                ) {
+                    Ok(MovedGroup::Renamed(pairs)) => renamed_files.extend(pairs),
+                    Ok(MovedGroup::Copied(pairs)) => copied_files.extend(pairs),
+                    Err(e) => {
+                        let rollback_failed =
+                            rollback_move(&renamed_files, &copied_files, &self.shared.app_quit);
+                        if moved > 0 {
+                            self.shared.bump_generation();
+                        }
+                        let kind = if e.kind() == ErrorKind::Interrupted {
+                            MoveErrorKind::Cancelled
+                        } else {
+                            MoveErrorKind::Io(e.to_string())
+                        };
+                        return Err(MoveError {
+                            kind,
+                            rollback_failed,
+                        });
                     }
-                    return Err(MoveError {
-                        moved,
-                        total,
-                        message: format!("Could not create {}: {e}", dst_dir.display()),
-                    });
-                }
-                if let Err(e) =
-                    move_recording_group(&group.files, &dst_dir, progress, &cancel_check)
-                {
-                    if moved > 0 {
-                        self.shared.bump_generation();
-                    }
-                    return Err(MoveError {
-                        moved,
-                        total,
-                        message: e.to_string(),
-                    });
                 }
                 moved += 1;
                 progress.files_done.store(moved, Ordering::Relaxed);
@@ -765,15 +932,14 @@ impl WorkerState {
             || self.shared.app_quit.load(Ordering::SeqCst)
             || any_folder_has_live_active(&self.root)
         {
-            let moved = progress.files_done.load(Ordering::Relaxed);
-            let total = progress.files_total.load(Ordering::Relaxed);
-            if moved > 0 {
+            let rollback_failed =
+                rollback_move(&renamed_files, &copied_files, &self.shared.app_quit);
+            if !renamed_files.is_empty() || !copied_files.is_empty() {
                 self.shared.bump_generation();
             }
             return Err(MoveError {
-                moved,
-                total,
-                message: "Cannot change the recordings folder while a simulator is running".into(),
+                kind: MoveErrorKind::SimRunning,
+                rollback_failed,
             });
         }
 
@@ -783,10 +949,14 @@ impl WorkerState {
             None => set_recordings_root_override(target),
         };
         if let Err(e) = persist_result {
+            let rollback_failed =
+                rollback_move(&renamed_files, &copied_files, &self.shared.app_quit);
+            if !renamed_files.is_empty() || !copied_files.is_empty() {
+                self.shared.bump_generation();
+            }
             return Err(MoveError {
-                moved: progress.files_done.load(Ordering::Relaxed),
-                total: progress.files_total.load(Ordering::Relaxed),
-                message: format!("Could not save recordings folder setting: {e}"),
+                kind: MoveErrorKind::PersistFailed(e.to_string()),
+                rollback_failed,
             });
         }
 
@@ -796,14 +966,35 @@ impl WorkerState {
             .root
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = new_root.clone();
+        self.shared.root_unavailable.store(false, Ordering::Release);
         self.pending.clear();
         self.skipped.clear();
         self.batch_done = 0;
         self.shared.set_finalization(None);
         self.next_scan = Instant::now();
         self.shared.bump_generation();
+
+        // Cross-device moves keep source files intact until the pointer file and new root are
+        // committed, then delete them here so an aborted move never splits the library.
+        let mut leftover_sources = 0usize;
+        for (src, dst) in &copied_files {
+            if let Err(e) = retry_io_if_sharing(&self.shared.app_quit, || fs::remove_file(src))
+                && e.kind() != ErrorKind::NotFound
+            {
+                leftover_sources += 1;
+                log::warn!(
+                    "Copied {} to {} but could not remove source: {e}",
+                    src.display(),
+                    dst.display()
+                );
+            }
+        }
+
         log::info!("Switched recordings folder to {}", new_root.display());
-        Ok(new_root)
+        Ok(ChangeRootOutcome {
+            new_root,
+            leftover_sources,
+        })
     }
 
     fn sync_live(&mut self, active_db: Option<PathBuf>) {
@@ -879,6 +1070,9 @@ impl WorkerState {
     }
 
     fn scan_idle(&mut self, now: Instant) {
+        self.shared
+            .root_unavailable
+            .store(!is_root_available(&self.root), Ordering::Release);
         for sim in SIM_FOLDERS {
             let sim_dir = self.root.join(sim);
             if !sim_dir.is_dir() {
@@ -1019,7 +1213,7 @@ impl WorkerState {
             }
             PlayerCheck::Corrupt => {
                 log::warn!(
-                    "Skipping corrupt recording {} so retention can continue",
+                    "Skipping corrupt recording {} so finalization of other recordings can continue",
                     path.display()
                 );
                 self.skipped.insert(path.clone());
@@ -1207,6 +1401,9 @@ impl WorkerState {
     /// Cheap non-CPU file maintenance while a simulator is running: deletes closed `.discard`
     /// recordings and orphaned `.discard` markers immediately.
     fn cleanup_while_running(&mut self) {
+        self.shared
+            .root_unavailable
+            .store(!is_root_available(&self.root), Ordering::Release);
         for sim in SIM_FOLDERS {
             let sim_dir = self.root.join(sim);
             let Ok(entries) = fs::read_dir(&sim_dir) else {
@@ -1372,19 +1569,71 @@ fn is_cross_device_error(err: &io::Error) -> bool {
     }
 }
 
+enum MovedGroup {
+    Renamed(Vec<(PathBuf, PathBuf)>),
+    Copied(Vec<(PathBuf, PathBuf)>),
+}
+
+fn retry_io_if_sharing<T>(quit: &AtomicBool, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const MAX_ATTEMPTS: usize = 10;
+    const RETRY_DELAY: Duration = Duration::from_millis(100);
+    for attempt in 0..MAX_ATTEMPTS {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e)
+                if is_retryable_io(&e)
+                    && attempt + 1 < MAX_ATTEMPTS
+                    && !quit.load(Ordering::SeqCst) =>
+            {
+                thread::sleep(RETRY_DELAY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn rollback_move(
+    renamed_files: &[(PathBuf, PathBuf)],
+    copied_files: &[(PathBuf, PathBuf)],
+    quit: &AtomicBool,
+) -> usize {
+    let mut failed = 0usize;
+    for (orig, moved) in renamed_files.iter().rev() {
+        if let Err(e) = retry_io_if_sharing(quit, || fs::rename(moved, orig)) {
+            failed += 1;
+            log::warn!(
+                "Could not restore moved recording {} -> {}: {e}",
+                moved.display(),
+                orig.display()
+            );
+        }
+    }
+    for (_, copied_dst) in copied_files.iter().rev() {
+        if let Err(e) = retry_io_if_sharing(quit, || fs::remove_file(copied_dst))
+            && e.kind() != ErrorKind::NotFound
+        {
+            log::warn!(
+                "Could not remove rolled-back copy {}: {e}",
+                copied_dst.display()
+            );
+        }
+    }
+    failed
+}
+
 fn move_recording_group(
     files: &[PathBuf],
     dst_dir: &Path,
     progress: &MoveProgress,
     cancelled: &impl Fn() -> bool,
-) -> io::Result<()> {
+    quit: &AtomicBool,
+) -> io::Result<MovedGroup> {
     let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
     let mut total_bytes = 0u64;
     for src in files {
         if cancelled() {
-            for (orig, moved) in renamed.into_iter().rev() {
-                let _ = fs::rename(moved, orig);
-            }
+            let _ = rollback_move(&renamed, &[], quit);
             return Err(io::Error::new(ErrorKind::Interrupted, "move cancelled"));
         }
         let name = src
@@ -1392,30 +1641,26 @@ fn move_recording_group(
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing filename"))?;
         let dst = dst_dir.join(name);
         if dst.exists() {
-            for (orig, moved) in renamed.into_iter().rev() {
-                let _ = fs::rename(moved, orig);
-            }
+            let _ = rollback_move(&renamed, &[], quit);
             return Err(io::Error::new(
                 ErrorKind::AlreadyExists,
                 format!("destination already exists: {}", dst.display()),
             ));
         }
         let len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-        match fs::rename(src, &dst) {
+        match retry_io_if_sharing(quit, || fs::rename(src, &dst)) {
             Ok(()) => {
                 renamed.push((src.clone(), dst));
                 total_bytes = total_bytes.saturating_add(len);
             }
             Err(e) if is_cross_device_error(&e) => {
-                for (orig, moved) in renamed.into_iter().rev() {
-                    let _ = fs::rename(moved, orig);
-                }
-                return move_group_by_copy_cancellable(files, dst_dir, progress, cancelled);
+                let _ = rollback_move(&renamed, &[], quit);
+                let copied =
+                    move_group_by_copy_cancellable(files, dst_dir, progress, cancelled)?;
+                return Ok(MovedGroup::Copied(copied));
             }
             Err(e) => {
-                for (orig, moved) in renamed.into_iter().rev() {
-                    let _ = fs::rename(moved, orig);
-                }
+                let _ = rollback_move(&renamed, &[], quit);
                 return Err(e);
             }
         }
@@ -1423,7 +1668,7 @@ fn move_recording_group(
     progress
         .bytes_done
         .fetch_add(total_bytes, Ordering::Relaxed);
-    Ok(())
+    Ok(MovedGroup::Renamed(renamed))
 }
 
 #[cfg(test)]
@@ -1431,23 +1676,26 @@ fn move_group_by_copy(
     files: &[PathBuf],
     dst_dir: &Path,
     progress: &MoveProgress,
-) -> io::Result<()> {
+) -> io::Result<Vec<(PathBuf, PathBuf)>> {
     move_group_by_copy_cancellable(files, dst_dir, progress, || false)
 }
 
+/// Copies a recording group across devices via `.moving` staging files and atomically renames each
+/// staged file into `dst_dir`. Source files are left intact and returned as `(src, dst)` pairs so
+/// the caller can delete them only after every group and the pointer file have committed.
 fn move_group_by_copy_cancellable(
     files: &[PathBuf],
     dst_dir: &Path,
     progress: &MoveProgress,
     cancelled: impl Fn() -> bool,
-) -> io::Result<()> {
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
+) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(files.len());
     let mut buf = vec![0u8; MOVE_COPY_CHUNK_BYTES];
 
     // Copy every file in the group into `<dst>.moving` first.
     for src in files {
         if cancelled() {
-            for (_, tmp) in &staged {
+            for (_, _, tmp) in &staged {
                 let _ = fs::remove_file(tmp);
             }
             return Err(io::Error::new(ErrorKind::Interrupted, "move cancelled"));
@@ -1457,7 +1705,7 @@ fn move_group_by_copy_cancellable(
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing filename"))?;
         let dst = dst_dir.join(name);
         if dst.exists() {
-            for (_, tmp) in &staged {
+            for (_, _, tmp) in &staged {
                 let _ = fs::remove_file(tmp);
             }
             return Err(io::Error::new(
@@ -1487,42 +1735,30 @@ fn move_group_by_copy_cancellable(
         })();
         if let Err(e) = copy_res {
             let _ = fs::remove_file(&tmp);
-            for (_, prev_tmp) in &staged {
+            for (_, _, prev_tmp) in &staged {
                 let _ = fs::remove_file(prev_tmp);
             }
             return Err(e);
         }
-        staged.push((dst, tmp));
+        staged.push((src.clone(), dst, tmp));
     }
 
     // Rename all staged files into place; rollback on any rename error.
-    let mut finalized: Vec<PathBuf> = Vec::with_capacity(staged.len());
-    for (idx, (dst, tmp)) in staged.iter().enumerate() {
+    let mut finalized: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
+    for (idx, (src, dst, tmp)) in staged.iter().enumerate() {
         if let Err(e) = fs::rename(tmp, dst) {
-            for f in &finalized {
+            for (_, f) in &finalized {
                 let _ = fs::remove_file(f);
             }
-            for (_, rem_tmp) in &staged[idx..] {
+            for (_, _, rem_tmp) in &staged[idx..] {
                 let _ = fs::remove_file(rem_tmp);
             }
             return Err(e);
         }
-        finalized.push(dst.clone());
+        finalized.push((src.clone(), dst.clone()));
     }
 
-    // Remove source files only after every destination file is safely in place.
-    for src in files {
-        if let Err(e) = fs::remove_file(src)
-            && e.kind() != ErrorKind::NotFound
-        {
-            log::warn!(
-                "Copied {} to {} but could not remove source: {e}",
-                src.display(),
-                dst_dir.display()
-            );
-        }
-    }
-    Ok(())
+    Ok(finalized)
 }
 
 fn file_active_owner(path: &Path) -> ActiveOwner {
@@ -2522,19 +2758,20 @@ mod tests {
             .recv()
             .unwrap()
             .unwrap_err();
-        assert!(!move_err.message.is_empty());
+        assert!(matches!(move_err.kind, MoveErrorKind::Collision(_)));
         assert_eq!(fs::read(&existing_dst).unwrap(), b"precious_existing");
         assert!(rec_lmu.exists(), "source must stay intact on collision");
         assert_eq!(mgr.root(), old_root, "root must not flip on failed move");
 
         // Move existing recordings into move_root (moves .db files, skips settings.json/track.json).
         let move_progress = Arc::new(MoveProgress::default());
-        let moved = mgr
+        let outcome = mgr
             .change_root(move_root.clone(), false, true, move_progress.clone())
             .recv()
             .unwrap()
             .unwrap();
-        assert_eq!(moved, move_root);
+        assert_eq!(outcome.new_root, move_root);
+        assert_eq!(outcome.leftover_sources, 0);
         assert_eq!(mgr.root(), move_root);
         assert!(!rec_lmu.exists());
         assert!(!rec_ir.exists());
@@ -2551,11 +2788,12 @@ mod tests {
             .recv()
             .unwrap()
             .unwrap();
-        assert_eq!(switched, keep_root);
+        assert_eq!(switched.new_root, keep_root);
         assert_eq!(mgr.root(), keep_root);
         assert!(move_root.join("lmu").join("20261218-080000Z-33330001.db").exists());
 
-        // Direct test of cross-device copy helper (`move_group_by_copy`).
+        // Direct test of cross-device copy helper (`move_group_by_copy`): stages, renames, and
+        // preserves sources until the caller commits and removes them.
         let src_dir = base.path().join("xdev_src");
         let dst_dir = base.path().join("xdev_dst");
         fs::create_dir_all(&src_dir).unwrap();
@@ -2565,11 +2803,134 @@ mod tests {
         fs::write(&src_main, vec![7u8; 4096]).unwrap();
         fs::write(&src_wal, vec![9u8; 1024]).unwrap();
         let xdev_progress = Arc::new(MoveProgress::default());
-        move_group_by_copy(&[src_main.clone(), src_wal.clone()], &dst_dir, &xdev_progress).unwrap();
-        assert!(!src_main.exists() && !src_wal.exists());
-        assert_eq!(fs::read(dst_dir.join("20261218-120000Z-44440001.db")).unwrap(), vec![7u8; 4096]);
-        assert_eq!(fs::read(dst_dir.join("20261218-120000Z-44440001.db-wal")).unwrap(), vec![9u8; 1024]);
+        let copied =
+            move_group_by_copy(&[src_main.clone(), src_wal.clone()], &dst_dir, &xdev_progress)
+                .unwrap();
+        assert_eq!(copied.len(), 2);
+        assert!(
+            src_main.exists() && src_wal.exists(),
+            "cross-device helper must keep sources intact until pointer commits"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("20261218-120000Z-44440001.db")).unwrap(),
+            vec![7u8; 4096]
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("20261218-120000Z-44440001.db-wal")).unwrap(),
+            vec![9u8; 1024]
+        );
         assert_eq!(xdev_progress.bytes_done.load(Ordering::Relaxed), 5120);
+    }
+
+    #[test]
+    fn change_root_rolls_back_all_moved_files_when_persist_fails() {
+        let base = tempfile::tempdir().unwrap();
+        let old_root = base.path().join("old");
+        let new_root = base.path().join("new");
+        fs::create_dir_all(old_root.join("lmu")).unwrap();
+        fs::create_dir_all(old_root.join("iracing")).unwrap();
+        let r1 = old_root.join("lmu").join("20261218-122000Z-77770001.db");
+        let r2 = old_root.join("iracing").join("20261218-122100Z-77770002.db");
+        create_live_bvfs_db(&r1, 5);
+        create_live_bvfs_db(&r2, 5);
+
+        let mut opts = test_options();
+        opts.persist_override = Some(Arc::new(|_| {
+            Err(io::Error::new(ErrorKind::PermissionDenied, "simulated persist failure"))
+        }));
+        let mgr = RecordingsManager::start_with_options(old_root.clone(), opts);
+        let err = mgr
+            .change_root(new_root.clone(), false, true, Arc::new(MoveProgress::default()))
+            .recv()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err.kind, MoveErrorKind::PersistFailed(_)));
+        assert_eq!(err.rollback_failed, 0);
+        assert_eq!(mgr.root(), old_root);
+        assert!(r1.exists() && r2.exists(), "rollback must restore every recording to old_root");
+        assert!(
+            !new_root.join("lmu").join("20261218-122000Z-77770001.db").exists()
+                && !new_root.join("iracing").join("20261218-122100Z-77770002.db").exists(),
+            "new_root must not retain rolled-back recordings"
+        );
+    }
+
+    #[test]
+    fn change_root_rejects_unwritable_destination_and_network_paths() {
+        let base = tempfile::tempdir().unwrap();
+        let old_root = base.path().join("old");
+        fs::create_dir_all(&old_root).unwrap();
+
+        // Destination where `lmu` is a regular file blocks `probe_root_writable` even when
+        // `move_existing == false`.
+        let unwritable = base.path().join("unwritable");
+        fs::create_dir_all(&unwritable).unwrap();
+        fs::write(unwritable.join("lmu"), b"blocking file").unwrap();
+
+        let mut opts = test_options();
+        opts.persist_override = Some(Arc::new(|_| Ok(())));
+        let mgr = RecordingsManager::start_with_options(old_root.clone(), opts);
+        let err = mgr
+            .change_root(unwritable.clone(), false, false, Arc::new(MoveProgress::default()))
+            .recv()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err.kind, MoveErrorKind::DestinationUnwritable(_)));
+        assert_eq!(mgr.root(), old_root);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                validate_root_change(&old_root, Path::new(r"\\server\share\recordings"), false),
+                Err(RootChangeInvalid::NetworkPath)
+            );
+        }
+    }
+
+    #[test]
+    fn root_unavailable_detects_missing_parent_or_file_root() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("ok");
+        assert!(is_root_available(&dir), "creatable child under existing dir is available");
+        let file_root = base.path().join("is_a_file");
+        fs::write(&file_root, b"x").unwrap();
+        assert!(!is_root_available(&file_root));
+
+        let mgr = RecordingsManager::start_with_options(file_root, test_options());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !mgr.is_root_unavailable() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mgr.is_root_unavailable());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_retries_transient_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        fs::create_dir_all(&lmu_dir).unwrap();
+        let rec = lmu_dir.join("20261218-123000Z-88880001.db");
+        create_live_bvfs_db(&rec, 5);
+
+        // Hold the file open without FILE_SHARE_DELETE (matching SQLite on Windows) and release it
+        // after 150 ms so `handle_delete` must retry past ERROR_SHARING_VIOLATION.
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(&rec)
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+
+        let mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
+        mgr.delete(rec.clone()).recv().unwrap().unwrap();
+        release.join().unwrap();
+        assert!(!rec.exists());
     }
 
     #[test]
