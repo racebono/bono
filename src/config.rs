@@ -390,9 +390,6 @@ settings! {
         /// Whether speech to text runs on the GPU, when Bono was built with a GPU backend. Off, it
         /// stays off the GPU the simulator renders on
         pub whisper_gpu: bool = true,
-        /// Whether voices run on the GPU, with DirectML (Windows only). Off by default: voices are
-        /// quick on the processor, and the GPU is the simulator's
-        pub voice_gpu: bool = false,
         pub text_scale: f32 = 1.3,
         pub min_confidence: f32 = 0.1,
         /// The setup guide's version the pilot last finished (or skipped): an older one shows it
@@ -447,7 +444,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         voices.insert(lang, model.clone());
         self.voices.set(voices);
-        synth.set_voice_model(rt, lang, model, *self.voice_gpu());
+        synth.set_voice_model(rt, lang, model);
     }
 
     /// Takes `lang`'s voice out of the settings. Returns what spoke it: dropping it waits until the
@@ -1389,5 +1386,14 @@ mod tests {
         assert_eq!(*raw.heard_language(), None);
         assert_eq!(*raw.spoken_language(), None);
         assert_eq!(*raw.spotter.language(), None);
+    }
+
+    #[tokio::test]
+    async fn ignores_legacy_voice_gpu_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"voice_gpu": true, "voices": {"ja": "ja.onnx"}}"#).unwrap();
+        let config = Config::new(&path).await.unwrap();
+        assert_eq!(config.get().voices()[&crate::arrstr!("ja")], "ja.onnx");
     }
 }

@@ -728,14 +728,6 @@
         "en": "Speech to text runs on the graphics card, which is quicker unless the simulator keeps it busy. Off, it runs on the processor",
         "es": "La voz a texto se ejecuta en la tarjeta gráfica, que es más rápida salvo que el simulador la tenga ocupada. Desactivado, se ejecuta en el procesador"
     },
-    "audio.voice_gpu": {
-        "en": "Use the GPU",
-        "es": "Usar la GPU"
-    },
-    "audio.voice_gpu_hover": {
-        "en": "Voices run on the graphics card, which can be slower while the simulator keeps it busy. If it can't, or when this is off, they run on the processor",
-        "es": "Las voces se ejecutan en la tarjeta gráfica, que puede ser más lenta mientras el simulador la tiene ocupada. Si no puede, o cuando esto está desactivado, se ejecutan en el procesador"
-    },
     "audio.model": {
         "en": "Model",
         "es": "Modelo"

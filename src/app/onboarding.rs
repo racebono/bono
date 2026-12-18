@@ -10,7 +10,6 @@ use crate::{
             audio::{
                 AudioTopbar, SetupItem, SetupState, app_language,
                 engine::{self, Engine},
-                voice::RECOMMENDED,
             },
             settings::{self, ChangeButton, button_name},
             setup_label,
@@ -824,12 +823,8 @@ fn languages_spoken(
     voices: &[ArrayStr<2>],
     ticked: &mut BTreeSet<ArrayStr<2>>,
 ) -> bool {
-    let mut langs = (RECOMMENDED.iter())
-        .filter_map(|voice| Some((ArrayStr::from_str(voice.lang)?, voice.native.to_owned())))
-        // Those Parakeet or Whisper can hear (Whisper has no Kurdish)
-        .filter(|&(lang, _)| {
-            engine::parakeet_knows(lang) || whisper_rs::get_lang_id(&lang).is_some()
-        })
+    let mut langs = (language::SUPPORTED.iter())
+        .filter_map(|entry| Some((ArrayStr::from_str(entry.code)?, entry.native.to_owned())))
         .collect::<Vec<_>>();
     let others = heard.map(language::voice_code).into_iter().chain(voices.iter().copied());
     for lang in others.chain(ticked.iter().copied()) {

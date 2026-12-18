@@ -274,7 +274,7 @@ pub(super) mod tests {
             beep_volume: 0.0,
             speed: 1.0,
         };
-        let mut voice = Voice::load(&path, FOUR, false).unwrap();
+        let mut voice = Voice::load(&path, FOUR).unwrap();
         let speech = voice.synthesize(text, effects).unwrap();
         let ratio = speech.sample_rate as f64 / 16000.0;
         (0..(speech.samples.len() as f64 / ratio) as usize)
