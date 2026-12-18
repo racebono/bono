@@ -831,18 +831,25 @@ impl WorkerState {
             }
         }
 
-        // Oldest first. Compute total across all finished/closed recordings, then remove the
-        // newest from deletion candidates unconditionally so a failed delete of an older locked
-        // file can never advance the loop onto the newest recording.
+        // Oldest first. Compute total across all finished/closed recordings, then protect the
+        // newest file overall — and when closed `.live.db` files are mixed in while a simulator is
+        // running, also protect the newest verified finalized `.db` so an unverified/empty newer
+        // `.live.db` can never displace the pilot's last real race recording.
         files.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
 
         let mut total: u64 = files.iter().map(|f| f.size).sum();
         let cap = self.max_bytes;
-        files.pop();
+        let newest_overall = files.len().checked_sub(1);
+        let newest_finalized = include_closed_live
+            .then(|| files.iter().rposition(|f| !f.is_live))
+            .flatten();
 
-        for file in files {
+        for (idx, file) in files.into_iter().enumerate() {
             if total <= cap {
                 break;
+            }
+            if Some(idx) == newest_overall || Some(idx) == newest_finalized {
+                continue;
             }
             match remove_recording_files(&file.path) {
                 Ok(()) => {
@@ -1797,5 +1804,43 @@ mod tests {
             "newest closed recording must be kept while sim runs (deferred finalization, never pruned)"
         );
         assert!(active.exists(), "active recording must never be deleted");
+    }
+
+    #[test]
+    fn running_sim_pruning_preserves_newest_finalized_db_when_newer_empty_live_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        fs::create_dir_all(&lmu_dir).unwrap();
+
+        let older_final = lmu_dir.join("20261217-070000Z-bbbb0001.db");
+        let newest_final = lmu_dir.join("20261217-080000Z-bbbb0002.db");
+        let newer_empty_live = lmu_dir.join("20261217-090000Z-bbbb0003.live.db");
+        let active = lmu_dir.join("20261217-100000Z-bbbb0004.live.db");
+
+        create_live_bvfs_db(&older_final, 10);
+        create_live_bvfs_db(&newest_final, 10);
+        create_live_bvfs_db(&newer_empty_live, 0);
+        create_live_bvfs_db(&active, 10);
+
+        let mut mgr = RecordingsManager::start_with_options(
+            root.path().to_path_buf(),
+            test_options(Some(100)),
+        );
+        mgr.sync(true, Some(&active), 2048);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || !older_final.exists()),
+            "older finalized recording above cap should still be pruned"
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            newest_final.exists(),
+            "newest verified finalized .db must not be displaced by a newer unverified .live.db"
+        );
+        assert!(
+            newer_empty_live.exists(),
+            "newest closed .live.db stays protected until idle check"
+        );
+        assert!(active.exists());
     }
 }

@@ -2043,7 +2043,7 @@ impl Engineer {
                 .as_ref()
                 .is_none_or(|(_, pool, _)| session.db != pool.database().path())
         }) {
-            let carried = (!auto_session)
+            let carried = (!auto_session && !self.new_session)
                 .then(|| {
                     let (new_sim, _, _) = recording.as_ref()?;
                     let session = self.session.as_ref()?;
@@ -3333,6 +3333,7 @@ impl Engineer {
             .take()
             .filter(|c| {
                 !auto_session
+                    && !self.new_session
                     && c.sim == sim
                     && c.model == *model
                     && c.has_pit == has_pit
@@ -5605,6 +5606,44 @@ mod tests {
             );
             engineer.quit(&rt).await.unwrap();
         }
+
+        // Pressing "New session" (or hitting ContextWindowExceeded) before a weekend rotation must
+        // never resurrect the cleared transcript even when `auto_session` is false.
+        let json = serde_json::json!({
+            "auto_session": false,
+            "model": { "provider": "ollama" },
+        });
+        let config = Config::from_raw(serde_json::from_value(json).unwrap());
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.answers_factory = Some(Box::new(|| Box::new(IdleAnswers)));
+
+        let pool_a = pool("a_cleared.live.db");
+        let mut sim_a = crate::sim::recording(pool_a.clone());
+        engineer.follow_recording(&rt, Some(&mut *sim_a), false);
+        engineer
+            .follow_session(&rt, &config, sim_a.id(), pool_a.clone(), None)
+            .unwrap();
+        lock(&engineer.session.as_ref().unwrap().transcript)
+            .push_exchange("Old question?".into(), "Old answer.".into());
+        engineer.new_session();
+
+        let pool_b = pool("b_cleared.live.db");
+        let mut sim_b = crate::sim::recording(pool_b.clone());
+        engineer.follow_recording(&rt, Some(&mut *sim_b), false);
+        assert!(
+            engineer.carried_transcript.is_none(),
+            "new_session must prevent carrying the cleared transcript across rotation"
+        );
+        engineer
+            .follow_session(&rt, &config, sim_b.id(), pool_b.clone(), None)
+            .unwrap();
+        assert!(
+            lock(&engineer.session.as_ref().unwrap().transcript)
+                .for_answer()
+                .is_empty(),
+            "cleared conversation must stay empty after weekend rotation"
+        );
+        engineer.quit(&rt).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

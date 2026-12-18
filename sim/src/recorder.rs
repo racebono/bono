@@ -459,12 +459,18 @@ fn prune_closed_recordings(dir: &Path, current_path: &Path, max_bytes: u64) {
         }
     }
 
-    // Then prune oldest non-discarded closed files, unconditionally preserving the newest one.
+    // Then prune oldest non-discarded closed files, preserving both the newest closed file overall
+    // and the newest finalized `.db` so a newer empty `.live.db` cannot displace the last verified
+    // finished recording.
     kept.sort_by(|a, b| a.sort_ts.cmp(&b.sort_ts).then_with(|| a.name.cmp(&b.name)));
-    kept.pop();
-    for file in kept {
+    let newest_overall = kept.len().checked_sub(1);
+    let newest_finalized = kept.iter().rposition(|f| !f.name.ends_with(LIVE_SUFFIX));
+    for (idx, file) in kept.into_iter().enumerate() {
         if total <= max_bytes {
             break;
+        }
+        if Some(idx) == newest_overall || Some(idx) == newest_finalized {
+            continue;
         }
         if remove_recording_files(&file.path).is_ok() {
             total = total.saturating_sub(file.size);
@@ -3992,11 +3998,13 @@ mod tests {
 
         let discarded = dir.path().join("20261217-080000Z-00000001.live.db");
         let old = dir.path().join("20261217-090000Z-00000002.live.db");
-        let newest = dir.path().join("20261217-100000Z-00000003.live.db");
+        let newest_final = dir.path().join("20261217-093000Z-00000003.db");
+        let newest_live = dir.path().join("20261217-100000Z-00000004.live.db");
         fs::write(&discarded, vec![1u8; 600 * 1024]).unwrap();
         fs::write(discard_marker_path(&discarded), b"").unwrap();
         fs::write(&old, vec![2u8; 700 * 1024]).unwrap();
-        fs::write(&newest, vec![3u8; 700 * 1024]).unwrap();
+        fs::write(&newest_final, vec![4u8; 700 * 1024]).unwrap();
+        fs::write(&newest_live, vec![3u8; 700 * 1024]).unwrap();
 
         let recorder = Recorder::new(dir.path()).unwrap();
         recorder.flush();
@@ -4006,7 +4014,11 @@ mod tests {
         assert!(!discarded.exists(), "discarded closed file should be pruned first");
         assert!(!discard_marker_path(&discarded).exists());
         assert!(!old.exists(), "oldest closed file over 1 MiB cap should be pruned");
-        assert!(newest.exists(), "newest closed recording must be preserved");
+        assert!(
+            newest_final.exists(),
+            "newest finalized .db must be preserved even when a newer .live.db exists"
+        );
+        assert!(newest_live.exists(), "newest closed recording must be preserved");
         assert!(active.exists(), "active recording must be preserved");
     }
 }
