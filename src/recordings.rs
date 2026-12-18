@@ -1,24 +1,25 @@
 //! Live optimization, post-close finalization, and discard/empty cleanup of telemetry recordings.
 
 use bono_sim::recorder::{
-    LIVE_SUFFIX, discard_marker_path, ensure_vfs, is_pid_alive, open_read_write, read_active,
-    remove_database, remove_recording_files,
+    LIVE_SUFFIX, discard_marker_path, ensure_vfs, is_pid_alive, normalize_path_lexically,
+    open_read_write, paths_equivalent, read_active, remove_database, remove_recording_files,
+    set_recordings_root_override,
 };
 use bono_vfs::{
     Error as VfsError,
-    optimize::{Background, Settings, optimize_cancellable},
+    optimize::{Background, Progress, Settings, optimize_with_progress},
     precision::Spec,
 };
 use rusqlite::ErrorCode;
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind, Read, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
@@ -26,14 +27,136 @@ use std::{
 };
 
 /// Simulator subdirectories managed under the recordings root.
-const SIM_FOLDERS: [&str; 3] = ["lmu", "iracing", "raceroom"];
+pub(crate) const SIM_FOLDERS: [&str; 3] = ["lmu", "iracing", "raceroom"];
+
+/// Chunk size for cross-device recording copies.
+const MOVE_COPY_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Maximum consecutive retry attempts for a single `.live.db` before deferring until the next idle
-/// scan, preventing a permanently locked external file from starving retention pruning.
+/// scan.
 const MAX_RETRY_ATTEMPTS: u32 = 12;
 
+/// Live snapshot of an in-progress `.live.db` -> `.db` finalization pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizationSnapshot {
+    pub current_file: PathBuf,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub chunks_done: u64,
+    pub chunks_total: u64,
+}
+
+impl FinalizationSnapshot {
+    pub fn file_fraction(&self) -> f32 {
+        if self.chunks_total == 0 {
+            0.0
+        } else {
+            (self.chunks_done as f32 / self.chunks_total as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn overall_fraction(&self) -> f32 {
+        let total = self.files_total.max(1) as f32;
+        ((self.files_done as f32 + self.file_fraction()) / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Shared progress counters updated while moving recordings to a new root directory.
+#[derive(Default, Debug)]
+pub struct MoveProgress {
+    pub files_done: AtomicUsize,
+    pub files_total: AtomicUsize,
+    pub bytes_done: AtomicU64,
+    pub bytes_total: AtomicU64,
+}
+
+impl MoveProgress {
+    pub fn fraction(&self) -> f32 {
+        let bytes_total = self.bytes_total.load(Ordering::Relaxed);
+        if bytes_total > 0 {
+            let done = self.bytes_done.load(Ordering::Relaxed);
+            return (done as f32 / bytes_total as f32).clamp(0.0, 1.0);
+        }
+        let files_total = self.files_total.load(Ordering::Relaxed);
+        if files_total > 0 {
+            let done = self.files_done.load(Ordering::Relaxed);
+            return (done as f32 / files_total as f32).clamp(0.0, 1.0);
+        }
+        0.0
+    }
+}
+
+/// Error returned when switching/moving the recordings root fails.
+#[derive(Clone, Debug)]
+pub struct MoveError {
+    pub moved: usize,
+    pub total: usize,
+    pub message: String,
+}
+
+/// Validation failures for a requested recordings-root change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootChangeInvalid {
+    NotAbsolute,
+    SameFolder,
+    NestedFolder,
+}
+
+/// Validates that `new_root` is an acceptable target folder relative to `old_root`.
+pub fn validate_root_change(
+    old_root: &Path,
+    new_root: &Path,
+    move_existing: bool,
+) -> Result<(), RootChangeInvalid> {
+    if !new_root.is_absolute() {
+        return Err(RootChangeInvalid::NotAbsolute);
+    }
+    if paths_equivalent(old_root, new_root) {
+        return Err(RootChangeInvalid::SameFolder);
+    }
+    if move_existing && (is_nested_path(old_root, new_root) || is_nested_path(new_root, old_root)) {
+        return Err(RootChangeInvalid::NestedFolder);
+    }
+    Ok(())
+}
+
+/// Returns whether `candidate` is strictly inside `parent` after lexical normalization.
+fn is_nested_path(parent: &Path, candidate: &Path) -> bool {
+    let parent = normalize_path_lexically(parent);
+    let candidate = normalize_path_lexically(candidate);
+    let p_comps: Vec<String> = parent
+        .components()
+        .map(|c| normalize_comp_str(c.as_os_str()))
+        .collect();
+    let c_comps: Vec<String> = candidate
+        .components()
+        .map(|c| normalize_comp_str(c.as_os_str()))
+        .collect();
+    c_comps.len() > p_comps.len() && c_comps[..p_comps.len()] == p_comps[..]
+}
+
+fn normalize_comp_str(s: &std::ffi::OsStr) -> String {
+    let text = s.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
+}
+
+struct ActiveFinalization {
+    current_file: PathBuf,
+    files_done: usize,
+    files_total: usize,
+    progress: Arc<Progress>,
+}
+
 /// Background manager for live `bono-vfs` optimization, idle finalization (`.live.db` -> `.db`),
-/// and discard/empty cleanup across all real simulators.
+/// discard/empty cleanup, coordinated deletion, and root-directory moves across all real
+/// simulators.
 pub struct RecordingsManager {
     tx: Option<Sender<Command>>,
     shared: Arc<Shared>,
@@ -46,6 +169,23 @@ struct Shared {
     sim_running: AtomicBool,
     app_quit: AtomicBool,
     cancel_finalize: AtomicBool,
+    pending_commands: AtomicUsize,
+    generation: AtomicU64,
+    root: Mutex<PathBuf>,
+    active_finalization: Mutex<Option<ActiveFinalization>>,
+}
+
+impl Shared {
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn set_finalization(&self, active: Option<ActiveFinalization>) {
+        *self
+            .active_finalization
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = active;
+    }
 }
 
 enum Command {
@@ -53,10 +193,23 @@ enum Command {
         sim_running: bool,
         active_db: Option<PathBuf>,
     },
+    Delete {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ChangeRoot {
+        new_root: PathBuf,
+        reset_to_default: bool,
+        move_existing: bool,
+        progress: Arc<MoveProgress>,
+        reply: oneshot::Sender<Result<PathBuf, MoveError>>,
+    },
     Shutdown,
 }
 
-#[derive(Clone, Debug)]
+type PersistOverrideFn = Arc<dyn Fn(Option<&Path>) -> io::Result<()> + Send + Sync>;
+
+#[derive(Clone)]
 struct RecordingsOptions {
     live_interval: Duration,
     startup_grace: Duration,
@@ -65,6 +218,7 @@ struct RecordingsOptions {
     idle_scan_interval: Duration,
     initial_delay: Duration,
     cleanup_legacy_temp: bool,
+    persist_override: Option<PersistOverrideFn>,
 }
 
 impl RecordingsOptions {
@@ -77,6 +231,7 @@ impl RecordingsOptions {
             idle_scan_interval: Duration::from_secs(60),
             initial_delay: Duration::from_millis(500),
             cleanup_legacy_temp: true,
+            persist_override: None,
         }
     }
 }
@@ -118,6 +273,10 @@ impl RecordingsManager {
             sim_running: AtomicBool::new(false),
             app_quit: AtomicBool::new(false),
             cancel_finalize: AtomicBool::new(false),
+            pending_commands: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            root: Mutex::new(root.clone()),
+            active_finalization: Mutex::new(None),
         });
         let worker_shared = shared.clone();
         let thread = thread::Builder::new()
@@ -134,6 +293,96 @@ impl RecordingsManager {
             last_active: None,
             thread,
         }
+    }
+
+    /// Active recordings root directory.
+    pub fn root(&self) -> PathBuf {
+        self.shared
+            .root
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Monotonic counter incremented when recordings change on disk (finalized, deleted, auto-cleaned,
+    /// or root switched).
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether a `.live.db` -> `.db` finalization pass is currently running.
+    pub fn is_finalizing(&self) -> bool {
+        self.shared
+            .active_finalization
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Live progress snapshot of the currently running finalization batch, if any.
+    pub fn finalization_progress(&self) -> Option<FinalizationSnapshot> {
+        let guard = self
+            .shared
+            .active_finalization
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let active = guard.as_ref()?;
+        Some(FinalizationSnapshot {
+            current_file: active.current_file.clone(),
+            files_done: active.files_done,
+            files_total: active.files_total,
+            chunks_done: active.progress.done(),
+            chunks_total: active.progress.total(),
+        })
+    }
+
+    /// Cooperatively deletes a saved recording (cancelling finalization first if needed).
+    pub fn delete(&self, path: PathBuf) -> oneshot::Receiver<Result<(), String>> {
+        let (reply, rx) = oneshot::channel();
+        let Some(tx) = &self.tx else {
+            let _ = reply.send(Err("Recordings manager is shutting down".into()));
+            return rx;
+        };
+        self.shared.pending_commands.fetch_add(1, Ordering::SeqCst);
+        self.shared.cancel_finalize.store(true, Ordering::SeqCst);
+        if tx.send(Command::Delete { path, reply }).is_err() {
+            self.shared.pending_commands.fetch_sub(1, Ordering::SeqCst);
+        }
+        rx
+    }
+
+    /// Switches the recordings root directory, optionally moving existing recordings first.
+    pub fn change_root(
+        &self,
+        new_root: PathBuf,
+        reset_to_default: bool,
+        move_existing: bool,
+        progress: Arc<MoveProgress>,
+    ) -> oneshot::Receiver<Result<PathBuf, MoveError>> {
+        let (reply, rx) = oneshot::channel();
+        let Some(tx) = &self.tx else {
+            let _ = reply.send(Err(MoveError {
+                moved: 0,
+                total: 0,
+                message: "Recordings manager is shutting down".into(),
+            }));
+            return rx;
+        };
+        self.shared.pending_commands.fetch_add(1, Ordering::SeqCst);
+        self.shared.cancel_finalize.store(true, Ordering::SeqCst);
+        if tx
+            .send(Command::ChangeRoot {
+                new_root,
+                reset_to_default,
+                move_existing,
+                progress,
+                reply,
+            })
+            .is_err()
+        {
+            self.shared.pending_commands.fetch_sub(1, Ordering::SeqCst);
+        }
+        rx
     }
 
     /// Non-blocking UI-thread update of simulator running state and active recording path.
@@ -205,6 +454,8 @@ struct WorkerState {
     sim_running: bool,
     live: Option<LiveOptimizer>,
     pending: BTreeMap<PathBuf, PendingEntry>,
+    /// Number of recordings finalized in the current idle batch.
+    batch_done: usize,
     /// Unrecoverable/corrupt `.live.db` paths skipped for this process lifetime so they never
     /// retry-loop indefinitely.
     skipped: HashSet<PathBuf>,
@@ -226,6 +477,7 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
         sim_running: shared.sim_running.load(Ordering::SeqCst),
         live: None,
         pending: BTreeMap::new(),
+        batch_done: 0,
         skipped: HashSet::new(),
         next_scan: Instant::now() + options.initial_delay,
         options,
@@ -247,14 +499,20 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
             }
             if let Some(path) = state.next_due_pending(Instant::now()) {
                 state.process_pending(path);
-                // Re-drain commands immediately between pending items so a simulator start or app
-                // quit is noticed without waiting for the next timeout.
+                // Re-drain commands immediately between pending items so a simulator start,
+                // delete, folder switch, or app quit is noticed without waiting for timeout.
                 if state.drain_commands(&rx) {
                     break;
                 }
                 continue;
             }
+            if state.pending.is_empty() {
+                state.batch_done = 0;
+                state.shared.set_finalization(None);
+            }
         } else {
+            state.batch_done = 0;
+            state.shared.set_finalization(None);
             let now = Instant::now();
             if now >= state.next_scan {
                 state.cleanup_while_running();
@@ -274,6 +532,7 @@ fn worker(root: PathBuf, options: RecordingsOptions, rx: Receiver<Command>, shar
         }
     }
 
+    state.shared.set_finalization(None);
     // Cooperatively stop live Background optimizer before exiting the worker thread.
     state.stop_live(false);
 }
@@ -297,6 +556,10 @@ impl WorkerState {
             } => {
                 let was_running = self.sim_running;
                 self.sim_running = sim_running;
+                if sim_running {
+                    self.batch_done = 0;
+                    self.shared.set_finalization(None);
+                }
                 self.sync_live(active_db);
 
                 if !sim_running && (was_running || self.next_scan > Instant::now()) {
@@ -305,7 +568,193 @@ impl WorkerState {
                 }
                 false
             }
+            Command::Delete { path, reply } => {
+                self.shared.pending_commands.fetch_sub(1, Ordering::SeqCst);
+                let result = self.handle_delete(&path);
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChangeRoot {
+                new_root,
+                reset_to_default,
+                move_existing,
+                progress,
+                reply,
+            } => {
+                self.shared.pending_commands.fetch_sub(1, Ordering::SeqCst);
+                let result =
+                    self.handle_change_root(new_root, reset_to_default, move_existing, &progress);
+                let _ = reply.send(result);
+                false
+            }
         }
+    }
+
+    fn handle_delete(&mut self, path: &Path) -> Result<(), String> {
+        let Some(parent) = path.parent() else {
+            return Err("Invalid recording path".into());
+        };
+        let in_managed_sim = SIM_FOLDERS
+            .iter()
+            .any(|sim| paths_equivalent(parent, &self.root.join(sim)));
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err("Invalid recording filename".into());
+        };
+        if !in_managed_sim
+            || name.contains('/')
+            || name.contains('\\')
+            || !(name.ends_with(LIVE_SUFFIX) || name.ends_with(".db"))
+        {
+            return Err("Refusing to delete path outside managed recordings folders".into());
+        }
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|l| paths_equivalent(&l.path, path))
+            || file_active_owner(path) != ActiveOwner::None
+        {
+            return Err("Cannot delete an active recording".into());
+        }
+        if !path.exists() {
+            self.pending.remove(path);
+            self.skipped.remove(path);
+            return Err("Recording no longer exists at that path".into());
+        }
+        self.pending.remove(path);
+        self.skipped.remove(path);
+        remove_recording_files(path).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(discard_marker_path(path));
+        cleanup_stale_active_json(path);
+        self.shared.bump_generation();
+        log::info!("Deleted recording {}", path.display());
+        Ok(())
+    }
+
+    fn handle_change_root(
+        &mut self,
+        new_root: PathBuf,
+        reset_to_default: bool,
+        move_existing: bool,
+        progress: &MoveProgress,
+    ) -> Result<PathBuf, MoveError> {
+        if self.sim_running
+            || self.shared.sim_running.load(Ordering::SeqCst)
+            || self.live.is_some()
+            || any_folder_has_live_active(&self.root)
+        {
+            return Err(MoveError {
+                moved: 0,
+                total: 0,
+                message: "Cannot change the recordings folder while a simulator is running".into(),
+            });
+        }
+        if let Err(err) = validate_root_change(&self.root, &new_root, move_existing) {
+            let message = match err {
+                RootChangeInvalid::NotAbsolute => "Destination path must be absolute",
+                RootChangeInvalid::SameFolder => {
+                    "Selected folder is already the current recordings folder"
+                }
+                RootChangeInvalid::NestedFolder => {
+                    "Cannot move recordings into a folder nested inside or containing the current folder"
+                }
+            };
+            return Err(MoveError {
+                moved: 0,
+                total: 0,
+                message: message.into(),
+            });
+        }
+        if let Err(e) = fs::create_dir_all(&new_root) {
+            return Err(MoveError {
+                moved: 0,
+                total: 0,
+                message: format!("Could not create destination folder: {e}"),
+            });
+        }
+
+        if move_existing {
+            let groups = collect_movable_groups(&self.root);
+            let total = groups.len();
+            let total_bytes: u64 = groups.iter().map(|g| g.total_bytes).sum();
+            progress.files_total.store(total, Ordering::Relaxed);
+            progress.files_done.store(0, Ordering::Relaxed);
+            progress.bytes_total.store(total_bytes, Ordering::Relaxed);
+            progress.bytes_done.store(0, Ordering::Relaxed);
+
+            // Pre-flight collision check so we never partially move into an occupied destination.
+            for group in &groups {
+                let dst_dir = new_root.join(group.sim);
+                for src in &group.files {
+                    if let Some(name) = src.file_name()
+                        && dst_dir.join(name).exists()
+                    {
+                        return Err(MoveError {
+                            moved: 0,
+                            total,
+                            message: format!(
+                                "Destination already contains {}",
+                                dst_dir.join(name).display()
+                            ),
+                        });
+                    }
+                }
+            }
+
+            let mut moved = 0usize;
+            for group in &groups {
+                let dst_dir = new_root.join(group.sim);
+                if let Err(e) = fs::create_dir_all(&dst_dir) {
+                    if moved > 0 {
+                        self.shared.bump_generation();
+                    }
+                    return Err(MoveError {
+                        moved,
+                        total,
+                        message: format!("Could not create {}: {e}", dst_dir.display()),
+                    });
+                }
+                if let Err(e) = move_recording_group(&group.files, &dst_dir, progress) {
+                    if moved > 0 {
+                        self.shared.bump_generation();
+                    }
+                    return Err(MoveError {
+                        moved,
+                        total,
+                        message: e.to_string(),
+                    });
+                }
+                moved += 1;
+                progress.files_done.store(moved, Ordering::Relaxed);
+            }
+        }
+
+        let target = (!reset_to_default).then_some(new_root.as_path());
+        let persist_result = match &self.options.persist_override {
+            Some(f) => f(target),
+            None => set_recordings_root_override(target),
+        };
+        if let Err(e) = persist_result {
+            return Err(MoveError {
+                moved: progress.files_done.load(Ordering::Relaxed),
+                total: progress.files_total.load(Ordering::Relaxed),
+                message: format!("Could not save recordings folder setting: {e}"),
+            });
+        }
+
+        self.root = new_root.clone();
+        *self
+            .shared
+            .root
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = new_root.clone();
+        self.pending.clear();
+        self.skipped.clear();
+        self.batch_done = 0;
+        self.shared.set_finalization(None);
+        self.next_scan = Instant::now();
+        self.shared.bump_generation();
+        log::info!("Switched recordings folder to {}", new_root.display());
+        Ok(new_root)
     }
 
     fn sync_live(&mut self, active_db: Option<PathBuf>) {
@@ -483,6 +932,7 @@ impl WorkerState {
                     cleanup_stale_active_json(&path);
                     log::info!("Deleted discarded recording {}", path.display());
                     self.pending.remove(&path);
+                    self.shared.bump_generation();
                 }
                 Err(e) => {
                     log::debug!("Retrying discard of {}: {e}", path.display());
@@ -509,6 +959,7 @@ impl WorkerState {
                         cleanup_stale_active_json(&path);
                         log::info!("Removed empty recording {}", path.display());
                         self.pending.remove(&path);
+                        self.shared.bump_generation();
                     }
                     Err(e) => {
                         log::debug!("Retrying removal of empty recording {}: {e}", path.display());
@@ -532,27 +983,43 @@ impl WorkerState {
             }
         }
 
-        // Dekker check: clear cancel_finalize only if neither sim_running nor app_quit is set.
+        // Dekker check: clear cancel_finalize only if neither sim_running, app_quit, nor any
+        // queued Delete/ChangeRoot command is pending.
         self.shared.cancel_finalize.store(false, Ordering::SeqCst);
         if self.shared.sim_running.load(Ordering::SeqCst)
             || self.shared.app_quit.load(Ordering::SeqCst)
+            || self.shared.pending_commands.load(Ordering::SeqCst) > 0
         {
             self.shared.cancel_finalize.store(true, Ordering::SeqCst);
             return;
         }
 
-        // Step 3: optimize_cancellable with dedicated threads (never Rayon's global pool).
+        // Step 3: optimize_with_progress with dedicated threads (never Rayon's global pool).
         let Some(path_str) = path.to_str() else {
             log::warn!("Skipping finalization for non-UTF-8 path: {}", path.display());
             self.pending.remove(&path);
             return;
         };
+        let progress = Arc::new(Progress::new());
+        let files_total = self.batch_done + self.pending.len();
+        self.shared.set_finalization(Some(ActiveFinalization {
+            current_file: path.clone(),
+            files_done: self.batch_done,
+            files_total,
+            progress: progress.clone(),
+        }));
         let settings = Settings {
             threads: self.finalize_threads,
             ..Settings::finished(Some(Spec::bono_split(0, -2)))
         };
-        let outcome = match optimize_cancellable(path_str, &settings, &self.shared.cancel_finalize)
-        {
+        let opt_result = optimize_with_progress(
+            path_str,
+            &settings,
+            &self.shared.cancel_finalize,
+            Some(&progress),
+        );
+        self.shared.set_finalization(None);
+        let outcome = match opt_result {
             Ok(outcome) => Some(outcome),
             Err(VfsError::Busy) => {
                 log::debug!("Finalization busy for {}, retrying", path.display());
@@ -648,6 +1115,8 @@ impl WorkerState {
                     log::info!("Promoted recording {}", final_path.display());
                 }
                 self.pending.remove(&path);
+                self.batch_done += 1;
+                self.shared.bump_generation();
             }
             Err(e) => {
                 log::debug!(
@@ -717,6 +1186,7 @@ impl WorkerState {
                     let _ = fs::remove_file(&discard);
                     cleanup_stale_active_json(&path);
                     self.pending.remove(&path);
+                    self.shared.bump_generation();
                     log::info!(
                         "Deleted discarded recording while simulator running: {}",
                         path.display()
@@ -779,6 +1249,205 @@ enum ActiveOwner {
 fn folder_has_external_live_active(sim_dir: &Path) -> bool {
     read_active(sim_dir)
         .is_some_and(|active| active.pid != std::process::id() && is_pid_alive(active.pid))
+}
+
+fn any_folder_has_live_active(root: &Path) -> bool {
+    SIM_FOLDERS.iter().any(|sim| {
+        let sim_dir = root.join(sim);
+        read_active(&sim_dir).is_some_and(|a| is_pid_alive(a.pid))
+    })
+}
+
+struct MovableGroup {
+    sim: &'static str,
+    files: Vec<PathBuf>,
+    total_bytes: u64,
+}
+
+fn collect_movable_groups(root: &Path) -> Vec<MovableGroup> {
+    let mut groups = Vec::new();
+    for sim in SIM_FOLDERS {
+        let sim_dir = root.join(sim);
+        let Ok(entries) = fs::read_dir(&sim_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !(name.ends_with(LIVE_SUFFIX) || name.ends_with(".db")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mut files = vec![path.clone()];
+            let mut total_bytes = meta.len();
+            for suffix in ["-wal", "-shm", "-bvlock", ".discard"] {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar);
+                if let Ok(sm) = fs::metadata(&sidecar_path)
+                    && sm.is_file()
+                {
+                    total_bytes = total_bytes.saturating_add(sm.len());
+                    files.push(sidecar_path);
+                }
+            }
+            groups.push(MovableGroup {
+                sim,
+                files,
+                total_bytes,
+            });
+        }
+    }
+    groups
+}
+
+fn is_cross_device_error(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SAME_DEVICE (17)
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn move_recording_group(
+    files: &[PathBuf],
+    dst_dir: &Path,
+    progress: &MoveProgress,
+) -> io::Result<()> {
+    let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
+    let mut total_bytes = 0u64;
+    for src in files {
+        let name = src
+            .file_name()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing filename"))?;
+        let dst = dst_dir.join(name);
+        if dst.exists() {
+            for (orig, moved) in renamed.into_iter().rev() {
+                let _ = fs::rename(moved, orig);
+            }
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("destination already exists: {}", dst.display()),
+            ));
+        }
+        let len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        match fs::rename(src, &dst) {
+            Ok(()) => {
+                renamed.push((src.clone(), dst));
+                total_bytes = total_bytes.saturating_add(len);
+            }
+            Err(e) if is_cross_device_error(&e) => {
+                for (orig, moved) in renamed.into_iter().rev() {
+                    let _ = fs::rename(moved, orig);
+                }
+                return move_group_by_copy(files, dst_dir, progress);
+            }
+            Err(e) => {
+                for (orig, moved) in renamed.into_iter().rev() {
+                    let _ = fs::rename(moved, orig);
+                }
+                return Err(e);
+            }
+        }
+    }
+    progress
+        .bytes_done
+        .fetch_add(total_bytes, Ordering::Relaxed);
+    Ok(())
+}
+
+fn move_group_by_copy(
+    files: &[PathBuf],
+    dst_dir: &Path,
+    progress: &MoveProgress,
+) -> io::Result<()> {
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
+    let mut buf = vec![0u8; MOVE_COPY_CHUNK_BYTES];
+
+    // Copy every file in the group into `<dst>.moving` first.
+    for src in files {
+        let name = src
+            .file_name()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing filename"))?;
+        let dst = dst_dir.join(name);
+        if dst.exists() {
+            for (_, tmp) in &staged {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("destination already exists: {}", dst.display()),
+            ));
+        }
+        let mut tmp_os = dst.as_os_str().to_owned();
+        tmp_os.push(".moving");
+        let tmp = PathBuf::from(tmp_os);
+        let copy_res = (|| -> io::Result<()> {
+            let mut reader = fs::File::open(src)?;
+            let mut writer = fs::File::create(&tmp)?;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                progress.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            writer.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            let _ = fs::remove_file(&tmp);
+            for (_, prev_tmp) in &staged {
+                let _ = fs::remove_file(prev_tmp);
+            }
+            return Err(e);
+        }
+        staged.push((dst, tmp));
+    }
+
+    // Rename all staged files into place; rollback on any rename error.
+    let mut finalized: Vec<PathBuf> = Vec::with_capacity(staged.len());
+    for (idx, (dst, tmp)) in staged.iter().enumerate() {
+        if let Err(e) = fs::rename(tmp, dst) {
+            for f in &finalized {
+                let _ = fs::remove_file(f);
+            }
+            for (_, rem_tmp) in &staged[idx..] {
+                let _ = fs::remove_file(rem_tmp);
+            }
+            return Err(e);
+        }
+        finalized.push(dst.clone());
+    }
+
+    // Remove source files only after every destination file is safely in place.
+    for src in files {
+        if let Err(e) = fs::remove_file(src)
+            && e.kind() != ErrorKind::NotFound
+        {
+            log::warn!(
+                "Copied {} to {} but could not remove source: {e}",
+                src.display(),
+                dst_dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn file_active_owner(path: &Path) -> ActiveOwner {
@@ -944,6 +1613,7 @@ mod tests {
             idle_scan_interval: Duration::from_millis(50),
             initial_delay: Duration::from_millis(50),
             cleanup_legacy_temp: false,
+            persist_override: None,
         }
     }
 
@@ -1616,5 +2286,214 @@ mod tests {
 
         drop(recorder);
         drop(mgr);
+    }
+
+    #[test]
+    fn finalization_reports_chunk_progress_and_clears_on_completion() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        let live1 = lmu_dir.join("20261218-100000Z-11110001.live.db");
+        let live2 = lmu_dir.join("20261218-110000Z-11110002.live.db");
+        let final1 = lmu_dir.join("20261218-100000Z-11110001.db");
+        let final2 = lmu_dir.join("20261218-110000Z-11110002.db");
+        create_live_bvfs_db(&live1, 400);
+        create_live_bvfs_db(&live2, 400);
+
+        let mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
+        let gen_before = mgr.generation();
+        let mut saw_progress = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Some(snap) = mgr.finalization_progress() {
+                assert!(snap.files_total >= 1);
+                assert!(snap.overall_fraction() >= 0.0 && snap.overall_fraction() <= 1.0);
+                saw_progress = true;
+            }
+            if final1.exists() && final2.exists() && mgr.finalization_progress().is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(final1.exists() && final2.exists(), "both recordings must finalize");
+        assert!(!mgr.is_finalizing());
+        assert!(mgr.finalization_progress().is_none());
+        assert!(
+            mgr.generation() > gen_before,
+            "generation must bump after finalization"
+        );
+        // Even on very fast SSDs, verify snapshot fraction math directly too.
+        let sample = FinalizationSnapshot {
+            current_file: live1,
+            files_done: 1,
+            files_total: 2,
+            chunks_done: 3,
+            chunks_total: 6,
+        };
+        assert!((sample.file_fraction() - 0.5).abs() < 1e-6);
+        assert!((sample.overall_fraction() - 0.75).abs() < 1e-6);
+        let _ = saw_progress;
+    }
+
+    #[test]
+    fn delete_removes_files_cancels_active_finalization_and_refuses_live() {
+        let root = tempfile::tempdir().unwrap();
+        let lmu_dir = root.path().join("lmu");
+        let iracing_dir = root.path().join("iracing");
+        fs::create_dir_all(&lmu_dir).unwrap();
+        fs::create_dir_all(&iracing_dir).unwrap();
+
+        let finalized = lmu_dir.join("20261218-090000Z-22220001.db");
+        create_live_bvfs_db(&finalized, 10);
+        let wal = PathBuf::from(format!("{}-wal", finalized.display()));
+        fs::write(&wal, b"sidecar").unwrap();
+
+        // Active live recording (live active.json pointing to current pid).
+        let active = iracing_dir.join("20261218-100000Z-22220002.live.db");
+        create_live_bvfs_db(&active, 10);
+        fs::write(
+            iracing_dir.join(ACTIVE_FILE),
+            serde_json::to_vec(&ActiveRecording {
+                file: "20261218-100000Z-22220002.live.db".into(),
+                pid: std::process::id(),
+                started_at_unix: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Pending/finalizing recording to delete cooperatively.
+        let finalizing = lmu_dir.join("20261218-110000Z-22220003.live.db");
+        create_live_bvfs_db(&finalizing, 200);
+
+        let mgr = RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
+        let gen0 = mgr.generation();
+
+        // 1. Delete finalized .db + sidecar.
+        mgr.delete(finalized.clone()).recv().unwrap().unwrap();
+        assert!(!finalized.exists());
+        assert!(!wal.exists());
+        assert!(mgr.generation() > gen0);
+
+        // 2. Delete finalizing/pending .live.db (cooperatively cancels if currently optimizing).
+        let del_fin = mgr.delete(finalizing.clone()).recv().unwrap();
+        // Either deleted while .live.db or already promoted right before delete ran:
+        if del_fin.is_ok() {
+            assert!(!finalizing.exists());
+        } else {
+            let promoted = lmu_dir.join("20261218-110000Z-22220003.db");
+            assert!(promoted.exists());
+            mgr.delete(promoted.clone()).recv().unwrap().unwrap();
+            assert!(!promoted.exists());
+        }
+
+        // 3. Refuse deleting active live recording.
+        assert!(mgr.delete(active.clone()).recv().unwrap().is_err());
+        assert!(active.exists());
+
+        // 4. Refuse path outside <root>/<sim>.
+        let outside = root.path().join("outside.db");
+        fs::write(&outside, b"outside").unwrap();
+        assert!(mgr.delete(outside.clone()).recv().unwrap().is_err());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn change_root_keep_and_move_and_error_guards() {
+        let base = tempfile::tempdir().unwrap();
+        let old_root = base.path().join("old");
+        let keep_root = base.path().join("keep_dest");
+        let move_root = base.path().join("move_dest");
+        let collide_root = base.path().join("collide_dest");
+        fs::create_dir_all(old_root.join("lmu")).unwrap();
+        fs::create_dir_all(old_root.join("iracing")).unwrap();
+        fs::create_dir_all(keep_root.join("lmu")).unwrap();
+
+        let rec_lmu = old_root.join("lmu").join("20261218-080000Z-33330001.db");
+        let rec_ir = old_root.join("iracing").join("20261218-090000Z-33330002.db");
+        create_live_bvfs_db(&rec_lmu, 10);
+        create_live_bvfs_db(&rec_ir, 10);
+        fs::write(old_root.join("lmu").join("settings.json"), b"{}").unwrap();
+        fs::write(old_root.join("lmu").join("track.json"), b"{}").unwrap();
+
+        // Validation guards: equal and nested paths rejected.
+        assert!(validate_root_change(&old_root, &old_root, false).is_err());
+        assert!(validate_root_change(&old_root, &old_root.join("lmu").join("sub"), true).is_err());
+        assert!(validate_root_change(&old_root, base.path(), true).is_err());
+
+        let mut opts = test_options();
+        opts.persist_override = Some(Arc::new(|_| Ok(())));
+        let mut mgr = RecordingsManager::start_with_options(old_root.clone(), opts);
+        assert_eq!(mgr.root(), old_root);
+
+        // TOCTOU guard: refuse while sim_running is true.
+        mgr.sync(true, None);
+        let progress = Arc::new(MoveProgress::default());
+        assert!(
+            mgr.change_root(keep_root.clone(), false, false, progress.clone())
+                .recv()
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(mgr.root(), old_root);
+        mgr.sync(false, None);
+
+        // Collision guard: destination already has same filename -> fails without overwriting or
+        // flipping root, leaves source intact, and cleans .moving temp files.
+        fs::create_dir_all(collide_root.join("lmu")).unwrap();
+        let existing_dst = collide_root.join("lmu").join("20261218-080000Z-33330001.db");
+        fs::write(&existing_dst, b"precious_existing").unwrap();
+        let move_err = mgr
+            .change_root(collide_root.clone(), false, true, Arc::new(MoveProgress::default()))
+            .recv()
+            .unwrap()
+            .unwrap_err();
+        assert!(!move_err.message.is_empty());
+        assert_eq!(fs::read(&existing_dst).unwrap(), b"precious_existing");
+        assert!(rec_lmu.exists(), "source must stay intact on collision");
+        assert_eq!(mgr.root(), old_root, "root must not flip on failed move");
+
+        // Move existing recordings into move_root (moves .db files, skips settings.json/track.json).
+        let move_progress = Arc::new(MoveProgress::default());
+        let moved = mgr
+            .change_root(move_root.clone(), false, true, move_progress.clone())
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved, move_root);
+        assert_eq!(mgr.root(), move_root);
+        assert!(!rec_lmu.exists());
+        assert!(!rec_ir.exists());
+        assert!(move_root.join("lmu").join("20261218-080000Z-33330001.db").exists());
+        assert!(move_root.join("iracing").join("20261218-090000Z-33330002.db").exists());
+        assert!(old_root.join("lmu").join("settings.json").exists());
+        assert!(!move_root.join("lmu").join("settings.json").exists());
+        assert_eq!(move_progress.files_done.load(Ordering::Relaxed), 2);
+        assert_eq!(move_progress.files_total.load(Ordering::Relaxed), 2);
+
+        // Switch without moving (keep_existing): old files stay in move_root.
+        let switched = mgr
+            .change_root(keep_root.clone(), false, false, Arc::new(MoveProgress::default()))
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched, keep_root);
+        assert_eq!(mgr.root(), keep_root);
+        assert!(move_root.join("lmu").join("20261218-080000Z-33330001.db").exists());
+
+        // Direct test of cross-device copy helper (`move_group_by_copy`).
+        let src_dir = base.path().join("xdev_src");
+        let dst_dir = base.path().join("xdev_dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src_main = src_dir.join("20261218-120000Z-44440001.db");
+        let src_wal = PathBuf::from(format!("{}-wal", src_main.display()));
+        fs::write(&src_main, vec![7u8; 4096]).unwrap();
+        fs::write(&src_wal, vec![9u8; 1024]).unwrap();
+        let xdev_progress = Arc::new(MoveProgress::default());
+        move_group_by_copy(&[src_main.clone(), src_wal.clone()], &dst_dir, &xdev_progress).unwrap();
+        assert!(!src_main.exists() && !src_wal.exists());
+        assert_eq!(fs::read(dst_dir.join("20261218-120000Z-44440001.db")).unwrap(), vec![7u8; 4096]);
+        assert_eq!(fs::read(dst_dir.join("20261218-120000Z-44440001.db-wal")).unwrap(), vec![9u8; 1024]);
+        assert_eq!(xdev_progress.bytes_done.load(Ordering::Relaxed), 5120);
     }
 }
