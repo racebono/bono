@@ -2637,6 +2637,8 @@ mod tests {
                 compounds: vec![medium(), wet()],
                 estimated_lap_time_s: Some(lap_s),
                 track_temp_c: Some(25.0),
+                air_temp_c: None,
+                tire_warmers: None,
                 game_use_per_lap: (class == "LMP2").then_some(2.5),
                 fuel_use_multiplier: Some(1.0),
                 tyre_wear_multiplier: Some(1.0),

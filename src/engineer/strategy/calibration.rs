@@ -177,11 +177,18 @@ pub struct LapRow {
     /// Our most-worn tyre's wear over the lap (%): the largest `life_start_pct − life_end_pct`
     /// of the car's four `lap_wheel_stats` rows. Ours only: a rival's wear is hidden
     pub wear_pct: Option<f64>,
+    /// `lap_stats.start_s`: session time when this lap started
+    pub start_s: Option<f64>,
     /// Each wheel's `lap_wheel_stats.life_start_pct` and `life_end_pct`, FL FR RL RR. Ours only
     pub wheel_life_start_pct: [Option<f64>; 4],
     pub wheel_life_end_pct: [Option<f64>; 4],
     /// Each wheel's `lap_wheel_stats.grip_force_avg_n`, FL FR RL RR. Ours only
     pub wheel_force_n: [Option<f64>; 4],
+    /// Each wheel's `lap_wheel_stats.carcass_avg_c`, `surface_avg_c`, and `optimal_c`, FL FR RL RR.
+    /// Ours only
+    pub wheel_carcass_c: [Option<f64>; 4],
+    pub wheel_surface_c: [Option<f64>; 4],
+    pub wheel_optimal_c: [Option<f64>; 4],
 }
 
 /// The same-class car directly ahead of a car as a lap began
@@ -1395,6 +1402,10 @@ pub struct FitContext {
     pub estimated_lap_time_s: Option<f64>,
     /// `race_state.track_c` now
     pub track_temp_c: Option<f64>,
+    /// `race_state.air_c` now
+    pub air_temp_c: Option<f64>,
+    /// `rules_now`'s `tire_warmers` rule (`Some(true)` on, `Some(false)` off, `None` unknown)
+    pub tire_warmers: Option<bool>,
     /// `stints.game_fuel_per_lap_l`, or `game_energy_per_lap_pct` in an energy class: our use while
     /// there are no laps to read it from
     pub game_use_per_lap: Option<f64>,
@@ -2010,7 +2021,7 @@ impl LapPool {
                 })
                 .unwrap_or(UNKNOWN_TANK_L)
         };
-        let fuel_use_multiplier = multiplier(ctx.fuel_use_multiplier);
+        let fuel_use_multiplier = non_neg_multiplier(ctx.fuel_use_multiplier);
 
         let (use_mean, use_draws) = self.fit_use(ctx, uses_energy, full, rng);
         // Ours, dry, for our rivals' burn prior and their hidden load. Read from our laps or the
@@ -2091,7 +2102,7 @@ impl LapPool {
             our_vehicle_id,
             uses_energy,
             fuel_use_multiplier,
-            tyre_wear_multiplier: multiplier(ctx.tyre_wear_multiplier),
+            tyre_wear_multiplier: non_neg_multiplier(ctx.tyre_wear_multiplier),
             lap_noise_sd: laps.ridge.sigma,
             passing,
             pit_costs,
@@ -2241,7 +2252,7 @@ impl LapPool {
                     .into_iter()
                     .filter(|stop| stop.lap < row.lap)
                     .collect();
-                let tyre_multiplier = multiplier(row.tyre_wear_multiplier);
+                let tyre_multiplier = non_neg_multiplier(row.tyre_wear_multiplier);
                 // Ours by corner where every stop says which corners it changed; else as one set
                 let ours = row.is_player.then(|| {
                     our_corners(batch, row, compound, &before, corners, &dry_wear)
@@ -2369,7 +2380,10 @@ impl LapPool {
                 ) else {
                     continue;
                 };
-                let y = (used / multiplier(row.fuel_use_multiplier)).ln();
+                let Some(mult) = positive_multiplier(row.fuel_use_multiplier) else {
+                    continue;
+                };
+                let y = (used / mult).ln();
                 let (g, j) = cars.slot(source, row, ctx, y);
                 let curve = USE_CURVES * usize::from(compound.wet);
                 rows.push(DesignRow {
@@ -2426,8 +2440,9 @@ impl LapPool {
                 let c = layout.index(row.front_compound.as_ref()?);
                 let wear = row.wear_pct.filter(|w| w.is_finite() && *w > 0.0)?;
                 let wetness = row.wetness_avg_pct.filter(|w| w.is_finite())? / 100.0;
+                let mult = positive_multiplier(row.tyre_wear_multiplier)?;
                 Some(DesignRow {
-                    y: (wear / multiplier(row.tyre_wear_multiplier)).ln(),
+                    y: (wear / mult).ln(),
                     weight: similarity(row, ctx),
                     shared: knot_entries(KNOT_COUNT * c, wetness).collect(),
                     group: None,
@@ -3864,9 +3879,23 @@ fn finite_or(x: Option<f64>, or: f64) -> f64 {
     x.filter(|x| x.is_finite()).unwrap_or(or)
 }
 
-/// A multiplier the rules gave, else 1
+/// A multiplier the rules gave, else 1 (strictly positive; `0` falls back to 1)
 fn multiplier(m: Option<f64>) -> f64 {
     valid(m).unwrap_or(1.0)
+}
+
+/// A non-negative multiplier the rules gave (`0.0` when `"off"`), else 1
+pub(crate) fn non_neg_multiplier(m: Option<f64>) -> f64 {
+    m.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(1.0)
+}
+
+/// Positive multiplier for dividing a per-lap rate back to 1×: `None` when the rule is `0` (`"off"`)
+fn positive_multiplier(m: Option<f64>) -> Option<f64> {
+    match m {
+        Some(x) if x.is_finite() && x > 0.0 => Some(x),
+        Some(_) => None,
+        None => Some(1.0),
+    }
 }
 
 /// A finite, positive reading
@@ -3953,9 +3982,13 @@ mod tests {
             lapped_by_faster_class: None,
             class_car_ahead: None,
             wear_pct: None,
+            start_s: None,
             wheel_life_start_pct: [None; 4],
             wheel_life_end_pct: [None; 4],
             wheel_force_n: [None; 4],
+            wheel_carcass_c: [None; 4],
+            wheel_surface_c: [None; 4],
+            wheel_optimal_c: [None; 4],
         }
     }
 
@@ -4650,6 +4683,8 @@ mod tests {
             compounds: vec![Compound::from_name("Medium"), Compound::from_name("Wet")],
             estimated_lap_time_s: None,
             track_temp_c: None,
+            air_temp_c: None,
+            tire_warmers: None,
             game_use_per_lap: None,
             fuel_use_multiplier: Some(1.0),
             tyre_wear_multiplier: Some(1.0),
@@ -6490,6 +6525,39 @@ mod tests {
             );
             assert!((with_slow - base * (2.0 * slow).exp()).abs() < 1e-9);
             assert!((with_fast - base * (3.0 * fast).exp()).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn zero_wear_and_fuel_multipliers_stay_finite() {
+        let mut pool = LapPool::new();
+        for l in 2..=8 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(94.0),
+                fuel_start_l: Some(50.0),
+                fuel_used_l: Some(0.0),
+                wear_pct: Some(0.0),
+                fuel_use_multiplier: Some(0.0),
+                tyre_wear_multiplier: Some(0.0),
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            fuel_use_multiplier: Some(0.0),
+            tyre_wear_multiplier: Some(0.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert_eq!(cal.tyre_wear_multiplier(), 0.0);
+        let med = Compound::from_name("Medium");
+        for draw in 0..DRAWS {
+            let t = cal.lap_time_s(draw, 1, &cond(&med, 0.0, 10.0, 50.0));
+            let w = cal.our_wear_pct_per_lap(draw, &med, 0.0);
+            let u = cal.use_per_lap(draw, 1, &med, 0.0);
+            assert!(t.is_finite() && t > 0.0, "draw {draw}: t={t}");
+            assert_eq!(w, 0.0, "draw {draw}: wear should be 0 when multiplier is 0");
+            assert_eq!(u, 0.0, "draw {draw}: fuel use should be 0 when multiplier is 0");
         }
     }
 }
