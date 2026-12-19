@@ -3895,6 +3895,8 @@ pub(super) mod tests {
         priors.classes.clear();
         priors.generic.pace.wet.mean[0] = -0.02;
         priors.generic.pace.wet.sd[0] = 1e-4;
+        priors.generic.age_slope.wet.mean[0] = 0.0006;
+        priors.generic.age_slope.wet.sd[0] = 1e-4;
         priors.generic.wear.wet.mean[0] = 2.0_f64.ln();
         priors.generic.wear.wet.sd[0] = 1e-4;
         priors.generic.wear.dry_slick.mean[0] = 0.2_f64.ln();
@@ -4758,7 +4760,9 @@ pub(super) mod tests {
         // Review: car 2 runs 5 s behind us but hasn't reached the line since we crossed it, so
         // it's a lap count short. A stop must still cost us the place to it, as when it's on
         // our count
-        let cal = calibration(1.0);
+        let mut cal = calibration(1.0);
+        // Pin the test's ~33 s stop time independently of shipped `lane_loss_s`
+        cal.pit_costs.lane_loss_s = 33.0;
         let ours = us(medium());
         let across = CarSimState {
             laps: ours.laps - 1,
@@ -4770,7 +4774,7 @@ pub(super) mod tests {
             ..rival(medium())
         };
         let fuel_stop = Move::BoxNow(keep());
-        let races = 16;
+        let races = 32;
         for rival in [across, level] {
             let root = race(
                 RaceLength::Laps { total: 15 },
@@ -5817,11 +5821,13 @@ pub(super) mod tests {
             vec![ours],
         );
 
+        // Place the GT3 pack right in front of our pit-exit rejoin (`start_i ≈ 1000 + lane_loss + fill`)
+        let gt3_base_s = 1115.0 + lmp2_cal.pit_costs.lane_loss_s;
         let on_track_gt3s: Vec<CarSimState> = (0..6)
             .map(|k| CarSimState {
                 vehicle_id: 200 + k,
                 laps: 9,
-                race_time_s: 1148.0 + 2.0 * k as f64,
+                race_time_s: gt3_base_s + 2.0 * k as f64,
                 fuel: fuel_for_laps(12, 2.0),
                 burn_per_lap: 2.0,
                 ..rival(medium())

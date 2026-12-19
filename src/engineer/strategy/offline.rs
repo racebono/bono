@@ -17,9 +17,9 @@
 use super::{
     Compound, CornerTyre, Move, PitServiceChoice, TyreFit, TyreInventory, WakeEvent,
     calibration::{
-        CarAhead, CarNow, DRAWS, Estimate, FitContext, FittedCalibration, LapDigest, LapPool,
-        LapRow, MEAN_DRAW, NEW_TYRE_LIFE_PCT, PitStopRecord, SessionId, SetConditions, fitted_life,
-        hats,
+        CarAhead, CarNow, DRAWS, Estimate, FitContext, FittedCalibration, LapConditions, LapDigest,
+        LapPool, LapRow, MEAN_DRAW, NEW_TYRE_LIFE_PCT, PitStopRecord, SessionId, SetConditions,
+        fitted_life, hats,
     },
     math::{KeyedRng, RngPurpose},
     priors::{KNOT_COUNT, KNOTS, ShippedPriors, StopModelParams},
@@ -667,10 +667,15 @@ fn fit_slopes(races: &[&Race]) -> Option<Slopes> {
     let mut car = 0;
     for race in races.iter().filter(|r| !r.src.online) {
         let energy = race.uses_energy();
+        let min_lap = if race.r.fit.tire_warmers == Some(false) {
+            4
+        } else {
+            2
+        };
         for &v in &race.cars {
             car += 1;
             for row in race.laps[&v].values() {
-                if !(clean_pace(row) && row.lap > 2 && row.heavy_damage != Some(true)) {
+                if !(clean_pace(row) && row.lap > min_lap) {
                     continue;
                 }
                 let load = match energy {
@@ -849,11 +854,12 @@ fn fit_pace(races: &[&Race], slopes: Option<&Slopes>) -> (ClassFit, Vec<(String,
             });
         }
         for k in 0..KNOT_COUNT {
-            // Measured: not negative, and narrower than the earlier prior
+            // Measured: >= 1e-4 (never zeroes out multiplicative age_scale column) and narrower
+            // than the earlier prior
             let earlier = earlier_sd("age_slope", curve, k);
             if let Some(e) = slopes
                 .and_then(|s| s.age[curve][k])
-                .filter(|e| e.mean >= 0.0 && TRANSFER_WIDEN * e.sd < earlier)
+                .filter(|e| accept_age_knot(*e, earlier))
             {
                 fit.age[curve][k] = Some(Estimate {
                     mean: e.mean,
@@ -880,6 +886,15 @@ fn fit_pace(races: &[&Race], slopes: Option<&Slopes>) -> (ClassFit, Vec<(String,
         }
     }
     (fit, passing)
+}
+
+/// Guard against writing near-zero or negative age-slope knots into `shipped_priors.json`,
+/// which would zero out the multiplicative `age_scale` design column.
+fn accept_age_knot(e: Estimate, earlier_sd: f64) -> bool {
+    e.mean.is_finite()
+        && e.sd.is_finite()
+        && e.mean >= 1e-4
+        && TRANSFER_WIDEN * e.sd < earlier_sd
 }
 
 /// The generic curve's earlier spread at a knot: a fit that isn't narrower measured nothing
@@ -1315,17 +1330,14 @@ fn fit_pit(races: &[&Race]) -> PitFit {
         });
         fit.energy_tyres_after_fill = Some(after);
     }
-    // The engine's own lane-loss reading over every race's stops (offline and online)
+    // The engine's own net-of-warmup lane-loss reading over every race's stops (offline and online)
     let mut lane = Vec::new();
+    let mut rng = KeyedRng::new(7, 0, 0, RngPurpose::ParamDraw);
     for race in races {
-        let costs = race.pool(None, None).estimate_pit_costs(
-            &race.r.fit.track,
-            &race.class,
-            race.uses_energy(),
-            None,
-            ShippedPriors::shipped(),
-        );
-        lane.push((costs.lane_loss_s, race.src.name));
+        let cal = race
+            .pool(None, None)
+            .fit(&race.r.fit, ShippedPriors::shipped(), &mut rng);
+        lane.push((cal.pit_costs.lane_loss_s, race.src.name));
     }
     fit.notes.push(format!("lane loss by race: {lane:?}"));
     let mut values: Vec<f64> = lane.iter().map(|l| l.0).collect();
@@ -2239,11 +2251,13 @@ fn writes_shipped_priors() {
 
 /// The shipped file's key order; keys not named here follow, alphabetically
 const KEY_ORDER: &[&str] = &[
-    "source", "generic", "classes", "LMP2", "Hyper", "GT3", "pace", "age_slope", "wear",
-    "dry_slick", "wet", "load", "per_litre", "per_litre_sd", "per_energy_pct", "per_energy_pct_sd", "mean", "sd", "pit", "lane_loss_s",
-    "lane_loss_sd_s", "refuel_rate_l_per_s", "refuel_rate_sd_l_per_s", "energy_rate_pct_per_s",
-    "tyre_change_s", "tyre_change_sd_s", "tyres_after_fuel", "energy_tyre_change_s",
-    "energy_tyre_change_sd_s", "energy_tyres_after_fill", "repair_s_per_severity", "passing",
+    "source", "generic", "classes", "sims", "LMP2", "Hyper", "GT3", "pace", "age_slope", "wear",
+    "dry_slick", "wet", "load", "per_litre", "per_litre_sd", "per_energy_pct", "per_energy_pct_sd",
+    "mean", "sd", "pit", "lane_loss_s", "lane_loss_sd_s", "refuel_rate_l_per_s",
+    "refuel_rate_sd_l_per_s", "energy_rate_pct_per_s", "tyre_change_s", "tyre_change_sd_s",
+    "tyres_after_fuel", "energy_tyre_change_s", "energy_tyre_change_sd_s",
+    "energy_tyres_after_fill", "repair_s_per_severity", "warmup", "rho", "g_log_per_c",
+    "g_log_per_c_sd", "blanket_c", "default_t_ss_dry_c", "default_t_ss_wet_c", "passing",
     "intercept", "intercept_sd", "per_pace_delta_s", "per_pace_delta_sd", "duel_loss_s",
     "min_blocked_gap_s", "stop_model", "lambda", "phi", "kappa", "delta", "bias",
 ];
@@ -2346,7 +2360,96 @@ fn back_test_recordings() {
         };
         failures.extend(search_moments(race, kind));
     }
+    // Watch-list diagnostics on non-held-out recordings (clamp lift, dry prior mean sensitivity,
+    // and wet-scale coupling on drying wet races)
+    print_watch_list_diagnostics(&races);
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Logs the agreed Phase 1 back-test watch list on non-held-out recordings:
+/// - clamp lift `E[max(0, T)] - max(0, E[T])` at decision laps,
+/// - sensitivity to generic dry `age_slope` prior mean (`0.0002`, `0.0003`, `0.0006`),
+/// - wet-scale coupling check on drying wet races (`stops/04-lmp2-75m-wet-start-dries`).
+fn print_watch_list_diagnostics(races: &[Race]) {
+    println!("\n=== Watch-list diagnostics ===");
+    for race in races {
+        let us = race.r.us;
+        let Some(&last) = race.last_lap.get(&us) else {
+            continue;
+        };
+        if last < 8 {
+            continue;
+        }
+        let check_lap = (last / 2).max(6);
+        let Ok((_, cal, _)) = root_at(race, us, check_lap) else {
+            continue;
+        };
+        let dry = Compound::from_name("Medium");
+        let wet = Compound::from_name("Wet");
+        let dry_terms = cal.fitted_lap_terms(&dry);
+        let wet_terms = cal.fitted_lap_terms(&wet);
+        let mut clamped_slopes = Vec::new();
+        for d in 0..DRAWS {
+            let s0 = cal.lap_time_s(
+                d,
+                us,
+                &LapConditions {
+                    compound: &dry,
+                    wetness: 0.0,
+                    tyre_age: 0.0,
+                    load: 50.0,
+                    faster_passed_by: 0.0,
+                    slower_passed: 0.0,
+                    track_c: 25.0,
+                },
+            );
+            let s10 = cal.lap_time_s(
+                d,
+                us,
+                &LapConditions {
+                    compound: &dry,
+                    wetness: 0.0,
+                    tyre_age: 10.0,
+                    load: 50.0,
+                    faster_passed_by: 0.0,
+                    slower_passed: 0.0,
+                    track_c: 25.0,
+                },
+            );
+            clamped_slopes.push((s10 / s0).ln() / 10.0);
+        }
+        let mean_clamped = clamped_slopes.iter().sum::<f64>() / clamped_slopes.len().max(1) as f64;
+        let clamp_lift = mean_clamped - dry_terms.age[0].mean.max(0.0);
+        println!(
+            "watch {}: L{check_lap} dry_age={:.5}±{:.5} clamp_lift={:+.5} load={:.6}±{:.6} wet_dry_age={:.5} warmup_d0_dry={:.1}C lane_loss={:.1}s",
+            race.src.name,
+            dry_terms.age[0].mean,
+            dry_terms.age[0].sd,
+            clamp_lift,
+            dry_terms.load.mean,
+            dry_terms.load.sd,
+            wet_terms.age[0].mean,
+            cal.warmup().d0_dry_c,
+            cal.pit_costs.lane_loss_s,
+        );
+    }
+    if let Some(race) = races.iter().find(|r| r.src.name == "stops/05-hypercar-90m-dry") {
+        let us = race.r.us;
+        for prior_mean in [0.0002_f64, 0.0003, 0.0006] {
+            let mut priors = ShippedPriors::shipped().clone();
+            priors.generic.age_slope.dry_slick.mean = [prior_mean; KNOT_COUNT];
+            let mut rng = KeyedRng::new(17, 0, 0, RngPurpose::ParamDraw);
+            let cal = race
+                .pool(race.end_s(us, 20), None)
+                .fit(&race.r.fit, &priors, &mut rng);
+            let hard = Compound::from_name("Hard");
+            let t = cal.fitted_lap_terms(&hard);
+            println!(
+                "watch dry_prior_sweep mean={prior_mean:.4} (05-hypercar L20, us={us}): post_age={:.5}±{:.5} load={:.6}",
+                t.age[0].mean, t.age[0].sd, t.load.mean
+            );
+        }
+    }
 }
 
 /// How many laps after the AI's switch the search's own switch may come (a choice)
@@ -3294,4 +3397,36 @@ fn thread_cpu_s() -> f64 {
     }
     #[cfg(not(windows))]
     f64::NAN
+}
+
+#[test]
+fn offline_age_knot_guard_rejects_near_zero_knots() {
+    assert!(!accept_age_knot(
+        Estimate {
+            mean: 5e-5,
+            sd: 1e-5,
+        },
+        0.0012
+    ));
+    assert!(!accept_age_knot(
+        Estimate {
+            mean: -1e-4,
+            sd: 1e-5,
+        },
+        0.0012
+    ));
+    assert!(accept_age_knot(
+        Estimate {
+            mean: 3e-4,
+            sd: 1e-4,
+        },
+        0.0012
+    ));
+    assert!(!accept_age_knot(
+        Estimate {
+            mean: 3e-4,
+            sd: 5e-4,
+        },
+        0.0012
+    ));
 }

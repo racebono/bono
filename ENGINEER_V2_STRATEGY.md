@@ -283,8 +283,11 @@ changed.
   - **Fuel added at a stop:** `(stationary_time − expected_tyre_time) × refuel_rate`, capped at
     `car_state.fuel_capacity` (sent for rivals). Ambiguous short stops carry both branches
     (fuel-only vs. partial-fuel + tyres) with their probabilities.
-- **Energy cars (Hypercar, GT3):** virtual energy is visible online; energy % proxies load
-  (builder verifies fuel-tracks-energy on an energy car recording).
+- **Energy cars (Hypercar, GT3):** virtual energy is visible online, while physical fuel mass
+  burns alongside it. The universal load prior is expressed in pure litres (`0.000255 ± 0.000064`
+  log lap time per litre, 25% spread); energy classes scale that litre prior by our own live
+  `Σ fuel_used_l / Σ energy_used_pct` ratio (`>= 2%` VE summed), falling back to
+  `per_energy_pct` only before clean green laps measure the ratio.
 
 #### 1.3 Lap-time, fuel/energy, pit-cost, tyre-life, and passing-chance fits
 - **Lap-time model:** one closed-form weighted ridge regression on `log(lap_time)` over green,
@@ -295,11 +298,13 @@ changed.
                 + car_session_deviation       (per car per session, shrunk to 0)
                 + compound × wetness          (piecewise linear at weather::STEPS knots)
                 + tyre_age × (compound × wetness)
-                + load × class_coeff          (fuel L or energy %)
+                + load × class_coeff          (universal pure-litre prior, scaled by live L/VE% on energy cars)
+                + track_evolution             (field-shared saturating ln(1 + t_min/20), <= 0, post-stop)
+                + cold_tyre_warmup            (g * force-weighted carcass deficit °C, >= 0)
                 + traffic_close               (used for fitting clean pace; replaced by track-order blocking in sim)
                 + traffic_lapped              (retained in sim for cross-class traffic)
                 + track_temperature
-                + our_deviations              (base, tyre-age slope per compound, wet pace)
+                + our_deviations              (base, kind-shared dry/wet tyre-age slope, wet pace)
                 + noise
   ```
   - **Informative offline priors, regularization & similarity weights *(Builder-check call)*:**
@@ -647,7 +652,17 @@ analyst digest and fallback model can read it in words without extra tools):
 
 Where the build departs from, or pins down, the design above.
 
-- **Priors:** `shipped_priors.json` is fitted from the LMU recordings in `D:\LMUData` by the
+- **Priors & general calibration (v2 update):** `shipped_priors.json` now ships universal
+  `generic` curves (empty `classes`, optional per-sim `sims` wetness overrides), a tightened
+  universal pure-litre load prior (`0.000255 ± 0.000064 / L`), a flat `0.0003` dry-slick
+  `age_slope` prior (`>= 1e-4` offline guard), a universal `warmup` thermal prior, and
+  net-of-warmup `lane_loss_s` (`27.5 s`). Same-weekend `earlier_laps` and local recording digests
+  (`<sim_dir>/.strategy-digests/`, max 64 files, up to 5 loaded off the UI thread) feed directly
+  into `WorkerMsg::Digest`. Per-corner cold-tyre warmup is calibrated live from carcass/optimal
+  temperatures (or post-stop residual decay when carcass telemetry is absent), applied lap-by-lap
+  in the simulator and `StopOptions::time_to_flag_s` (leaving `stop_time_s` and `PaceSums`
+  untouched), reset on both new and used garage tyres, and subtracted from `Batch::lane_loss_net`.
+- **Offline fitting history (v1 baseline):** `shipped_priors.json` was originally fitted from the LMU recordings in `D:\LMUData` by the
   ignored test `strategy::offline::writes_shipped_priors`, which rewrites the file (run it with
   `just test --release strategy::offline::writes_shipped_priors -- --ignored --nocapture`; about
   30 minutes, nearly all replaying the recordings, and much longer while another process reads

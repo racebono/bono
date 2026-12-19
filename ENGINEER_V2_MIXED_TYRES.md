@@ -48,7 +48,9 @@ weigh any per-corner stop on those asymmetric effects, from a set that may alrea
   engine to score one.
 - **A handling or balance penalty for mismatched corners.** No recording has the mixed laps to fit
   one, and a hand-set penalty would block real options such as `v2-5`'s Hard fronts with Medium
-  rears.
+  rears. Cold-tyre warmup on partial stops is handled proportionally per corner via
+  `CornerTyre.warmup_deficit_c` weighted by `CornerModel.weight` (`g · Σ w_c · D_c`, reset on both
+  new and used garage tyres, with `stop_time_s` unchanged).
 - **Corner calibration from Bono Cloud history.** This weekend's laps only, in this version.
 
 ## Anti-goals

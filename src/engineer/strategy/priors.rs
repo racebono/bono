@@ -28,10 +28,15 @@ static SHIPPED: LazyLock<ShippedPriors> = LazyLock::new(|| {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ShippedPriors {
-    /// For a class with no entry of its own
+    /// Universal default curves used across every sim and class
     pub generic: ClassPriors,
-    /// Keyed by the start of LMU's class name, so `LMP2` also covers `LMP2_ELMS`
+    /// Optional per-class prefix overrides (empty in shipped priors; kept for custom fixtures)
+    #[serde(default)]
     pub classes: BTreeMap<String, ClassPriors>,
+    /// Optional per-sim wetness pace overrides (e.g. sim-specific slick aquaplaning cliff),
+    /// defaulting to `generic.pace` for unseen sims
+    #[serde(default)]
+    pub sims: BTreeMap<String, CompoundCurves>,
     pub load: LoadCoeffPrior,
     pub pit: PitCostPrior,
     #[serde(default)]
@@ -189,6 +194,24 @@ impl ShippedPriors {
         self.class(class).pace.for_compound(compound)
     }
 
+    /// Sim-aware pace prior: uses an explicit class override if present, else a per-sim wetness
+    /// curve override from `sims` (case-insensitive), else `generic.pace`.
+    pub fn sim_pace_curve(&self, sim: &str, class: &str, compound: &Compound) -> &WetnessPriorCurve {
+        if let Some(cls) = self
+            .classes
+            .iter()
+            .filter(|(key, _)| class.starts_with(key.as_str()))
+            .max_by_key(|(key, _)| key.len())
+            .map(|(_, priors)| priors)
+        {
+            return cls.pace.for_compound(compound);
+        }
+        if let Some((_, curves)) = self.sims.iter().find(|(k, _)| k.eq_ignore_ascii_case(sim)) {
+            return curves.for_compound(compound);
+        }
+        self.generic.pace.for_compound(compound)
+    }
+
     /// The tyre-age slope prior for `compound` in `class`, or the generic class's
     pub fn age_slope_curve(&self, class: &str, compound: &Compound) -> &WetnessPriorCurve {
         self.class(class).age_slope.for_compound(compound)
@@ -300,7 +323,9 @@ mod tests {
 
     #[test]
     fn class_names_match_by_prefix_and_fall_back_to_generic() {
-        let p = ShippedPriors::shipped();
+        let mut p = ShippedPriors::shipped().clone();
+        let custom = p.generic.clone();
+        p.classes.insert("LMP2".into(), custom);
         let dry = Compound::from_name("Medium");
         let lmp2 = &p.classes["LMP2"].pace.dry_slick;
         // LMU's Imola class name
@@ -335,5 +360,43 @@ mod tests {
         ] {
             assert!(v.is_finite() && v > 0.0, "{pit:?}");
         }
+    }
+
+    #[test]
+    fn unseen_sim_and_class_names_use_universal_generic_prior() {
+        let p = ShippedPriors::shipped();
+        assert!(
+            p.classes.is_empty(),
+            "shipped priors should rely on universal generic curves instead of per-class duplicates"
+        );
+        let dry = Compound::from_name("Medium");
+        for cls in ["LMGT3", "GTP", "GTR 3", "class 1703", "Innovative", "LMP2_ELMS"] {
+            assert!(
+                std::ptr::eq(p.pace_curve(cls, &dry), &p.generic.pace.dry_slick),
+                "{cls} should resolve to universal generic pace curve"
+            );
+        }
+        let age = &p.generic.age_slope.dry_slick;
+        assert!(
+            age.mean
+                .iter()
+                .all(|&m| m >= 1e-4 && (m - age.mean[0]).abs() < 1e-12),
+            "generic dry_slick age_slope mean must be flat and >= 1e-4 across knots: {:?}",
+            age.mean
+        );
+        let tightest = age
+            .mean
+            .iter()
+            .zip(&age.sd)
+            .map(|(m, s)| s / m)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (tightest * age.mean[0] - age.sd[0]).abs() < 1e-12,
+            "flat dry_slick mean must keep age_scale_sd * mean[0] == sd[0]"
+        );
+        assert!(std::ptr::eq(
+            p.sim_pace_curve("unseen-sim", "GTP", &dry),
+            &p.generic.pace.dry_slick
+        ));
     }
 }
