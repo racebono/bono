@@ -3366,12 +3366,12 @@ mod tests {
         settle().await;
         // Pre-staged with the brief
         assert_eq!(game.energy(), 60.0);
-        // The use drifted more than half a lap: topped up at the lap's end
+        // The use drifted up: topped up at the lap's end
         worker.push_state(lap(3, 70.0));
         settle().await;
         assert_eq!(game.energy(), 70.0);
-        // Within half a lap: left as set
-        worker.push_state(lap(4, 73.0));
+        // Down within half a lap: left as set
+        worker.push_state(lap(4, 67.0));
         settle().await;
         assert_eq!((game.energy(), game.writes()), (70.0, 2));
         // The pilot set it on the MFD: theirs until the stop
