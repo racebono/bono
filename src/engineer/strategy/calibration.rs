@@ -88,7 +88,7 @@ const LANE_LOSS_WETNESS_FLAT_TOL_PCT: f64 = 5.0;
 const MIN_STOP_TOLERANCE_S: f64 = 1.0;
 
 /// A session of a recording, as `race_state` names it
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SessionId {
     /// `race_state.session_type`: test, practice, qualifying, warmup or race
     pub session_type: String,
@@ -98,7 +98,8 @@ pub struct SessionId {
 
 /// One lap of one car. Each field names the column it comes from; the derived thread fills them
 /// as `lap_stats` gains rows
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LapRow {
     pub session: SessionId,
     /// `race_state.track`
@@ -192,7 +193,7 @@ pub struct LapRow {
 }
 
 /// The same-class car directly ahead of a car as a lap began
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CarAhead {
     pub vehicle_id: i64,
     /// How far behind it the car was on track
@@ -202,7 +203,8 @@ pub struct CarAhead {
 }
 
 /// One pit stop of one car
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PitStopRecord {
     pub session: SessionId,
     /// `race_state.track`
@@ -243,12 +245,95 @@ pub struct PitStopRecord {
 }
 
 /// Laps and stops from one saved recording in Bono Cloud, fetched off the UI thread
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LapDigest {
     /// The recording it came from: a digest ingested again replaces the one before
     pub source: String,
+    #[serde(default)]
     pub laps: Vec<LapRow>,
+    #[serde(default)]
     pub stops: Vec<PitStopRecord>,
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self {
+            session_type: String::new(),
+            number: 0,
+        }
+    }
+}
+
+impl Default for LapRow {
+    fn default() -> Self {
+        Self {
+            session: SessionId::default(),
+            track: String::new(),
+            vehicle_id: 0,
+            lap: 0,
+            is_player: false,
+            car_model: String::new(),
+            class: String::new(),
+            time_s: None,
+            complete: false,
+            green: false,
+            invalid: false,
+            pit: false,
+            refuelled: false,
+            contact: false,
+            off_track: false,
+            flat: false,
+            held_up: false,
+            close_ahead_share: None,
+            same_class_close: false,
+            slower_passed: 0,
+            faster_passed_by: 0,
+            front_compound: None,
+            rear_compound: None,
+            wetness_avg_pct: None,
+            track_temp_c: None,
+            fuel_start_l: None,
+            fuel_used_l: None,
+            energy_start_pct: None,
+            energy_used_pct: None,
+            gap_ahead_end_s: None,
+            in_garage: false,
+            fuel_use_multiplier: None,
+            tyre_wear_multiplier: None,
+            game_build: None,
+            heavy_damage: None,
+            lapped_by_faster_class: None,
+            class_car_ahead: None,
+            wear_pct: None,
+            start_s: None,
+            wheel_life_start_pct: [None; 4],
+            wheel_life_end_pct: [None; 4],
+            wheel_force_n: [None; 4],
+            wheel_carcass_c: [None; 4],
+            wheel_surface_c: [None; 4],
+            wheel_optimal_c: [None; 4],
+        }
+    }
+}
+
+impl Default for PitStopRecord {
+    fn default() -> Self {
+        Self {
+            session: SessionId::default(),
+            track: String::new(),
+            class: String::new(),
+            vehicle_id: 0,
+            is_player: false,
+            lap: 0,
+            stationary_s: None,
+            fuel_added_l: None,
+            energy_added_pct: None,
+            compound_before: None,
+            compound_after: None,
+            corners_changed: None,
+            repaired: None,
+        }
+    }
 }
 
 /// A car as it is now, from `cars_now`
@@ -423,6 +508,15 @@ impl LapPool {
                 .insert((stop.session.clone(), stop.vehicle_id, stop.lap), stop);
         }
         self.history.insert(digest.source, batch);
+    }
+
+    /// Snapshot this weekend's live laps and stops as a persistable [`LapDigest`]
+    pub fn weekend_digest(&self, source: String) -> LapDigest {
+        LapDigest {
+            source,
+            laps: self.weekend.laps.values().cloned().collect(),
+            stops: self.weekend.stops.values().cloned().collect(),
+        }
     }
 
     /// The shipped pit costs, moved by every stop in the pool, history included: the pit-lane

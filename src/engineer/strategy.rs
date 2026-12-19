@@ -5,6 +5,7 @@
 //! Plain Rust over data passed in, keeping no globals.
 
 pub mod calibration;
+pub mod digest;
 pub mod math;
 #[cfg(test)]
 mod offline;
@@ -15,7 +16,7 @@ pub mod worker;
 
 /// A tyre compound as LMU names it. Names differ by car and language, so only wet or dry is read
 /// from the name.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Compound {
     /// The name as the standings or the pit menu give it
     pub name: String,

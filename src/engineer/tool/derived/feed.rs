@@ -309,6 +309,8 @@ pub(super) struct Feed {
     followed: Followed,
     /// The last tick failed: told once, not on every tick
     failing: bool,
+    /// `(epoch, class, track)` for which weekend `earlier_laps` and local cached digests were sent
+    digests_loaded_for: Option<(Option<i64>, String, String)>,
 }
 
 impl Feed {
@@ -317,6 +319,7 @@ impl Feed {
         Ok(Self {
             followed: Followed::default(),
             failing: false,
+            digests_loaded_for: None,
         })
     }
 
@@ -384,6 +387,51 @@ impl Feed {
                 cal.pit_costs.repair_s_per_severity
             });
         let state = f.live_state(conn, &now, shared, repair_s_per_severity)?;
+        let digest_key = (f.epoch, state.fit.class.clone(), state.fit.track.clone());
+        if self.digests_loaded_for.as_ref() != Some(&digest_key)
+            && !state.fit.class.is_empty()
+            && !state.fit.track.is_empty()
+        {
+            self.digests_loaded_for = Some(digest_key);
+            let car_model = state
+                .fit
+                .cars
+                .iter()
+                .find(|c| c.is_player)
+                .and_then(|c| c.car_model.as_deref())
+                .unwrap_or("");
+            if let Ok(Some(weekend_earlier)) = crate::engineer::strategy::digest::from_earlier_laps(
+                conn,
+                &now.track,
+                &state.fit.class,
+                car_model,
+                now.us,
+                now.game_build,
+                now.fuel_multiplier,
+                now.tyre_multiplier,
+            ) {
+                handle.send(WorkerMsg::Digest(weekend_earlier));
+            }
+            if let (Some(sim_dir), Some(raw_stem)) = (
+                shared.path.parent(),
+                shared.path.file_stem().and_then(|s| s.to_str()),
+            ) {
+                let stem = raw_stem.strip_suffix(".live").unwrap_or(raw_stem);
+                handle.send(WorkerMsg::SetDigestTarget {
+                    dir: sim_dir.to_path_buf(),
+                    stem: stem.to_owned(),
+                });
+                for d in crate::engineer::strategy::digest::load_matching(
+                    sim_dir,
+                    stem,
+                    &state.fit.class,
+                    &now.track,
+                    5,
+                ) {
+                    handle.send(WorkerMsg::Digest(d));
+                }
+            }
+        }
         let laps = noted_laps(conn, &now)?;
         let stops = f.new_stops(conn, &now)?;
         if !laps.is_empty() {

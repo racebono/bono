@@ -98,9 +98,13 @@ pub enum WorkerMsg {
     Laps(Vec<LapRow>),
     /// Pit stops completed since
     Stops(Vec<PitStopRecord>),
-    /// A saved recording's laps and stops from Bono Cloud
-    #[allow(dead_code)] // sent by the Bono Cloud sync, still to be built
+    /// A saved recording's laps and stops (same-weekend earlier sessions or local history)
     Digest(LapDigest),
+    /// Target directory and recording stem for persisting this weekend's digest off the UI thread
+    SetDigestTarget {
+        dir: std::path::PathBuf,
+        stem: String,
+    },
     /// The session now, with what changed since the last: each wake-up re-roots the search on
     /// this state (or a newer one in the same burst). Only the newest state of a burst counts;
     /// its wake-ups are coalesced (see [`priority`]). Empty `wakes` only update the state, but
@@ -295,6 +299,10 @@ struct Worker {
     unfitted: bool,
     /// When the last fit ran
     fitted_at: Option<Instant>,
+    /// Directory and stem for persisting this weekend's digest off the UI thread
+    digest_target: Option<(std::path::PathBuf, String)>,
+    /// New live laps or stops arrived since the last digest save
+    digest_dirty: bool,
 }
 
 impl Worker {
@@ -324,7 +332,25 @@ impl Worker {
             stalled: false,
             unfitted: false,
             fitted_at: None,
+            digest_target: None,
+            digest_dirty: false,
         }
+    }
+
+    fn persist_digest(&mut self) {
+        if !self.digest_dirty {
+            return;
+        }
+        let Some((dir, stem)) = &self.digest_target else {
+            return;
+        };
+        let digest = self.pool.weekend_digest(stem.clone());
+        if !digest.laps.is_empty()
+            && let Err(e) = super::digest::save(dir, stem, &digest)
+        {
+            log::debug!("Failed to save strategy digest: {e:#}");
+        }
+        self.digest_dirty = false;
     }
 
     /// Takes the messages waiting, a step's worth at a time, until shut down. While there's
@@ -340,12 +366,18 @@ impl Worker {
                 match recv.try_recv() {
                     Ok(msg) => Some(msg),
                     Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Disconnected) => {
+                        self.persist_digest();
+                        return;
+                    }
                 }
             } else {
                 match recv.recv() {
                     Ok(msg) => Some(msg),
-                    Err(_) => return,
+                    Err(_) => {
+                        self.persist_digest();
+                        return;
+                    }
                 }
             };
             let mut inbox = Inbox::default();
@@ -353,6 +385,7 @@ impl Worker {
                 self.take(msg, &mut inbox);
             }
             if inbox.shutdown {
+                self.persist_digest();
                 return;
             }
             if catch_unwind(AssertUnwindSafe(|| self.step(inbox))).is_err() {
@@ -372,6 +405,9 @@ impl Worker {
     fn take(&mut self, msg: WorkerMsg, inbox: &mut Inbox) {
         match msg {
             WorkerMsg::Laps(rows) => {
+                if !rows.is_empty() {
+                    self.digest_dirty = true;
+                }
                 for row in rows {
                     self.note_compound(&row);
                     *self.class_versions.entry(row.class.clone()).or_default() += 1;
@@ -380,6 +416,9 @@ impl Worker {
                 inbox.new_rows = true;
             }
             WorkerMsg::Stops(stops) => {
+                if !stops.is_empty() {
+                    self.digest_dirty = true;
+                }
                 for stop in stops {
                     *self.class_versions.entry(stop.class.clone()).or_default() += 1;
                     self.pool.push_stop(stop);
@@ -421,6 +460,9 @@ impl Worker {
                 }
             }
             WorkerMsg::CustomPlan { plan, reply } => inbox.queries.push((plan, reply)),
+            WorkerMsg::SetDigestTarget { dir, stem } => {
+                self.digest_target = Some((dir, stem));
+            }
             WorkerMsg::Shutdown => inbox.shutdown = true,
         }
     }
@@ -450,6 +492,9 @@ impl Worker {
             (self.live.as_ref()).is_none_or(|old| old.fit.session != live.fit.session)
         });
         if started {
+            if self.live.is_some() {
+                self.persist_digest();
+            }
             self.search = None;
             self.prev_best = None;
             self.stop_probs.clear();
@@ -1855,5 +1900,47 @@ mod tests {
         );
         worker.step(inbox3);
         assert!(worker.other_fitted.is_empty());
+    }
+
+    #[test]
+    fn worker_ingests_and_persists_digest_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handle = spawn(None, SearchConfig::default());
+        handle.send(WorkerMsg::SetDigestTarget {
+            dir: dir.path().to_path_buf(),
+            stem: "watkins-test".into(),
+        });
+        handle.send(WorkerMsg::Laps(vec![
+            crate::engineer::strategy::calibration::LapRow {
+                session: SessionId {
+                    session_type: "race".into(),
+                    number: 1,
+                },
+                track: "Watkins Glen".into(),
+                vehicle_id: 1,
+                lap: 5,
+                is_player: true,
+                car_model: "Ferrari 499P".into(),
+                class: "Hyper".into(),
+                time_s: Some(95.0),
+                complete: true,
+                green: true,
+                front_compound: Some(Compound::from_name("Hard")),
+                rear_compound: Some(Compound::from_name("Hard")),
+                wetness_avg_pct: Some(0.0),
+                track_temp_c: Some(27.0),
+                ..Default::default()
+            },
+        ]));
+        drop(handle);
+        let loaded = crate::engineer::strategy::digest::load_matching(
+            dir.path(),
+            "other-run",
+            "Hyper",
+            "Watkins Glen",
+            5,
+        );
+        assert_eq!(loaded.len(), 1, "expected persisted digest on shutdown");
+        assert_eq!(loaded[0].laps.len(), 1);
     }
 }
