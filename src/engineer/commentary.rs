@@ -36,7 +36,11 @@ pub struct QueuedCommentary {
     pub baseline_session_time_s: f64,
     /// Still worth hearing once the player has finished
     pub allow_after_finish: bool,
-    /// About a live gap, pass, stop, lap or corner note that's past within seconds: it ages out
-    /// sooner than season/session milestones (`!MomentKind::keeps()`)
-    pub time_sensitive: bool,
+    /// Warns the pilot of something to act on (see [`CommentaryMoment::warning`]): it waits longer
+    /// for a straight than the rest
+    ///
+    /// [`CommentaryMoment::warning`]: pulse::CommentaryMoment::warning
+    pub warning: bool,
+    /// The player's place in class that it's only true in, if it's about a pass or a battle
+    pub place: Option<i64>,
 }

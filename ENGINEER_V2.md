@@ -183,8 +183,11 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
      through the provider's stateless Easy client with zero tool rounds and zero retries. Easy may
      answer `[SILENCE]`, and an active pilot turn cancels any in-flight remark.
    - It's the speech scheduler's last lane, behind the spotter, the pilot, the Analyst's calls and
-     scheduled turns. A remark waits for a straight for at most 35 s, an Analyst call drops it, and
-     one cut into doesn't resume. Played, it's in `SpokenTranscript` like a proactive call.
+     scheduled turns. A remark waits for a straight long enough for it for at most 45 s, or 90 s
+     if it's a warning (fuel, tyres, track limits), and Easy is told 16 words so most straights do.
+     A warning goes alone. An Analyst call drops a remark, as does a change of place for one about a
+     pass or a battle, and one cut into doesn't resume. Played, it's in `SpokenTranscript` like a
+     proactive call.
 7. **Evaluation.** It decides when the branch is fully implemented. It measures p90 and graded
    accuracy against today's engineer on recorded races and the synthetic fixtures, with the
    wrench scenarios held out.

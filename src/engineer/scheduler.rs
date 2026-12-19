@@ -9,10 +9,13 @@ use crate::engineer::{
 };
 use std::time::Instant;
 
-/// The oldest a commentary remark may be when it's said (s): what it's about is past by then
-const MAX_COMMENTARY_AGE_S: f64 = 35.0;
-/// The same for a remark about a gap, a pass or a stop, whose figures are out in seconds
-const MAX_TIME_SENSITIVE_COMMENTARY_AGE_S: f64 = 20.0;
+/// The oldest a commentary remark may be when it's said (s): what it's about is past by then. The
+/// straights that fit one of the length Easy is told (some 7 s) can be 40 s apart on a twisty lap.
+const MAX_COMMENTARY_AGE_S: f64 = 45.0;
+/// The same for a warning (fuel, tyres, track limits), as true a lap later: about a lap, so it gets
+/// the longest straight whatever its length. No more than the commentary waits for an outcome
+/// (`CommentaryThresholds::outcome_within_s`), or a newer remark would replace it.
+const MAX_WARNING_AGE_S: f64 = 90.0;
 /// Seconds kept clear before each braking point: the pilot's headspace before the board
 pub const BRAKE_BUFFER_S: f64 = 1.5;
 /// Speed below which the car counts as stopped (m/s), free to talk to even inside a braking zone
@@ -296,6 +299,8 @@ pub struct SchedulerContext<'a> {
     pub last_impact_s: Option<f64>,
     /// The player has finished: so is the commentary, but for what it says about that
     pub player_finished: bool,
+    /// The player's place in class: a remark about a pass or a battle is untrue in another
+    pub class_position: Option<i64>,
     /// Session time of the pilot's latest question in this session: a normal proactive call
     /// written before it is stale (see [`asked_since`])
     pub pilot_asked_s: Option<f64>,
@@ -387,15 +392,15 @@ pub fn asked_since(call: &QueuedCall, pilot_asked_s: Option<f64>) -> bool {
 }
 
 /// Whether the commentary `remark`, waiting since `enqueued_wall`, is no longer worth saying: too
-/// old, the car in trouble or hit since it was written, or its session or the player's part in it
-/// is over
+/// old, the player in another place than the one it's about, the car in trouble or hit since it was
+/// written, or its session or the player's part in it is over
 fn is_commentary_stale(
     remark: &QueuedCommentary,
     enqueued_wall: Instant,
     ctx: &SchedulerContext<'_>,
 ) -> bool {
-    let max_age_s = match remark.time_sensitive {
-        true => MAX_TIME_SENSITIVE_COMMENTARY_AGE_S,
+    let max_age_s = match remark.warning {
+        true => MAX_WARNING_AGE_S,
         false => MAX_COMMENTARY_AGE_S,
     };
     // Wall-clock too, for a sim paused with its clock frozen
@@ -404,12 +409,14 @@ fn is_commentary_stale(
         track.epoch != remark.epoch
             || track.session_time_s >= remark.baseline_session_time_s + max_age_s
     });
+    let moved = (remark.place.zip(ctx.class_position)).is_some_and(|(about, now)| about != now);
     let troubled = [ctx.car_trouble_since_s, ctx.last_impact_s]
         .into_iter()
         .flatten()
         .any(|at| at > remark.baseline_session_time_s);
     ctx.epoch_crossed
         || elsewhere
+        || moved
         || waited.as_secs_f64() >= max_age_s
         || (!remark.allow_after_finish && (ctx.player_finished || troubled))
 }
@@ -988,6 +995,7 @@ mod tests {
             car_trouble_since_s: None,
             last_impact_s: None,
             player_finished: false,
+            class_position: None,
             pilot_asked_s: None,
         }
     }
@@ -1008,7 +1016,8 @@ mod tests {
             epoch: 1,
             baseline_session_time_s: 100.0,
             allow_after_finish: false,
-            time_sensitive: false,
+            warning: false,
+            place: None,
         }
     }
 
@@ -1080,17 +1089,17 @@ mod tests {
         let track = track();
         // The sim is paused, its clock frozen
         let later = |s| now + Duration::from_secs(s);
-        assert!(!dropped(&ctx(later(34), Some(&track))));
-        assert!(dropped(&ctx(later(35), Some(&track))));
-        assert!(dropped(&ctx(later(35), None)));
+        assert!(!dropped(&ctx(later(44), Some(&track))));
+        assert!(dropped(&ctx(later(45), Some(&track))));
+        assert!(dropped(&ctx(later(45), None)));
         // Replayed fast: the session's clock
         let at = |session_time_s, epoch| TrackNow {
             session_time_s,
             epoch,
             ..track.clone()
         };
-        assert!(!dropped(&ctx(now, Some(&at(134.0, 1)))));
-        assert!(dropped(&ctx(now, Some(&at(135.0, 1)))));
+        assert!(!dropped(&ctx(now, Some(&at(144.0, 1)))));
+        assert!(dropped(&ctx(now, Some(&at(145.0, 1)))));
         // Another session
         assert!(dropped(&ctx(now, Some(&at(100.0, 2)))));
         let crossed = SchedulerContext {
@@ -1101,31 +1110,114 @@ mod tests {
     }
 
     #[test]
-    fn time_sensitive_commentary_ages_out_in_20s_while_the_rest_keeps_35s() {
+    fn a_warning_waits_90s_while_other_commentary_ages_out_in_45s() {
         let now = Instant::now();
         let track = track();
-        let dropped = |sensitive: bool, ctx: &SchedulerContext<'_>| {
+        let dropped = |warning: bool, ctx: &SchedulerContext<'_>| {
             let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
-            let remark = QueuedCommentary {
-                time_sensitive: sensitive,
-                ..remark(1)
-            };
-            scheduler.enqueue_commentary(remark, now);
+            scheduler.enqueue_commentary(QueuedCommentary { warning, ..remark(1) }, now);
             scheduler.set_commentary_ready(audio(3.0));
             // Even while something else is heard
             let busy = SchedulerContext { spotter_busy: true, ..*ctx };
             scheduler.step(&busy, never).commentary_dropped == Some(1)
         };
-        let later = |s| now + Duration::from_secs(s);
         // Waited out in the scheduler
-        assert!(!dropped(true, &ctx(later(19), Some(&track))));
-        assert!(dropped(true, &ctx(later(20), Some(&track))));
-        assert!(!dropped(false, &ctx(later(34), Some(&track))));
+        let later = |s| now + Duration::from_secs(s);
+        assert!(!dropped(false, &ctx(later(44), Some(&track))));
+        assert!(dropped(false, &ctx(later(45), Some(&track))));
+        assert!(!dropped(true, &ctx(later(89), Some(&track))));
+        assert!(dropped(true, &ctx(later(90), Some(&track))));
         // Or gone by on the session's clock
         let at = |session_time_s| TrackNow { session_time_s, ..track.clone() };
-        assert!(!dropped(true, &ctx(now, Some(&at(119.0)))));
-        assert!(dropped(true, &ctx(now, Some(&at(120.0)))));
-        assert!(!dropped(false, &ctx(now, Some(&at(120.0)))));
+        assert!(dropped(false, &ctx(now, Some(&at(145.0)))));
+        assert!(!dropped(true, &ctx(now, Some(&at(189.0)))));
+        assert!(dropped(true, &ctx(now, Some(&at(190.0)))));
+    }
+
+    #[test]
+    fn commentary_about_a_place_drops_once_the_player_is_in_another() {
+        let now = Instant::now();
+        let track = track();
+        let said = |place, class_position| {
+            let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
+            scheduler.enqueue_commentary(QueuedCommentary { place, ..remark(1) }, now);
+            scheduler.set_commentary_ready(audio(3.0));
+            let ctx = SchedulerContext { class_position, ..ctx(now, Some(&track)) };
+            let out = scheduler.step(&ctx, never);
+            assert_eq!(remarked(&out).is_none(), out.commentary_dropped == Some(1));
+            remarked(&out).is_some()
+        };
+        assert!(said(Some(4), Some(4)));
+        assert!(!said(Some(4), Some(5)), "the place was lost again");
+        // Not known, or not about a place
+        assert!(said(Some(4), None));
+        assert!(said(None, Some(5)));
+    }
+
+    /// Where a remark raised `from` s into a 95 s lap and ready 3 s later is said, if it is:
+    /// the seconds it waited, and the quiet ones left there. The lap has the quiet windows of one
+    /// driven at Watkins Glen: 20 s after the first corner, then none over 8 s for a minute.
+    fn said_on_a_twisty_lap(from: f64, duration_s: f64, warning: bool) -> Option<(f64, f64)> {
+        const SPEED: f64 = 50.0;
+        const LAP_S: f64 = 95.0;
+        // Braking from, back on the power at (s)
+        let zones = [
+            (2.6, 6.2),
+            (27.3, 35.9),
+            (41.1, 44.3),
+            (50.7, 55.1),
+            (64.1, 68.0),
+            (72.0, 76.4),
+            (85.9, 88.3),
+        ]
+        .map(|(brake, power)| (brake * SPEED, power * SPEED));
+        let brake = |d: f64| zones.iter().map(|&(from, to)| within(from..to, d)).sum::<f64>();
+        let windows = drive(LAP_S * SPEED, |_| SPEED, brake, |d| 1.0 - brake(d)).windows(&zones);
+
+        let start = Instant::now();
+        let mut scheduler = SpeechScheduler::<&'static str, ()>::new();
+        scheduler.enqueue_commentary(QueuedCommentary { warning, ..remark(1) }, start);
+        scheduler.set_commentary_ready(audio(duration_s));
+        (0..).find_map(|tick| {
+            let waited = 3.0 + f64::from(tick) * 0.1;
+            let lap_distance_m = ((from + waited) % LAP_S) * SPEED;
+            let sample = windows.query(lap_distance_m);
+            let track = TrackNow {
+                session_time_s: 100.0 + waited,
+                lap_distance_m,
+                braking: brake(lap_distance_m) > 0.0,
+                time_to_next_brake_s: sample.time_to_next_brake_s,
+                max_quiet_window_s: sample.max_quiet_window_s,
+                at_longest_window_entry: sample.at_longest_window_entry,
+                ..track()
+            };
+            let now = start + Duration::from_secs_f64(waited);
+            let out = scheduler.step(&ctx(now, Some(&track)), never);
+            match (remarked(&out), out.commentary_dropped) {
+                (Some(_), _) => Some(Some((waited, sample.time_to_next_brake_s.unwrap()))),
+                (None, Some(_)) => Some(None),
+                (None, None) => None,
+            }
+        })?
+    }
+
+    #[test]
+    fn a_twisty_lap_drops_no_short_remark_or_long_warning_and_none_runs_into_braking() {
+        for from in (0..95).map(f64::from) {
+            // A remark of the length Easy is told, wherever on the lap it's raised
+            let (_, left) = said_on_a_twisty_lap(from, 7.0, false)
+                .unwrap_or_else(|| panic!("dropped from {from} s"));
+            assert!(left >= 7.0, "{left} s left from {from} s");
+            // The fuel's tight, at length: only the longest straight takes it
+            let (_, left) = said_on_a_twisty_lap(from, 10.0, true)
+                .unwrap_or_else(|| panic!("the warning dropped from {from} s"));
+            assert!(left >= 10.0, "{left} s left from {from} s");
+        }
+        // Raised just too late for that straight: the warning waits for it a lap, where a routine
+        // remark as long is dropped
+        assert_eq!(said_on_a_twisty_lap(20.0, 10.0, false), None);
+        let (waited, _) = said_on_a_twisty_lap(20.0, 10.0, true).unwrap();
+        close(waited, 95.0 - 20.0 + 6.2, 0.3);
     }
 
     #[test]

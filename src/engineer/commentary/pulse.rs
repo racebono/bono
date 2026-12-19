@@ -354,6 +354,19 @@ impl MomentKind {
         )
     }
 
+    /// Something for the pilot to act on, as true a lap later: the closing laps too, with the
+    /// fuel tight
+    fn warns(self, s: &PulseSample, t: &CommentaryThresholds) -> bool {
+        match self {
+            Self::TrackLimitWarning
+            | Self::TyreIgnoredWarning
+            | Self::TyreOrBrakeDrift
+            | Self::FuelMarginTight => true,
+            Self::ClosingLaps => fuel_tight(s, t),
+            _ => false,
+        }
+    }
+
     /// Takes the place of a remark being written
     fn supersedes(self) -> bool {
         matches!(self, Self::ChequeredFlag | Self::TrackLimitWarning)
@@ -373,8 +386,11 @@ pub struct CommentaryMoment {
     pub bypasses_cooldown: bool,
     /// Still worth hearing once the player has finished
     pub allow_after_finish: bool,
-    /// About something that's past within seconds: not a kind that [`MomentKind::keeps`]
-    pub time_sensitive: bool,
+    /// A warning ([`MomentKind::warns`]), which comes with nothing else
+    pub warning: bool,
+    /// The player's place in class, for a moment about a pass or a battle: untrue once that has
+    /// changed
+    pub place: Option<i64>,
     /// Takes the place of a remark being written
     pub priority_supersede: bool,
 }
@@ -606,6 +622,7 @@ impl PulseTracker {
         let heat = kinds.contains(&MomentKind::TyreOrBrakeDrift) && session.stint.heat_called;
         session.handed_over = Some((id, sample.session_time_s, heat));
         let texts = raised.iter().map(|raised| raised.text.as_str());
+        let placed = raised.iter().any(|raised| raised.about.is_some());
         Some(CommentaryMoment {
             id,
             epoch: sample.epoch,
@@ -613,7 +630,8 @@ impl PulseTracker {
             summary: unbracket(&texts.collect::<Vec<_>>().join("; ")),
             bypasses_cooldown: raised.iter().any(|raised| raised.bypasses),
             allow_after_finish: kinds.contains(&MomentKind::ChequeredFlag),
-            time_sensitive: kinds.iter().any(|kind| !kind.keeps()),
+            warning: kinds.iter().any(|kind| kind.warns(sample, t)),
+            place: sample.class_position.filter(|_| placed),
             priority_supersede: kinds.iter().any(|kind| kind.supersedes()),
             kinds,
         })
@@ -1275,6 +1293,12 @@ impl Session {
             return None;
         }
         let mut raised = std::mem::take(&mut self.waiting);
+        // A warning goes alone: short, and nothing in it out of date while it waits for a straight.
+        // The rest waits its turn.
+        if raised.iter().any(|raised| raised.kind.warns(s, t)) {
+            (raised, self.waiting) =
+                (raised.into_iter()).partition(|raised| raised.kind.warns(s, t));
+        }
         raised.sort_by_key(|raised| raised.kind);
         raised.truncate(MAX_KINDS);
         for raised in &mut raised {
@@ -1332,11 +1356,12 @@ fn told(raised: &Raised, s: &PulseSample, t: &CommentaryThresholds) -> Option<St
             Some(format!("The pilot's {name}: {text}{place}"))
         }
         MomentKind::ClosingLaps => {
-            let fuel = match fuel_tight(s, t) {
-                true => ", fuel is tight to the flag",
-                false => "",
-            };
-            Some(format!("{}{}{fuel}", to_go(s, t)?, standing(s)))
+            let to_go = to_go(s, t)?;
+            Some(match fuel_tight(s, t) {
+                // No figures: it may wait a lap to be said
+                true => "Fuel is tight to the flag, in the closing laps".into(),
+                false => format!("{to_go}{}", standing(s)),
+            })
         }
         MomentKind::ConsistentStint if !s.is_race() => Some(text.clone()),
         MomentKind::EarlySettle | MomentKind::Halfway | MomentKind::ConsistentStint => {
@@ -2164,8 +2189,51 @@ mod tests {
             run.s.fuel_margin_laps = Some(0.05);
             let moment = run.end_lap(102.0, false).or_else(|| run.wait(3));
             match analyst {
-                false => assert_eq!(moment.unwrap().kinds, [MomentKind::FuelMarginTight]),
+                false => {
+                    let moment = moment.unwrap();
+                    assert_eq!(moment.kinds, [MomentKind::FuelMarginTight]);
+                    assert!(moment.warning);
+                }
                 true => assert_eq!(moment, None),
+            }
+        }
+    }
+
+    #[test]
+    fn closing_laps_with_the_fuel_tight_are_a_warning_said_alone() {
+        for (margin, passed) in [(0.05, false), (0.05, true), (2.0, false), (2.0, true)] {
+            let mut run = Run::new("lmu", "race");
+            run.quiet.analyst_running = true;
+            run.s.total_session_s = Some(3600.0);
+            run.s.time_left_s = Some(700.0);
+            run.s.rival_ahead = rival(7, "Moreau", 0.4);
+            run.s.rival_behind = rival(8, "Fischer", 3.0);
+            run.tick();
+            run.s.fuel_margin_laps = Some(margin);
+            if passed {
+                run.s.class_position = Some(4);
+                run.s.rival_ahead = rival(6, "Costa", 5.0);
+                run.s.rival_behind = rival(7, "Moreau", 0.4);
+                assert_eq!(run.wait(11), None);
+            }
+            run.s.time_left_s = Some(590.0);
+            let moment = run.wait(4).expect("ten minutes to go");
+            let tight = margin < 1.0;
+            assert_eq!(moment.warning, tight);
+            if tight {
+                assert_eq!(moment.kinds, [MomentKind::ClosingLaps]);
+                assert_eq!(moment.summary, "Fuel is tight to the flag, in the closing laps");
+                // A pass lost again before it's said doesn't take the warning with it
+                assert_eq!(moment.place, None);
+                // Nor is the pass lost: it waits its turn
+                let waiting = &run.tracker.session.as_ref().unwrap().waiting;
+                let waiting = waiting.iter().map(|raised| raised.kind).collect::<Vec<_>>();
+                let pass: &[MomentKind] = if passed { &[MomentKind::PositionChange] } else { &[] };
+                assert_eq!(waiting, pass);
+            } else {
+                assert!(moment.summary.contains("10 minutes to go, P"), "{}", moment.summary);
+                assert_eq!(moment.kinds.contains(&MomentKind::PositionChange), passed);
+                assert_eq!(moment.place, passed.then_some(4));
             }
         }
     }
@@ -2218,7 +2286,7 @@ mod tests {
         (run.s.time_left_s, run.s.laps_left) = (Some(600.0), Some(5));
         let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
         assert_eq!(moment.kinds, [MomentKind::RepeatedCornerLoss]);
-        assert!(moment.time_sensitive);
+        assert!(!moment.warning);
     }
 
     #[test]
@@ -2509,7 +2577,7 @@ mod tests {
         // Before it, as ever
         let mut run = start();
         run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
-        assert!(run.wait(4).is_some_and(|moment| moment.time_sensitive));
+        assert!(run.wait(4).is_some_and(|moment| !moment.warning && moment.place.is_none()));
     }
 
     #[test]
