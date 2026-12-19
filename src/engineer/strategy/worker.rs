@@ -512,8 +512,8 @@ impl Worker {
     /// within a lap), after our stop, a change of the session's phase or the pit menu not taking a
     /// stop, and on any wake-up while our car is in its garage stall (the pilot may pick another
     /// set there, and no laps go by). Never on every live state: these are requests to the game,
-    /// and LMU takes a third of a second over the tyres'. A failed read of the menu keeps the last
-    /// one read in this session
+    /// and LMU takes a third of a second over the tyres'. A failed read, or a menu that lists no
+    /// tyres after one that did, keeps what was last read in this session
     fn read_pit(&mut self, started: bool, inbox: &Inbox) {
         let us =
             (self.live.as_ref()).and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
@@ -525,30 +525,33 @@ impl Worker {
         if !due {
             return;
         }
-        // The last session's menu says nothing about this one's tyres
+        // The last session's reads say nothing about this one's tyres
         if started {
             self.menu = None;
+            self.new_tyres_left = None;
         }
         let Some(pit) = &self.pit else {
             return;
         };
         match pit.read() {
-            Ok(menu) => self.menu = Some(menu),
+            Ok(menu) => {
+                let listed = |menu: &PitMenu| menu.corners.is_some();
+                if listed(&menu) || !self.menu.as_ref().is_some_and(listed) {
+                    self.menu = Some(menu);
+                }
+            }
             Err(e) => log::debug!(
                 "The strategy engine couldn't read the pit menu, so it keeps the last one, or \
                  takes the compounds from the standings and laps: {e:#}"
             ),
         }
-        self.new_tyres_left = match pit.new_tyres_left(in_garage) {
-            Ok(left) => left,
-            Err(e) => {
-                log::debug!(
-                    "The strategy engine couldn't read the new tyres left, so it takes the pit \
-                     menu's: {e:#}"
-                );
-                None
-            }
-        };
+        match pit.new_tyres_left(in_garage) {
+            Ok(left) => self.new_tyres_left = left,
+            Err(e) => log::debug!(
+                "The strategy engine couldn't read the new tyres left, so it keeps the last \
+                 count, or takes the pit menu's: {e:#}"
+            ),
+        }
     }
 
     /// The compounds we can fit: the pit menu's matched sets, else those in the standings and on
@@ -1392,9 +1395,15 @@ mod tests {
         assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
         assert_eq!(worker.menu, Some(crate::sim::pit::tests::menu()));
         score_used_set(&mut worker).unwrap();
+        // Nor does a menu without tyres replace one with them
+        pit.fail.store(false, Ordering::SeqCst);
+        *lock(&pit.menu) = PitMenu::default();
+        step_live(&mut worker, 1, 2, Vec::new());
+        assert_eq!(worker.menu, Some(crate::sim::pit::tests::menu()));
         // The last session's menu is no guide to the new one's
+        pit.fail.store(true, Ordering::SeqCst);
         step_live(&mut worker, 2, 0, Vec::new());
-        assert_eq!(pit.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 4);
         assert_eq!(worker.menu, None);
     }
 
@@ -1495,11 +1504,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_read_leaves_the_new_tyres_left_unknown() {
+    fn a_failed_read_of_the_new_tyres_left_keeps_the_count_until_a_new_session() {
         let mut worker = Worker::new(Some(Arc::new(NoTyreScreen)), config(16), Arc::default());
         worker.live = Some(live("race", 1.0, false));
         worker.new_tyres_left = Some(2);
-        worker.read_pit(true, &Inbox::default());
+        let inbox = Inbox {
+            read_menu: true,
+            ..Inbox::default()
+        };
+        worker.read_pit(false, &inbox);
+        assert_eq!(worker.new_tyres_left, Some(2));
+        worker.read_pit(true, &inbox);
         assert_eq!(worker.new_tyres_left, None);
     }
 
