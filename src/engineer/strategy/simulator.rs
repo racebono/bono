@@ -35,6 +35,10 @@ const MAX_LAPS_AHEAD: usize = 1000;
 /// Fuel or energy a car keeps in hand, in laps: it doesn't start a lap with less than the lap's
 /// burn and this, so below 1.05 laps it must stop (see [`laps_of`])
 const FUEL_MARGIN_LAPS: f64 = 0.05;
+/// Whole laps a [`FuelTarget::ToFlag`] stop fills for past the flag when the tank holds them, as
+/// the real stop does (`derived.rs`, `TO_FINISH_MARGIN_LAPS`). What a car needs to run on is still
+/// only [`FUEL_MARGIN_LAPS`]
+const TO_FLAG_FILL_MARGIN_LAPS: usize = 1;
 /// Fractional pace margin reserved by a [`FuelTarget::ToFlag`] stop in a timed race while the
 /// clock is running: covers faster-than-mean leader pace and lap-time noise near an integer lap
 /// boundary so a fill to the flag doesn't come up a lap short for a late splash-and-dash
@@ -1305,7 +1309,7 @@ impl<'a> StopOptions<'a> {
 
         let after = self.laps - stay;
         let left = (fuel - burn * stay as f64).max(0.0);
-        let fill = (fuel_for_laps(after, burn).min(tank) - left).max(0.0);
+        let fill = (to_flag_fill(after, burn).min(tank) - left).max(0.0);
         let repair = self.repairs(after);
         let repair_s = if repair { non_neg(car.repair_s) } else { 0.0 };
         time += stop_time_s(
@@ -1361,7 +1365,7 @@ impl<'a> StopOptions<'a> {
                 corner.laps += (to - from) as f64;
             }
             let left = (load - burn * (to - from) as f64).max(0.0);
-            let target = fuel_for_laps(self.laps - to, burn).min(tank);
+            let target = to_flag_fill(self.laps - to, burn).min(tank);
             let fill = (target - left).max(0.0);
             load = left.max(target);
             let reach = to.saturating_add(laps_of(load, burn)).min(self.laps);
@@ -1551,6 +1555,15 @@ pub fn laps_of(load: f64, burn: f64) -> usize {
 /// Fuel or energy to run `laps` laps at `burn` a lap with [`FUEL_MARGIN_LAPS`] in hand at the end
 pub fn fuel_for_laps(laps: usize, burn: f64) -> f64 {
     (laps as f64 + FUEL_MARGIN_LAPS) * non_neg(burn)
+}
+
+/// Fuel or energy a [`FuelTarget::ToFlag`] stop leaves with, `laps` from the flag at `burn` a lap:
+/// [`TO_FLAG_FILL_MARGIN_LAPS`] past it, before the tank's limit. None with the race over
+fn to_flag_fill(laps: usize, burn: f64) -> f64 {
+    if laps == 0 {
+        return 0.0;
+    }
+    fuel_for_laps(laps + TO_FLAG_FILL_MARGIN_LAPS, burn)
 }
 
 /// A timed race's clock has time left: false when it isn't a number
@@ -3303,7 +3316,7 @@ fn pit(
 ) -> f64 {
     let burn = non_neg(car.burn_per_lap);
     let wanted = match service.fuel {
-        FuelTarget::ToFlag => fuel_for_laps(remaining, burn),
+        FuelTarget::ToFlag => to_flag_fill(remaining, burn),
         FuelTarget::Full => f64::INFINITY,
         FuelTarget::ShortFillLaps(laps) => (non_neg(laps) + FUEL_MARGIN_LAPS) * burn,
     };
@@ -4102,7 +4115,7 @@ pub(super) mod tests {
             }
         }
         // 7 laps to go at 2.52 a lap with 2 laps of fuel: keeping the set now is one stop that
-        // fills to the flag, then 7 laps on it
+        // fills to the flag and a lap past it, then 7 laps on it
         let cal = calibration(1.0);
         let look = lookahead(&cal, &dry(), &dry_forecast(), 7);
         let car = CarSimState {
@@ -4111,7 +4124,7 @@ pub(super) mod tests {
             ..rival(medium())
         };
         let options = StopOptions::new(&car, ctx(&cal, &look, 7, 3));
-        let fill = fuel_for_laps(7, 2.52) - car.fuel;
+        let fill = fuel_for_laps(8, 2.52) - car.fuel;
         let by_hand = stop_time_s(&cal.pit_costs, false, fill, 0, 0.0)
             + options.sums[options.set[0].compound].stint_s(0, 7, 10.0, 1.0, car.fuel + fill, 2.52);
         let keep_now = options.time_to_flag_s(0, &KEEP);
@@ -5185,6 +5198,45 @@ pub(super) mod tests {
         assert_eq!(
             options.service(&plan).tyres,
             [new(medium()), None, new(medium()), used(medium(), 89.0)]
+        );
+    }
+
+    #[test]
+    fn a_stop_to_the_flag_fills_a_lap_past_it_when_the_tank_holds_it() {
+        let cal = calibration(1.0);
+        let fuel_after = |target: FuelTarget, fuel: f64, remaining: usize| {
+            let mut car = CarSimState {
+                fuel,
+                tank: 75.0,
+                burn_per_lap: 2.5,
+                ..us(medium())
+            };
+            let mut inventory = TyreInventory::default();
+            let service = PitServiceChoice::keep(target);
+            pit(
+                &mut car,
+                &service,
+                remaining,
+                &cal.pit_costs,
+                &cal,
+                &mut inventory,
+            );
+            car.fuel
+        };
+        // 10 laps to go: an 11th can be run too, and 10 on 5% more use a lap
+        let filled = fuel_after(FuelTarget::ToFlag, 5.0, 10);
+        assert_eq!(filled, fuel_for_laps(11, 2.5));
+        assert_eq!(laps_of(filled, 2.5), 11);
+        assert_eq!(laps_of(filled, 2.5 * 1.05), 10);
+        // The tank holds 29.95 laps at most: enough for 29, so still a stop to the flag
+        assert_eq!(fuel_after(FuelTarget::ToFlag, 5.0, 29), 75.0);
+        // More aboard than it takes stays, and nothing is added with the race over
+        assert_eq!(fuel_after(FuelTarget::ToFlag, 60.0, 10), 60.0);
+        assert_eq!(fuel_after(FuelTarget::ToFlag, 1.0, 0), 1.0);
+        // A short fill is still for its own laps
+        assert_eq!(
+            fuel_after(FuelTarget::ShortFillLaps(10.0), 5.0, 20),
+            fuel_for_laps(10, 2.5)
         );
     }
 
