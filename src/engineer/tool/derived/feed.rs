@@ -2484,6 +2484,11 @@ pub(crate) fn call_text(m: &Move) -> String {
     move_with(m, service).to_lowercase()
 }
 
+/// Whether `call`, as [`call_text`] words it, is a box now
+pub(crate) fn call_boxes_now(call: &str) -> bool {
+    call.starts_with("box now: ")
+}
+
 /// A move in words, its stop as `service` words it
 fn move_with(m: &Move, service: impl Fn(&PitServiceChoice) -> String) -> String {
     match m {
@@ -2690,6 +2695,17 @@ mod tests {
             })
         );
         assert_eq!(call_text(&Move::StayOut), "stay out");
+        // Only a box now boxes whatever the rivals do
+        assert!(call_boxes_now(&short));
+        for other in [
+            Move::StayOut,
+            Move::BoxOpposite {
+                target_vehicle_id: 4,
+                service: stop("Medium", FuelTarget::Full, true),
+            },
+        ] {
+            assert!(!call_boxes_now(&call_text(&other)), "{other:?}");
+        }
     }
 
     #[test]
@@ -3472,6 +3488,10 @@ mod tests {
                         time_s_se: 1.1,
                     }),
                     lead_over_distinct_call: None,
+                    leaves_on_wets: None,
+                    lead_over_stay_out: None,
+                    stay_out_over_dry_cap: false,
+                    lead_over_other_kind: None,
                     held_for: 2,
                     hinges_on: Vec::new(),
                     follows: Some(stop(31)),
@@ -3486,6 +3506,10 @@ mod tests {
                     expected: expected(3.6, 0.015),
                     lead_over_next: None,
                     lead_over_distinct_call: None,
+                    leaves_on_wets: None,
+                    lead_over_stay_out: None,
+                    stay_out_over_dry_cap: false,
+                    lead_over_other_kind: None,
                     held_for: 0,
                     hinges_on: Vec::new(),
                     follows: None,
@@ -3717,6 +3741,10 @@ mod tests {
             },
             lead_over_next: Some(lead),
             lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
             held_for: 1,
             hinges_on: Vec::new(),
             follows: None,
@@ -3857,6 +3885,10 @@ mod tests {
             },
             lead_over_next: None,
             lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
             held_for: 0,
             hinges_on: Vec::new(),
             follows: None,

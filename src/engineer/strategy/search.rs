@@ -128,6 +128,18 @@ pub struct PlanSummary {
     /// now) that's a different call (see `same_call`), skipping fuel-only siblings and conditional
     /// moves held below it; `None` when no other call can be made, and on the other plans
     pub lead_over_distinct_call: Option<LeadDelta>,
+    /// On the leading plan only, when it's a box now: whether it leaves on wet tyres; `None`
+    /// otherwise
+    pub leaves_on_wets: Option<bool>,
+    /// On the leading plan only, when it's a box now: its paired lead over staying out. `None`
+    /// means we can't stay out, so boxing is certain and only what the stop does is open
+    pub lead_over_stay_out: Option<LeadDelta>,
+    /// On the leading plan only, when it's a box now: staying out is legal, within the ranking,
+    /// and disqualified by the run-dry cap while this stop is within it
+    pub stay_out_over_dry_cap: bool,
+    /// On the leading plan only, when it's a box now: its paired lead over the best box now that
+    /// leaves on the other kind of tyre (wets against slicks); `None` without one
+    pub lead_over_other_kind: Option<LeadDelta>,
     /// Restarts in a row this move has led, this one included; 0 when it doesn't lead
     pub held_for: u32,
     /// Where its lead over the move ranked next (as for `lead_over_next`) comes from
@@ -821,9 +833,15 @@ impl SearchSession {
             Some((best, held)) if same_call(best, &self.moves[m]) => held + 1,
             _ => 1,
         };
+        let boxes_on = |m: usize| match &self.moves[m] {
+            Move::BoxNow(service) => Some(self.leaves_on_wets(service)),
+            _ => None,
+        };
         let plans = picked
             .map(|at| {
                 let m = order[at];
+                // The kind of tyre the leading plan boxes for, if it boxes now
+                let top_boxes_on = boxes_on(m).filter(|_| at == 0);
                 // Don't report a lead or hinge against a conditional move that the simplicity
                 // guard demoted below this anchor (it typically beat the anchor in raw pace).
                 let next = (Some(at + 1) != demoted_at)
@@ -838,6 +856,18 @@ impl SearchSession {
                         0 => distinct_call_lead(&self.moves, &order, &rows),
                         _ => None,
                     },
+                    leaves_on_wets: top_boxes_on,
+                    lead_over_stay_out: top_boxes_on.and_then(|_| {
+                        lead_over_best(&order, &rows, |n| self.moves[n] == Move::StayOut)
+                    }),
+                    stay_out_over_dry_cap: top_boxes_on.is_some()
+                        && stay.is_some_and(|stay_at| {
+                            let cap = self.config.max_run_dry_prob;
+                            p_dry(rows[m]) <= cap && p_dry(rows[order[stay_at]]) > cap
+                        }),
+                    lead_over_other_kind: top_boxes_on.and_then(|wets| {
+                        lead_over_best(&order, &rows, |n| boxes_on(n) == Some(!wets))
+                    }),
                     held_for: if at == 0 { held_for(m) } else { 0 },
                     hinges_on: next.map_or_else(Vec::new, |next| self.hinges(rows[m], next)),
                     follows: self.records[m].next_stop.forecast(self.our_laps),
@@ -872,6 +902,17 @@ impl SearchSession {
             moves_evaluated: self.moves.len(),
             plans,
             rivals,
+        }
+    }
+
+    /// Whether we leave a stop with `service` on wets: a stop never mixes wets and slicks, so any
+    /// tyre it fits tells, or ours when it keeps them all
+    fn leaves_on_wets(&self, service: &PitServiceChoice) -> bool {
+        match service.tyres.iter().flatten().next() {
+            Some(tyre) => tyre.compound.wet,
+            None => (self.root.cars.iter())
+                .find(|car| car.is_us)
+                .is_some_and(|us| us.compound().wet),
         }
     }
 
@@ -1409,12 +1450,22 @@ fn common_lap_times(outcomes: &[RaceOutcome]) -> Vec<f64> {
 /// The leading move's (`order[0]`) paired lead over the best-ranked plain move that's a
 /// different call: `None` when there's none
 fn distinct_call_lead(moves: &[Move], order: &[usize], rows: &[&[RaceRow]]) -> Option<LeadDelta> {
-    let (&top, rest) = order.split_first()?;
+    let top = *order.first()?;
     let plain = |m: &Move| matches!(m, Move::StayOut | Move::BoxNow(_));
-    let alt = rest
-        .iter()
-        .copied()
-        .find(|&m| plain(&moves[m]) && !same_call(&moves[top], &moves[m]))?;
+    lead_over_best(order, rows, |m| {
+        plain(&moves[m]) && !same_call(&moves[top], &moves[m])
+    })
+}
+
+/// The leading move's (`order[0]`) paired lead over the best-ranked other move `is_alt` takes:
+/// `None` when it takes none
+fn lead_over_best(
+    order: &[usize],
+    rows: &[&[RaceRow]],
+    is_alt: impl Fn(usize) -> bool,
+) -> Option<LeadDelta> {
+    let (&top, rest) = order.split_first()?;
+    let alt = rest.iter().copied().find(|&m| is_alt(m))?;
     Some(lead(rows[top], rows[alt], |_| true))
 }
 
@@ -2477,6 +2528,93 @@ mod tests {
             snap.plans[1..]
                 .iter()
                 .all(|p| p.lead_over_distinct_call.is_none())
+        );
+    }
+
+    #[test]
+    fn a_leading_stop_has_its_lead_over_staying_out_and_over_the_other_kind_of_tyre() {
+        // `moves` ranked in order, each `timed` seconds behind the first, then snapshot
+        let snapshot = |moves: Vec<Move>, times: &[f64]| {
+            let mut session = session(alone(30, 12), calibration(1.0), dry_forecast());
+            session.records = times
+                .iter()
+                .map(|&time_s| MoveRecord {
+                    rows: timed(time_s),
+                    ..MoveRecord::default()
+                })
+                .collect();
+            session.moves = moves;
+            session.races_done = 200;
+            session.snapshot(WakeEvent::LapFinished, 0.0)
+        };
+        let time = |lead: Option<LeadDelta>| lead.map(|lead| lead.time_s_mean.round());
+        let slicks = || Move::BoxNow(new_set(medium()));
+        // Our own slicks, kept
+        let keep = || Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag));
+        let wets = || Move::BoxNow(new_set(wet()));
+
+        // We must stop: keeping our slicks is the same kind of tyre, the wets aren't
+        let forced = snapshot(vec![slicks(), keep(), wets()], &[0.0, 1.0, 60.0]);
+        let top = &forced.plans[0];
+        assert_eq!(top.r#move, slicks());
+        assert_eq!(top.leaves_on_wets, Some(false));
+        assert_eq!(time(top.lead_over_distinct_call), Some(1.0));
+        assert_eq!(top.lead_over_stay_out, None);
+        assert_eq!(time(top.lead_over_other_kind), Some(60.0));
+        let wet_leads = snapshot(vec![wets(), keep()], &[0.0, 5.0]);
+        assert_eq!(wet_leads.plans[0].leaves_on_wets, Some(true));
+        assert_eq!(time(wet_leads.plans[0].lead_over_other_kind), Some(5.0));
+
+        // Staying out is legal, past the close tyres
+        let free = snapshot(vec![slicks(), keep(), Move::StayOut], &[0.0, 1.0, 9.0]);
+        let top = &free.plans[0];
+        assert_eq!(top.leaves_on_wets, Some(false));
+        assert_eq!(time(top.lead_over_stay_out), Some(9.0));
+        assert!(!top.stay_out_over_dry_cap);
+        assert_eq!(top.lead_over_other_kind, None);
+        assert!(
+            free.plans[1..]
+                .iter()
+                .all(|p| p.lead_over_stay_out.is_none()
+                    && p.leaves_on_wets.is_none()
+                    && !p.stay_out_over_dry_cap)
+        );
+
+        // Staying out is legal but disqualified by the run-dry cap while boxing is within it
+        let mut dry_session = session(alone(30, 12), calibration(1.0), dry_forecast());
+        let dry_rows = |time_s: f64, dry: usize| -> Vec<RaceRow> {
+            (0..200)
+                .map(|i| row(3.0, 3000.0 + time_s, i < dry))
+                .collect()
+        };
+        dry_session.moves = vec![Move::StayOut, slicks()];
+        dry_session.records = vec![
+            MoveRecord {
+                rows: dry_rows(0.0, 6), // 3.0% > 1.5% cap
+                ..MoveRecord::default()
+            },
+            MoveRecord {
+                rows: dry_rows(40.0, 0),
+                ..MoveRecord::default()
+            },
+        ];
+        dry_session.races_done = 200;
+        let gated = dry_session.snapshot(WakeEvent::LapFinished, 0.0);
+        assert_eq!(gated.plans[0].r#move, slicks());
+        assert!(gated.plans[0].lead_over_stay_out.is_some());
+        assert!(gated.plans[0].stay_out_over_dry_cap);
+        assert!(!gated.plans[1].stay_out_over_dry_cap);
+
+        // Staying out leads: neither says anything
+        let staying = snapshot(vec![Move::StayOut, wets()], &[0.0, 9.0]);
+        let top = &staying.plans[0];
+        assert_eq!(
+            (
+                top.leaves_on_wets,
+                top.lead_over_stay_out,
+                top.lead_over_other_kind
+            ),
+            (None, None, None)
         );
     }
 

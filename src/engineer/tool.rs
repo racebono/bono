@@ -761,7 +761,7 @@ mod plan;
 mod progress;
 mod pulse;
 pub use derived::{AnalystRace, BriefRow, LeaveLevel, ToFinish};
-pub(crate) use derived::{call_text, custom_plan_text};
+pub(crate) use derived::{call_boxes_now, call_text, custom_plan_text};
 #[cfg(test)]
 pub(crate) use derived::replay;
 pub use plan::ScorePlanTool;

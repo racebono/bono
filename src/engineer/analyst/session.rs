@@ -689,7 +689,7 @@ mod tests {
         engineer::{
             analyst::digest::{PilotRemark, RivalDigestLine},
             strategy::{
-                Compound, FuelTarget, PitServiceChoice, WakeEvent,
+                Compound, FuelTarget, LeadDelta, PitServiceChoice, WakeEvent,
                 search::{Expected, PlanSummary, RivalStopSummary, StopForecast},
             },
             tool::RaceNow,
@@ -999,6 +999,16 @@ mod tests {
             expected: expected.clone(),
             lead_over_next: None,
             lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            // Staying out is legal, and clearly behind
+            lead_over_stay_out: Some(LeadDelta {
+                pos_mean: 0.0,
+                pos_se: 0.0,
+                time_s_mean: 4.5,
+                time_s_se: 0.4,
+            }),
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
             held_for,
             hinges_on: vec![],
             follows: Some(stop.clone()),

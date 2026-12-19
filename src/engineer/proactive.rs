@@ -8,8 +8,9 @@ use super::{
     strategy::{
         LeadDelta, Move,
         search::{StopForecast, StrategySnapshot},
+        worker::SETTLE_RACES,
     },
-    tool::call_text,
+    tool::{call_boxes_now, call_text},
     weather::surprise::Surprise,
 };
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,8 @@ pub struct ProactiveThresholds {
     pub rival_surprise_max_prob: f64,
     /// Races the current root must have simulated before a new leading move can hold within it
     pub flip_min_races: usize,
-    /// Published snapshots in a row of the current root the new move must lead
+    /// Published snapshots in a row of the current root the new move must lead, unless the root has
+    /// run `SETTLE_RACES` or we can't stay out: then one is enough
     pub flip_min_snapshots: u32,
     /// A paired lead in places is clear past this many standard errors...
     pub lead_pos_z: f64,
@@ -274,6 +276,8 @@ pub struct StrategyFlipTracker {
     thresholds: ProactiveThresholds,
     /// The call the brief covers: until there's one, the first leading call seen
     committed_move: Option<String>,
+    /// When `committed_move` boxes now, whether it leaves on wet tyres
+    committed_wets: Option<bool>,
     /// Its projected next stop: compound (lower case) and lap
     committed_follows: Option<(String, u32)>,
     /// The current root's leading call
@@ -282,6 +286,8 @@ pub struct StrategyFlipTracker {
     shift: Option<Shift>,
     /// The flip last reported, not reported again until the next commit
     fired: Option<FlipKind>,
+    /// When `fired` is an immediate box now, whether it leaves on wet tyres
+    fired_wets: Option<bool>,
 }
 
 /// One root's leading call and how many of its snapshots in a row it led
@@ -290,7 +296,12 @@ struct RootLead {
     /// Races the root had simulated at the last snapshot counted
     races: usize,
     call: String,
+    leaves_on_wets: Option<bool>,
     snapshots: u32,
+    /// Snapshots in a row on this root where any box now led
+    box_snapshots: u32,
+    /// Snapshots in a row on this root where a box now of the same tyre kind led
+    kind_snapshots: u32,
 }
 
 /// A shifted projected stop, and the roots it held for
@@ -306,10 +317,12 @@ impl StrategyFlipTracker {
         Self {
             thresholds,
             committed_move: None,
+            committed_wets: None,
             committed_follows: None,
             root: None,
             shift: None,
             fired: None,
+            fired_wets: None,
         }
     }
 
@@ -323,14 +336,21 @@ impl StrategyFlipTracker {
         self.committed_move.as_deref()
     }
 
-    /// The brief now covers `move_id` (see `call_text`) and its projected next stop: flips are
-    /// counted from them
-    pub fn commit(&mut self, move_id: Option<String>, follows: Option<&StopForecast>) {
+    /// The brief now covers `move_id` (see `call_text`), whether it leaves on wets (`leaves_on_wets`),
+    /// and its projected next stop: flips are counted from them
+    pub fn commit(
+        &mut self,
+        move_id: Option<String>,
+        leaves_on_wets: Option<bool>,
+        follows: Option<&StopForecast>,
+    ) {
         self.committed_move = move_id;
+        self.committed_wets = leaves_on_wets;
         self.committed_follows =
             follows.map(|stop| (stop.compound.name.to_lowercase(), stop.lap_median));
         self.shift = None;
         self.fired = None;
+        self.fired_wets = None;
     }
 
     /// The flip `snap` shows against the committed plan, once it has held; each is reported once
@@ -339,12 +359,37 @@ impl StrategyFlipTracker {
     pub fn observe(&mut self, current_lap: u32, snap: &StrategySnapshot) -> Option<FlipKind> {
         let top = snap.plans.first()?;
         let call = call_text(&top.r#move);
-        // How many of the root's snapshots in a row the call led, each snapshot counted once
+        let boxes = matches!(top.r#move, Move::BoxNow(_));
+        let wets = top.leaves_on_wets.filter(|_| boxes);
+        // How many of the root's snapshots in a row the call (and boxing / tyre kind) led, each
+        // snapshot counted once
         match &mut self.root {
-            Some(root) if root.at_s == snap.at_s && root.call == call => {
+            Some(root) if root.at_s == snap.at_s => {
                 if snap.races_simulated > root.races {
                     root.races = snap.races_simulated;
-                    root.snapshots += 1;
+                    root.snapshots = if root.call == call {
+                        root.snapshots + 1
+                    } else {
+                        1
+                    };
+                    root.box_snapshots = if boxes { root.box_snapshots + 1 } else { 0 };
+                    root.kind_snapshots = match wets {
+                        Some(_) if root.leaves_on_wets == wets => root.kind_snapshots + 1,
+                        Some(_) => 1,
+                        None => 0,
+                    };
+                    root.call = call.clone();
+                    root.leaves_on_wets = wets;
+                } else if root.call != call {
+                    *root = RootLead {
+                        at_s: snap.at_s,
+                        races: snap.races_simulated,
+                        call: call.clone(),
+                        leaves_on_wets: wets,
+                        snapshots: 1,
+                        box_snapshots: u32::from(boxes),
+                        kind_snapshots: u32::from(wets.is_some()),
+                    };
                 }
             }
             _ => {
@@ -352,13 +397,16 @@ impl StrategyFlipTracker {
                     at_s: snap.at_s,
                     races: snap.races_simulated,
                     call: call.clone(),
+                    leaves_on_wets: wets,
                     snapshots: 1,
-                })
+                    box_snapshots: u32::from(boxes),
+                    kind_snapshots: u32::from(wets.is_some()),
+                });
             }
         }
         // The first plans seen are the baseline the race's first brief covers
         let Some(committed) = &self.committed_move else {
-            self.commit(Some(call), top.follows.as_ref());
+            self.commit(Some(call), wets, top.follows.as_ref());
             return None;
         };
         let t = &self.thresholds;
@@ -366,13 +414,56 @@ impl StrategyFlipTracker {
         // A different call this lap
         if call != *committed {
             self.shift = None;
-            let snapshots = self.root.as_ref().map_or(0, |root| root.snapshots);
-            let held = top.held_for >= 2
+            // A flip to boxing only has to beat staying out, however close the tyres to fit are.
+            // Once we box, by the brief or the flip last reported, a wet/dry switch only has to
+            // beat the other kind, while same-kind tyres must lead clearly.
+            let (known, known_wets) = match &self.fired {
+                Some(FlipKind::ImmediateMove(call)) => (call.as_str(), self.fired_wets),
+                _ => (committed.as_str(), self.committed_wets),
+            };
+            let to_box = boxes && !call_boxes_now(known);
+            let kind_flip = boxes
+                && call_boxes_now(known)
+                && known_wets.is_some()
+                && wets.is_some()
+                && known_wets != wets;
+            let must_box = to_box && top.lead_over_stay_out.is_none();
+            let lead = if to_box {
+                top.lead_over_stay_out
+            } else if kind_flip {
+                top.lead_over_other_kind
+            } else {
+                top.lead_over_distinct_call
+            };
+            let snapshots = self.root.as_ref().map_or(0, |root| {
+                if to_box {
+                    root.box_snapshots
+                } else if kind_flip {
+                    root.kind_snapshots
+                } else {
+                    root.snapshots
+                }
+            });
+            let lead_clear = t.lead_is_clear(lead);
+            let held = (top.held_for >= 2 && lead_clear)
+                || must_box
+                || snap.races_simulated >= SETTLE_RACES.max(t.flip_min_races)
                 || (snap.races_simulated >= t.flip_min_races && snapshots >= t.flip_min_snapshots);
-            if !held || !t.lead_is_clear(top.lead_over_distinct_call) {
+            let clear = (to_box && top.stay_out_over_dry_cap) || lead_clear;
+            if !held || !clear {
                 return None;
             }
-            return self.fire(FlipKind::ImmediateMove(call));
+            let flip = self.fire(FlipKind::ImmediateMove(call));
+            if flip.is_some() {
+                self.fired_wets = wets;
+            }
+            return flip;
+        }
+
+        // Back to the committed call before a brief covered an earlier flip: the next flip is fresh
+        if matches!(self.fired, Some(FlipKind::ImmediateMove(_))) {
+            self.fired = None;
+            self.fired_wets = None;
         }
 
         // Staying out still leads: has our next stop shifted, soon?
@@ -443,6 +534,9 @@ impl StrategyFlipTracker {
             return None;
         }
         self.fired = Some(flip.clone());
+        if matches!(flip, FlipKind::FollowsShift { .. }) {
+            self.fired_wets = None;
+        }
         Some(flip)
     }
 }
@@ -597,12 +691,25 @@ mod tests {
         }
     }
 
+    fn move_wets(m: &Move) -> Option<bool> {
+        match m {
+            Move::BoxNow(service) => service
+                .tyres
+                .iter()
+                .flatten()
+                .next()
+                .map(|t| t.compound.wet),
+            _ => None,
+        }
+    }
+
     fn plan(
         r#move: Move,
         held_for: u32,
         lead: Option<LeadDelta>,
         follows: Option<StopForecast>,
     ) -> PlanSummary {
+        let leaves_on_wets = move_wets(&r#move);
         PlanSummary {
             r#move,
             rank: 1,
@@ -620,6 +727,10 @@ mod tests {
             },
             lead_over_next: lead,
             lead_over_distinct_call: lead,
+            leaves_on_wets,
+            lead_over_stay_out: lead,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
             held_for,
             hinges_on: vec![],
             follows,
@@ -683,9 +794,13 @@ mod tests {
             tracker.observe(10, &snap(90.0, 576, plan(wets(), 3, CLEAR, None))),
             None
         );
-        assert!(tracker.observe(10, &snap(95.0, 64, plan(Move::StayOut, 2, CLEAR, None))).is_some());
+        assert!(
+            tracker
+                .observe(10, &snap(95.0, 64, plan(Move::StayOut, 2, CLEAR, None)))
+                .is_some()
+        );
 
-        tracker.commit(Some(call_text(&Move::StayOut)), None);
+        tracker.commit(Some(call_text(&Move::StayOut)), None, None);
         // 64, 128, 192: too few races; 256 after 4 snapshots in a row: fires, once
         assert_eq!(
             converge(&mut tracker, &wets(), CLEAR),
@@ -694,7 +809,7 @@ mod tests {
 
         // Cancelling a committed box back to staying out
         let mut cancel = StrategyFlipTracker::new(ProactiveThresholds::default());
-        cancel.commit(Some(call_text(&wets())), None);
+        cancel.commit(Some(call_text(&wets())), Some(true), None);
         let fired = (1..=5)
             .map(|n| {
                 let s = snap(200.0, 64 * n, plan(Move::StayOut, 1, CLEAR, None));
@@ -705,7 +820,7 @@ mod tests {
 
         // A first look already past 256 races needs a second snapshot
         let mut late = StrategyFlipTracker::new(ProactiveThresholds::default());
-        late.commit(Some(call_text(&Move::StayOut)), None);
+        late.commit(Some(call_text(&Move::StayOut)), None, None);
         assert_eq!(
             late.observe(10, &snap(300.0, 320, plan(wets(), 1, CLEAR, None))),
             None
@@ -722,7 +837,7 @@ mod tests {
 
         // Held across a re-root is enough on its own
         let mut held = StrategyFlipTracker::new(ProactiveThresholds::default());
-        held.commit(Some(call_text(&Move::StayOut)), None);
+        held.commit(Some(call_text(&Move::StayOut)), None, None);
         assert!(
             held.observe(10, &snap(400.0, 64, plan(wets(), 2, CLEAR, None)))
                 .is_some()
@@ -730,15 +845,194 @@ mod tests {
 
         // A lead within the noise never fires
         let mut noisy = StrategyFlipTracker::new(ProactiveThresholds::default());
-        noisy.commit(Some(call_text(&Move::StayOut)), None);
+        noisy.commit(Some(call_text(&Move::StayOut)), None, None);
         let noise = Some(delta(0.0, 0.0, 1.0, 0.8));
         assert_eq!(converge(&mut noisy, &wets(), noise), [false; 5]);
 
         // A fuel-only change isn't a flip
         let mut fuel = StrategyFlipTracker::new(ProactiveThresholds::default());
-        fuel.commit(Some(call_text(&box_now("Medium", FuelTarget::Full))), None);
+        fuel.commit(
+            Some(call_text(&box_now("Medium", FuelTarget::Full))),
+            Some(false),
+            None,
+        );
         let shorter = box_now("Medium", FuelTarget::ShortFillLaps(8.0));
         assert_eq!(converge(&mut fuel, &shorter, CLEAR), [false; 5]);
+    }
+
+    /// Boxing now by `stay_out` over staying out (`None`: we can't), the next tyres 0.5 s behind
+    fn boxing(compound: &str, stay_out: Option<LeadDelta>) -> PlanSummary {
+        PlanSummary {
+            lead_over_stay_out: stay_out,
+            ..plan(
+                box_now(compound, FuelTarget::ToFlag),
+                1,
+                Some(delta(0.0, 0.0, 0.5, 0.4)),
+                None,
+            )
+        }
+    }
+
+    fn covering(m: &Move) -> StrategyFlipTracker {
+        let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
+        tracker.commit(Some(call_text(m)), move_wets(m), None);
+        tracker
+    }
+
+    #[test]
+    fn a_flip_to_boxing_is_judged_against_staying_out_not_the_next_tyres() {
+        // Clear of staying out, the tyres close: it fires, held over two snapshots as ever
+        let mut tracker = covering(&Move::StayOut);
+        let at = |races| snap(100.0, races, boxing("Medium", CLEAR));
+        assert_eq!(tracker.observe(10, &at(256)), None);
+        assert_eq!(
+            tracker.observe(10, &at(320)),
+            Some(FlipKind::ImmediateMove("box now: new medium".into()))
+        );
+        // The close tyres taking the lead isn't another flip, before the brief covers it or after
+        let hard = |at_s| snap(at_s, 512, boxing("Hard", CLEAR));
+        assert_eq!(tracker.observe(10, &hard(110.0)), None);
+        tracker.commit(Some("box now: new medium".into()), Some(false), None);
+        assert_eq!(tracker.observe(10, &hard(120.0)), None);
+        // Clearly better tyres of the same kind are
+        let mut soft = boxing("Soft", CLEAR);
+        soft.lead_over_distinct_call = CLEAR;
+        assert!(tracker.observe(10, &snap(130.0, 512, soft)).is_some());
+
+        // Too close to staying out, however far the next tyres are behind
+        let mut tracker = covering(&Move::StayOut);
+        let mut close = boxing("Medium", Some(delta(0.0, 0.0, 1.0, 0.8)));
+        close.lead_over_distinct_call = CLEAR;
+        assert_eq!(tracker.observe(10, &snap(100.0, 4096, close)), None);
+    }
+
+    #[test]
+    fn alternating_tyre_siblings_still_hold_a_flip_to_boxing() {
+        let mut tracker = covering(&Move::StayOut);
+        assert_eq!(
+            tracker.observe(10, &snap(100.0, 192, boxing("Medium", CLEAR))),
+            None
+        );
+        assert_eq!(
+            tracker.observe(10, &snap(100.0, 256, boxing("Hard", CLEAR))),
+            Some(FlipKind::ImmediateMove("box now: new hard".into()))
+        );
+    }
+
+    #[test]
+    fn returning_to_the_committed_call_lets_the_next_box_flip_fire_again() {
+        let mut tracker = covering(&Move::StayOut);
+        assert_eq!(
+            tracker.observe(10, &snap(100.0, 512, boxing("Medium", CLEAR))),
+            Some(FlipKind::ImmediateMove("box now: new medium".into()))
+        );
+        // Staying out briefly leads: clears the reported flip
+        assert_eq!(
+            tracker.observe(10, &snap(105.0, 64, plan(Move::StayOut, 1, CLEAR, None))),
+            None
+        );
+        // Same tyre or sibling fires again against StayOut
+        assert_eq!(
+            tracker.observe(10, &snap(110.0, 512, boxing("Medium", CLEAR))),
+            Some(FlipKind::ImmediateMove("box now: new medium".into()))
+        );
+        assert_eq!(
+            tracker.observe(10, &snap(115.0, 64, plan(Move::StayOut, 1, CLEAR, None))),
+            None
+        );
+        assert_eq!(
+            tracker.observe(10, &snap(120.0, 512, boxing("Hard", CLEAR))),
+            Some(FlipKind::ImmediateMove("box now: new hard".into()))
+        );
+    }
+
+    #[test]
+    fn a_wrong_wet_or_dry_call_corrects_even_when_the_right_kind_has_close_siblings() {
+        let mut tracker = covering(&Move::StayOut);
+        // Early forced box fires on wets at 64 races
+        assert_eq!(
+            tracker.observe(22, &snap(100.0, 64, boxing("Wet", None))),
+            Some(FlipKind::ImmediateMove("box now: new wet".into()))
+        );
+        // Slicks clearly beat wets, though slick siblings are within noise of each other
+        let slick = |compound| PlanSummary {
+            lead_over_other_kind: CLEAR,
+            ..boxing(compound, None)
+        };
+        // Still waits to hold (forced box only skips holding for the initial box decision)
+        assert_eq!(
+            tracker.observe(22, &snap(100.0, 128, slick("Medium"))),
+            None
+        );
+        // Alternating slick siblings hold across two snapshots once past flip_min_races
+        assert_eq!(
+            tracker.observe(22, &snap(100.0, 256, slick("Hard"))),
+            Some(FlipKind::ImmediateMove("box now: new hard".into()))
+        );
+        // Once on slicks, a close slick sibling doesn't fire again
+        assert_eq!(
+            tracker.observe(22, &snap(100.0, 512, slick("Medium"))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_box_leading_through_the_run_dry_gate_fires_once_held() {
+        // Negative time lead against StayOut, but StayOut exceeded the run-dry cap
+        let gated = PlanSummary {
+            stay_out_over_dry_cap: true,
+            ..boxing("Medium", Some(delta(0.0, 0.0, -21.0, 2.0)))
+        };
+        // Still waits to hold (not a forced stop: avoids firing on 1/64 dry noise, even across two
+        // 64-race roots with held_for >= 2)
+        let mut tracker = covering(&Move::StayOut);
+        let noisy_held = PlanSummary {
+            held_for: 2,
+            ..gated.clone()
+        };
+        assert_eq!(tracker.observe(22, &snap(100.0, 64, noisy_held)), None);
+        assert_eq!(tracker.observe(22, &snap(100.0, 192, gated.clone())), None);
+        assert_eq!(
+            tracker.observe(22, &snap(100.0, 256, gated.clone())),
+            Some(FlipKind::ImmediateMove("box now: new medium".into()))
+        );
+        // A first look already past flip_min_races still needs a second snapshot
+        let mut late = covering(&Move::StayOut);
+        assert_eq!(late.observe(22, &snap(100.0, 256, gated.clone())), None);
+        assert_eq!(
+            late.observe(22, &snap(100.0, 320, gated)),
+            Some(FlipKind::ImmediateMove("box now: new medium".into()))
+        );
+    }
+
+    #[test]
+    fn a_stop_we_cant_avoid_flips_on_its_first_snapshot() {
+        let conditional = Move::BoxOpposite {
+            target_vehicle_id: 4,
+            service: PitServiceChoice::keep(FuelTarget::ToFlag),
+        };
+        for covered in [Move::StayOut, conditional] {
+            let mut tracker = covering(&covered);
+            let forced = |at_s, compound| snap(at_s, 64, boxing(compound, None));
+            assert!(tracker.observe(22, &forced(100.0, "Medium")).is_some());
+            // Once, whichever of the close tyres leads after
+            assert_eq!(tracker.observe(22, &forced(101.0, "Hard")), None);
+            assert_eq!(tracker.observe(22, &forced(102.0, "Medium")), None);
+        }
+    }
+
+    #[test]
+    fn a_root_that_settled_before_the_tick_flips_on_one_snapshot() {
+        for (races, fires) in [(SETTLE_RACES - 1, false), (SETTLE_RACES, true)] {
+            let mut tracker = covering(&Move::StayOut);
+            let flip = tracker.observe(10, &snap(100.0, races, boxing("Medium", CLEAR)));
+            assert_eq!(flip.is_some(), fires, "{races}");
+            // Back to staying out too
+            let mut tracker = covering(&wets());
+            let cancel = plan(Move::StayOut, 1, CLEAR, None);
+            let flip = tracker.observe(10, &snap(100.0, races, cancel));
+            assert_eq!(flip.is_some(), fires, "{races}");
+        }
     }
 
     #[test]
@@ -746,7 +1040,11 @@ mod tests {
         let staying = |follows| plan(Move::StayOut, 5, CLEAR, Some(follows));
         let tracker = || {
             let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
-            tracker.commit(Some("stay out".into()), Some(&stop(22, "Medium", 0.9)));
+            tracker.commit(
+                Some("stay out".into()),
+                None,
+                Some(&stop(22, "Medium", 0.9)),
+            );
             tracker
         };
 
@@ -791,11 +1089,11 @@ mod tests {
         assert!(quiet(tracker(), 12, stop(19, "Medium", 0.9)));
         assert!(quiet(tracker(), 12, stop(15, "Wet", 0.4)));
         let mut jitter = StrategyFlipTracker::new(ProactiveThresholds::default());
-        jitter.commit(Some("stay out".into()), Some(&stop(15, "Wet", 0.9)));
+        jitter.commit(Some("stay out".into()), None, Some(&stop(15, "Wet", 0.9)));
         assert!(quiet(jitter, 12, stop(17, "Wet", 0.9)));
         // Three laps on the same compound is a shift
         let mut later = StrategyFlipTracker::new(ProactiveThresholds::default());
-        later.commit(Some("stay out".into()), Some(&stop(15, "Wet", 0.9)));
+        later.commit(Some("stay out".into()), None, Some(&stop(15, "Wet", 0.9)));
         let flips: Vec<_> = (0..3)
             .map(|n| {
                 let follows = staying(stop(12, "Wet", 0.9));

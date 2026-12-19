@@ -44,9 +44,9 @@ use tokio::sync::oneshot;
 /// a small share of the 64 races between two
 pub(super) const PUBLISH_RACES: usize = 64;
 /// A root stops refining before `max_races` once a snapshot of at least this many races shows a
-/// settled call (see [`settled`]): past the 256 races and two snapshots the analyst's flip
-/// tracker needs (`ProactiveThresholds::flip_min_races`), so a settled root still fires a flip
-const SETTLE_RACES: usize = 512;
+/// settled call (see [`settled`]). A root may settle between two of the analyst's ticks, so its
+/// flip tracker takes one snapshot of this many races as enough for a flip to hold
+pub(crate) const SETTLE_RACES: usize = 512;
 /// How long [`Handle::score_custom_plan`] waits for its answer, over the worst case in release: a
 /// pit-menu read and a read of the new tyres left under way (LMU's three requests, each of whose
 /// four steps may take 750 ms when LMU hangs, though a refused connection fails at once), the
@@ -947,16 +947,22 @@ impl Search {
 /// analyst's own test (`ProactiveThresholds::lead_is_clear`, which also holds with no other call to
 /// make), and the leader's run-dry share is over 2 standard errors from the ranking's run-dry cap
 /// (`max_run_dry_prob`), so more races can't move it across the gate. Close calls refine to
-/// `max_races`
+/// `max_races`. When we can't stay out, only wets against slicks counts as a close call: we box
+/// whichever of one kind's tyres lead
 pub(super) fn settled(snapshot: &StrategySnapshot, config: &SearchConfig) -> bool {
     let Some(top) = snapshot.plans.first() else {
         return false;
     };
     let cap = config.max_run_dry_prob;
+    let must_box = matches!(top.r#move, Move::BoxNow(_)) && top.lead_over_stay_out.is_none();
+    let lead = match must_box {
+        true => top.lead_over_other_kind,
+        false => top.lead_over_distinct_call,
+    };
     // The binomial standard error of a share at the cap
     let dry_se = (cap * (1.0 - cap) / snapshot.races_simulated as f64).sqrt();
     snapshot.races_simulated >= SETTLE_RACES
-        && ProactiveThresholds::default().lead_is_clear(top.lead_over_distinct_call)
+        && ProactiveThresholds::default().lead_is_clear(lead)
         && (top.expected.p_dry - cap).abs() > 2.0 * dry_se
 }
 
@@ -1804,6 +1810,10 @@ mod tests {
                 },
                 lead_over_next: None,
                 lead_over_distinct_call: lead,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
                 held_for: 1,
                 hinges_on: Vec::new(),
                 follows: None,
@@ -1833,6 +1843,23 @@ mod tests {
         assert!(!settled(&snap(SETTLE_RACES, clear, 0.012), &config));
         assert!(settled(&snap(SETTLE_RACES, clear, 0.05), &config));
         assert!(!settled(&snap(0, clear, 0.0), &config));
+
+        // Boxing, the next tyres close: staying out legal, they refine on
+        let close = Some(lead(1.0, 0.8));
+        let boxing = |stay_out, other_kind| {
+            let mut snap = snap(SETTLE_RACES, close, 0.0);
+            let top = &mut snap.plans[0];
+            top.r#move = Move::BoxNow(new_set(medium()));
+            top.leaves_on_wets = Some(false);
+            top.lead_over_stay_out = stay_out;
+            top.lead_over_other_kind = other_kind;
+            snap
+        };
+        assert!(!settled(&boxing(clear, None), &config));
+        // Having to stop, only wets against slicks can still be open
+        assert!(settled(&boxing(None, None), &config));
+        assert!(settled(&boxing(None, clear), &config));
+        assert!(!settled(&boxing(None, close), &config));
     }
 
     #[test]

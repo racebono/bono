@@ -256,6 +256,9 @@ pub struct WakeGate {
     baseline_done: bool,
     /// Our completed pit stops when the approaching stop woke the analyst, so it wakes once a stint
     approach_woken_at_stops: Option<u32>,
+    /// Our completed pit stops when that wake was last allowed again (see
+    /// [`Self::retry_approaching_stop`]), so it is once a stint
+    approach_retried_at_stops: Option<u32>,
     /// The session time of the brief whose invalidation woke the analyst, so it wakes once a brief
     invalidated_brief_s: Option<f64>,
     /// The weather change (`weather_change_at`) that woke the analyst, or that a weather tag's
@@ -287,6 +290,7 @@ impl WakeGate {
             damage_seen: 0.0,
             baseline_done: false,
             approach_woken_at_stops: None,
+            approach_retried_at_stops: None,
             invalidated_brief_s: None,
             weather_woken_at: None,
             weather_invalidated_s: None,
@@ -375,6 +379,15 @@ impl WakeGate {
     /// waited for the wake start at a later `evaluate`, once the cooldown has passed.
     pub fn mark_finished(&mut self) {
         self.in_flight = None;
+    }
+
+    /// The pilot never heard the approaching stop's call: the stop wakes the analyst once more this
+    /// stint, after the cooldown, if it's still ahead
+    pub fn retry_approaching_stop(&mut self) {
+        let retried = self.approach_retried_at_stops;
+        if let Some(stops) = (self.approach_woken_at_stops).take_if(|at| retried != Some(*at)) {
+            self.approach_retried_at_stops = Some(stops);
+        }
     }
 
     fn start(&mut self, now_s: f64, reasons: &[WakeReason]) {
@@ -513,7 +526,18 @@ impl WakeGate {
                 reasons.push(WakeReason::PitWindowEntered);
             }
             if now.our_pit_stops > prev.our_pit_stops {
+                // The approaching stop still waiting for a wake is made
+                self.pending
+                    .retain(|reason| *reason != WakeReason::ApproachingStop);
                 reasons.push(WakeReason::OurPitStopFinished);
+            }
+        }
+        if now.in_pit_lane || now.projected_stop_lap.is_none_or(|stop| now.lap >= stop) {
+            let queued = self.pending.len();
+            self.pending
+                .retain(|reason| *reason != WakeReason::ApproachingStop);
+            if self.pending.len() < queued {
+                self.approach_woken_at_stops = None;
             }
         }
         if let Some(stop) = now.projected_stop_lap
@@ -1194,6 +1218,106 @@ mod tests {
         tick(next_stint(51), WakeDecision::None);
         tick(next_stint(52), standard(vec![WakeReason::ApproachingStop]));
         tick(next_stint(53), WakeDecision::None);
+    }
+
+    #[test]
+    fn an_unheard_approaching_stop_wakes_once_more_while_still_ahead() {
+        let approaching = || standard(vec![WakeReason::ApproachingStop]);
+        // A gate the approaching stop on lap 30 just woke, on lap 27
+        let woken = || {
+            let mut gate = baseline_done_gate();
+            assert_eq!(gate.evaluate(&dry_lap(27), None), approaching());
+            gate.mark_finished();
+            gate
+        };
+        let at = |lap, now_s| GateInput {
+            now_s,
+            ..dry_lap(lap)
+        };
+
+        // It waits for the cooldown, however often it's asked for meanwhile
+        let mut gate = woken();
+        gate.retry_approaching_stop();
+        gate.retry_approaching_stop();
+        assert_eq!(
+            gate.evaluate(&at(28, 2790.0), None),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(gate.evaluate(&at(28, 2880.0), None), approaching());
+        gate.mark_finished();
+        // Unheard again: no more wakes this stint
+        gate.retry_approaching_stop();
+        assert_eq!(gate.evaluate(&at(29, 3100.0), None), WakeDecision::None);
+        // The next stint has its own, and its own retry
+        let next_stint = |lap| GateInput {
+            our_pit_stops: 1,
+            projected_stop_lap: Some(55),
+            ..dry_lap(lap)
+        };
+        assert_eq!(
+            gate.evaluate(&next_stint(31), None),
+            standard(vec![WakeReason::OurPitStopFinished])
+        );
+        gate.mark_finished();
+        for lap in [52, 54] {
+            assert_eq!(gate.evaluate(&next_stint(lap), None), approaching());
+            gate.mark_finished();
+            gate.retry_approaching_stop();
+        }
+
+        // On the stop's lap, or in the pit lane, there's nothing left to announce
+        let mut gate = woken();
+        gate.retry_approaching_stop();
+        assert_eq!(gate.evaluate(&dry_lap(30), None), WakeDecision::None);
+        let mut gate = woken();
+        gate.retry_approaching_stop();
+        let pit_lane = GateInput {
+            in_pit_lane: true,
+            ..dry_lap(29)
+        };
+        assert_eq!(gate.evaluate(&pit_lane, None), WakeDecision::None);
+
+        // Still waiting for the cooldown when we reach the stop lap or pit lane: dropped
+        let mut gate = woken();
+        gate.retry_approaching_stop();
+        assert_eq!(
+            gate.evaluate(&at(28, 2790.0), None),
+            WakeDecision::DeferCooldown
+        );
+        assert_eq!(gate.evaluate(&at(30, 2900.0), None), WakeDecision::None);
+        // A one-tick projected_stop_lap blip while pending re-arms the stop once it returns
+        let mut gate = woken();
+        gate.retry_approaching_stop();
+        assert_eq!(
+            gate.evaluate(&at(28, 2790.0), None),
+            WakeDecision::DeferCooldown
+        );
+        let blip = GateInput {
+            projected_stop_lap: None,
+            ..at(28, 2800.0)
+        };
+        assert_eq!(gate.evaluate(&blip, None), WakeDecision::None);
+        assert_eq!(gate.evaluate(&at(28, 2900.0), None), approaching());
+        // Still waiting for the cooldown when the stop is made: only the stop wakes
+        let mut gate = woken();
+        gate.retry_approaching_stop();
+        assert_eq!(
+            gate.evaluate(&at(28, 2790.0), None),
+            WakeDecision::DeferCooldown
+        );
+        let stopped = GateInput {
+            our_pit_stops: 1,
+            projected_stop_lap: Some(55),
+            ..at(28, 2800.0)
+        };
+        assert_eq!(
+            gate.evaluate(&stopped, None),
+            standard(vec![WakeReason::OurPitStopFinished])
+        );
+        // Nothing to retry before the first
+        let mut gate = baseline_done_gate();
+        gate.retry_approaching_stop();
+        assert_eq!(gate.evaluate(&dry_lap(27), None), approaching());
     }
 
     #[test]

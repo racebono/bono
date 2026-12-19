@@ -122,8 +122,8 @@ model reads those live.
 proactive_call: null unless PROACTIVE_CALL_ALLOWED is yes and one of these holds:
 - a sudden or unaccounted-for change needs the pilot to act or know now (a full course yellow's cheap stop, rain the plan didn't expect, damage, a flat, overheating, a penalty, a botched stop);
 - the preferred strategy changed and calls for action soon (box or stay out this lap, our next stop moved, an override after the pilot's remark, a contingency of the brief that came true);
-- approaching_stop: one short heads-up a stint, with the target lap and the service.
-Stay silent for a track-limit warning, a routine confirmation, a rival's stop that doesn't change our plan, and anything SPOTTER_CALLS or LAST_PROACTIVE_CALL already said: add what the change means for us, never repeat the spotter. A PILOT_REMARKS line with \"engineer already told the pilot\" means the engineer answered that on the radio (e.g. a stop cancelled or requested): still update the brief and pit_setup, never repeat it as a call; call only for a change that reply didn't cover. When earned:
+- approaching_stop: one short heads-up a stint, with the target lap and the service; deadline after_laps:2, never end_of_lap.
+Stay silent for a track-limit warning, a routine confirmation, a rival's stop that doesn't change our plan, and anything SPOTTER_CALLS or a played or pending LAST_PROACTIVE_CALL already said: add what the change means for us, never repeat the spotter. The pilot never heard a dropped LAST_PROACTIVE_CALL: if it still applies, say it. A PILOT_REMARKS line with \"engineer already told the pilot\" means the engineer answered that on the radio (e.g. a stop cancelled or requested): still update the brief and pit_setup, never repeat it as a call; call only for a change that reply didn't cover. When earned:
 - text: what the engineer says on the radio, in the pilot's language (pilot_lang), 40 words at most. Plain spoken words on one line: no markdown, no symbols such as / * #, no abbreviations. Figures only exactly as the digest or a tool result gives them.
 - lang: pilot_lang.
 - priority: urgent if the pilot must act this lap, said at once wherever the car is; else normal, said on the next straight long enough for it.
@@ -368,6 +368,9 @@ mod tests {
             "positive when the car is ahead of us",
             "PROACTIVE_CALL_ALLOWED",
             "approaching_stop",
+            "deadline after_laps:2, never end_of_lap",
+            "a played or pending LAST_PROACTIVE_CALL already said",
+            "never heard a dropped LAST_PROACTIVE_CALL: if it still applies, say it",
             "track-limit warning",
             "engineer already told the pilot",
             "never repeat it as a call",
@@ -379,9 +382,9 @@ mod tests {
             assert!(prompt.contains(expected), "{expected:?} missing");
         }
         let words = prompt.split_whitespace().count();
-        // About 170 of them document `pit_setup`, 50 the remarks the engineer answered, and 65 fuel
-        // saving
-        assert!(words < 1425, "{words} words");
+        // About 170 of them document `pit_setup`, 50 the remarks the engineer answered, 65 fuel
+        // saving, and 25 the approaching stop's deadline and calls dropped unheard
+        assert!(words < 1450, "{words} words");
     }
 
     #[test]
