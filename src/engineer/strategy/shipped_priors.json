@@ -162,6 +162,14 @@
     "energy_tyres_after_fill": true,
     "repair_s_per_severity": 5.0
   },
+  "warmup": {
+    "rho": 0.7,
+    "g_log_per_c": 0.0006,
+    "g_log_per_c_sd": 0.0005,
+    "blanket_c": 80.0,
+    "default_t_ss_dry_c": 90.0,
+    "default_t_ss_wet_c": 52.0
+  },
   "passing": {
     "intercept": -3.97,
     "intercept_sd": 0.75,

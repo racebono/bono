@@ -34,6 +34,8 @@ pub struct ShippedPriors {
     pub classes: BTreeMap<String, ClassPriors>,
     pub load: LoadCoeffPrior,
     pub pit: PitCostPrior,
+    #[serde(default)]
+    pub warmup: WarmupPrior,
     pub passing: PassingPrior,
     pub stop_model: StopModelPrior,
 }
@@ -107,6 +109,36 @@ pub struct PitCostPrior {
     pub energy_tyres_after_fill: bool,
     /// Per damage level summed over the body damage zones
     pub repair_s_per_severity: f64,
+}
+
+/// Universal cold-tyre thermal warmup priors (sim- and class-agnostic cold-start defaults)
+#[derive(Clone, Debug, Deserialize)]
+pub struct WarmupPrior {
+    /// Per-lap exponential retention of cold-tyre deficit (`D_{k+1} = rho * D_k`)
+    pub rho: f64,
+    /// Log lap-time loss per °C of force-weighted cold-tyre temperature deficit
+    pub g_log_per_c: f64,
+    /// Prior spread of `g_log_per_c`
+    pub g_log_per_c_sd: f64,
+    /// Tyre blanket temperature (°C) when `tire_warmers` is On
+    pub blanket_c: f64,
+    /// Fallback steady-state operating temperature (°C) for dry slicks
+    pub default_t_ss_dry_c: f64,
+    /// Fallback steady-state operating temperature (°C) for wets
+    pub default_t_ss_wet_c: f64,
+}
+
+impl Default for WarmupPrior {
+    fn default() -> Self {
+        Self {
+            rho: 0.70,
+            g_log_per_c: 0.0006,
+            g_log_per_c_sd: 0.0005,
+            blanket_c: 80.0,
+            default_t_ss_dry_c: 90.0,
+            default_t_ss_wet_c: 52.0,
+        }
+    }
 }
 
 /// `P(pass this lap) = sigmoid(intercept + per_pace_delta_s × pace delta)` for a car close behind,
