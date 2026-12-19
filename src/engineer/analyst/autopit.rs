@@ -16,8 +16,8 @@ use super::{
 use crate::{
     engineer::{pit::PitTool, strategy::Compound, tool::ToFinish},
     sim::pit::{
-        CornerMap, Fit, NoChangeTag, Number, PitChange, PitMenu, Position, StopOutcome, Tyre,
-        TyreRequest,
+        Corner, CornerMap, Fit, NoChangeTag, Number, PitChange, PitMenu, Position, Resolved,
+        StopOutcome, Tyre, TyreRequest, check,
     },
 };
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
@@ -266,7 +266,7 @@ fn corner_change(
         tyres,
         ..PitChange::default()
     };
-    let resolved = crate::sim::pit::check(menu, &change).map_err(|_| ())?;
+    let resolved = check(menu, &change).map_err(|_| ())?;
     let set = (0..4).all(|c| resolved.tyres[c] == Some(on[c].fitted));
     Ok((!set).then_some(change.tyres))
 }
@@ -343,6 +343,35 @@ pub fn plan(
         unavailable,
         kept,
     }
+}
+
+/// What `change` sets otherwise than `menu` has it, for the log: e.g. `energy 70.0% -> 66.0%`
+fn change_text(menu: &PitMenu, change: &Resolved) -> String {
+    let mut parts = Vec::new();
+    if let (Some(now), Some(to)) = (&menu.energy_leave_pct, change.energy_leave_pct) {
+        parts.push(format!("energy {:.1}% -> {to:.1}%", now.value));
+    }
+    if let (Some(now), Some(to)) = (&menu.fuel_leave_l, change.fuel_leave_l) {
+        parts.push(format!("fuel {:.1} L -> {to:.1} L", now.value));
+    }
+    for corner in Corner::ALL {
+        if let (Some(corners), Some(to)) = (&menu.corners, change.tyres[corner as usize]) {
+            let on = &corners[corner as usize];
+            let tyre = |at: Option<usize>| {
+                (at.and_then(|at| on.tyres.get(at))).map_or("no change".into(), Tyre::describe)
+            };
+            if to != on.fitted {
+                let (now, to) = (tyre(on.fitted), tyre(to));
+                parts.push(format!("{} tyre {now} -> {to}", corner.name()));
+            }
+        }
+    }
+    if let (Some(repair), Some(to)) = (&menu.repair, change.repair) {
+        let option = |at: usize| repair.options.get(at).map_or("", String::as_str);
+        let (now, to) = (option(repair.current), option(to));
+        parts.push(format!("repair {now:?} -> {to:?}"));
+    }
+    parts.join("; ")
 }
 
 /// What a prepare did, for the call it goes with
@@ -534,6 +563,11 @@ async fn write_once(
                 ),
                 None => Plan::default(),
             };
+            // Before the write, so one that can't be confirmed is logged too
+            if let Some(Ok(change)) = plan.change.as_ref().map(|change| check(menu, change)) {
+                let what = if fuel_only { "fuel only" } else { "prepared stop" };
+                log::info!("Setting the pit menu ({what}): {}", change_text(menu, &change));
+            }
             ((now, plan.unavailable, plan.kept, menu.position), plan.change)
         })
         .await;
@@ -804,6 +838,44 @@ pub(crate) mod tests {
                 kept: false,
             }
         );
+    }
+
+    #[test]
+    fn the_log_says_what_changes_in_the_menu() {
+        let mut menu = menu_at(70.0);
+        menu.corners.as_mut().unwrap()[0].fitted = Some(1);
+        let stop = PitSetup {
+            repair: Some("Reparar carrocería".into()),
+            ..by_corner([None, None, Some(medium(false, None)), None])
+        };
+        let stop = PitSetup {
+            fuel_mode: PitFuelMode::ToFinish,
+            ..stop
+        };
+        let text = |fuel_only: bool| {
+            let finish = to_finish(62.4, 8.0);
+            let planned = plan(&stop, &menu, &finish, Edited::default(), fuel_only, None);
+            change_text(&menu, &check(&menu, &planned.change.unwrap()).unwrap())
+        };
+        // As the menu takes it, in whole steps
+        assert_eq!(text(true), "energy 70.0% -> 62.0%");
+        // Only what differs: the right side already keeps its tyres
+        assert_eq!(
+            text(false),
+            "energy 70.0% -> 62.0%; FL tyre \"Wet\", new -> no change; \
+             RL tyre no change -> \"Medium\", new; \
+             repair \"No reparar\" -> \"Reparar carrocería\""
+        );
+
+        let mut litres = menu_at(70.0);
+        litres.energy_leave_pct = None;
+        litres.fuel_leave_l = menu_at(20.0).energy_leave_pct;
+        let change = PitChange {
+            fuel_leave_l: Some(48.0),
+            ..PitChange::default()
+        };
+        let resolved = check(&litres, &change).unwrap();
+        assert_eq!(change_text(&litres, &resolved), "fuel 20.0 L -> 48.0 L");
     }
 
     fn medium(used: bool, tread_pct: Option<f64>) -> Fit {
