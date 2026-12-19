@@ -144,8 +144,9 @@
   },
   "load": {
     "per_litre": 0.000255,
+    "per_litre_sd": 0.000064,
     "per_energy_pct": 0.0003,
-    "sd": 0.0003
+    "per_energy_pct_sd": 0.0003
   },
   "pit": {
     "lane_loss_s": 32.9,

@@ -71,9 +71,19 @@ pub struct WetnessPriorCurve {
 #[derive(Clone, Debug, Deserialize)]
 pub struct LoadCoeffPrior {
     pub per_litre: f64,
+    #[serde(default = "default_per_litre_sd")]
+    pub per_litre_sd: f64,
     pub per_energy_pct: f64,
-    /// For either coefficient
-    pub sd: f64,
+    #[serde(alias = "sd", default = "default_per_energy_pct_sd")]
+    pub per_energy_pct_sd: f64,
+}
+
+fn default_per_litre_sd() -> f64 {
+    0.000064
+}
+
+fn default_per_energy_pct_sd() -> f64 {
+    0.0003
 }
 
 /// What a stop costs before any of this track's or class's stops are seen. The spreads weigh an

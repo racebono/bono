@@ -3927,7 +3927,7 @@ pub(super) mod tests {
         // out rather than pitting early on a floating-point tie.
         let mut priors = ShippedPriors::shipped().clone();
         priors.load.per_litre = 0.0;
-        priors.load.sd = 1e-6;
+        priors.load.per_litre_sd = 1e-6;
         let ctx_fit = FitContext {
             session: SessionId {
                 session_type: "race".into(),

@@ -938,7 +938,12 @@ fn fitting_priors(class: &str, slopes: Option<&Slopes>) -> ShippedPriors {
             }
         }
         let load = slopes.load;
-        v["load"] = json!({"per_litre": load.mean, "per_energy_pct": load.mean, "sd": load.sd});
+        v["load"] = json!({
+            "per_litre": load.mean,
+            "per_litre_sd": load.sd,
+            "per_energy_pct": load.mean,
+            "per_energy_pct_sd": load.sd,
+        });
     }
     // Every class fits on the generic curves, widened
     v["classes"] = json!({ class: generic.clone() });
@@ -1906,7 +1911,10 @@ fn writes_shipped_priors() {
     // A class's load counts where it narrows the earlier spread; the spread ships as the widest
     // of the counted classes' (se × TRANSFER_WIDEN, or the distance from the shipped mean) and of
     // the earlier one where a kind went unmeasured
-    let earlier_load_sd = out["load"]["sd"].as_f64().unwrap_or(0.0003);
+    let earlier_load_sd = out["load"]["per_litre_sd"]
+        .as_f64()
+        .or_else(|| out["load"]["sd"].as_f64())
+        .unwrap_or(0.0003);
     loads.retain(|l| {
         let counted = TRANSFER_WIDEN * l.1.load.sd < earlier_load_sd;
         if !counted {
@@ -1945,7 +1953,7 @@ fn writes_shipped_priors() {
             (TRANSFER_WIDEN * l.1.load.sd).max((l.1.load.mean - shipped).abs())
         })
         .fold(load_sd.max(floor), f64::max);
-    out["load"]["sd"] = json!(sig(widest, 2));
+    out["load"]["per_litre_sd"] = json!(sig(widest, 2));
     load_notes.extend(load_notes_skipped);
     let load_note = format!(
         "Load: log lap time per litre (fuel cars) or per % of virtual energy, measured with the tyre-age slopes on the AI cars' true fuel or energy over clean green laps, within each car, with a level and slope per tyre kind linear in the lap's wetness between knots and track evolution (fit_slopes; the engine's own fit can't part load from tyre age on hidden fuel): {}; sd the widest of each class's se × {TRANSFER_WIDEN} and its distance from the shipped mean, and the earlier sd where a kind went unmeasured (at least {floor})",
@@ -2230,9 +2238,9 @@ fn writes_shipped_priors() {
 }
 
 /// The shipped file's key order; keys not named here follow, alphabetically
-const KEY_ORDER: [&str; 42] = [
+const KEY_ORDER: &[&str] = &[
     "source", "generic", "classes", "LMP2", "Hyper", "GT3", "pace", "age_slope", "wear",
-    "dry_slick", "wet", "load", "per_litre", "per_energy_pct", "mean", "sd", "pit", "lane_loss_s",
+    "dry_slick", "wet", "load", "per_litre", "per_litre_sd", "per_energy_pct", "per_energy_pct_sd", "mean", "sd", "pit", "lane_loss_s",
     "lane_loss_sd_s", "refuel_rate_l_per_s", "refuel_rate_sd_l_per_s", "energy_rate_pct_per_s",
     "tyre_change_s", "tyre_change_sd_s", "tyres_after_fuel", "energy_tyre_change_s",
     "energy_tyre_change_sd_s", "energy_tyres_after_fill", "repair_s_per_severity", "passing",
