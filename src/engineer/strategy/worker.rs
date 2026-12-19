@@ -220,8 +220,8 @@ struct Inbox {
     wake: Option<WakeEvent>,
     /// Every rival's pit-state change, in order
     rival_pits: Vec<(i64, RivalPit)>,
-    /// Our stop finished, or the pit menu didn't take a stop, so the pit menu and the new tyres
-    /// left are read again
+    /// Our stop finished, the session's phase changed, or the pit menu didn't take a stop, so the
+    /// pit menu and the new tyres left are read again
     read_menu: bool,
     queries: Vec<(
         CustomPlan,
@@ -272,13 +272,14 @@ struct Worker {
     /// Cached other-class fits keyed by class name, cleared on session change
     other_fitted: BTreeMap<String, CachedOtherFit>,
     live: Option<LiveState>,
-    /// The pit menu, read at the session's start and after our stops; `None` when it couldn't be
-    /// read
+    /// The pit menu as last read in this session (see [`Worker::read_pit`]); `None` when it
+    /// couldn't be read
     menu: Option<PitMenu>,
-    /// The new dry tyres left of the weekend's allocation (see [`Worker::read_new_tyres`]);
-    /// `None` when unknown or unlimited
+    /// The new dry tyres left of the weekend's allocation (see [`Worker::read_pit`]); `None`
+    /// when unknown or unlimited
     new_tyres_left: Option<u32>,
-    /// Our laps completed at the last live state, to read the new tyres left on each lap
+    /// Our laps completed at the last live state, to read the pit menu and the new tyres left on
+    /// each lap
     our_laps: Option<i64>,
     /// The last fit, and the compounds it was given, which the search mounts
     fitted: Option<Arc<FittedCalibration>>,
@@ -403,7 +404,9 @@ impl Worker {
                         WakeEvent::RivalPitStateChanged { vehicle_id, pit } => {
                             inbox.rival_pits.push((vehicle_id, pit));
                         }
-                        WakeEvent::OurStopFinished => inbox.read_menu = true,
+                        WakeEvent::OurStopFinished | WakeEvent::PhaseChanged => {
+                            inbox.read_menu = true;
+                        }
                         WakeEvent::LapFinished => inbox.our_lap = true,
                         _ => {}
                     }
@@ -438,13 +441,12 @@ impl Worker {
         }
     }
 
-    /// One step on the messages drained: a new session starts afresh and reads the pit menu, as
-    /// do our stop finishing and the menu not taking a stop; the new tyres left are read then too
-    /// (see [`Worker::read_new_tyres`]); new rows refit the calibration (rivals' laps at most every
-    /// [`REFIT_EVERY`]), as do our damage and new compounds;
-    /// rivals' pit-state changes are read on the search before it re-roots; a wake-up re-roots it,
-    /// as does a live state while there's no search; then the queries are answered and the search
-    /// refined by a batch
+    /// One step on the messages drained: a new session starts afresh; the pit menu and the new
+    /// tyres left are read when they may have changed (see [`Worker::read_pit`]); new rows refit
+    /// the calibration (rivals' laps at most every [`REFIT_EVERY`]), as do our damage and new
+    /// compounds; rivals' pit-state changes are read on the search before it re-roots; a wake-up
+    /// re-roots it, as does a live state while there's no search, or a read that changed what our
+    /// stops can fit; then the queries are answered and the search refined by a batch
     fn step(&mut self, mut inbox: Inbox) {
         let started = (inbox.live.as_ref()).is_some_and(|live| {
             (self.live.as_ref()).is_none_or(|old| old.fit.session != live.fit.session)
@@ -466,11 +468,10 @@ impl Worker {
         if self.live.is_none() || self.stalled {
             return;
         }
-        if started || inbox.read_menu {
-            self.menu = self.read_menu();
-        }
-        self.read_new_tyres(started, &inbox);
+        let (inventory, mountable) = (self.inventory(), self.mountable());
+        self.read_pit(started, &inbox);
         let compounds = self.mountable();
+        let stops_changed = self.inventory() != inventory || !same_set(&compounds, &mountable);
         self.unfitted |= inbox.new_rows;
         let rows_due = self.unfitted
             && (inbox.new_stops
@@ -483,7 +484,7 @@ impl Worker {
         if refit {
             self.refit(compounds);
         }
-        if refit || inbox.wake.is_some() {
+        if refit || inbox.wake.is_some() || stops_changed {
             self.publish_calibration();
         }
         for &(vehicle_id, pit) in &inbox.rival_pits {
@@ -491,7 +492,12 @@ impl Worker {
         }
         // A race whose first live state came without weather starts once it has some
         let start = live_came && self.search.is_none();
-        if let Some(wake) = (inbox.wake).or(start.then_some(WakeEvent::PhaseChanged)) {
+        // A read on a new lap of ours can come before its `LapFinished`: what it changed re-roots
+        // by itself, so no query is answered on the old tyres
+        let wake = (inbox.wake)
+            .or(start.then_some(WakeEvent::PhaseChanged))
+            .or(stops_changed.then_some(WakeEvent::LapFinished));
+        if let Some(wake) = wake {
             self.reroot(wake);
         }
         for (plan, reply) in inbox.queries {
@@ -500,27 +506,15 @@ impl Worker {
         self.refine();
     }
 
-    /// The pit menu, read on this thread. `None` without a pit service or when the read fails
-    fn read_menu(&self) -> Option<PitMenu> {
-        match self.pit.as_ref()?.read() {
-            Ok(menu) => Some(menu),
-            Err(e) => {
-                log::debug!(
-                    "The strategy engine couldn't read the pit menu, so it takes the compounds \
-                     from the standings and laps: {e:#}"
-                );
-                None
-            }
-        }
-    }
-
-    /// Reads the new tyres left, on this thread: at the session's start, each time our laps
-    /// completed change (a set is counted once it's driven, so the race start, a restart or a
-    /// drive out of the garage shows within a lap), after our stop or the pit menu not taking one,
-    /// and on any wake-up while our car is in its garage stall (the pilot may pick another set
-    /// there, and no laps go by). Never on every live state: each read is a request LMU takes a
-    /// third of a second over
-    fn read_new_tyres(&mut self, started: bool, inbox: &Inbox) {
+    /// Reads the pit menu and the new tyres left, on this thread: at the session's start, each
+    /// time our laps completed change (LMU may list used tyres only after the grid, and a set is
+    /// counted once it's driven, so the race start, a restart or a drive out of the garage shows
+    /// within a lap), after our stop, a change of the session's phase or the pit menu not taking a
+    /// stop, and on any wake-up while our car is in its garage stall (the pilot may pick another
+    /// set there, and no laps go by). Never on every live state: these are requests to the game,
+    /// and LMU takes a third of a second over the tyres'. A failed read of the menu keeps the last
+    /// one read in this session
+    fn read_pit(&mut self, started: bool, inbox: &Inbox) {
         let us =
             (self.live.as_ref()).and_then(|live| live.fit.cars.iter().find(|car| car.is_player));
         let in_garage = us.is_some_and(|car| car.in_garage);
@@ -531,9 +525,20 @@ impl Worker {
         if !due {
             return;
         }
+        // The last session's menu says nothing about this one's tyres
+        if started {
+            self.menu = None;
+        }
         let Some(pit) = &self.pit else {
             return;
         };
+        match pit.read() {
+            Ok(menu) => self.menu = Some(menu),
+            Err(e) => log::debug!(
+                "The strategy engine couldn't read the pit menu, so it keeps the last one, or \
+                 takes the compounds from the standings and laps: {e:#}"
+            ),
+        }
         self.new_tyres_left = match pit.new_tyres_left(in_garage) {
             Ok(left) => left,
             Err(e) => {
@@ -1013,7 +1018,7 @@ mod tests {
         sim::pit::{Resolved, Tyre},
     };
     use std::{
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Instant,
     };
 
@@ -1251,15 +1256,18 @@ mod tests {
         assert!(cal.pace.iter().any(|pace| pace.compound == soft()));
     }
 
-    /// A pit menu the test changes, counting reads
+    /// A pit menu the test changes, counting reads; `fail` makes them fail
+    #[derive(Default)]
     struct Menu {
         reads: AtomicUsize,
+        fail: AtomicBool,
         menu: Mutex<PitMenu>,
     }
 
     impl PitService for Menu {
         fn read(&self) -> anyhow::Result<PitMenu> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "timeout");
             Ok(lock(&self.menu).clone())
         }
 
@@ -1272,8 +1280,8 @@ mod tests {
     fn a_pit_menu_that_didnt_take_a_stop_is_read_again_and_the_search_re_rooted() {
         // New Mediums and Wets at every corner
         let pit = Arc::new(Menu {
-            reads: AtomicUsize::new(0),
             menu: Mutex::new(crate::sim::pit::tests::menu()),
+            ..Menu::default()
         });
         let handle = spawn(Some(pit.clone()), config(16));
         send_live(&handle, live("race", 1.0, false), Vec::new());
@@ -1298,6 +1306,96 @@ mod tests {
             }))
         };
         assert!(!after.plans.iter().any(|plan| new_mediums(&plan.r#move)));
+    }
+
+    /// One step on a live state, `laps` of ours completed, in the session `number`
+    fn step_live(worker: &mut Worker, number: i64, laps: i64, wakes: Vec<WakeEvent>) {
+        let mut state = live("race", laps as f64, false);
+        state.fit.session.number = number;
+        state.fit.cars[0].laps_completed = laps;
+        let mut inbox = Inbox::default();
+        let state = Box::new(state);
+        worker.take(WorkerMsg::Live { state, wakes }, &mut inbox);
+        worker.step(inbox);
+    }
+
+    /// Scores a stop for the used Mediums at every corner, in its own step
+    fn score_used_set(worker: &mut Worker) -> Result<CustomPlanResult, String> {
+        let mut service = new_set(medium());
+        for tyre in service.tyres.iter_mut().flatten() {
+            tyre.used_tread_pct = Some(99.0);
+        }
+        let plan = CustomPlan::StopOnLap { lap: 12, service };
+        let (reply, mut answer) = oneshot::channel();
+        let mut inbox = Inbox::default();
+        worker.take(WorkerMsg::CustomPlan { plan, reply }, &mut inbox);
+        worker.step(inbox);
+        answer.try_recv().expect("answered in its step")
+    }
+
+    /// LMU's menu on the grid, before it lists the used tyres
+    fn grid_menu() -> PitMenu {
+        let mut menu = crate::sim::pit::tests::menu();
+        for corner in menu.corners.as_mut().unwrap() {
+            corner.tyres.retain(|tyre| !tyre.used);
+        }
+        menu
+    }
+
+    #[test]
+    fn used_tyres_the_menu_lists_after_the_grid_can_be_fitted_from_the_next_lap() {
+        let pit = Arc::new(Menu {
+            menu: Mutex::new(grid_menu()),
+            ..Menu::default()
+        });
+        let mut worker = Worker::new(Some(pit.clone()), config(16), Arc::default());
+        step_live(&mut worker, 1, 0, Vec::new());
+        let refused = score_used_set(&mut worker).unwrap_err();
+        assert!(refused.contains("no used Medium 99%"), "{refused}");
+
+        // LMU lists them now, but no live state on the same lap reads the menu
+        *lock(&pit.menu) = crate::sim::pit::tests::menu();
+        step_live(&mut worker, 1, 0, Vec::new());
+        step_live(&mut worker, 1, 0, vec![WakeEvent::WeatherChanged]);
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 1);
+
+        // The next lap does, with no wake-up of its own, and the search is rooted again on it
+        step_live(&mut worker, 1, 1, Vec::new());
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
+        score_used_set(&mut worker).unwrap();
+    }
+
+    #[test]
+    fn a_change_of_phase_reads_the_menu_again() {
+        let pit = Arc::new(Menu {
+            menu: Mutex::new(grid_menu()),
+            ..Menu::default()
+        });
+        let mut worker = Worker::new(Some(pit.clone()), config(16), Arc::default());
+        step_live(&mut worker, 1, 0, Vec::new());
+        *lock(&pit.menu) = crate::sim::pit::tests::menu();
+        step_live(&mut worker, 1, 0, vec![WakeEvent::PhaseChanged]);
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
+        score_used_set(&mut worker).unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_menu_until_a_new_session() {
+        let pit = Arc::new(Menu {
+            menu: Mutex::new(crate::sim::pit::tests::menu()),
+            ..Menu::default()
+        });
+        let mut worker = Worker::new(Some(pit.clone()), config(16), Arc::default());
+        step_live(&mut worker, 1, 0, Vec::new());
+        pit.fail.store(true, Ordering::SeqCst);
+        step_live(&mut worker, 1, 1, Vec::new());
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.menu, Some(crate::sim::pit::tests::menu()));
+        score_used_set(&mut worker).unwrap();
+        // The last session's menu is no guide to the new one's
+        step_live(&mut worker, 2, 0, Vec::new());
+        assert_eq!(pit.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(worker.menu, None);
     }
 
     /// New Mediums and Wets at every corner, with the new tyres left the test sets; records
@@ -1401,7 +1499,7 @@ mod tests {
         let mut worker = Worker::new(Some(Arc::new(NoTyreScreen)), config(16), Arc::default());
         worker.live = Some(live("race", 1.0, false));
         worker.new_tyres_left = Some(2);
-        worker.read_new_tyres(true, &Inbox::default());
+        worker.read_pit(true, &Inbox::default());
         assert_eq!(worker.new_tyres_left, None);
     }
 
