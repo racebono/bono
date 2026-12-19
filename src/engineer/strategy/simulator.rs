@@ -900,6 +900,8 @@ struct CornerRun {
     floor: usize,
     /// Flat or detached: it can't run on
     off: bool,
+    /// Remaining cold-tyre temperature deficit (°C) at the start of the stint
+    deficit_c: f64,
 }
 
 /// A used tyre in one of our corners' pools, as the closed form reads it
@@ -1019,6 +1021,7 @@ impl<'a> StopOptions<'a> {
                 laps: non_neg(tyre.laps),
                 floor,
                 off: tyre.flat || tyre.detached,
+                deficit_c: non_neg(tyre.warmup_deficit_c),
             }
         });
         let wear_laps = set.iter().map(|c| c.floor).min().unwrap_or(usize::MAX);
@@ -1174,6 +1177,8 @@ impl<'a> StopOptions<'a> {
 
     /// `set` after a stop at lap `from` fits `plan`
     fn after_stop(&self, set: &[CornerRun; 4], plan: &Plan, from: usize) -> [CornerRun; 4] {
+        let cal = self.ctx.cal;
+        let compounds = &self.ctx.lookahead.compounds;
         std::array::from_fn(|c| match plan[c] {
             None => set[c],
             Some(Fit { compound, used }) => {
@@ -1186,6 +1191,7 @@ impl<'a> StopOptions<'a> {
                     laps,
                     floor: self.floor_of(compound, c, tread, from),
                     off: false,
+                    deficit_c: cal.fitted_deficit_c(&compounds[compound]),
                 }
             }
         })
@@ -1290,6 +1296,27 @@ impl<'a> StopOptions<'a> {
             .sum()
     }
 
+    /// Expected cold-tyre warmup time lost (s) over laps `from..to` starting from `set`'s deficits
+    fn set_warmup_s(&self, set: &[CornerRun; 4], from: usize, to: usize) -> f64 {
+        let laps = to.saturating_sub(from);
+        if laps == 0 {
+            return 0.0;
+        }
+        let deficits = set.map(|c| c.deficit_c);
+        if deficits.iter().all(|&d| d <= 0.0) {
+            return 0.0;
+        }
+        let ref_lap_s = self.sums[set[0].compound].fresh_lap_s(from);
+        let weight = if self.car.is_us {
+            &self.weight
+        } else {
+            &[0.25; 4]
+        };
+        self.ctx
+            .cal
+            .warmup_stint_s(self.ctx.draw_idx, &deficits, laps, weight, ref_lap_s)
+    }
+
     /// Seconds to the flag running `stay` more laps on the set, then stopping to fit `plan`
     /// (`KEEP` keeps the set), unless `stay` reaches the flag
     fn time_to_flag_s(&self, stay: usize, plan: &Plan) -> f64 {
@@ -1298,7 +1325,10 @@ impl<'a> StopOptions<'a> {
         let tank = non_neg(car.tank);
         let fuel = non_neg(car.fuel);
         let residual = non_neg(car.damage_residual_s);
-        let mut time = self.set_stint_s(&self.set, 0, stay, fuel, burn) + residual * stay as f64;
+        let rho = cal.warmup_rho().clamp(0.0, 0.99);
+        let mut time = self.set_stint_s(&self.set, 0, stay, fuel, burn)
+            + self.set_warmup_s(&self.set, 0, stay)
+            + residual * stay as f64;
         if stay >= self.laps {
             return time;
         }
@@ -1320,8 +1350,10 @@ impl<'a> StopOptions<'a> {
         }
 
         let mut set = self.set;
+        let stay_decay = rho.powi(stay.min(i32::MAX as usize) as i32);
         for corner in &mut set {
             corner.laps += stay as f64;
+            corner.deficit_c *= stay_decay;
         }
         // A kept corner must run the lap after the stop
         if *plan != KEEP
@@ -1352,13 +1384,15 @@ impl<'a> StopOptions<'a> {
             if kept && to > self.wear_laps {
                 return f64::INFINITY;
             }
-            time += self.set_stint_s(&set, from, to, load, burn);
+            time += self.set_stint_s(&set, from, to, load, burn) + self.set_warmup_s(&set, from, to);
             if to >= self.laps {
                 return time;
             }
             // A later stop, when fuel or a corner's wear runs out
+            let stint_decay = rho.powi((to - from).min(i32::MAX as usize) as i32);
             for corner in &mut set {
                 corner.laps += (to - from) as f64;
+                corner.deficit_c *= stint_decay;
             }
             let left = (load - burn * (to - from) as f64).max(0.0);
             let target = fuel_for_laps(self.laps - to, burn).min(tank);
@@ -3035,7 +3069,9 @@ fn step_class_lap(
             own_lap(i, car),
             RngPurpose::LapNoise,
         );
-        let clear_s = cal.set_lap_time_s(draw, car.vehicle_id, &conditions);
+        let deficits = car.tyres.each_ref().map(|t| t.warmup_deficit_c);
+        let clear_s = cal.set_lap_time_s(draw, car.vehicle_id, &conditions)
+            * cal.warmup_log_penalty(draw, &deficits, car.is_us).exp();
         let time_s =
             clear_s * (noise_sd * normal(&mut rng)).exp() + non_neg(car.damage_residual_s);
         lap_s.push(time_s);
@@ -3202,8 +3238,10 @@ fn step_class_lap(
         car.race_time_s = arrival[i];
         prev_lap[i] = Some((start[i], arrival[i], lap_s[i]));
         car.fuel -= non_neg(car.burn_per_lap);
+        let rho = cal.warmup_rho().clamp(0.0, 0.99);
         for (c, tyre) in car.tyres.iter_mut().enumerate() {
             tyre.laps = non_neg(tyre.laps) + 1.0;
+            tyre.warmup_deficit_c = non_neg(tyre.warmup_deficit_c) * rho;
             if let Some(tread) = &mut tyre.tread_pct {
                 let wear = cal.corner_wear_pct_per_lap(draw, &tyre.compound, wetness[i], c);
                 *tread -= non_neg(wear);
@@ -3332,6 +3370,7 @@ fn pit(
         tyre.tread_pct = tyre.tread_pct.map(|_| tread);
         tyre.flat = false;
         tyre.detached = false;
+        tyre.warmup_deficit_c = cal.fitted_deficit_c(&fit.compound);
     }
     let repair_s = if service.repair_bodywork {
         let repair_s = non_neg(car.repair_s);
@@ -3384,7 +3423,7 @@ pub(super) mod tests {
             TyreFit,
             calibration::{
                 CarAhead, CarNow, CornerModel, FitContext, LapConditions, LapPool, LapRow,
-                SessionId,
+                MEAN_DRAW, SessionId,
             },
             priors::ShippedPriors,
         },
@@ -7124,5 +7163,339 @@ pub(super) mod tests {
             saw_extra_lap,
             "expected faster leader to push at least one race past 15 remaining laps (>= 26 total)"
         );
+    }
+
+    #[test]
+    fn cold_two_tyre_stop_pays_warmup_without_shifting_pit_exit_rejoin() {
+        let hard = Compound::from_name("Hard");
+        let mut priors = ShippedPriors::shipped().clone();
+        priors.classes.clear();
+        priors.pit.tyres_after_fuel = true;
+        priors.generic.age_slope.dry_slick.mean = [1e-6; KNOT_COUNT];
+        priors.generic.age_slope.dry_slick.sd = [1e-6; KNOT_COUNT];
+        priors.warmup.rho = 0.70;
+        priors.warmup.g_log_per_c = 0.0008;
+        priors.warmup.g_log_per_c_sd = 1e-6;
+        let mut pool = LapPool::new();
+        for l in 2..=8_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(95.0),
+                front_compound: Some(hard.clone()),
+                rear_compound: Some(hard.clone()),
+                wheel_optimal_c: [Some(92.0); 4],
+                wheel_carcass_c: [Some(92.0); 4],
+                fuel_start_l: Some(50.0),
+                fuel_used_l: Some(2.5),
+                ..pool_lap(US, l, 95.0, None)
+            });
+        }
+        let fit_ctx = FitContext {
+            session: SessionId {
+                session_type: "race".into(),
+                number: 1,
+            },
+            track: "Watkins".into(),
+            class: "Hyper".into(),
+            game_build: None,
+            cars: vec![CarNow {
+                vehicle_id: US,
+                is_player: true,
+                class: "Hyper".into(),
+                car_model: Some("Ferrari 499P".into()),
+                laps_completed: 8,
+                tank_capacity_l: Some(90.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            }],
+            compounds: vec![hard.clone()],
+            estimated_lap_time_s: Some(95.0),
+            track_temp_c: Some(27.0),
+            air_temp_c: Some(27.0),
+            tire_warmers: Some(false),
+            game_use_per_lap: Some(2.5),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            min_stop_s: None,
+            live_damage: None,
+        };
+        let mut rng = KeyedRng::new(7, 0, 0, RngPurpose::ParamDraw);
+        let mut cal = pool.fit(&fit_ctx, &priors, &mut rng);
+        cal.set_corners(CornerModel {
+            weight: [0.28, 0.22, 0.28, 0.22],
+            wear_ratio: [1.0; 4],
+        });
+
+        let left_only = PitServiceChoice {
+            fuel: FuelTarget::ToFlag,
+            tyres: [
+                Some(TyreFit {
+                    compound: hard.clone(),
+                    used_tread_pct: None,
+                }),
+                None,
+                Some(TyreFit {
+                    compound: hard.clone(),
+                    used_tread_pct: None,
+                }),
+                None,
+            ],
+            repair_bodywork: false,
+        };
+        // 1) `stop_time_s` difference is purely stationary tyre time (no warmup baked into rejoin).
+        let stop_keep = stop_time_s(&cal.pit_costs, false, 15.0, 0, 0.0);
+        let stop_left = stop_time_s(&cal.pit_costs, false, 15.0, 2, 0.0);
+        assert!(
+            ((stop_left - stop_keep) - cal.pit_costs.tyre_change_s * 0.5).abs() < 1e-6,
+            "stop_time_s must not include warmup: keep={stop_keep}, left={stop_left}"
+        );
+
+        // 2) Over a 5-lap sprint after the stop, fitting 2 cold left tyres loses stationary time
+        //    PLUS multi-lap cold warmup (FL+RL weight 0.56 * 65 C deficit).
+        let mut ours = CarSimState {
+            laps: 20,
+            race_time_s: 1900.0,
+            fuel: fuel_for_laps(1, 2.5),
+            tank: 90.0,
+            ..us(hard.clone())
+        };
+        for t in &mut ours.tyres {
+            t.laps = 20.0;
+            t.warmup_deficit_c = 0.0;
+        }
+        let root = race(RaceLength::Laps { total: 25 }, dry(), vec![ours]);
+        let model = never_rains();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &model, &forecast, &root, &[hard.clone()]);
+        let mut race_seed = seed(1, &cal);
+        race_seed.draw_idx = MEAN_DRAW;
+        let out_keep = sim.simulate_from_root(&Move::BoxNow(keep()), &race_seed, &mut KeepDefault);
+        let out_left =
+            sim.simulate_from_root(&Move::BoxNow(left_only), &race_seed, &mut KeepDefault);
+        let extra_loss = out_left.total_time_s - out_keep.total_time_s;
+        let expected_stationary = stop_left - stop_keep;
+        let expected_warmup = cal.warmup_stint_s(
+            MEAN_DRAW,
+            &[65.0, 0.0, 65.0, 0.0],
+            5,
+            &[0.28, 0.22, 0.28, 0.22],
+            95.0,
+        );
+        assert!(
+            expected_warmup > 5.0,
+            "expected > 5 s warmup for cold FL+RL, got {expected_warmup:.2} s"
+        );
+        assert!(
+            (extra_loss - (expected_stationary + expected_warmup)).abs() < 2.0,
+            "FL+RL extra loss {extra_loss:.2} s should match stationary ({expected_stationary:.2}) + warmup ({expected_warmup:.2})"
+        );
+    }
+
+    #[test]
+    fn used_garage_tyre_resets_cold_deficit_like_new_tyre() {
+        let hard = Compound::from_name("Hard");
+        let mut priors = ShippedPriors::shipped().clone();
+        priors.warmup.g_log_per_c = 0.0008;
+        let fit_ctx = FitContext {
+            session: SessionId {
+                session_type: "race".into(),
+                number: 1,
+            },
+            track: "Watkins".into(),
+            class: "Hyper".into(),
+            game_build: None,
+            cars: vec![CarNow {
+                vehicle_id: US,
+                is_player: true,
+                class: "Hyper".into(),
+                car_model: None,
+                laps_completed: 10,
+                tank_capacity_l: Some(90.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            }],
+            compounds: vec![hard.clone()],
+            estimated_lap_time_s: Some(95.0),
+            track_temp_c: Some(25.0),
+            air_temp_c: Some(25.0),
+            tire_warmers: Some(false),
+            game_use_per_lap: Some(2.5),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            min_stop_s: None,
+            live_damage: None,
+        };
+        let mut rng = KeyedRng::new(9, 0, 0, RngPurpose::ParamDraw);
+        let cal = LapPool::new().fit(&fit_ctx, &priors, &mut rng);
+        let d0 = cal.fitted_deficit_c(&hard);
+        assert!(d0 > 50.0, "expected cold rack deficit > 50 C, got {d0}");
+
+        let mut car = us(hard.clone());
+        for t in &mut car.tyres {
+            t.warmup_deficit_c = 0.0;
+        }
+        let service = PitServiceChoice {
+            fuel: FuelTarget::ToFlag,
+            tyres: [
+                Some(TyreFit {
+                    compound: hard.clone(),
+                    used_tread_pct: Some(80.0),
+                }),
+                None,
+                None,
+                None,
+            ],
+            repair_bodywork: false,
+        };
+        let mut inv = TyreInventory::default();
+        pit(&mut car, &service, 10, &cal.pit_costs, &cal, &mut inv);
+        assert!(
+            (car.tyres[0].warmup_deficit_c - d0).abs() < 1e-6,
+            "used garage tyre must reset deficit to {d0}, got {}",
+            car.tyres[0].warmup_deficit_c
+        );
+        assert_eq!(
+            car.tyres[1].warmup_deficit_c, 0.0,
+            "kept corner must retain its warm deficit"
+        );
+    }
+
+    #[test]
+    fn short_final_stint_truncates_warmup_geometric_sum() {
+        let hard = Compound::from_name("Hard");
+        let mut priors = ShippedPriors::shipped().clone();
+        priors.classes.clear();
+        priors.pit.tyres_after_fuel = true;
+        priors.generic.age_slope.dry_slick.mean = [1e-6; KNOT_COUNT];
+        priors.generic.age_slope.dry_slick.sd = [1e-6; KNOT_COUNT];
+        priors.warmup.rho = 0.70;
+        priors.warmup.g_log_per_c = 0.0008;
+        priors.warmup.g_log_per_c_sd = 1e-6;
+        let fit_ctx = FitContext {
+            session: SessionId {
+                session_type: "race".into(),
+                number: 1,
+            },
+            track: "Watkins".into(),
+            class: "Hyper".into(),
+            game_build: None,
+            cars: vec![CarNow {
+                vehicle_id: US,
+                is_player: true,
+                class: "Hyper".into(),
+                car_model: None,
+                laps_completed: 20,
+                tank_capacity_l: Some(90.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            }],
+            compounds: vec![hard.clone()],
+            estimated_lap_time_s: Some(95.0),
+            track_temp_c: Some(25.0),
+            air_temp_c: Some(25.0),
+            tire_warmers: Some(false),
+            game_use_per_lap: Some(2.5),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            min_stop_s: None,
+            live_damage: None,
+        };
+        let mut rng = KeyedRng::new(11, 0, 0, RngPurpose::ParamDraw);
+        let cal = LapPool::new().fit(&fit_ctx, &priors, &mut rng);
+        let look = lookahead(&cal, &dry(), &dry_forecast(), 2);
+        let mut car = CarSimState {
+            fuel: 1.0,
+            ..us(hard.clone())
+        };
+        for t in &mut car.tyres {
+            t.laps = 0.0;
+        }
+        let inv = TyreInventory::default();
+        let lap_ctx = LapContext {
+            cal: &cal,
+            draw_idx: MEAN_DRAW,
+            lookahead: &look,
+            remaining_laps: 2,
+            lap_idx: 0,
+            pit_window_open: true,
+            inventory: &inv,
+        };
+        let opts = StopOptions::new(&car, lap_ctx);
+        let new_four = [Some(Fit {
+            compound: 0,
+            used: None,
+        }); 4];
+        let t_keep = opts.time_to_flag_s(0, &KEEP);
+        let t_new = opts.time_to_flag_s(0, &new_four);
+        let extra_stop_s = stop_time_s(&cal.pit_costs, false, 6.0, 4, 0.0)
+            - stop_time_s(&cal.pit_costs, false, 6.0, 0, 0.0);
+        let modeled_warmup_2 = (t_new - t_keep) - extra_stop_s;
+        let d0 = cal.fitted_deficit_c(&hard);
+        let ref_lap = look.table(true)[0].fresh_lap_s(0);
+        let expected_2 = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 2, &[0.25; 4], ref_lap);
+        let infinite_horizon = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 40, &[0.25; 4], ref_lap);
+        assert!(
+            (modeled_warmup_2 - expected_2).abs() < 0.1,
+            "2-lap StopOptions warmup {modeled_warmup_2:.3} s should match finite 2-lap sum {expected_2:.3} s"
+        );
+        assert!(
+            modeled_warmup_2 < infinite_horizon - 4.0,
+            "2-lap warmup ({modeled_warmup_2:.2} s) must truncate well below infinite horizon ({infinite_horizon:.2} s)"
+        );
+    }
+
+    #[test]
+    fn matched_set_warmup_invariant() {
+        let hard = Compound::from_name("Hard");
+        let mut priors = ShippedPriors::shipped().clone();
+        priors.warmup.rho = 0.70;
+        priors.warmup.g_log_per_c = 0.0008;
+        let fit_ctx = FitContext {
+            session: SessionId {
+                session_type: "race".into(),
+                number: 1,
+            },
+            track: "Monza".into(),
+            class: "Hyper".into(),
+            game_build: None,
+            cars: vec![CarNow {
+                vehicle_id: US,
+                is_player: true,
+                class: "Hyper".into(),
+                car_model: None,
+                laps_completed: 10,
+                tank_capacity_l: Some(90.0),
+                energy_left_pct: None,
+                in_garage: false,
+                finish_status: None,
+            }],
+            compounds: vec![hard.clone()],
+            estimated_lap_time_s: Some(95.0),
+            track_temp_c: Some(25.0),
+            air_temp_c: Some(25.0),
+            tire_warmers: Some(false),
+            game_use_per_lap: Some(2.5),
+            fuel_use_multiplier: Some(1.0),
+            tyre_wear_multiplier: Some(1.0),
+            min_stop_s: None,
+            live_damage: None,
+        };
+        let mut rng = KeyedRng::new(13, 0, 0, RngPurpose::ParamDraw);
+        let mut cal = LapPool::new().fit(&fit_ctx, &priors, &mut rng);
+        let d0 = cal.fitted_deficit_c(&hard);
+        let even_pen = cal.warmup_log_penalty(MEAN_DRAW, &[d0; 4], true);
+        let even_stint = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 5, &[0.25; 4], 95.0);
+        let asym = [0.30, 0.20, 0.28, 0.22];
+        cal.set_corners(CornerModel {
+            weight: asym,
+            wear_ratio: [1.0; 4],
+        });
+        let asym_pen = cal.warmup_log_penalty(MEAN_DRAW, &[d0; 4], true);
+        let asym_stint = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 5, &asym, 95.0);
+        assert!((even_pen - asym_pen).abs() < 1e-9);
+        assert!((even_stint - asym_stint).abs() < 1e-9);
     }
 }

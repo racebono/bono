@@ -3442,6 +3442,7 @@ fn our_corners(
             tread_pct: None,
             flat: false,
             detached: false,
+            warmup_deficit_c: 0.0,
         }
     }))
 }

@@ -2944,6 +2944,7 @@ fn corners_at(
             tread_pct: life(lap, c),
             flat: false,
             detached: false,
+            warmup_deficit_c: 0.0,
         }
     });
     Some((tyres, fitted_used))

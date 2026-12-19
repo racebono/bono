@@ -635,7 +635,7 @@ impl Now {
         for r in rows(
             conn,
             "SELECT vehicle_id, wheel, life_left_pct, stint_wear_pct_per_lap, compound, flat, \
-             detached FROM wheels_now ORDER BY vehicle_id, wheel",
+             detached, carcass_c, optimal_c FROM wheels_now ORDER BY vehicle_id, wheel",
             [],
         )? {
             if let Some(vehicle) = r.i("vehicle_id") {
@@ -1775,12 +1775,29 @@ fn race_root_for_class(
             let life = w.f("life_left_pct")?;
             Some(life - w.f("stint_wear_pct_per_lap").unwrap_or(0.0).max(0.0) * left)
         };
+        let warmup_deficit = |c: usize| -> f64 {
+            let Some(w) = wheel(c).filter(|_| is_us) else {
+                return 0.0;
+            };
+            match (w.f("carcass_c"), w.f("optimal_c")) {
+                (Some(carcass), Some(optimal))
+                    if carcass.is_finite()
+                        && optimal.is_finite()
+                        && carcass > -100.0
+                        && optimal > 20.0 =>
+                {
+                    (optimal - carcass).max(0.0)
+                }
+                _ => 0.0,
+            }
+        };
         let tyres: [CornerTyre; 4] = std::array::from_fn(|c| CornerTyre {
             compound: compound(c),
             laps: tyre_age(c).max(0.0),
             tread_pct: tread(c),
             flat: wheel(c).is_some_and(|w| w.b("flat")),
             detached: wheel(c).is_some_and(|w| w.b("detached")),
+            warmup_deficit_c: warmup_deficit(c),
         });
         let axles = axle_compounds.get(&vehicle).copied().unwrap_or([0, 0]);
         let must_change_off = std::array::from_fn(|c| {
