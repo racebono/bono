@@ -33,10 +33,6 @@ pub struct ShippedPriors {
     /// Optional per-class prefix overrides (empty in shipped priors; kept for custom fixtures)
     #[serde(default)]
     pub classes: BTreeMap<String, ClassPriors>,
-    /// Optional per-sim wetness pace overrides (e.g. sim-specific slick aquaplaning cliff),
-    /// defaulting to `generic.pace` for unseen sims
-    #[serde(default)]
-    pub sims: BTreeMap<String, CompoundCurves>,
     pub load: LoadCoeffPrior,
     pub pit: PitCostPrior,
     #[serde(default)]
@@ -192,24 +188,6 @@ impl ShippedPriors {
     /// The pace prior for `compound` in `class`, or the generic class's
     pub fn pace_curve(&self, class: &str, compound: &Compound) -> &WetnessPriorCurve {
         self.class(class).pace.for_compound(compound)
-    }
-
-    /// Sim-aware pace prior: uses an explicit class override if present, else a per-sim wetness
-    /// curve override from `sims` (case-insensitive), else `generic.pace`.
-    pub fn sim_pace_curve(&self, sim: &str, class: &str, compound: &Compound) -> &WetnessPriorCurve {
-        if let Some(cls) = self
-            .classes
-            .iter()
-            .filter(|(key, _)| class.starts_with(key.as_str()))
-            .max_by_key(|(key, _)| key.len())
-            .map(|(_, priors)| priors)
-        {
-            return cls.pace.for_compound(compound);
-        }
-        if let Some((_, curves)) = self.sims.iter().find(|(k, _)| k.eq_ignore_ascii_case(sim)) {
-            return curves.for_compound(compound);
-        }
-        self.generic.pace.for_compound(compound)
     }
 
     /// The tyre-age slope prior for `compound` in `class`, or the generic class's
@@ -394,9 +372,5 @@ mod tests {
             (tightest * age.mean[0] - age.sd[0]).abs() < 1e-12,
             "flat dry_slick mean must keep age_scale_sd * mean[0] == sd[0]"
         );
-        assert!(std::ptr::eq(
-            p.sim_pace_curve("unseen-sim", "GTP", &dry),
-            &p.generic.pace.dry_slick
-        ));
     }
 }

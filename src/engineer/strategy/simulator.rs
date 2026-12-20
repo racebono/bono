@@ -1312,9 +1312,10 @@ impl<'a> StopOptions<'a> {
         } else {
             &[0.25; 4]
         };
+        let wet = set.map(|c| self.ctx.lookahead.compounds[c.compound].wet);
         self.ctx
             .cal
-            .warmup_stint_s(self.ctx.draw_idx, &deficits, laps, weight, ref_lap_s)
+            .warmup_stint_s(self.ctx.draw_idx, &deficits, &wet, laps, weight, ref_lap_s)
     }
 
     /// Seconds to the flag running `stay` more laps on the set, then stopping to fit `plan`
@@ -3070,8 +3071,9 @@ fn step_class_lap(
             RngPurpose::LapNoise,
         );
         let deficits = car.tyres.each_ref().map(|t| t.warmup_deficit_c);
+        let wet = car.tyres.each_ref().map(|t| t.compound.wet);
         let clear_s = cal.set_lap_time_s(draw, car.vehicle_id, &conditions)
-            * cal.warmup_log_penalty(draw, &deficits, car.is_us).exp();
+            * cal.warmup_log_penalty(draw, &deficits, &wet, car.is_us).exp();
         let time_s =
             clear_s * (noise_sd * normal(&mut rng)).exp() + non_neg(car.damage_residual_s);
         lap_s.push(time_s);
@@ -7284,6 +7286,7 @@ pub(super) mod tests {
         let expected_warmup = cal.warmup_stint_s(
             MEAN_DRAW,
             &[65.0, 0.0, 65.0, 0.0],
+            &[false; 4],
             5,
             &[0.28, 0.22, 0.28, 0.22],
             95.0,
@@ -7441,8 +7444,8 @@ pub(super) mod tests {
         let modeled_warmup_2 = (t_new - t_keep) - extra_stop_s;
         let d0 = cal.fitted_deficit_c(&hard);
         let ref_lap = look.table(true)[0].fresh_lap_s(0);
-        let expected_2 = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 2, &[0.25; 4], ref_lap);
-        let infinite_horizon = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 40, &[0.25; 4], ref_lap);
+        let expected_2 = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], &[false; 4], 2, &[0.25; 4], ref_lap);
+        let infinite_horizon = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], &[false; 4], 40, &[0.25; 4], ref_lap);
         assert!(
             (modeled_warmup_2 - expected_2).abs() < 0.1,
             "2-lap StopOptions warmup {modeled_warmup_2:.3} s should match finite 2-lap sum {expected_2:.3} s"
@@ -7492,15 +7495,15 @@ pub(super) mod tests {
         let mut rng = KeyedRng::new(13, 0, 0, RngPurpose::ParamDraw);
         let mut cal = LapPool::new().fit(&fit_ctx, &priors, &mut rng);
         let d0 = cal.fitted_deficit_c(&hard);
-        let even_pen = cal.warmup_log_penalty(MEAN_DRAW, &[d0; 4], true);
-        let even_stint = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 5, &[0.25; 4], 95.0);
+        let even_pen = cal.warmup_log_penalty(MEAN_DRAW, &[d0; 4], &[false; 4], true);
+        let even_stint = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], &[false; 4], 5, &[0.25; 4], 95.0);
         let asym = [0.30, 0.20, 0.28, 0.22];
         cal.set_corners(CornerModel {
             weight: asym,
             wear_ratio: [1.0; 4],
         });
-        let asym_pen = cal.warmup_log_penalty(MEAN_DRAW, &[d0; 4], true);
-        let asym_stint = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 5, &asym, 95.0);
+        let asym_pen = cal.warmup_log_penalty(MEAN_DRAW, &[d0; 4], &[false; 4], true);
+        let asym_stint = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], &[false; 4], 5, &asym, 95.0);
         assert!((even_pen - asym_pen).abs() < 1e-9);
         assert!((even_stint - asym_stint).abs() < 1e-9);
     }

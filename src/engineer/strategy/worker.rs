@@ -197,8 +197,9 @@ impl Handle {
 
 impl Drop for Handle {
     /// Ends the worker and waits for it: at most the step under way, which can be a pit-menu read
-    /// and a read of the new tyres left (about 9 s at worst, when LMU hangs) and a batch. So drop
-    /// it off the UI thread, as the engineer drops its tools
+    /// and a read of the new tyres left (about 9 s at worst, when LMU hangs), a batch, and
+    /// persisting the session digest to disk. So drop it off the UI thread, as the engineer drops
+    /// its tools
     fn drop(&mut self) {
         let _ = self.send.send(WorkerMsg::Shutdown);
         if let Some(thread) = self.thread.take()

@@ -1956,30 +1956,21 @@ fn writes_shipped_priors() {
                 .join(", ")
         ));
     }
-    let floor = 0.0001;
-    let widest = loads
-        .iter()
-        .map(|l| {
-            let field = if l.2 { "per_energy_pct" } else { "per_litre" };
-            let shipped = out["load"][field].as_f64().unwrap_or(0.0);
-            (TRANSFER_WIDEN * l.1.load.sd).max((l.1.load.mean - shipped).abs())
-        })
-        .fold(load_sd.max(floor), f64::max);
-    out["load"]["per_litre_sd"] = json!(sig(widest, 2));
+    let per_litre = out["load"]["per_litre"].as_f64().unwrap_or(0.000255);
+    out["load"]["per_litre_sd"] = json!(sig(per_litre * 0.25, 2));
     load_notes.extend(load_notes_skipped);
     let load_note = format!(
-        "Load: log lap time per litre (fuel cars) or per % of virtual energy, measured with the tyre-age slopes on the AI cars' true fuel or energy over clean green laps, within each car, with a level and slope per tyre kind linear in the lap's wetness between knots and track evolution (fit_slopes; the engine's own fit can't part load from tyre age on hidden fuel): {}; sd the widest of each class's se × {TRANSFER_WIDEN} and its distance from the shipped mean, and the earlier sd where a kind went unmeasured (at least {floor})",
+        "Load: universal pure-litre prior {:.6} ± {:.6} per L (25% spread around measured per_litre); energy cars convert to per-%VE using live player L/VE% (falling back to per_energy_pct ± per_energy_pct_sd before clean green laps): {}",
+        per_litre,
+        per_litre * 0.25,
         load_notes.join("; ")
     );
 
     let curve_names = ["dry_slick", "wet"];
     let mut class_notes = Vec::new();
+    let mut class_fits_json: BTreeMap<&str, Value> = BTreeMap::new();
     for (key, fit) in &fits {
-        if out["classes"].get(*key).is_none() {
-            // A class new to the file starts from the generic one
-            out["classes"][*key] = out["generic"].clone();
-        }
-        let class = &mut out["classes"][*key];
+        let mut class = out["generic"].clone();
         let mut measured = Vec::new();
         for (kind, by) in [("pace", &fit.pace), ("age_slope", &fit.age), ("wear", &fit.wear)] {
             for (curve, knots) in by.iter().enumerate() {
@@ -1994,7 +1985,7 @@ fn writes_shipped_priors() {
         }
         let of: Vec<&Race> = races.iter().filter(|r| r.key == *key).collect();
         class_notes.push(format!(
-            "{key}: fitted from {} — {}; every other knot keeps its earlier value (a guess or the hand-seeded Imola measurement)",
+            "{key}: fitted from {} — {}; aggregated into universal generic curves",
             names(&of),
             if measured.is_empty() {
                 "no knot measured".to_owned()
@@ -2002,9 +1993,11 @@ fn writes_shipped_priors() {
                 measured.join(", ")
             }
         ));
+        class_fits_json.insert(key, class);
     }
-    // Generic: each knot any class measured takes the classes' mean, its spread at least its
-    // earlier one and wide enough to hold every class
+    // Keep shipped priors universal: aggregate class measurements into `generic` and leave
+    // `classes` empty so unseen classes/sims use the same physics-anchored fallback.
+    out["classes"] = json!({});
     for kind in ["pace", "age_slope", "wear"] {
         for curve in curve_names {
             for k in 0..KNOT_COUNT {
@@ -2017,7 +2010,7 @@ fn writes_shipped_priors() {
                             _ => &fit.wear,
                         };
                         by[usize::from(curve == "wet")][k]?;
-                        let c = &out["classes"][*key][kind][curve];
+                        let c = &class_fits_json[key][kind][curve];
                         Some((c["mean"][k].as_f64()?, c["sd"][k].as_f64()?))
                     })
                     .collect();
@@ -2251,7 +2244,7 @@ fn writes_shipped_priors() {
 
 /// The shipped file's key order; keys not named here follow, alphabetically
 const KEY_ORDER: &[&str] = &[
-    "source", "generic", "classes", "sims", "LMP2", "Hyper", "GT3", "pace", "age_slope", "wear",
+    "source", "generic", "classes", "LMP2", "Hyper", "GT3", "pace", "age_slope", "wear",
     "dry_slick", "wet", "load", "per_litre", "per_litre_sd", "per_energy_pct", "per_energy_pct_sd",
     "mean", "sd", "pit", "lane_loss_s", "lane_loss_sd_s", "refuel_rate_l_per_s",
     "refuel_rate_sd_l_per_s", "energy_rate_pct_per_s", "tyre_change_s", "tyre_change_sd_s",
@@ -3690,14 +3683,24 @@ fn discover_benchmark_recordings() -> Vec<(String, std::path::PathBuf)> {
             found.push((name, db));
         }
     }
-    // 2) Today's 2026-12-19 finalized recordings under %LOCALAPPDATA%\bono\recordings\lmu
+    // 2) Finalized recordings matching BONO_BENCH_TODAY_PREFIX (default 20261219) under
+    //    %LOCALAPPDATA%\bono\recordings\lmu (override via BONO_BENCH_RECORDINGS_DIR)
     let include_live = std::env::var("BONO_BENCH_INCLUDE_LIVE").is_ok_and(|v| v == "1");
-    let rec_root = std::path::PathBuf::from(r"C:\Users\Alex\AppData\Local\bono\recordings\lmu");
-    if let Ok(entries) = std::fs::read_dir(&rec_root) {
+    let today_prefix =
+        std::env::var("BONO_BENCH_TODAY_PREFIX").unwrap_or_else(|_| "20261219".into());
+    let rec_root = std::env::var_os("BONO_BENCH_RECORDINGS_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|d| std::path::PathBuf::from(d).join(r"bono\recordings\lmu"))
+        });
+    if let Some(rec_root) = rec_root
+        && let Ok(entries) = std::fs::read_dir(&rec_root)
+    {
         let mut today: Vec<(String, std::path::PathBuf)> = Vec::new();
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with("20261219") || !name.ends_with(".db") {
+            if !name.starts_with(&today_prefix) || !name.ends_with(".db") {
                 continue;
             }
             if !include_live && name.ends_with(".live.db") {
@@ -3843,43 +3846,68 @@ fn benchmark_v2_and_today() {
                 let Some((name, path)) = recordings.get(idx) else {
                     break;
                 };
-                let name = name.clone();
-                let path = path.clone();
-        let unpacked = match unpack_if_bonovfs(&path) {
-            Ok(u) => u,
-            Err(e) => {
-                println!("SKIP {name}: unpack failed: {e}");
-                continue;
-            }
-        };
-        let replay_path = unpacked.as_ref().map_or(path.as_path(), |t| t.path());
-        let replay_t0 = std::time::Instant::now();
-        let replayed = match replay(replay_path) {
-            Ok(r) => {
-                println!(
-                    "  replayed {name} in {:.1}s",
-                    replay_t0.elapsed().as_secs_f64()
-                );
-                r
-            }
-            Err(e) => {
-                println!("SKIP {name}: replay failed: {e:#}");
-                continue;
-            }
-        };
-        drop(unpacked);
-        let src: &'static Source = Box::leak(Box::new(Source {
-            name: Box::leak(name.clone().into_boxed_str()),
-            path: Box::leak(path.to_string_lossy().into_owned().into_boxed_str()),
-            online: true,
-        }));
-        let race = Race::new(src, replayed);
-        let us = race.r.us;
-        let max_lap = race.last_lap.get(&us).copied().unwrap_or(0);
-        if max_lap < 6 {
-            println!("SKIP {name}: only {max_lap} completed player laps (< 6)");
-            continue;
+                if let Some(race_bench) = benchmark_one_recording(name.clone(), path.clone()) {
+                    results.lock().expect("results lock").push((idx, race_bench));
+                }
+            });
         }
+    });
+
+    let mut ordered = results.into_inner().expect("results lock");
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let report = BenchmarkReport {
+        label,
+        races: ordered.into_iter().map(|(_, r)| r).collect(),
+    };
+
+    if let Some(parent) = Path::new(&out_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(&report).expect("serialize benchmark report");
+    std::fs::write(&out_path, &json).expect("write benchmark report");
+    println!(
+        "\nWrote {out_path} ({} races, {} bytes)",
+        report.races.len(),
+        json.len()
+    );
+}
+
+fn benchmark_one_recording(name: String, path: std::path::PathBuf) -> Option<RaceBench> {
+    let unpacked = match unpack_if_bonovfs(&path) {
+        Ok(u) => u,
+        Err(e) => {
+            println!("SKIP {name}: unpack failed: {e}");
+            return None;
+        }
+    };
+    let replay_path = unpacked.as_ref().map_or(path.as_path(), |t| t.path());
+    let replay_t0 = std::time::Instant::now();
+    let replayed = match replay(replay_path) {
+        Ok(r) => {
+            println!(
+                "  replayed {name} in {:.1}s",
+                replay_t0.elapsed().as_secs_f64()
+            );
+            r
+        }
+        Err(e) => {
+            println!("SKIP {name}: replay failed: {e:#}");
+            return None;
+        }
+    };
+    drop(unpacked);
+    let src: &'static Source = Box::leak(Box::new(Source {
+        name: Box::leak(name.clone().into_boxed_str()),
+        path: Box::leak(path.to_string_lossy().into_owned().into_boxed_str()),
+        online: true,
+    }));
+    let race = Race::new(src, replayed);
+    let us = race.r.us;
+    let max_lap = race.last_lap.get(&us).copied().unwrap_or(0);
+    if max_lap < 6 {
+        println!("SKIP {name}: only {max_lap} completed player laps (< 6)");
+        return None;
+    }
         let player_stops: Vec<i64> = race
             .stops
             .get(&us)
@@ -3951,8 +3979,14 @@ fn benchmark_v2_and_today() {
                 },
             );
             let d0 = cal.fitted_deficit_c(&dry_comp);
-            let warmup_4tyre_s =
-                cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 10, &[0.25; 4], ref_lap_s);
+            let warmup_4tyre_s = cal.warmup_stint_s(
+                MEAN_DRAW,
+                &[d0; 4],
+                &[dry_comp.wet; 4],
+                10,
+                &[0.25; 4],
+                ref_lap_s,
+            );
             if std::env::var("BONO_BENCH_DEBUG").is_ok_and(|v| v == "1")
                 && (tag == "stop_in_lap" || tag == "late_mid")
             {
@@ -4153,28 +4187,7 @@ fn benchmark_v2_and_today() {
                 actual_post_stop_3lap_delta_s,
             });
         }
-        results.lock().expect("results lock").push((idx, race_bench));
-            });
-        }
-    });
-
-    let mut ordered = results.into_inner().expect("results lock");
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let report = BenchmarkReport {
-        label,
-        races: ordered.into_iter().map(|(_, r)| r).collect(),
-    };
-
-    if let Some(parent) = Path::new(&out_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let json = serde_json::to_string_pretty(&report).expect("serialize benchmark report");
-    std::fs::write(&out_path, &json).expect("write benchmark report");
-    println!(
-        "\nWrote {out_path} ({} races, {} bytes)",
-        report.races.len(),
-        json.len()
-    );
+        Some(race_bench)
 }
 
 #[test]

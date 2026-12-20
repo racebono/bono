@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Compound,
-    calibration::{LapDigest, LapRow, SessionId},
+    calibration::{LapDigest, LapRow, PitStopRecord, SessionId},
 };
 
 const DIGEST_DIR: &str = ".strategy-digests";
@@ -57,45 +57,56 @@ pub fn from_earlier_laps(
     fuel_mult: Option<f64>,
     tyre_mult: Option<f64>,
 ) -> rusqlite::Result<Option<LapDigest>> {
-    let mut wheels: BTreeMap<(String, i64, i64), WheelAgg> = BTreeMap::new();
+    let mut wheels: BTreeMap<(String, i64, String, i64), WheelAgg> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT session_type, session_number, lap, wheel, life_start_pct, life_end_pct, \
+            "SELECT session_type, session_number, car, lap, wheel, life_start_pct, life_end_pct, \
              surface_avg_c, carcass_avg_c, optimal_c, grip_force_avg_n \
-             FROM earlier_lap_wheel_stats",
+             FROM earlier_lap_wheel_stats WHERE COALESCE(this_session, 0) = 0",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let st: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
             let sn: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
-            let lap: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
-            let wheel: i64 = r.get::<_, Option<i64>>(3)?.unwrap_or(-1);
+            let car: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let lap: i64 = r.get::<_, Option<i64>>(3)?.unwrap_or(0);
+            let wheel: i64 = r.get::<_, Option<i64>>(4)?.unwrap_or(-1);
             if !(0..4).contains(&wheel) {
                 continue;
             }
+            if !car_model.is_empty() && !car.is_empty() && !car.eq_ignore_ascii_case(car_model) {
+                continue;
+            }
             let w = wheel as usize;
-            let agg = wheels.entry((st, sn, lap)).or_default();
-            agg.life_start[w] = r.get(4)?;
-            agg.life_end[w] = r.get(5)?;
-            agg.surface_c[w] = r.get(6)?;
-            agg.carcass_c[w] = r.get(7)?;
-            agg.optimal_c[w] = r.get(8)?;
-            agg.force_n[w] = r.get(9)?;
+            let agg = wheels.entry((st, sn, car, lap)).or_default();
+            agg.life_start[w] = r.get(5)?;
+            agg.life_end[w] = r.get(6)?;
+            agg.surface_c[w] = r.get(7)?;
+            agg.carcass_c[w] = r.get(8)?;
+            agg.optimal_c[w] = r.get(9)?;
+            agg.force_n[w] = r.get(10)?;
         }
     }
 
     let mut laps = Vec::new();
+    let mut stops = Vec::new();
+    // Track last lap & minimum tyre life per (session_type, session_number) to disambiguate
+    // restarted sessions (lap <= prev_lap) and split practice runs into stints at pit/reset laps.
+    let mut session_runs: BTreeMap<(String, i64), (u32, i64, Option<f64>)> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
             "SELECT session_type, session_number, car, lap, time_s, complete, green, invalid, \
              pit, fuel_used_l, energy_used_pct, wetness_avg_pct, track_c, compound \
-             FROM earlier_laps ORDER BY rowid",
+             FROM earlier_laps WHERE COALESCE(this_session, 0) = 0 ORDER BY rowid",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let session_type: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
+            let raw_session_type: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
             let session_number: i64 = r.get::<_, Option<i64>>(1)?.unwrap_or(0);
-            let car: Option<String> = r.get(2)?;
+            let car: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            if !car_model.is_empty() && !car.is_empty() && !car.eq_ignore_ascii_case(car_model) {
+                continue;
+            }
             let Some(lap) = r.get::<_, Option<i64>>(3)? else {
                 continue;
             };
@@ -104,7 +115,7 @@ pub fn from_earlier_laps(
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| Compound::from_name(&s));
             let agg = wheels
-                .get(&(session_type.clone(), session_number, lap))
+                .get(&(raw_session_type.clone(), session_number, car.clone(), lap))
                 .map(|w| {
                     let wear = (0..4)
                         .filter_map(|c| {
@@ -143,24 +154,73 @@ pub fn from_earlier_laps(
                 [None; 4],
                 [None; 4],
             ));
+            let min_life_start = wheel_life_start_pct
+                .into_iter()
+                .flatten()
+                .filter(|v| v.is_finite())
+                .reduce(f64::min);
+            let pit = r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0;
+            let state = session_runs
+                .entry((raw_session_type.clone(), session_number))
+                .or_insert((0, i64::MIN, None));
+            let same_run = state.1 != i64::MIN && lap > state.1;
+            if state.1 != i64::MIN && !same_run {
+                state.0 += 1;
+                state.2 = None;
+            }
+            let session_type = if state.0 == 0 {
+                raw_session_type
+            } else {
+                format!("{raw_session_type}#{}", state.0)
+            };
+            let session = SessionId {
+                session_type,
+                number: session_number,
+            };
+            let life_jumped = same_run
+                && match (state.2, min_life_start) {
+                    (Some(prev), Some(now)) => now > prev + 10.0,
+                    _ => false,
+                };
+            if pit || life_jumped {
+                let stop_lap = if pit { lap } else { (lap - 1).max(1) };
+                stops.push(PitStopRecord {
+                    session: session.clone(),
+                    track: track.to_owned(),
+                    vehicle_id: us,
+                    lap: stop_lap,
+                    is_player: true,
+                    class: class.to_owned(),
+                    stationary_s: None,
+                    fuel_added_l: None,
+                    energy_added_pct: None,
+                    compound_before: compound.clone(),
+                    compound_after: compound.clone(),
+                    repaired: None,
+                    corners_changed: life_jumped.then_some([true; 4]),
+                });
+            }
+            state.1 = lap;
+            if min_life_start.is_some() {
+                state.2 = min_life_start;
+            }
             laps.push(LapRow {
-                session: SessionId {
-                    session_type,
-                    number: session_number,
-                },
+                session,
                 track: track.to_owned(),
                 vehicle_id: us,
                 lap,
                 is_player: true,
-                car_model: car
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| car_model.to_owned()),
+                car_model: if !car.trim().is_empty() {
+                    car
+                } else {
+                    car_model.to_owned()
+                },
                 class: class.to_owned(),
                 time_s: r.get(4)?,
                 complete: r.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
                 green: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
                 invalid: r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
-                pit: r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+                pit,
                 front_compound: compound.clone(),
                 rear_compound: compound,
                 fuel_used_l: r.get(9)?,
@@ -188,7 +248,7 @@ pub fn from_earlier_laps(
     Ok(Some(LapDigest {
         source: "weekend:earlier_laps".into(),
         laps,
-        stops: Vec::new(),
+        stops,
     }))
 }
 
@@ -465,6 +525,23 @@ mod tests {
             )
             .expect("quali");
         }
+        // Rows from another car or marked `this_session = 1` must be excluded; a pit lap must
+        // emit a PitStopRecord so practice runs split into stints.
+        conn.execute(
+            "INSERT INTO earlier_laps VALUES ('practice', 1, 0, 'Porsche 963', 7, 93.0, 1, 1, 0, 0, 2.4, 3.2, 0.0, 28.0, 'Hard')",
+            [],
+        )
+        .expect("other car");
+        conn.execute(
+            "INSERT INTO earlier_laps VALUES ('race', 1, 1, 'Ferrari 499P', 2, 95.0, 1, 1, 0, 0, 2.4, 3.2, 0.0, 28.0, 'Hard')",
+            [],
+        )
+        .expect("this session");
+        conn.execute(
+            "INSERT INTO earlier_laps VALUES ('practice', 1, 0, 'Ferrari 499P', 7, 115.0, 1, 1, 0, 1, 2.0, 2.8, 0.0, 28.0, 'Hard')",
+            [],
+        )
+        .expect("pit lap");
 
         let digest = from_earlier_laps(
             &conn,
@@ -478,7 +555,9 @@ mod tests {
         )
         .expect("query")
         .expect("digest");
-        assert_eq!(digest.laps.len(), 8);
+        assert_eq!(digest.laps.len(), 9, "must exclude other car & this_session=1");
+        assert_eq!(digest.stops.len(), 1, "pit lap must emit a stop record");
+        assert_eq!(digest.stops[0].lap, 7);
         assert!(digest.laps[0].wear_pct.is_some_and(|w| (w - 1.5).abs() < 1e-6));
         assert_eq!(digest.laps[0].wheel_optimal_c[0], Some(92.0));
 
