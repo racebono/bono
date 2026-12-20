@@ -132,6 +132,9 @@ try {
             Write-Host "slot: $slot last built another worktree; cleaning the workspace crates"
             cargo clean @packages
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # `cargo clean -p` covers only the dev profile unless one is named
+            cargo clean --release @packages
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
         Set-Content -LiteralPath (Join-Path $root "$slot.owner") -Value $top
     } else {
