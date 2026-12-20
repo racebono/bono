@@ -3390,10 +3390,14 @@ const SESSION_LEVEL_SD: f64 = 0.02;
 /// Our own deviations from the class, centred on 0. Guesses
 const OUR_WET_SD: f64 = 0.02;
 const OUR_AGE_SD: f64 = 0.0003;
-/// Within-session saturating track evolution time scale (minutes) and prior SD (log lap time per
-/// unit of `ln(1 + t_min / EVO_TAU_MIN)`; non-positive: rubbering-in only improves grip)
+/// Within-session saturating track evolution time scale (minutes), prior SD (log lap time per
+/// unit of `ln(1 + t_min / EVO_TAU_MIN)`; non-positive: rubbering-in only improves grip), and
+/// minimum post-stop overlap required before activating `evo` so a single crashed car pitting
+/// early in a no-stop sprint cannot create a collinear `evo < 0` vs `age > 0` tug-of-war.
 const EVO_TAU_MIN: f64 = 20.0;
-const EVO_SD: f64 = 0.008;
+const EVO_SD: f64 = 0.005;
+const EVO_MIN_POST_STOP_CARS: usize = 3;
+const EVO_MIN_POST_STOP_LAPS: usize = 15;
 /// Our bodywork damage's log pace loss, centred on 0 and never negative: weakly informative, so
 /// our damaged laps set it wherever a clean lap of ours sets our level, and otherwise it shares
 /// their slowness with our level in the session. A guess: two spreads (~6%) cover most damage
@@ -3679,9 +3683,21 @@ fn fit_laps<'a>(
             .flatten()
     };
 
-    let has_post_stop = facts
-        .iter()
-        .any(|f| f.in_fit && f.source.is_none() && f.row.lap > 2 && f.cases.iter().any(|(_, g)| g.iter().any(|(_, _, a)| *a < (f.row.lap - 2) as f64 * 0.5)));
+    let mut post_stop_cars = std::collections::BTreeSet::new();
+    let mut post_stop_laps = 0usize;
+    for f in facts.iter().filter(|f| {
+        f.in_fit
+            && f.source.is_none()
+            && f.row.lap > 2
+            && f.cases
+                .iter()
+                .any(|(_, g)| g.iter().any(|(_, _, a)| *a < (f.row.lap - 2) as f64 * 0.5))
+    }) {
+        post_stop_cars.insert(f.row.vehicle_id);
+        post_stop_laps += 1;
+    }
+    let has_post_stop =
+        post_stop_cars.len() >= EVO_MIN_POST_STOP_CARS && post_stop_laps >= EVO_MIN_POST_STOP_LAPS;
     let mut cars = Cars::default();
     let mut rows = Vec::new();
     let mut our_fitted_compounds = vec![false; layout.n()];
@@ -7698,6 +7714,69 @@ mod tests {
         assert!(
             warmup4_s > 8.0,
             "Stint-1 rivals must not crush cold 4-tyre warmup, got {warmup4_s:.2} s"
+        );
+    }
+
+    #[test]
+    fn single_pitted_car_in_no_stop_race_does_not_activate_evo() {
+        // One early-pitting rival in a no-stop sprint must not enable `evo` and trigger a
+        // collinear `evo < 0` vs `age > 0` tug-of-war across the remaining Stint-1 field.
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        for v in 1..=20_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 18,
+                ..car(v, 18)
+            });
+            if v == 2 {
+                pool.push_stop(PitStopRecord {
+                    is_player: false,
+                    corners_changed: Some([true; 4]),
+                    ..stop(v, 5, 25.0, "Medium", "Medium")
+                });
+            }
+            for l in 1..=18_i64 {
+                if v == 2 && (l == 5 || l == 6) {
+                    continue;
+                }
+                let age = if v == 2 && l > 6 { l - 6 } else { l - 1 } as f64;
+                let fuel = 60.0 - 2.4 * age;
+                let start_s = (l - 1) as f64 * 70.0;
+                // Flat pace (zero real tyre deg) with slight noise-free physical fuel burn
+                let time = (70.0_f64.ln() + load_b * fuel).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(med.clone()),
+                    rear_compound: Some(med.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.4),
+                    start_s: Some(start_s),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![med.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert_eq!(
+            cal.mean.lap.shared[cal.layout.evo()],
+            0.0,
+            "single pitted car must not activate track evolution"
+        );
+        let terms = cal.fitted_lap_terms(&med);
+        assert!(
+            terms.age[0].mean < 0.0002,
+            "age slope must stay near zero, got {:.5}",
+            terms.age[0].mean
         );
     }
 

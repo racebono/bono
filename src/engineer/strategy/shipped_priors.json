@@ -1,10 +1,10 @@
 {
   "source": [
     "Universal physics-anchored priors for Bono's strategy engine across all sims, classes, and compounds. Class-specific duplicates were removed in favour of universal `generic` curves plus live online calibration (pure-litre load scaled by live L/VE% on energy cars, kind-shared `our_age`, field-shared saturating track evolution, live per-corner cold-tyre warmup, and weekend/local history digests). Optional per-sim wetness overrides live under `sims`.",
-    "Curves are at strategy::priors::KNOTS [0, 0.05, 0.09, 0.125, 0.4, 0.6, 1.0], linear between them. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age (flat 0.0003 dry_slick mean >= 1e-4 with wide 0.0012 sd at knot 0 so live laps quickly pull to true flat or degrading behaviour without crushing scale SD). wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1.",
+    "Curves are at strategy::priors::KNOTS [0, 0.05, 0.09, 0.125, 0.4, 0.6, 1.0], linear between them. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age (flat 0.0003 dry_slick mean >= 1e-4 with 0.00045 sd at knot 0 so +-2 SD covers 0..0.0012 while regularizing against mid-stint damp/traffic confounds). wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1.",
     "Load: universal pure-litre prior 0.000255 ± 0.000064 per L (25% spread around measured LMP2 0.000255 ± 0.000013 on 2279 laps). Energy cars convert to per-%VE using our own live L/VE% ratio, falling back to per_energy_pct 0.0003 ± 0.0003 only before clean green laps measure that ratio.",
     "Pit costs: lane_loss_s 27.5 ± 10.0 s is net of cold-tyre out-lap warmup (previously 32.9 s bundled ~5.4 s of cold out-lap loss at Imola); stationary service shapes keep measured fuel (1.90 L/s, 18.5 s tyres) and energy (2.38 %/s, 14.0 s tyres) priors.",
-    "Warmup: universal thermal cold-tyre prior (rho 0.70 per-lap deficit retention, g_log_per_c 0.0006 ± 0.0005 per °C, blanket 80 °C, fallback steady-state 90 °C dry / 52 °C wet), calibrated live per session from carcass/optimal temperatures or cold post-stop lap residuals.",
+    "Warmup: universal thermal cold-tyre prior (rho 0.70 per-lap deficit retention, g_log_per_c 0.0020 ± 0.0010 per °C below the 25%-of-t_ss operating-window deadband, blanket 80 °C, fallback steady-state 90 °C dry / 52 °C wet), calibrated live per session from carcass/optimal temperatures or cold post-stop lap residuals.",
     "Passing and rival stop_model keep the offline-fitted priors from D:\\LMUData (excluding held-out scenarios)."
   ],
   "generic": {
@@ -21,7 +21,7 @@
     "age_slope": {
       "dry_slick": {
         "mean": [0.0003, 0.0003, 0.0003, 0.0003, 0.0003, 0.0003, 0.0003],
-        "sd": [0.0012, 0.0015, 0.003, 0.003, 0.003, 0.003, 0.003]
+        "sd": [0.00045, 0.0006, 0.0012, 0.0015, 0.0015, 0.0015, 0.0015]
       },
       "wet": {
         "mean": [0.003, 0.0015, 0.001, 0.0006, 0.0006, 0.00153, 0.0006],
