@@ -104,7 +104,7 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
             laps.push(row);
         }
     }
-    let stops = followed.new_stops(&conn, &now)?;
+    let stops = followed.new_stops(&conn, &now, Some(&stream))?;
     let mut stop_fuel_l = BTreeMap::new();
     for stop in &stops {
         let ids = row(

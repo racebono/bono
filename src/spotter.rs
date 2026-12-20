@@ -835,6 +835,9 @@ fn outgoing(raised: Vec<Raised>, muted: bool, lap_times: bool, was_muted: &mut b
 pub(crate) fn open(db: &Path) -> rusqlite::Result<Connection> {
     let conn = bono_sim::recorder::open_read_only(db)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    // The default 2 MiB cache is smaller than one 8 MiB BONOVFS1 chunk
+    conn.pragma_update(None, "cache_size", -16_384)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(conn)
 }
 
@@ -856,29 +859,30 @@ fn poll(
     if epoch.id != *seen_epoch {
         *seen_epoch = epoch.id;
         *logic = Logic::default();
-        // Its cars' sizes are read again from its own standings
-        *sizes = Sizes::default();
+        // Its cars' sizes are read again from its own standings (preserving schema flags)
+        sizes.reset_for_epoch();
         // A cleared recording numbers its rows from 1 again
         *last_id = None;
     }
-    let Some(mut car) = latest(conn, &epoch)? else {
+    let schema = sizes.schema(conn)?;
+    let Some(mut row) = latest_live(conn, &epoch, sizes, schema)? else {
         return Ok(Vec::new());
     };
-    if Some(car.id) == *last_id {
+    if Some(row.car.id) == *last_id {
         // Switched off for qualifying while no new rows come (the game paused): quiet all the same
         logic.mute(config);
         return Ok(Vec::new());
     }
 
     // Only once it's all read: a row that failed is tried again, rather than left unfollowed
-    let id = car.id;
+    let id = row.car.id;
     sizes.update(conn, None, &epoch)?;
-    sizes.apply(&mut car);
-    let player = player(conn, car)?;
+    sizes.apply(&mut row.car);
+    let player = player_from_latest(conn, row)?;
     let mut others = frame(conn, &player.car, frequency, &epoch)?;
     others.iter_mut().for_each(|other| sizes.apply(other));
     let wheels = wheels(conn, player.car.id)?;
-    let scoring = scoring(conn, None, &epoch)?;
+    let scoring = scoring_live(conn, &epoch, sizes, schema)?;
     *last_id = Some(id);
     Ok(logic.update(config, &player, &others, &wheels, scoring.as_ref()))
 }
@@ -956,8 +960,47 @@ impl Size {
     }
 }
 
-/// Every car's size, from the newest standing of its slot. A slot taken by another car takes that
-/// car's size (or none) with the first standing written for it.
+/// Column capability flags probed once per spotter connection instead of at 30 Hz.
+#[derive(Debug, Clone, Copy)]
+struct SchemaFlags {
+    has_alongside: bool,
+    has_under_yellow: bool,
+    has_lap_time_counts: bool,
+    has_finish_status: bool,
+    has_forecast_generation: bool,
+}
+
+impl SchemaFlags {
+    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        let has_alongside = conn
+            .prepare_cached(
+                "SELECT count(*) FROM pragma_table_info('telemetry') \
+                 WHERE name IN ('cars_left', 'cars_right')",
+            )?
+            .query_row([], |row| row.get::<_, i64>(0))?
+            == 2;
+        Ok(Self {
+            has_alongside,
+            has_under_yellow: conn.column_exists(None, "standings", "under_yellow")?,
+            has_lap_time_counts: conn.column_exists(None, "standings", "lap_time_counts")?,
+            has_finish_status: conn.column_exists(None, "standings", "finish_status")?,
+            has_forecast_generation: conn.column_exists(None, "forecast", "generation")?,
+        })
+    }
+}
+
+/// The player's latest telemetry row with its per-row alert columns read in one query.
+#[derive(Debug, Clone)]
+struct LatestPlayer {
+    car: Car,
+    lap_invalidated: bool,
+    engine_overheating: bool,
+    gap_behind: Option<f64>,
+    alongside: Option<[u8; 2]>,
+}
+
+/// Every car's size, from the newest standing of its slot, plus per-epoch live cursors so 30 Hz
+/// polling stays O(new rows) even while the player is garaged, retired, or spectating.
 #[derive(Debug, Default)]
 struct Sizes {
     /// The newest standing read: (id, vehicle, session time), to tell it's still there
@@ -969,6 +1012,16 @@ struct Sizes {
     /// Replaying: the sessions (their clocks started again) the player's rows and the standings
     /// read have gone through, and their latest clocks
     replay: [(u32, Option<f64>); 2],
+    /// Schema capability flags cached once per connection
+    schema: Option<SchemaFlags>,
+    /// Highest `telemetry.id` already scanned for `is_player = 1` in the current epoch
+    seen_telemetry_max: i64,
+    /// Cached latest player telemetry row for the current epoch
+    latest_player: Option<LatestPlayer>,
+    /// Highest `standings.id` already scanned for `is_player = 1` in the current epoch
+    seen_standings_max: i64,
+    /// Cached latest player standing tuple for the current epoch
+    cached_standing: Option<Standing>,
 }
 
 /// [`Sizes::replay`]'s, for the player's rows and for the standings.
@@ -982,6 +1035,25 @@ fn session_of((sessions, latest): (u32, Option<f64>), clock: f64) -> u32 {
 }
 
 impl Sizes {
+    fn reset_for_epoch(&mut self) {
+        let schema = self.schema;
+        let recorded = self.recorded;
+        *self = Self {
+            schema,
+            recorded,
+            ..Self::default()
+        };
+    }
+
+    fn schema(&mut self, conn: &Connection) -> rusqlite::Result<SchemaFlags> {
+        if let Some(flags) = self.schema {
+            return Ok(flags);
+        }
+        let flags = SchemaFlags::read(conn)?;
+        self.schema = Some(flags);
+        Ok(flags)
+    }
+
     /// Reads `epoch`'s standings written since the last call (only up to the player's session time
     /// `upto`, in the same session, when replaying). A recording cleared since (its rows deleted,
     /// their ids reused) is read again from the start.
@@ -1000,8 +1072,11 @@ impl Sizes {
                 .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()?;
             if still != Some((vehicle, time)) {
+                let schema = self.schema;
+                let replay = self.replay;
                 *self = Sizes {
-                    replay: self.replay,
+                    replay,
+                    schema,
                     ..Sizes::default()
                 };
             }
@@ -1017,6 +1092,70 @@ impl Sizes {
             if !self.recorded {
                 return Ok(());
             }
+        }
+        // Live initial load: walk backwards from the tail (bounded) instead of scanning the entire
+        // epoch from row 1 across hundreds of cold `BONOVFS1` chunks.
+        if self.last.is_none() && upto.is_none() {
+            const INIT_SCAN: i64 = 500;
+            const INIT_MAX_ROWS: i64 = 4_000;
+            let expected: Option<i64> = conn
+                .prepare_cached(
+                    "SELECT vehicle_count FROM session WHERE id >= ?1 ORDER BY id DESC LIMIT 1",
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_row([epoch.session_from], |r| r.get::<_, Option<i64>>(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten()
+                })
+                .filter(|n| *n > 0);
+            let mut hi: i64 = conn
+                .prepare_cached("SELECT coalesce(max(id), 0) FROM standings")?
+                .query_row([], |r| r.get(0))?;
+            let first = epoch.standings_from.max(1);
+            let mut seen = HashSet::new();
+            let mut newer_t: Option<f64> = None;
+            let mut scanned = 0i64;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, vehicle_id, session_time, vehicle_width, vehicle_length FROM standings \
+                 WHERE id BETWEEN ?1 AND ?2 ORDER BY id DESC",
+            )?;
+            while hi >= first && scanned < INIT_MAX_ROWS {
+                let lo = (hi - INIT_SCAN + 1).max(first);
+                let mut boundary = false;
+                let mut rows = stmt.query([lo, hi])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let vehicle: Option<i64> = row.get(1)?;
+                    let time: Option<f64> = row.get(2)?;
+                    if self.last.is_none() {
+                        self.last = Some((id, vehicle, time));
+                    }
+                    if let (Some(newer), Some(t)) = (newer_t, time)
+                        && t > newer + 1.0
+                    {
+                        boundary = true;
+                        break;
+                    }
+                    if time.is_some() {
+                        newer_t = time;
+                    }
+                    if let Some(v) = vehicle
+                        && seen.insert(v)
+                        && let Some(size) = Size::plausible(row.get(3)?, row.get(4)?)
+                    {
+                        self.sizes.insert(v, size);
+                    }
+                }
+                scanned += hi - lo + 1;
+                if boundary || expected.is_some_and(|n| seen.len() as i64 >= n) {
+                    break;
+                }
+                hi = lo - 1;
+            }
+            return Ok(());
         }
         let mut statement = conn.prepare_cached(
             "SELECT id, vehicle_id, session_time, vehicle_width, vehicle_length FROM standings \
@@ -1122,14 +1261,82 @@ struct Scoring {
     forecast: Vec<(f64, f64)>,
 }
 
-/// The player's newest row in `epoch`.
-fn latest(conn: &Connection, epoch: &Epoch) -> rusqlite::Result<Option<Car>> {
-    conn.prepare_cached(&format!(
-        "SELECT {CAR_COLUMNS} FROM telemetry WHERE is_player = 1 AND id >= ?1 \
-         ORDER BY id DESC LIMIT 1"
-    ))?
-    .query_row([epoch.telemetry_from], car)
-    .optional()
+/// The player's newest row in `epoch`, reading only rows past `sizes.seen_telemetry_max` so 30 Hz
+/// polling never scans backwards through the entire epoch when the player is garaged or spectating.
+fn latest_live(
+    conn: &Connection,
+    epoch: &Epoch,
+    sizes: &mut Sizes,
+    schema: SchemaFlags,
+) -> rusqlite::Result<Option<LatestPlayer>> {
+    let max_id: i64 = conn
+        .prepare_cached("SELECT coalesce(max(id), 0) FROM telemetry")?
+        .query_row([], |r| r.get(0))?;
+    if max_id < sizes.seen_telemetry_max {
+        sizes.seen_telemetry_max = 0;
+        sizes.latest_player = None;
+    }
+    let scan_from = epoch.telemetry_from.max(sizes.seen_telemetry_max + 1);
+    if max_id >= scan_from {
+        let extra = if schema.has_alongside {
+            "lap_invalidated, engine_overheating, gap_to_place_behind, cars_left, cars_right"
+        } else {
+            "lap_invalidated, engine_overheating, gap_to_place_behind, NULL, NULL"
+        };
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT {CAR_COLUMNS}, {extra} FROM telemetry \
+                 WHERE is_player = 1 AND id >= ?1 ORDER BY id DESC LIMIT 1"
+            ))?
+            .query_row([scan_from], |row| {
+                let c = car(row)?;
+                let lap_invalidated = row.get::<_, Option<bool>>(9)?.unwrap_or(false);
+                let engine_overheating = row.get::<_, Option<bool>>(10)?.unwrap_or(false);
+                let gap_behind = row.get(11)?;
+                let left: Option<i64> = row.get(12)?;
+                let right: Option<i64> = row.get(13)?;
+                let count = |cars: i64| u8::try_from(cars.clamp(0, 2)).unwrap_or(0);
+                let alongside = left.zip(right).map(|(l, r)| [count(l), count(r)]);
+                Ok(LatestPlayer {
+                    car: c,
+                    lap_invalidated,
+                    engine_overheating,
+                    gap_behind,
+                    alongside,
+                })
+            })
+            .optional()?;
+        sizes.seen_telemetry_max = max_id;
+        if let Some(found) = found {
+            sizes.latest_player = Some(found);
+        }
+    }
+    Ok(sizes.latest_player.clone())
+}
+
+fn player_from_latest(conn: &Connection, latest: LatestPlayer) -> rusqlite::Result<Player> {
+    let state = conn
+        .prepare_cached(
+            "SELECT speed_limiter_on, parts_detached FROM car_state \
+             WHERE vehicle_id = ?1 AND telemetry_id <= ?2 ORDER BY telemetry_id DESC LIMIT 1",
+        )?
+        .query_row([latest.car.vehicle, latest.car.id], |row| {
+            Ok((
+                row.get::<_, Option<bool>>(0)?,
+                row.get::<_, Option<bool>>(1)?,
+            ))
+        })
+        .optional()?;
+    let (limiter, parts_detached) = state.unwrap_or_default();
+    Ok(Player {
+        alongside: latest.alongside,
+        car: latest.car,
+        lap_invalidated: latest.lap_invalidated,
+        engine_overheating: latest.engine_overheating,
+        gap_behind: latest.gap_behind,
+        limiter,
+        parts_detached: parts_detached.unwrap_or(false),
+    })
 }
 
 /// The player's row with its own alerts, and the car's state in force at it.
@@ -1284,6 +1491,160 @@ fn frame(
         .into_values()
         .map(|(_, car)| at_time(car, time))
         .collect())
+}
+
+/// Live scoring poll using cached schema flags and an incremental standings cursor so 30 Hz
+/// polling avoids repeated `pragma_table_info` checks and unbounded backwards `standings` scans.
+fn scoring_live(
+    conn: &Connection,
+    epoch: &Epoch,
+    sizes: &mut Sizes,
+    schema: SchemaFlags,
+) -> rusqlite::Result<Option<Scoring>> {
+    let session = conn
+        .prepare_cached(
+            "SELECT full_course_yellow, phase, \
+             rain, track_wetness_average, session_type, session_end_time, \
+             EXISTS (SELECT 1 FROM session_sector WHERE session_id = session.id \
+                 AND local_yellow IS NOT NULL), \
+             id, sector_count \
+             FROM session WHERE id >= ?1 \
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([epoch.session_from], |row| {
+            Ok((
+                Scoring {
+                    full_course_yellow: row.get(0)?,
+                    phase: row.get(1)?,
+                    rain: row.get(2)?,
+                    wetness: row.get(3)?,
+                    session_type: row.get(4)?,
+                    session_end_time: row.get(5)?,
+                    ..Scoring::default()
+                },
+                row.get::<_, bool>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+            ))
+        })
+        .optional()?;
+    let Some((mut scoring, sector_yellows, session_id, sector_count)) = session else {
+        return Ok(None);
+    };
+
+    let under_yellow = if schema.has_under_yellow {
+        "under_yellow"
+    } else {
+        "NULL"
+    };
+    let lap_time_counts = if schema.has_lap_time_counts {
+        "lap_time_counts"
+    } else {
+        "NULL"
+    };
+    let finish_status = if schema.has_finish_status {
+        "finish_status"
+    } else {
+        "NULL"
+    };
+    let columns = format!(
+        "flag, penalties, laps_completed, last_lap_time, {under_yellow}, {lap_time_counts}, \
+         {finish_status}, sector"
+    );
+
+    let max_standings: i64 = conn
+        .prepare_cached("SELECT coalesce(max(id), 0) FROM standings")?
+        .query_row([], |r| r.get(0))?;
+    if max_standings < sizes.seen_standings_max {
+        sizes.seen_standings_max = 0;
+        sizes.cached_standing = None;
+    }
+    let scan_from = epoch.standings_from.max(sizes.seen_standings_max + 1);
+    if max_standings >= scan_from {
+        let found: Option<Standing> = if sizes.seen_standings_max == 0 {
+            // First poll of the epoch: try the newest 5,000 rows first, then fall back to epoch start
+            conn.prepare_cached(&format!(
+                "SELECT {columns} FROM standings WHERE is_player = 1 \
+                 AND id > ?2 AND id >= ?1 ORDER BY id DESC LIMIT 1"
+            ))?
+            .query_row([epoch.standings_from, max_standings.saturating_sub(5000)], standing)
+            .optional()?
+            .map(|s| Ok(Some(s)))
+            .unwrap_or_else(|| {
+                conn.prepare_cached(&format!(
+                    "SELECT {columns} FROM standings WHERE is_player = 1 AND id >= ?1 \
+                     ORDER BY id DESC LIMIT 1"
+                ))?
+                .query_row([epoch.standings_from], standing)
+                .optional()
+            })?
+        } else {
+            conn.prepare_cached(&format!(
+                "SELECT {columns} FROM standings WHERE is_player = 1 AND id >= ?1 \
+                 ORDER BY id DESC LIMIT 1"
+            ))?
+            .query_row([scan_from], standing)
+            .optional()?
+        };
+        sizes.seen_standings_max = max_standings;
+        if let Some(found) = found {
+            sizes.cached_standing = Some(found);
+        }
+    }
+    if let Some((
+        flag,
+        penalties,
+        laps_completed,
+        last_lap_time,
+        under_yellow,
+        lap_time_counts,
+        finish_status,
+        sector,
+    )) = sizes.cached_standing.clone()
+    {
+        scoring.flag = flag;
+        scoring.penalties = penalties;
+        scoring.laps_completed = laps_completed;
+        scoring.last_lap_time = last_lap_time;
+        scoring.lap_time_counts = lap_time_counts;
+        scoring.finish_status = finish_status;
+        let caution = scoring
+            .full_course_yellow
+            .as_deref()
+            .is_some_and(|fcy| fcy != "none");
+        scoring.yellow = !caution
+            && match sector_yellows {
+                true => conn
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM session_sector WHERE session_id = ?1 \
+                         AND local_yellow AND sector IN (?2, (?2 + 1) % ?3))",
+                    )?
+                    .query_row([Some(session_id), sector, sector_count], |row| row.get(0))?,
+                false => under_yellow.unwrap_or(false),
+            };
+    }
+
+    if let Some(kind) = &scoring.session_type {
+        let set = if schema.has_forecast_generation {
+            "generation"
+        } else {
+            "session_time"
+        };
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT session_fraction, rain_chance FROM forecast WHERE session_type = ?1 \
+             AND {set} = (SELECT {set} FROM forecast ORDER BY id DESC LIMIT 1) \
+             ORDER BY session_fraction",
+        ))?;
+        let points = statement.query_map([kind], |row| {
+            Ok((row.get::<_, Option<f64>>(0)?, row.get::<_, Option<f64>>(1)?))
+        })?;
+        for point in points {
+            if let (Some(fraction), Some(chance)) = point? {
+                scoring.forecast.push((fraction, chance));
+            }
+        }
+    }
+    Ok(Some(scoring))
 }
 
 /// The newest session row, the player's newest standing and the session's newest forecast (at or
@@ -4922,7 +5283,16 @@ mod tests {
             "a cleared recording numbers its rows from 1 again"
         );
         let current = active_epoch(&conn).unwrap();
-        assert!(latest(&conn, &current).unwrap().is_none());
+        assert!(
+            latest_live(
+                &conn,
+                &current,
+                &mut Sizes::default(),
+                SchemaFlags::read(&conn).unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
         let scoring = scoring(&conn, None, &current).unwrap().unwrap();
         assert_eq!(scoring.session_type.as_deref(), Some("qualifying"));
         assert_eq!(scoring.flag, None);
@@ -6697,6 +7067,40 @@ mod tests {
                 call.words(arrstr!("en")),
                 if call.urgent { " (urgent)" } else { "" }
             );
+        }
+    }
+
+    /// Times polls at the end of a real recording, with a new row of the player's and without.
+    #[test]
+    #[ignore = "benchmark on BONO_BENCH_DB, for release builds"]
+    fn bench_spotter_on_recording() {
+        let db = PathBuf::from(std::env::var("BONO_BENCH_DB").expect("BONO_BENCH_DB isn't set"));
+        let conn = open(&db).unwrap();
+        let config = SpotterConfig::default();
+        let (mut logic, mut sizes) = (Logic::default(), Sizes::default());
+        let (mut last_id, mut seen_epoch) = (None, None);
+        for (what, polls, new_row) in [
+            ("spotter, first poll", 1, true),
+            ("spotter, 100 polls", 100, true),
+            ("spotter, 100 polls without a new row", 100, false),
+        ] {
+            let started = Instant::now();
+            for _ in 0..polls {
+                if new_row {
+                    last_id = None;
+                }
+                poll(
+                    &conn,
+                    &mut logic,
+                    &mut sizes,
+                    &config,
+                    5,
+                    &mut last_id,
+                    &mut seen_epoch,
+                )
+                .unwrap();
+            }
+            println!("{what}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
         }
     }
 }

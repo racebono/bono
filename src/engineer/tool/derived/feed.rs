@@ -54,7 +54,7 @@ const NEW_SET_PCT: f64 = 1.0;
 /// A car in the pit lane below this speed (m/s) is stopped in its box. Its first and last rows
 /// below it bound the stop: in LMU recordings the stop's span moves by under a second between 0.3
 /// and 3 m/s, while the speed jitters up to about 0.6 m/s on the jacks
-const STOPPED_MS: f64 = 1.0;
+pub(super) const STOPPED_MS: f64 = 1.0;
 /// Off the circuit this long over a lap (s), it was an excursion: running wide at an exit takes
 /// under a second
 const OFF_TRACK_S: f64 = 1.0;
@@ -262,8 +262,6 @@ fn pit_committed(state: Option<&str>) -> bool {
 #[derive(Default)]
 struct Followed {
     epoch: Option<i64>,
-    /// The epoch's first standings row
-    standings_from: i64,
     session_cursor: i64,
     standings_cursor: i64,
     /// The latest session row's `phase` and `full_course_yellow`
@@ -356,7 +354,7 @@ impl Feed {
         };
         let f = &mut self.followed;
         if f.signals.is_none() || f.epoch != stream.epoch.id {
-            *f = Followed::start(conn, stream.epoch)?;
+            *f = Followed::start_from(conn, stream)?;
         }
         f.read_rows(conn)?;
         let signals = f.signals(conn, stream, shared, us)?;
@@ -433,7 +431,7 @@ impl Feed {
             }
         }
         let laps = noted_laps(conn, &now)?;
-        let stops = f.new_stops(conn, &now)?;
+        let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
             handle.send(WorkerMsg::Laps(laps));
         }
@@ -453,6 +451,33 @@ impl Feed {
 }
 
 impl Followed {
+    /// Seeds `Followed` from `stream`'s already-read standings state when available, avoiding two
+    /// full-table `GROUP BY` scans of `standings` on session start.
+    fn start_from(conn: &Connection, stream: &Stream) -> rusqlite::Result<Self> {
+        if stream.latest_standings.is_empty()
+            && stream.standings_cursor < stream.epoch.standings_from
+        {
+            return Self::start(conn, stream.epoch);
+        }
+        let has_estimated_lap_time =
+            rows(conn, "SELECT estimated_lap_time FROM standings LIMIT 0", []).is_ok();
+        let mut f = Self {
+            epoch: stream.epoch.id,
+            session_cursor: stream.epoch.session_from - 1,
+            standings_cursor: stream.standings_cursor.max(stream.epoch.standings_from - 1),
+            has_estimated_lap_time,
+            ..Self::default()
+        };
+        while f.read_session(conn)? == CHUNK as usize {}
+        for (&vehicle, r) in &stream.latest_standings {
+            if let Some(state) = r.text("pit_state") {
+                f.pit.insert(vehicle, state.to_owned());
+            }
+        }
+        f.estimated_lap_time = stream.latest_estimated_lap_time.clone();
+        Ok(f)
+    }
+
     /// The feed on `epoch`'s session, as it is now: its session rows read to the end, and each
     /// car's latest pit state. Caught up at once, so what happened before isn't woken for
     fn start(conn: &Connection, epoch: Epoch) -> rusqlite::Result<Self> {
@@ -460,7 +485,6 @@ impl Followed {
             rows(conn, "SELECT estimated_lap_time FROM standings LIMIT 0", []).is_ok();
         let mut f = Self {
             epoch: epoch.id,
-            standings_from: epoch.standings_from,
             session_cursor: epoch.session_from - 1,
             standings_cursor: epoch.standings_from - 1,
             has_estimated_lap_time,
@@ -574,27 +598,54 @@ impl Followed {
             rain_level: weather.map(|w| w.state.level),
             wetness_step: weather.map(|w| w.state.step),
             surprise_at: surprise.map(|s| s.at),
-            damage: our_damage(conn, us, stream.epoch.telemetry_from)?,
+            damage: our_damage(
+                conn,
+                us,
+                stream.epoch.telemetry_from,
+                stream.player_row.map(|r| r.id),
+                stream.latest_car_state.get(&us).map(|(_, r)| r),
+            )?,
             pit: self.pit.clone(),
         })
     }
 }
 
 /// Our damage on our newest rows
-fn our_damage(conn: &Connection, us: i64, telemetry_from: i64) -> rusqlite::Result<Damage> {
-    let state = row(
-        conn,
-        "SELECT * FROM car_state WHERE vehicle_id = ? AND telemetry_id >= ? \
-         ORDER BY telemetry_id DESC LIMIT 1",
-        params![us, telemetry_from],
-    )?;
-    let wheels = row(
-        conn,
-        "SELECT MAX(tire_flat) AS flat, MAX(wheel_detached) AS detached FROM telemetry_wheel \
-         WHERE telemetry_id = (SELECT MAX(id) FROM telemetry WHERE vehicle_id = ? AND id >= ?)",
-        params![us, telemetry_from],
-    )?;
-    let mechanical = (state.as_ref()).map_or(0.0, |s| {
+fn our_damage(
+    conn: &Connection,
+    us: i64,
+    telemetry_from: i64,
+    latest_telemetry_id: Option<i64>,
+    cached_state: Option<&Row>,
+) -> rusqlite::Result<Damage> {
+    let fetched_state;
+    let state = match cached_state {
+        Some(s) => Some(s),
+        None => {
+            fetched_state = row(
+                conn,
+                "SELECT * FROM car_state WHERE vehicle_id = ? AND telemetry_id >= ? \
+                 ORDER BY telemetry_id DESC LIMIT 1",
+                params![us, telemetry_from],
+            )?;
+            fetched_state.as_ref()
+        }
+    };
+    let wheels = match latest_telemetry_id {
+        Some(tid) => row(
+            conn,
+            "SELECT MAX(tire_flat) AS flat, MAX(wheel_detached) AS detached FROM telemetry_wheel \
+             WHERE telemetry_id = ?",
+            [tid],
+        )?,
+        None => row(
+            conn,
+            "SELECT MAX(tire_flat) AS flat, MAX(wheel_detached) AS detached FROM telemetry_wheel \
+             WHERE telemetry_id = (SELECT MAX(id) FROM telemetry WHERE vehicle_id = ? AND id >= ?)",
+            params![us, telemetry_from],
+        )?,
+    };
+    let mechanical = state.map_or(0.0, |s| {
         (DAMAGE_PARTS.iter())
             .filter_map(|(key, _)| s.f(key))
             .fold(0.0, f64::max)
@@ -602,8 +653,8 @@ fn our_damage(conn: &Connection, us: i64, telemetry_from: i64) -> rusqlite::Resu
     Ok(Damage {
         flat: wheels.as_ref().is_some_and(|w| w.b("flat")),
         detached: wheels.as_ref().is_some_and(|w| w.b("detached")),
-        parts: state.as_ref().is_some_and(|s| s.b("parts_detached")),
-        body: state.as_ref().map_or(0, severity),
+        parts: state.is_some_and(|s| s.b("parts_detached")),
+        body: state.map_or(0, severity),
         steps: (mechanical / DAMAGE_STEP).floor() as i64,
     })
 }
@@ -1114,7 +1165,12 @@ fn lap_row(
 impl Followed {
     /// The stops whose out lap is complete and that weren't sent yet: a stint started by a stop.
     /// The sender marks them sent
-    fn new_stops(&self, conn: &Connection, now: &Now) -> rusqlite::Result<Vec<PitStopRecord>> {
+    fn new_stops(
+        &self,
+        conn: &Connection,
+        now: &Now,
+        stream: Option<&Stream>,
+    ) -> rusqlite::Result<Vec<PitStopRecord>> {
         let starts = rows(
             conn,
             "SELECT vehicle_id, start_lap FROM stints \
@@ -1130,7 +1186,7 @@ impl Followed {
             if self.stops_sent.contains(&(vehicle, out_lap)) {
                 continue;
             }
-            if let Some(stop) = stop_record(conn, now, vehicle, out_lap)? {
+            if let Some(stop) = stop_record(conn, now, vehicle, out_lap, stream)? {
                 stops.push(stop);
             }
         }
@@ -1144,6 +1200,7 @@ fn stop_record(
     now: &Now,
     vehicle: i64,
     out_lap: i64,
+    stream: Option<&Stream>,
 ) -> rusqlite::Result<Option<PitStopRecord>> {
     let lap = |lap: i64| {
         row(
@@ -1197,7 +1254,10 @@ fn stop_record(
         }
         false => None,
     };
-    let lane = pit_lane(conn, vehicle, from, to)?;
+    let lane = match pit_lane_from_stream(stream, vehicle, from, to) {
+        Some(lane) => lane,
+        None => pit_lane(conn, vehicle, from, to)?,
+    };
     // The damage as the car came in, so damage taken on the in lap counts, and as it left
     let severity_at = |id| -> rusqlite::Result<Option<i64>> {
         Ok(car_state(conn, vehicle, id)?.map(|state| severity(&state)))
@@ -1238,6 +1298,76 @@ struct PitLane {
     /// can't see it. `None` for a car that reads none (0 at both ends)
     fuel_added_l: Option<f64>,
     energy_added_pct: Option<f64>,
+}
+
+fn pit_lane_from_stream(
+    stream: Option<&Stream>,
+    vehicle: i64,
+    from: i64,
+    to: i64,
+) -> Option<PitLane> {
+    let car = stream?.cars.get(&vehicle)?;
+    // Every lap in `car.finished` covering `[from, to]` must be accounted for in-memory
+    let first = car.finished.iter().position(|l| l.first_id == from)?;
+    let last = car.finished.iter().rposition(|l| l.last_id == to)?;
+    if first > last {
+        return None;
+    }
+    let mut combined: Option<super::PitSpan> = None;
+    for lap in &car.finished[first..=last] {
+        let Some(span) = lap.pit_span else {
+            continue;
+        };
+        combined = Some(match combined {
+            None => span,
+            Some(mut acc) => {
+                if span.entry_id < acc.entry_id {
+                    acc.entry_id = span.entry_id;
+                    acc.fuel_in = span.fuel_in;
+                    acc.energy_in = span.energy_in;
+                }
+                if span.exit_id > acc.exit_id {
+                    acc.exit_id = span.exit_id;
+                    acc.fuel_out = span.fuel_out;
+                    acc.energy_out = span.energy_out;
+                }
+                if let Some(t) = span.stopped_first_t {
+                    acc.stopped_first_t = Some(acc.stopped_first_t.map_or(t, |m| m.min(t)));
+                }
+                if let Some(t) = span.stopped_last_t {
+                    acc.stopped_last_t = Some(acc.stopped_last_t.map_or(t, |m| m.max(t)));
+                }
+                acc
+            }
+        });
+    }
+    let added = |before: Option<f64>, after: Option<f64>| {
+        before
+            .zip(after)
+            .filter(|(before, after)| *before > 0.0 || *after > 0.0)
+            .map(|(before, after)| after - before)
+    };
+    match combined {
+        None => Some(PitLane {
+            entry_id: None,
+            stationary_s: None,
+            fuel_added_l: None,
+            energy_added_pct: None,
+        }),
+        Some(span) => Some(PitLane {
+            entry_id: Some(span.entry_id),
+            stationary_s: span
+                .stopped_first_t
+                .zip(span.stopped_last_t)
+                .map(|(a, b)| b - a)
+                .filter(|s| s.is_finite() && *s >= 0.0),
+            fuel_added_l: added(span.fuel_in, span.fuel_out),
+            energy_added_pct: added(
+                energy_percent(span.energy_in),
+                energy_percent(span.energy_out),
+            ),
+        }),
+    }
 }
 
 fn pit_lane(conn: &Connection, vehicle: i64, from: i64, to: i64) -> rusqlite::Result<PitLane> {
@@ -1289,16 +1419,11 @@ impl Followed {
         let class = now.our_class().unwrap_or("").to_owned();
         let our = now.our_car();
         let uses_energy = our.is_some_and(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0));
-        let estimated = scalar::<f64>(
-            conn,
-            "SELECT estimated_lap_time FROM standings WHERE vehicle_id = ? AND id >= ? \
-             ORDER BY id DESC LIMIT 1",
-            params![now.us, self.standings_from],
-        )
-        // Not in every recording's standings
-        .ok()
-        .flatten()
-        .filter(|t| t.is_finite() && *t > 0.0);
+        let estimated = self
+            .estimated_lap_time
+            .get(&now.us)
+            .copied()
+            .filter(|t| t.is_finite() && *t > 0.0);
         let game_use = our.and_then(|car| match uses_energy {
             true => car.f("game_energy_per_lap_pct"),
             false => car.f("game_fuel_per_lap_l"),
@@ -2895,7 +3020,7 @@ mod tests {
                 params![id, front, rear, aero],
             )
             .unwrap();
-            our_damage(&conn, 1, 0).unwrap()
+            our_damage(&conn, 1, 0, None, None).unwrap()
         };
         // The rear hit early on, then a crash into the front: 2 more zone points, and 7.8% aero
         let early = damage(1, 0, 2, 0.0);
@@ -2988,7 +3113,7 @@ mod tests {
         )
         .unwrap();
         let stops = Followed::default()
-            .new_stops(&conn, &read_now(&conn))
+            .new_stops(&conn, &read_now(&conn), None)
             .unwrap();
         let [stop] = stops.as_slice() else {
             panic!("{stops:?}");
@@ -3081,7 +3206,7 @@ mod tests {
         let mut followed = Followed::default();
         assert!(
             followed
-                .new_stops(&conn, &read_now(&conn))
+                .new_stops(&conn, &read_now(&conn), None)
                 .unwrap()
                 .is_empty()
         );
@@ -3092,7 +3217,7 @@ mod tests {
         )
         .unwrap();
         let now = read_now(&conn);
-        let stops = followed.new_stops(&conn, &now).unwrap();
+        let stops = followed.new_stops(&conn, &now, None).unwrap();
         let [stop] = stops.as_slice() else {
             panic!("{stops:?}");
         };
@@ -3112,9 +3237,9 @@ mod tests {
         // Without a pit speed limit: from its first row stopped to its last
         assert_eq!(stop.stationary_s, Some(25.0));
         // Not read again until sent, then not again
-        assert_eq!(followed.new_stops(&conn, &now).unwrap().len(), 1);
+        assert_eq!(followed.new_stops(&conn, &now, None).unwrap().len(), 1);
         followed.stops_sent.insert((1, 4));
-        assert!(followed.new_stops(&conn, &now).unwrap().is_empty());
+        assert!(followed.new_stops(&conn, &now, None).unwrap().is_empty());
     }
 
     #[test]

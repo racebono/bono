@@ -29,6 +29,9 @@ pub fn open(source: &Path, dir: &Path) -> anyhow::Result<Connection> {
     sql::create_tables(&conn)?;
     conn.execute("ATTACH ?1 AS src", [read_only_uri(&source)?])
         .with_context(|| format!("Can't read {}", source.display()))?;
+    // The default 2 MiB cache is smaller than one 8 MiB BONOVFS1 chunk
+    conn.pragma_update(Some("src"), "cache_size", -16_384)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
 
     let epochs = conn
         .prepare("SELECT 1 FROM src.sqlite_master WHERE type = 'table' AND name = 'epoch'")?
@@ -179,7 +182,10 @@ impl Timeline {
                     "SELECT 1 FROM src.telemetry WHERE id >= ?1 AND id < ?2 AND is_player = 1",
                 )?
                 .exists(<[i64; 2]>::from(range(i, 0)))?;
-            let lap = end_value("telemetry", "lap", " AND is_player = 1", range(i, 0), true)?;
+            let lap = match drove {
+                true => end_value("telemetry", "lap", " AND is_player = 1", range(i, 0), true)?,
+                false => None,
+            };
             player.push((drove, lap.map(|lap| lap as i64)));
         }
 

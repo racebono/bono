@@ -556,9 +556,13 @@ impl Engineer {
             // One snapshot of the recording: the epoch and its rows as of the same write
             let _snapshot = conn.unchecked_transaction()?;
             let mut out = String::new();
-            let situation = match cmd_quick_off_track(conn, &shared, &mut out)? {
-                Some(situation) => situation,
-                None => cmd_quick(&Ctx::new(conn, &shared)?, &mut out)?,
+            let epoch = active_epoch(conn)?;
+            let situation = match player_telemetry(conn, epoch)? {
+                Some(row_) => cmd_quick(&Ctx::from_player(conn, &shared, epoch, row_)?, &mut out)?,
+                None => match cmd_quick_off_track_in(conn, &shared, epoch, &mut out)? {
+                    Some(situation) => situation,
+                    None => cmd_quick(&Ctx::new(conn, &shared)?, &mut out)?,
+                },
             };
             Ok((out, situation))
         })
@@ -958,6 +962,17 @@ fn car_state(conn: &Connection, vehicle: i64, telemetry_id: i64) -> rusqlite::Re
     )
 }
 
+/// A telemetry row with its car's `car_state` row merged in.
+fn with_state_row(row: &Row, state: &Row) -> Row {
+    let extra = state
+        .columns
+        .iter()
+        .filter(|(name, _)| !STATE_KEYS.contains(&name.as_str()))
+        .map(|(name, &i)| (name.clone(), state.values[i].clone()))
+        .collect();
+    row.with(extra)
+}
+
 /// A telemetry row with its car's car_state values at that row added.
 fn with_state(conn: &Connection, row: &Row) -> rusqlite::Result<Row> {
     let (Some(vehicle), Some(id)) = (row.i("vehicle_id"), row.i("id")) else {
@@ -966,14 +981,7 @@ fn with_state(conn: &Connection, row: &Row) -> rusqlite::Result<Row> {
     let Some(state) = car_state(conn, vehicle, id)? else {
         return Ok(row.clone());
     };
-
-    let extra = state
-        .columns
-        .iter()
-        .filter(|(name, _)| !STATE_KEYS.contains(&name.as_str()))
-        .map(|(name, &i)| (name.clone(), state.values[i].clone()))
-        .collect();
-    Ok(row.with(extra))
+    Ok(with_state_row(row, &state))
 }
 
 const DAMAGE_PARTS: [(&str, &str); 4] = [
@@ -1164,6 +1172,15 @@ impl<'a> Ctx<'a> {
                 "no rows flagged is_player = 1 in this session (spectating, or the player isn't in a car yet)"
             );
         };
+        Self::from_player(conn, shared, epoch, row_)
+    }
+
+    fn from_player(
+        conn: &'a Connection,
+        shared: &'a Shared,
+        epoch: Epoch,
+        row_: Row,
+    ) -> anyhow::Result<Self> {
         let vehicle = row_
             .i("vehicle_id")
             .context("the player's row has no vehicle_id")?;
@@ -1190,6 +1207,10 @@ impl<'a> Ctx<'a> {
         }
         let scoring = Scoring::new(self)?;
         Ok(self.scoring.get_or_init(|| scoring))
+    }
+
+    fn set_scoring(&self, scoring: Scoring) {
+        let _ = self.scoring.set(scoring);
     }
 
     /// Latest row of every car around the player's latest row (one logger frame).
@@ -1325,8 +1346,11 @@ fn led_past_clock(frame: &BTreeMap<i64, Row>, car: Option<i64>, clock_end: f64) 
 }
 
 impl Scoring {
-    const SCAN: i64 = 4000;
+    const SCAN: i64 = 500;
     const MAX_ROWS: i64 = 60000;
+    /// Stop walking backwards once a full chunk finds no new cars and we have already covered this
+    /// many seconds of race time (retired/garage cars can stop emitting standings for an hour).
+    const STALE_WINDOW_S: f64 = 180.0;
 
     fn new(ctx: &Ctx) -> anyhow::Result<Self> {
         Self::load(ctx.conn, ctx.epoch, Some(ctx.vehicle))
@@ -1339,6 +1363,77 @@ impl Scoring {
             "SELECT * FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
             [epoch.session_from],
         )?;
+        let expected = session
+            .as_ref()
+            .and_then(|s| s.i("vehicle_count"))
+            .filter(|n| *n > 0);
+
+        // Walk back from the newest standings row until every car is found or the session starts:
+        // the epoch's first row, or the clock going back before it in recordings without epochs
+        let first = epoch.standings_from.max(1);
+        let mut cars = BTreeMap::new();
+        let mut hi = scalar::<i64>(conn, "SELECT MAX(id) FROM standings", [])?.unwrap_or(0);
+        let (mut newest_t, mut newer_t, mut scanned) = (None::<f64>, None::<f64>, 0);
+        while hi >= first && scanned < Self::MAX_ROWS {
+            let lo = (hi - Self::SCAN + 1).max(first);
+            let before_cars = cars.len();
+            let mut boundary = false;
+            for r in rows(
+                conn,
+                "SELECT * FROM standings WHERE id BETWEEN ? AND ? ORDER BY id DESC",
+                params![lo, hi],
+            )? {
+                let t = r.f("session_time");
+                // session_time jumps up going back in time: the previous session
+                if let (Some(newer), Some(t)) = (newer_t, t)
+                    && t > newer + 1.0
+                {
+                    boundary = true;
+                    break;
+                }
+                if let Some(t) = t {
+                    newest_t.get_or_insert(t);
+                    newer_t = Some(t);
+                }
+                if let Some(vehicle) = r.i("vehicle_id") {
+                    cars.entry(vehicle).or_insert(r);
+                }
+            }
+            scanned += hi - lo + 1;
+            let stale_retired = cars.len() == before_cars
+                && newest_t
+                    .zip(newer_t)
+                    .is_some_and(|(top, cur)| top - cur >= Self::STALE_WINDOW_S);
+            if boundary || expected.is_some_and(|n| cars.len() as i64 >= n) || stale_retired {
+                break;
+            }
+            hi = lo - 1;
+        }
+        Self::from_session_and_cars(conn, session, vehicle, cars)
+    }
+
+    /// Builds `Scoring` using pre-collected latest standings rows per car (avoiding a backwards
+    /// scan of `standings` when the derived stream has already read them sequentially).
+    fn from_cars(
+        conn: &Connection,
+        epoch: Epoch,
+        vehicle: Option<i64>,
+        cars: BTreeMap<i64, Row>,
+    ) -> anyhow::Result<Self> {
+        let session = row(
+            conn,
+            "SELECT * FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
+            [epoch.session_from],
+        )?;
+        Self::from_session_and_cars(conn, session, vehicle, cars)
+    }
+
+    fn from_session_and_cars(
+        conn: &Connection,
+        session: Option<Row>,
+        vehicle: Option<i64>,
+        cars: BTreeMap<i64, Row>,
+    ) -> anyhow::Result<Self> {
         let (yellow_sectors, sector_yellows) = match session.as_ref().and_then(|s| s.i("id")) {
             Some(id) => {
                 let sectors = rows(
@@ -1356,47 +1451,6 @@ impl Scoring {
             }
             None => (Vec::new(), false),
         };
-        let expected = session
-            .as_ref()
-            .and_then(|s| s.i("vehicle_count"))
-            .filter(|n| *n > 0);
-
-        // Walk back from the newest standings row until every car is found or the session starts:
-        // the epoch's first row, or the clock going back before it in recordings without epochs
-        let first = epoch.standings_from.max(1);
-        let mut cars = BTreeMap::new();
-        let mut hi = scalar::<i64>(conn, "SELECT MAX(id) FROM standings", [])?.unwrap_or(0);
-        let (mut newer_t, mut scanned) = (None::<f64>, 0);
-        while hi >= first && scanned < Self::MAX_ROWS {
-            let lo = (hi - Self::SCAN + 1).max(first);
-            let mut boundary = false;
-            for r in rows(
-                conn,
-                "SELECT * FROM standings WHERE id BETWEEN ? AND ? ORDER BY id DESC",
-                params![lo, hi],
-            )? {
-                let t = r.f("session_time");
-                // session_time jumps up going back in time: the previous session
-                if let (Some(newer), Some(t)) = (newer_t, t)
-                    && t > newer + 1.0
-                {
-                    boundary = true;
-                    break;
-                }
-                if t.is_some() {
-                    newer_t = t;
-                }
-                if let Some(vehicle) = r.i("vehicle_id") {
-                    cars.entry(vehicle).or_insert(r);
-                }
-            }
-            scanned += hi - lo + 1;
-            if boundary || expected.is_some_and(|n| cars.len() as i64 >= n) {
-                break;
-            }
-            hi = lo - 1;
-        }
-
         // ctx.vehicle is the is_player car unless `vehicle` chose another one
         let player = vehicle
             .and_then(|vehicle| cars.get(&vehicle))
@@ -2820,7 +2874,6 @@ struct Turn {
 // --------------------------------------------------------------------------- tyres
 
 /// One wheel's temperatures over one lap, averaged (and the peaks) over all of its rows.
-#[derive(Clone, Copy, Default)]
 struct WheelHeat {
     surface: Option<f64>,
     peak: Option<f64>,
@@ -2852,76 +2905,69 @@ fn inner_middle_outer(wheel: usize, [l, c, r]: [Option<f64>; 3]) -> [Option<f64>
 /// A temperature at or below this isn't one: LMU gives 0 K where it has none
 const NO_TEMPERATURE_C: f64 = -100.0;
 
-const SURFACE_MEAN: &str = "(w.tire_surface_temperature_left + w.tire_surface_temperature_center \
-     + w.tire_surface_temperature_right) / 3.0";
+/// The mean of the values there are.
+#[derive(Clone, Copy, Default)]
+struct Mean {
+    sum: f64,
+    n: u32,
+}
 
-/// Each wheel's temperatures over one lap of one car.
-fn lap_heat(
-    conn: &Connection,
-    vehicle: i64,
-    first_id: i64,
-    last_id: i64,
-) -> rusqlite::Result<[WheelHeat; 4]> {
-    let mut heat = [WheelHeat::default(); 4];
-    for r in rows(
-        conn,
-        &format!(
-            "SELECT w.wheel, AVG({SURFACE_MEAN}) AS surface, MAX({SURFACE_MEAN}) AS peak, \
-                    AVG(w.tire_surface_temperature_left) AS l, \
-                    AVG(w.tire_surface_temperature_center) AS c, \
-                    AVG(w.tire_surface_temperature_right) AS r, \
-                    AVG(CASE WHEN w.tire_reading_time IS NULL \
-                        AND w.tire_carcass_temperature > {NO_TEMPERATURE_C} \
-                        THEN NULLIF(w.tire_carcass_temperature, 0) END) AS carcass, \
-                    AVG(w.tire_optimal_temperature) AS optimal, AVG(w.tire_pressure) AS pressure, \
-                    AVG(w.brake_temperature) AS brake, MAX(w.brake_temperature) AS brake_peak \
-             FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
-             WHERE t.vehicle_id = ? AND t.id BETWEEN ? AND ? GROUP BY w.wheel"
-        ),
-        params![vehicle, first_id, last_id],
-    )? {
-        let Some(wheel) = r.i("wheel").and_then(|w| usize::try_from(w).ok()) else {
-            continue;
-        };
-        let Some(h) = heat.get_mut(wheel) else {
-            continue;
-        };
-        *h = WheelHeat {
-            surface: r.f("surface"),
-            peak: r.f("peak"),
-            strips: inner_middle_outer(wheel, [r.f("l"), r.f("c"), r.f("r")]),
-            carcass: r.f("carcass"),
-            optimal: r.f("optimal"),
-            pressure: r.f("pressure"),
-            brake: r.f("brake"),
-            brake_peak: r.f("brake_peak"),
-            grip_force: None,
-        };
-    }
-    // The force's size is summed here: SQLite's `sqrt` is only there in builds with its math
-    // functions
-    let mut sums = [(0.0, 0u32); 4];
-    let mut stmt = conn.prepare_cached(
-        "SELECT w.wheel, w.lateral_force, w.longitudinal_force \
-         FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
-         WHERE t.vehicle_id = ? AND t.id BETWEEN ? AND ? \
-             AND w.lateral_force IS NOT NULL AND w.longitudinal_force IS NOT NULL",
-    )?;
-    let mut forces = stmt.query(params![vehicle, first_id, last_id])?;
-    while let Some(r) = forces.next()? {
-        let (wheel, lat, lon): (i64, f64, f64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        if let Some(sum) = usize::try_from(wheel).ok().and_then(|w| sums.get_mut(w))
-            && lat.is_finite()
-            && lon.is_finite()
-        {
-            sum.0 += lat.hypot(lon);
-            sum.1 += 1;
+impl Mean {
+    fn add(&mut self, value: Option<f64>) {
+        if let Some(value) = value {
+            self.sum += value;
+            self.n += 1;
         }
     }
-    for (h, (sum, n)) in heat.iter_mut().zip(sums) {
-        h.grip_force = (n > 0).then(|| sum / f64::from(n));
+
+    fn get(self) -> Option<f64> {
+        (self.n > 0).then(|| self.sum / f64::from(self.n))
     }
-    Ok(heat)
+}
+
+/// What a wheel's [`WheelHeat`] over a lap comes from, added to as its rows are read.
+#[derive(Clone, Copy, Default)]
+struct HeatSums {
+    surface: Mean,
+    peak: Option<f64>,
+    strips: [Mean; 3],
+    carcass: Mean,
+    optimal: Mean,
+    pressure: Mean,
+    brake: Mean,
+    brake_peak: Option<f64>,
+    grip_force: Mean,
+}
+
+impl HeatSums {
+    fn add(&mut self, row: &derived::WheelRow) {
+        let peak = |a: Option<f64>, b: Option<f64>| a.into_iter().chain(b).reduce(f64::max);
+        self.surface.add(row.surface);
+        self.peak = peak(self.peak, row.surface);
+        for (mean, strip) in self.strips.iter_mut().zip(row.strips) {
+            mean.add(strip);
+        }
+        self.carcass.add(row.carcass);
+        self.optimal.add(row.optimal);
+        self.pressure.add(row.pressure);
+        self.brake.add(row.brake);
+        self.brake_peak = peak(self.brake_peak, row.brake);
+        self.grip_force.add(row.grip_force);
+    }
+
+    fn heat(&self, wheel: usize) -> WheelHeat {
+        WheelHeat {
+            surface: self.surface.get(),
+            peak: self.peak,
+            strips: inner_middle_outer(wheel, self.strips.map(Mean::get)),
+            carcass: self.carcass.get(),
+            optimal: self.optimal.get(),
+            pressure: self.pressure.get(),
+            brake: self.brake.get(),
+            brake_peak: self.brake_peak,
+            grip_force: self.grip_force.get(),
+        }
+    }
 }
 
 // --------------------------------------------------------------------------- quick (urgent)
@@ -3473,16 +3519,13 @@ fn say_brief(shared: &Shared, out: &mut String) -> (BriefStatus, Option<String>)
 
 /// `quick` before the player's first telemetry row of the session (in the garage or on the grid
 /// before driving, or spectating): what the session, standings, forecast and data thread say
-/// without one. None once there is such a row, and without a session row either.
-fn cmd_quick_off_track(
+/// without one. None without a session row.
+fn cmd_quick_off_track_in(
     conn: &Connection,
     shared: &Shared,
+    epoch: Epoch,
     out: &mut String,
 ) -> anyhow::Result<Option<SituationHeader>> {
-    let epoch = active_epoch(conn)?;
-    if player_telemetry(conn, epoch)?.is_some() {
-        return Ok(None);
-    }
     let sc = Scoring::load(conn, epoch, None)?;
     let Some(session) = &sc.session else {
         return Ok(None);

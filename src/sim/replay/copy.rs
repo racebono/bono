@@ -14,17 +14,14 @@
 
 use super::timeline::{Position, Timeline};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 
 /// The tables whose rows carry an epoch and a time, with the tables of rows that belong to theirs
-/// (by the column naming their row).
+/// (by the column naming their row, whose primary key leads with that column).
+/// `car_state` is copied separately via a monotonic `id` cursor because it has no index leading
+/// with `telemetry_id`.
 const TIMED: [(&str, &[(&str, &str)]); 3] = [
-    (
-        "telemetry",
-        &[
-            ("telemetry_wheel", "telemetry_id"),
-            ("car_state", "telemetry_id"),
-        ],
-    ),
+    ("telemetry", &[("telemetry_wheel", "telemetry_id")]),
     ("session", &[("session_sector", "session_id")]),
     ("standings", &[("standing_sector", "standing_id")]),
 ];
@@ -37,12 +34,18 @@ const DUE: &str =
 pub struct Copier {
     /// The last id copied of each `TIMED` table
     cursors: [i64; 3],
+    /// The last `car_state.id` copied (monotonically tracks `telemetry_id` without a full scan)
+    car_state_cursor: i64,
+    /// The last `setup_set.id` copied for timed setups
+    setup_set_cursor: i64,
     /// The highest epoch copied
     epoch: i64,
     /// Whether the setups recorded before any telemetry were copied
     started: bool,
     /// The forecast's generations, and the event's
     updates: [Updates; 2],
+    /// Cached shared column lists (`main` ∩ `src`) per table so `pragma_table_info` runs once
+    columns: HashMap<&'static str, Option<String>>,
 }
 
 /// The generations of a set of tables written together, each with where it was read, in order.
@@ -89,13 +92,72 @@ impl Copier {
         };
         Ok(Self {
             cursors: [0; 3],
+            car_state_cursor: 0,
+            setup_set_cursor: 0,
             epoch: i64::MIN,
             started: false,
             updates: [
                 generations(&["forecast"])?,
                 generations(&["event_session", "event_rule"])?,
             ],
+            columns: HashMap::new(),
         })
+    }
+
+    fn table_columns(
+        &mut self,
+        conn: &Connection,
+        table: &'static str,
+    ) -> rusqlite::Result<Option<&str>> {
+        if !self.columns.contains_key(table) {
+            let cols = conn
+                .prepare_cached(
+                    "SELECT group_concat('\"' || replace(m.name, '\"', '\"\"') || '\"') \
+                     FROM pragma_table_info(?1, 'main') m \
+                     JOIN pragma_table_info(?1, 'src') s ON s.name = m.name",
+                )?
+                .query_row([table], |r| r.get::<_, Option<String>>(0))?;
+            self.columns.insert(table, cols);
+        }
+        Ok(self.columns.get(table).and_then(Option::as_deref))
+    }
+
+    fn has_table(&mut self, conn: &Connection, table: &'static str) -> rusqlite::Result<bool> {
+        Ok(self.table_columns(conn, table)?.is_some())
+    }
+
+    fn copy(
+        &mut self,
+        conn: &Connection,
+        table: &'static str,
+        filter: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> rusqlite::Result<()> {
+        let Some(columns) = self.table_columns(conn, table)?.map(str::to_owned) else {
+            return Ok(());
+        };
+        conn.prepare_cached(&format!(
+            "INSERT OR IGNORE INTO main.{table} ({columns}) SELECT {columns} FROM src.{table} \
+             WHERE {filter}"
+        ))?
+        .execute(params)?;
+        Ok(())
+    }
+
+    /// Copies the setup sets matching `filter`, with their settings.
+    fn copy_setups(
+        &mut self,
+        conn: &Connection,
+        filter: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> rusqlite::Result<()> {
+        self.copy(conn, "setup_set", filter, params)?;
+        self.copy(
+            conn,
+            "setup",
+            &format!("setup_set_id IN (SELECT id FROM src.setup_set WHERE {filter})"),
+            params,
+        )
     }
 
     /// Copies every row due at `to` that isn't copied yet, in one transaction.
@@ -109,16 +171,17 @@ impl Copier {
         let tx = conn.unchecked_transaction()?;
 
         if epoch > self.epoch {
-            copy(
+            let prev = self.epoch;
+            self.copy(
                 conn,
                 "epoch",
                 "id > ?1 AND id <= ?2",
-                params![self.epoch, epoch],
+                params![prev, epoch],
             )?;
             self.epoch = epoch;
         }
         if !self.started {
-            copy_setups(conn, "telemetry_id IS NULL", params![])?;
+            self.copy_setups(conn, "telemetry_id IS NULL", params![])?;
             self.started = true;
         }
 
@@ -140,9 +203,9 @@ impl Copier {
             };
 
             let range = params![from, to_id];
-            copy(conn, table, "id > ?1 AND id <= ?2", range)?;
+            self.copy(conn, table, "id > ?1 AND id <= ?2", range)?;
             for (child, parent) in *children {
-                copy(
+                self.copy(
                     conn,
                     child,
                     &format!("{parent} > ?1 AND {parent} <= ?2"),
@@ -150,24 +213,79 @@ impl Copier {
                 )?;
             }
             if *table == "telemetry" {
-                copy_setups(conn, "telemetry_id > ?1 AND telemetry_id <= ?2", range)?;
+                // Advance `car_state` monotonically by PK (`id`) instead of scanning all rows for
+                // `telemetry_id` (which has no leading index on `car_state`).
+                if self.has_table(conn, "car_state")? {
+                    let cs_from = self.car_state_cursor;
+                    let cs_wait: Option<i64> = conn
+                        .prepare_cached(
+                            "SELECT id FROM src.car_state WHERE id > ?1 AND telemetry_id > ?2 \
+                             ORDER BY id LIMIT 1",
+                        )?
+                        .query_row(params![cs_from, to_id], |r| r.get(0))
+                        .optional()?;
+                    let cs_to: Option<i64> = conn
+                        .prepare_cached(
+                            "SELECT max(id) FROM src.car_state WHERE id > ?1 AND id < ?2",
+                        )?
+                        .query_row(params![cs_from, cs_wait.unwrap_or(i64::MAX)], |r| r.get(0))?;
+                    if let Some(cs_to) = cs_to {
+                        self.copy(
+                            conn,
+                            "car_state",
+                            "id > ?1 AND id <= ?2",
+                            params![cs_from, cs_to],
+                        )?;
+                        self.car_state_cursor = cs_to;
+                    }
+                }
+
+                // Advance timed `setup_set` rows by PK (`id`) when `setup_set` exists in `src`.
+                if self.has_table(conn, "setup_set")? {
+                    let ss_from = self.setup_set_cursor;
+                    let ss_wait: Option<i64> = conn
+                        .prepare_cached(
+                            "SELECT id FROM src.setup_set WHERE id > ?1 AND telemetry_id > ?2 \
+                             ORDER BY id LIMIT 1",
+                        )?
+                        .query_row(params![ss_from, to_id], |r| r.get(0))
+                        .optional()?;
+                    let ss_to: Option<i64> = conn
+                        .prepare_cached(
+                            "SELECT max(id) FROM src.setup_set WHERE id > ?1 AND id < ?2",
+                        )?
+                        .query_row(params![ss_from, ss_wait.unwrap_or(i64::MAX)], |r| r.get(0))?;
+                    if let Some(ss_to) = ss_to {
+                        self.copy_setups(
+                            conn,
+                            "id > ?1 AND id <= ?2 AND telemetry_id IS NOT NULL",
+                            params![ss_from, ss_to],
+                        )?;
+                        self.setup_set_cursor = ss_to;
+                    }
+                }
             }
             self.cursors[i] = to_id;
         }
 
-        for updates in &mut self.updates {
-            let due = updates.generations[updates.copied..]
+        for u in 0..self.updates.len() {
+            let due = self.updates[u].generations[self.updates[u].copied..]
                 .iter()
                 .take_while(|(_, at)| {
                     at.epoch < to.epoch || (at.epoch == to.epoch && at.time <= to.time)
                 })
                 .count();
-            for (generation, _) in &updates.generations[updates.copied..][..due] {
-                for table in updates.tables {
-                    copy(conn, table, "generation = ?1", params![generation])?;
+            let start = self.updates[u].copied;
+            let mut copy_tables = Vec::new();
+            for (generation, _) in &self.updates[u].generations[start..][..due] {
+                for &table in self.updates[u].tables {
+                    copy_tables.push((*generation, table));
                 }
             }
-            updates.copied += due;
+            self.updates[u].copied += due;
+            for (generation, table) in copy_tables {
+                self.copy(conn, table, "generation = ?1", params![generation])?;
+            }
         }
         tx.commit()
     }
@@ -200,46 +318,7 @@ fn place(timeline: &Timeline, generations: &[(i64, Option<f64>)]) -> Vec<(i64, P
         .collect()
 }
 
-/// Copies `table`'s rows matching `filter` (with `params`), in the columns both recordings have.
-/// Rows already there are left as they are. A table the saved recording doesn't have is skipped.
-fn copy(
-    conn: &Connection,
-    table: &str,
-    filter: &str,
-    params: &[&dyn rusqlite::ToSql],
-) -> rusqlite::Result<()> {
-    let columns = conn
-        .prepare_cached(
-            "SELECT group_concat('\"' || replace(m.name, '\"', '\"\"') || '\"') \
-             FROM pragma_table_info(?1, 'main') m \
-             JOIN pragma_table_info(?1, 'src') s ON s.name = m.name",
-        )?
-        .query_row([table], |r| r.get::<_, Option<String>>(0))?;
-    let Some(columns) = columns else {
-        return Ok(());
-    };
-    conn.prepare_cached(&format!(
-        "INSERT OR IGNORE INTO main.{table} ({columns}) SELECT {columns} FROM src.{table} \
-         WHERE {filter}"
-    ))?
-    .execute(params)?;
-    Ok(())
-}
 
-/// Copies the setup sets matching `filter`, with their settings.
-fn copy_setups(
-    conn: &Connection,
-    filter: &str,
-    params: &[&dyn rusqlite::ToSql],
-) -> rusqlite::Result<()> {
-    copy(conn, "setup_set", filter, params)?;
-    copy(
-        conn,
-        "setup",
-        &format!("setup_set_id IN (SELECT id FROM src.setup_set WHERE {filter})"),
-        params,
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -518,5 +597,48 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn missing_car_state_and_setup_tables_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, timeline) = edited(
+            dir.path(),
+            "DROP TABLE car_state; DROP TABLE setup; DROP TABLE setup_set;",
+        );
+        let mut copier = Copier::new(&conn, &timeline).unwrap();
+        copier.copy_until(&conn, &timeline, at(2, 390.0)).unwrap();
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM main.telemetry"),
+            count(&conn, "SELECT count(*) FROM src.telemetry"),
+        );
+    }
+
+    /// Times starting a replay halfway through a real recording's last epoch, then playing 10 s.
+    #[test]
+    #[ignore = "benchmark on BONO_BENCH_DB, for release builds"]
+    fn bench_replay_copy_on_recording() {
+        let source = std::env::var("BONO_BENCH_DB").expect("BONO_BENCH_DB isn't set");
+        let dir = tempfile::tempdir().unwrap();
+        let mut started = std::time::Instant::now();
+        let mut timed = |what: &str| {
+            println!("{what}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+            started = std::time::Instant::now();
+        };
+
+        let conn = open(Path::new(&source), dir.path()).unwrap();
+        timed("replay, open");
+        let timeline = Timeline::load(&conn).unwrap();
+        timed("replay, timeline");
+        let mut copier = Copier::new(&conn, &timeline).unwrap();
+        let epoch = timeline.epochs.len() - 1;
+        let start = timeline.epochs[epoch].first_time + 5.0;
+        copier.copy_until(&conn, &timeline, at(epoch, start)).unwrap();
+        timed("replay, copy 5s");
+        for tick in 1..=5 {
+            let time = start + f64::from(tick) * 0.1;
+            copier.copy_until(&conn, &timeline, at(epoch, time)).unwrap();
+        }
+        timed("replay, 5 ticks");
     }
 }

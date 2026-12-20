@@ -211,6 +211,9 @@ fn play(
     ready: &AtomicBool,
     stopped: &mpsc::Receiver<()>,
 ) -> rusqlite::Result<()> {
+    if stopped.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+        return Ok(());
+    }
     let began = Instant::now();
     copier.copy_until(conn, timeline, start)?;
     timeline::go_live(conn)?;
@@ -236,11 +239,15 @@ fn play(
 
 impl Drop for Replay {
     /// Stops the thread and waits for it, interrupting the copy in progress (the first can take
-    /// many seconds).
+    /// many seconds). `sqlite3_interrupt` is a documented no-op if called before a statement starts
+    /// or between statements, so re-signal until the replay thread exits.
     fn drop(&mut self) {
         self.stop = None;
-        self.interrupt.interrupt();
         if let Some(thread) = self.thread.take() {
+            while !thread.is_finished() {
+                self.interrupt.interrupt();
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let _ = thread.join();
         }
     }
