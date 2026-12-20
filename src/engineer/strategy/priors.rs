@@ -28,12 +28,15 @@ static SHIPPED: LazyLock<ShippedPriors> = LazyLock::new(|| {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ShippedPriors {
-    /// For a class with no entry of its own
+    /// Universal default curves used across every sim and class
     pub generic: ClassPriors,
-    /// Keyed by the start of LMU's class name, so `LMP2` also covers `LMP2_ELMS`
+    /// Optional per-class prefix overrides (empty in shipped priors; kept for custom fixtures)
+    #[serde(default)]
     pub classes: BTreeMap<String, ClassPriors>,
     pub load: LoadCoeffPrior,
     pub pit: PitCostPrior,
+    #[serde(default)]
+    pub warmup: WarmupPrior,
     pub passing: PassingPrior,
     pub stop_model: StopModelPrior,
 }
@@ -71,9 +74,19 @@ pub struct WetnessPriorCurve {
 #[derive(Clone, Debug, Deserialize)]
 pub struct LoadCoeffPrior {
     pub per_litre: f64,
+    #[serde(default = "default_per_litre_sd")]
+    pub per_litre_sd: f64,
     pub per_energy_pct: f64,
-    /// For either coefficient
-    pub sd: f64,
+    #[serde(alias = "sd", default = "default_per_energy_pct_sd")]
+    pub per_energy_pct_sd: f64,
+}
+
+fn default_per_litre_sd() -> f64 {
+    0.000064
+}
+
+fn default_per_energy_pct_sd() -> f64 {
+    0.0003
 }
 
 /// What a stop costs before any of this track's or class's stops are seen. The spreads weigh an
@@ -97,6 +110,36 @@ pub struct PitCostPrior {
     pub energy_tyres_after_fill: bool,
     /// Per damage level summed over the body damage zones
     pub repair_s_per_severity: f64,
+}
+
+/// Universal cold-tyre thermal warmup priors (sim- and class-agnostic cold-start defaults)
+#[derive(Clone, Debug, Deserialize)]
+pub struct WarmupPrior {
+    /// Per-lap exponential retention of cold-tyre deficit (`D_{k+1} = rho * D_k`)
+    pub rho: f64,
+    /// Log lap-time loss per °C of force-weighted cold-tyre temperature deficit
+    pub g_log_per_c: f64,
+    /// Prior spread of `g_log_per_c`
+    pub g_log_per_c_sd: f64,
+    /// Tyre blanket temperature (°C) when `tire_warmers` is On
+    pub blanket_c: f64,
+    /// Fallback steady-state operating temperature (°C) for dry slicks
+    pub default_t_ss_dry_c: f64,
+    /// Fallback steady-state operating temperature (°C) for wets
+    pub default_t_ss_wet_c: f64,
+}
+
+impl Default for WarmupPrior {
+    fn default() -> Self {
+        Self {
+            rho: 0.70,
+            g_log_per_c: 0.0020,
+            g_log_per_c_sd: 0.0010,
+            blanket_c: 80.0,
+            default_t_ss_dry_c: 90.0,
+            default_t_ss_wet_c: 52.0,
+        }
+    }
 }
 
 /// `P(pass this lap) = sigmoid(intercept + per_pace_delta_s × pace delta)` for a car close behind,
@@ -258,7 +301,9 @@ mod tests {
 
     #[test]
     fn class_names_match_by_prefix_and_fall_back_to_generic() {
-        let p = ShippedPriors::shipped();
+        let mut p = ShippedPriors::shipped().clone();
+        let custom = p.generic.clone();
+        p.classes.insert("LMP2".into(), custom);
         let dry = Compound::from_name("Medium");
         let lmp2 = &p.classes["LMP2"].pace.dry_slick;
         // LMU's Imola class name
@@ -293,5 +338,39 @@ mod tests {
         ] {
             assert!(v.is_finite() && v > 0.0, "{pit:?}");
         }
+    }
+
+    #[test]
+    fn unseen_sim_and_class_names_use_universal_generic_prior() {
+        let p = ShippedPriors::shipped();
+        assert!(
+            p.classes.is_empty(),
+            "shipped priors should rely on universal generic curves instead of per-class duplicates"
+        );
+        let dry = Compound::from_name("Medium");
+        for cls in ["LMGT3", "GTP", "GTR 3", "class 1703", "Innovative", "LMP2_ELMS"] {
+            assert!(
+                std::ptr::eq(p.pace_curve(cls, &dry), &p.generic.pace.dry_slick),
+                "{cls} should resolve to universal generic pace curve"
+            );
+        }
+        let age = &p.generic.age_slope.dry_slick;
+        assert!(
+            age.mean
+                .iter()
+                .all(|&m| m >= 1e-4 && (m - age.mean[0]).abs() < 1e-12),
+            "generic dry_slick age_slope mean must be flat and >= 1e-4 across knots: {:?}",
+            age.mean
+        );
+        let tightest = age
+            .mean
+            .iter()
+            .zip(&age.sd)
+            .map(|(m, s)| s / m)
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (tightest * age.mean[0] - age.sd[0]).abs() < 1e-12,
+            "flat dry_slick mean must keep age_scale_sd * mean[0] == sd[0]"
+        );
     }
 }

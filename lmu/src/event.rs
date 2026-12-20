@@ -178,7 +178,13 @@ fn parse(info: &str, settings: &str, session_time: f64) -> Option<Event> {
             None,
             number("tires_available_in_garage").map(|tires| format!("{tires} tyres")),
         ),
-        ("tire_warmers", None, text("tire_warmers")),
+        (
+            "tire_warmers",
+            None,
+            number("tire_warmers")
+                .map(|v| if v != 0.0 { "On" } else { "Off" }.to_owned())
+                .or_else(|| text("tire_warmers")),
+        ),
         ("parc_ferme", None, text("parc_ferme")),
         ("formation", None, text("formation")),
         ("flag_rules", None, text("flag_rules")),
@@ -458,5 +464,19 @@ mod tests {
     fn settings_without_the_finish_rule_are_no_event() {
         assert!(parse(INFO_OFFLINE, "{}", 0.0).is_none());
         assert!(parse(INFO_OFFLINE, r#"{"error": "not in an event"}"#, 0.0).is_none());
+    }
+
+    #[test]
+    fn tire_warmers_uses_current_value_over_localized_string() {
+        let mut settings: Value = serde_json::from_str(OFFLINE).unwrap();
+        settings["SESSSET_tire_warmers"]["currentValue"] = 0.into();
+        settings["SESSSET_tire_warmers"]["stringValue"] = "Aus".into();
+        let event = parse(INFO_OFFLINE, &settings.to_string(), 0.0).unwrap();
+        assert_eq!(rule(&event, "tire_warmers", None), Some("Off"));
+
+        settings["SESSSET_tire_warmers"]["currentValue"] = 1.into();
+        settings["SESSSET_tire_warmers"]["stringValue"] = "An".into();
+        let event = parse(INFO_OFFLINE, &settings.to_string(), 0.0).unwrap();
+        assert_eq!(rule(&event, "tire_warmers", None), Some("On"));
     }
 }

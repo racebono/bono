@@ -5,6 +5,7 @@
 //! Plain Rust over data passed in, keeping no globals.
 
 pub mod calibration;
+pub mod digest;
 pub mod math;
 #[cfg(test)]
 mod offline;
@@ -15,7 +16,7 @@ pub mod worker;
 
 /// A tyre compound as LMU names it. Names differ by car and language, so only wet or dry is read
 /// from the name.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Compound {
     /// The name as the standings or the pit menu give it
     pub name: String,
@@ -45,6 +46,8 @@ pub struct CornerTyre {
     pub tread_pct: Option<f64>,
     pub flat: bool,
     pub detached: bool,
+    /// Remaining cold-tyre temperature deficit (°C) below steady-state operating temperature
+    pub warmup_deficit_c: f64,
 }
 
 impl CornerTyre {
@@ -56,6 +59,7 @@ impl CornerTyre {
             tread_pct,
             flat: false,
             detached: false,
+            warmup_deficit_c: 0.0,
         })
     }
 }
