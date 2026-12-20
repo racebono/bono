@@ -169,7 +169,7 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
      on a race's first lap, under caution or on a qualifying flying lap. A mistake is only held
      against the pilot when nobody else can have had a hand in it.
    - A background worker has Easy write each moment: on Bono Cloud through `POST /api/cloud/v1/answer`
-     with `mode: "motivation"` (sharing the account's lease, never starting a trial), and on BYOK
+     with `mode: "motivation"`, and on BYOK
      through the provider's stateless Easy client with zero tool rounds and zero retries. Easy may
      answer `[SILENCE]`, and an active pilot turn cancels any in-flight remark.
    - It's the speech scheduler's last lane, behind the spotter, the pilot, the Analyst's calls and
