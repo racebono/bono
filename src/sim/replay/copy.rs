@@ -104,6 +104,28 @@ impl Copier {
         })
     }
 
+    fn table_columns(
+        &mut self,
+        conn: &Connection,
+        table: &'static str,
+    ) -> rusqlite::Result<Option<&str>> {
+        if !self.columns.contains_key(table) {
+            let cols = conn
+                .prepare_cached(
+                    "SELECT group_concat('\"' || replace(m.name, '\"', '\"\"') || '\"') \
+                     FROM pragma_table_info(?1, 'main') m \
+                     JOIN pragma_table_info(?1, 'src') s ON s.name = m.name",
+                )?
+                .query_row([table], |r| r.get::<_, Option<String>>(0))?;
+            self.columns.insert(table, cols);
+        }
+        Ok(self.columns.get(table).and_then(Option::as_deref))
+    }
+
+    fn has_table(&mut self, conn: &Connection, table: &'static str) -> rusqlite::Result<bool> {
+        Ok(self.table_columns(conn, table)?.is_some())
+    }
+
     fn copy(
         &mut self,
         conn: &Connection,
@@ -111,21 +133,7 @@ impl Copier {
         filter: &str,
         params: &[&dyn rusqlite::ToSql],
     ) -> rusqlite::Result<()> {
-        let columns = match self.columns.get(table) {
-            Some(cached) => cached.as_deref(),
-            None => {
-                let cols = conn
-                    .prepare_cached(
-                        "SELECT group_concat('\"' || replace(m.name, '\"', '\"\"') || '\"') \
-                         FROM pragma_table_info(?1, 'main') m \
-                         JOIN pragma_table_info(?1, 'src') s ON s.name = m.name",
-                    )?
-                    .query_row([table], |r| r.get::<_, Option<String>>(0))?;
-                self.columns.insert(table, cols);
-                self.columns.get(table).and_then(Option::as_deref)
-            }
-        };
-        let Some(columns) = columns else {
+        let Some(columns) = self.table_columns(conn, table)?.map(str::to_owned) else {
             return Ok(());
         };
         conn.prepare_cached(&format!(
@@ -207,27 +215,33 @@ impl Copier {
             if *table == "telemetry" {
                 // Advance `car_state` monotonically by PK (`id`) instead of scanning all rows for
                 // `telemetry_id` (which has no leading index on `car_state`).
-                let cs_from = self.car_state_cursor;
-                let cs_wait: Option<i64> = conn
-                    .prepare_cached(
-                        "SELECT id FROM src.car_state WHERE id > ?1 AND telemetry_id > ?2 \
-                         ORDER BY id LIMIT 1",
-                    )?
-                    .query_row(params![cs_from, to_id], |r| r.get(0))
-                    .optional()?;
-                let cs_to: Option<i64> = conn
-                    .prepare_cached(
-                        "SELECT max(id) FROM src.car_state WHERE id > ?1 AND id < ?2",
-                    )?
-                    .query_row(params![cs_from, cs_wait.unwrap_or(i64::MAX)], |r| r.get(0))?;
-                if let Some(cs_to) = cs_to {
-                    self.copy(conn, "car_state", "id > ?1 AND id <= ?2", params![cs_from, cs_to])?;
-                    self.car_state_cursor = cs_to;
+                if self.has_table(conn, "car_state")? {
+                    let cs_from = self.car_state_cursor;
+                    let cs_wait: Option<i64> = conn
+                        .prepare_cached(
+                            "SELECT id FROM src.car_state WHERE id > ?1 AND telemetry_id > ?2 \
+                             ORDER BY id LIMIT 1",
+                        )?
+                        .query_row(params![cs_from, to_id], |r| r.get(0))
+                        .optional()?;
+                    let cs_to: Option<i64> = conn
+                        .prepare_cached(
+                            "SELECT max(id) FROM src.car_state WHERE id > ?1 AND id < ?2",
+                        )?
+                        .query_row(params![cs_from, cs_wait.unwrap_or(i64::MAX)], |r| r.get(0))?;
+                    if let Some(cs_to) = cs_to {
+                        self.copy(
+                            conn,
+                            "car_state",
+                            "id > ?1 AND id <= ?2",
+                            params![cs_from, cs_to],
+                        )?;
+                        self.car_state_cursor = cs_to;
+                    }
                 }
 
-                // Advance timed `setup_set` rows by PK (`id`) when `setup_set` exists in `src`
-                // (`self.started` above already populated `self.columns["setup_set"]`).
-                if self.columns.get("setup_set").is_some_and(Option::is_some) {
+                // Advance timed `setup_set` rows by PK (`id`) when `setup_set` exists in `src`.
+                if self.has_table(conn, "setup_set")? {
                     let ss_from = self.setup_set_cursor;
                     let ss_wait: Option<i64> = conn
                         .prepare_cached(
@@ -582,6 +596,21 @@ mod tests {
                 "SELECT count(*) FROM main.telemetry WHERE delta_best IS NOT NULL"
             ),
             0
+        );
+    }
+
+    #[test]
+    fn missing_car_state_and_setup_tables_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, timeline) = edited(
+            dir.path(),
+            "DROP TABLE car_state; DROP TABLE setup; DROP TABLE setup_set;",
+        );
+        let mut copier = Copier::new(&conn, &timeline).unwrap();
+        copier.copy_until(&conn, &timeline, at(2, 390.0)).unwrap();
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM main.telemetry"),
+            count(&conn, "SELECT count(*) FROM src.telemetry"),
         );
     }
 

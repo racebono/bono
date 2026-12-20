@@ -1207,6 +1207,7 @@ impl Data {
         } else {
             // Re-attaching resets SQLite's per-attachment `data_version` counter.
             self.stream.refreshed = None;
+            self.stream.standings_ver = None;
         }
         result
     }
@@ -6256,7 +6257,7 @@ impl Stream {
             let max_t = scalar::<i64>(conn, "SELECT MAX(id) FROM telemetry", [])?.unwrap_or(0);
             let max_s = scalar::<i64>(conn, "SELECT MAX(id) FROM standings", [])?.unwrap_or(0);
             if let Some((prev_dv, prev_t, prev_s)) = self.standings_ver
-                && dv > prev_dv
+                && dv != prev_dv
                 && max_t == prev_t
                 && max_s == prev_s
             {
@@ -6421,20 +6422,30 @@ impl Stream {
                 sectors: Vec::new(),
             });
             // The telemetry may have seen the lap end first
-            for lap in self
-                .cars
-                .get_mut(&vehicle)
-                .into_iter()
-                .flat_map(|car| &mut car.finished)
-            {
-                if lap.complete
-                    && !lap.pit
-                    && lap
-                        .start
-                        .zip(lap.time)
-                        .is_some_and(|(start, time)| (start + time - ended).abs() < OFFICIAL_MATCH)
-                {
-                    lap.invalid = true;
+            if let Some(car) = self.cars.get_mut(&vehicle) {
+                for lap in &mut car.finished {
+                    if lap.complete
+                        && !lap.pit
+                        && lap
+                            .start
+                            .zip(lap.time)
+                            .is_some_and(|(start, time)| (start + time - ended).abs() < OFFICIAL_MATCH)
+                    {
+                        lap.invalid = true;
+                        if car.best_zones.as_ref().is_some_and(|(n, _, _)| *n == lap.lap) {
+                            car.best_zones = None;
+                        }
+                        if car
+                            .latest_windows
+                            .as_ref()
+                            .is_some_and(|(n, _, _)| *n == lap.lap)
+                        {
+                            car.latest_windows = None;
+                        }
+                        if self.calibrated_best == Some((vehicle, lap.lap)) {
+                            self.calibrated_best = None;
+                        }
+                    }
                 }
             }
             let laps = "SELECT lap FROM lap_stats WHERE vehicle_id = ?1 AND complete = 1 \
@@ -6802,9 +6813,15 @@ impl Stream {
             let Some(car) = self.cars.get(&vehicle) else {
                 continue;
             };
-            // Check cached best-lap braking zones first to avoid re-scanning old `telemetry` chunks.
+            // Check cached best-lap braking zones first to avoid re-scanning old `telemetry` chunks,
+            // only when the cached lap is still the car's top clean candidate.
+            let top_clean_lap = best_laps(&car.finished)
+                .into_iter()
+                .find(|lap| !lap.invalid)
+                .map(|lap| lap.lap);
             if let Some((best_no, best_len, zones)) = &car.best_zones
                 && (*best_len - length).abs() < 1e-6
+                && top_clean_lap == Some(*best_no)
             {
                 let candidate = (vehicle, *best_no);
                 if self.calibrated_best == Some(candidate) {
@@ -10190,15 +10207,29 @@ fn wheel_rows(
     from: i64,
     to: i64,
 ) -> rusqlite::Result<HashMap<i64, [WheelRow; 4]>> {
-    let mut wheels = HashMap::<i64, [WheelRow; 4]>::new();
-    let mut stmt = conn.prepare_cached(
-        "SELECT telemetry_id, wheel, tire_surface_temperature_left, \
+    const FULL_SQL: &str = "SELECT telemetry_id, wheel, tire_surface_temperature_left, \
                 tire_surface_temperature_center, tire_surface_temperature_right, \
                 brake_temperature, CASE WHEN tire_reading_time IS NULL THEN tire_wear END, \
                 CASE WHEN tire_reading_time IS NULL THEN tire_carcass_temperature END, \
                 tire_optimal_temperature, tire_pressure, lateral_force, longitudinal_force \
-         FROM telemetry_wheel WHERE telemetry_id BETWEEN ? AND ?",
-    )?;
+         FROM telemetry_wheel WHERE telemetry_id BETWEEN ? AND ?";
+    let mut stmt = match conn.prepare_cached(FULL_SQL) {
+        Ok(stmt) => stmt,
+        Err(rusqlite::Error::SqlInputError { .. }) => {
+            let Some(compat) = wheel_rows_compat_sql(conn)? else {
+                return Ok(HashMap::new());
+            };
+            conn.prepare_cached(&compat)?
+        }
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::Unknown => {
+            let Some(compat) = wheel_rows_compat_sql(conn)? else {
+                return Ok(HashMap::new());
+            };
+            conn.prepare_cached(&compat)?
+        }
+        Err(e) => return Err(e),
+    };
+    let mut wheels = HashMap::<i64, [WheelRow; 4]>::new();
     let mut rows = stmt.query([from, to])?;
     while let Some(r) = rows.next()? {
         let Some(wheel) = usize::try_from(r.get::<_, i64>(1)?).ok().filter(|w| *w < 4) else {
@@ -10222,6 +10253,42 @@ fn wheel_rows(
         };
     }
     Ok(wheels)
+}
+
+/// Builds a schema-compatible `wheel_rows` query for older recordings or minimal test fixtures
+/// missing newer `telemetry_wheel` columns (returning `None` if the table itself is absent).
+fn wheel_rows_compat_sql(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let mut stmt = conn.prepare_cached("SELECT name FROM pragma_table_info('telemetry_wheel')")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    if !cols.contains("telemetry_id") || !cols.contains("wheel") {
+        return Ok(None);
+    }
+    let col = |name: &'static str| if cols.contains(name) { name } else { "NULL" };
+    let has_rt = cols.contains("tire_reading_time");
+    let wear = match (has_rt, cols.contains("tire_wear")) {
+        (true, true) => "CASE WHEN tire_reading_time IS NULL THEN tire_wear END",
+        (false, true) => "tire_wear",
+        (_, false) => "NULL",
+    };
+    let carcass = match (has_rt, cols.contains("tire_carcass_temperature")) {
+        (true, true) => "CASE WHEN tire_reading_time IS NULL THEN tire_carcass_temperature END",
+        (false, true) => "tire_carcass_temperature",
+        (_, false) => "NULL",
+    };
+    Ok(Some(format!(
+        "SELECT telemetry_id, wheel, {}, {}, {}, {}, {wear}, {carcass}, {}, {}, {}, {} \
+         FROM telemetry_wheel WHERE telemetry_id BETWEEN ? AND ?",
+        col("tire_surface_temperature_left"),
+        col("tire_surface_temperature_center"),
+        col("tire_surface_temperature_right"),
+        col("brake_temperature"),
+        col("tire_optimal_temperature"),
+        col("tire_pressure"),
+        col("lateral_force"),
+        col("longitudinal_force"),
+    )))
 }
 
 /// Adds a player's sample's temperature rises to the section of the lap it's in. Only rises: heat
@@ -20899,6 +20966,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(db_slower, 1);
+    }
+
+    #[test]
+    fn wheel_rows_tolerates_older_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE telemetry_wheel (
+                telemetry_id INTEGER NOT NULL,
+                wheel INTEGER NOT NULL,
+                tire_wear REAL,
+                tire_carcass_temperature REAL
+            );
+            INSERT INTO telemetry_wheel VALUES (10, 0, 0.92, 84.5);",
+        )
+        .unwrap();
+        let rows = wheel_rows(&conn, 1, 20).unwrap();
+        let fl = rows.get(&10).unwrap()[0];
+        assert_eq!(fl.wear, Some(0.92));
+        assert_eq!(fl.carcass, Some(84.5));
+        assert_eq!(fl.grip_force, None);
     }
 
     /// Times the data thread's hot paths on a real recording (`BONO_BENCH_DB`).
