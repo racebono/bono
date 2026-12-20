@@ -385,6 +385,9 @@ type PersistOverrideFn = Arc<dyn Fn(Option<&Path>) -> io::Result<()> + Send + Sy
 #[derive(Clone)]
 struct RecordingsOptions {
     live_interval: Duration,
+    /// Chunks at the tail of an active `.live.db` kept in fast ZSTD rather than re-encoded to
+    /// `STRUCT` while readers are querying recent laps. Finalization still uses `tail_chunks = 0`.
+    live_tail_chunks: u64,
     startup_grace: Duration,
     retry_initial: Duration,
     retry_max: Duration,
@@ -398,6 +401,7 @@ impl RecordingsOptions {
     fn production() -> Self {
         Self {
             live_interval: Duration::from_secs(30),
+            live_tail_chunks: 16,
             startup_grace: Duration::from_secs(5),
             retry_initial: Duration::from_secs(1),
             retry_max: Duration::from_secs(60),
@@ -1012,7 +1016,8 @@ impl WorkerState {
                 );
                 return;
             };
-            let settings = Settings::recording(Some(Spec::bono_split(0, -2)));
+            let mut settings = Settings::recording(Some(Spec::bono_split(0, -2)));
+            settings.tail_chunks = self.options.live_tail_chunks;
             log::debug!("Starting live bono-vfs optimization for {}", path.display());
             let bg = Background::start(path_str, settings, self.options.live_interval);
             // If this path happened to be in pending, remove it while active.
@@ -1922,6 +1927,7 @@ mod tests {
     fn test_options() -> RecordingsOptions {
         RecordingsOptions {
             live_interval: Duration::from_millis(50),
+            live_tail_chunks: 2,
             startup_grace: Duration::ZERO,
             retry_initial: Duration::from_millis(20),
             retry_max: Duration::from_secs(2),

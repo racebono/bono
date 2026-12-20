@@ -1203,16 +1203,11 @@ impl Followed {
         let class = now.our_class().unwrap_or("").to_owned();
         let our = now.our_car();
         let uses_energy = our.is_some_and(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0));
-        let estimated = scalar::<f64>(
-            conn,
-            "SELECT estimated_lap_time FROM standings WHERE vehicle_id = ? AND id >= ? \
-             ORDER BY id DESC LIMIT 1",
-            params![now.us, self.standings_from],
-        )
-        // Not in every recording's standings
-        .ok()
-        .flatten()
-        .filter(|t| t.is_finite() && *t > 0.0);
+        let estimated = self
+            .estimated_lap_time
+            .get(&now.us)
+            .copied()
+            .filter(|t| t.is_finite() && *t > 0.0);
         let game_use = our.and_then(|car| match uses_energy {
             true => car.f("game_energy_per_lap_pct"),
             false => car.f("game_fuel_per_lap_l"),

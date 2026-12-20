@@ -1192,6 +1192,10 @@ impl<'a> Ctx<'a> {
         Ok(self.scoring.get_or_init(|| scoring))
     }
 
+    fn set_scoring(&self, scoring: Scoring) {
+        let _ = self.scoring.set(scoring);
+    }
+
     /// Latest row of every car around the player's latest row (one logger frame).
     fn frame(&self) -> rusqlite::Result<BTreeMap<i64, Row>> {
         let rows = rows(
@@ -1339,23 +1343,6 @@ impl Scoring {
             "SELECT * FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
             [epoch.session_from],
         )?;
-        let (yellow_sectors, sector_yellows) = match session.as_ref().and_then(|s| s.i("id")) {
-            Some(id) => {
-                let sectors = rows(
-                    conn,
-                    "SELECT sector, local_yellow FROM session_sector WHERE session_id = ? \
-                     AND local_yellow IS NOT NULL ORDER BY sector",
-                    [id],
-                )?;
-                let yellow = sectors
-                    .iter()
-                    .filter(|r| r.b("local_yellow"))
-                    .filter_map(|r| r.i("sector"))
-                    .collect();
-                (yellow, !sectors.is_empty())
-            }
-            None => (Vec::new(), false),
-        };
         let expected = session
             .as_ref()
             .and_then(|s| s.i("vehicle_count"))
@@ -1396,7 +1383,48 @@ impl Scoring {
             }
             hi = lo - 1;
         }
+        Self::from_session_and_cars(conn, session, vehicle, cars)
+    }
 
+    /// Builds `Scoring` using pre-collected latest standings rows per car (avoiding a backwards
+    /// scan of `standings` when the derived stream has already read them sequentially).
+    fn from_cars(
+        conn: &Connection,
+        epoch: Epoch,
+        vehicle: Option<i64>,
+        cars: BTreeMap<i64, Row>,
+    ) -> anyhow::Result<Self> {
+        let session = row(
+            conn,
+            "SELECT * FROM session WHERE id >= ? ORDER BY id DESC LIMIT 1",
+            [epoch.session_from],
+        )?;
+        Self::from_session_and_cars(conn, session, vehicle, cars)
+    }
+
+    fn from_session_and_cars(
+        conn: &Connection,
+        session: Option<Row>,
+        vehicle: Option<i64>,
+        cars: BTreeMap<i64, Row>,
+    ) -> anyhow::Result<Self> {
+        let (yellow_sectors, sector_yellows) = match session.as_ref().and_then(|s| s.i("id")) {
+            Some(id) => {
+                let sectors = rows(
+                    conn,
+                    "SELECT sector, local_yellow FROM session_sector WHERE session_id = ? \
+                     AND local_yellow IS NOT NULL ORDER BY sector",
+                    [id],
+                )?;
+                let yellow = sectors
+                    .iter()
+                    .filter(|r| r.b("local_yellow"))
+                    .filter_map(|r| r.i("sector"))
+                    .collect();
+                (yellow, !sectors.is_empty())
+            }
+            None => (Vec::new(), false),
+        };
         // ctx.vehicle is the is_player car unless `vehicle` chose another one
         let player = vehicle
             .and_then(|vehicle| cars.get(&vehicle))
@@ -2820,7 +2848,6 @@ struct Turn {
 // --------------------------------------------------------------------------- tyres
 
 /// One wheel's temperatures over one lap, averaged (and the peaks) over all of its rows.
-#[derive(Clone, Copy, Default)]
 struct WheelHeat {
     surface: Option<f64>,
     peak: Option<f64>,
@@ -2852,76 +2879,69 @@ fn inner_middle_outer(wheel: usize, [l, c, r]: [Option<f64>; 3]) -> [Option<f64>
 /// A temperature at or below this isn't one: LMU gives 0 K where it has none
 const NO_TEMPERATURE_C: f64 = -100.0;
 
-const SURFACE_MEAN: &str = "(w.tire_surface_temperature_left + w.tire_surface_temperature_center \
-     + w.tire_surface_temperature_right) / 3.0";
+/// The mean of the values there are.
+#[derive(Clone, Copy, Default)]
+struct Mean {
+    sum: f64,
+    n: u32,
+}
 
-/// Each wheel's temperatures over one lap of one car.
-fn lap_heat(
-    conn: &Connection,
-    vehicle: i64,
-    first_id: i64,
-    last_id: i64,
-) -> rusqlite::Result<[WheelHeat; 4]> {
-    let mut heat = [WheelHeat::default(); 4];
-    for r in rows(
-        conn,
-        &format!(
-            "SELECT w.wheel, AVG({SURFACE_MEAN}) AS surface, MAX({SURFACE_MEAN}) AS peak, \
-                    AVG(w.tire_surface_temperature_left) AS l, \
-                    AVG(w.tire_surface_temperature_center) AS c, \
-                    AVG(w.tire_surface_temperature_right) AS r, \
-                    AVG(CASE WHEN w.tire_reading_time IS NULL \
-                        AND w.tire_carcass_temperature > {NO_TEMPERATURE_C} \
-                        THEN NULLIF(w.tire_carcass_temperature, 0) END) AS carcass, \
-                    AVG(w.tire_optimal_temperature) AS optimal, AVG(w.tire_pressure) AS pressure, \
-                    AVG(w.brake_temperature) AS brake, MAX(w.brake_temperature) AS brake_peak \
-             FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
-             WHERE t.vehicle_id = ? AND t.id BETWEEN ? AND ? GROUP BY w.wheel"
-        ),
-        params![vehicle, first_id, last_id],
-    )? {
-        let Some(wheel) = r.i("wheel").and_then(|w| usize::try_from(w).ok()) else {
-            continue;
-        };
-        let Some(h) = heat.get_mut(wheel) else {
-            continue;
-        };
-        *h = WheelHeat {
-            surface: r.f("surface"),
-            peak: r.f("peak"),
-            strips: inner_middle_outer(wheel, [r.f("l"), r.f("c"), r.f("r")]),
-            carcass: r.f("carcass"),
-            optimal: r.f("optimal"),
-            pressure: r.f("pressure"),
-            brake: r.f("brake"),
-            brake_peak: r.f("brake_peak"),
-            grip_force: None,
-        };
-    }
-    // The force's size is summed here: SQLite's `sqrt` is only there in builds with its math
-    // functions
-    let mut sums = [(0.0, 0u32); 4];
-    let mut stmt = conn.prepare_cached(
-        "SELECT w.wheel, w.lateral_force, w.longitudinal_force \
-         FROM telemetry t JOIN telemetry_wheel w ON w.telemetry_id = t.id \
-         WHERE t.vehicle_id = ? AND t.id BETWEEN ? AND ? \
-             AND w.lateral_force IS NOT NULL AND w.longitudinal_force IS NOT NULL",
-    )?;
-    let mut forces = stmt.query(params![vehicle, first_id, last_id])?;
-    while let Some(r) = forces.next()? {
-        let (wheel, lat, lon): (i64, f64, f64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        if let Some(sum) = usize::try_from(wheel).ok().and_then(|w| sums.get_mut(w))
-            && lat.is_finite()
-            && lon.is_finite()
-        {
-            sum.0 += lat.hypot(lon);
-            sum.1 += 1;
+impl Mean {
+    fn add(&mut self, value: Option<f64>) {
+        if let Some(value) = value {
+            self.sum += value;
+            self.n += 1;
         }
     }
-    for (h, (sum, n)) in heat.iter_mut().zip(sums) {
-        h.grip_force = (n > 0).then(|| sum / f64::from(n));
+
+    fn get(self) -> Option<f64> {
+        (self.n > 0).then(|| self.sum / f64::from(self.n))
     }
-    Ok(heat)
+}
+
+/// What a wheel's [`WheelHeat`] over a lap comes from, added to as its rows are read.
+#[derive(Clone, Copy, Default)]
+struct HeatSums {
+    surface: Mean,
+    peak: Option<f64>,
+    strips: [Mean; 3],
+    carcass: Mean,
+    optimal: Mean,
+    pressure: Mean,
+    brake: Mean,
+    brake_peak: Option<f64>,
+    grip_force: Mean,
+}
+
+impl HeatSums {
+    fn add(&mut self, row: &derived::WheelRow) {
+        let peak = |a: Option<f64>, b: Option<f64>| a.into_iter().chain(b).reduce(f64::max);
+        self.surface.add(row.surface);
+        self.peak = peak(self.peak, row.surface);
+        for (mean, strip) in self.strips.iter_mut().zip(row.strips) {
+            mean.add(strip);
+        }
+        self.carcass.add(row.carcass);
+        self.optimal.add(row.optimal);
+        self.pressure.add(row.pressure);
+        self.brake.add(row.brake);
+        self.brake_peak = peak(self.brake_peak, row.brake);
+        self.grip_force.add(row.grip_force);
+    }
+
+    fn heat(&self, wheel: usize) -> WheelHeat {
+        WheelHeat {
+            surface: self.surface.get(),
+            peak: self.peak,
+            strips: inner_middle_outer(wheel, self.strips.map(Mean::get)),
+            carcass: self.carcass.get(),
+            optimal: self.optimal.get(),
+            pressure: self.pressure.get(),
+            brake: self.brake.get(),
+            brake_peak: self.brake_peak,
+            grip_force: self.grip_force.get(),
+        }
+    }
 }
 
 // --------------------------------------------------------------------------- quick (urgent)
