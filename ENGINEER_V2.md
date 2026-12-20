@@ -186,7 +186,8 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
      scheduled turns. A remark waits for a straight long enough for it for at most 45 s, or 90 s
      if it's a warning (fuel, tyres, track limits), and Easy is told 16 words so most straights do.
      A warning goes alone. An Analyst call drops a remark, as does a change of place for one about a
-     pass or a battle, and one cut into doesn't resume. Played, it's in `SpokenTranscript` like a
+     pass or a battle; one cut into by the spotter resumes after if it still holds, while pilot
+     speech or an urgent Analyst call drops the rest. Played, it's in `SpokenTranscript` like a
      proactive call.
 7. **Evaluation.** It decides when the branch is fully implemented. It measures p90 and graded
    accuracy against today's engineer on recorded races and the synthetic fixtures, with the

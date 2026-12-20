@@ -323,6 +323,7 @@ pub enum Release<S, P> {
     },
     Commentary {
         remark: QueuedCommentary,
+        enqueued: Instant,
         audio: P,
     },
 }
@@ -391,34 +392,60 @@ pub fn asked_since(call: &QueuedCall, pilot_asked_s: Option<f64>) -> bool {
         && pilot_asked_s.is_some_and(|asked| asked > call.baseline_session_time_s)
 }
 
+/// What [`is_commentary_stale`] checks a commentary remark against
+#[derive(Clone, Copy, Debug)]
+pub struct CommentaryCheck<'a> {
+    pub now_wall: Instant,
+    pub track: Option<&'a TrackNow>,
+    pub epoch_crossed: bool,
+    pub car_trouble_since_s: Option<f64>,
+    pub last_impact_s: Option<f64>,
+    pub player_finished: bool,
+    pub class_position: Option<i64>,
+}
+
+impl<'a> SchedulerContext<'a> {
+    fn commentary_check(&self) -> CommentaryCheck<'a> {
+        CommentaryCheck {
+            now_wall: self.now_wall,
+            track: self.track,
+            epoch_crossed: self.epoch_crossed,
+            car_trouble_since_s: self.car_trouble_since_s,
+            last_impact_s: self.last_impact_s,
+            player_finished: self.player_finished,
+            class_position: self.class_position,
+        }
+    }
+}
+
 /// Whether the commentary `remark`, waiting since `enqueued_wall`, is no longer worth saying: too
 /// old, the player in another place than the one it's about, the car in trouble or hit since it was
 /// written, or its session or the player's part in it is over
-fn is_commentary_stale(
+pub fn is_commentary_stale(
     remark: &QueuedCommentary,
     enqueued_wall: Instant,
-    ctx: &SchedulerContext<'_>,
+    check: &CommentaryCheck<'_>,
 ) -> bool {
     let max_age_s = match remark.warning {
         true => MAX_WARNING_AGE_S,
         false => MAX_COMMENTARY_AGE_S,
     };
     // Wall-clock too, for a sim paused with its clock frozen
-    let waited = ctx.now_wall.saturating_duration_since(enqueued_wall);
-    let elsewhere = ctx.track.is_some_and(|track| {
+    let waited = check.now_wall.saturating_duration_since(enqueued_wall);
+    let elsewhere = check.track.is_some_and(|track| {
         track.epoch != remark.epoch
             || track.session_time_s >= remark.baseline_session_time_s + max_age_s
     });
-    let moved = (remark.place.zip(ctx.class_position)).is_some_and(|(about, now)| about != now);
-    let troubled = [ctx.car_trouble_since_s, ctx.last_impact_s]
+    let moved = (remark.place.zip(check.class_position)).is_some_and(|(about, now)| about != now);
+    let troubled = [check.car_trouble_since_s, check.last_impact_s]
         .into_iter()
         .flatten()
         .any(|at| at > remark.baseline_session_time_s);
-    ctx.epoch_crossed
+    check.epoch_crossed
         || elsewhere
         || moved
         || waited.as_secs_f64() >= max_age_s
-        || (!remark.allow_after_finish && (ctx.player_finished || troubled))
+        || (!remark.allow_after_finish && (check.player_finished || troubled))
 }
 
 /// Whether speech of `duration_s` can start now without running into a braking zone
@@ -645,9 +672,11 @@ impl<S, P> SpeechScheduler<S, P> {
             scheduled_dropped: self.drop_scheduled_where(&is_scheduled_stale),
             commentary_dropped: None,
         };
+        let commentary_check = ctx.commentary_check();
         if self.proactive.is_some()
-            || (self.commentary.as_ref())
-                .is_some_and(|parked| is_commentary_stale(&parked.remark, parked.enqueued, ctx))
+            || (self.commentary.as_ref()).is_some_and(|parked| {
+                is_commentary_stale(&parked.remark, parked.enqueued, &commentary_check)
+            })
         {
             out.commentary_dropped = self.drop_commentary();
         }
@@ -694,6 +723,7 @@ impl<S, P> SpeechScheduler<S, P> {
         {
             out.release = Some(Release::Commentary {
                 remark: parked.remark,
+                enqueued: parked.enqueued,
                 audio: parked.audio.unwrap().payload,
             });
         }
