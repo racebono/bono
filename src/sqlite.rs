@@ -218,6 +218,9 @@ fn worker(
         } else {
             // The writer can briefly hold the database (a checkpoint, clearing it): wait for it
             conn.busy_timeout(Duration::from_secs(1))?;
+            // The default 2 MiB cache is smaller than one 8 MiB BONOVFS1 chunk
+            conn.pragma_update(None, "cache_size", -16_384)?;
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
         }
         Ok(conn)
     })();

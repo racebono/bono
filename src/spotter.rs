@@ -835,6 +835,9 @@ fn outgoing(raised: Vec<Raised>, muted: bool, lap_times: bool, was_muted: &mut b
 pub(crate) fn open(db: &Path) -> rusqlite::Result<Connection> {
     let conn = bono_sim::recorder::open_read_only(db)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    // The default 2 MiB cache is smaller than one 8 MiB BONOVFS1 chunk
+    conn.pragma_update(None, "cache_size", -16_384)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(conn)
 }
 
@@ -6697,6 +6700,40 @@ mod tests {
                 call.words(arrstr!("en")),
                 if call.urgent { " (urgent)" } else { "" }
             );
+        }
+    }
+
+    /// Times polls at the end of a real recording, with a new row of the player's and without.
+    #[test]
+    #[ignore = "benchmark on BONO_BENCH_DB, for release builds"]
+    fn bench_spotter_on_recording() {
+        let db = PathBuf::from(std::env::var("BONO_BENCH_DB").expect("BONO_BENCH_DB isn't set"));
+        let conn = open(&db).unwrap();
+        let config = SpotterConfig::default();
+        let (mut logic, mut sizes) = (Logic::default(), Sizes::default());
+        let (mut last_id, mut seen_epoch) = (None, None);
+        for (what, polls, new_row) in [
+            ("spotter, first poll", 1, true),
+            ("spotter, 100 polls", 100, true),
+            ("spotter, 100 polls without a new row", 100, false),
+        ] {
+            let started = Instant::now();
+            for _ in 0..polls {
+                if new_row {
+                    last_id = None;
+                }
+                poll(
+                    &conn,
+                    &mut logic,
+                    &mut sizes,
+                    &config,
+                    5,
+                    &mut last_id,
+                    &mut seen_epoch,
+                )
+                .unwrap();
+            }
+            println!("{what}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
         }
     }
 }

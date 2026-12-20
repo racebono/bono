@@ -28,6 +28,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, TryRecvError},
     },
     thread::JoinHandle,
@@ -126,6 +127,8 @@ pub enum WorkerMsg {
 struct Published {
     calibration: Mutex<Option<CalibrationSnapshot>>,
     strategy: Mutex<Option<StrategySnapshot>>,
+    /// Bumped whenever `calibration` or `strategy` is updated, so readers can tell without cloning.
+    version: AtomicU64,
 }
 
 /// The worker, for the derived thread and the tool. Dropping it ends the worker
@@ -176,6 +179,11 @@ impl Handle {
     /// `None` outside races, and until a race's first search has run [`PUBLISH_RACES`] races
     pub fn strategy(&self) -> Option<StrategySnapshot> {
         lock(&self.published.strategy).clone()
+    }
+
+    /// Monotonic counter incremented whenever `calibration` or `strategy` changes.
+    pub fn version(&self) -> u64 {
+        self.published.version.load(Ordering::Acquire)
     }
 
     /// Scores `plan` against the current race search, waiting up to [`QUERY_TIMEOUT`] without
@@ -455,6 +463,7 @@ impl Worker {
             self.stop_probs.clear();
             self.other_fitted.clear();
             *lock(&self.published.strategy) = None;
+            self.published.version.fetch_add(1, Ordering::Release);
         }
         if started || inbox.new_rows {
             self.stalled = false;
@@ -622,6 +631,7 @@ impl Worker {
         let mut snapshot = fitted.snapshot(wetness, live.our_wear_left_pct);
         snapshot.new_tyres_left = self.new_tyres_left;
         *lock(&self.published.calibration) = Some(snapshot);
+        self.published.version.fetch_add(1, Ordering::Release);
     }
 
     /// The stop surprise for a rival whose pit state changed: the chance the search gave it of
@@ -856,6 +866,7 @@ impl Worker {
         self.prev_best = (snapshot.plans.first()).map(|plan| (plan.r#move.clone(), plan.held_for));
         let settled = settled(&snapshot, &self.config);
         *lock(&self.published.strategy) = Some(snapshot);
+        self.published.version.fetch_add(1, Ordering::Release);
         if settled || races >= max {
             search.done = true;
             search.log(if settled { "settled" } else { "hit the cap" });
