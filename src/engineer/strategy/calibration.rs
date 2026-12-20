@@ -88,7 +88,7 @@ const LANE_LOSS_WETNESS_FLAT_TOL_PCT: f64 = 5.0;
 const MIN_STOP_TOLERANCE_S: f64 = 1.0;
 
 /// A session of a recording, as `race_state` names it
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SessionId {
     /// `race_state.session_type`: test, practice, qualifying, warmup or race
     pub session_type: String,
@@ -98,7 +98,8 @@ pub struct SessionId {
 
 /// One lap of one car. Each field names the column it comes from; the derived thread fills them
 /// as `lap_stats` gains rows
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LapRow {
     pub session: SessionId,
     /// `race_state.track`
@@ -177,15 +178,22 @@ pub struct LapRow {
     /// Our most-worn tyre's wear over the lap (%): the largest `life_start_pct − life_end_pct`
     /// of the car's four `lap_wheel_stats` rows. Ours only: a rival's wear is hidden
     pub wear_pct: Option<f64>,
+    /// `lap_stats.start_s`: session time when this lap started
+    pub start_s: Option<f64>,
     /// Each wheel's `lap_wheel_stats.life_start_pct` and `life_end_pct`, FL FR RL RR. Ours only
     pub wheel_life_start_pct: [Option<f64>; 4],
     pub wheel_life_end_pct: [Option<f64>; 4],
     /// Each wheel's `lap_wheel_stats.grip_force_avg_n`, FL FR RL RR. Ours only
     pub wheel_force_n: [Option<f64>; 4],
+    /// Each wheel's `lap_wheel_stats.carcass_avg_c`, `surface_avg_c`, and `optimal_c`, FL FR RL RR.
+    /// Ours only
+    pub wheel_carcass_c: [Option<f64>; 4],
+    pub wheel_surface_c: [Option<f64>; 4],
+    pub wheel_optimal_c: [Option<f64>; 4],
 }
 
 /// The same-class car directly ahead of a car as a lap began
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CarAhead {
     pub vehicle_id: i64,
     /// How far behind it the car was on track
@@ -195,7 +203,8 @@ pub struct CarAhead {
 }
 
 /// One pit stop of one car
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PitStopRecord {
     pub session: SessionId,
     /// `race_state.track`
@@ -236,12 +245,95 @@ pub struct PitStopRecord {
 }
 
 /// Laps and stops from one saved recording in Bono Cloud, fetched off the UI thread
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LapDigest {
     /// The recording it came from: a digest ingested again replaces the one before
     pub source: String,
+    #[serde(default)]
     pub laps: Vec<LapRow>,
+    #[serde(default)]
     pub stops: Vec<PitStopRecord>,
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self {
+            session_type: String::new(),
+            number: 0,
+        }
+    }
+}
+
+impl Default for LapRow {
+    fn default() -> Self {
+        Self {
+            session: SessionId::default(),
+            track: String::new(),
+            vehicle_id: 0,
+            lap: 0,
+            is_player: false,
+            car_model: String::new(),
+            class: String::new(),
+            time_s: None,
+            complete: false,
+            green: false,
+            invalid: false,
+            pit: false,
+            refuelled: false,
+            contact: false,
+            off_track: false,
+            flat: false,
+            held_up: false,
+            close_ahead_share: None,
+            same_class_close: false,
+            slower_passed: 0,
+            faster_passed_by: 0,
+            front_compound: None,
+            rear_compound: None,
+            wetness_avg_pct: None,
+            track_temp_c: None,
+            fuel_start_l: None,
+            fuel_used_l: None,
+            energy_start_pct: None,
+            energy_used_pct: None,
+            gap_ahead_end_s: None,
+            in_garage: false,
+            fuel_use_multiplier: None,
+            tyre_wear_multiplier: None,
+            game_build: None,
+            heavy_damage: None,
+            lapped_by_faster_class: None,
+            class_car_ahead: None,
+            wear_pct: None,
+            start_s: None,
+            wheel_life_start_pct: [None; 4],
+            wheel_life_end_pct: [None; 4],
+            wheel_force_n: [None; 4],
+            wheel_carcass_c: [None; 4],
+            wheel_surface_c: [None; 4],
+            wheel_optimal_c: [None; 4],
+        }
+    }
+}
+
+impl Default for PitStopRecord {
+    fn default() -> Self {
+        Self {
+            session: SessionId::default(),
+            track: String::new(),
+            class: String::new(),
+            vehicle_id: 0,
+            is_player: false,
+            lap: 0,
+            stationary_s: None,
+            fuel_added_l: None,
+            energy_added_pct: None,
+            compound_before: None,
+            compound_after: None,
+            corners_changed: None,
+            repaired: None,
+        }
+    }
 }
 
 /// A car as it is now, from `cars_now`
@@ -308,6 +400,56 @@ pub struct RivalStartingState {
     /// Part of its state was never seen: Bono joined after its start, a stop's fill couldn't be
     /// read, or there's no burn to start from
     pub low_confidence: bool,
+}
+
+/// Live-calibrated cold-tyre warmup parameters for this session
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarmupModel {
+    /// Per-lap deficit retention (`D_{k+1} = rho * D_k`)
+    pub rho: f64,
+    /// Steady-state operating temperature (°C) on dry slicks and wets
+    pub t_ss_dry_c: f64,
+    pub t_ss_wet_c: f64,
+    /// Rack/blanket temperature (°C) of a newly fitted tyre
+    pub rack_c: f64,
+    /// Initial cold deficit (°C) of a newly fitted dry slick or wet tyre
+    pub d0_dry_c: f64,
+    pub d0_wet_c: f64,
+}
+
+impl WarmupModel {
+    pub fn zero() -> Self {
+        Self {
+            rho: 0.70,
+            t_ss_dry_c: 90.0,
+            t_ss_wet_c: 52.0,
+            rack_c: 90.0,
+            d0_dry_c: 0.0,
+            d0_wet_c: 0.0,
+        }
+    }
+
+    pub fn d0_for(&self, wet: bool) -> f64 {
+        if wet { self.d0_wet_c } else { self.d0_dry_c }
+    }
+
+    pub fn t_ss_for(&self, wet: bool) -> f64 {
+        if wet { self.t_ss_wet_c } else { self.t_ss_dry_c }
+    }
+
+    /// Operating-window deadband (°C below `t_ss`): racing tyres reach their grip plateau around
+    /// 75% of steady-state carcass temperature (`~65 C` for an `87 C` slick, `~39 C` for a `52 C`
+    /// wet), so warm tyres and warmers-On blankets (`80 C`) incur zero cold-tyre penalty while
+    /// genuinely cold tyres below the window lose grip steeply.
+    pub fn window_c(&self, wet: bool) -> f64 {
+        0.25 * self.t_ss_for(wet).max(0.0)
+    }
+
+    /// Effective cold-grip deficit (°C below the operating window) for a raw temperature deficit
+    /// `deficit_c = (t_ss - carcass_c).max(0.0)`.
+    pub fn cold_grip_deficit_c(&self, deficit_c: f64, wet: bool) -> f64 {
+        (finite_or(Some(deficit_c), 0.0) - self.window_c(wet)).max(0.0)
+    }
 }
 
 /// What a stop costs on this track in this class
@@ -382,6 +524,15 @@ impl LapPool {
         self.history.insert(digest.source, batch);
     }
 
+    /// Snapshot this weekend's live laps and stops as a persistable [`LapDigest`]
+    pub fn weekend_digest(&self, source: String) -> LapDigest {
+        LapDigest {
+            source,
+            laps: self.weekend.laps.values().cloned().collect(),
+            stops: self.weekend.stops.values().cloned().collect(),
+        }
+    }
+
     /// The shipped pit costs, moved by every stop in the pool, history included: the pit-lane
     /// loss by this track's stops, and the refuel and recharge rates and the tyre time by this
     /// class's. Each is the normal posterior mean, with one stop weighed as much as the prior, so
@@ -396,6 +547,30 @@ impl LapPool {
         uses_energy: bool,
         min_stop_s: Option<f64>,
         priors: &ShippedPriors,
+    ) -> PitCosts {
+        self.estimate_pit_costs_with(
+            track,
+            class,
+            uses_energy,
+            min_stop_s,
+            priors,
+            &CornerModel::EVEN,
+            &WarmupModel::zero(),
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn estimate_pit_costs_with(
+        &self,
+        track: &str,
+        class: &str,
+        uses_energy: bool,
+        min_stop_s: Option<f64>,
+        priors: &ShippedPriors,
+        corners: &CornerModel,
+        warmup: &WarmupModel,
+        g_log_per_c: f64,
     ) -> PitCosts {
         let p = &priors.pit;
         let (tyre_change_s, tyre_change_sd_s, tyres_after_fuel) = match uses_energy {
@@ -417,7 +592,7 @@ impl LapPool {
         let (mut same_lane, mut other_lane) = (Vec::new(), Vec::new());
         for (batch, stop) in stops().filter(|(_, stop)| stop.track == track) {
             let Some(loss) = batch
-                .lane_loss(stop)
+                .lane_loss_net(stop, corners, warmup, g_log_per_c)
                 .filter(|loss| *loss <= most_lane_loss)
             else {
                 continue;
@@ -600,16 +775,23 @@ impl LapPool {
 }
 
 impl Batch {
-    /// A stop's pit-lane loss from its in and out laps: how much longer they took than two of the
-    /// car's clean laps around the stop, less the time it stood still. The slow out lap on cold
-    /// tyres counts as part of the stop's cost.
+    /// A stop's pit-lane transit loss from its in and out laps: how much longer they took than
+    /// two of the car's clean warm laps around the stop, less stationary service time and less
+    /// the single out-lap cold-tyre warmup cost so fuel-only and tyre-change stops measure the
+    /// same pure transit loss.
     ///
     /// Read only from an ordinary stop: repaired bodywork, contact, heavy damage, garage visits,
     /// traffic hold-ups, excursions, flats, wet/dry tyre-kind switches, wetness shifts across the
     /// dry-slick aquaplaning cliff, or back-to-back stops are rejected. A pit lap never counts as
     /// green (`lap_stats`), so a caution is told from the laps either side: the lap before the in
     /// lap and the one after the out lap must both be clean and green
-    fn lane_loss(&self, stop: &PitStopRecord) -> Option<f64> {
+    fn lane_loss_net(
+        &self,
+        stop: &PitStopRecord,
+        corners: &CornerModel,
+        warmup: &WarmupModel,
+        g_log_per_c: f64,
+    ) -> Option<f64> {
         if stop.repaired == Some(true) {
             return None;
         }
@@ -674,11 +856,27 @@ impl Batch {
         {
             return None;
         }
+        let d0 = warmup.d0_for(wet_tyre).max(0.0);
+        let d0_eff = warmup.cold_grip_deficit_c(d0, wet_tyre);
+        let tyre_change_weight: f64 = match stop.corners_changed {
+            Some(changed) => {
+                let w = if stop.is_player {
+                    &corners.weight
+                } else {
+                    &[0.25; 4]
+                };
+                (0..4).filter(|&c| changed[c]).map(|c| w[c]).sum()
+            }
+            None => tyre_case(stop).map_or(UNREAD_TYRE_P, f64::from),
+        };
+        let exclude_cold_refs = tyre_change_weight > 0.0 && d0_eff > 15.0;
         let mut clean: Vec<f64> = of_car(&self.laps, &stop.session, stop.vehicle_id)
             .into_iter()
             .filter(|row| {
                 row.lap != stop.lap
                     && row.lap != stop.lap + 1
+                    && (!exclude_cold_refs
+                        || (row.lap != stop.lap + 2 && row.lap != stop.lap + 3))
                     && (row.lap - stop.lap).abs() <= LANE_LOSS_REFERENCE_LAPS
                     && clean_pace(row)
                     && no_incident(row)
@@ -697,7 +895,12 @@ impl Batch {
             .filter_map(|row| row.time_s)
             .collect();
         let reference = median(&mut clean)?;
-        Some(in_lap + out_lap - 2.0 * reference - stationary)
+        let outlap_warmup_s = if g_log_per_c > 0.0 && d0_eff > 0.0 && tyre_change_weight > 0.0 {
+            reference * (g_log_per_c * d0_eff * tyre_change_weight).exp_m1()
+        } else {
+            0.0
+        };
+        Some(in_lap + out_lap - 2.0 * reference - stationary - outlap_warmup_s)
             .filter(|loss| loss.is_finite() && *loss >= MIN_LANE_LOSS_S)
     }
 }
@@ -1395,6 +1598,10 @@ pub struct FitContext {
     pub estimated_lap_time_s: Option<f64>,
     /// `race_state.track_c` now
     pub track_temp_c: Option<f64>,
+    /// `race_state.air_c` now
+    pub air_temp_c: Option<f64>,
+    /// `rules_now`'s `tire_warmers` rule (`Some(true)` on, `Some(false)` off, `None` unknown)
+    pub tire_warmers: Option<bool>,
     /// `stints.game_fuel_per_lap_l`, or `game_energy_per_lap_pct` in an energy class: our use while
     /// there are no laps to read it from
     pub game_use_per_lap: Option<f64>,
@@ -1601,6 +1808,8 @@ pub struct FittedCalibration {
     seen: Vec<SeenLap>,
     /// How the track uses each of our corners
     corners: CornerModel,
+    /// Live-calibrated cold-tyre warmup model
+    warmup: WarmupModel,
 }
 
 #[derive(Clone, Debug)]
@@ -1703,9 +1912,103 @@ impl FittedCalibration {
         &self.corners
     }
 
+    /// Live-calibrated cold-tyre warmup parameters
+    pub fn warmup(&self) -> &WarmupModel {
+        &self.warmup
+    }
+
+    pub fn warmup_rho(&self) -> f64 {
+        self.warmup.rho
+    }
+
+    /// Initial cold temperature deficit (°C) when fitting a tyre of `compound` from the rack
+    pub fn fitted_deficit_c(&self, compound: &Compound) -> f64 {
+        self.warmup.d0_for(compound.wet).max(0.0)
+    }
+
+    /// Additive log lap-time warmup penalty for one lap given each corner's raw temperature
+    /// deficit (°C below `t_ss`) and compound kind (`wet[c]`). Applies the per-kind thermal
+    /// operating-window deadband so tyres already inside their operating window incur zero penalty.
+    pub fn warmup_log_penalty(
+        &self,
+        draw_idx: usize,
+        deficits: &[f64; 4],
+        wet: &[bool; 4],
+        is_us: bool,
+    ) -> f64 {
+        let g = self.draw(draw_idx).lap.shared[self.layout.warmup_g()].max(0.0);
+        if g <= 0.0 {
+            return 0.0;
+        }
+        let weight = if is_us {
+            &self.corners.weight
+        } else {
+            &[0.25; 4]
+        };
+        let weighted_d: f64 = (0..4)
+            .map(|c| weight[c] * self.warmup.cold_grip_deficit_c(deficits[c], wet[c]))
+            .sum();
+        g * weighted_d
+    }
+
+    /// Closed-form warmup time cost (s) over a finite stint of `laps` laps, applying each
+    /// corner's per-kind thermal operating-window deadband as its raw deficit decays by `rho`.
+    pub fn warmup_stint_s(
+        &self,
+        draw_idx: usize,
+        deficits: &[f64; 4],
+        wet: &[bool; 4],
+        laps: usize,
+        weight: &[f64; 4],
+        ref_lap_s: f64,
+    ) -> f64 {
+        if laps == 0 || !(ref_lap_s.is_finite() && ref_lap_s > 0.0) {
+            return 0.0;
+        }
+        let g = self.draw(draw_idx).lap.shared[self.layout.warmup_g()].max(0.0);
+        if g <= 0.0 {
+            return 0.0;
+        }
+        let rho = self.warmup.rho.clamp(0.0, 0.99);
+        let mut cur = deficits.map(|d| finite_or(Some(d), 0.0).max(0.0));
+        let mut factor = 0.0;
+        for _ in 0..laps.min(20) {
+            let weighted_eff: f64 = (0..4)
+                .map(|c| weight[c] * self.warmup.cold_grip_deficit_c(cur[c], wet[c]))
+                .sum();
+            if weighted_eff <= 0.0 {
+                break;
+            }
+            factor += (g * weighted_eff).exp_m1();
+            for d in &mut cur {
+                *d *= rho;
+            }
+        }
+        ref_lap_s * factor
+    }
+
     #[cfg(test)]
     pub(crate) fn set_corners(&mut self, corners: CornerModel) {
         self.corners = corners;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_shared_betas(&self, compound: &Compound) -> String {
+        let b = &self.mean.lap.shared;
+        let c = self.layout.index(compound);
+        format!(
+            "age_scale={:.3} age0={:.5} our_age_dry={:.5} load={:.5} close={:.5} slower={:.5} faster={:.5} temp={:.5} evo={:.5} warmup_g={:.5}",
+            b[self.layout.age(c)],
+            self.layout.age_slope(b, c, 0.0, false),
+            b[self.layout.our_age(false)],
+            b[self.layout.load()],
+            b[self.layout.close()],
+            b[self.layout.slower_passed()],
+            b[self.layout.faster_passed_by()],
+            b[self.layout.temp()],
+            b[self.layout.evo()],
+            b[self.layout.warmup_g()],
+        )
     }
 
     /// A car's clear-road lap time (s) under draw `draw_idx` on a set that may be mixed: each
@@ -1985,8 +2288,19 @@ impl LapPool {
                 .cars
                 .iter()
                 .any(|car| car.class == ctx.class && car.energy_left_pct.is_some_and(|e| e > 0.0));
-        let pit_costs =
-            self.estimate_pit_costs(&ctx.track, &ctx.class, uses_energy, ctx.min_stop_s, priors);
+        let corners = self.fit_corners(ctx);
+        let warmup = self.fit_warmup(ctx, priors);
+        let g_init = priors.warmup.g_log_per_c.max(0.0);
+        let mut pit_costs = self.estimate_pit_costs_with(
+            &ctx.track,
+            &ctx.class,
+            uses_energy,
+            ctx.min_stop_s,
+            priors,
+            &corners,
+            &warmup,
+            g_init,
+        );
         let us = ctx
             .cars
             .iter()
@@ -2010,7 +2324,7 @@ impl LapPool {
                 })
                 .unwrap_or(UNKNOWN_TANK_L)
         };
-        let fuel_use_multiplier = multiplier(ctx.fuel_use_multiplier);
+        let fuel_use_multiplier = non_neg_multiplier(ctx.fuel_use_multiplier);
 
         let (use_mean, use_draws) = self.fit_use(ctx, uses_energy, full, rng);
         // Ours, dry, for our rivals' burn prior and their hidden load. Read from our laps or the
@@ -2030,9 +2344,22 @@ impl LapPool {
             &ctx.cars,
         );
 
-        let corners = self.fit_corners(ctx);
-        let facts = self.lap_facts(ctx, uses_energy, our_use, full, &rivals, &corners);
-        let laps = fit_laps(&facts, ctx, uses_energy, full, priors, rng);
+        let facts = self.lap_facts(ctx, uses_energy, our_use, full, &rivals, &corners, &warmup);
+        let load_prior = self.load_prior(ctx, uses_energy, priors);
+        let laps = fit_laps(&facts, ctx, load_prior, full, priors, rng);
+        let g_post = laps.mean.shared[laps.layout.warmup_g()].max(0.0);
+        if (g_post - g_init).abs() > 1e-4 && (warmup.d0_dry_c > 0.0 || warmup.d0_wet_c > 0.0) {
+            pit_costs = self.estimate_pit_costs_with(
+                &ctx.track,
+                &ctx.class,
+                uses_energy,
+                ctx.min_stop_s,
+                priors,
+                &corners,
+                &warmup,
+                g_post,
+            );
+        }
         let (wear_mean, wear_draws) = self.fit_wear(ctx, &laps.layout, priors, rng);
         let (passing, passing_draws) = fit_passing(&facts, &laps, ctx, priors, rng);
         let recent_residual_s = recent_residuals(&facts, &laps, ctx);
@@ -2091,7 +2418,7 @@ impl LapPool {
             our_vehicle_id,
             uses_energy,
             fuel_use_multiplier,
-            tyre_wear_multiplier: multiplier(ctx.tyre_wear_multiplier),
+            tyre_wear_multiplier: non_neg_multiplier(ctx.tyre_wear_multiplier),
             lap_noise_sd: laps.ridge.sigma,
             passing,
             pit_costs,
@@ -2103,12 +2430,229 @@ impl LapPool {
             our_last,
             seen,
             corners,
+            warmup,
         }
     }
 
     /// Our clean green laps of the class this weekend, without an incident
     fn our_weekend_laps<'a>(&'a self, ctx: &'a FitContext) -> impl Iterator<Item = &'a LapRow> {
         (self.weekend.laps.values()).filter(|row| row.class == ctx.class && clean_wear(row))
+    }
+
+    /// Live-calibrated cold-tyre warmup model: steady-state operating temperatures per compound
+    /// kind (`t_ss_dry_c` / `t_ss_wet_c`), rack/blanket temperature (`rack_c`), initial deficit
+    /// `d0 = (t_ss - rack_c).max(0)`, and per-lap deficit retention `rho` shrunk from consecutive
+    /// warming player carcass laps toward `priors.warmup.rho`.
+    fn fit_warmup(&self, ctx: &FitContext, priors: &ShippedPriors) -> WarmupModel {
+        let wp = &priors.warmup;
+        let mut opt_dry = Vec::new();
+        let mut opt_wet = Vec::new();
+        let mut steady_dry = Vec::new();
+        let mut steady_wet = Vec::new();
+        let mut min_cold_carcass: Option<f64> = None;
+
+        for batch in self.batches() {
+            for row in batch
+                .laps
+                .values()
+                .filter(|r| r.class == ctx.class && r.is_player)
+            {
+                let wet = row.front_compound.as_ref().is_some_and(|c| c.wet);
+                for v in row.wheel_optimal_c.into_iter().flatten() {
+                    if v.is_finite() && (20.0..=160.0).contains(&v) {
+                        if wet {
+                            opt_wet.push(v);
+                        } else {
+                            opt_dry.push(v);
+                        }
+                    }
+                }
+                let stops = of_car(&batch.stops, &row.session, row.vehicle_id);
+                let last_stop = stops
+                    .iter()
+                    .rev()
+                    .find(|s| s.lap < row.lap)
+                    .map_or(0, |s| s.lap);
+                let since_fit = (row.lap - 1 - last_stop).max(0);
+                for v in row.wheel_carcass_c.into_iter().flatten() {
+                    if v.is_finite() && (10.0..=160.0).contains(&v) {
+                        if since_fit <= 2 {
+                            min_cold_carcass =
+                                Some(min_cold_carcass.map_or(v, |cur: f64| cur.min(v)));
+                        }
+                        if since_fit >= 6 && clean_pace(row) {
+                            if wet {
+                                steady_wet.push(v);
+                            } else {
+                                steady_dry.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prefer measured steady-state carcass temperature (`>= 8` wheel readings from laps >= 6
+        // since fit) over `wheel_optimal_c`: LMU's `optimal_c` can sit 10-15 C above real steady
+        // carcass temp on Hard slicks, which would leave a fake steady-state deficit collinear
+        // with tyre age. Fall back to `optimal_c` before steady laps exist, else prior defaults.
+        let t_ss_dry_c = (steady_dry.len() >= 8)
+            .then(|| median(&mut steady_dry))
+            .flatten()
+            .or_else(|| median(&mut opt_dry))
+            .or_else(|| median(&mut steady_dry))
+            .unwrap_or(wp.default_t_ss_dry_c);
+        let t_ss_wet_c = (steady_wet.len() >= 8)
+            .then(|| median(&mut steady_wet))
+            .flatten()
+            .or_else(|| median(&mut opt_wet))
+            .or_else(|| median(&mut steady_wet))
+            .unwrap_or(wp.default_t_ss_wet_c);
+
+        let ambient_c = ctx
+            .air_temp_c
+            .filter(|t| t.is_finite())
+            .or_else(|| ctx.track_temp_c.filter(|t| t.is_finite()))
+            .unwrap_or(25.0);
+
+        let rack_c = match ctx.tire_warmers {
+            Some(true) => wp.blanket_c,
+            Some(false) => ambient_c,
+            None => {
+                if let Some(cold_c) = min_cold_carcass.filter(|&c| c < t_ss_dry_c - 15.0) {
+                    ctx.air_temp_c
+                        .filter(|t| t.is_finite())
+                        .or_else(|| ctx.track_temp_c.filter(|t| t.is_finite()))
+                        .unwrap_or((cold_c - 10.0).max(15.0))
+                } else if self.has_cold_start_residuals(ctx) {
+                    ambient_c
+                } else {
+                    t_ss_dry_c.max(t_ss_wet_c)
+                }
+            }
+        };
+
+        let d0_dry_c = (t_ss_dry_c - rack_c).max(0.0);
+        let d0_wet_c = (t_ss_wet_c - rack_c).max(0.0);
+
+        // Estimate `rho` from consecutive player warming laps (`since_fit <= 4`) with live carcass temps.
+        let mut ratios = Vec::new();
+        for batch in self.batches() {
+            for row in batch
+                .laps
+                .values()
+                .filter(|r| r.class == ctx.class && r.is_player)
+            {
+                let stops = of_car(&batch.stops, &row.session, row.vehicle_id);
+                let last_stop = stops
+                    .iter()
+                    .rev()
+                    .find(|s| s.lap < row.lap)
+                    .map_or(0, |s| s.lap);
+                let since_fit = (row.lap - 1 - last_stop).max(0);
+                if since_fit > 4 {
+                    continue;
+                }
+                let Some(next) =
+                    batch
+                        .laps
+                        .get(&(row.session.clone(), row.vehicle_id, row.lap + 1))
+                else {
+                    continue;
+                };
+                if next.pit || next.in_garage || !next.complete {
+                    continue;
+                }
+                let wet = row.front_compound.as_ref().is_some_and(|c| c.wet);
+                if next.front_compound.as_ref().is_some_and(|c| c.wet) != wet {
+                    continue;
+                }
+                let t_ss = if wet { t_ss_wet_c } else { t_ss_dry_c };
+                let mean_deficit = |r: &LapRow| -> Option<f64> {
+                    let (mut sum, mut n) = (0.0, 0.0);
+                    for v in r.wheel_carcass_c.into_iter().flatten() {
+                        if v.is_finite() && (10.0..=160.0).contains(&v) {
+                            sum += (t_ss - v).max(0.0);
+                            n += 1.0;
+                        }
+                    }
+                    (n > 0.0).then(|| sum / n)
+                };
+                if let (Some(d_k), Some(d_next)) = (mean_deficit(row), mean_deficit(next))
+                    && d_k >= 10.0
+                    && d_next > 0.0
+                    && d_next < d_k
+                {
+                    ratios.push(d_next / d_k);
+                }
+            }
+        }
+        let rho = shrink(wp.rho, 0.15, &ratios, 0.15).clamp(0.45, 0.85);
+        WarmupModel {
+            rho,
+            t_ss_dry_c,
+            t_ss_wet_c,
+            rack_c,
+            d0_dry_c,
+            d0_wet_c,
+        }
+    }
+
+    /// Detects cold-tyre warmup when `tire_warmers` and carcass telemetry are both unavailable
+    /// (e.g., iRacing) by checking whether clean `since_fit == 1` laps are systematically slower
+    /// (`>= 1.5%`) than same-car, same-stint, same-wetness steady laps (`since_fit >= 4`).
+    fn has_cold_start_residuals(&self, ctx: &FitContext) -> bool {
+        let mut excesses = Vec::new();
+        for batch in self.batches() {
+            let mut stints: BTreeMap<(&SessionId, i64, i64), Vec<(i64, f64, f64, bool)>> =
+                BTreeMap::new();
+            for row in batch.laps.values().filter(|r| {
+                r.class == ctx.class
+                    && clean_pace(r)
+                    && no_incident(r)
+                    && !r.held_up
+                    && r.heavy_damage != Some(true)
+            }) {
+                let (Some(time), Some(wetness)) = (
+                    row.time_s.filter(|t| t.is_finite() && *t > 0.0),
+                    row.wetness_avg_pct.filter(|w| w.is_finite()),
+                ) else {
+                    continue;
+                };
+                let stops = of_car(&batch.stops, &row.session, row.vehicle_id);
+                let last_stop = stops
+                    .iter()
+                    .rev()
+                    .find(|s| s.lap < row.lap)
+                    .map_or(0, |s| s.lap);
+                // Only inspect post-stop stints: Stint 1 follows a formation lap whose warmup
+                // state is unknown.
+                if last_stop == 0 {
+                    continue;
+                }
+                let since = (row.lap - 1 - last_stop).max(0);
+                let wet = row.front_compound.as_ref().is_some_and(|c| c.wet);
+                stints
+                    .entry((&row.session, row.vehicle_id, last_stop))
+                    .or_default()
+                    .push((since, time.ln(), wetness, wet));
+            }
+            for laps in stints.values() {
+                for &(_, y_early, w_early, wet_early) in laps.iter().filter(|l| l.0 == 1) {
+                    let mut steady: Vec<f64> = laps
+                        .iter()
+                        .filter(|&&(s, _, w, wet)| {
+                            s >= 4 && wet == wet_early && (w - w_early).abs() <= 5.0
+                        })
+                        .map(|&(_, y, _, _)| y)
+                        .collect();
+                    if let Some(med_steady) = median(&mut steady) {
+                        excesses.push(y_early - med_steady);
+                    }
+                }
+            }
+        }
+        median(&mut excesses).is_some_and(|m| m >= 0.015)
     }
 
     /// How the track uses our corners, from this weekend's laps (see [`CornerModel`]). Pace
@@ -2185,7 +2729,58 @@ impl LapPool {
         (means, (n > 0.0).then(|| all / n))
     }
 
+    /// Our ratio `Σ fuel_used_l / Σ energy_used_pct` over clean green player laps in `ctx.class`,
+    /// preferring this weekend's laps over history. Summing before dividing telescopes LMU's
+    /// `100/255 ≈ 0.392%` virtual-energy quantization across laps.
+    fn player_litres_per_energy_pct(&self, ctx: &FitContext) -> Option<f64> {
+        let sum_batch = |batch: &Batch| -> (f64, f64) {
+            batch
+                .laps
+                .values()
+                .filter(|row| row.class == ctx.class && row.is_player && clean_use(row) && row.green)
+                .filter_map(|row| {
+                    let f = row.fuel_used_l.filter(|v| v.is_finite() && *v > 0.0)?;
+                    let e = row.energy_used_pct.filter(|v| v.is_finite() && *v > 0.0)?;
+                    Some((f, e))
+                })
+                .fold((0.0, 0.0), |(sf, se), (f, e)| (sf + f, se + e))
+        };
+        let (wf, we) = sum_batch(&self.weekend);
+        if we >= 2.0 {
+            return Some(wf / we);
+        }
+        let (hf, he) = self
+            .history
+            .values()
+            .map(sum_batch)
+            .fold((0.0, 0.0), |(sf, se), (f, e)| (sf + f, se + e));
+        (he >= 2.0).then(|| hf / he)
+    }
+
+    /// Prior on `beta[load]` in the fit's active load unit (`L` or `%VE`): fuel cars use the
+    /// universal pure-litre prior; energy cars scale it by our live `L / VE%` ratio, falling back
+    /// to `per_energy_pct` until our first clean green laps measure the ratio.
+    fn load_prior(&self, ctx: &FitContext, uses_energy: bool, priors: &ShippedPriors) -> Estimate {
+        if !uses_energy {
+            return Estimate {
+                mean: priors.load.per_litre,
+                sd: priors.load.per_litre_sd,
+            };
+        }
+        match self.player_litres_per_energy_pct(ctx) {
+            Some(r) => Estimate {
+                mean: priors.load.per_litre * r,
+                sd: priors.load.per_litre_sd * r,
+            },
+            None => Estimate {
+                mean: priors.load.per_energy_pct,
+                sd: priors.load.per_energy_pct_sd,
+            },
+        }
+    }
+
     /// Every lap of our class the lap-time fit can place: with a time, a compound and a wetness
+    #[allow(clippy::too_many_arguments)]
     fn lap_facts<'a>(
         &'a self,
         ctx: &FitContext,
@@ -2194,6 +2789,7 @@ impl LapPool {
         full: f64,
         rivals: &[RivalStartingState],
         corners: &CornerModel,
+        warmup: &WarmupModel,
     ) -> Vec<LapFacts<'a>> {
         let live_damage = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage);
         let dry_wear = self.dry_wear(ctx);
@@ -2211,6 +2807,7 @@ impl LapPool {
         let mut facts = Vec::new();
         for (source, batch) in self.sources() {
             let temps = session_track_temps(batch);
+            let session_t0 = session_start_times(batch);
             for row in batch.laps.values().filter(|row| row.class == ctx.class) {
                 let (Some(time), Some(compound), Some(wetness)) = (
                     row.time_s.filter(|t| t.is_finite() && *t > 0.0),
@@ -2241,7 +2838,7 @@ impl LapPool {
                     .into_iter()
                     .filter(|stop| stop.lap < row.lap)
                     .collect();
-                let tyre_multiplier = multiplier(row.tyre_wear_multiplier);
+                let tyre_multiplier = non_neg_multiplier(row.tyre_wear_multiplier);
                 // Ours by corner where every stop says which corners it changed; else as one set
                 let ours = row.is_player.then(|| {
                     our_corners(batch, row, compound, &before, corners, &dry_wear)
@@ -2301,15 +2898,63 @@ impl LapPool {
                 } else {
                     0.0
                 };
-                // Close covers same-class close following AND unfinished cross-class hold-ups
-                // (e.g. catching a GT3 in S2-S3 before S/F with `slower_passed == 0`), while
-                // avoiding `close` cannibalizing `slower_passed` on lapping laps.
                 let any_class_close = row.held_up
                     || (end_close(row) && previous.is_some_and(end_close))
                     || row
                         .close_ahead_share
                         .is_some_and(|s| s.is_finite() && s >= CLOSE_SHARE_MIN);
                 let close = row.same_class_close || (slower_passed == 0.0 && any_class_close);
+                let evo_x = if source.is_none() {
+                    let mins = match (row.start_s.filter(|t| t.is_finite()), session_t0.get(&row.session)) {
+                        (Some(t), Some(&t0)) => (t - t0).max(0.0) / 60.0,
+                        _ => (row.lap - 1).max(0) as f64 * 1.5,
+                    };
+                    (mins / EVO_TAU_MIN).ln_1p()
+                } else {
+                    0.0
+                };
+                let cold_deficit_c = {
+                    let t_ss = warmup.t_ss_for(compound.wet);
+                    let carcass_deficit = if row.is_player && since_stop <= 6 {
+                        let (mut sum, mut w_sum) = (0.0, 0.0);
+                        for (c, temp) in row.wheel_carcass_c.into_iter().enumerate() {
+                            if let Some(temp) = temp.filter(|t| t.is_finite() && (10.0..=160.0).contains(t)) {
+                                let w = corners.weight[c];
+                                sum += w * warmup.cold_grip_deficit_c((t_ss - temp).max(0.0), compound.wet);
+                                w_sum += w;
+                            }
+                        }
+                        (w_sum > 0.0).then(|| sum / w_sum)
+                    } else {
+                        None
+                    };
+                    carcass_deficit.unwrap_or_else(|| {
+                        // Without live carcass telemetry (rivals or sims without carcass temps),
+                        // only assign synthetic post-stop warmup deficits: Stint 1 follows a
+                        // rolling formation lap whose warmup state is unknown, so assuming cold
+                        // tyres on L2-L6 rivals falsely drives `warmup_g` toward zero.
+                        let Some(last) = before.last() else {
+                            return 0.0;
+                        };
+                        let d0 = warmup.d0_for(compound.wet);
+                        if d0 <= 0.0 || since_stop > 6 {
+                            return 0.0;
+                        }
+                        let frac = match last.corners_changed {
+                            Some(changed) => {
+                                let w = if row.is_player {
+                                    &corners.weight
+                                } else {
+                                    &[0.25; 4]
+                                };
+                                (0..4).filter(|&c| changed[c]).map(|c| w[c]).sum()
+                            }
+                            None => p_changed(last),
+                        };
+                        let raw = d0 * warmup.rho.powi(since_stop as i32);
+                        frac * warmup.cold_grip_deficit_c(raw, compound.wet)
+                    })
+                };
                 facts.push(LapFacts {
                     row,
                     source,
@@ -2323,6 +2968,9 @@ impl LapPool {
                         .filter(|t| t.is_finite())
                         .or_else(|| temps.get(&row.session).copied())
                         .unwrap_or(TRACK_REF_C),
+                    evo_x,
+                    post_stop: !before.is_empty(),
+                    cold_deficit_c,
                     close,
                     faster_passed_by,
                     slower_passed,
@@ -2369,7 +3017,10 @@ impl LapPool {
                 ) else {
                     continue;
                 };
-                let y = (used / multiplier(row.fuel_use_multiplier)).ln();
+                let Some(mult) = positive_multiplier(row.fuel_use_multiplier) else {
+                    continue;
+                };
+                let y = (used / mult).ln();
                 let (g, j) = cars.slot(source, row, ctx, y);
                 let curve = USE_CURVES * usize::from(compound.wet);
                 rows.push(DesignRow {
@@ -2426,8 +3077,9 @@ impl LapPool {
                 let c = layout.index(row.front_compound.as_ref()?);
                 let wear = row.wear_pct.filter(|w| w.is_finite() && *w > 0.0)?;
                 let wetness = row.wetness_avg_pct.filter(|w| w.is_finite())? / 100.0;
+                let mult = positive_multiplier(row.tyre_wear_multiplier)?;
                 Some(DesignRow {
-                    y: (wear / multiplier(row.tyre_wear_multiplier)).ln(),
+                    y: (wear / mult).ln(),
                     weight: similarity(row, ctx),
                     shared: knot_entries(KNOT_COUNT * c, wetness).collect(),
                     group: None,
@@ -2515,19 +3167,27 @@ impl Layout {
         KNOT_COUNT * self.n() + c
     }
 
-    fn our_age(&self, c: usize) -> usize {
-        (KNOT_COUNT + 1) * self.n() + c
+    /// Our own extra tyre-age slope by kind (`wet: false` for all dry slicks, `wet: true` for all
+    /// wets). Shared across compounds of the same kind as an additive offset per lap (not scaled by
+    /// `at(ages[c], wetness)`), eliminating unseen-compound rectification bias once we have laps on
+    /// any compound of that kind.
+    fn our_age(&self, wet: bool) -> usize {
+        (KNOT_COUNT + 1) * self.n() + usize::from(wet)
     }
 
     fn load(&self) -> usize {
-        (KNOT_COUNT + 2) * self.n()
+        (KNOT_COUNT + 1) * self.n() + 2
     }
 
     /// Compound `c`'s log lap time per lap of tyre age at a wetness under `beta`, ours with our
     /// own extra
     fn age_slope(&self, beta: &[f64], c: usize, wetness: f64, ours: bool) -> f64 {
         beta[self.age(c)] * at(&self.ages[c], wetness)
-            + if ours { beta[self.our_age(c)] } else { 0.0 }
+            + if ours {
+                beta[self.our_age(self.compounds[c].wet)]
+            } else {
+                0.0
+            }
     }
 
     fn close(&self) -> usize {
@@ -2555,14 +3215,28 @@ impl Layout {
         self.load() + 6
     }
 
+    /// Field-shared saturating within-session track evolution (`ln(1 + t_min / EVO_TAU_MIN)`):
+    /// de-confounds rubbering-in from tyre degradation during fitting; current level is absorbed
+    /// into session levels so simulated future laps start at current grip without extrapolating.
+    fn evo(&self) -> usize {
+        self.load() + 7
+    }
+
+    /// Cold-tyre warmup log lap-time sensitivity per °C of force-weighted cold-grip deficit
+    /// (`>= 0`). Fitted alongside lap-time slopes so cold laps do not bias `age_slope`, and
+    /// queried lap-by-lap by the simulator and `StopOptions`.
+    fn warmup_g(&self) -> usize {
+        self.load() + 8
+    }
+
     /// A session of this weekend's level, when it's in the fit
     fn session(&self, session: &SessionId) -> Option<usize> {
         let s = self.sessions.iter().position(|s| s == session)?;
-        Some(self.load() + 7 + s)
+        Some(self.load() + 9 + s)
     }
 
     fn len(&self) -> usize {
-        self.load() + 7 + self.sessions.len()
+        self.load() + 9 + self.sessions.len()
     }
 
     /// A compound's place: the fitted one of its name in any case, else the generic one of its
@@ -2586,7 +3260,7 @@ impl Layout {
         x.extend(knot_entries(self.pace(c), lap.wetness));
         x.push((self.age(c), at(&self.ages[c], lap.wetness) * tyre_age));
         if ours {
-            x.push((self.our_age(c), tyre_age));
+            x.push((self.our_age(self.compounds[c].wet), tyre_age));
         }
         x.push((self.load(), load));
         if close {
@@ -2725,7 +3399,15 @@ const TEMP_SD: f64 = 0.0005;
 const SESSION_LEVEL_SD: f64 = 0.02;
 /// Our own deviations from the class, centred on 0. Guesses
 const OUR_WET_SD: f64 = 0.02;
-const OUR_AGE_SD: f64 = 0.0005;
+const OUR_AGE_SD: f64 = 0.0003;
+/// Within-session saturating track evolution time scale (minutes), prior SD (log lap time per
+/// unit of `ln(1 + t_min / EVO_TAU_MIN)`; non-positive: rubbering-in only improves grip), and
+/// minimum post-stop overlap required before activating `evo` so a single crashed car pitting
+/// early in a no-stop sprint cannot create a collinear `evo < 0` vs `age > 0` tug-of-war.
+const EVO_TAU_MIN: f64 = 20.0;
+const EVO_SD: f64 = 0.005;
+const EVO_MIN_POST_STOP_CARS: usize = 3;
+const EVO_MIN_POST_STOP_LAPS: usize = 15;
 /// Our bodywork damage's log pace loss, centred on 0 and never negative: weakly informative, so
 /// our damaged laps set it wherever a clean lap of ours sets our level, and otherwise it shares
 /// their slowness with our level in the session. A guess: two spreads (~6%) cover most damage
@@ -2786,6 +3468,12 @@ struct LapFacts<'a> {
     wetness: f64,
     load: f64,
     track_c: f64,
+    /// Saturating session-time evolution coordinate `ln(1 + t_min / EVO_TAU_MIN)` (0 for history)
+    evo_x: f64,
+    /// True when this lap occurred after at least one recorded pit stop in this session
+    post_stop: bool,
+    /// Force-weighted cold-tyre temperature deficit (°C) on this lap
+    cold_deficit_c: f64,
     close: bool,
     faster_passed_by: f64,
     slower_passed: f64,
@@ -2917,6 +3605,7 @@ fn our_corners(
             tread_pct: None,
             flat: false,
             detached: false,
+            warmup_deficit_c: 0.0,
         }
     }))
 }
@@ -2973,7 +3662,7 @@ struct LapFit {
 fn fit_laps<'a>(
     facts: &[LapFacts<'a>],
     ctx: &'a FitContext,
-    uses_energy: bool,
+    load_prior: Estimate,
     full: f64,
     priors: &ShippedPriors,
     rng: &mut impl rand::Rng,
@@ -3006,14 +3695,37 @@ fn fit_laps<'a>(
             .flatten()
     };
 
+    let mut post_stop_cars = std::collections::BTreeSet::new();
+    let mut post_stop_laps = 0usize;
+    for f in facts
+        .iter()
+        .filter(|f| f.in_fit && f.source.is_none() && f.row.session == ctx.session && f.post_stop)
+    {
+        post_stop_cars.insert(f.row.vehicle_id);
+        post_stop_laps += 1;
+    }
+    let has_post_stop =
+        post_stop_cars.len() >= EVO_MIN_POST_STOP_CARS && post_stop_laps >= EVO_MIN_POST_STOP_LAPS;
     let mut cars = Cars::default();
     let mut rows = Vec::new();
+    let mut our_fitted_compounds = vec![false; layout.n()];
     for fact in facts.iter().filter(|f| f.in_fit) {
         let (g, j) = cars.slot(fact.source, fact.row, ctx, fact.y);
         for (p, groups) in &fact.cases {
             let p = *p;
+            if fact.row.is_player {
+                for (compound, _, _) in groups {
+                    our_fitted_compounds[layout.index(compound)] = true;
+                }
+            }
             let mut shared = fact.entries(&layout, groups);
             shared.extend(session_level(fact).map(|s| (s, 1.0)));
+            if has_post_stop && fact.source.is_none() && fact.evo_x > 0.0 {
+                shared.push((layout.evo(), fact.evo_x));
+            }
+            if fact.cold_deficit_c > 0.0 {
+                shared.push((layout.warmup_g(), fact.cold_deficit_c));
+            }
             if fact.damaged {
                 shared.push((layout.damage(), 1.0));
             }
@@ -3025,7 +3737,7 @@ fn fit_laps<'a>(
             });
         }
     }
-    let mut prior = layout.prior(&ctx.class, uses_energy, priors);
+    let mut prior = layout.prior(&ctx.class, load_prior, priors);
     let car_priors = cars.priors(CAR_OFFSET_SD, CAR_SESSION_SD);
     let mut ridge = fit_ridge(&rows, &prior, &car_priors, LAP_SIGMA_START, LAP_SIGMA_MIN);
     // Tyre ageing and fuel load cannot make a car faster; on a drying track, track evolution can
@@ -3041,27 +3753,47 @@ fn fit_laps<'a>(
                 any = true;
             }
         };
-        // Neither load, damage, nor multiclass traffic can make a car faster
+        // Neither load, damage, warmup deficit, nor multiclass traffic can make a car faster
         for i in [
             layout.load(),
             layout.damage(),
             layout.faster_passed_by(),
             layout.slower_passed(),
+            layout.warmup_g(),
         ] {
             if ridge.shared[i] < 0.0 {
                 pin(i);
             }
+        }
+        // Track rubbering-in only improves grip (non-positive); rising water or slowing traffic
+        // must not pull `evo` positive and shift dry pace baselines.
+        if ridge.shared[layout.evo()] > 0.0 {
+            pin(layout.evo());
         }
         for c in 0..layout.n() {
             let i = layout.age(c);
             if ridge.shared[i] < 0.0 {
                 pin(i);
             }
-            let oi = layout.our_age(c);
-            let slope = |k: usize| ridge.shared[i].max(0.0) * layout.ages[c][k];
-            if ridge.shared[oi] < 0.0 && (0..KNOT_COUNT).any(|k| slope(k) + ridge.shared[oi] < 0.0)
-            {
-                pin(oi);
+        }
+        // Only pin a kind-shared `our_age(wet)` if it drives a compound of that kind *with fitted
+        // laps of ours* negative; unseen or 0-deg compounds are floored individually by `.max(0.0)`
+        // at evaluation time so they cannot erase a valid human-vs-AI offset on observed compounds.
+        for wet in [false, true] {
+            let oi = layout.our_age(wet);
+            if ridge.shared[oi] < 0.0 {
+                let drives_observed_neg = (0..layout.n()).any(|c| {
+                    layout.compounds[c].wet == wet
+                        && our_fitted_compounds[c]
+                        && (0..KNOT_COUNT).any(|k| {
+                            ridge.shared[layout.age(c)].max(0.0) * layout.ages[c][k]
+                                + ridge.shared[oi]
+                                < 0.0
+                        })
+                });
+                if drives_observed_neg {
+                    pin(oi);
+                }
             }
         }
         if !any {
@@ -3074,6 +3806,15 @@ fn fit_laps<'a>(
     let now = layout
         .session(&ctx.session)
         .expect("the current session is laid out");
+    let current_evo_x = if has_post_stop {
+        facts
+            .iter()
+            .filter(|f| f.source.is_none() && f.row.session == ctx.session)
+            .map(|f| f.evo_x)
+            .fold(0.0_f64, f64::max)
+    } else {
+        0.0
+    };
     let estimate = valid(ctx.estimated_lap_time_s)
         .unwrap_or(GUESSED_LAP_S)
         .ln();
@@ -3083,6 +3824,7 @@ fn fit_laps<'a>(
             - shared[layout.load()].max(0.0) * full / 2.0
             - shared[layout.temp()] * (track_c - TRACK_REF_C)
             - shared[now]
+            - shared[layout.evo()] * current_evo_x
     };
     let current = cars.current(&ctx.session);
     let (mut mean, mut draws) = level_draws(
@@ -3094,7 +3836,7 @@ fn fit_laps<'a>(
         rng,
     );
     for draw in std::iter::once(&mut mean).chain(&mut draws) {
-        let by = draw.shared[now];
+        let by = draw.shared[now] + draw.shared[layout.evo()] * current_evo_x;
         draw.shift(by);
     }
     let group_means: Vec<Vec<f64>> = ridge.groups.iter().map(|g| g.mean(&ridge.shared)).collect();
@@ -3103,7 +3845,13 @@ fn fit_laps<'a>(
         .map(|f| {
             let (g, j) = cars.find(f.source, f.row.vehicle_id, &f.row.session)?;
             let session = session_level(f).map_or(0.0, |s| ridge.shared[s]);
-            Some(group_means[g][0] + group_means[g][j] + session)
+            let evo = if has_post_stop && f.source.is_none() {
+                ridge.shared[layout.evo()] * f.evo_x
+            } else {
+                0.0
+            };
+            let warmup = ridge.shared[layout.warmup_g()].max(0.0) * f.cold_deficit_c;
+            Some(group_means[g][0] + group_means[g][j] + session + evo + warmup)
         })
         .collect();
     LapFit {
@@ -3118,26 +3866,28 @@ fn fit_laps<'a>(
 impl Layout {
     /// The prior: each compound's pace curve centred on the shipped one and its tyre-age scale on
     /// 1, load on the shipped coefficient, the rest on 0
-    fn prior(&self, class: &str, uses_energy: bool, priors: &ShippedPriors) -> Gaussian {
+    fn prior(&self, class: &str, load_prior: Estimate, priors: &ShippedPriors) -> Gaussian {
         let mut prior = Gaussian::new(self.len());
         for (c, compound) in self.compounds.iter().enumerate() {
             prior.curve(self.pace(c), priors.pace_curve(class, compound));
             let age = priors.age_slope_curve(class, compound);
             prior.single(self.age(c), 1.0, age_scale_sd(age));
-            prior.single(self.our_age(c), 0.0, OUR_AGE_SD);
         }
-        let load = if uses_energy {
-            priors.load.per_energy_pct
-        } else {
-            priors.load.per_litre
-        };
-        prior.single(self.load(), load, priors.load.sd);
+        prior.single(self.our_age(false), 0.0, OUR_AGE_SD);
+        prior.single(self.our_age(true), 0.0, OUR_AGE_SD);
+        prior.single(self.load(), load_prior.mean, load_prior.sd);
         prior.single(self.close(), 0.0, CLOSE_SD);
         prior.single(self.faster_passed_by(), LAPPED_MEAN, LAPPED_SD);
         prior.single(self.slower_passed(), SLOWER_PASS_MEAN, SLOWER_PASS_SD);
         prior.single(self.temp(), 0.0, TEMP_SD);
         prior.single(self.our_wet(), 0.0, OUR_WET_SD);
         prior.single(self.damage(), 0.0, DAMAGE_SD);
+        prior.single(self.evo(), 0.0, EVO_SD);
+        prior.single(
+            self.warmup_g(),
+            priors.warmup.g_log_per_c,
+            priors.warmup.g_log_per_c_sd,
+        );
         for session in &self.sessions {
             let s = self.session(session).expect("a laid-out session");
             prior.single(s, 0.0, SESSION_LEVEL_SD);
@@ -3864,9 +4614,23 @@ fn finite_or(x: Option<f64>, or: f64) -> f64 {
     x.filter(|x| x.is_finite()).unwrap_or(or)
 }
 
-/// A multiplier the rules gave, else 1
+/// A multiplier the rules gave, else 1 (strictly positive; `0` falls back to 1)
 fn multiplier(m: Option<f64>) -> f64 {
     valid(m).unwrap_or(1.0)
+}
+
+/// A non-negative multiplier the rules gave (`0.0` when `"off"`), else 1
+pub(crate) fn non_neg_multiplier(m: Option<f64>) -> f64 {
+    m.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(1.0)
+}
+
+/// Positive multiplier for dividing a per-lap rate back to 1×: `None` when the rule is `0` (`"off"`)
+fn positive_multiplier(m: Option<f64>) -> Option<f64> {
+    match m {
+        Some(x) if x.is_finite() && x > 0.0 => Some(x),
+        Some(_) => None,
+        None => Some(1.0),
+    }
 }
 
 /// A finite, positive reading
@@ -3886,6 +4650,19 @@ fn similarity(row: &LapRow, ctx: &FitContext) -> f64 {
         _ => 1.0,
     };
     track * build
+}
+
+/// Each session's earliest finite lap start time (s), for saturating within-session evolution
+fn session_start_times(batch: &Batch) -> BTreeMap<SessionId, f64> {
+    let mut mins: BTreeMap<SessionId, f64> = BTreeMap::new();
+    for row in batch.laps.values() {
+        if let Some(t) = row.start_s.filter(|t| t.is_finite()) {
+            mins.entry(row.session.clone())
+                .and_modify(|m| *m = m.min(t))
+                .or_insert(t);
+        }
+    }
+    mins
 }
 
 /// Each session's mean track temperature, for a lap without a reading
@@ -3953,9 +4730,13 @@ mod tests {
             lapped_by_faster_class: None,
             class_car_ahead: None,
             wear_pct: None,
+            start_s: None,
             wheel_life_start_pct: [None; 4],
             wheel_life_end_pct: [None; 4],
             wheel_force_n: [None; 4],
+            wheel_carcass_c: [None; 4],
+            wheel_surface_c: [None; 4],
+            wheel_optimal_c: [None; 4],
         }
     }
 
@@ -4650,6 +5431,8 @@ mod tests {
             compounds: vec![Compound::from_name("Medium"), Compound::from_name("Wet")],
             estimated_lap_time_s: None,
             track_temp_c: None,
+            air_temp_c: None,
+            tire_warmers: None,
             game_use_per_lap: None,
             fuel_use_multiplier: Some(1.0),
             tyre_wear_multiplier: Some(1.0),
@@ -5041,7 +5824,14 @@ mod tests {
         let priors = ShippedPriors::shipped();
         let medium = Compound::from_name("Medium");
         let layout = Layout::new(vec![medium.clone()], vec![race()], "LMP2", priors);
-        let prior = layout.prior("LMP2", false, priors);
+        let prior = layout.prior(
+            "LMP2",
+            Estimate {
+                mean: priors.load.per_litre,
+                sd: priors.load.per_litre_sd,
+            },
+            priors,
+        );
         let factor = factor_spd(&prior.precision, prior.n());
         let mut rng = KeyedRng::new(3, 0, 0, RngPurpose::ParamDraw);
         let draws = cholesky_sample_draws(&factor, &prior.mean, 4000, &mut rng);
@@ -5346,7 +6136,7 @@ mod tests {
         let pool = LapPool::new();
         let mut priors = fixture_priors().clone();
         priors.load.per_litre = 0.0002;
-        priors.load.sd = 0.0004;
+        priors.load.per_litre_sd = 0.0004;
         let mut rng = KeyedRng::new(7, 0, 0, RngPurpose::ParamDraw);
         let cal = pool.fit(&fit_ctx(), &priors, &mut rng);
         let medium = Compound::from_name("Medium");
@@ -6491,5 +7281,766 @@ mod tests {
             assert!((with_slow - base * (2.0 * slow).exp()).abs() < 1e-9);
             assert!((with_fast - base * (3.0 * fast).exp()).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn zero_wear_and_fuel_multipliers_stay_finite() {
+        let mut pool = LapPool::new();
+        for l in 2..=8 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(94.0),
+                fuel_start_l: Some(50.0),
+                fuel_used_l: Some(0.0),
+                wear_pct: Some(0.0),
+                fuel_use_multiplier: Some(0.0),
+                tyre_wear_multiplier: Some(0.0),
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            fuel_use_multiplier: Some(0.0),
+            tyre_wear_multiplier: Some(0.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert_eq!(cal.tyre_wear_multiplier(), 0.0);
+        let med = Compound::from_name("Medium");
+        for draw in 0..DRAWS {
+            let t = cal.lap_time_s(draw, 1, &cond(&med, 0.0, 10.0, 50.0));
+            let w = cal.our_wear_pct_per_lap(draw, &med, 0.0);
+            let u = cal.use_per_lap(draw, 1, &med, 0.0);
+            assert!(t.is_finite() && t > 0.0, "draw {draw}: t={t}");
+            assert_eq!(w, 0.0, "draw {draw}: wear should be 0 when multiplier is 0");
+            assert_eq!(u, 0.0, "draw {draw}: fuel use should be 0 when multiplier is 0");
+        }
+    }
+
+    #[test]
+    fn energy_class_scales_load_prior_from_player_litre_ratio() {
+        let mut pool = LapPool::new();
+        let hard = Compound::from_name("Hard");
+        let step = ENERGY_STEP_PCT;
+        let mut cars = Vec::new();
+        for v in 1..=16_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                class: "Hyper".into(),
+                car_model: Some("Ferrari 499P".into()),
+                laps_completed: 20,
+                tank_capacity_l: Some(90.0),
+                energy_left_pct: Some(12.0),
+                in_garage: false,
+                finish_status: Some("none".into()),
+            });
+            for l in 2..=20_i64 {
+                let e_start = ((100.0 - 4.40 * (l - 1) as f64) / step).round() * step;
+                let e_end = ((100.0 - 4.40 * l as f64) / step).round() * step;
+                let e_used = (e_start - e_end).max(step);
+                let f_start = 80.0 - 2.34 * (l - 1) as f64;
+                pool.push_lap(LapRow {
+                    is_player,
+                    class: "Hyper".into(),
+                    car_model: "Ferrari 499P".into(),
+                    time_s: Some(95.0),
+                    front_compound: Some(hard.clone()),
+                    rear_compound: Some(hard.clone()),
+                    fuel_start_l: is_player.then_some(f_start),
+                    fuel_used_l: is_player.then_some(2.34),
+                    energy_start_pct: Some(e_start),
+                    energy_used_pct: Some(e_used),
+                    start_s: Some((l - 1) as f64 * 95.0),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            class: "Hyper".into(),
+            cars,
+            compounds: vec![hard.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let terms = cal.fitted_lap_terms(&hard);
+        let expected_load = 0.000255 * (2.34 / 4.40);
+        assert!(
+            (terms.load.mean - expected_load).abs() < 0.00008,
+            "load mean {:.6} should reflect pure-litre ratio (~{expected_load:.6}), not 0.0003",
+            terms.load.mean
+        );
+        assert!(
+            terms.age[0].sd < 0.00030,
+            "Stint-1 dry age SD {:.6} should be tight under physical pure-litre prior",
+            terms.age[0].sd
+        );
+
+        // Lap 0 fallback: empty energy pool stays finite and falls back cleanly
+        let empty = LapPool::new();
+        let cal0 = fit(&empty, &ctx);
+        let t0 = cal0.lap_time_s(MEAN_DRAW, 1, &cond(&hard, 0.0, 0.0, 50.0));
+        assert!(t0.is_finite() && t0 > 0.0);
+    }
+
+    #[test]
+    fn unseen_dry_compound_shares_our_age_without_rectification_penalty() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        let hard = Compound::from_name("Hard");
+        let true_a = 0.0001;
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        for v in 1..=11_i64 {
+            let is_player = v == 1;
+            let comp = if is_player || v <= 6 { &med } else { &hard };
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 20,
+                ..car(v, 20)
+            });
+            for l in 2..=20_i64 {
+                let age = (l - 1) as f64;
+                let fuel = 75.0 - 2.5 * age;
+                let time = (95.0_f64.ln() + true_a * age + load_b * fuel).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(comp.clone()),
+                    rear_compound: Some(comp.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    start_s: Some(age * 95.0),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![med.clone(), hard.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        // Over a 25-lap stint on unseen Hard (Σ age = 300), an unnarrowed per-compound
+        // OUR_AGE_SD = 0.0005 adds > 2.5 s of rectified penalty; sharing our_age(dry) removes it.
+        let stint_delta = |f: &dyn Fn(usize, f64) -> f64| -> f64 {
+            (0..DRAWS)
+                .map(|d| (0..25).map(|k| f(d, k as f64) - f(d, 0.0)).sum::<f64>())
+                .sum::<f64>()
+                / DRAWS as f64
+        };
+        let ours_stint = stint_delta(&|d, a| cal.lap_time_s(d, 1, &cond(&hard, 0.0, a, 40.0)));
+        let class_stint = stint_delta(&|d, a| cal.class_lap_time_s(d, &cond(&hard, 0.0, a, 40.0)));
+        assert!(
+            (ours_stint - class_stint).abs() < 1.2,
+            "unseen Hard 25-lap stint deg (ours {ours_stint:.2} s vs class {class_stint:.2} s) has excessive unseen-compound bias"
+        );
+    }
+
+    #[test]
+    fn shared_our_age_pin_zero_ignores_unseen_zero_deg_compound() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        let hard = Compound::from_name("Hard");
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        // Player runs Medium with 0.0001/lap deg; 10 rivals run Medium with 0.0008/lap deg;
+        // 5 rivals run Hard with 0.0/lap deg (never driven by player).
+        for v in 1..=16_i64 {
+            let is_player = v == 1;
+            let (comp, a) = if is_player {
+                (&med, 0.0001)
+            } else if v <= 11 {
+                (&med, 0.0008)
+            } else {
+                (&hard, 0.0)
+            };
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 22,
+                ..car(v, 22)
+            });
+            for l in 2..=22_i64 {
+                let age = (l - 1) as f64;
+                let fuel = 75.0 - 2.5 * age;
+                let time = (95.0_f64.ln() + a * age + load_b * fuel).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(comp.clone()),
+                    rear_compound: Some(comp.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    start_s: Some(age * 95.0),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![med.clone(), hard.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        // Our Medium slope must stay well below rivals' 0.0008 (~1.52 s over 20 laps),
+        // not snapped back to rivals' slope because unseen Hard had 0 deg.
+        let our_med_20 = cal.lap_time_s(MEAN_DRAW, 1, &cond(&med, 0.0, 20.0, 40.0))
+            - cal.lap_time_s(MEAN_DRAW, 1, &cond(&med, 0.0, 0.0, 40.0));
+        let class_med_20 = cal.class_lap_time_s(MEAN_DRAW, &cond(&med, 0.0, 20.0, 40.0))
+            - cal.class_lap_time_s(MEAN_DRAW, &cond(&med, 0.0, 0.0, 40.0));
+        assert!(
+            our_med_20 < class_med_20 - 0.5,
+            "our Medium 20-lap deg ({our_med_20:.3} s) should stay well below rivals' ({class_med_20:.3} s)"
+        );
+        // Every draw on unseen Hard must still satisfy aged >= fresh
+        for d in 0..DRAWS {
+            assert!(
+                cal.lap_time_s(d, 1, &cond(&hard, 0.0, 20.0, 40.0))
+                    >= cal.lap_time_s(d, 1, &cond(&hard, 0.0, 0.0, 40.0)) - 1e-9
+            );
+        }
+    }
+
+    #[test]
+    fn staggered_stints_separate_track_evolution_from_tyre_age() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        let hard = Compound::from_name("Hard");
+        let true_a = 0.00045;
+        let load_l = 0.000255;
+        let true_evo = -0.018;
+        let mut cars = Vec::new();
+        // 12 energy cars (rival VE% visible online, as in LMU Hypercar/GT3) with staggered
+        // compound-switch stops at L10 and L18 so session time decouples from tyre age.
+        for v in 1..=12_i64 {
+            let is_player = v == 1;
+            let stop_lap = if v <= 6 { 10 } else { 18 };
+            let (c1, c2) = if v <= 6 { (&med, &hard) } else { (&hard, &med) };
+            let e_added = 4.0 * stop_lap as f64;
+            let f_added = 2.4 * stop_lap as f64;
+            let stat_s = e_added / 2.38 + 14.0;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                class: "Hyper".into(),
+                car_model: Some("Ferrari 499P".into()),
+                laps_completed: 26,
+                tank_capacity_l: Some(90.0),
+                energy_left_pct: Some(100.0 - 4.0 * (26 - stop_lap) as f64),
+                in_garage: false,
+                finish_status: Some("none".into()),
+            });
+            pool.push_stop(PitStopRecord {
+                is_player,
+                class: "Hyper".into(),
+                corners_changed: is_player.then_some([true; 4]),
+                fuel_added_l: is_player.then_some(f_added),
+                energy_added_pct: Some(e_added),
+                ..stop(v, stop_lap, stat_s, &c1.name, &c2.name)
+            });
+            for l in 1..=26_i64 {
+                if l == stop_lap || l == stop_lap + 1 {
+                    continue;
+                }
+                let (comp, age) = if l > stop_lap {
+                    (c2, (l - 1 - stop_lap) as f64)
+                } else {
+                    (c1, (l - 1) as f64)
+                };
+                let energy = 100.0 - 4.0 * age;
+                let fuel = 60.0 - 2.4 * age;
+                let start_s = (l - 1) as f64 * 95.0;
+                let evo_x = (start_s / 60.0 / 20.0).ln_1p();
+                let time = (95.0_f64.ln() + true_a * age + load_l * fuel + true_evo * evo_x).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    class: "Hyper".into(),
+                    car_model: "Ferrari 499P".into(),
+                    time_s: Some(time),
+                    front_compound: Some(comp.clone()),
+                    rear_compound: Some(comp.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.4),
+                    energy_start_pct: Some(energy),
+                    energy_used_pct: Some(4.0),
+                    start_s: Some(start_s),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            class: "Hyper".into(),
+            cars,
+            compounds: vec![med.clone(), hard.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let terms = cal.fitted_lap_terms(&med);
+        assert!(
+            cal.mean.lap.shared[cal.layout.evo()] < -0.010,
+            "evo should recover track rubbering-in, got {:.5}",
+            cal.mean.lap.shared[cal.layout.evo()]
+        );
+        assert!(
+            (terms.age[0].mean - true_a).abs() < 0.00018,
+            "staggered stints should recover true age_slope {true_a:.5}, got {:.5}",
+            terms.age[0].mean
+        );
+    }
+
+    #[test]
+    fn warmup_learns_rho_and_g_from_cold_carcass_laps_without_biasing_age_slope() {
+        let mut pool = LapPool::new();
+        let hard = Compound::from_name("Hard");
+        let true_rho = 0.70_f64;
+        let true_g = 0.0020_f64;
+        let load_b = 0.000255;
+        let t_ss = 92.0_f64;
+        let mut cars = Vec::new();
+        for v in 1..=12_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 18,
+                ..car(v, 18)
+            });
+            for l in 1..=18_i64 {
+                let k = (l - 1) as f64;
+                let fuel = 75.0 - 2.5 * k;
+                let deficit = 55.0 * true_rho.powf(k);
+                let carcass = t_ss - deficit;
+                let eff_deficit = (deficit - 0.25 * t_ss).max(0.0);
+                let time = (95.0_f64.ln() + load_b * fuel + true_g * eff_deficit).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(hard.clone()),
+                    rear_compound: Some(hard.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    start_s: Some(k * 95.0),
+                    wheel_carcass_c: if is_player { [Some(carcass); 4] } else { [None; 4] },
+                    wheel_optimal_c: if is_player { [Some(t_ss); 4] } else { [None; 4] },
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![hard.clone()],
+            tire_warmers: Some(false),
+            air_temp_c: Some(25.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert!(
+            (cal.warmup_rho() - true_rho).abs() < 0.08,
+            "expected rho near {true_rho}, got {:.3}",
+            cal.warmup_rho()
+        );
+        assert!(
+            (cal.fitted_deficit_c(&hard) - 67.0).abs() < 2.0,
+            "expected d0 near 67 C (92 - 25), got {:.2}",
+            cal.fitted_deficit_c(&hard)
+        );
+        let pen = cal.warmup_log_penalty(MEAN_DRAW, &[67.0; 4], &[false; 4], true);
+        let eff_d0 = cal.warmup().cold_grip_deficit_c(67.0, false);
+        let expected_pen = true_g * eff_d0;
+        assert!(
+            (pen - expected_pen).abs() / expected_pen < 0.35,
+            "expected warmup penalty near {expected_pen:.4}, got {pen:.4}"
+        );
+        let terms = cal.fitted_lap_terms(&hard);
+        assert!(
+            terms.age[0].mean < 0.00035,
+            "cold L2-L4 should not bias steady-state age_slope high: {:.5}",
+            terms.age[0].mean
+        );
+    }
+
+    #[test]
+    fn stint1_rivals_without_carcass_do_not_collapse_warmup_g() {
+        // Stint-1 rivals have already run a rolling formation lap and have no carcass telemetry;
+        // their flat L2-L6 pace must NOT be tagged with synthetic cold deficits that crush `g`.
+        let mut pool = LapPool::new();
+        let hard = Compound::from_name("Hard");
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        for v in 1..=16_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 16,
+                ..car(v, 16)
+            });
+            for l in 1..=16_i64 {
+                let k = (l - 1) as f64;
+                let fuel = 75.0 - 2.5 * k;
+                // Flat pace on warm tyres (formation lap warmed them into the operating window)
+                let time = (95.0_f64.ln() + load_b * fuel).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(hard.clone()),
+                    rear_compound: Some(hard.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    start_s: Some(k * 95.0),
+                    wheel_carcass_c: if is_player {
+                        [Some((72.0 + 2.5 * k).min(88.0)); 4]
+                    } else {
+                        [None; 4]
+                    },
+                    wheel_optimal_c: if is_player { [Some(99.0); 4] } else { [None; 4] },
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![hard.clone()],
+            tire_warmers: Some(false),
+            air_temp_c: Some(28.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        // Steady-state carcass (88 C) must be preferred over optimal_c (99 C)
+        assert!(
+            (cal.warmup().t_ss_dry_c - 88.0).abs() < 1.0,
+            "expected measured steady-state t_ss ~88 C, got {:.1}",
+            cal.warmup().t_ss_dry_c
+        );
+        // Warm L2 tyres (72 C, inside 25% of 88 C = 66 C window) must incur zero cold penalty
+        assert_eq!(
+            cal.warmup_log_penalty(MEAN_DRAW, &[16.0; 4], &[false; 4], true),
+            0.0
+        );
+        // Cold rack tyres (d0 ~60 C) must keep substantial warmup cost (not collapsed to 0)
+        let d0 = cal.fitted_deficit_c(&hard);
+        let warmup4_s = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], &[false; 4], 8, &[0.25; 4], 95.0);
+        assert!(
+            warmup4_s > 8.0,
+            "Stint-1 rivals must not crush cold 4-tyre warmup, got {warmup4_s:.2} s"
+        );
+    }
+
+    #[test]
+    fn single_pitted_car_in_no_stop_race_does_not_activate_evo() {
+        // One early-pitting rival in a no-stop sprint must not enable `evo` and trigger a
+        // collinear `evo < 0` vs `age > 0` tug-of-war across the remaining Stint-1 field.
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        for v in 1..=20_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 18,
+                ..car(v, 18)
+            });
+            if v == 2 {
+                pool.push_stop(PitStopRecord {
+                    is_player: false,
+                    corners_changed: Some([true; 4]),
+                    ..stop(v, 5, 25.0, "Medium", "Medium")
+                });
+            }
+            for l in 1..=18_i64 {
+                if v == 2 && (l == 5 || l == 6) {
+                    continue;
+                }
+                let age = if v == 2 && l > 6 { l - 6 } else { l - 1 } as f64;
+                let fuel = 60.0 - 2.4 * age;
+                let start_s = (l - 1) as f64 * 70.0;
+                // Flat pace (zero real tyre deg) with slight noise-free physical fuel burn
+                let time = (70.0_f64.ln() + load_b * fuel).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(med.clone()),
+                    rear_compound: Some(med.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.4),
+                    start_s: Some(start_s),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![med.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert_eq!(
+            cal.mean.lap.shared[cal.layout.evo()],
+            0.0,
+            "single pitted car must not activate track evolution"
+        );
+        let terms = cal.fitted_lap_terms(&med);
+        assert!(
+            terms.age[0].mean < 0.0002,
+            "age slope must stay near zero, got {:.5}",
+            terms.age[0].mean
+        );
+    }
+
+    #[test]
+    fn warmup_falls_back_to_residual_decay_without_carcass_temps() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        for v in 1..=8_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 22,
+                ..car(v, 22)
+            });
+            pool.push_stop(PitStopRecord {
+                is_player,
+                corners_changed: is_player.then_some([true; 4]),
+                fuel_added_l: is_player.then_some(30.0),
+                ..stop(v, 10, 34.0, "Medium", "Medium")
+            });
+            for l in 1..=22_i64 {
+                if l == 10 || l == 11 {
+                    continue;
+                }
+                let since = if l > 10 { (l - 1 - 10) as f64 } else { (l - 1) as f64 };
+                let fuel = 75.0 - 2.5 * since;
+                let cold_s = match since as i64 {
+                    1 => 4.0,
+                    2 => 2.8,
+                    3 => 2.0,
+                    _ => 0.0,
+                };
+                let time = (95.0_f64.ln() + load_b * fuel).exp() + cold_s;
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(med.clone()),
+                    rear_compound: Some(med.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    start_s: Some((l - 1) as f64 * 95.0),
+                    ..lap(v, l)
+                });
+            }
+        }
+        // iRacing-style: tire_warmers = None, carcass temps = None
+        let ctx = FitContext {
+            cars,
+            compounds: vec![med.clone()],
+            tire_warmers: None,
+            air_temp_c: Some(25.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let d0 = cal.fitted_deficit_c(&med);
+        let stint_s = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], &[false; 4], 4, &[0.25; 4], 95.0);
+        assert!(
+            stint_s.is_finite() && stint_s > 3.0,
+            "residual fallback should infer meaningful warmup loss (> 3 s), got {stint_s:.2} s (d0={d0:.1})"
+        );
+    }
+
+    #[test]
+    fn wet_tyre_warmup_uses_wet_operating_window_not_dry() {
+        let hard = Compound::from_name("Hard");
+        let wet = Compound::from_name("Wet");
+        let ctx = FitContext {
+            compounds: vec![hard, wet.clone()],
+            tire_warmers: Some(false),
+            air_temp_c: Some(25.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&LapPool::new(), &ctx);
+        // Wet t_ss=52 C, rack=25 C -> d0=27 C; wet window = 0.25*52 = 13 C -> eff = 14 C
+        // (dry window would be 22.5 C -> only 4.5 C, undercounting by > 60%).
+        let d0_wet = cal.fitted_deficit_c(&wet);
+        assert!((d0_wet - 27.0).abs() < 1e-6, "got {d0_wet}");
+        let pen_wet = cal.warmup_log_penalty(MEAN_DRAW, &[d0_wet; 4], &[true; 4], true);
+        let pen_as_dry = cal.warmup_log_penalty(MEAN_DRAW, &[d0_wet; 4], &[false; 4], true);
+        assert!(
+            pen_wet > pen_as_dry * 2.5,
+            "wet warmup penalty ({pen_wet:.5}) must use wet window, not dry ({pen_as_dry:.5})"
+        );
+        let stint_wet = cal.warmup_stint_s(MEAN_DRAW, &[d0_wet; 4], &[true; 4], 6, &[0.25; 4], 100.0);
+        let stint_as_dry =
+            cal.warmup_stint_s(MEAN_DRAW, &[d0_wet; 4], &[false; 4], 6, &[0.25; 4], 100.0);
+        assert!(
+            stint_wet > stint_as_dry * 2.5,
+            "wet stint warmup ({stint_wet:.2} s) must use wet window, not dry ({stint_as_dry:.2} s)"
+        );
+    }
+
+    #[test]
+    fn zero_wear_multiplier_no_stop_race_does_not_activate_evo() {
+        // RaceRoom "off" (0x tyre wear) yields effective tyre_age == 0 on every lap;
+        // without actual pit-stop records, track evolution must remain inactive.
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        for v in 1..=12_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 16,
+                ..car(v, 16)
+            });
+            for l in 1..=16_i64 {
+                let k = (l - 1) as f64;
+                let fuel = 60.0 - 2.4 * k;
+                let time = (90.0_f64.ln() + load_b * fuel).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(med.clone()),
+                    rear_compound: Some(med.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.4),
+                    tyre_wear_multiplier: Some(0.0),
+                    start_s: Some(k * 90.0),
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![med],
+            tyre_wear_multiplier: Some(0.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert_eq!(
+            cal.mean.lap.shared[cal.layout.evo()],
+            0.0,
+            "0x tyre-wear no-stop race must not activate track evolution"
+        );
+    }
+
+    #[test]
+    fn warmup_is_near_zero_when_warmers_on_and_small_for_wets() {
+        let mut pool = LapPool::new();
+        let hard = Compound::from_name("Hard");
+        let wet = Compound::from_name("Wet");
+        pool.push_lap(LapRow {
+            is_player: true,
+            front_compound: Some(hard.clone()),
+            rear_compound: Some(hard.clone()),
+            wheel_optimal_c: [Some(90.0); 4],
+            wheel_carcass_c: [Some(89.0); 4],
+            ..lap(1, 5)
+        });
+        let ctx = FitContext {
+            cars: vec![CarNow { laps_completed: 5, ..us() }],
+            compounds: vec![hard.clone(), wet.clone()],
+            tire_warmers: Some(true),
+            air_temp_c: Some(20.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        assert_eq!(cal.warmup().rack_c, 80.0);
+        assert!(cal.fitted_deficit_c(&hard) > 5.0 && cal.fitted_deficit_c(&hard) <= 15.0);
+        assert_eq!(cal.fitted_deficit_c(&wet), 0.0);
+    }
+
+    #[test]
+    fn lane_loss_subtracts_outlap_warmup_and_excludes_cold_reference_laps() {
+        let mut pool = LapPool::new();
+        let hard = Compound::from_name("Hard");
+        // True pit-lane transit loss = 25.0 s; clean steady-state lap = 95.0 s;
+        // Stop 1 (fuel-only, lap 10): stationary 15 s, in+out = 230 s -> 230 - 190 - 15 = 25.0 s.
+        // Stop 2 (4 cold tyres, lap 20): stationary 30 s, out-lap warmup = +5.0 s, L22 = +3.5 s, L23 = +2.0 s.
+        // Without subtracting warmup & excluding cold refs, Stop 2 reads ~30 s and biases lane_loss up.
+        for l in 5..=26_i64 {
+            let (pit, time_s) = match l {
+                10 => (true, 115.0),       // in-lap
+                11 => (true, 115.0),       // out-lap (fuel-only: 115+115 - 190 - 15 = 25)
+                20 => (true, 122.0),       // in-lap
+                21 => (true, 128.0),       // out-lap (4 cold tyres: 122+128 - 190 - 30 = 30 -> 25 + 5 warmup)
+                22 => (false, 98.5),       // cold flying lap (+3.5 s)
+                23 => (false, 97.0),       // warming lap (+2.0 s)
+                _ => (false, 95.0),
+            };
+            let carcass = match l {
+                21 => 27.0,
+                22 => 46.0,
+                23 => 60.0,
+                _ => 92.0,
+            };
+            pool.push_lap(LapRow {
+                is_player: true,
+                pit,
+                time_s: Some(time_s),
+                front_compound: Some(hard.clone()),
+                rear_compound: Some(hard.clone()),
+                fuel_start_l: Some(50.0),
+                fuel_used_l: Some(2.5),
+                wheel_carcass_c: [Some(carcass); 4],
+                wheel_optimal_c: [Some(92.0); 4],
+                ..lap(1, l)
+            });
+        }
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            corners_changed: Some([false; 4]),
+            fuel_added_l: Some(30.0),
+            ..stop(1, 10, 15.0, "Hard", "Hard")
+        });
+        pool.push_stop(PitStopRecord {
+            is_player: true,
+            corners_changed: Some([true; 4]),
+            fuel_added_l: Some(30.0),
+            ..stop(1, 20, 30.0, "Hard", "Hard")
+        });
+        let ctx = FitContext {
+            cars: vec![CarNow { laps_completed: 26, ..us() }],
+            compounds: vec![hard.clone()],
+            tire_warmers: Some(false),
+            air_temp_c: Some(27.0),
+            ..fit_ctx()
+        };
+        let corners = pool.fit_corners(&ctx);
+        let warmup = pool.fit_warmup(&ctx, fixture_priors());
+        let d0_eff = warmup.cold_grip_deficit_c(warmup.d0_dry_c, false).max(1.0);
+        let g = 5.0 / (95.0 * d0_eff);
+        let loss_fuel = pool
+            .weekend
+            .lane_loss_net(
+                &pool.weekend.stops[&(race(), 1, 10)],
+                &corners,
+                &warmup,
+                g,
+            )
+            .expect("fuel-only lane loss");
+        let loss_tyres = pool
+            .weekend
+            .lane_loss_net(
+                &pool.weekend.stops[&(race(), 1, 20)],
+                &corners,
+                &warmup,
+                g,
+            )
+            .expect("4-tyre lane loss");
+        assert!(
+            (loss_fuel - 25.0).abs() < 0.2,
+            "fuel-only lane loss {loss_fuel:.2} should be ~25.0 s"
+        );
+        assert!(
+            (loss_tyres - 25.0).abs() < 0.5,
+            "4-tyre net lane loss {loss_tyres:.2} should subtract out-lap warmup and match ~25.0 s"
+        );
     }
 }

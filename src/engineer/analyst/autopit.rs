@@ -16,11 +16,11 @@ use super::{
 use crate::{
     engineer::{pit::PitTool, strategy::Compound, tool::ToFinish},
     sim::pit::{
-        CornerMap, Fit, NoChangeTag, Number, PitChange, PitMenu, Position, StopOutcome, Tyre,
-        TyreRequest,
+        Corner, CornerMap, Fit, NoChangeTag, Number, PitChange, PitMenu, Position, Resolved,
+        StopOutcome, Tyre, TyreRequest, check,
     },
 };
-use std::{sync::Arc, time::Duration};
+use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Our car's damage, as the latest tick has it
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -153,22 +153,23 @@ pub fn may_change(menu: &PitMenu) -> bool {
     matches!(menu.position, Position::OnTrack | Position::StopRequested)
 }
 
-/// The level `setup` asks for in the menu's field, and how far the menu may be from it and still
-/// count as set: `None` to leave it as set, `Err` if it can't be worked out here
+/// The level `setup` asks for in the menu's field, and the levels the menu may show and still count
+/// as set: `None` to leave it as set, `Err` if it can't be worked out here
 pub fn fuel_target(
     setup: &PitSetup,
     menu: &PitMenu,
     to_finish: &ToFinish,
-) -> Result<Option<(Level, f64, f64)>, ()> {
+) -> Result<Option<(Level, f64, RangeInclusive<f64>)>, ()> {
     if setup.fuel_mode == PitFuelMode::Keep {
         return Ok(None);
     }
     let (field, number) = level(menu).ok_or(())?;
     // Within half a step it's as close as the menu goes
     let step = number.step.unwrap_or(0.0) / 2.0 + 1e-6;
-    let (target, band) = match setup.fuel_mode {
+    let (target, above) = match setup.fuel_mode {
         PitFuelMode::Keep => return Ok(None),
-        // Within half a lap's use is close enough: a lap's use drifts more than that
+        // Up to half a lap's use over is close enough: a lap's use drifts more than that. Never
+        // under, which comes up short of the flag
         PitFuelMode::ToFinish => {
             let need = match field {
                 Level::Energy => to_finish.energy_pct,
@@ -188,7 +189,7 @@ pub fn fuel_target(
     };
     let low = number.min.unwrap_or(0.0);
     let target = target.min(number.max.unwrap_or(f64::INFINITY)).max(low);
-    Ok(Some((field, target, band)))
+    Ok(Some((field, target, target - step..=target + above)))
 }
 
 /// The tyres to fit for `compound`: new ones of it on all four corners, or none for `no_change`.
@@ -265,7 +266,7 @@ fn corner_change(
         tyres,
         ..PitChange::default()
     };
-    let resolved = crate::sim::pit::check(menu, &change).map_err(|_| ())?;
+    let resolved = check(menu, &change).map_err(|_| ())?;
     let set = (0..4).all(|c| resolved.tyres[c] == Some(on[c].fitted));
     Ok((!set).then_some(change.tyres))
 }
@@ -308,7 +309,7 @@ pub fn plan(
     let mut kept = false;
     let now = fuel_now(menu).unwrap_or(f64::NAN);
     let fuel = fuel_target(setup, menu, to_finish)
-        .map(|target| target.filter(|(_, target, band)| !((target - now).abs() <= *band)));
+        .map(|target| target.filter(|(_, _, set)| !set.contains(&now)));
     match fuel {
         Ok(None) => {}
         _ if edited.fuel => kept = true,
@@ -342,6 +343,35 @@ pub fn plan(
         unavailable,
         kept,
     }
+}
+
+/// What `change` sets otherwise than `menu` has it, for the log: e.g. `energy 70.0% -> 66.0%`
+fn change_text(menu: &PitMenu, change: &Resolved) -> String {
+    let mut parts = Vec::new();
+    if let (Some(now), Some(to)) = (&menu.energy_leave_pct, change.energy_leave_pct) {
+        parts.push(format!("energy {:.1}% -> {to:.1}%", now.value));
+    }
+    if let (Some(now), Some(to)) = (&menu.fuel_leave_l, change.fuel_leave_l) {
+        parts.push(format!("fuel {:.1} L -> {to:.1} L", now.value));
+    }
+    for corner in Corner::ALL {
+        if let (Some(corners), Some(to)) = (&menu.corners, change.tyres[corner as usize]) {
+            let on = &corners[corner as usize];
+            let tyre = |at: Option<usize>| {
+                (at.and_then(|at| on.tyres.get(at))).map_or("no change".into(), Tyre::describe)
+            };
+            if to != on.fitted {
+                let (now, to) = (tyre(on.fitted), tyre(to));
+                parts.push(format!("{} tyre {now} -> {to}", corner.name()));
+            }
+        }
+    }
+    if let (Some(repair), Some(to)) = (&menu.repair, change.repair) {
+        let option = |at: usize| repair.options.get(at).map_or("", String::as_str);
+        let (now, to) = (option(repair.current), option(to));
+        parts.push(format!("repair {now:?} -> {to:?}"));
+    }
+    parts.join("; ")
 }
 
 /// What a prepare did, for the call it goes with
@@ -533,6 +563,11 @@ async fn write_once(
                 ),
                 None => Plan::default(),
             };
+            // Before the write, so one that can't be confirmed is logged too
+            if let Some(Ok(change)) = plan.change.as_ref().map(|change| check(menu, change)) {
+                let what = if fuel_only { "fuel only" } else { "prepared stop" };
+                log::info!("Setting the pit menu ({what}): {}", change_text(menu, &change));
+            }
             ((now, plan.unavailable, plan.kept, menu.position), plan.change)
         })
         .await;
@@ -624,10 +659,10 @@ pub(crate) mod tests {
     fn fuel_resolves_each_mode() {
         let finish = to_finish(62.4, 8.0);
         let target = |setup: &PitSetup| fuel_target(setup, &menu_at(40.0), &finish);
-        assert_eq!(
-            target(&setup(PitFuelMode::ToFinish)),
-            Ok(Some((Level::Energy, 62.4, 4.0)))
-        );
+        // Set from half a menu step under to half a lap's use over
+        let to = target(&setup(PitFuelMode::ToFinish)).unwrap().unwrap();
+        assert_eq!((to.0, to.1), (Level::Energy, 62.4));
+        assert_eq!(to.2, 62.4 - (0.5 + 1e-6)..=66.4);
         let full = target(&setup(PitFuelMode::Full)).unwrap().unwrap();
         assert_eq!((full.0, full.1), (Level::Energy, 100.0));
         let exact = PitSetup {
@@ -674,13 +709,15 @@ pub(crate) mod tests {
             energy_pct: None,
         };
         let to = fuel_target(&setup(PitFuelMode::ToFinish), &fuel, &litres_to_finish);
-        assert_eq!(to, Ok(Some((Level::Fuel, 48.0, 1.5))));
+        let to = to.unwrap().unwrap();
+        assert_eq!((to.0, to.1), (Level::Fuel, 48.0));
+        assert_eq!(to.2, 48.0 - (0.5 + 1e-6)..=49.5);
         let full = fuel_target(&setup(PitFuelMode::Full), &fuel, &litres_to_finish);
         assert_eq!(full.unwrap().unwrap().1, 90.0);
     }
 
     #[test]
-    fn to_finish_changes_only_past_half_a_lap() {
+    fn to_finish_never_stays_under_and_comes_down_only_past_half_a_lap() {
         let to_finish_setup = setup(PitFuelMode::ToFinish);
         let plan_at = |menu_pct: f64| {
             plan(
@@ -692,14 +729,35 @@ pub(crate) mod tests {
                 None,
             )
         };
-        // Within half a lap's use (4%): left as set
-        for within in [60.0, 56.0, 64.0] {
+        // Within half a menu step (0.5%) under, or half a lap's use (4%) over: left as set
+        for within in [59.5, 60.0, 64.0] {
             assert_eq!(plan_at(within), Plan::default(), "{within}");
         }
-        // Past it: set to what's needed
-        for past in [55.0, 65.0, 100.0] {
+        // Past either, or not a number: set to what's needed
+        for past in [0.0, 56.0, 59.0, 64.1, 100.0, f64::NAN] {
             let change = plan_at(past).change.unwrap();
             assert_eq!(change.energy_leave_pct, Some(60.0), "{past}");
+        }
+    }
+
+    #[test]
+    fn full_and_exact_are_kept_within_half_a_step_either_way() {
+        let exact = PitSetup {
+            energy_leave_pct: Some(60.0),
+            ..setup(PitFuelMode::Exact)
+        };
+        let changes = |setup: &PitSetup, menu_pct: f64| {
+            let finish = to_finish(60.0, 8.0);
+            plan(setup, &menu_at(menu_pct), &finish, Edited::default(), true, None)
+                .change
+                .is_some()
+        };
+        for (menu_pct, expected) in [(59.0, true), (59.5, false), (60.5, false), (61.0, true)] {
+            assert_eq!(changes(&exact, menu_pct), expected, "{menu_pct}");
+        }
+        let full = setup(PitFuelMode::Full);
+        for (menu_pct, expected) in [(99.0, true), (99.5, false), (100.0, false)] {
+            assert_eq!(changes(&full, menu_pct), expected, "{menu_pct}");
         }
     }
 
@@ -780,6 +838,44 @@ pub(crate) mod tests {
                 kept: false,
             }
         );
+    }
+
+    #[test]
+    fn the_log_says_what_changes_in_the_menu() {
+        let mut menu = menu_at(70.0);
+        menu.corners.as_mut().unwrap()[0].fitted = Some(1);
+        let stop = PitSetup {
+            repair: Some("Reparar carrocería".into()),
+            ..by_corner([None, None, Some(medium(false, None)), None])
+        };
+        let stop = PitSetup {
+            fuel_mode: PitFuelMode::ToFinish,
+            ..stop
+        };
+        let text = |fuel_only: bool| {
+            let finish = to_finish(62.4, 8.0);
+            let planned = plan(&stop, &menu, &finish, Edited::default(), fuel_only, None);
+            change_text(&menu, &check(&menu, &planned.change.unwrap()).unwrap())
+        };
+        // As the menu takes it, in whole steps
+        assert_eq!(text(true), "energy 70.0% -> 62.0%");
+        // Only what differs: the right side already keeps its tyres
+        assert_eq!(
+            text(false),
+            "energy 70.0% -> 62.0%; FL tyre \"Wet\", new -> no change; \
+             RL tyre no change -> \"Medium\", new; \
+             repair \"No reparar\" -> \"Reparar carrocería\""
+        );
+
+        let mut litres = menu_at(70.0);
+        litres.energy_leave_pct = None;
+        litres.fuel_leave_l = menu_at(20.0).energy_leave_pct;
+        let change = PitChange {
+            fuel_leave_l: Some(48.0),
+            ..PitChange::default()
+        };
+        let resolved = check(&litres, &change).unwrap();
+        assert_eq!(change_text(&litres, &resolved), "fuel 20.0 L -> 48.0 L");
     }
 
     fn medium(used: bool, tread_pct: Option<f64>) -> Fit {
@@ -1170,12 +1266,12 @@ pub(crate) mod tests {
         // Prepared: set to what reaching the flag takes
         assert_eq!(sync(60.0, 0).await, Outcome::Set);
         assert_eq!(game.energy(), 60.0);
-        // The use drifts within half a lap: left alone, silently
-        assert_eq!(sync(63.0, 0).await, Outcome::Unchanged);
+        // The use drifts down within half a lap: left alone, silently
+        assert_eq!(sync(57.0, 0).await, Outcome::Unchanged);
         assert_eq!(game.writes(), 1);
-        // Past it: set again
-        assert_eq!(sync(66.0, 0).await, Outcome::Set);
-        assert_eq!(game.energy(), 66.0);
+        // Up by any more than the menu's step: set again
+        assert_eq!(sync(62.0, 0).await, Outcome::Set);
+        assert_eq!(game.energy(), 62.0);
         // The pilot sets it on the MFD: theirs until the stop
         game.pilot_sets(90.0);
         assert_eq!(sync(50.0, 0).await, Outcome::Kept);

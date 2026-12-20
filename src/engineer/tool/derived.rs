@@ -606,11 +606,23 @@ pub struct LeaveLevel {
     pub per_lap: f64,
 }
 
+/// Laps of use a stop to the flag leaves the box with beyond what reaching it takes: the use a lap
+/// drifts over a stint, and a fill that only just reaches the flag leaves nothing for it
+const TO_FINISH_MARGIN_LAPS: f64 = 1.0;
+
 /// The level to leave the box with when boxing at the end of this lap, `done` (0-1) of it run:
-/// what reaching the flag takes from now (`need`), less the rest of this lap, at most `cap`
+/// what reaching the flag takes from now (`need`), less the rest of this lap, and
+/// [`TO_FINISH_MARGIN_LAPS`] more when there's any left to run, at most `cap`
 fn leave_to_finish(need: f64, per_lap: f64, done: f64, cap: f64) -> f64 {
     let rest = 1.0 - done.clamp(0.0, 1.0);
-    (need - rest * per_lap).clamp(0.0, cap)
+    let remaining = need - rest * per_lap;
+    // On the last lap the two cancel out but for rounding
+    let margin = if remaining > 1e-6 * per_lap {
+        TO_FINISH_MARGIN_LAPS * per_lap
+    } else {
+        0.0
+    };
+    (remaining + margin).clamp(0.0, cap)
 }
 
 /// [`ToFinish`] from the player's current stint
@@ -9045,7 +9057,7 @@ fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64,
                 ));
             }
             // With one stop left, the level to leave the box with when stopping at the end of
-            // this lap: what reaching the flag takes, less the rest of this lap
+            // this lap (`leave_to_finish`)
             if let (Some(1), Some(done)) = (s.i("stops_needed"), s.f("lap_fraction")) {
                 let mut exit = Vec::new();
                 if let (Some(need), Some(per_lap)) = (s.f("fuel_to_finish_l"), s.f("fuel_per_lap_l"))
@@ -19858,7 +19870,8 @@ mod tests {
     fn strategy_line_gives_the_exit_level_for_boxing_this_lap() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(TABLES).unwrap();
-        // 55.3% to the flag at 4% a lap, 16% into lap 11: 55.3 - 0.84 * 4 = 51.94% on leaving
+        // 55.3% to the flag at 4% a lap, 16% into lap 11: 55.3 - 0.84 * 4 = 51.94%, and a lap's
+        // margin: 55.94% on leaving
         conn.execute_batch(
             "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, lap) \
              VALUES (1, 1, 1, 11);
@@ -19871,9 +19884,9 @@ mod tests {
         )
         .unwrap();
         let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
-        // 34.5 - 0.84 * 2.5 = 32.4 L, more than the tank holds
+        // 34.5 - 0.84 * 2.5 + 2.5 = 34.9 L, more than the tank holds
         assert!(
-            line.ends_with(", boxing at the end of this lap leave with 30.0 L, 51.9% VE"),
+            line.ends_with(", boxing at the end of this lap leave with 30.0 L, 55.9% VE"),
             "{line}"
         );
         // Fuel only
@@ -19884,12 +19897,12 @@ mod tests {
         )
         .unwrap();
         let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
-        assert!(line.ends_with("leave with 32.4 L"), "{line}");
+        assert!(line.ends_with("leave with 34.9 L"), "{line}");
         // At the line: the whole lap is still to come
         conn.execute("UPDATE stints SET lap_fraction = 0.0", [])
             .unwrap();
         let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
-        assert!(line.ends_with("leave with 32.0 L"), "{line}");
+        assert!(line.ends_with("leave with 34.5 L"), "{line}");
         // Not with more than one stop left, nor without the lap's progress
         conn.execute("UPDATE stints SET stops_needed = 2", []).unwrap();
         let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
@@ -19898,6 +19911,47 @@ mod tests {
             .unwrap();
         let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
         assert!(!line.contains("leave with"), "{line}");
+    }
+
+    #[test]
+    fn leave_to_finish_keeps_a_lap_in_hand() {
+        let leave = |need, done, cap| leave_to_finish(need, 4.0, done, cap);
+        // 10 laps to go from the line, 9 after this one: 36%, and a lap
+        assert_eq!(leave(40.0, 0.0, 100.0), 40.0);
+        // At the lap's end, all 10 are still to run
+        assert_eq!(leave(40.0, 1.0, 100.0), 44.0);
+        // As much of the lap as the tank holds, and no more than it
+        assert_eq!(leave(98.0, 1.0, 100.0), 100.0);
+        assert_eq!(leave(180.0, 1.0, 100.0), 100.0);
+        // The race ends on this lap: nothing to fill for
+        assert_eq!(leave(4.0, 0.0, 100.0), 0.0);
+        assert_eq!(leave(1.0, 0.5, 100.0), 0.0);
+        // Nor for what rounding leaves: 50 laps less 49.3 is a hair over 0.7
+        let rounded = (50.0 - 49.3) * 4.0;
+        assert!(rounded > 0.7 * 4.0);
+        assert!(leave(rounded, 0.3, 100.0) < 1e-9);
+        // No tank size known
+        assert_eq!(leave(40.0, 1.0, f64::INFINITY), 44.0);
+    }
+
+    #[test]
+    fn the_fill_margin_leaves_the_range_as_it_is() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, lap) \
+             VALUES (1, 1, 1, 11);
+             INSERT INTO stints (stint_id, vehicle_id, stint_number, fuel_per_lap_l, \
+                 fuel_laps_left, fuel_runs_out_lap, tank_capacity_l, lap_fraction, laps_needed, \
+                 margin_laps, stops_needed, fuel_to_finish_l) \
+             VALUES (1, 1, 1, 2.5, 10.3, 21.3, 75.0, 0.0, 10.0, 0.3, 0, 25.0);",
+        )
+        .unwrap();
+        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        assert!(
+            line.ends_with("to the flag 10.0 laps, 25.0 L: enough, 0.3 laps spare"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -19919,7 +19973,7 @@ mod tests {
         // Capped at the tank
         assert_eq!(to.fuel_l.map(|f| (f.leave, f.per_lap)), Some((30.0, 2.5)));
         let energy = to.energy_pct.unwrap();
-        assert!((energy.leave - 51.94).abs() < 1e-9 && energy.per_lap == 4.0, "{energy:?}");
+        assert!((energy.leave - 55.94).abs() < 1e-9 && energy.per_lap == 4.0, "{energy:?}");
         // More than one stop left: a full refill, the most that can be taken
         conn.execute("UPDATE stints SET energy_to_finish_pct = 180.0", []).unwrap();
         assert_eq!(to_finish(&conn).unwrap().energy_pct.unwrap().leave, 100.0);

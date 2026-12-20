@@ -230,6 +230,28 @@ impl RequestHold {
     }
 }
 
+/// Parses a fuel or tyre-wear rule multiplier (`"off"` -> `0.0`, `"×2"` -> `2.0`).
+fn parse_rule_multiplier(value: &str) -> Option<f64> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    trimmed
+        .trim_start_matches(['×', 'x', 'X'])
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Parses a `tire_warmers` rule value (`"On"` / `"Off"` / `"1"` / `"0"`).
+fn parse_tire_warmers(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" => Some(true),
+        "off" | "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether a car with this `pit_state` is committed to a stop at the end of its lap: requested,
 /// or in the pit lane on the way to its box or in it
 fn pit_committed(state: Option<&str>) -> bool {
@@ -285,6 +307,8 @@ pub(super) struct Feed {
     followed: Followed,
     /// The last tick failed: told once, not on every tick
     failing: bool,
+    /// `(epoch, class, track)` for which weekend `earlier_laps` and local cached digests were sent
+    digests_loaded_for: Option<(Option<i64>, String, String)>,
 }
 
 impl Feed {
@@ -293,6 +317,7 @@ impl Feed {
         Ok(Self {
             followed: Followed::default(),
             failing: false,
+            digests_loaded_for: None,
         })
     }
 
@@ -360,6 +385,51 @@ impl Feed {
                 cal.pit_costs.repair_s_per_severity
             });
         let state = f.live_state(conn, &now, shared, repair_s_per_severity)?;
+        let digest_key = (f.epoch, state.fit.class.clone(), state.fit.track.clone());
+        if self.digests_loaded_for.as_ref() != Some(&digest_key)
+            && !state.fit.class.is_empty()
+            && !state.fit.track.is_empty()
+        {
+            self.digests_loaded_for = Some(digest_key);
+            let car_model = state
+                .fit
+                .cars
+                .iter()
+                .find(|c| c.is_player)
+                .and_then(|c| c.car_model.as_deref())
+                .unwrap_or("");
+            if let Ok(Some(weekend_earlier)) = crate::engineer::strategy::digest::from_earlier_laps(
+                conn,
+                &now.track,
+                &state.fit.class,
+                car_model,
+                now.us,
+                now.game_build,
+                now.fuel_multiplier,
+                now.tyre_multiplier,
+            ) {
+                handle.send(WorkerMsg::Digest(weekend_earlier));
+            }
+            if let (Some(sim_dir), Some(raw_stem)) = (
+                shared.path.parent(),
+                shared.path.file_stem().and_then(|s| s.to_str()),
+            ) {
+                let stem = raw_stem.strip_suffix(".live").unwrap_or(raw_stem);
+                handle.send(WorkerMsg::SetDigestTarget {
+                    dir: sim_dir.to_path_buf(),
+                    stem: stem.to_owned(),
+                });
+                for d in crate::engineer::strategy::digest::load_matching(
+                    sim_dir,
+                    stem,
+                    &state.fit.class,
+                    &now.track,
+                    5,
+                ) {
+                    handle.send(WorkerMsg::Digest(d));
+                }
+            }
+        }
         let laps = noted_laps(conn, &now)?;
         let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
@@ -616,6 +686,7 @@ struct Now {
     at_s: f64,
     time_left_s: Option<f64>,
     track_c: Option<f64>,
+    air_c: Option<f64>,
     pit_window: Option<(u32, u32)>,
     us: i64,
     /// Every car in `cars_now`, with its current stint's columns
@@ -625,6 +696,7 @@ struct Now {
     wheels: BTreeMap<i64, Vec<Row>>,
     fuel_multiplier: Option<f64>,
     tyre_multiplier: Option<f64>,
+    tire_warmers: Option<bool>,
     compound_change_required: bool,
     game_build: Option<i64>,
     extra_lap: bool,
@@ -662,7 +734,7 @@ impl Now {
         for r in rows(
             conn,
             "SELECT vehicle_id, wheel, life_left_pct, stint_wear_pct_per_lap, compound, flat, \
-             detached FROM wheels_now ORDER BY vehicle_id, wheel",
+             detached, carcass_c, optimal_c FROM wheels_now ORDER BY vehicle_id, wheel",
             [],
         )? {
             if let Some(vehicle) = r.i("vehicle_id") {
@@ -671,18 +743,19 @@ impl Now {
         }
         let session_type = race.text("session_type").unwrap_or("").to_owned();
         let rules = rows(conn, "SELECT name, session_type, value FROM rules_now", [])?;
-        let multiplier = |name: &str| {
+        let rule_value = |name: &str| {
             // The session's own before the event's
             (rules.iter())
                 .filter(|r| r.text("name") == Some(name))
                 .filter(|r| r.text("session_type").is_none_or(|t| t == session_type))
                 .min_by_key(|r| r.text("session_type").is_none())
-                .and_then(|r| r.text("value")?.trim_start_matches('×').parse().ok())
+                .and_then(|r| r.text("value"))
         };
         let (fuel_multiplier, tyre_multiplier) = (
-            multiplier("fuel_use_multiplier"),
-            multiplier("tire_wear_multiplier"),
+            rule_value("fuel_use_multiplier").and_then(parse_rule_multiplier),
+            rule_value("tire_wear_multiplier").and_then(parse_rule_multiplier),
         );
+        let tire_warmers = rule_value("tire_warmers").and_then(parse_tire_warmers);
         let compound_change_required = scalar::<i64>(
             conn,
             "SELECT compound_change_required FROM sessions_now WHERE status = 'current'",
@@ -717,12 +790,14 @@ impl Now {
                 .f("time_left_s")
                 .filter(|t| t.is_finite() && *t <= MAX_RACE_TIME_LEFT),
             track_c: race.f("track_c"),
+            air_c: race.f("air_c"),
             pit_window,
             us,
             cars,
             wheels,
             fuel_multiplier,
             tyre_multiplier,
+            tire_warmers,
             compound_change_required,
             game_build: session.as_ref().and_then(|s| s.i("game_build")),
             extra_lap: session.as_ref().is_some_and(|s| s.b("extra_lap")),
@@ -1011,13 +1086,17 @@ fn lap_row(
         .and_then(|i| i.f("off_share"))
         .zip(l.f("time_s"))
         .is_some_and(|(share, time)| share * time >= OFF_TRACK_S);
-    // Each of our wheels' life and grip force; a rival's are hidden
+    // Each of our wheels' life, grip force, and temperatures; a rival's are hidden
     let (mut wheel_life_start_pct, mut wheel_life_end_pct, mut wheel_force_n) =
         ([None; 4], [None; 4], [None; 4]);
+    let (mut wheel_carcass_c, mut wheel_surface_c, mut wheel_optimal_c) =
+        ([None; 4], [None; 4], [None; 4]);
+    let valid_temp = |t: Option<f64>| t.filter(|v| v.is_finite() && *v > -100.0);
     if is_player {
         for w in rows(
             conn,
-            "SELECT wheel, life_start_pct, life_end_pct, grip_force_avg_n FROM lap_wheel_stats \
+            "SELECT wheel, life_start_pct, life_end_pct, grip_force_avg_n, \
+             carcass_avg_c, surface_avg_c, optimal_c FROM lap_wheel_stats \
              WHERE vehicle_id = ? AND lap = ?",
             params![vehicle, lap],
         )? {
@@ -1027,6 +1106,9 @@ fn lap_row(
                 wheel_life_start_pct[wheel] = w.f("life_start_pct");
                 wheel_life_end_pct[wheel] = w.f("life_end_pct");
                 wheel_force_n[wheel] = w.f("grip_force_avg_n");
+                wheel_carcass_c[wheel] = valid_temp(w.f("carcass_avg_c"));
+                wheel_surface_c[wheel] = valid_temp(w.f("surface_avg_c"));
+                wheel_optimal_c[wheel] = valid_temp(w.f("optimal_c"));
             }
         }
     }
@@ -1070,9 +1152,13 @@ fn lap_row(
         lapped_by_faster_class,
         class_car_ahead,
         wear_pct,
+        start_s: l.f("start_s"),
         wheel_life_start_pct,
         wheel_life_end_pct,
         wheel_force_n,
+        wheel_carcass_c,
+        wheel_surface_c,
+        wheel_optimal_c,
     }))
 }
 
@@ -1450,6 +1536,8 @@ impl Followed {
                 compounds: Vec::new(),
                 estimated_lap_time_s: estimated,
                 track_temp_c: now.track_c,
+                air_temp_c: now.air_c,
+                tire_warmers: now.tire_warmers,
                 game_use_per_lap: game_use,
                 fuel_use_multiplier: now.fuel_multiplier,
                 tyre_wear_multiplier: now.tyre_multiplier,
@@ -1860,12 +1948,34 @@ fn race_root_for_class(
             let life = w.f("life_left_pct")?;
             Some(life - w.f("stint_wear_pct_per_lap").unwrap_or(0.0).max(0.0) * left)
         };
+        let warmup_deficit = |c: usize| -> f64 {
+            // Only apply live root cold deficit during the first 5 laps of a tyre's stint;
+            // steady-state tyres can run 10-15 C below `optimal_c` without being cold from the rack.
+            if tyre_age(c) > 5.0 {
+                return 0.0;
+            }
+            let Some(w) = wheel(c).filter(|_| is_us) else {
+                return 0.0;
+            };
+            match (w.f("carcass_c"), w.f("optimal_c")) {
+                (Some(carcass), Some(optimal))
+                    if carcass.is_finite()
+                        && optimal.is_finite()
+                        && carcass > -100.0
+                        && optimal > 20.0 =>
+                {
+                    (optimal - carcass).max(0.0)
+                }
+                _ => 0.0,
+            }
+        };
         let tyres: [CornerTyre; 4] = std::array::from_fn(|c| CornerTyre {
             compound: compound(c),
             laps: tyre_age(c).max(0.0),
             tread_pct: tread(c),
             flat: wheel(c).is_some_and(|w| w.b("flat")),
             detached: wheel(c).is_some_and(|w| w.b("detached")),
+            warmup_deficit_c: warmup_deficit(c),
         });
         let axles = axle_compounds.get(&vehicle).copied().unwrap_or([0, 0]);
         let must_change_off = std::array::from_fn(|c| {
@@ -3927,5 +4037,53 @@ mod tests {
             behind.race_time_s,
             us.race_time_s
         );
+    }
+
+    #[test]
+    fn feed_parses_off_multipliers_and_tire_warmers_and_wheel_temps() {
+        let conn = tables();
+        conn.execute_batch(
+            "UPDATE race_state SET air_c = 21.5;
+             INSERT INTO rules_now (name, session_type, value) VALUES
+                 ('tire_wear_multiplier', NULL, 'off'),
+                 ('fuel_use_multiplier', NULL, '×2'),
+                 ('tire_warmers', NULL, 'Off');
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s,
+                 complete, green, front_compound, rear_compound) VALUES
+                 (1, 3, 10, 19, 120.5, 95.0, 1, 1, 'Hard', 'Hard');
+             INSERT INTO lap_wheel_stats (vehicle_id, lap, wheel, life_start_pct, life_end_pct,
+                 carcass_avg_c, surface_avg_c, optimal_c, grip_force_avg_n) VALUES
+                 (1, 3, 0, 99, 98, 62.0, 68.0, 92.0, 3400),
+                 (1, 3, 1, 99, 98, 63.0, 69.0, 92.0, 2800),
+                 (1, 3, 2, 99, 98, 61.0, 67.0, 92.0, 4200),
+                 (1, 3, 3, 99, 98, 60.0, 66.0, 92.0, 3900);",
+        )
+        .unwrap();
+        let now = read_now(&conn);
+        assert_eq!(now.tyre_multiplier, Some(0.0));
+        assert_eq!(now.fuel_multiplier, Some(2.0));
+        assert_eq!(now.tire_warmers, Some(false));
+        assert_eq!(now.air_c, Some(21.5));
+
+        let mut followed = Followed::default();
+        let live = followed
+            .live_state_with_weather(&conn, &now, None, 5.0)
+            .unwrap();
+        assert_eq!(live.fit.tire_warmers, Some(false));
+        assert_eq!(live.fit.air_temp_c, Some(21.5));
+        assert_eq!(live.fit.tyre_wear_multiplier, Some(0.0));
+        assert_eq!(live.fit.fuel_use_multiplier, Some(2.0));
+
+        let row = lap_row(&conn, &now, 1, 3).unwrap().unwrap();
+        assert_eq!(row.start_s, Some(120.5));
+        assert_eq!(
+            row.wheel_carcass_c,
+            [Some(62.0), Some(63.0), Some(61.0), Some(60.0)]
+        );
+        assert_eq!(
+            row.wheel_surface_c,
+            [Some(68.0), Some(69.0), Some(67.0), Some(66.0)]
+        );
+        assert_eq!(row.wheel_optimal_c, [Some(92.0); 4]);
     }
 }

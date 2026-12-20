@@ -346,6 +346,7 @@ pub fn spawn_analyst_worker(
         to_self: tx.downgrade(),
         auto_prepare: false,
         pit_setup: None,
+        pit_entry_stops: None,
         seen: SeenStore::default(),
         last_damage: Damage::default(),
         held_call: None,
@@ -408,6 +409,9 @@ struct WakeBasis {
     /// The wake may propose a proactive call: not the race's first brief alone
     allow_call: bool,
     epoch: i64,
+    /// Our car left the pit lane during the wake, its stop there not counted yet: the stop the
+    /// wake prepares may be the one just made
+    left_pits: bool,
 }
 
 enum Event {
@@ -461,6 +465,8 @@ struct Worker {
     /// stop, a brief without it or a stale one. `for_this_lap` only while it can still be made this
     /// lap
     pit_setup: Option<(PitSetup, u32)>,
+    /// Our car's stops as it entered the pit lane, while it's in it
+    pit_entry_stops: Option<u32>,
     /// The pit menu as the session's prepares last saw it
     seen: SeenStore,
     /// Our car's damage at the previous tick, so worsening damage triggers an immediate look-only
@@ -683,8 +689,10 @@ impl Worker {
     }
 
     /// Keeps the stop the brief prepared while it holds: it goes with the setting, a stale brief
-    /// and our car's next stop. At each lap's end (`prev`: the lap and stops at the last tick), and
-    /// as a stop ends, the menu is looked at, and a stop to the flag topped up to the use now.
+    /// and our car's next stop, at the latest as it leaves the pit lane: LMU may count the stop
+    /// only well after. A drive-through looks the same there, so it ends it too, until the next
+    /// brief. At each lap's end (`prev`: the lap and stops at the last tick), and as a stop ends, the
+    /// menu is looked at, and a stop to the flag topped up to the use now.
     fn follow_pit_setup(
         &mut self,
         enabled: bool,
@@ -696,6 +704,15 @@ impl Worker {
         let stopped = |(_, stops): &(PitSetup, u32)| *stops != race.our_pit_stops;
         if !self.auto_prepare || stale || self.pit_setup.as_ref().is_some_and(stopped) {
             self.pit_setup = None;
+        }
+        if race.in_pit_lane {
+            self.pit_entry_stops.get_or_insert(race.our_pit_stops);
+        } else if let Some(stops) = self.pit_entry_stops.take() {
+            // Not one prepared since the stop counted, which is for the next
+            self.pit_setup.take_if(|(_, at)| *at == stops);
+            if let Some(Wake::Running { basis, .. }) = &mut self.wake {
+                basis.left_pits |= basis.baseline.pit_stops == stops;
+            }
         }
         let lap_ended =
             prev.is_some_and(|(lap, stops)| race.lap > lap || race.our_pit_stops != stops);
@@ -716,9 +733,9 @@ impl Worker {
     }
 
     /// Prepares `setup` in the pit menu (only its fuel when `fuel_only`) on the runtime, or only
-    /// looks at the menu without one, then answers with `Msg::Prepared`. A stop for this lap is
-    /// requested once the menu has all of it, or as it is when `press_anyway`. The call held with
-    /// id `call` is said once it's done.
+    /// looks at the menu without one or in the pit lane, then answers with `Msg::Prepared`. A stop
+    /// for this lap is requested once the menu has all of it, or as it is when `press_anyway`. The
+    /// call held with id `call` is said once it's done.
     fn spawn_prepare(
         &self,
         race: &GateInput,
@@ -730,6 +747,8 @@ impl Worker {
         let Some(tool) = self.deps.pit.clone() else {
             return;
         };
+        // The pit lane's menu isn't changed, and this could get to it once the car is out
+        let setup = setup.filter(|_| !race.in_pit_lane);
         let (deps, seen, to_self) = (self.deps.clone(), self.seen.clone(), self.to_self.clone());
         let (pit_stops, damage) = (race.our_pit_stops, Damage::of(race));
         let racing = matches!(race.phase.as_deref(), Some("green" | "full_course_yellow"));
@@ -905,6 +924,7 @@ impl Worker {
         self.spotter_calls.clear();
         self.last_call = None;
         self.pit_setup = None;
+        self.pit_entry_stops = None;
         self.held_call = None;
         self.untold_stop = None;
         self.replans = (0, 0);
@@ -975,6 +995,7 @@ impl Worker {
             replan: reasons.contains(&WakeReason::PitPrepFailed),
             allow_call: context.allow_proactive_call,
             epoch: self.epoch,
+            left_pits: false,
         };
         let wake_id = format!("wake-{:032x}", rand::random::<u128>());
         let turns = AssertUnwindSafe(take_turns(self.deps.clone(), wake_id, context, self.style))
@@ -1156,14 +1177,17 @@ impl Worker {
             }
             None => false,
         };
-        // The stop it prepares replaces the last brief's, unless ours came during the wake or the
-        // brief already went stale while the analyst was thinking
+        // The stop it prepares replaces the last brief's, unless ours came during the wake (counted
+        // yet or not) or the brief already went stale while the analyst was thinking
         let race = self.latest.clone();
         let stops = race
             .as_ref()
             .map_or(basis.baseline.pit_stops, |race| race.our_pit_stops);
         self.pit_setup = (output.pit_setup)
-            .filter(|_| self.auto_prepare && !stale && stops == basis.baseline.pit_stops)
+            .filter(|_| {
+                let stopped = basis.left_pits || stops != basis.baseline.pit_stops;
+                self.auto_prepare && !stale && !stopped
+            })
             .map(|mut setup| {
                 // Too late for this lap: set in the menu, but not requested
                 setup.for_this_lap &= !self.past_pit_entry && now.lap == basis.baseline.lap;
@@ -3366,12 +3390,12 @@ mod tests {
         settle().await;
         // Pre-staged with the brief
         assert_eq!(game.energy(), 60.0);
-        // The use drifted more than half a lap: topped up at the lap's end
+        // The use drifted up: topped up at the lap's end
         worker.push_state(lap(3, 70.0));
         settle().await;
         assert_eq!(game.energy(), 70.0);
-        // Within half a lap: left as set
-        worker.push_state(lap(4, 73.0));
+        // Down within half a lap: left as set
+        worker.push_state(lap(4, 67.0));
         settle().await;
         assert_eq!((game.energy(), game.writes()), (70.0, 2));
         // The pilot set it on the MFD: theirs until the stop
@@ -3394,6 +3418,139 @@ mod tests {
         assert_eq!(game.energy(), 40.0);
         // Never a word on the radio
         assert!(next_call(&mut calls).is_none());
+    }
+
+    /// A stop to the flag, not for this lap
+    fn staged() -> PitSetup {
+        PitSetup {
+            for_this_lap: false,
+            ..autopit::tests::setup(PitFuelMode::ToFinish)
+        }
+    }
+
+    /// The tick on `lap` under a yellow, in the pit lane or not, with our car's `stops`
+    fn lane(lap: u32, now_s: f64, in_pit_lane: bool, stops: u32) -> AnalystTick {
+        auto(GateInput {
+            in_pit_lane,
+            our_pit_stops: stops,
+            ..fcy(lap, now_s)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_just_made_is_not_topped_up_before_it_counts() {
+        // The line is crossed as the car leaves the pit lane, in it, and after it
+        let at_the_exit = vec![lane(2, 210.0, true, 0), lane(3, 240.0, false, 0)];
+        let in_the_lane = vec![lane(2, 210.0, true, 0), lane(3, 220.0, true, 0)];
+        let after_it = vec![lane(2, 210.0, true, 0), lane(2, 240.0, false, 0)];
+        for (what, ticks) in [
+            ("at the exit", at_the_exit),
+            ("in the lane", in_the_lane),
+            ("after it", after_it),
+        ] {
+            let (fakes, game) = with_game(
+                vec![
+                    final_reply("Stay out."),
+                    prepared("Box in three laps.", None, staged()),
+                ],
+                100.0,
+                autopit::tests::to_finish(60.0, 8.0),
+            );
+            let digest = fakes.digest.clone();
+            let (worker, _calls) = fakes.spawn();
+            second_wake(&worker).await;
+            assert_eq!((game.energy(), game.writes()), (60.0, 1), "{what}");
+            // Fuelled in the stop, the flag takes less
+            *digest.to_finish.lock().unwrap() = autopit::tests::to_finish(40.0, 8.0);
+            for tick in ticks {
+                worker.push_state(tick);
+                settle().await;
+            }
+            assert_eq!(game.writes(), 1, "{what}");
+            // Nor on the laps after it, counted or not (a drive-through)
+            for tick in [lane(4, 300.0, false, 0), lane(5, 400.0, false, 1)] {
+                worker.push_state(tick);
+                settle().await;
+            }
+            assert_eq!(game.writes(), 1, "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_prepared_since_ours_counted_in_the_pit_lane_outlives_its_exit() {
+        let (fakes, game) = with_game(
+            vec![
+                final_reply("Stay out."),
+                prepared("Box in three laps.", None, staged()),
+                prepared("Box in ten laps.", None, staged()),
+            ],
+            100.0,
+            autopit::tests::to_finish(60.0, 8.0),
+        );
+        let digest = fakes.digest.clone();
+        let (worker, _calls) = fakes.spawn();
+        second_wake(&worker).await;
+        *digest.to_finish.lock().unwrap() = autopit::tests::to_finish(40.0, 8.0);
+        // The stop counts in the pit lane, and its wake's brief comes there: nothing's written yet
+        for tick in [lane(2, 210.0, true, 0), lane(2, 220.0, true, 1)] {
+            worker.push_state(tick);
+            settle().await;
+        }
+        assert_eq!(fakes.client.requests().len(), 3);
+        assert_eq!(game.writes(), 1);
+        // That stop is the next one: topped up at the lap's end
+        for tick in [lane(2, 240.0, false, 1), lane(3, 300.0, false, 1)] {
+            worker.push_state(tick);
+            settle().await;
+        }
+        assert_eq!((game.energy(), game.writes()), (40.0, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_planned_before_the_pit_exit_is_not_prepared_after_it() {
+        let (send, recv) = oneshot::channel();
+        let (fakes, game) = with_game(
+            vec![final_reply("Stay out."), Reply::Later(recv)],
+            30.0,
+            ToFinish::default(),
+        );
+        let (worker, mut calls) = fakes.spawn();
+        second_wake(&worker).await;
+        // In and out of the pit lane before it answers, the stop not counted yet
+        worker.push_state(lane(2, 210.0, true, 0));
+        worker.push_state(lane(2, 240.0, false, 0));
+        step().await;
+        let Reply::Answer(answer) = boxing("Box.", Some("Box this lap.")) else {
+            unreachable!()
+        };
+        let _ = send.send(answer);
+        settle().await;
+        assert_eq!(game.writes(), 0);
+        assert!(next_call(&mut calls).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_in_the_pit_lane_forgets_the_stops_it_was_entered_with() {
+        let (fakes, game) = with_game(
+            vec![
+                final_reply("Stay out."),
+                prepared("Box in three laps.", None, staged()),
+            ],
+            100.0,
+            autopit::tests::to_finish(60.0, 8.0),
+        );
+        let (worker, _calls) = fakes.spawn();
+        worker.push_state(lane(9, 900.0, true, 1));
+        settle().await;
+        // Restarted in the pit lane: the new race's brief comes there
+        worker.push_state(lane(1, 10.0, true, 0));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 2);
+        for tick in [lane(1, 40.0, false, 0), lane(2, 100.0, false, 0)] {
+            worker.push_state(tick);
+            settle().await;
+        }
+        assert_eq!(game.writes(), 0);
     }
 
     #[tokio::test(start_paused = true)]

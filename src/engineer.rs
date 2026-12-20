@@ -1811,6 +1811,9 @@ impl Engineer {
             player_finished: (self.progress.as_ref())
                 .and_then(|progress| progress.pulse.as_ref())
                 .is_some_and(|pulse| pulse.player_finished),
+            class_position: (self.progress.as_ref())
+                .and_then(|progress| progress.pulse.as_ref())
+                .and_then(|pulse| pulse.class_position),
             pilot_asked_s,
         };
         let (schedule, progress) = (&self.schedule, &self.progress);
@@ -8035,7 +8038,8 @@ mod tests {
             epoch: 1,
             baseline_session_time_s: 100.0,
             allow_after_finish: false,
-            time_sensitive: false,
+            warning: false,
+            place: None,
         }
     }
 

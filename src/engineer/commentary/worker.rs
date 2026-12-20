@@ -40,7 +40,8 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-/// The longest remark said. Easy is told 25 words: a little over is fine, running on isn't.
+/// The longest remark said. Easy is told 16 words, some 7 s, to fit most straights: a longer one is
+/// still said on a longer straight, running on isn't.
 const MAX_WORDS: usize = 35;
 /// The same, for languages that don't put spaces between words
 const MAX_CHARS: usize = 300;
@@ -469,7 +470,8 @@ impl Worker {
                             epoch: moment.epoch,
                             baseline_session_time_s: moment.session_time_s,
                             allow_after_finish: moment.allow_after_finish,
-                            time_sensitive: moment.time_sensitive,
+                            warning: moment.warning,
+                            place: moment.place,
                         });
                         // The engineer tells what becomes of it
                         return;
@@ -534,7 +536,8 @@ fn question(summary: &str, spotter_calls: &VecDeque<(Instant, String)>) -> Strin
     };
     format!(
         "Moment: {summary}\nRecent spotter: {recent}.\nGive no pit or strategy instruction. \
-         Speak in 1-2 short sentences, at most 25 words, or reply {SILENCE}."
+         Speak in one short sentence, two at most, of 8 to 12 words, at most 16 words in all, any \
+         warning first, or reply {SILENCE}."
     )
 }
 
@@ -785,6 +788,7 @@ pub(crate) mod tests {
             "{}",
             request.question
         );
+        assert!(request.question.contains("at most 16 words in all, any warning first"));
         assert!(request.question.contains("Moreau"));
         assert!(
             request
@@ -806,8 +810,9 @@ pub(crate) mod tests {
                 epoch: 1,
                 baseline_session_time_s: 1003.0,
                 allow_after_finish: false,
-                // A rival's stop is past within seconds
-                time_sensitive: true,
+                // A rival's stop: nothing to act on, nor about the player's place
+                warning: false,
+                place: None,
             }
         );
         // Heard: the next routine moment keeps quiet for a while
