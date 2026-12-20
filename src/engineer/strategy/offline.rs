@@ -15,7 +15,7 @@
 //! `just test --release strategy::offline::back_test_recordings -- --ignored --nocapture`
 
 use super::{
-    Compound, CornerTyre, Move, PitServiceChoice, TyreFit, TyreInventory, WakeEvent,
+    Compound, CornerTyre, FuelTarget, Move, PitServiceChoice, TyreFit, TyreInventory, WakeEvent,
     calibration::{
         CarAhead, CarNow, DRAWS, Estimate, FitContext, FittedCalibration, LapConditions, LapDigest,
         LapPool, LapRow, MEAN_DRAW, NEW_TYRE_LIFE_PCT, PitStopRecord, SessionId, SetConditions,
@@ -23,7 +23,7 @@ use super::{
     },
     math::{KeyedRng, RngPurpose},
     priors::{KNOT_COUNT, KNOTS, ShippedPriors, StopModelParams},
-    search::{SearchConfig, SearchSession},
+    search::{CustomPlan, SearchConfig, SearchSession},
     simulator::{
         CarSimState, LapContext, RaceLength, RaceState, SharedLookahead, StopTerms,
         rival_stop_terms,
@@ -3429,4 +3429,818 @@ fn offline_age_knot_guard_rejects_near_zero_knots() {
         },
         0.0012
     ));
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct BenchmarkReport {
+    label: String,
+    races: Vec<RaceBench>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RaceBench {
+    name: String,
+    track: String,
+    class: String,
+    uses_energy: bool,
+    tire_warmers: Option<bool>,
+    player_stops: Vec<i64>,
+    laps: Vec<LapBench>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct LapBench {
+    lap: i64,
+    tag: String,
+    load_mean: f64,
+    load_sd: f64,
+    dry_age_mean: f64,
+    dry_age_sd: f64,
+    lane_loss_s: f64,
+    warmup_4tyre_s: f64,
+    lap_noise_sd_s: f64,
+    races_simulated: u32,
+    elapsed_s: f64,
+    top_moves: Vec<MoveBench>,
+    custom_deltas: Vec<CustomDeltaBench>,
+    actual_corners_changed: Option<[bool; 4]>,
+    actual_compound_after: Option<String>,
+    actual_post_stop_3lap_delta_s: Option<f64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MoveBench {
+    rank: usize,
+    move_text: String,
+    pos_mean: f64,
+    time_s_mean: f64,
+    p_dry: f64,
+    lead_time_s: Option<f64>,
+    follows_lap_median: Option<u32>,
+    follows_compound: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CustomDeltaBench {
+    label: String,
+    /// Positive = candidate faster than Keep; negative = candidate slower than Keep
+    time_gain_s: f64,
+    /// Positive = candidate finishes ahead of Keep (lower pos number)
+    pos_gain: f64,
+}
+
+fn decision_laps(player_stops: &[i64], max_lap: i64) -> Vec<(i64, &'static str)> {
+    let cap = max_lap - 1;
+    if cap < 4 {
+        return Vec::new();
+    }
+    let priority = |tag: &str| -> u8 {
+        match tag {
+            "stop_in_lap" => 4,
+            "pre_stop" => 3,
+            "mid_stint1" => 2,
+            "early_mid" => 1,
+            _ => 0,
+        }
+    };
+    let mut picked: BTreeMap<i64, &'static str> = BTreeMap::new();
+    let mut add = |lap: i64, tag: &'static str| {
+        if lap < 4 || lap > cap {
+            return;
+        }
+        picked
+            .entry(lap)
+            .and_modify(|cur| {
+                if priority(tag) > priority(cur) {
+                    *cur = tag;
+                }
+            })
+            .or_insert(tag);
+    };
+    if let Some(&first_stop) = player_stops.first() {
+        let mid = (first_stop / 2).max(4);
+        if mid < first_stop - 1 {
+            add(mid, "mid_stint1");
+        }
+        for &s in player_stops {
+            add(s - 2, "pre_stop");
+            add(s - 1, "stop_in_lap");
+        }
+    } else {
+        add((max_lap / 3).max(4), "early_mid");
+        add((max_lap * 2 / 3).max(4), "late_mid");
+    }
+    picked.into_iter().collect()
+}
+
+fn format_benchmark_comparison(old: &BenchmarkReport, new: &BenchmarkReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Strategy Benchmark Comparison: `{}` vs `{}`\n", old.label, new.label);
+    let old_races: BTreeMap<&str, &RaceBench> =
+        old.races.iter().map(|r| (r.name.as_str(), r)).collect();
+    let mut total_laps = 0usize;
+    let mut total_flips = 0usize;
+    let mut old_races_sim = 0u64;
+    let mut old_elapsed = 0.0f64;
+    let mut new_races_sim = 0u64;
+    let mut new_elapsed = 0.0f64;
+    let mut flips = Vec::new();
+
+    for nr in &new.races {
+        let or = old_races.get(nr.name.as_str()).copied();
+        let _ = writeln!(
+            out,
+            "## {} — {} ({}, energy={}, warmers={:?}, stops={:?})\n",
+            nr.name, nr.track, nr.class, nr.uses_energy, nr.tire_warmers, nr.player_stops
+        );
+        let _ = writeln!(
+            out,
+            "| Lap | Tag | Old Top Move | New Top Move | Flip | Old age / load / lane | New age / load / lane / warmup4 | Custom Plans (Old → New, gain vs Keep) | Actual Stop |"
+        );
+        let _ = writeln!(out, "|---:|---|---|---|---|---|---|---|---|");
+        for nl in &nr.laps {
+            total_laps += 1;
+            new_races_sim += u64::from(nl.races_simulated);
+            new_elapsed += nl.elapsed_s;
+            let ol = or.and_then(|r| r.laps.iter().find(|l| l.lap == nl.lap));
+            if let Some(ol) = ol {
+                old_races_sim += u64::from(ol.races_simulated);
+                old_elapsed += ol.elapsed_s;
+            }
+            let old_top = ol
+                .and_then(|l| l.top_moves.first())
+                .map_or("-", |m| m.move_text.as_str());
+            let new_top = nl
+                .top_moves
+                .first()
+                .map_or("-", |m| m.move_text.as_str());
+            let flipped = ol.is_some() && old_top != new_top;
+            if flipped {
+                total_flips += 1;
+                flips.push(format!(
+                    "- **{} L{} ({})**: `{}` → `{}`",
+                    nr.name, nl.lap, nl.tag, old_top, new_top
+                ));
+            }
+            let old_cal = ol.map_or_else(
+                || "-".into(),
+                |l| format!("{:.5} / {:.5} / {:.1}s", l.dry_age_mean, l.load_mean, l.lane_loss_s),
+            );
+            let new_cal = format!(
+                "{:.5} / {:.5} / {:.1}s / {:.1}s",
+                nl.dry_age_mean, nl.load_mean, nl.lane_loss_s, nl.warmup_4tyre_s
+            );
+            let mut deltas = Vec::new();
+            for nd in &nl.custom_deltas {
+                let od = ol.and_then(|l| l.custom_deltas.iter().find(|d| d.label == nd.label));
+                match od {
+                    Some(od) => deltas.push(format!(
+                        "{}: {:+.1}s → {:+.1}s",
+                        nd.label, od.time_gain_s, nd.time_gain_s
+                    )),
+                    None => deltas.push(format!("{}: {:+.1}s", nd.label, nd.time_gain_s)),
+                }
+            }
+            let deltas_str = if deltas.is_empty() {
+                "-".into()
+            } else {
+                deltas.join("; ")
+            };
+            let actual = match (
+                nl.actual_corners_changed,
+                nl.actual_compound_after.as_deref(),
+                nl.actual_post_stop_3lap_delta_s,
+            ) {
+                (Some(c), comp, d3) => {
+                    let names = ["FL", "FR", "RL", "RR"];
+                    let ch: Vec<&str> = (0..4).filter(|&i| c[i]).map(|i| names[i]).collect();
+                    let ty = if ch.is_empty() {
+                        "Keep".into()
+                    } else {
+                        ch.join("+")
+                    };
+                    format!(
+                        "{ty} {}{}",
+                        comp.unwrap_or(""),
+                        d3.map_or(String::new(), |d| format!(" (3-lap {:+.1}s)", d))
+                    )
+                }
+                _ => "-".into(),
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                nl.lap,
+                nl.tag,
+                old_top,
+                new_top,
+                if flipped { "**FLIP**" } else { "" },
+                old_cal,
+                new_cal,
+                deltas_str,
+                actual
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "## Summary\n");
+    let _ = writeln!(out, "- Races compared: {}", new.races.len());
+    let _ = writeln!(out, "- Decision laps compared: {total_laps}");
+    let _ = writeln!(out, "- Top-move flips: {total_flips}");
+    if old_elapsed > 0.0 && new_elapsed > 0.0 {
+        let _ = writeln!(
+            out,
+            "- Search throughput: old {:.0} races/s ({old_races_sim} in {old_elapsed:.1}s) vs new {:.0} races/s ({new_races_sim} in {new_elapsed:.1}s)",
+            old_races_sim as f64 / old_elapsed,
+            new_races_sim as f64 / new_elapsed,
+        );
+    }
+    if !flips.is_empty() {
+        let _ = writeln!(out, "\n### Decision Flips\n");
+        for line in flips {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out
+}
+
+fn discover_benchmark_recordings() -> Vec<(String, std::path::PathBuf)> {
+    let mut found = Vec::new();
+    // 1) D:\LMUData\V2-1..v2-10 (strictly never touching heldout)
+    if let Ok(entries) = std::fs::read_dir(r"D:\LMUData") {
+        let mut v2_dirs: Vec<(u32, String, std::path::PathBuf)> = Vec::new();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("heldout") {
+                continue;
+            }
+            if let Some(num_str) = lower.strip_prefix("v2-")
+                && let Ok(num) = num_str.parse::<u32>()
+            {
+                let db = e.path().join("telemetry.db");
+                if db.is_file() {
+                    v2_dirs.push((num, name, db));
+                }
+            }
+        }
+        v2_dirs.sort_by_key(|(num, _, _)| *num);
+        for (_, name, db) in v2_dirs {
+            found.push((name, db));
+        }
+    }
+    // 2) Today's 2026-12-19 finalized recordings under %LOCALAPPDATA%\bono\recordings\lmu
+    let include_live = std::env::var("BONO_BENCH_INCLUDE_LIVE").is_ok_and(|v| v == "1");
+    let rec_root = std::path::PathBuf::from(r"C:\Users\Alex\AppData\Local\bono\recordings\lmu");
+    if let Ok(entries) = std::fs::read_dir(&rec_root) {
+        let mut today: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("20261219") || !name.ends_with(".db") {
+                continue;
+            }
+            if !include_live && name.ends_with(".live.db") {
+                continue;
+            }
+            let path = e.path();
+            if path.is_file() {
+                let stem = name.trim_end_matches(".db").to_owned();
+                today.push((format!("today/{stem}"), path));
+            }
+        }
+        today.sort_by(|a, b| a.0.cmp(&b.0));
+        found.extend(today);
+    }
+    found
+}
+
+fn unpack_if_bonovfs(path: &Path) -> Result<Option<tempfile::NamedTempFile>, String> {
+    use std::io::{Read, Write};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open: {e}"))?;
+    let mut magic = [0u8; 8];
+    if f.read_exact(&mut magic).is_err() || &magic != b"BONOVFS1" {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let st = bono_vfs::storage::FileStorage(
+        std::fs::File::open(path).map_err(|e| format!("reopen: {e}"))?,
+    );
+    let container = bono_vfs::container::Container::open(
+        &st,
+        Box::new(bono_vfs::oslock::OsLock::new(path)),
+        bono_vfs::container::Options::default(),
+    )
+    .map_err(|e| format!("bono-vfs open: {e}"))?;
+    let total = container
+        .size(&st)
+        .map_err(|e| format!("bono-vfs size: {e}"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix("bono-bench-")
+        .suffix(".db")
+        .tempfile()
+        .map_err(|e| format!("tempfile: {e}"))?;
+    const CHUNK: usize = 4 * 1024 * 1024;
+    let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); CHUNK];
+    let mut off = 0u64;
+    while off < total {
+        let want = (total - off).min(CHUNK as u64) as usize;
+        let (bytes, ok) = container
+            .read(&st, off, &mut buf[..want])
+            .map_err(|e| format!("bono-vfs read at {off}: {e}"))?;
+        if !ok || bytes.is_empty() {
+            return Err(format!("short bono-vfs read at {off}/{total}"));
+        }
+        tmp.write_all(bytes).map_err(|e| format!("write: {e}"))?;
+        off += bytes.len() as u64;
+    }
+    tmp.flush().map_err(|e| format!("flush: {e}"))?;
+    println!(
+        "  unpacked BONOVFS1 {} -> {:.1} MB plain SQLite in {:.2}s",
+        path.display(),
+        total as f64 / (1024.0 * 1024.0),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(Some(tmp))
+}
+
+fn post_stop_3lap_delta(race: &Race, us: i64, stop_lap: i64) -> Option<f64> {
+    let laps = race.laps.get(&us)?;
+    let mut pre: Vec<f64> = ((stop_lap - 5).max(2)..stop_lap)
+        .filter_map(|l| laps.get(&l))
+        .filter(|r| clean_pace(r))
+        .filter_map(|r| r.time_s)
+        .collect();
+    let ref_s = median(&mut pre)?;
+    let mut sum = 0.0;
+    let mut n = 0;
+    for l in (stop_lap + 2)..=(stop_lap + 4) {
+        if let Some(r) = laps.get(&l)
+            && clean_pace(r)
+            && let Some(t) = r.time_s
+        {
+            sum += t - ref_s;
+            n += 1;
+        }
+    }
+    (n >= 2).then_some(sum)
+}
+
+/// Runs the strategy benchmark across `D:\LMUData\V2-1..v2-10` and today's `20261219*.db` races,
+/// writing structured JSON to `BONO_BENCH_OUT` (default `benchmarks/new.json`).
+/// Set `BONO_BENCH_COMPARE_ONLY=1` with `BONO_BENCH_OLD` & `BONO_BENCH_NEW` to render
+/// `benchmarks/comparison-old-vs-new.md` without re-running replays.
+#[test]
+#[ignore = "reads D:\\LMUData\\v2-* and today's recordings (minutes in release): run by hand"]
+fn benchmark_v2_and_today() {
+    if std::env::var("BONO_BENCH_COMPARE_ONLY").is_ok_and(|v| v == "1") {
+        let old_path =
+            std::env::var("BONO_BENCH_OLD").unwrap_or_else(|_| "benchmarks/old.json".into());
+        let new_path =
+            std::env::var("BONO_BENCH_NEW").unwrap_or_else(|_| "benchmarks/new.json".into());
+        let md_path = std::env::var("BONO_BENCH_MD")
+            .unwrap_or_else(|_| "benchmarks/comparison-old-vs-new.md".into());
+        let old: BenchmarkReport =
+            serde_json::from_str(&std::fs::read_to_string(&old_path).expect("read old.json"))
+                .expect("parse old.json");
+        let new: BenchmarkReport =
+            serde_json::from_str(&std::fs::read_to_string(&new_path).expect("read new.json"))
+                .expect("parse new.json");
+        let md = format_benchmark_comparison(&old, &new);
+        if let Some(p) = Path::new(&md_path).parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        std::fs::write(&md_path, &md).expect("write comparison md");
+        println!("Wrote {md_path} ({} bytes)", md.len());
+        return;
+    }
+
+    let out_path = std::env::var("BONO_BENCH_OUT").unwrap_or_else(|_| "benchmarks/new.json".into());
+    let label = std::env::var("BONO_BENCH_LABEL").unwrap_or_else(|_| "new".into());
+    let filter = std::env::var("BONO_BENCH_FILTER").ok();
+    let recordings: Vec<_> = discover_benchmark_recordings()
+        .into_iter()
+        .filter(|(name, _)| filter.as_ref().is_none_or(|f| name.contains(f.as_str())))
+        .collect();
+    println!("Discovered {} benchmark recordings:", recordings.len());
+    for (name, path) in &recordings {
+        println!("  - {name}: {}", path.display());
+    }
+
+    let workers = std::env::var("BONO_BENCH_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(4)
+        .min(recordings.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<(usize, RaceBench)>> = std::sync::Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((name, path)) = recordings.get(idx) else {
+                    break;
+                };
+                let name = name.clone();
+                let path = path.clone();
+        let unpacked = match unpack_if_bonovfs(&path) {
+            Ok(u) => u,
+            Err(e) => {
+                println!("SKIP {name}: unpack failed: {e}");
+                continue;
+            }
+        };
+        let replay_path = unpacked.as_ref().map_or(path.as_path(), |t| t.path());
+        let replay_t0 = std::time::Instant::now();
+        let replayed = match replay(replay_path) {
+            Ok(r) => {
+                println!(
+                    "  replayed {name} in {:.1}s",
+                    replay_t0.elapsed().as_secs_f64()
+                );
+                r
+            }
+            Err(e) => {
+                println!("SKIP {name}: replay failed: {e:#}");
+                continue;
+            }
+        };
+        drop(unpacked);
+        let src: &'static Source = Box::leak(Box::new(Source {
+            name: Box::leak(name.clone().into_boxed_str()),
+            path: Box::leak(path.to_string_lossy().into_owned().into_boxed_str()),
+            online: true,
+        }));
+        let race = Race::new(src, replayed);
+        let us = race.r.us;
+        let max_lap = race.last_lap.get(&us).copied().unwrap_or(0);
+        if max_lap < 6 {
+            println!("SKIP {name}: only {max_lap} completed player laps (< 6)");
+            continue;
+        }
+        let player_stops: Vec<i64> = race
+            .stops
+            .get(&us)
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default();
+        let dlaps = decision_laps(&player_stops, max_lap);
+        println!(
+            "RUN {name}: {} ({}, energy={}, warmers={:?}, max_lap={max_lap}, stops={player_stops:?}, decision_laps={dlaps:?})",
+            race.r.fit.track,
+            race.class,
+            race.uses_energy(),
+            race.r.fit.tire_warmers
+        );
+        let mut race_bench = RaceBench {
+            name: name.clone(),
+            track: race.r.fit.track.clone(),
+            class: race.class.clone(),
+            uses_energy: race.uses_energy(),
+            tire_warmers: race.r.fit.tire_warmers,
+            player_stops: player_stops.clone(),
+            laps: Vec::new(),
+        };
+
+        for (lap, tag) in dlaps {
+            let (mut root, cal, t) = match root_at(&race, us, lap) {
+                Ok(v) => v,
+                Err(why) => {
+                    println!("  SKIP {name} L{lap}: {why}");
+                    continue;
+                }
+            };
+            // LMU pit menu allows per-corner tyre changes (e.g. FL+RL, FL+FR)
+            root.inventory.per_corner = true;
+            let mut session =
+                match search_from(&race, root, cal.clone(), t, SearchConfig::default()) {
+                    Ok(s) => s,
+                    Err(why) => {
+                        println!("  SKIP {name} L{lap} search: {why}");
+                        continue;
+                    }
+                };
+            let started = std::time::Instant::now();
+            while session.races_done() < 512 {
+                let before = session.races_done();
+                session.run_batch(16);
+                if session.races_done() == before {
+                    break;
+                }
+            }
+            let elapsed_s = started.elapsed().as_secs_f64();
+            let snap = session.snapshot(WakeEvent::LapFinished, t);
+
+            let dry_comp = race
+                .compound_on(us, lap)
+                .filter(|c| !c.wet)
+                .unwrap_or_else(|| Compound::from_name("Hard"));
+            let terms = cal.fitted_lap_terms(&dry_comp);
+            let ref_lap_s = cal.lap_time_s(
+                MEAN_DRAW,
+                us,
+                &LapConditions {
+                    compound: &dry_comp,
+                    wetness: 0.0,
+                    tyre_age: 1.0,
+                    load: 50.0,
+                    faster_passed_by: 0.0,
+                    slower_passed: 0.0,
+                    track_c: race.r.fit.track_temp_c.unwrap_or(25.0),
+                },
+            );
+            let d0 = cal.fitted_deficit_c(&dry_comp);
+            let warmup_4tyre_s =
+                cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 10, &[0.25; 4], ref_lap_s);
+            if std::env::var("BONO_BENCH_DEBUG").is_ok_and(|v| v == "1")
+                && (tag == "stop_in_lap" || tag == "late_mid")
+            {
+                println!("=== DEBUG {name} L{lap} ===");
+                if let Some(plaps) = race.laps.get(&us) {
+                    for l in 1..=(lap + 5) {
+                        if let Some(r) = plaps.get(&l) {
+                            println!(
+                                "  lap {:2}: t={:?} wet={:?} pit={} green={} clean={} held={} sc_close={} slow_p={} share={:?} e={:?} f={:?} wear={:?} life={:?} carc={:?}",
+                                l,
+                                r.time_s.map(|x| (x * 100.0).round() / 100.0),
+                                r.wetness_avg_pct.map(|x| (x * 10.0).round() / 10.0),
+                                r.pit,
+                                r.green,
+                                clean_pace(r),
+                                r.held_up,
+                                r.same_class_close,
+                                r.slower_passed,
+                                r.close_ahead_share.map(|x| (x * 100.0).round() / 100.0),
+                                r.energy_start_pct.map(|x| (x * 10.0).round() / 10.0),
+                                r.fuel_start_l.map(|x| (x * 10.0).round() / 10.0),
+                                r.wear_pct.map(|x| (x * 100.0).round() / 100.0),
+                                r.wheel_life_start_pct.map(|o| o.map(|x| x.round())),
+                                r.wheel_carcass_c.map(|o| o.map(|x| x.round())),
+                            );
+                        }
+                    }
+                }
+                let mut our_slopes = Vec::new();
+                for d in 0..DRAWS {
+                    let s0 = cal.lap_time_s(
+                        d,
+                        us,
+                        &LapConditions {
+                            compound: &dry_comp,
+                            wetness: 0.0,
+                            tyre_age: 0.0,
+                            load: 50.0,
+                            faster_passed_by: 0.0,
+                            slower_passed: 0.0,
+                            track_c: 28.0,
+                        },
+                    );
+                    let s10 = cal.lap_time_s(
+                        d,
+                        us,
+                        &LapConditions {
+                            compound: &dry_comp,
+                            wetness: 0.0,
+                            tyre_age: 10.0,
+                            load: 50.0,
+                            faster_passed_by: 0.0,
+                            slower_passed: 0.0,
+                            track_c: 28.0,
+                        },
+                    );
+                    our_slopes.push((s10 / s0).ln() / 10.0);
+                }
+                let our_slope_mean = our_slopes.iter().sum::<f64>() / our_slopes.len() as f64;
+                let our_wear = cal.our_wear_pct_per_lap(MEAN_DRAW, &dry_comp, 0.0);
+                println!(
+                    "  cal: class_age={:.5}±{:.5} our_age_clamped_mean={:.5} (max={:.5}) our_wear={:.2}%/lap corners_w={:?} wear_r={:?}",
+                    terms.age[0].mean,
+                    terms.age[0].sd,
+                    our_slope_mean,
+                    our_slopes.iter().copied().fold(0.0_f64, f64::max),
+                    our_wear,
+                    cal.corners().weight,
+                    cal.corners().wear_ratio,
+                );
+                println!("  betas: {}", cal.debug_shared_betas(&dry_comp));
+                for p in snap.plans.iter().take(4) {
+                    println!(
+                        "  plan #{}: {} | pos={:.2} time={:.1} p_dry={:.3} follows={:?}",
+                        p.rank,
+                        move_text(&p.r#move),
+                        p.expected.pos_mean,
+                        p.expected.time_s_mean,
+                        p.expected.p_dry,
+                        p.follows,
+                    );
+                }
+            }
+
+            let top_moves: Vec<MoveBench> = snap
+                .plans
+                .iter()
+                .take(3)
+                .map(|p| MoveBench {
+                    rank: p.rank,
+                    move_text: move_text(&p.r#move),
+                    pos_mean: p.expected.pos_mean,
+                    time_s_mean: p.expected.time_s_mean,
+                    p_dry: p.expected.p_dry,
+                    lead_time_s: p.lead_over_next.map(|l| l.time_s_mean),
+                    follows_lap_median: p.follows.as_ref().map(|f| f.lap_median),
+                    follows_compound: p.follows.as_ref().map(|f| f.compound.name.clone()),
+                })
+                .collect();
+
+            let mut custom_deltas = Vec::new();
+            let mut actual_corners_changed = None;
+            let mut actual_compound_after = None;
+            let mut actual_post_stop_3lap_delta_s = None;
+            if tag == "stop_in_lap" {
+                let stop_lap = lap + 1;
+                if let Some(st) = race.stops.get(&us).and_then(|m| m.get(&stop_lap)) {
+                    actual_corners_changed = st.corners_changed;
+                    actual_compound_after = st.compound_after.as_ref().map(|c| c.name.clone());
+                }
+                actual_post_stop_3lap_delta_s = post_stop_3lap_delta(&race, us, stop_lap);
+                let comp = race
+                    .compound_on(us, lap)
+                    .unwrap_or_else(|| Compound::from_name("Hard"));
+                let fit_one = || {
+                    Some(TyreFit {
+                        compound: comp.clone(),
+                        used_tread_pct: None,
+                    })
+                };
+                let keep_svc = PitServiceChoice {
+                    fuel: FuelTarget::ToFlag,
+                    tyres: [None, None, None, None],
+                    repair_bodywork: false,
+                };
+                let left_svc = PitServiceChoice {
+                    fuel: FuelTarget::ToFlag,
+                    tyres: [fit_one(), None, fit_one(), None],
+                    repair_bodywork: false,
+                };
+                let front_svc = PitServiceChoice {
+                    fuel: FuelTarget::ToFlag,
+                    tyres: [fit_one(), fit_one(), None, None],
+                    repair_bodywork: false,
+                };
+                let four_svc = PitServiceChoice {
+                    fuel: FuelTarget::ToFlag,
+                    tyres: [fit_one(), fit_one(), fit_one(), fit_one()],
+                    repair_bodywork: false,
+                };
+                if let Ok(keep_res) =
+                    session.score_custom_plan(&CustomPlan::Move(Move::BoxNow(keep_svc)))
+                {
+                    for (lbl, svc) in [
+                        ("FL+RL vs Keep", left_svc),
+                        ("FL+FR vs Keep", front_svc),
+                        ("4-tyre vs Keep", four_svc),
+                    ] {
+                        if let Ok(res) =
+                            session.score_custom_plan(&CustomPlan::Move(Move::BoxNow(svc)))
+                        {
+                            custom_deltas.push(CustomDeltaBench {
+                                label: lbl.into(),
+                                time_gain_s: keep_res.expected.time_s_mean
+                                    - res.expected.time_s_mean,
+                                pos_gain: keep_res.expected.pos_mean - res.expected.pos_mean,
+                            });
+                        }
+                    }
+                }
+            }
+
+            println!(
+                "  L{lap:2} ({tag:11}): #1 {} (pos {:.2}, time {:.1}s) | age={:.5} load={:.5} lane={:.1}s warmup4={:.1}s (d0={:.1}C, rho={:.2}, t_ss={:.1}C, rack={:.1}C) | deltas={:?}",
+                top_moves.first().map_or("-", |m| m.move_text.as_str()),
+                top_moves.first().map_or(0.0, |m| m.pos_mean),
+                top_moves.first().map_or(0.0, |m| m.time_s_mean),
+                terms.age[0].mean,
+                terms.load.mean,
+                cal.pit_costs.lane_loss_s,
+                warmup_4tyre_s,
+                d0,
+                cal.warmup().rho,
+                cal.warmup().t_ss_dry_c,
+                cal.warmup().rack_c,
+                custom_deltas
+                    .iter()
+                    .map(|d| format!("{}:{:+.1}s", d.label, d.time_gain_s))
+                    .collect::<Vec<_>>(),
+            );
+
+            race_bench.laps.push(LapBench {
+                lap,
+                tag: tag.into(),
+                load_mean: terms.load.mean,
+                load_sd: terms.load.sd,
+                dry_age_mean: terms.age[0].mean,
+                dry_age_sd: terms.age[0].sd,
+                lane_loss_s: cal.pit_costs.lane_loss_s,
+                warmup_4tyre_s,
+                lap_noise_sd_s: cal.lap_noise_sd * ref_lap_s,
+                races_simulated: snap.races_simulated as u32,
+                elapsed_s,
+                top_moves,
+                custom_deltas,
+                actual_corners_changed,
+                actual_compound_after,
+                actual_post_stop_3lap_delta_s,
+            });
+        }
+        results.lock().expect("results lock").push((idx, race_bench));
+            });
+        }
+    });
+
+    let mut ordered = results.into_inner().expect("results lock");
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let report = BenchmarkReport {
+        label,
+        races: ordered.into_iter().map(|(_, r)| r).collect(),
+    };
+
+    if let Some(parent) = Path::new(&out_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(&report).expect("serialize benchmark report");
+    std::fs::write(&out_path, &json).expect("write benchmark report");
+    println!(
+        "\nWrote {out_path} ({} races, {} bytes)",
+        report.races.len(),
+        json.len()
+    );
+}
+
+#[test]
+fn benchmark_decision_laps_picks_mid_stint_and_stop_windows() {
+    let got = decision_laps(&[22, 44], 55);
+    let laps: Vec<i64> = got.iter().map(|(l, _)| *l).collect();
+    assert_eq!(laps, vec![11, 20, 21, 42, 43]);
+    assert_eq!(got[0].1, "mid_stint1");
+    assert_eq!(got[2].1, "stop_in_lap");
+    assert_eq!(got[4].1, "stop_in_lap");
+
+    // No-stop sprint still picks mid-race and late-race checkpoints clamped >= 4
+    let sprint = decision_laps(&[], 18);
+    let sprint_laps: Vec<i64> = sprint.iter().map(|(l, _)| *l).collect();
+    assert_eq!(sprint_laps, vec![6, 12]);
+}
+
+#[test]
+fn benchmark_comparison_flags_decision_flips_and_plan_deltas() {
+    let make_report = |label: &str, top_move: &str, left_vs_keep: f64, warmup_s: f64| BenchmarkReport {
+        label: label.into(),
+        races: vec![RaceBench {
+            name: "watkins-20261219".into(),
+            track: "Watkins Glen".into(),
+            class: "Hyper".into(),
+            uses_energy: true,
+            tire_warmers: Some(false),
+            player_stops: vec![22],
+            laps: vec![LapBench {
+                lap: 21,
+                tag: "stop_in_lap".into(),
+                load_mean: 0.0002,
+                load_sd: 0.00005,
+                dry_age_mean: 0.0001,
+                dry_age_sd: 0.0002,
+                lane_loss_s: 27.5,
+                warmup_4tyre_s: warmup_s,
+                lap_noise_sd_s: 0.4,
+                races_simulated: 512,
+                elapsed_s: 0.5,
+                top_moves: vec![MoveBench {
+                    rank: 1,
+                    move_text: top_move.into(),
+                    pos_mean: 4.0,
+                    time_s_mean: 3600.0,
+                    p_dry: 0.0,
+                    lead_time_s: Some(2.0),
+                    follows_lap_median: None,
+                    follows_compound: None,
+                }],
+                custom_deltas: vec![CustomDeltaBench {
+                    label: "FL+RL vs Keep".into(),
+                    time_gain_s: left_vs_keep,
+                    pos_gain: 0.0,
+                }],
+                actual_corners_changed: Some([true, false, true, false]),
+                actual_compound_after: Some("Hard".into()),
+                actual_post_stop_3lap_delta_s: Some(8.2),
+            }],
+        }],
+    };
+    let old = make_report("old", "box now: FL+RL Hard, fuel ToFlag", 2.8, 0.0);
+    let new = make_report("new", "box now: keep tyres, fuel ToFlag", -11.0, 14.5);
+    let md = format_benchmark_comparison(&old, &new);
+    assert!(md.contains("FLIP"), "expected FLIP marker in:\n{md}");
+    assert!(md.contains("+2.8"), "expected old delta +2.8 in:\n{md}");
+    assert!(md.contains("-11.0"), "expected new delta -11.0 in:\n{md}");
+    assert!(md.contains("watkins-20261219"));
 }
