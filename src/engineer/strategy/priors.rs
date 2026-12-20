@@ -137,8 +137,8 @@ impl Default for WarmupPrior {
     fn default() -> Self {
         Self {
             rho: 0.70,
-            g_log_per_c: 0.0006,
-            g_log_per_c_sd: 0.0005,
+            g_log_per_c: 0.0020,
+            g_log_per_c_sd: 0.0010,
             blanket_c: 80.0,
             default_t_ss_dry_c: 90.0,
             default_t_ss_wet_c: 52.0,

@@ -1824,6 +1824,11 @@ fn race_root_for_class(
             Some(life - w.f("stint_wear_pct_per_lap").unwrap_or(0.0).max(0.0) * left)
         };
         let warmup_deficit = |c: usize| -> f64 {
+            // Only apply live root cold deficit during the first 5 laps of a tyre's stint;
+            // steady-state tyres can run 10-15 C below `optimal_c` without being cold from the rack.
+            if tyre_age(c) > 5.0 {
+                return 0.0;
+            }
             let Some(w) = wheel(c).filter(|_| is_us) else {
                 return 0.0;
             };

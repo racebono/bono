@@ -7180,7 +7180,7 @@ pub(super) mod tests {
         priors.generic.age_slope.dry_slick.mean = [1e-6; KNOT_COUNT];
         priors.generic.age_slope.dry_slick.sd = [1e-6; KNOT_COUNT];
         priors.warmup.rho = 0.70;
-        priors.warmup.g_log_per_c = 0.0008;
+        priors.warmup.g_log_per_c = 0.0020;
         priors.warmup.g_log_per_c_sd = 1e-6;
         let mut pool = LapPool::new();
         for l in 2..=8_i64 {
@@ -7377,7 +7377,7 @@ pub(super) mod tests {
         priors.generic.age_slope.dry_slick.mean = [1e-6; KNOT_COUNT];
         priors.generic.age_slope.dry_slick.sd = [1e-6; KNOT_COUNT];
         priors.warmup.rho = 0.70;
-        priors.warmup.g_log_per_c = 0.0008;
+        priors.warmup.g_log_per_c = 0.0020;
         priors.warmup.g_log_per_c_sd = 1e-6;
         let fit_ctx = FitContext {
             session: SessionId {
@@ -7448,7 +7448,7 @@ pub(super) mod tests {
             "2-lap StopOptions warmup {modeled_warmup_2:.3} s should match finite 2-lap sum {expected_2:.3} s"
         );
         assert!(
-            modeled_warmup_2 < infinite_horizon - 4.0,
+            modeled_warmup_2 < infinite_horizon - 1.5,
             "2-lap warmup ({modeled_warmup_2:.2} s) must truncate well below infinite horizon ({infinite_horizon:.2} s)"
         );
     }

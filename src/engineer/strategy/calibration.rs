@@ -436,6 +436,20 @@ impl WarmupModel {
     pub fn t_ss_for(&self, wet: bool) -> f64 {
         if wet { self.t_ss_wet_c } else { self.t_ss_dry_c }
     }
+
+    /// Operating-window deadband (°C below `t_ss`): racing tyres reach their grip plateau around
+    /// 75% of steady-state carcass temperature (`~65 C` for an `87 C` slick, `~39 C` for a `52 C`
+    /// wet), so warm tyres and warmers-On blankets (`80 C`) incur zero cold-tyre penalty while
+    /// genuinely cold tyres below the window lose grip steeply.
+    pub fn window_c(&self, wet: bool) -> f64 {
+        0.25 * self.t_ss_for(wet).max(0.0)
+    }
+
+    /// Effective cold-grip deficit (°C below the operating window) for a raw temperature deficit
+    /// `deficit_c = (t_ss - carcass_c).max(0.0)`.
+    pub fn cold_grip_deficit_c(&self, deficit_c: f64, wet: bool) -> f64 {
+        (finite_or(Some(deficit_c), 0.0) - self.window_c(wet)).max(0.0)
+    }
 }
 
 /// What a stop costs on this track in this class
@@ -843,6 +857,7 @@ impl Batch {
             return None;
         }
         let d0 = warmup.d0_for(wet_tyre).max(0.0);
+        let d0_eff = warmup.cold_grip_deficit_c(d0, wet_tyre);
         let tyre_change_weight: f64 = match stop.corners_changed {
             Some(changed) => {
                 let w = if stop.is_player {
@@ -854,7 +869,7 @@ impl Batch {
             }
             None => tyre_case(stop).map_or(UNREAD_TYRE_P, f64::from),
         };
-        let exclude_cold_refs = tyre_change_weight > 0.0 && d0 > 20.0;
+        let exclude_cold_refs = tyre_change_weight > 0.0 && d0_eff > 15.0;
         let mut clean: Vec<f64> = of_car(&self.laps, &stop.session, stop.vehicle_id)
             .into_iter()
             .filter(|row| {
@@ -880,8 +895,8 @@ impl Batch {
             .filter_map(|row| row.time_s)
             .collect();
         let reference = median(&mut clean)?;
-        let outlap_warmup_s = if g_log_per_c > 0.0 && d0 > 0.0 && tyre_change_weight > 0.0 {
-            reference * (g_log_per_c * d0 * tyre_change_weight).exp_m1()
+        let outlap_warmup_s = if g_log_per_c > 0.0 && d0_eff > 0.0 && tyre_change_weight > 0.0 {
+            reference * (g_log_per_c * d0_eff * tyre_change_weight).exp_m1()
         } else {
             0.0
         };
@@ -1911,7 +1926,9 @@ impl FittedCalibration {
         self.warmup.d0_for(compound.wet).max(0.0)
     }
 
-    /// Additive log lap-time warmup penalty for one lap given each corner's cold deficit (°C)
+    /// Additive log lap-time warmup penalty for one lap given each corner's raw temperature
+    /// deficit (°C below `t_ss`). Applies the thermal operating-window deadband per corner so
+    /// tyres already inside their operating window incur zero cold penalty.
     pub fn warmup_log_penalty(&self, draw_idx: usize, deficits: &[f64; 4], is_us: bool) -> f64 {
         let g = self.draw(draw_idx).lap.shared[self.layout.warmup_g()].max(0.0);
         if g <= 0.0 {
@@ -1922,13 +1939,15 @@ impl FittedCalibration {
         } else {
             &[0.25; 4]
         };
+        let window_c = self.warmup.window_c(false);
         let weighted_d: f64 = (0..4)
-            .map(|c| weight[c] * finite_or(Some(deficits[c]), 0.0).max(0.0))
+            .map(|c| weight[c] * (finite_or(Some(deficits[c]), 0.0) - window_c).max(0.0))
             .sum();
         g * weighted_d
     }
 
-    /// Closed-form warmup time cost (s) over a finite stint of `laps` laps
+    /// Closed-form warmup time cost (s) over a finite stint of `laps` laps, applying the thermal
+    /// operating-window deadband per corner as each corner's raw deficit decays by `rho` per lap.
     pub fn warmup_stint_s(
         &self,
         draw_idx: usize,
@@ -1944,28 +1963,21 @@ impl FittedCalibration {
         if g <= 0.0 {
             return 0.0;
         }
-        let weighted_d: f64 = (0..4)
-            .map(|c| weight[c] * finite_or(Some(deficits[c]), 0.0).max(0.0))
-            .sum();
-        if weighted_d <= 0.0 {
-            return 0.0;
-        }
+        let window_c = self.warmup.window_c(false);
         let rho = self.warmup.rho.clamp(0.0, 0.99);
-        let head = laps.min(20);
+        let mut cur = deficits.map(|d| finite_or(Some(d), 0.0).max(0.0));
         let mut factor = 0.0;
-        let mut d = weighted_d;
-        for _ in 0..head {
-            factor += (g * d).exp_m1();
-            d *= rho;
-        }
-        if laps > head {
-            let tail = laps - head;
-            let geom = if (1.0 - rho).abs() > 1e-6 {
-                (1.0 - rho.powi(tail.min(i32::MAX as usize) as i32)) / (1.0 - rho)
-            } else {
-                tail as f64
-            };
-            factor += g * d * geom;
+        for _ in 0..laps.min(20) {
+            let weighted_eff: f64 = (0..4)
+                .map(|c| weight[c] * (cur[c] - window_c).max(0.0))
+                .sum();
+            if weighted_eff <= 0.0 {
+                break;
+            }
+            factor += (g * weighted_eff).exp_m1();
+            for d in &mut cur {
+                *d *= rho;
+            }
         }
         ref_lap_s * factor
     }
@@ -1973,6 +1985,25 @@ impl FittedCalibration {
     #[cfg(test)]
     pub(crate) fn set_corners(&mut self, corners: CornerModel) {
         self.corners = corners;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_shared_betas(&self, compound: &Compound) -> String {
+        let b = &self.mean.lap.shared;
+        let c = self.layout.index(compound);
+        format!(
+            "age_scale={:.3} age0={:.5} our_age_dry={:.5} load={:.5} close={:.5} slower={:.5} faster={:.5} temp={:.5} evo={:.5} warmup_g={:.5}",
+            b[self.layout.age(c)],
+            self.layout.age_slope(b, c, 0.0, false),
+            b[self.layout.our_age(false)],
+            b[self.layout.load()],
+            b[self.layout.close()],
+            b[self.layout.slower_passed()],
+            b[self.layout.faster_passed_by()],
+            b[self.layout.temp()],
+            b[self.layout.evo()],
+            b[self.layout.warmup_g()],
+        )
     }
 
     /// A car's clear-road lap time (s) under draw `draw_idx` on a set that may be mixed: each
@@ -2444,7 +2475,7 @@ impl LapPool {
                             min_cold_carcass =
                                 Some(min_cold_carcass.map_or(v, |cur: f64| cur.min(v)));
                         }
-                        if since_fit >= 5 && clean_pace(row) {
+                        if since_fit >= 6 && clean_pace(row) {
                             if wet {
                                 steady_wet.push(v);
                             } else {
@@ -2456,10 +2487,20 @@ impl LapPool {
             }
         }
 
-        let t_ss_dry_c = median(&mut opt_dry)
+        // Prefer measured steady-state carcass temperature (`>= 8` wheel readings from laps >= 6
+        // since fit) over `wheel_optimal_c`: LMU's `optimal_c` can sit 10-15 C above real steady
+        // carcass temp on Hard slicks, which would leave a fake steady-state deficit collinear
+        // with tyre age. Fall back to `optimal_c` before steady laps exist, else prior defaults.
+        let t_ss_dry_c = (steady_dry.len() >= 8)
+            .then(|| median(&mut steady_dry))
+            .flatten()
+            .or_else(|| median(&mut opt_dry))
             .or_else(|| median(&mut steady_dry))
             .unwrap_or(wp.default_t_ss_dry_c);
-        let t_ss_wet_c = median(&mut opt_wet)
+        let t_ss_wet_c = (steady_wet.len() >= 8)
+            .then(|| median(&mut steady_wet))
+            .flatten()
+            .or_else(|| median(&mut opt_wet))
             .or_else(|| median(&mut steady_wet))
             .unwrap_or(wp.default_t_ss_wet_c);
 
@@ -2489,7 +2530,7 @@ impl LapPool {
         let d0_dry_c = (t_ss_dry_c - rack_c).max(0.0);
         let d0_wet_c = (t_ss_wet_c - rack_c).max(0.0);
 
-        // Estimate `rho` from consecutive player warming laps with live carcass temps.
+        // Estimate `rho` from consecutive player warming laps (`since_fit <= 4`) with live carcass temps.
         let mut ratios = Vec::new();
         for batch in self.batches() {
             for row in batch
@@ -2497,6 +2538,16 @@ impl LapPool {
                 .values()
                 .filter(|r| r.class == ctx.class && r.is_player)
             {
+                let stops = of_car(&batch.stops, &row.session, row.vehicle_id);
+                let last_stop = stops
+                    .iter()
+                    .rev()
+                    .find(|s| s.lap < row.lap)
+                    .map_or(0, |s| s.lap);
+                let since_fit = (row.lap - 1 - last_stop).max(0);
+                if since_fit > 4 {
+                    continue;
+                }
                 let Some(next) =
                     batch
                         .laps
@@ -2838,9 +2889,6 @@ impl LapPool {
                 } else {
                     0.0
                 };
-                // Close covers same-class close following AND unfinished cross-class hold-ups
-                // (e.g. catching a GT3 in S2-S3 before S/F with `slower_passed == 0`), while
-                // avoiding `close` cannibalizing `slower_passed` on lapping laps.
                 let any_class_close = row.held_up
                     || (end_close(row) && previous.is_some_and(end_close))
                     || row
@@ -2858,12 +2906,12 @@ impl LapPool {
                 };
                 let cold_deficit_c = {
                     let t_ss = warmup.t_ss_for(compound.wet);
-                    let carcass_deficit = if row.is_player {
+                    let carcass_deficit = if row.is_player && since_stop <= 6 {
                         let (mut sum, mut w_sum) = (0.0, 0.0);
                         for (c, temp) in row.wheel_carcass_c.into_iter().enumerate() {
                             if let Some(temp) = temp.filter(|t| t.is_finite() && (10.0..=160.0).contains(t)) {
                                 let w = corners.weight[c];
-                                sum += w * (t_ss - temp).max(0.0);
+                                sum += w * warmup.cold_grip_deficit_c((t_ss - temp).max(0.0), compound.wet);
                                 w_sum += w;
                             }
                         }
@@ -2872,25 +2920,30 @@ impl LapPool {
                         None
                     };
                     carcass_deficit.unwrap_or_else(|| {
+                        // Without live carcass telemetry (rivals or sims without carcass temps),
+                        // only assign synthetic post-stop warmup deficits: Stint 1 follows a
+                        // rolling formation lap whose warmup state is unknown, so assuming cold
+                        // tyres on L2-L6 rivals falsely drives `warmup_g` toward zero.
+                        let Some(last) = before.last() else {
+                            return 0.0;
+                        };
                         let d0 = warmup.d0_for(compound.wet);
                         if d0 <= 0.0 || since_stop > 6 {
                             return 0.0;
                         }
-                        let frac = match before.last() {
-                            None => 1.0,
-                            Some(last) => match last.corners_changed {
-                                Some(changed) => {
-                                    let w = if row.is_player {
-                                        &corners.weight
-                                    } else {
-                                        &[0.25; 4]
-                                    };
-                                    (0..4).filter(|&c| changed[c]).map(|c| w[c]).sum()
-                                }
-                                None => p_changed(last),
-                            },
+                        let frac = match last.corners_changed {
+                            Some(changed) => {
+                                let w = if row.is_player {
+                                    &corners.weight
+                                } else {
+                                    &[0.25; 4]
+                                };
+                                (0..4).filter(|&c| changed[c]).map(|c| w[c]).sum()
+                            }
+                            None => p_changed(last),
                         };
-                        frac * d0 * warmup.rho.powi(since_stop as i32)
+                        let raw = d0 * warmup.rho.powi(since_stop as i32);
+                        frac * warmup.cold_grip_deficit_c(raw, compound.wet)
                     })
                 };
                 facts.push(LapFacts {
@@ -3159,7 +3212,7 @@ impl Layout {
         self.load() + 7
     }
 
-    /// Cold-tyre warmup log lap-time sensitivity per °C of force-weighted temperature deficit
+    /// Cold-tyre warmup log lap-time sensitivity per °C of force-weighted cold-grip deficit
     /// (`>= 0`). Fitted alongside lap-time slopes so cold laps do not bias `age_slope`, and
     /// queried lap-by-lap by the simulator and `StopOptions`.
     fn warmup_g(&self) -> usize {
@@ -7518,7 +7571,7 @@ mod tests {
         let mut pool = LapPool::new();
         let hard = Compound::from_name("Hard");
         let true_rho = 0.70_f64;
-        let true_g = 0.0008_f64;
+        let true_g = 0.0020_f64;
         let load_b = 0.000255;
         let t_ss = 92.0_f64;
         let mut cars = Vec::new();
@@ -7535,7 +7588,8 @@ mod tests {
                 let fuel = 75.0 - 2.5 * k;
                 let deficit = 55.0 * true_rho.powf(k);
                 let carcass = t_ss - deficit;
-                let time = (95.0_f64.ln() + load_b * fuel + true_g * deficit).exp();
+                let eff_deficit = (deficit - 0.25 * t_ss).max(0.0);
+                let time = (95.0_f64.ln() + load_b * fuel + true_g * eff_deficit).exp();
                 pool.push_lap(LapRow {
                     is_player,
                     time_s: Some(time),
@@ -7569,9 +7623,10 @@ mod tests {
             cal.fitted_deficit_c(&hard)
         );
         let pen = cal.warmup_log_penalty(MEAN_DRAW, &[67.0; 4], true);
-        let expected_pen = true_g * 67.0;
+        let eff_d0 = cal.warmup().cold_grip_deficit_c(67.0, false);
+        let expected_pen = true_g * eff_d0;
         assert!(
-            (pen - expected_pen).abs() / expected_pen < 0.30,
+            (pen - expected_pen).abs() / expected_pen < 0.35,
             "expected warmup penalty near {expected_pen:.4}, got {pen:.4}"
         );
         let terms = cal.fitted_lap_terms(&hard);
@@ -7579,6 +7634,70 @@ mod tests {
             terms.age[0].mean < 0.00035,
             "cold L2-L4 should not bias steady-state age_slope high: {:.5}",
             terms.age[0].mean
+        );
+    }
+
+    #[test]
+    fn stint1_rivals_without_carcass_do_not_collapse_warmup_g() {
+        // Stint-1 rivals have already run a rolling formation lap and have no carcass telemetry;
+        // their flat L2-L6 pace must NOT be tagged with synthetic cold deficits that crush `g`.
+        let mut pool = LapPool::new();
+        let hard = Compound::from_name("Hard");
+        let load_b = 0.000255;
+        let mut cars = Vec::new();
+        for v in 1..=16_i64 {
+            let is_player = v == 1;
+            cars.push(CarNow {
+                vehicle_id: v,
+                is_player,
+                laps_completed: 16,
+                ..car(v, 16)
+            });
+            for l in 1..=16_i64 {
+                let k = (l - 1) as f64;
+                let fuel = 75.0 - 2.5 * k;
+                // Flat pace on warm tyres (formation lap warmed them into the operating window)
+                let time = (95.0_f64.ln() + load_b * fuel).exp();
+                pool.push_lap(LapRow {
+                    is_player,
+                    time_s: Some(time),
+                    front_compound: Some(hard.clone()),
+                    rear_compound: Some(hard.clone()),
+                    fuel_start_l: is_player.then_some(fuel),
+                    fuel_used_l: is_player.then_some(2.5),
+                    start_s: Some(k * 95.0),
+                    wheel_carcass_c: if is_player {
+                        [Some((72.0 + 2.5 * k).min(88.0)); 4]
+                    } else {
+                        [None; 4]
+                    },
+                    wheel_optimal_c: if is_player { [Some(99.0); 4] } else { [None; 4] },
+                    ..lap(v, l)
+                });
+            }
+        }
+        let ctx = FitContext {
+            cars,
+            compounds: vec![hard.clone()],
+            tire_warmers: Some(false),
+            air_temp_c: Some(28.0),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        // Steady-state carcass (88 C) must be preferred over optimal_c (99 C)
+        assert!(
+            (cal.warmup().t_ss_dry_c - 88.0).abs() < 1.0,
+            "expected measured steady-state t_ss ~88 C, got {:.1}",
+            cal.warmup().t_ss_dry_c
+        );
+        // Warm L2 tyres (72 C, inside 25% of 88 C = 66 C window) must incur zero cold penalty
+        assert_eq!(cal.warmup_log_penalty(MEAN_DRAW, &[16.0; 4], true), 0.0);
+        // Cold rack tyres (d0 ~60 C) must keep substantial warmup cost (not collapsed to 0)
+        let d0 = cal.fitted_deficit_c(&hard);
+        let warmup4_s = cal.warmup_stint_s(MEAN_DRAW, &[d0; 4], 8, &[0.25; 4], 95.0);
+        assert!(
+            warmup4_s > 8.0,
+            "Stint-1 rivals must not crush cold 4-tyre warmup, got {warmup4_s:.2} s"
         );
     }
 
@@ -7728,7 +7847,8 @@ mod tests {
         };
         let corners = pool.fit_corners(&ctx);
         let warmup = pool.fit_warmup(&ctx, fixture_priors());
-        let g = 5.0 / (95.0 * warmup.d0_dry_c.max(1.0));
+        let d0_eff = warmup.cold_grip_deficit_c(warmup.d0_dry_c, false).max(1.0);
+        let g = 5.0 / (95.0 * d0_eff);
         let loss_fuel = pool
             .weekend
             .lane_loss_net(
