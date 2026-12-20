@@ -56,7 +56,8 @@ use commentary::{
 use futures::future::join_all;
 use proactive::{CallOutcome, CallPriority, CallStatus, QueuedCall};
 use scheduler::{
-    Release, SchedulerContext, SpeechScheduler, TrackNow, asked_since, is_proactive_stale,
+    CommentaryCheck, Release, SchedulerContext, SpeechScheduler, TrackNow, asked_since,
+    is_commentary_stale, is_proactive_stale,
 };
 use timeline::Timeline;
 use tokio::{
@@ -531,8 +532,8 @@ pub struct Playback {
     /// The proactive call it says, if it's one, and when it reached the scheduler: reported
     /// played once it starts, and dropped if it leaves the line before
     proactive: Option<(QueuedCall, Instant)>,
-    /// The commentary's remark it says, if it's one
-    remark: Option<QueuedCommentary>,
+    /// The commentary's remark it says, if it's one, and when it reached the scheduler
+    remark: Option<(QueuedCommentary, Instant)>,
 }
 
 /// How long the answer at the front waits on its turn, with nothing to play, before another
@@ -1055,7 +1056,7 @@ impl Engineer {
                 status: CallStatus::Dropped,
             });
         }
-        if let Some(remark) = playback.remark
+        if let Some((remark, _)) = playback.remark
             && !playback.started
         {
             self.remark_outcome(remark.id, CommentaryOutcome::Dropped);
@@ -1236,9 +1237,11 @@ impl Engineer {
     /// spotter speaks; releasing it resumes `RESUME_BEHIND` before where it stopped, or from the
     /// sentence's start if that sentence began since then.
     pub fn hold(&mut self, held: bool) {
-        // Back from the spotter: a proactive call it cut into carries on only if it still holds
+        // Back from the spotter: a proactive call or commentary remark it cut into carries on
+        // only if it still holds
         if self.spotter_held && !held {
             self.drop_stale_proactive_front();
+            self.drop_stale_commentary_front();
         }
         self.spotter_held = held;
         self.hold_front();
@@ -1257,6 +1260,42 @@ impl Engineer {
         let now = self.now();
         if is_proactive_stale(call, *enqueued, track.as_ref(), top.as_deref(), now, false, false) {
             log::info!("Dropped proactive call {} as stale after the spotter", call.id);
+            self.drop_front();
+        }
+    }
+
+    /// What [`is_commentary_stale`] checks a commentary remark against
+    fn commentary_check<'a>(
+        &self,
+        track: Option<&'a TrackNow>,
+        now_wall: Instant,
+        epoch_crossed: bool,
+    ) -> CommentaryCheck<'a> {
+        let pulse = self.progress.as_ref().and_then(|progress| progress.pulse.as_ref());
+        CommentaryCheck {
+            now_wall,
+            track,
+            epoch_crossed,
+            car_trouble_since_s: self.car_trouble_since_s,
+            last_impact_s: pulse.and_then(|pulse| Some(pulse.session_time_s - pulse.last_impact_ago_s?)),
+            player_finished: pulse.is_some_and(|pulse| pulse.player_finished),
+            class_position: pulse.and_then(|pulse| pulse.class_position),
+        }
+    }
+
+    /// Drops the commentary remark at the front of the line if it's no longer worth saying (see
+    /// [`is_commentary_stale`]), the rest of it unsaid
+    fn drop_stale_commentary_front(&mut self) {
+        let Some((remark, enqueued)) = self.line.front().and_then(|p| p.remark.as_ref()) else {
+            return;
+        };
+        let track = self.track_now();
+        let check = self.commentary_check(track.as_ref(), self.now(), self.epoch_crossed);
+        if is_commentary_stale(remark, *enqueued, &check) {
+            log::info!(
+                "Dropped commentary remark {} as stale after the spotter",
+                remark.id
+            );
             self.drop_front();
         }
     }
@@ -1300,11 +1339,14 @@ impl Engineer {
     }
 
     /// Holds the front of the line as [`Self::held`] says, whichever answer is there. Nothing
-    /// is done when it's already so (see [`Playback::set_held`]). A commentary remark doesn't wait:
-    /// cut into, the rest of it goes unsaid.
+    /// is done when it's already so (see [`Playback::set_held`]). A commentary remark gives way
+    /// when the pilot talks (or the talk button beeps), dropping the rest; the spotter pauses it,
+    /// and it resumes after if it still holds.
     fn hold_front(&mut self) {
         let held = self.held();
-        if held && self.line.front().is_some_and(|playback| playback.remark.is_some()) {
+        if (self.talking || self.beeping)
+            && self.line.front().is_some_and(|playback| playback.remark.is_some())
+        {
             self.drop_front();
         }
         let Some(playback) = self.line.front_mut() else {
@@ -1779,15 +1821,23 @@ impl Engineer {
         } else if trouble == (false, false, false) {
             self.car_trouble_since_s = None;
         }
-        let last_impact_s = (self.progress.as_ref())
-            .and_then(|progress| progress.pulse.as_ref())
-            .and_then(|pulse| Some(pulse.session_time_s - pulse.last_impact_ago_s?));
         let (now, pilot_asked_s) = (self.now(), self.pilot_asked_s);
+        let commentary_check = self.commentary_check(track.as_ref(), now, epoch_crossed);
         // A call already let go is checked until it starts, as one parked is
         self.drop_waiting_calls(|call, enqueued| {
             let track = track.as_ref();
             is_proactive_stale(call, enqueued, track, top.as_deref(), now, epoch_crossed, race_over)
                 || asked_since(call, pilot_asked_s)
+        });
+        // Same for a commentary remark, and an epoch crossing drops one paused by the spotter too
+        // (even off track, where `track` is None when the spotter finishes)
+        let spotter_held = self.spotter_held;
+        self.drop_answers(|playback| {
+            let Some((remark, enqueued)) = playback.remark.as_ref() else {
+                return false;
+            };
+            (!playback.started || (epoch_crossed && spotter_held))
+                && is_commentary_stale(remark, *enqueued, &commentary_check)
         });
         // A gap once the answer at the front has waited long enough for `fill_gap` to move what
         // joins the line ahead of it, not a pause between its sentences (on `fill_gap`'s clock)
@@ -1806,14 +1856,10 @@ impl Engineer {
             turn_active: self.turn.is_some(),
             epoch_crossed,
             race_over,
-            car_trouble_since_s: self.car_trouble_since_s,
-            last_impact_s,
-            player_finished: (self.progress.as_ref())
-                .and_then(|progress| progress.pulse.as_ref())
-                .is_some_and(|pulse| pulse.player_finished),
-            class_position: (self.progress.as_ref())
-                .and_then(|progress| progress.pulse.as_ref())
-                .and_then(|pulse| pulse.class_position),
+            car_trouble_since_s: commentary_check.car_trouble_since_s,
+            last_impact_s: commentary_check.last_impact_s,
+            player_finished: commentary_check.player_finished,
+            class_position: commentary_check.class_position,
             pilot_asked_s,
         };
         let (schedule, progress) = (&self.schedule, &self.progress);
@@ -1847,10 +1893,14 @@ impl Engineer {
                 answer: (answer, incomplete),
                 audio,
             }) => self.queue_scheduled(SpeechOutput::ready(audio), answer, incomplete),
-            Some(Release::Commentary { remark, audio }) => {
+            Some(Release::Commentary {
+                remark,
+                enqueued,
+                audio,
+            }) => {
                 log::info!("Saying commentary remark {}: {}", remark.id, remark.text);
                 let mut playback = Playback::new(SpeechOutput::ready(audio), true);
-                playback.remark = Some(remark);
+                playback.remark = Some((remark, enqueued));
                 self.queue(playback);
             }
             None => {}
@@ -3215,7 +3265,7 @@ impl Engineer {
             if !std::mem::replace(&mut playback.started, true) {
                 first_audio = (playback.proactive.as_ref())
                     .map(|(call, _)| (call.id, call.candidate.text.clone()));
-                first_remark = playback.remark.clone();
+                first_remark = playback.remark.as_ref().map(|(remark, _)| remark.clone());
             }
             playback.flushed = false;
             playback.waiting_since = None;
@@ -8134,29 +8184,105 @@ mod tests {
     }
 
     #[test]
-    fn spotter_interrupting_playing_commentary_drops_remainder_instead_of_resuming() {
-        let playing = |engineer: &mut Engineer| {
+    fn spotter_interrupting_playing_commentary_resumes_only_while_it_holds() {
+        let playing = |engineer: &mut Engineer, r: QueuedCommentary| {
             let mut playback = Playback::new(SpeechOutput::ready(piece()), true);
-            playback.remark = Some(remark(1));
+            playback.remark = Some((r, engineer.now()));
             playback.started = true;
             engineer.line.push_back(playback);
             assert!(engineer.is_speaking());
         };
-        // The spotter, the pilot and the talk button's beep
-        let holds: [fn(&mut Engineer); 3] = [|e| e.hold(true), |e| e.talk(true), |e| e.beep(true)];
-        for hold in holds {
+
+        // Still the session it was written in, or another since: spotter pauses it, and on release
+        // it resumes if still valid or drops if stale
+        for (epoch, kept) in [(1, true), (2, false)] {
             let mut engineer = Engineer::new(reqwest::Client::new(), None);
-            playing(&mut engineer);
-            hold(&mut engineer);
-            assert!(engineer.line.is_empty());
-            // It was heard: reported when it started, not dropped
-            assert!(engineer.remark_outcomes.is_empty());
+            engineer.track = Some(TrackNow { epoch, ..straight() });
+            playing(&mut engineer, remark(1));
+            engineer.hold(true);
+            assert_eq!(engineer.line.len(), 1, "epoch {epoch}");
+            assert!(engineer.line[0].held, "epoch {epoch}");
+            engineer.hold(false);
+            assert_eq!(engineer.line.len(), usize::from(kept), "epoch {epoch}");
+            if kept {
+                assert!(!engineer.line[0].held, "epoch {epoch}");
+            }
+            // Heard in part: reported when it started, never dropped
+            assert!(engineer.remark_outcomes.is_empty(), "epoch {epoch}");
+        }
+
+        // Car trouble arising during the spotter call drops the remainder on release
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(straight());
+        playing(&mut engineer, remark(1));
+        engineer.hold(true);
+        assert_eq!(engineer.line.len(), 1);
+        engineer.car_trouble_since_s = Some(105.0);
+        engineer.hold(false);
+        assert!(engineer.line.is_empty());
+        assert!(engineer.remark_outcomes.is_empty());
+
+        // Losing the position a pass/battle remark is about drops it on release
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.frame();
+        scripted.engineer.track = Some(straight());
+        playing(
+            &mut scripted.engineer,
+            QueuedCommentary {
+                place: Some(3),
+                ..remark(1)
+            },
+        );
+        scripted.engineer.hold(true);
+        scripted.engineer.progress.as_mut().unwrap().pulse.as_mut().unwrap().class_position =
+            Some(4);
+        scripted.engineer.hold(false);
+        assert!(scripted.engineer.line.is_empty());
+        assert!(scripted.engineer.remark_outcomes.is_empty());
+
+        // Crossing into another epoch while paused off track (track = None) drops the remark
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        playing(&mut engineer, remark(1));
+        engineer.hold(true);
+        engineer.epoch_crossed = true;
+        engineer.release_parked(true);
+        assert!(engineer.line.is_empty());
+        assert!(engineer.remark_outcomes.is_empty());
+
+        // Unstarted remark held by the spotter and going stale is reported Dropped
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(TrackNow { epoch: 2, ..straight() });
+        let mut playback = Playback::new(SpeechOutput::ready(piece()), true);
+        playback.remark = Some((remark(7), engineer.now()));
+        engineer.line.push_back(playback);
+        engineer.hold(true);
+        assert_eq!(engineer.line.len(), 1);
+        engineer.hold(false);
+        assert!(engineer.line.is_empty());
+        assert_eq!(engineer.remark_outcomes, [(7, CommentaryOutcome::Dropped)]);
+
+        // The pilot talking or the talk button's beep drops a playing or spotter-paused remark
+        let drops: [fn(&mut Engineer); 2] = [|e| e.talk(true), |e| e.beep(true)];
+        for drop_via in drops {
+            for paused in [false, true] {
+                let mut engineer = Engineer::new(reqwest::Client::new(), None);
+                engineer.track = Some(straight());
+                playing(&mut engineer, remark(1));
+                if paused {
+                    engineer.hold(true);
+                    assert_eq!(engineer.line.len(), 1);
+                }
+                drop_via(&mut engineer);
+                assert!(engineer.line.is_empty(), "paused: {paused}");
+                // It was heard: reported when it started, not dropped
+                assert!(engineer.remark_outcomes.is_empty(), "paused: {paused}");
+            }
         }
 
         // The analyst's urgent call cuts in too; a normal one waits for its end
         for (priority, cut) in [(CallPriority::Urgent, true), (CallPriority::Normal, false)] {
             let mut scripted = Scripted::recorded_with(VOICES);
-            playing(&mut scripted.engineer);
+            playing(&mut scripted.engineer, remark(1));
             scripted.analyst_says(AnalystEvent::Call(proactive_call(1, priority)));
             assert_eq!(scripted.engineer.line.is_empty(), cut);
         }
