@@ -8,7 +8,7 @@ The page is deleted when the branch merges into `master`.
 
 ## Why
 
-Today one model conversation (Haiku 5.5 on Bono Cloud) does every job in one pass:
+Today one model conversation on Bono Cloud does every job in one pass:
 
 - it finds the data, by writing SQL against the derived tables;
 - it does the arithmetic;
@@ -17,8 +17,7 @@ Today one model conversation (Haiku 5.5 on Bono Cloud) does every job in one pas
 
 It follows a dense rulebook (`skill/SKILL.md`) and a per-question snapshot. Each failure has
 tended to become another rule. At `low` effort it is fast but fails hard and unplanned questions.
-At `high` it is accurate but slow on everything. A router choosing the effort per question was
-the latest attempt to fix this inside the same design.
+At `high` it is accurate but slow on everything.
 
 v2 splits those jobs. Code works problems out continuously in the background. Models read the
 results and judge.
@@ -48,12 +47,6 @@ results and judge.
   - a racing query language that replaces SQL with combinable domain tools;
   - a crew of specialist prompts behind a dispatcher.
 - **Rejected for this job:**
-  - **Laya and Jev:** Laya can't do the arithmetic and is weak without fine-tuning. Jev routing
-    (previously planned for System #5) was also replaced in `ENGINEER_V2_ANSWER_PATH.md`: it
-    cannot extract values from speech or produce the `wake_analyst` summary, is sensitive to JSON
-    field order, and is unnecessary once `strategy_now` and `brief_now` cover routine race calls
-    and a parallel zero-thinking LLM Orchestrator + Speculative Easy gives zero added routing
-    latency.
   - **Automatic prompt search against the evals:** it tunes to the tests.
   - **Search-based driving coaching:** the corner data isn't precise enough yet.
 - **Deferred:**
@@ -69,12 +62,9 @@ results and judge.
   under `%LOCALAPPDATA%\bono\recordings\<sim>\` (or a user-chosen folder), finalized after the
   simulator exits and managed through the Recordings window. Cross-weekend history still needs a
   multi-recording reader or cloud store (see **Race history**).
-- **Bono Cloud's request settings live in bono-web**, not in this repo:
-  - the request code: `src/lib/cloud-protocol.ts` and `src/lib/cloud-api.ts`;
-  - the effort: `CLOUD_REASONING_EFFORT` in `wrangler.jsonc`;
-  - the docs: `docs/cloud-ai.md`.
-
-  A server-side part is designed together with that repo.
+- **Bono Cloud is used only through its public API**, under `/api/cloud/v1`. The website chooses
+  the model and its settings; the app relies only on what it sends and what comes back. A change to
+  that contract is designed together with the website.
 - **`AGENTS.md` applies:**
   - Nothing blocks the UI thread. The strategy engine and the scheduler run on background threads
     and share results behind short locks.
@@ -124,12 +114,12 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
    - Rival stop projections, and how surprising a rival's stop was, come from the same
      simulations.
 3. **Analyst and brief.** Designed in [ENGINEER_V2_ANALYST.md](ENGINEER_V2_ANALYST.md). A slow,
-   high-judgment (above-Haiku) background strategist on Bono Cloud, active in Race sessions only
+   high-judgment background strategist on Bono Cloud, active in Race sessions only
    and woken only at inflection points (FCY/phase changes, damage/overheating, penalties, held
    strategy flips, weather/rival surprises, pit milestones, brief invalidation, or strategy-relevant
    pilot radio remarks) rather than every lap.
    - Desktop runs a single-flight tool loop against a provider-neutral `POST /api/cloud/v1/analyst`
-     endpoint in `bono-web`, with `score_custom_plan` and read-only derived-table `sql` (max 4 calls
+     endpoint, with `score_custom_plan` and read-only derived-table `sql` (max 4 calls
      per wake).
    - It judges what the strategy engine doesn't model: safety cars / FCY, pilot radio feel and
      intent, reliability/overheating risks, deferred v1 limits, multi-step fixed schedules via
@@ -140,20 +130,19 @@ recorder SQLite ──▶ derived tables (exist: src/engineer/tool/derived.rs)
      `INVALIDATE_WHEN` tags — never volatile live figures.
    - It writes the words of proactive calls in the pilot's language without repeating the spotter.
 4. **Answer path.** Designed in [ENGINEER_V2_ANSWER_PATH.md](ENGINEER_V2_ANSWER_PATH.md). Replaces
-   the earlier Jev + compiled-analysis + prepared-answers sketch (`strategy_now` and `brief_now`
+   the earlier compiled-analysis and prepared-answers sketch (`strategy_now` and `brief_now`
    already cover pre-computed race strategy and event calls):
-   - **Parallel Orchestrator + Speculative Easy (`POST /api/cloud/v1/answer`):** on a pilot turn,
-     `bono-web` starts a zero-thinking Orchestrator (`easy | hard`, tailored `ack`, `wake_analyst`)
-     in parallel with a buffered Speculative Easy model reading an **enriched v2 snapshot**
-     (`cmd_quick` + tyre wear/brakes, own/leader laps, damage/engine temps, `weather_now`,
-     `strategy_now`, `brief_now`). If `easy` (~78% of all turns, ~82% in Race), Easy flushes with
-     zero added latency (tools: `pit`, simple time/lap/session `schedule`, backup server-intercepted
-     `escalate`).
-   - **Hard route:** if `hard` (corner loss & coaching, setup/balance, rival/field/sector history,
-     strategy what-ifs, 50 Hz incident traces, track layout, SQL conditional `schedule`, or
-     stale-brief wrenches), `bono-web` aborts Easy, emits Orchestrator's tailored `ack` once Hard is
-     admitted, and streams a stronger Hard model with `score_custom_plan`, derived + raw 50 Hz
-     `sql`, `track`, `schema`, `pit`, and full `schedule`.
+   - **One answer turn (`POST /api/cloud/v1/answer`):** on a pilot turn the app sends its prompts
+     and an **enriched v2 snapshot** (`cmd_quick` + tyre wear/brakes, own/leader laps,
+     damage/engine temps, `weather_now`, `strategy_now`, `brief_now`). The website has the turn
+     answered by Easy or Hard and streams the reply over SSE, with a `wake_analyst` remark when the
+     pilot told something the analyst should hear.
+   - **Easy:** answers routine turns from the snapshot (tools: `pit`, simple time/lap/session
+     `schedule`, `escalate` to hand the turn to Hard).
+   - **Hard:** for corner loss and coaching, setup/balance, rival/field/sector history, strategy
+     what-ifs, 50 Hz incident traces, track layout, SQL conditional `schedule` and stale-brief
+     wrenches. Its acknowledgement is said while it works, and it has `score_custom_plan`, derived +
+     raw 50 Hz `sql`, `track`, `schema`, `pit` and full `schedule`.
    - **Cross-model continuity:** desktop keeps a provider-neutral spoken transcript (including
      actually-played proactive calls) across turns and echoes signed `turn_state` within a turn's
      tool loop, preserving acknowledgements, mid-turn steering, reply-language rules, and scheduled
@@ -284,18 +273,13 @@ Each one is owned by one thread and read by the others.
 | **Settled and built** ([ENGINEER_V2_STRATEGY.md](ENGINEER_V2_STRATEGY.md#outputs--connections-owned-here-to-replace-two-rows-in-engineer_v2md); the history digests from Bono Cloud aren't built yet). Plans, in races: the top 3 moves, plus `stay out` and the best `box now` always, each with the expected class position and laps or time at the flag (p10–p90), the chance of running dry, the paired lead over the next move ± error in positions and in seconds (plus `lead_over_distinct_call` on rank 1 over the best distinct unconditional call, [ENGINEER_V2_PROACTIVE.md](ENGINEER_V2_PROACTIVE.md)), how many restarts it has led, what it hinges on and what typically follows. `score_custom_plan` scores a lap-1 move or a fixed stop schedule for the analyst on the same simulated races. Reads, in every session: our pace by compound at the current wetness (with spread and source), fuel or energy per lap, tyre life, the recent pace residual and pit costs. Per class rival, in races and from the same simulations: the next stop lap (median, p10–p90), the likely compound, and the modelled stop chance on the lap a rival actually pitted. Behind one short lock, mirrored into the `strategy_now` derived table | Strategy engine | Analyst, answer path, proactive calls |
 | **Settled and built** ([ENGINEER_V2_WEATHER.md](ENGINEER_V2_WEATHER.md#connections-owned-here-mirrored-in-engineer_v2md)). Weather scenarios: the engineer tool's `weather()` gives a `WeatherNow`, holding the live `WeatherState`, the `Forecast` and the fitted numbers. The search's rollouts call `scenario::advance` on them, after `start_scenario`, with their own random source. The state and the outlook are on the forecast's clock (session time minus the green flag's in races, else session time); `at`, the state's time, is a session time. Surprise: in the same `WeatherNow`, a forecast score, a plan score (none when the change isn't judged: no scenarios drawn before it, or past their horizon), a short label and the change's session time, scored at each rain change that holds 10 s and each wetness step change, against scenarios drawn at each of the player's lap starts. LMU only. The `weather_now` derived table for the analyst and the answer path. Learning: each LMU session's log is read with `history::extract(conn, epoch, upto)`, `upto` being the forecast and rules generations seen while the session ran | Weather model | Strategy engine, proactive calls, analyst, answer path |
 | **Settled** ([ENGINEER_V2_ANALYST.md](ENGINEER_V2_ANALYST.md)). Race digest sent per stateless wake (untrusted-telemetry framed): header/wake triggers + since-last-wake diff, `strategy_now`, `weather_now`, live car/rules/pit-menu state (`cmd_quick` + `LmuPit::read()` + static `tires_in_garage`), previous brief, recent pilot remarks, recent spotter calls, and last emitted proactive call. Brief published behind a short lock and mirrored into 1-row derived table `brief_now` (`posture`: `trust_engine` \| `override_engine` \| `wait_and_see`, `call`, `why`, `pilot_context`, `contingencies`, machine-checkable `invalidate_when` tags + note; no volatile live figures). Expects a lightweight `wake_analyst` flag + 1-line remark summary from Answer Path when the pilot reports car feel, intent, or constraints | Analyst and brief | Answer path, proactive calls |
-| **Settled** ([ENGINEER_V2_ANSWER_PATH.md](ENGINEER_V2_ANSWER_PATH.md)). Answer Path contract (replaces Jev, compiled-analysis catalogue, and prepared answers): provider-neutral SSE `POST /api/cloud/v1/answer` running a parallel zero-thinking Orchestrator (`{ route, ack, wake_analyst }`) + buffered Speculative Easy; enriched v2 snapshot (`cmd_quick` + tyre wear/brakes, own/leader laps, damage/engine temps, `weather_now`, `strategy_now` with `STRATEGY` fallback, `brief_now`); Easy tools (`pit`, simple time/lap/session `schedule`, server-intercepted `escalate`); Hard tools (`score_custom_plan`, derived + raw 50 Hz `sql`, `track`, `schema`, `pit`, full `schedule`); `mode: "scheduled"` for fired requests; outgoing `wake_analyst` summary to Analyst; incoming actually-played proactive calls appended to the spoken transcript | Answer path | Evaluation, Analyst, Proactive calls |
+| **Settled** ([ENGINEER_V2_ANSWER_PATH.md](ENGINEER_V2_ANSWER_PATH.md)). Answer Path contract (replaces the compiled-analysis catalogue and prepared answers): provider-neutral SSE `POST /api/cloud/v1/answer`, answered by Easy or Hard, with `ack` and `wake_analyst`; enriched v2 snapshot (`cmd_quick` + tyre wear/brakes, own/leader laps, damage/engine temps, `weather_now`, `strategy_now` with `STRATEGY` fallback, `brief_now`); Easy tools (`pit`, simple time/lap/session `schedule`, `escalate`); Hard tools (`score_custom_plan`, derived + raw 50 Hz `sql`, `track`, `schema`, `pit`, full `schedule`); `mode: "scheduled"` for fired requests; outgoing `wake_analyst` summary to Analyst; incoming actually-played proactive calls appended to the spoken transcript | Answer path | Evaluation, Analyst, Proactive calls |
 | **Settled** ([ENGINEER_V2_PROACTIVE.md](ENGINEER_V2_PROACTIVE.md)). `ProactiveCallCandidate`: `text` (single-line plain TTS, `<= 40` words), `lang`, `priority` (`urgent` \| `normal`), `deadline` (`pit_entry_this_lap` \| `end_of_lap` \| `after_laps:<N>` \| `after_seconds:<N>`), `invalidate_when` (reusing `InvalidateTag`). Desktop wraps in `QueuedCall` with `id`, `baseline` (`BriefCheckState` + time), `epoch`, and optional `strategy_move_id` (`TrustEngine` depth-1 flips only); reports `CallOutcome` (`pending` \| `played` \| `dropped`) back to the Analyst for `LAST_PROACTIVE_CALL`, and invokes the played-call hook only on `played` (for Answer Path's `SpokenTranscript`). Shared `ProactiveThresholds` read by `feed.rs`, `analyst/gate.rs`, and `analyst/worker.rs` | Proactive calls | Analyst, answer path, strategy engine |
 | **Settled and built**. Session mood: `MoodNow` (level, score, reasons and the epoch it's about) on the engineer tool, with the `Spicy` style only. `cmd_quick` has it as one `MOOD` line and the race digest as `MOOD:`. Urgent calls ignore it | Commentary | Answer path, analyst |
 | Saved recordings in Bono Cloud: for which accounts, when they upload, how history is found and read across them | This page (see **Race history**) | Strategy engine |
 
 ## Earlier findings to carry over
 
-- **Jev's input (archived — Jev replaced by parallel LLM Orchestrator in `ENGINEER_V2_ANSWER_PATH.md`; kept for historical reference):**
-  - The 2026-11-28 Jev experiments used the three earlier spoken exchanges, oldest first, with the
-    new question last, a threshold of 0.9, and explicit field order (field order moved Jev's scores).
-- **Recorded questions for routing work:** 1,524, plus 776 audited production turns from PostHog
-  (2026-11-04 to 2026-12-04), used to benchmark the v2 Orchestrator, Easy, and Hard models.
 - **Existing evaluation tools:**
   - the eval cases/notes (`skill/evals/`) and `answer_tools_stdio` in `src/engineer/tool.rs`;
   - synthetic fixtures, including races that change between dry and wet:
