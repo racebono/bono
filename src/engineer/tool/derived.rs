@@ -1964,6 +1964,20 @@ pub(super) fn sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
     })
 }
 
+/// Summary of a car's pit-lane samples on a single lap, tracked incrementally so `feed::stop_record`
+/// avoids scanning unindexed `telemetry` across two full laps after every pit stop.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PitSpan {
+    pub entry_id: i64,
+    pub exit_id: i64,
+    pub fuel_in: Option<f64>,
+    pub fuel_out: Option<f64>,
+    pub energy_in: Option<f64>,
+    pub energy_out: Option<f64>,
+    pub stopped_first_t: Option<f64>,
+    pub stopped_last_t: Option<f64>,
+}
+
 /// One lap of one car in the current session.
 #[derive(Clone)]
 pub(super) struct Lap {
@@ -2001,6 +2015,7 @@ pub(super) struct Lap {
     pub corner_same_class_close: bool,
     pub wear_start: [Option<f64>; 4],
     pub wear_end: [Option<f64>; 4],
+    pub pit_span: Option<PitSpan>,
 }
 
 impl Lap {
@@ -2374,6 +2389,8 @@ struct LapBuild {
     rises: Vec<[Rises; 4]>,
     /// Per-corner traffic cached when passes are written (preserves class/gap if a rival later pits)
     corner_traffic: Vec<Option<CornerTraffic>>,
+    /// Pit-lane entry/exit fuel, energy, and stopped time span on this lap
+    pit_span: Option<PitSpan>,
 }
 
 impl LapBuild {
@@ -2413,6 +2430,7 @@ impl LapBuild {
             next_mark: layout.map_or(f64::INFINITY, |layout| next_mark(layout, 0.0)),
             rises: vec![[Rises::default(); 4]; corners],
             corner_traffic: vec![None; corners],
+            pit_span: None,
         }
     }
 
@@ -2430,6 +2448,42 @@ impl LapBuild {
         }
         self.invalid |= sample.invalid;
         self.pit |= sample.in_pit;
+        if sample.in_pit {
+            let stopped_t = sample
+                .speed
+                .filter(|s| *s < feed::STOPPED_MS)
+                .and(sample.session_time);
+            match &mut self.pit_span {
+                None => {
+                    self.pit_span = Some(PitSpan {
+                        entry_id: sample.id,
+                        exit_id: sample.id,
+                        fuel_in: sample.fuel,
+                        fuel_out: sample.fuel,
+                        energy_in: sample.energy,
+                        energy_out: sample.energy,
+                        stopped_first_t: stopped_t,
+                        stopped_last_t: stopped_t,
+                    });
+                }
+                Some(span) => {
+                    if sample.id < span.entry_id {
+                        span.entry_id = sample.id;
+                        span.fuel_in = sample.fuel;
+                        span.energy_in = sample.energy;
+                    }
+                    if sample.id > span.exit_id {
+                        span.exit_id = sample.id;
+                        span.fuel_out = sample.fuel;
+                        span.energy_out = sample.energy;
+                    }
+                    if let Some(t) = stopped_t {
+                        span.stopped_first_t = Some(span.stopped_first_t.map_or(t, |m| m.min(t)));
+                        span.stopped_last_t = Some(span.stopped_last_t.map_or(t, |m| m.max(t)));
+                    }
+                }
+            }
+        }
         if sample
             .speed
             .is_some_and(|speed| !self.top_speed.is_some_and(|top| top >= speed))
@@ -2807,6 +2861,7 @@ impl LapBuild {
             corner_same_class_close: false,
             wear_start,
             wear_end,
+            pit_span: self.pit_span,
         })
     }
 }
@@ -4936,8 +4991,9 @@ pub(super) struct Stream {
     track_length: Option<f64>,
     /// Last `car_state.id` consumed into `Car.states` (initialized per session/rewind)
     car_state_cursor: Option<i64>,
-    /// Cached check for whether `car_state` has `track_limits_steps`
-    car_state_has_tl_steps: Option<bool>,
+    /// Latest full `car_state` row per car (`(telemetry_id, Row)`), maintained sequentially so
+    /// `write_car_now` avoids cold-chunk `car_state` lookups for every opponent
+    latest_car_state: HashMap<i64, (i64, Row)>,
     /// The epoch's full course yellows: from when until when, the one still on until infinity
     cautions: Vec<(f64, f64)>,
     /// The epoch's track wetness and rain (fractions), as (session time, value) at each change
@@ -4954,6 +5010,12 @@ pub(super) struct Stream {
     /// Latest full `standings` row per car in the current session, maintained sequentially so
     /// `refresh_now` avoids `Scoring::load`'s 60,000-row backwards scan
     latest_standings: BTreeMap<i64, Row>,
+    /// Latest `standing_sector` rows per car (`(standing_id, rows)`), maintained alongside
+    /// `latest_standings` so `write_sectors` avoids cold-chunk lookups for every car
+    latest_standing_sectors: HashMap<i64, (i64, Vec<Row>)>,
+    /// Latest positive `estimated_lap_time` per car seen in `standings`, used to seed `Feed`
+    /// without a full-table `GROUP BY` scan
+    latest_estimated_lap_time: BTreeMap<i64, f64>,
     /// `(data_version, max_telemetry, max_standings)` when `latest_standings` was last synced, to
     /// detect in-place `UPDATE standings` edits without overhead during append-only live recording
     standings_ver: Option<(i64, i64, i64)>,
@@ -5379,6 +5441,7 @@ impl Stream {
         self.opening_lap = OpeningLap::default();
         self.cursor = self.session_start - 1;
         self.car_state_cursor = None;
+        self.latest_car_state.clear();
         self.last_row = None;
         self.player_t = None;
         self.sector_lines.clear();
@@ -5486,6 +5549,7 @@ impl Stream {
         self.session_cursor = epoch.session_from - 1;
         self.track_length = None;
         self.car_state_cursor = None;
+        self.latest_car_state.clear();
         self.cautions.clear();
         self.wetness.clear();
         self.rain.clear();
@@ -5494,6 +5558,8 @@ impl Stream {
         self.standings_cursor = epoch.standings_from - 1;
         self.standings_t = None;
         self.latest_standings.clear();
+        self.latest_standing_sectors.clear();
+        self.latest_estimated_lap_time.clear();
         self.standings_ver = None;
         self.compounds.clear();
         self.classes.clear();
@@ -5925,30 +5991,21 @@ impl Stream {
             == Some("race");
         let behind = standings.len() as i64 == CHUNK;
         // Bulk-load `standing_sector` for this chunk in one sequential PK range scan instead of
-        // jumping back to cold `BONOVFS1` chunks per completed lap.
-        let mut chunk_sectors: HashMap<i64, Vec<Option<f64>>> = HashMap::new();
+        // jumping back to cold `BONOVFS1` chunks per completed lap or per `refresh_now`.
+        let mut chunk_sectors: HashMap<i64, Vec<Row>> = HashMap::new();
         if let (Some(first_id), Some(last_id)) = (
             standings.first().and_then(|r| r.i("id")),
             standings.last().and_then(|r| r.i("id")),
         ) {
-            let mut stmt = conn.prepare_cached(
-                "SELECT standing_id, sector, last_lap FROM standing_sector \
-                 WHERE standing_id BETWEEN ?1 AND ?2 ORDER BY standing_id, sector",
-            )?;
-            let mut srows = stmt.query(params![first_id, last_id])?;
-            while let Some(s) = srows.next()? {
-                let sid: i64 = s.get(0)?;
-                let Some(sector) = s
-                    .get::<_, Option<i64>>(1)?
-                    .and_then(|sec| usize::try_from(sec).ok())
-                else {
-                    continue;
-                };
-                let sectors = chunk_sectors.entry(sid).or_default();
-                if sectors.len() <= sector {
-                    sectors.resize(sector + 1, None);
+            for s in rows(
+                conn,
+                "SELECT * FROM standing_sector WHERE standing_id BETWEEN ?1 AND ?2 \
+                 ORDER BY standing_id, sector",
+                params![first_id, last_id],
+            )? {
+                if let Some(sid) = s.i("standing_id") {
+                    chunk_sectors.entry(sid).or_default().push(s);
                 }
-                sectors[sector] = s.get::<_, Option<f64>>(2)?.filter(|time| *time > 0.0);
             }
         }
         // The cars someone else has taken over, or whose tyres changed, or all of them
@@ -5971,9 +6028,21 @@ impl Stream {
                 self.compounds.clear();
                 self.classes.clear();
                 self.latest_standings.clear();
+                self.latest_standing_sectors.clear();
+                self.latest_estimated_lap_time.clear();
                 everyone = true;
             }
             if let Some(vehicle) = r.i("vehicle_id") {
+                if let Some(sid) = r.i("id") {
+                    let srows = chunk_sectors.get(&sid).cloned().unwrap_or_default();
+                    self.latest_standing_sectors.insert(vehicle, (sid, srows));
+                }
+                if let Some(est) = r
+                    .f("estimated_lap_time")
+                    .filter(|est| est.is_finite() && *est > 0.0)
+                {
+                    self.latest_estimated_lap_time.insert(vehicle, est);
+                }
                 self.latest_standings.insert(vehicle, r.clone());
             }
             if let Some(t) = t {
@@ -6092,7 +6161,21 @@ impl Stream {
                 continue;
             }
             let sectors = chunk_sectors
-                .remove(&self.standings_cursor)
+                .get(&self.standings_cursor)
+                .map(|srows| {
+                    let mut out = Vec::new();
+                    for s in srows {
+                        let Some(sec) = s.i("sector").and_then(|sec| usize::try_from(sec).ok())
+                        else {
+                            continue;
+                        };
+                        if out.len() <= sec {
+                            out.resize(sec + 1, None);
+                        }
+                        out[sec] = s.f("last_lap").filter(|time| *time > 0.0);
+                    }
+                    out
+                })
                 .unwrap_or_default();
             let official = Official {
                 at: ended,
@@ -6206,8 +6289,9 @@ impl Stream {
         Scoring::from_cars(conn, self.epoch, vehicle, cars)
     }
 
-    /// Streams `car_state` rows sequentially up to `last_id` into `Car.states`, avoiding random
-    /// cold-chunk lookups in `LapBuild::lap` and `Writer::write_pass`.
+    /// Streams `car_state` rows sequentially up to `last_id` into `Car.states` and
+    /// `latest_car_state`, avoiding random cold-chunk lookups in `LapBuild::lap`,
+    /// `Writer::write_pass`, and `write_car_now`.
     fn read_car_states(&mut self, conn: &Connection, last_id: i64) -> rusqlite::Result<()> {
         let mut cursor = match self.car_state_cursor {
             Some(c) => c,
@@ -6217,66 +6301,55 @@ impl Stream {
                 start
             }
         };
-        let has_tl = match self.car_state_has_tl_steps {
-            Some(v) => v,
-            None => {
-                let v = conn
-                    .prepare_cached(
-                        "SELECT 1 FROM pragma_table_info('car_state') WHERE name = 'track_limits_steps'",
-                    )?
-                    .exists([])?;
-                self.car_state_has_tl_steps = Some(v);
-                v
-            }
-        };
-        let sql = if has_tl {
-            "SELECT id, telemetry_id, vehicle_id, last_impact_time, track_limits_steps \
-             FROM car_state WHERE id > ?1 ORDER BY id LIMIT ?"
-        } else {
-            "SELECT id, telemetry_id, vehicle_id, last_impact_time, NULL \
-             FROM car_state WHERE id > ?1 ORDER BY id LIMIT ?"
-        };
         loop {
-            let mut stmt = conn.prepare_cached(sql)?;
-            let mut batch = Vec::new();
+            let batch = rows(
+                conn,
+                "SELECT * FROM car_state WHERE id > ?1 ORDER BY id LIMIT ?",
+                params![cursor, CHUNK],
+            )?;
+            let n = batch.len();
             let mut reached_end = false;
-            let mut qrows = stmt.query(params![cursor, CHUNK])?;
-            while let Some(r) = qrows.next()? {
-                let id: i64 = r.get(0)?;
-                let tid: i64 = r.get(1)?;
+            for r in batch {
+                let Some(id) = r.i("id") else {
+                    continue;
+                };
+                let Some(tid) = r.i("telemetry_id") else {
+                    continue;
+                };
                 if tid > last_id {
                     reached_end = true;
                     break;
                 }
                 cursor = id;
-                if let Some(vehicle) = r.get::<_, Option<i64>>(2)? {
-                    batch.push((
-                        vehicle,
-                        CarStatePoint {
-                            telemetry_id: tid,
-                            last_impact_time: r.get(3)?,
-                            track_limits_steps: r.get(4)?,
-                        },
-                    ));
-                }
-            }
-            drop(qrows);
-            let n = batch.len();
-            for (vehicle, point) in batch {
-                let car = self.cars.entry(vehicle).or_default();
-                car.states_tracked = true;
-                // Keep sorted by telemetry_id (monotonic in real recordings; safe on out-of-order tests)
-                if car
-                    .states
-                    .last()
-                    .is_none_or(|last| last.telemetry_id <= point.telemetry_id)
-                {
-                    car.states.push(point);
-                } else {
-                    let pos = car
+                if let Some(vehicle) = r.i("vehicle_id") {
+                    let point = CarStatePoint {
+                        telemetry_id: tid,
+                        last_impact_time: r.f("last_impact_time"),
+                        track_limits_steps: r.i("track_limits_steps"),
+                    };
+                    let car = self.cars.entry(vehicle).or_default();
+                    car.states_tracked = true;
+                    // Keep sorted by telemetry_id (monotonic in real recordings; safe on out-of-order tests)
+                    if car
                         .states
-                        .partition_point(|s| s.telemetry_id <= point.telemetry_id);
-                    car.states.insert(pos, point);
+                        .last()
+                        .is_none_or(|last| last.telemetry_id <= point.telemetry_id)
+                    {
+                        car.states.push(point);
+                    } else {
+                        let pos = car
+                            .states
+                            .partition_point(|s| s.telemetry_id <= point.telemetry_id);
+                        car.states.insert(pos, point);
+                    }
+                    self.latest_car_state
+                        .entry(vehicle)
+                        .and_modify(|entry| {
+                            if tid >= entry.0 {
+                                *entry = (tid, r.clone());
+                            }
+                        })
+                        .or_insert((tid, r));
                 }
             }
             self.car_state_cursor = Some(cursor);
@@ -7429,7 +7502,7 @@ impl Stream {
 
     #[allow(clippy::too_many_arguments)]
     fn write_car_now(
-        &self,
+        &mut self,
         ctx: &Ctx,
         sc: &Scoring,
         frame: &BTreeMap<i64, Row>,
@@ -7441,13 +7514,44 @@ impl Stream {
         fallback: Option<&Fallback>,
     ) -> rusqlite::Result<Option<(Columns, bool)>> {
         let conn = ctx.conn;
-        // The player's own row is the newest, with its car_state values
+        // The player's own row is the newest, with its car_state values. For opponents, reuse the
+        // sequentially-tracked `latest_car_state` to avoid jumping back to cold `BONOVFS1` chunks.
         let telemetry = match vehicle == ctx.vehicle {
             true => Some(ctx.player.clone()),
-            false => frame
-                .get(&vehicle)
-                .map(|r| with_state(conn, r))
-                .transpose()?,
+            false => match frame.get(&vehicle) {
+                None => None,
+                Some(r) => {
+                    let tid = r.i("id");
+                    if let (Some(tid), Some((state_tid, state))) =
+                        (tid, self.latest_car_state.get(&vehicle))
+                        && tid <= self.cursor
+                        && *state_tid <= tid
+                    {
+                        Some(with_state_row(r, state))
+                    } else if let Some(tid) = tid {
+                        match car_state(conn, vehicle, tid)? {
+                            Some(state) => {
+                                let merged = with_state_row(r, &state);
+                                if tid <= self.cursor && self.car_state_cursor.is_some() {
+                                    let stid = state.i("telemetry_id").unwrap_or(0);
+                                    self.latest_car_state
+                                        .entry(vehicle)
+                                        .and_modify(|e| {
+                                            if stid >= e.0 {
+                                                *e = (stid, state.clone());
+                                            }
+                                        })
+                                        .or_insert((stid, state));
+                                }
+                                Some(merged)
+                            }
+                            None => Some(r.clone()),
+                        }
+                    } else {
+                        Some(r.clone())
+                    }
+                }
+            },
         };
         let current = stints.last();
         self.write_car(
@@ -7459,7 +7563,17 @@ impl Stream {
             order,
             current.map(|stint| stint.id),
         )?;
-        write_sectors(ctx, sc, vehicle)?;
+        let cached_sectors = sc
+            .cars
+            .get(&vehicle)
+            .and_then(|st| st.i("id"))
+            .and_then(|id| {
+                self.latest_standing_sectors
+                    .get(&vehicle)
+                    .filter(|(sid, _)| *sid == id)
+                    .map(|(_, rows)| rows.as_slice())
+            });
+        write_sectors(ctx, sc, vehicle, cached_sectors)?;
         let Some(telemetry) = &telemetry else {
             return Ok(None);
         };
@@ -9184,15 +9298,28 @@ fn conditions_line(
 }
 
 /// The car's sector times as of its newest standing.
-fn write_sectors(ctx: &Ctx, sc: &Scoring, vehicle: i64) -> rusqlite::Result<()> {
-    let Some(id) = sc.cars.get(&vehicle).and_then(|st| st.i("id")) else {
-        return Ok(());
+fn write_sectors(
+    ctx: &Ctx,
+    sc: &Scoring,
+    vehicle: i64,
+    cached: Option<&[Row]>,
+) -> rusqlite::Result<()> {
+    let fetched;
+    let sectors = match cached {
+        Some(rows) => rows,
+        None => {
+            let Some(id) = sc.cars.get(&vehicle).and_then(|st| st.i("id")) else {
+                return Ok(());
+            };
+            fetched = rows(
+                ctx.conn,
+                "SELECT * FROM standing_sector WHERE standing_id = ? ORDER BY sector",
+                [id],
+            )?;
+            fetched.as_slice()
+        }
     };
-    for s in rows(
-        ctx.conn,
-        "SELECT * FROM standing_sector WHERE standing_id = ? ORDER BY sector",
-        [id],
-    )? {
+    for s in sectors {
         let Some(sector) = s.i("sector") else {
             continue;
         };
@@ -13454,6 +13581,7 @@ mod tests {
             corner_same_class_close: false,
             wear_start: [Some(wear.0); 4],
             wear_end: [Some(wear.1); 4],
+            pit_span: None,
         }
     }
 
@@ -20716,6 +20844,7 @@ mod tests {
             corner_same_class_close: false,
             wear_start: [None; 4],
             wear_end: [None; 4],
+            pit_span: None,
         };
         let mut lmp2 = Car::default();
         lmp2.finished.push(make_lap(1, 0.0, 90.0));
@@ -20866,15 +20995,27 @@ mod tests {
         // On its own connection, as from the pool
         let quick = bono_sim::recorder::open_read_only(&path).unwrap();
         quick.busy_timeout(Duration::from_secs(1)).unwrap();
+        quick
+            .execute_batch("PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;")
+            .unwrap();
         for what in ["quick, first", "quick, again"] {
             timed(what, || {
                 let _snap = quick.unchecked_transaction().unwrap();
                 let mut out = String::new();
-                if cmd_quick_off_track(&quick, &shared, &mut out)
-                    .unwrap()
-                    .is_none()
-                {
-                    cmd_quick(&Ctx::new(&quick, &shared).unwrap(), &mut out).unwrap();
+                let epoch = active_epoch(&quick).unwrap();
+                match player_telemetry(&quick, epoch).unwrap() {
+                    Some(row_) => {
+                        cmd_quick(&Ctx::from_player(&quick, &shared, epoch, row_).unwrap(), &mut out)
+                            .unwrap();
+                    }
+                    None => {
+                        if cmd_quick_off_track_in(&quick, &shared, epoch, &mut out)
+                            .unwrap()
+                            .is_none()
+                        {
+                            cmd_quick(&Ctx::new(&quick, &shared).unwrap(), &mut out).unwrap();
+                        }
+                    }
                 }
             });
         }

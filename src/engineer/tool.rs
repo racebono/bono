@@ -556,9 +556,13 @@ impl Engineer {
             // One snapshot of the recording: the epoch and its rows as of the same write
             let _snapshot = conn.unchecked_transaction()?;
             let mut out = String::new();
-            let situation = match cmd_quick_off_track(conn, &shared, &mut out)? {
-                Some(situation) => situation,
-                None => cmd_quick(&Ctx::new(conn, &shared)?, &mut out)?,
+            let epoch = active_epoch(conn)?;
+            let situation = match player_telemetry(conn, epoch)? {
+                Some(row_) => cmd_quick(&Ctx::from_player(conn, &shared, epoch, row_)?, &mut out)?,
+                None => match cmd_quick_off_track_in(conn, &shared, epoch, &mut out)? {
+                    Some(situation) => situation,
+                    None => cmd_quick(&Ctx::new(conn, &shared)?, &mut out)?,
+                },
             };
             Ok((out, situation))
         })
@@ -958,6 +962,17 @@ fn car_state(conn: &Connection, vehicle: i64, telemetry_id: i64) -> rusqlite::Re
     )
 }
 
+/// A telemetry row with its car's `car_state` row merged in.
+fn with_state_row(row: &Row, state: &Row) -> Row {
+    let extra = state
+        .columns
+        .iter()
+        .filter(|(name, _)| !STATE_KEYS.contains(&name.as_str()))
+        .map(|(name, &i)| (name.clone(), state.values[i].clone()))
+        .collect();
+    row.with(extra)
+}
+
 /// A telemetry row with its car's car_state values at that row added.
 fn with_state(conn: &Connection, row: &Row) -> rusqlite::Result<Row> {
     let (Some(vehicle), Some(id)) = (row.i("vehicle_id"), row.i("id")) else {
@@ -966,14 +981,7 @@ fn with_state(conn: &Connection, row: &Row) -> rusqlite::Result<Row> {
     let Some(state) = car_state(conn, vehicle, id)? else {
         return Ok(row.clone());
     };
-
-    let extra = state
-        .columns
-        .iter()
-        .filter(|(name, _)| !STATE_KEYS.contains(&name.as_str()))
-        .map(|(name, &i)| (name.clone(), state.values[i].clone()))
-        .collect();
-    Ok(row.with(extra))
+    Ok(with_state_row(row, &state))
 }
 
 const DAMAGE_PARTS: [(&str, &str); 4] = [
@@ -1164,6 +1172,15 @@ impl<'a> Ctx<'a> {
                 "no rows flagged is_player = 1 in this session (spectating, or the player isn't in a car yet)"
             );
         };
+        Self::from_player(conn, shared, epoch, row_)
+    }
+
+    fn from_player(
+        conn: &'a Connection,
+        shared: &'a Shared,
+        epoch: Epoch,
+        row_: Row,
+    ) -> anyhow::Result<Self> {
         let vehicle = row_
             .i("vehicle_id")
             .context("the player's row has no vehicle_id")?;
@@ -1329,8 +1346,11 @@ fn led_past_clock(frame: &BTreeMap<i64, Row>, car: Option<i64>, clock_end: f64) 
 }
 
 impl Scoring {
-    const SCAN: i64 = 4000;
+    const SCAN: i64 = 500;
     const MAX_ROWS: i64 = 60000;
+    /// Stop walking backwards once a full chunk finds no new cars and we have already covered this
+    /// many seconds of race time (retired/garage cars can stop emitting standings for an hour).
+    const STALE_WINDOW_S: f64 = 180.0;
 
     fn new(ctx: &Ctx) -> anyhow::Result<Self> {
         Self::load(ctx.conn, ctx.epoch, Some(ctx.vehicle))
@@ -1353,9 +1373,10 @@ impl Scoring {
         let first = epoch.standings_from.max(1);
         let mut cars = BTreeMap::new();
         let mut hi = scalar::<i64>(conn, "SELECT MAX(id) FROM standings", [])?.unwrap_or(0);
-        let (mut newer_t, mut scanned) = (None::<f64>, 0);
+        let (mut newest_t, mut newer_t, mut scanned) = (None::<f64>, None::<f64>, 0);
         while hi >= first && scanned < Self::MAX_ROWS {
             let lo = (hi - Self::SCAN + 1).max(first);
+            let before_cars = cars.len();
             let mut boundary = false;
             for r in rows(
                 conn,
@@ -1370,15 +1391,20 @@ impl Scoring {
                     boundary = true;
                     break;
                 }
-                if t.is_some() {
-                    newer_t = t;
+                if let Some(t) = t {
+                    newest_t.get_or_insert(t);
+                    newer_t = Some(t);
                 }
                 if let Some(vehicle) = r.i("vehicle_id") {
                     cars.entry(vehicle).or_insert(r);
                 }
             }
             scanned += hi - lo + 1;
-            if boundary || expected.is_some_and(|n| cars.len() as i64 >= n) {
+            let stale_retired = cars.len() == before_cars
+                && newest_t
+                    .zip(newer_t)
+                    .is_some_and(|(top, cur)| top - cur >= Self::STALE_WINDOW_S);
+            if boundary || expected.is_some_and(|n| cars.len() as i64 >= n) || stale_retired {
                 break;
             }
             hi = lo - 1;
@@ -3493,16 +3519,13 @@ fn say_brief(shared: &Shared, out: &mut String) -> (BriefStatus, Option<String>)
 
 /// `quick` before the player's first telemetry row of the session (in the garage or on the grid
 /// before driving, or spectating): what the session, standings, forecast and data thread say
-/// without one. None once there is such a row, and without a session row either.
-fn cmd_quick_off_track(
+/// without one. None without a session row.
+fn cmd_quick_off_track_in(
     conn: &Connection,
     shared: &Shared,
+    epoch: Epoch,
     out: &mut String,
 ) -> anyhow::Result<Option<SituationHeader>> {
-    let epoch = active_epoch(conn)?;
-    if player_telemetry(conn, epoch)?.is_some() {
-        return Ok(None);
-    }
     let sc = Scoring::load(conn, epoch, None)?;
     let Some(session) = &sc.session else {
         return Ok(None);
