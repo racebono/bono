@@ -6730,17 +6730,21 @@ impl Stream {
         let name = session.as_ref().and_then(|s| s.text("track"));
         let session_length = session.as_ref().and_then(|s| s.f("track_length"));
         // Without one, the layout comes from the player's lap (see `find_braking_zones`)
-        let turns = read_track(&shared.path, name).and_then(|mut track| {
+        let found = read_track(&shared.path, name).and_then(|mut track| {
             let length = track_length(&track, session_length).filter(|l| *l > 0.0)?;
             if let Some(applied) = applied_shift(shared, &track) {
                 shift_track(&mut track, applied / length);
             }
+            let pit_entry_m = num(&track, "pitentry").map(|entry| entry.rem_euclid(1.0) * length);
             let turns = track_turns(&track, length);
-            (!turns.is_empty()).then_some((turns, length))
+            (!turns.is_empty()).then_some((turns, length, pit_entry_m))
         });
-        let Some((turns, length)) = turns else {
+        let Some((turns, length, pit_entry_m)) = found else {
             if self.layout.as_ref().is_some_and(|l| l.source == TRACK_DATA) {
                 self.layout = None;
+                if let Some(epoch_track) = &mut self.epoch_track {
+                    epoch_track.pit_entry_m = None;
+                }
                 self.rewind(conn)?;
             }
             return Ok(());
@@ -6748,6 +6752,9 @@ impl Stream {
         let layout = layout(turns, length, TRACK_DATA);
         if self.layout.as_ref() != Some(&layout) {
             self.layout = Some(layout);
+            if let Some(epoch_track) = &mut self.epoch_track {
+                epoch_track.pit_entry_m = pit_entry_m;
+            }
             // Another description (or the first) is lined up with the laps there are, not only
             // the next; moved by a calibration, the same lap again leaves it be (see `calibrate`)
             self.calibrated_laps = None;
@@ -18764,6 +18771,65 @@ mod tests {
             let first = data.stream.layout.as_ref().unwrap().corners[0].apex;
             assert!((first - apex).abs() <= 5.0, "{applied:?}: {first}");
         }
+    }
+
+    /// `TrackNow.pit_entry_m` moves with the description when `calibrate` shifts it mid-epoch
+    /// (after `epoch_track` was already initialized on an earlier tick), and resets if the
+    /// description is removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pit_entry_moves_when_the_description_is_calibrated_mid_epoch() {
+        let (dir, engineer) = super::super::tests::shifted_ring();
+        drop(engineer);
+        let file = dir.path().join(crate::track::TRACK_FILE);
+        let mut track: Json = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        track["pitentry"] = serde_json::json!(0.95);
+        std::fs::write(&file, track.to_string()).unwrap();
+
+        let (shared, mut data) = data_for(&dir);
+        // Hide lap 2+ on the first sync so lap 1 hasn't finished yet, populating `epoch_track`
+        // with the unshifted pit entry (0.95 * 2000 = 1900 m) before calibration can run.
+        let conn = super::super::tests::open_recording(dir.path());
+        let split_id: i64 = conn
+            .query_row("SELECT MIN(id) FROM telemetry WHERE lap = 2", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE saved_tel AS SELECT * FROM telemetry WHERE id >= {split_id};
+             CREATE TEMP TABLE saved_wheel AS SELECT * FROM telemetry_wheel WHERE telemetry_id >= {split_id};
+             DELETE FROM telemetry_wheel WHERE telemetry_id >= {split_id};
+             DELETE FROM telemetry WHERE id >= {split_id};"
+        ))
+        .unwrap();
+        data.sync(&shared).unwrap();
+        let before = lock(&shared.track_now).clone().expect("track_now before calibration");
+        assert_eq!(before.pit_entry_m, Some(1900.0));
+        assert!(lock(&shared.calibration).is_none());
+
+        // Restore lap 2+ so lap 1 completes and `calibrate` moves the description by -150 m
+        conn.execute_batch(
+            "INSERT INTO telemetry SELECT * FROM saved_tel;
+             INSERT INTO telemetry_wheel SELECT * FROM saved_wheel;
+             DROP TABLE saved_wheel;
+             DROP TABLE saved_tel;",
+        )
+        .unwrap();
+        drop(conn);
+        data.sync(&shared).unwrap();
+        let applied = lock(&shared.calibration).as_ref().expect("calibrated").calibration;
+        assert!((applied.shift - (-150.0)).abs() <= 5.0, "{applied:?}");
+        let expected = ((0.95 + applied.shift / 2000.0).rem_euclid(1.0)) * 2000.0;
+        let after = lock(&shared.track_now).clone().expect("track_now after calibration");
+        assert!(
+            after.pit_entry_m.is_some_and(|p| (p - expected).abs() < 1e-6),
+            "expected {expected}, got {:?}",
+            after.pit_entry_m
+        );
+
+        // Removing the description mid-epoch clears the description's pit entry back to default
+        std::fs::remove_file(&file).unwrap();
+        data.stream.checked_layout = None;
+        data.sync(&shared).unwrap();
+        let removed = lock(&shared.track_now).clone().expect("track_now after removal");
+        assert_eq!(removed.pit_entry_m, Some(1800.0));
     }
 
     #[tokio::test(flavor = "multi_thread")]
