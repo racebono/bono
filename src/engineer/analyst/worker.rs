@@ -36,7 +36,7 @@ use crate::engineer::{
         Move,
         search::{StopForecast, StrategySnapshot},
     },
-    tool::{BriefRow, ToFinish, call_text},
+    tool::{BriefRow, ToFinish, call_boxes_now, call_text},
     weather::surprise::Surprise,
 };
 use futures::{FutureExt, future::BoxFuture};
@@ -342,6 +342,7 @@ pub fn spawn_analyst_worker(
         remarks: VecDeque::new(),
         spotter_calls: VecDeque::new(),
         last_call: None,
+        approach_call: None,
         halted: halted.clone(),
         to_self: tx.downgrade(),
         auto_prepare: false,
@@ -401,11 +402,15 @@ struct WakeBasis {
     top_move_id: Option<String>,
     /// That move boxes this lap
     top_boxes: bool,
+    /// When that move boxes this lap, whether it leaves on wet tyres
+    top_leaves_on_wets: Option<bool>,
     top_follows: Option<StopForecast>,
     /// The wake is for a different call this lap that held (`FlipKind::ImmediateMove`)
     immediate_flip: bool,
     /// The wake re-plans a stop the pit menu didn't take all of (`WakeReason::PitPrepFailed`)
     replan: bool,
+    /// The wake is for our approaching stop (`WakeReason::ApproachingStop`)
+    approaching_stop: bool,
     /// The wake may propose a proactive call: not the race's first brief alone
     allow_call: bool,
     epoch: i64,
@@ -454,6 +459,9 @@ struct Worker {
     spotter_calls: VecDeque<(Instant, SpotterNote)>,
     /// The last proactive call sent, and its id
     last_call: Option<(u64, LastProactiveCall)>,
+    /// That call's id while it waits to play, when an approaching stop's wake made it: dropped
+    /// instead, the stop may wake the analyst again
+    approach_call: Option<u64>,
     /// Bono Cloud refused the analyst (not entitled, or no allowance left): no more wakes. Shared
     /// with the handle.
     halted: Arc<AtomicBool>,
@@ -514,21 +522,7 @@ impl Worker {
                         self.gate.mark_finished();
                     }
                 }
-                Event::Msg(Some(Msg::CallOutcome(outcome))) => {
-                    // Only the latest call's: a late outcome of an older one changes nothing
-                    if let Some((id, call)) = &mut self.last_call
-                        && *id == outcome.id
-                    {
-                        call.status = outcome.status.as_str();
-                    }
-                    if self.untold_stop == Some(outcome.id) && outcome.status != CallStatus::Pending
-                    {
-                        self.untold_stop = None;
-                        if outcome.status == CallStatus::Dropped {
-                            self.cancel_request();
-                        }
-                    }
-                }
+                Event::Msg(Some(Msg::CallOutcome(outcome))) => self.resolve_call(outcome),
                 Event::Msg(Some(Msg::Prepared {
                     call,
                     setup,
@@ -602,10 +596,25 @@ impl Worker {
             .filter(|_| !input.in_pit_lane)
             .and_then(|snap| self.flips.observe(input.lap, snap))
         {
-            let immediate = matches!(flip, FlipKind::ImmediateMove(_));
-            self.immediate_flip = immediate;
-            input.immediate_strategy_flip = immediate;
-            input.strategy_flip = !immediate;
+            // One noisy StayOut snapshot clears `flips.fired` while the wake for that same flip is
+            // still running: don't restart it (unless pit entry is now near and we haven't spoken
+            // the fixed words yet)
+            let same_running_flip = match (&flip, &self.wake) {
+                (FlipKind::ImmediateMove(call), Some(Wake::Running { basis, .. })) => {
+                    basis.immediate_flip
+                        && basis.top_move_id.as_deref() == Some(call.as_str())
+                        && (self.called_pit_entry
+                            || !(tick.time_to_pit_entry_s)
+                                .is_some_and(|s| s < FIXED_CALL_PIT_ENTRY_S))
+                }
+                _ => false,
+            };
+            if !same_running_flip {
+                let immediate = matches!(flip, FlipKind::ImmediateMove(_));
+                self.immediate_flip = immediate;
+                input.immediate_strategy_flip = immediate;
+                input.strategy_flip = !immediate;
+            }
         }
         input.strategy_pressure = (tick.strategy.as_ref())
             .and_then(|snap| snap.plans.first())
@@ -792,6 +801,29 @@ impl Worker {
         });
     }
 
+    /// Records a proactive call's outcome (from the scheduler, or when a held call is discarded
+    /// before reaching it)
+    fn resolve_call(&mut self, outcome: CallOutcome) {
+        // Only the latest call's: a late outcome of an older one changes nothing
+        if let Some((id, call)) = &mut self.last_call
+            && *id == outcome.id
+        {
+            call.status = outcome.status.as_str();
+        }
+        if self.approach_call == Some(outcome.id) && outcome.status != CallStatus::Pending {
+            self.approach_call = None;
+            if outcome.status == CallStatus::Dropped {
+                self.gate.retry_approaching_stop();
+            }
+        }
+        if self.untold_stop == Some(outcome.id) && outcome.status != CallStatus::Pending {
+            self.untold_stop = None;
+            if outcome.status == CallStatus::Dropped {
+                self.cancel_request();
+            }
+        }
+    }
+
     /// A prepare of `setup` ended. A stop for this lap it held back, still the brief's, is
     /// re-planned around what the menu didn't take, once a stop and with time left before pit
     /// entry; else it's requested as it is. Otherwise the call held with id `call` is said with
@@ -805,6 +837,12 @@ impl Worker {
         if prepared.held_back && current {
             if self.may_replan() {
                 // The held call is for a stop that can't be set: the re-plan's brief says the next
+                if let Some(held) = held {
+                    self.resolve_call(CallOutcome {
+                        id: held.id,
+                        status: CallStatus::Dropped,
+                    });
+                }
                 self.replan(prepared.failed);
             } else {
                 self.held_call = held;
@@ -923,6 +961,7 @@ impl Worker {
         self.remarks.clear();
         self.spotter_calls.clear();
         self.last_call = None;
+        self.approach_call = None;
         self.pit_setup = None;
         self.pit_entry_stops = None;
         self.held_call = None;
@@ -990,9 +1029,11 @@ impl Worker {
             baseline,
             top_move_id: top.map(|plan| call_text(&plan.r#move)),
             top_boxes: top.is_some_and(|plan| matches!(plan.r#move, Move::BoxNow(_))),
+            top_leaves_on_wets: top.and_then(|plan| plan.leaves_on_wets),
             top_follows: top.and_then(|plan| plan.follows.clone()),
             immediate_flip: self.immediate_flip && reasons.contains(&WakeReason::StrategyFlipHeld),
             replan: reasons.contains(&WakeReason::PitPrepFailed),
+            approaching_stop: reasons.contains(&WakeReason::ApproachingStop),
             allow_call: context.allow_proactive_call,
             epoch: self.epoch,
             left_pits: false,
@@ -1016,20 +1057,33 @@ impl Worker {
 
     /// The engine's different call this lap, held with a clear lead (`StrategyFlipTracker`), said at
     /// once in fixed words when pit entry is too near for the analyst's wake: the wake that follows
-    /// refreshes the brief without proposing a call of its own. English only, the one language
-    /// the words are written in: in another the wake's call, in the pilot's language, is the one.
+    /// refreshes the brief without proposing a call of its own. In a language without the words, the
+    /// wake's call is the one.
     fn call_before_pit_entry(&mut self, race: &GateInput, pilot_lang: &str) {
-        if pilot_lang != "en"
-            || !(self.time_to_pit_entry_s).is_some_and(|s| s < FIXED_CALL_PIT_ENTRY_S)
-        {
+        if !(self.time_to_pit_entry_s).is_some_and(|s| s < FIXED_CALL_PIT_ENTRY_S) {
             return;
         }
         let Some(top) = (self.strategy.as_ref()).and_then(|snap| snap.plans.first()) else {
             return;
         };
-        let Some(text) = fixed_call_text(&top.r#move) else {
+        // Non-English fixed box words don't name the tyres: if the brief already boxes, let the
+        // analyst's wake say what changed instead of repeating "box this lap" and silencing it
+        if pilot_lang != "en"
+            && matches!(top.r#move, Move::BoxNow(_))
+            && (self.flips.committed_move()).is_some_and(call_boxes_now)
+        {
+            return;
+        }
+        let Some(text) = fixed_call_text(&top.r#move, pilot_lang) else {
             return;
         };
+        // Already queued or played in the exact same fixed words on this lap: don't repeat it, and
+        // don't silence a superseding wake whose tyres changed before the first brief committed
+        if (self.last_call.as_ref()).is_some_and(|(_, call)| {
+            call.lap == race.lap && call.text == text && call.status != CallStatus::Dropped.as_str()
+        }) {
+            return;
+        }
         let move_id = call_text(&top.r#move);
         let mut invalidate_when = vec![InvalidateTag::OurPitStop];
         if race.under_fcy {
@@ -1068,8 +1122,9 @@ impl Worker {
         epoch: i64,
         hold: bool,
     ) -> u64 {
-        // A call held for the pit menu is out of date
+        // A call held for the pit menu is out of date, as is an approaching stop's
         self.held_call = None;
+        self.approach_call = None;
         let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
         self.last_call = Some((
             id,
@@ -1134,7 +1189,11 @@ impl Worker {
         };
         // The published brief covers the plans of its wake: flips count from them
         if published {
-            (self.flips).commit(basis.top_move_id, basis.top_follows.as_ref());
+            (self.flips).commit(
+                basis.top_move_id,
+                basis.top_leaves_on_wets,
+                basis.top_follows.as_ref(),
+            );
             self.immediate_flip = false;
         }
         // A re-plan without a brief leaves the stop it was for, requested as it is
@@ -1218,7 +1277,12 @@ impl Worker {
             // the brief boxes this lap
             let still_telling = self.untold_stop.is_some() && self.boxes_this_lap();
             if previous_call.as_ref() != Some(&call) && !still_telling {
-                self.held_call = None;
+                if let Some(held) = self.held_call.take() {
+                    self.resolve_call(CallOutcome {
+                        id: held.id,
+                        status: CallStatus::Dropped,
+                    });
+                }
                 let _ = self.call_tx.send(AnalystEvent::BriefChanged { call });
             }
             return true;
@@ -1238,6 +1302,7 @@ impl Worker {
             basis.epoch,
             hold,
         );
+        self.approach_call = basis.approaching_stop.then_some(id);
         // Said once the menu is prepared, with what was set
         if let Some((setup, race)) = prepare {
             self.spawn_prepare(&race, Some(setup), false, Some(id), false);
@@ -1258,11 +1323,13 @@ async fn progress(wake: &mut Option<Wake>) -> Event {
     }
 }
 
-/// The engine's call this lap in a few fixed English words, for when pit entry leaves no time to
-/// write one: none for a move that hinges on a rival, which needs the analyst's words
-fn fixed_call_text(m: &Move) -> Option<String> {
+/// The engine's call this lap in a few fixed words of the pilot's language `lang`, for when pit
+/// entry leaves no time to write one: none for a move that hinges on a rival, which needs the
+/// analyst's words, or in a language without the words. Only English names the tyres and repair.
+fn fixed_call_text(m: &Move, lang: &str) -> Option<String> {
     match m {
-        Move::StayOut => Some("Stay out, stay out. Don't box this lap.".into()),
+        Move::StayOut => autopit::stay_out_words(lang).map(Into::into),
+        Move::BoxNow(_) if lang != "en" => autopit::box_words(lang).map(Into::into),
         Move::BoxNow(service) => {
             let tyres = service.tyres_text();
             let repair = if service.repair_bodywork {
@@ -1708,6 +1775,15 @@ mod tests {
         lead: LeadDelta,
         follows: Option<StopForecast>,
     ) -> StrategySnapshot {
+        let leaves_on_wets = match &top {
+            Move::BoxNow(service) => service
+                .tyres
+                .iter()
+                .flatten()
+                .next()
+                .map(|t| t.compound.wet),
+            _ => None,
+        };
         let plan = PlanSummary {
             r#move: top,
             rank: 1,
@@ -1725,6 +1801,10 @@ mod tests {
             },
             lead_over_next: Some(lead),
             lead_over_distinct_call: Some(lead),
+            leaves_on_wets,
+            lead_over_stay_out: Some(lead),
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
             held_for,
             hinges_on: vec![],
             follows,
@@ -2678,7 +2758,10 @@ mod tests {
         settle().await;
         let menu = game.menu.lock().unwrap().clone();
         assert_eq!(game.energy(), 60.0);
-        assert_eq!(menu.corners.unwrap().map(|c| c.fitted), [Some(0), None, Some(0), None]);
+        assert_eq!(
+            menu.corners.unwrap().map(|c| c.fitted),
+            [Some(0), None, Some(0), None]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3858,16 +3941,253 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_fixed_words_are_english_only() {
-        let box_call = final_with("Caja para lluvia.", Some("Entra en boxes esta vuelta."));
-        let (fakes, _worker, mut events) = flip_near_pit_entry(Some(12.0), "es", box_call).await;
-        // Still one turn without tools, and the analyst's call, in the pilot's language, is said
+    async fn the_fixed_words_come_in_the_pilots_language() {
+        let (fakes, _worker, mut events) = flip_near_pit_entry(Some(12.0), "es", Reply::Hang).await;
+        // Said before the analyst answers, which may not call again
+        let call = next_call(&mut events).unwrap();
+        assert_eq!(call.candidate.text, "Entra en boxes esta vuelta.");
+        assert_eq!(call.candidate.lang, "es");
+        assert_eq!(call.candidate.priority, CallPriority::Urgent);
+        assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
+        assert!(digest_of(&fakes.client.requests()[1]).contains("PROACTIVE_CALL_ALLOWED: no"));
+
+        // In a language without them, still one turn without tools, and the analyst's call is said
+        let box_call = final_with("Box for wets.", Some("この周ピットイン。"));
+        let (fakes, _worker, mut events) = flip_near_pit_entry(Some(12.0), "ja", box_call).await;
         let requests = fakes.client.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].tools, json!([]));
         assert!(digest_of(&requests[1]).contains("PROACTIVE_CALL_ALLOWED: yes"));
         let call = next_call(&mut events).unwrap();
-        assert_eq!(call.candidate.text, "Entra en boxes esta vuelta.");
+        assert_eq!(call.candidate.text, "この周ピットイン。");
+
+        // In another language, if the brief already boxes, a tyre switch near pit entry lets the
+        // analyst name the new tyres instead of repeating "box this lap"
+        let fakes = Fakes::new(vec![
+            final_reply("Box for wets."),
+            final_with("Box for mediums.", Some("Entra para medios.")),
+        ]);
+        let (worker, mut events) = fakes.spawn();
+        let spanish = |r, snap, pit_entry_s| AnalystTick {
+            pilot_lang: "es".into(),
+            time_to_pit_entry_s: pit_entry_s,
+            ..planned(r, snap)
+        };
+        worker.push_state(spanish(
+            race(1, 100.0),
+            plans(90.0, 512, wets(), 2, CLEAR, None),
+            None,
+        ));
+        settle().await;
+        let medium = Move::BoxNow(crate::engineer::strategy::PitServiceChoice::new_set(
+            crate::engineer::strategy::Compound::from_name("Medium"),
+            crate::engineer::strategy::FuelTarget::ToFlag,
+        ));
+        let mut dry = plans(120.0, 512, medium, 2, CLEAR, None);
+        dry.plans[0].lead_over_other_kind = Some(CLEAR);
+        worker.push_state(spanish(race(2, 125.0), dry, Some(12.0)));
+        step().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("PROACTIVE_CALL_ALLOWED: yes"));
+        let call = next_call(&mut events).unwrap();
+        assert_eq!(call.candidate.text, "Entra para medios.");
+        assert!(next_call(&mut events).is_none());
+
+        // Even before the first wake commits, a non-English wet→dry tyre flip inside 18 s doesn't
+        // repeat "Entra en boxes esta vuelta." and lets the superseding wake name the new tyres
+        let (first_done, first_later) = oneshot::channel();
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            Reply::Later(first_later),
+            final_with("Box for mediums.", Some("Cambio a medios esta vuelta.")),
+        ]);
+        let (worker, mut events) = fakes.spawn();
+        worker.push_state(spanish(race(1, 100.0), staying(90.0), None));
+        settle().await;
+        // First flip (stay out → box for wets) inside 18 s speaks the fixed Spanish box call
+        worker.push_state(spanish(
+            race(2, 125.0),
+            plans(120.0, 512, wets(), 1, CLEAR, None),
+            Some(12.0),
+        ));
+        step().await;
+        let first_call = next_call(&mut events).unwrap();
+        assert_eq!(first_call.candidate.text, "Entra en boxes esta vuelta.");
+        // Before that wake commits, the engine flips from wets to mediums: no duplicate fixed call,
+        // and the superseding wake is allowed to name the new tyres
+        let medium = Move::BoxNow(crate::engineer::strategy::PitServiceChoice::new_set(
+            crate::engineer::strategy::Compound::from_name("Medium"),
+            crate::engineer::strategy::FuelTarget::ToFlag,
+        ));
+        let mut dry = plans(126.0, 512, medium, 1, CLEAR, None);
+        dry.plans[0].lead_over_other_kind = Some(CLEAR);
+        worker.push_state(spanish(race(2, 127.0), dry, Some(10.0)));
+        step().await;
+        drop(first_done);
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(digest_of(&requests[2]).contains("PROACTIVE_CALL_ALLOWED: yes"));
+        let second_call = next_call(&mut events).unwrap();
+        assert_eq!(second_call.candidate.text, "Cambio a medios esta vuelta.");
+        assert!(next_call(&mut events).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn noisy_stay_out_does_not_restart_same_running_box_flip() {
+        let (answer, later) = oneshot::channel();
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            Reply::Later(later),
+            final_reply("Unexpected restart."),
+        ]);
+        let (worker, mut events) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        // Outside 18 s: immediate box flip starts a wake
+        worker.push_state(AnalystTick {
+            time_to_pit_entry_s: Some(30.0),
+            ..planned(race(2, 120.0), plans(118.0, 512, wets(), 1, CLEAR, None))
+        });
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 2);
+        // One noisy 64-race StayOut snapshot clears `flips.fired`, then the same box call re-holds
+        worker.push_state(AnalystTick {
+            time_to_pit_entry_s: Some(25.0),
+            ..planned(
+                race(2, 125.0),
+                plans(124.0, 64, Move::StayOut, 1, CLEAR, None),
+            )
+        });
+        worker.push_state(AnalystTick {
+            time_to_pit_entry_s: Some(20.0),
+            ..planned(race(2, 130.0), plans(128.0, 512, wets(), 1, CLEAR, None))
+        });
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 2);
+        assert_eq!(fakes.client.dropped(), 0);
+        let _ = answer.send(final_output("Box for wets.", vec![], None));
+        settle().await;
+        assert!(next_call(&mut events).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_stop_wakes_the_analyst_on_one_tick_with_the_tyres_undecided() {
+        let fakes = Fakes::new(vec![final_reply("Stay out."), final_reply("Box this lap.")]);
+        let (worker, _events) = fakes.spawn();
+        worker.push_state(planned(race(1, 100.0), staying(90.0)));
+        settle().await;
+        // Out of fuel: we can't stay out, and the tyres to fit are within the noise
+        let close = LeadDelta {
+            time_s_mean: 0.5,
+            time_s_se: 0.4,
+            ..CLEAR
+        };
+        let mut forced = plans(190.0, 64, wets(), 1, close, None);
+        forced.plans[0].lead_over_stay_out = None;
+        worker.push_state(planned(race(2, 200.0), forced));
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_approaching_stop_call_wakes_the_analyst_once_more() {
+        let heads_up = || final_with("Box on lap 30.", Some("Box on lap 30 for mediums."));
+        // The call's outcome, and whether the approaching stop wakes the analyst again
+        for (status, again) in [(CallStatus::Dropped, true), (CallStatus::Played, false)] {
+            let fakes = Fakes::new(vec![final_reply("Stay out."), heads_up(), heads_up()]);
+            let (worker, mut calls) = fakes.spawn();
+            worker.push_state(tick(race(1, 100.0)));
+            settle().await;
+            worker.push_state(tick(race(27, 2700.0)));
+            settle().await;
+            let id = next_call(&mut calls).unwrap().id;
+            worker.report_call_outcome(CallOutcome { id, status });
+            worker.push_state(tick(race(28, 2900.0)));
+            settle().await;
+            let requests = fakes.client.requests();
+            assert_eq!(requests.len(), if again { 3 } else { 2 }, "{status:?}");
+            if !again {
+                continue;
+            }
+            let digest = digest_of(&requests[2]);
+            assert!(digest.contains("wake: approaching_stop"), "{digest}");
+            assert!(
+                digest.contains("LAST_PROACTIVE_CALL: L27 dropped: Box on lap 30 for mediums."),
+                "{digest}"
+            );
+            // Dropped again: not a third time
+            let id = next_call(&mut calls).unwrap().id;
+            worker.report_call_outcome(CallOutcome { id, status });
+            worker.push_state(tick(race(29, 3100.0)));
+            settle().await;
+            assert_eq!(fakes.client.requests().len(), 3);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_approaching_stops_own_latest_call_is_retried() {
+        let fakes = Fakes::new(vec![
+            final_reply("Stay out."),
+            final_with("Box on lap 30.", Some("Box on lap 30 for mediums.")),
+            final_with("Box under the yellow.", Some("Box this lap.")),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        worker.push_state(tick(race(27, 2700.0)));
+        settle().await;
+        let heads_up = next_call(&mut calls).unwrap().id;
+        // A newer call replaces it, then both are dropped
+        worker.push_state(tick(fcy(27, 2750.0)));
+        settle().await;
+        let newer = next_call(&mut calls).unwrap().id;
+        for id in [heads_up, newer] {
+            let status = CallStatus::Dropped;
+            worker.report_call_outcome(CallOutcome { id, status });
+        }
+        worker.push_state(tick(fcy(28, 2950.0)));
+        settle().await;
+        assert_eq!(fakes.client.requests().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_approaching_stop_call_discarded_before_prepare_is_dropped_and_retried() {
+        let (fakes, _game, mut wets) = wets_refused(vec![]);
+        wets.for_this_lap = false;
+        fakes.client.replies.lock().unwrap().extend([
+            final_reply("Stay out."),
+            prepared("Box on lap 30.", Some("Box on lap 30 for wets."), wets),
+            final_reply("Hold for now."),
+            final_with("Box on lap 30.", Some("Box on lap 30 for mediums.")),
+        ]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(auto(race(1, 100.0)));
+        settle().await;
+        // Approaching stop settles, then holds its call while autopit retries on the refused menu
+        worker.push_state(auto(race(27, 2700.0)));
+        tokio::time::sleep(SETTLE_WAIT + Duration::from_millis(50)).await;
+        assert!(next_call(&mut calls).is_none());
+        // Before prepare finishes, a pilot remark publishes a new brief with no call,
+        // discarding the held call
+        worker.remark_sender().send(remark(27, "Hold on."));
+        worker.push_state(auto(race(27, 2701.0)));
+        step().await;
+        tried().await;
+        assert!(next_call(&mut calls).is_none());
+        // After cooldown, the unheard approaching stop wakes again and reports the call dropped
+        worker.push_state(auto(race(28, 2950.0)));
+        settle().await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 4);
+        let digest = digest_of(&requests[3]);
+        assert!(digest.contains("wake: approaching_stop"), "{digest}");
+        assert!(
+            digest.contains("LAST_PROACTIVE_CALL: L27 dropped: Box on lap 30 for wets."),
+            "{digest}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3920,22 +4240,42 @@ mod tests {
             }
         };
         assert_eq!(
-            fixed_call_text(&Move::StayOut).as_deref(),
+            fixed_call_text(&Move::StayOut, "en").as_deref(),
             Some("Stay out, stay out. Don't box this lap.")
         );
         assert_eq!(
-            fixed_call_text(&Move::BoxNow(service(true, true))).as_deref(),
+            fixed_call_text(&Move::BoxNow(service(true, true)), "en").as_deref(),
             Some("Box this lap, box this lap, new Medium, repair.")
         );
         assert_eq!(
-            fixed_call_text(&Move::BoxNow(service(false, false))).as_deref(),
+            fixed_call_text(&Move::BoxNow(service(false, false)), "en").as_deref(),
             Some("Box this lap, box this lap, keep the tyres.")
         );
         let mirror = Move::Mirror {
             target_vehicle_id: 3,
             service: service(true, false),
         };
-        assert_eq!(fixed_call_text(&mirror), None);
+        assert_eq!(fixed_call_text(&mirror, "en"), None);
+        assert_eq!(fixed_call_text(&mirror, "es"), None);
+        let boxing = Move::BoxNow(service(true, true));
+        // No English tyre names or repair in another language
+        assert_eq!(
+            fixed_call_text(&boxing, "es").as_deref(),
+            autopit::box_words("es")
+        );
+        for m in [&Move::StayOut, &boxing] {
+            assert_eq!(fixed_call_text(m, "ja"), None);
+            for lang in ["en", "es", "fr", "de", "it", "pt"] {
+                let call = ProactiveCallCandidate {
+                    text: fixed_call_text(m, lang).unwrap(),
+                    lang: lang.into(),
+                    priority: CallPriority::Urgent,
+                    deadline: CallDeadline::PitEntryThisLap,
+                    invalidate_when: vec![],
+                };
+                assert_eq!(call.validate(), Ok(()), "{}", call.text);
+            }
+        }
     }
 
     #[test]
@@ -3947,7 +4287,7 @@ mod tests {
             ..set
         };
         assert_eq!(
-            fixed_call_text(&Move::BoxNow(fronts)).as_deref(),
+            fixed_call_text(&Move::BoxNow(fronts), "en").as_deref(),
             Some("Box this lap, box this lap, new Medium fronts, keep the rears.")
         );
     }
@@ -3986,7 +4326,10 @@ mod tests {
         let (answer, later) = oneshot::channel();
         let fakes = Fakes::new(vec![final_reply("Box for wets."), Reply::Later(later)]);
         let (worker, _calls) = fakes.spawn();
-        worker.push_state(planned(race(1, 100.0), plans(90.0, 512, wets(), 5, CLEAR, None)));
+        worker.push_state(planned(
+            race(1, 100.0),
+            plans(90.0, 512, wets(), 5, CLEAR, None),
+        ));
         settle().await;
         let tick = |now_s, in_pit_lane, our_pit_stops| {
             let race = GateInput {

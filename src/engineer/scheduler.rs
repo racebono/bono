@@ -6,6 +6,7 @@ use crate::engineer::{
     analyst::brief::BriefCheckState,
     commentary::QueuedCommentary,
     proactive::{CallDeadline, CallOutcome, CallPriority, CallStatus, MAX_CALL_AGE_S, QueuedCall},
+    tool::call_boxes_now,
 };
 use std::time::Instant;
 
@@ -359,7 +360,9 @@ pub fn is_proactive_stale(
         .strategy_move_id
         .as_deref()
         .zip(strategy_top_move)
-        .is_some_and(|(followed, top)| followed != top);
+        .is_some_and(|(followed, top)| {
+            followed != top && !(call_boxes_now(followed) && call_boxes_now(top))
+        });
     if epoch_crossed || race_over || too_old || flipped_back {
         return true;
     }
@@ -1589,10 +1592,12 @@ mod tests {
         ));
         assert!(stale(&fcy, track(), None));
 
-        // Following the strategy engine's flip: stale once it leads with another call
+        // Following the strategy engine's flip: stale once it leads with another call, except
+        // another box-now tyre sibling (still boxing this lap)
         let mut follows = call(1, CallPriority::Normal, CallDeadline::EndOfLap);
-        follows.strategy_move_id = Some("box now".into());
-        assert!(!stale(&follows, track(), Some("box now")));
+        follows.strategy_move_id = Some("box now: new medium".into());
+        assert!(!stale(&follows, track(), Some("box now: new medium")));
+        assert!(!stale(&follows, track(), Some("box now: new hard")));
         assert!(stale(&follows, track(), Some("stay out")));
         // The analyst's own call (an FCY box the green-flag engine doesn't rank first): kept
         assert!(!stale(&end, track(), Some("stay out")));

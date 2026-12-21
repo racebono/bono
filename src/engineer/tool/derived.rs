@@ -36,7 +36,7 @@ mod feed;
 #[cfg(test)]
 pub(crate) use feed::replay;
 
-pub(crate) use feed::{call_text, custom_plan_text};
+pub(crate) use feed::{call_boxes_now, call_text, custom_plan_text};
 
 /// How often the thread looks for new rows
 const TICK: Duration = Duration::from_millis(100);
