@@ -916,6 +916,9 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
         // opened anew, as one that failed to open is
         if data.as_ref().is_some_and(|data| data.detached) {
             data = None;
+            let stale_progress = lock(&shared.progress).take();
+            drop(stale_progress);
+            *lock(&shared.track_now) = None;
         }
         if data.is_none() {
             match open(&shared.path) {
@@ -5126,7 +5129,8 @@ impl Stream {
     pub fn tick(&mut self, conn: &Connection, shared: &Shared) -> anyhow::Result<()> {
         let result = self.advance(conn, shared);
         self.failed = result.is_err();
-        if std::mem::take(&mut self.session_reset) {
+        let reset = std::mem::take(&mut self.session_reset);
+        if reset {
             let stale = lock(&shared.progress).take();
             drop(stale);
         }
@@ -5134,7 +5138,7 @@ impl Stream {
         let track_now = self.track_now(shared, weather.as_ref());
         // Reading the session again (a new layout, say), the player's rows are the past: the track
         // now stays as it was until they're caught up
-        if !self.rereading {
+        if reset || !self.rereading {
             *lock(&shared.track_now) = track_now;
         }
         let replaced = std::mem::replace(&mut *lock(&shared.weather), weather);
@@ -18554,6 +18558,18 @@ mod tests {
             lock(&shared.progress).as_ref().map(|p| p.seq),
             Some(epoch2_progress.seq)
         );
+
+        // A fresh stream (startup or reconnect after `detached`) whose first `< CHUNK` tick
+        // catches up and immediately rewinds via `find_braking_zones` must still clear stale
+        // `progress` and replace stale `track_now` on that reset tick.
+        *lock(&shared.track_now) = Some(epoch1_now.clone());
+        let mut fresh = Stream::default();
+        fresh.tick(&data.conn, &shared).unwrap();
+        assert!(fresh.behind && fresh.rereading);
+        assert!(lock(&shared.progress).is_none());
+        let fresh_now = lock(&shared.track_now).clone().unwrap();
+        assert_ne!(fresh_now.session_time_s, epoch1_now.session_time_s);
+        assert!(fresh_now.session_time_s >= 1000.0, "{fresh_now:?}");
     }
 
     /// A new layout has the tables read the session again, more of it than a tick reads: what
