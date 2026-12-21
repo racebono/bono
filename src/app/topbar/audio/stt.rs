@@ -32,7 +32,7 @@ use std::{
     num::{NonZero, NonZeroUsize},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -297,12 +297,15 @@ impl Stt {
         self.recording().then_some(self.talk_joystick)
     }
 
+    /// Advances an in-flight model load and schedules a one-time background warmup when it
+    /// finishes.
+    fn update_ctx(&mut self, rt: &Handle) -> Option<Option<&Option<Arc<LoadedModel>>>> {
+        update_and_warm_up(&mut self.ctx, rt, LoadedModel::warm_up)
+    }
+
     /// Whether the model used is loaded, and can listen.
     pub fn ready(&mut self, rt: &Handle) -> bool {
-        matches!(
-            self.ctx.as_mut().and_then(|ctx| ctx.update(rt)),
-            Some(Some(_))
-        )
+        matches!(self.update_ctx(rt), Some(Some(Some(_))))
     }
 
     /// The microphone is open, from the talk button's press until its release (or next press).
@@ -350,7 +353,7 @@ impl Stt {
         let Some(device) = device else {
             return not_listening(NotListening::NoMicrophone);
         };
-        let ctx = match self.ctx.as_mut().map(|ctx| ctx.update(rt)) {
+        let ctx = match self.update_ctx(rt) {
             Some(Some(Some(ctx))) => ctx.clone(),
             Some(None) => return not_listening(NotListening::Loading),
             Some(Some(None)) | None => return not_listening(NotListening::NoModel),
@@ -397,9 +400,6 @@ impl Stt {
     /// Called every frame: loads the engine to use once it changes, and downloads the engine
     /// requested by the setup guide. `getting`: the languages whose voice is being set up.
     pub fn poll(&mut self, rt: &Handle, config: &Config, getting: &[ArrayStr<2>]) {
-        if let Some(ctx) = &mut self.ctx {
-            ctx.update(rt);
-        }
         // Settle deletions on both engines so closing the menu doesn't leave them pending.
         self.parakeet.shown_on_disk(rt, &self.files);
         self.sensevoice.shown_on_disk(rt, &self.files);
@@ -428,6 +428,8 @@ impl Stt {
                 }
             }
         }
+        // Settle after engine switches so a load discarded on this tick never schedules warmup
+        self.update_ctx(rt);
 
         let Some(wanted) = self.setup else {
             return;
@@ -790,13 +792,75 @@ impl<T: Send + 'static> Drop for DropInBackground<T> {
     }
 }
 
+/// Warms `model` up on a worker while it's still alive (not replaced before warmup starts).
+///
+/// Not part of loading, as questions are refused until that's done.
+fn schedule_warm_up<T: Send + Sync + 'static>(
+    rt: &Handle,
+    model: std::sync::Weak<T>,
+    warm_up: impl FnOnce(&T) + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    rt.spawn_blocking(move || {
+        if let Some(model) = model.upgrade() {
+            warm_up(&model);
+        }
+    })
+}
+
+/// Advances `ctx`, scheduling `warm_up` on a worker once when a load settles to `Some(model)`.
+///
+/// Replaced or dropped loads never settle here, so they never schedule warmup.
+fn update_and_warm_up<'a, T: Send + Sync + 'static>(
+    ctx: &'a mut Option<MaybeDone<Option<Arc<T>>>>,
+    rt: &Handle,
+    warm_up: impl FnOnce(&T) + Send + 'static,
+) -> Option<Option<&'a Option<Arc<T>>>> {
+    let slot = ctx.as_mut()?;
+    let was_loading = matches!(slot, MaybeDone::Task(_));
+    let done = slot.update(rt).map(|done| &*done);
+    if was_loading
+        && let Some(Some(model)) = done
+    {
+        schedule_warm_up(rt, Arc::downgrade(model), warm_up);
+    }
+    Some(done)
+}
+
+/// Runs `warm_up` serialized on `turn` unless inference or warmup has already run (`warmed`),
+/// logging timing and swallowing errors so a failed warmup does not break a loaded model.
+fn run_warm_up(
+    turn: &Mutex<()>,
+    warmed: &AtomicBool,
+    engine: Engine,
+    warm_up: impl FnOnce() -> anyhow::Result<()>,
+) {
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    if warmed.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let start = Instant::now();
+    match warm_up() {
+        Ok(()) => log::debug!(
+            "Warmed up {} for speech to text in {:?}",
+            engine_name(engine),
+            start.elapsed()
+        ),
+        Err(e) => log::warn!(
+            "Unable to warm up {} for speech to text: {e:#}",
+            engine_name(engine)
+        ),
+    }
+}
+
 /// One loaded model generation, kept by the recordings that started with it.
 struct LoadedModel {
     engine: LoadedEngine,
     /// The last recording finished: earlier ones still waiting aren't heard.
     latest: AtomicU64,
-    /// Held while a recording is transcribed: the others wait for their turn.
+    /// Held while a recording or warmup runs inference: the others wait for their turn.
     turn: Mutex<()>,
+    /// Whether inference or warmup has already run on this model (synchronized by `turn`).
+    warmed: AtomicBool,
 }
 
 impl LoadedModel {
@@ -805,7 +869,19 @@ impl LoadedModel {
             engine,
             latest: AtomicU64::new(0),
             turn: Mutex::new(()),
+            warmed: AtomicBool::new(false),
         }
+    }
+
+    /// Runs a silent transcription so cold-start ONNX initialization happens before the first
+    /// question.
+    fn warm_up(&self) {
+        run_warm_up(&self.turn, &self.warmed, self.engine.kind(), || {
+            match &self.engine {
+                LoadedEngine::Parakeet(parakeet) => parakeet.warm_up(),
+                LoadedEngine::SenseVoice(sensevoice) => sensevoice.warm_up(),
+            }
+        });
     }
 }
 
@@ -908,6 +984,8 @@ impl LoadedModel {
         if self.latest.load(Ordering::Relaxed) != ticket {
             return Ok(Heard::Nothing);
         }
+        // A real inference is about to run, so a pending background warmup is no longer needed
+        self.warmed.store(true, Ordering::Relaxed);
 
         let hint = only_language(heard_language, &voices);
         match &self.engine {
@@ -1303,6 +1381,133 @@ mod tests {
         drop(DropInBackground::new(DropThread(send)));
         let dropped_on = recv.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_ne!(dropped_on, std::thread::current().id());
+    }
+
+    #[test]
+    fn update_and_warm_up_runs_once_on_load_and_skips_failed_loads() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let handle = rt.handle();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut ctx = {
+            let _guard = rt.enter();
+            Some(MaybeDone::spawn_blocking(|| Some(Arc::new(42u32))))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(
+            update_and_warm_up(&mut ctx, handle, {
+                let tx = tx.clone();
+                let calls = calls.clone();
+                move |val| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tx.send((*val, std::thread::current().id())).unwrap();
+                }
+            }),
+            Some(None)
+        ) {
+            assert!(Instant::now() < deadline, "timed out waiting for load");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (val, ran_on) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(val, 42);
+        assert_ne!(ran_on, std::thread::current().id());
+
+        // Subsequent polls while already Done must not schedule warmup again
+        let second = update_and_warm_up(&mut ctx, handle, {
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(matches!(second, Some(Some(Some(_)))));
+
+        // Failed loads (Done(None)) must not schedule warmup
+        let failed_calls = Arc::new(AtomicUsize::new(0));
+        let mut failed: Option<MaybeDone<Option<Arc<u32>>>> = {
+            let _guard = rt.enter();
+            Some(MaybeDone::spawn_blocking(|| None))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(
+            update_and_warm_up(&mut failed, handle, {
+                let failed_calls = failed_calls.clone();
+                move |_| {
+                    failed_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            Some(None)
+        ) {
+            assert!(Instant::now() < deadline, "timed out waiting for failed load");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Dropping the runtime waits for any spawned blocking tasks to finish
+        drop(rt);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(failed_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_model_is_not_warmed_up() {
+        let model = Arc::new(());
+        let weak = Arc::downgrade(&model);
+        drop(model);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_task = ran.clone();
+        schedule_warm_up(&Handle::current(), weak, move |_| {
+            ran_in_task.store(true, Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn warm_up_holds_turn_lock_runs_once_and_swallows_errors() {
+        let turn = Mutex::new(());
+        let warmed = AtomicBool::new(false);
+        let mut called = false;
+        run_warm_up(&turn, &warmed, Engine::SenseVoice, || {
+            assert!(
+                turn.try_lock().is_err(),
+                "turn lock must be held during warmup"
+            );
+            called = true;
+            anyhow::bail!("warmup failed")
+        });
+        assert!(called);
+        assert!(warmed.load(Ordering::Relaxed));
+
+        // Once warmed (by warmup or a real inference), subsequent warmup is skipped
+        run_warm_up(&turn, &warmed, Engine::Parakeet, || {
+            panic!("warmup must be skipped once already warmed")
+        });
+    }
+
+    #[test]
+    fn warm_up_waits_for_turn_lock_and_skips_if_inference_wins() {
+        let state = Arc::new((Mutex::new(()), AtomicBool::new(false)));
+        let guard = state.0.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            run_warm_up(&worker_state.0, &worker_state.1, Engine::Parakeet, || {
+                entered_tx.send(()).unwrap();
+                Ok(())
+            });
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // While `turn` is held, warmup must not enter the callback
+        assert!(entered_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        // Simulate a real inference marking the model warmed before releasing `turn`
+        state.1.store(true, Ordering::Relaxed);
+        drop(guard);
+        handle.join().unwrap();
+        assert!(entered_rx.try_recv().is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

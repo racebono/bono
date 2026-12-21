@@ -220,6 +220,13 @@ impl Parakeet {
         Ok(ParakeetTDT::from_pretrained(dir, Some(config))?)
     }
 
+    /// Transcribes a second of silence so ONNX Runtime finishes its first-run initialization
+    /// before the first question.
+    pub fn warm_up(&self) -> anyhow::Result<()> {
+        self.transcribe(&[0.0; 16_000])?;
+        Ok(())
+    }
+
     /// What was said in `samples` (16 kHz, mono): empty if nothing.
     pub fn transcribe(&self, samples: &[f32]) -> anyhow::Result<String> {
         // A panic in the crate fails this recording, not the app. It poisons the lock, so the next
@@ -445,5 +452,12 @@ pub(super) mod tests {
     #[ignore]
     fn silence_is_nothing() {
         assert_eq!(load().transcribe(&[0.0; 16000]).unwrap(), "");
+    }
+
+    /// Needs `BONO_PARAKEET` (the model's folder).
+    #[test]
+    #[ignore]
+    fn warm_up_runs_without_error() {
+        load().warm_up().unwrap();
     }
 }
