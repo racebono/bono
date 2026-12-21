@@ -270,6 +270,13 @@ impl SenseVoice {
         })
     }
 
+    /// Transcribes a second of silence so ONNX Runtime finishes its first-run initialization
+    /// before the first question.
+    pub fn warm_up(&self) -> anyhow::Result<()> {
+        self.transcribe(&[0.0; 16_000], None)?;
+        Ok(())
+    }
+
     /// Transcribes `samples` (16 kHz mono f32). `hint` pins the language (`Some("ja")`, etc.) or
     /// lets SenseVoice detect automatically (`None`).
     pub fn transcribe(
@@ -845,5 +852,14 @@ mod tests {
         let dir = std::env::var("BONO_SENSEVOICE").unwrap();
         let sv = SenseVoice::load(Utf8Path::new(&dir), FOUR).unwrap();
         assert_eq!(sv.transcribe(&[0.0; 16_000], None).unwrap().text, "");
+    }
+
+    /// Needs `BONO_SENSEVOICE` (model folder).
+    #[test]
+    #[ignore]
+    fn warm_up_runs_without_error() {
+        let dir = std::env::var("BONO_SENSEVOICE").unwrap();
+        let sv = SenseVoice::load(Utf8Path::new(&dir), FOUR).unwrap();
+        sv.warm_up().unwrap();
     }
 }
