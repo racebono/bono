@@ -317,6 +317,29 @@ unsafe extern "C" fn live_resize_watch(
     true
 }
 
+fn configure_sdl_hints() {
+    // The talk and session buttons are pressed while the game has focus: without this, SDL
+    // only reports joystick (wheel) buttons to a focused window
+    if !sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1") {
+        log::warn!("Wheel buttons won't work while the game has focus");
+    }
+
+    // DirectInput opens a force-feedback wheel exclusively and resets its effects, taking the
+    // game's force feedback away. Bono reads wheels through Raw Input instead (see `button`)
+    #[cfg(windows)]
+    if !sdl3::hint::set("SDL_JOYSTICK_DIRECTINPUT", "0") {
+        log::warn!("Opening a wheel may take the game's force feedback away");
+    }
+
+    // SDL's HIDAPI `lg4ff` driver writes HID commands to supported Logitech wheels on detect and
+    // first input, disabling autocenter and forcing a 900° range. Disable it explicitly (SDL's
+    // docs specify its default follows `SDL_JOYSTICK_HIDAPI`) so Bono never alters a wheel's
+    // settings while a sim is running; on Windows, Raw Input reads the wheel's buttons instead
+    if !sdl3::hint::set("SDL_JOYSTICK_HIDAPI_LG4FF", "0") {
+        log::warn!("Opening a Logitech wheel may change its rotation range or autocenter");
+    }
+}
+
 fn main() -> ExitCode {
     if let Err(e) = setup_logger() {
         eprintln!("failed to set up logger: {e}");
@@ -345,18 +368,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // The talk and session buttons are pressed while the game has focus: without this, SDL
-    // only reports joystick (wheel) buttons to a focused window
-    if !sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1") {
-        log::warn!("Wheel buttons won't work while the game has focus");
-    }
-
-    // DirectInput opens a force-feedback wheel exclusively and resets its effects, taking the
-    // game's force feedback away. Bono reads wheels through Raw Input instead (see `button`)
-    #[cfg(windows)]
-    if !sdl3::hint::set("SDL_JOYSTICK_DIRECTINPUT", "0") {
-        log::warn!("Opening a wheel may take the game's force feedback away");
-    }
+    configure_sdl_hints();
 
     let sdl = match sdl3::init() {
         Ok(sdl) => sdl,
@@ -936,5 +948,28 @@ mod download_publication_tests {
         assert!(publish_download(&mut file, &temp, &dest).await.is_err());
         assert!(!dest.exists());
         assert_eq!(std::fs::read(&temp).unwrap(), b"complete");
+    }
+}
+
+#[cfg(test)]
+mod sdl_hint_tests {
+    use super::*;
+
+    #[test]
+    fn configures_joystick_hints_without_lg4ff() {
+        configure_sdl_hints();
+        assert_eq!(
+            sdl3::hint::get("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS").as_deref(),
+            Some("1")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            sdl3::hint::get("SDL_JOYSTICK_DIRECTINPUT").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            sdl3::hint::get("SDL_JOYSTICK_HIDAPI_LG4FF").as_deref(),
+            Some("0")
+        );
     }
 }
