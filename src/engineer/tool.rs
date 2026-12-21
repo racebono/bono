@@ -151,7 +151,8 @@ struct Shared {
     path: PathBuf,
     /// How far the track description has been moved to line up with the laps
     calibration: Mutex<Option<AppliedCalibration>>,
-    /// The data thread's latest progress snapshot, none while its tables are catching up. Locked
+    /// The data thread's latest progress snapshot: none while its tables catch up with another
+    /// epoch or after a failed tick (reading their epoch again, they keep the last one). Locked
     /// only to copy it or put a new one in, so the UI thread never waits on it.
     progress: Mutex<Option<Progress>>,
     /// The `seq` of the last snapshot [read](Engineer::progress), 0 before the first: one
@@ -454,7 +455,7 @@ impl Engineer {
         self.ask(derived::Job::Progress).await.map(|_| ())
     }
 
-    /// Takes the progress away, as a tick that falls behind the recording does.
+    /// Takes the progress away, as a failed tick does.
     #[cfg(test)]
     pub fn take_progress(&self) -> Option<Progress> {
         lock(&self.inner.shared.progress).take()
@@ -2242,6 +2243,17 @@ struct Calibration {
     /// The lap it was lined up with
     vehicle: i64,
     lap: i64,
+}
+
+impl Calibration {
+    /// Whether it replaces `applied`, the one in use for a description of the same name: moving
+    /// the turns at least `SHIFT_MIN`, it must line up more of them (or be of a description with
+    /// another number of turns). A lap that lines up as many or fewer is no better, its corners
+    /// only a little off the last one's, and each move has the session read again.
+    fn improves_on(&self, applied: &Calibration) -> bool {
+        (self.shift - applied.shift).abs() >= SHIFT_MIN
+            && (self.turns != applied.turns || self.matched > applied.matched)
+    }
 }
 
 /// The calibration in use, and the description it's for.
@@ -6839,6 +6851,32 @@ SETUP "), "{out}");
             fit_shift(&[100.0, 900.0, 1500.0, 2200.0], &[], 3000.0),
             None
         );
+    }
+
+    /// A later lap moves the description only by lining up more of its turns: one lining up
+    /// fewer, or as many a little elsewhere, would have the session read again for nothing.
+    #[test]
+    fn only_a_better_fit_replaces_the_calibration() {
+        let fit = |shift, matched, turns| Calibration {
+            shift,
+            matched,
+            turns,
+            vehicle: 1,
+            lap: 2,
+        };
+        // Lined up in qualifying with 8 of 12 turns
+        let applied = fit(202.0, 8, 12);
+        // A race lap lining up 6 of them 23 m on, then 6 back near where it was
+        assert!(!fit(225.0, 6, 12).improves_on(&applied));
+        assert!(!fit(204.0, 6, 12).improves_on(&applied));
+        // As many lined up elsewhere
+        assert!(!fit(240.0, 8, 12).improves_on(&applied));
+        // More of them: a poor early fit put right
+        assert!(fit(240.0, 10, 12).improves_on(&applied));
+        // But not by moving less than `SHIFT_MIN`
+        assert!(!fit(210.0, 10, 12).improves_on(&applied));
+        // Another description of the track, with another number of turns
+        assert!(fit(240.0, 6, 14).improves_on(&applied));
     }
 
     #[test]

@@ -1005,7 +1005,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn waits_for_progress_through_a_gap() {
         let (_dir, engineer, tool) = recorded().await;
-        // A tick fell behind the recording: no snapshot until the next one
+        // A tick failed: no snapshot until the next one
         engineer.take_progress().unwrap();
         let reply = call(&tool, add(laps(1))).await.unwrap();
         assert!(reply.starts_with("Added #1"), "{reply}");
