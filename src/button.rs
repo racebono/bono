@@ -9,23 +9,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[cfg(windows)]
-mod raw_input;
+pub mod raw_input;
 
 /// Every joystick plugged in (wheels, button boxes, pedals), kept open: SDL only reports the
 /// buttons of the joysticks that are open.
 pub struct Joysticks {
     subsystem: JoystickSubsystem,
     open: HashMap<JoystickId, Joystick>,
+    /// SDL's DirectInput is off (see `main`): wheels come through Raw Input instead
+    #[cfg(windows)]
+    wheels: raw_input::Wheels,
 }
 
 impl Joysticks {
     pub fn new(subsystem: &JoystickSubsystem) -> Self {
-        // SDL's DirectInput is off (see `main`): wheels come through Raw Input instead
-        #[cfg(windows)]
-        raw_input::start();
         let mut this = Self {
             subsystem: subsystem.clone(),
             open: HashMap::new(),
+            #[cfg(windows)]
+            wheels: raw_input::Wheels::new(),
         };
         match subsystem.joysticks() {
             Ok(ids) => ids.into_iter().for_each(|id| this.open(id)),
@@ -36,6 +38,9 @@ impl Joysticks {
 
     /// Opens the joysticks plugged in later, and lets go of the ones unplugged.
     pub fn event(&mut self, event: &Event) {
+        // Any event will do: the wheels' thread sends one to wake the main thread for this
+        #[cfg(windows)]
+        self.wheels.update(&self.subsystem);
         match *event {
             Event::JoyDeviceAdded { which, .. } => self.open(which),
             Event::JoyDeviceRemoved { which, .. } => {
@@ -62,14 +67,6 @@ impl Joysticks {
             }
             Err(e) => log::error!("Couldn't open joystick {}: {e}", id.raw()),
         }
-    }
-}
-
-impl Drop for Joysticks {
-    /// Before the subsystem quits: Raw Input mustn't pass on wheel buttons to SDL after that.
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        raw_input::stop();
     }
 }
 
@@ -270,6 +267,9 @@ mod scancode {
 mod tests {
     use super::*;
 
+    /// Held by the tests that initialize SDL: the `sdl3` crate only lets one thread at a time.
+    pub(super) static SDL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn scancodes_round_trip_through_json() {
         for code in 0..Scancode::Count.to_i32() {
@@ -303,6 +303,7 @@ mod tests {
     #[test]
     fn virtual_joysticks_match_saved_wheels_by_vendor_and_product() {
         use sdl3::sys::joystick::*;
+        let _sdl = SDL.lock().unwrap_or_else(|e| e.into_inner());
         let sdl = sdl3::init().unwrap();
         let _joystick = sdl.joystick().unwrap();
         let attach = |vendor, product, name: &std::ffi::CStr| {

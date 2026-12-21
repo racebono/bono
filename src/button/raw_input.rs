@@ -5,22 +5,31 @@
 //! for the rest of the session. Raw Input only listens to the device's reports, so the game keeps
 //! the wheel. `main` turns SDL's DirectInput off, and each device read here becomes an SDL virtual
 //! joystick, so its presses reach Bono as the same joystick button events as any other's.
+//!
+//! The thread reading the devices never calls SDL's joysticks: it queues the buttons' changes and
+//! wakes the main thread, which passes them on in [`Wheels::update`]. SDL takes its joystick lock
+//! and then its event watchers' when it sends joystick events, while the main thread's live
+//! resize watch takes them the other way round, so both threads sending them could deadlock.
 
-use sdl3::sys::{
-    joystick::{
-        SDL_AttachVirtualJoystick, SDL_CloseJoystick, SDL_DetachVirtualJoystick,
-        SDL_GetJoystickProductForID, SDL_GetJoystickVendorForID, SDL_GetJoysticks,
-        SDL_IsJoystickVirtual, SDL_Joystick, SDL_JoystickID, SDL_OpenJoystick,
-        SDL_SetJoystickVirtualButton, SDL_UpdateJoysticks, SDL_VirtualJoystickDesc,
+use sdl3::{
+    JoystickSubsystem,
+    joystick::Joystick,
+    sys::{
+        events::{SDL_ADDEVENT, SDL_Event, SDL_PeepEvents, SDL_RegisterEvents},
+        joystick::{
+            SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick, SDL_GetJoystickProductForID,
+            SDL_GetJoystickVendorForID, SDL_GetJoysticks, SDL_IsJoystickVirtual, SDL_JoystickID,
+            SDL_SetJoystickVirtualButton, SDL_UpdateJoysticks, SDL_VirtualJoystickDesc,
+        },
+        stdinc::SDL_free,
     },
-    stdinc::SDL_free,
 };
 use std::{
     cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     ffi::CString,
-    mem::{size_of, zeroed},
-    ptr::{addr_of_mut, null, null_mut},
+    mem::{offset_of, size_of, zeroed},
+    ptr::{null, null_mut},
     sync::{Mutex, Once},
 };
 use windows_sys::Win32::{
@@ -32,7 +41,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::{
-            GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+            GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWHID, RAWINPUT, RAWINPUTDEVICE,
             RAWINPUTHEADER, RID_DEVICE_INFO, RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK,
             RIDI_DEVICEINFO, RIDI_DEVICENAME, RIDI_PREPARSEDDATA, RIM_TYPEHID,
             RegisterRawInputDevices,
@@ -56,20 +65,41 @@ const BUTTONS: u16 = 0x09;
 /// joysticks also count their buttons in a `Uint8`, so they can't have 256.
 const MAX_BUTTONS: usize = 128;
 
-/// Whether the devices are still read: SDL can't be called once its joysticks have quit.
-static READING: Mutex<bool> = Mutex::new(true);
+/// What the devices did, for the main thread to pass on. `device` is the device's Raw Input handle.
+enum Change {
+    Plugged {
+        device: usize,
+        vendor: u16,
+        product: u16,
+        buttons: u16,
+    },
+    Button {
+        device: usize,
+        button: u8,
+        down: bool,
+    },
+    Unplugged {
+        device: usize,
+    },
+}
 
-/// Stops passing on the devices' buttons, before SDL's joysticks quit. Waits for the buttons being
-/// passed on, if any.
+static CHANGES: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+
+/// The event that wakes the main thread to pass the changes on (0 without one), or `None` once
+/// SDL is about to quit. Held while the event is sent, so [`stop`] waits for it.
+static WAKE: Mutex<Option<u32>> = Mutex::new(None);
+
+/// Stops waking the main thread, before SDL quits. Waits for a wake being sent, if any.
 pub fn stop() {
-    *READING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Starts reading the devices, once per process: a second registration would take the devices'
 /// input from the first.
-pub fn start() {
+fn start() {
     static START: Once = Once::new();
     START.call_once(|| {
+        *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(unsafe { SDL_RegisterEvents(1) });
         if let Err(e) = std::thread::Builder::new()
             .name("raw-input".into())
             .spawn(run)
@@ -77,6 +107,25 @@ pub fn start() {
             log::error!("Couldn't start reading wheel buttons: {e}");
         }
     });
+}
+
+/// Queues `changes`, and wakes the main thread to pass them on.
+fn send(changes: impl IntoIterator<Item = Change>) {
+    CHANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(changes);
+    let wake = WAKE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(wake) = *wake
+        && wake != 0
+    {
+        let mut event: SDL_Event = unsafe { zeroed() };
+        event.r#type = wake;
+        // `SDL_PeepEvents` wakes `SDL_WaitEventTimeout` without running event watches on this
+        // thread (SDL documents watches may run on any thread, while `sdl3`'s `EventWatch` hands
+        // them `&mut`)
+        unsafe { SDL_PeepEvents(&mut event, 1, SDL_ADDEVENT, 0, 0) };
+    }
 }
 
 thread_local! {
@@ -155,25 +204,20 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // `READING` is held while SDL is called, so `stop` waits for it
     match msg {
         WM_INPUT => {
-            let reading = READING.lock().unwrap_or_else(|e| e.into_inner());
-            if *reading {
-                unsafe { input(lparam as HRAWINPUT) };
-            }
-            drop(reading);
+            unsafe { input(lparam as HRAWINPUT) };
             // Lets the system clean up the input
             unsafe { DefWindowProcW(window, msg, wparam, lparam) }
         }
         // Unplugged, or plugged in with a handle an unplugged device had: either way the handle's
         // device, if any, is gone
         WM_INPUT_DEVICE_CHANGE => {
-            let reading = READING.lock().unwrap_or_else(|e| e.into_inner());
-            if *reading {
-                let removed =
-                    DEVICES.with_borrow_mut(|devices| devices.remove(&(lparam as HANDLE)));
-                drop(removed);
+            let device = lparam as HANDLE;
+            if let Some(Some(_)) = DEVICES.with_borrow_mut(|devices| devices.remove(&device)) {
+                send([Change::Unplugged {
+                    device: device as usize,
+                }]);
             }
             0
         }
@@ -184,8 +228,11 @@ unsafe extern "system" fn window_proc(
 /// Reads the reports in `input`, and passes on the buttons they change.
 unsafe fn input(input: HRAWINPUT) {
     let header_size = size_of::<RAWINPUTHEADER>() as u32;
+    let offset = offset_of!(RAWINPUT, data) + offset_of!(RAWHID, bRawData);
     let mut size = 0;
-    if unsafe { GetRawInputData(input, RID_INPUT, null_mut(), &mut size, header_size) } != 0 {
+    if unsafe { GetRawInputData(input, RID_INPUT, null_mut(), &mut size, header_size) } != 0
+        || (size as usize) < offset
+    {
         return;
     }
     // `RAWINPUT` is 8-byte aligned
@@ -199,17 +246,15 @@ unsafe fn input(input: HRAWINPUT) {
             header_size,
         )
     };
-    let raw = buffer.as_mut_ptr().cast::<RAWINPUT>();
-    let hid = unsafe { addr_of_mut!((*raw).data.hid) };
-    let data = unsafe { addr_of_mut!((*hid).bRawData) }.cast::<u8>();
-    let offset = data as usize - raw as usize;
-    if read == u32::MAX || (read as usize) < offset {
+    if read == u32::MAX || (read as usize) < offset || (read as usize) > buffer.len() * 8 {
         return;
     }
-    let header = unsafe { (*raw).header };
+    let bytes = buffer.as_mut_ptr().cast::<u8>();
+    let header = unsafe { *bytes.cast::<RAWINPUTHEADER>() };
     if header.dwType != RIM_TYPEHID {
         return;
     }
+    let hid = unsafe { bytes.add(offset_of!(RAWINPUT, data)).cast::<RAWHID>() };
     let (report_size, count) = unsafe { ((*hid).dwSizeHid as usize, (*hid).dwCount as usize) };
     let Some(len) = report_size.checked_mul(count) else {
         return;
@@ -217,30 +262,50 @@ unsafe fn input(input: HRAWINPUT) {
     if report_size == 0 || offset.saturating_add(len) > read as usize {
         return;
     }
-    let reports = unsafe { std::slice::from_raw_parts_mut(data, len) };
+    let reports = unsafe { std::slice::from_raw_parts_mut(bytes.add(offset), len) };
 
-    DEVICES.with_borrow_mut(|devices| {
-        let device = match devices.entry(header.hDevice) {
+    let handle = header.hDevice;
+    let changes = DEVICES.with_borrow_mut(|devices| {
+        let mut changes = Vec::new();
+        let device = match devices.entry(handle) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => match unsafe { Device::new(header.hDevice) } {
-                Ok(device) => entry.insert(device),
+            Entry::Vacant(entry) => match unsafe { Device::new(handle) } {
+                Ok(device) => {
+                    if let Some(device) = &device {
+                        changes.push(Change::Plugged {
+                            device: handle as usize,
+                            vendor: device.vendor,
+                            product: device.product,
+                            buttons: device.buttons.len() as u16,
+                        });
+                    }
+                    entry.insert(device)
+                }
                 // Tried again on its next report
-                Err(()) => return,
+                Err(()) => return changes,
             },
         };
         if let Some(device) = device {
             for report in reports.chunks_exact_mut(report_size) {
-                device.read(report);
+                let buttons = device.read(report);
+                changes.extend(buttons.into_iter().map(|(button, down)| Change::Button {
+                    device: handle as usize,
+                    button: button as u8,
+                    down,
+                }));
             }
         }
+        changes
     });
+    if !changes.is_empty() {
+        send(changes);
+    }
 }
 
-/// A device with buttons, and the virtual joystick its presses go to.
+/// A device with buttons.
 struct Device {
     vendor: u16,
     product: u16,
-    name: CString,
     /// `HIDP_PREPARSED_DATA`, 8-byte aligned.
     preparsed: Vec<u64>,
     /// The usage and report ID of each button, by its number: by usage, as DirectInput numbers
@@ -249,8 +314,6 @@ struct Device {
     pressed: Vec<bool>,
     /// Room for every button a report can press.
     usages: Vec<u16>,
-    /// The virtual joystick, once a button changed.
-    joystick: Option<(SDL_JoystickID, *mut SDL_Joystick)>,
 }
 
 impl Device {
@@ -276,16 +339,22 @@ impl Device {
         // An Xbox controller (its name has "IG_") is SDL's, through XInput, which may not know its
         // vendor and product to tell it's the same controller
         let mut len = 0;
-        unsafe { GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, null_mut(), &mut len) };
-        let mut name = vec![0u16; len as usize];
-        let read = unsafe {
-            GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, name.as_mut_ptr().cast(), &mut len)
-        };
-        if read == u32::MAX {
+        if unsafe { GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, null_mut(), &mut len) }
+            == u32::MAX
+        {
             return Err(());
         }
-        if String::from_utf16_lossy(&name).contains("IG_") {
-            return Ok(None);
+        if len > 0 {
+            let mut name = vec![0u16; len as usize];
+            let read = unsafe {
+                GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, name.as_mut_ptr().cast(), &mut len)
+            };
+            if read == u32::MAX {
+                return Err(());
+            }
+            if String::from_utf16_lossy(&name).contains("IG_") {
+                return Ok(None);
+            }
         }
 
         let mut size = 0;
@@ -346,17 +415,15 @@ impl Device {
         Ok(Some(Self {
             vendor,
             product,
-            name: CString::new(format!("HID {vendor:04x}:{product:04x}")).unwrap(),
             preparsed,
             pressed: vec![false; buttons.len()],
             buttons,
             usages: vec![0; max_usages as usize],
-            joystick: None,
         }))
     }
 
-    /// Passes on the buttons `report` presses and lets go of.
-    fn read(&mut self, report: &mut [u8]) {
+    /// The buttons `report` presses and lets go of.
+    fn read(&mut self, report: &mut [u8]) -> Vec<(usize, bool)> {
         let mut len = self.usages.len() as u32;
         let status = unsafe {
             HidP_GetUsages(
@@ -372,76 +439,11 @@ impl Device {
         };
         // Also when the report holds none of the buttons (another report ID)
         if status != HIDP_STATUS_SUCCESS {
-            return;
+            return Vec::new();
         }
         let down = &self.usages[..len as usize];
         // Every report starts with its ID, 0 if the device doesn't number them
-        let changes = changes(&self.buttons, &mut self.pressed, report[0], down);
-        if changes.is_empty() {
-            return;
-        }
-        // SDL found the device after its first presses came through here: those buttons let go now
-        if sdl_reads(self.vendor, self.product) {
-            self.detach();
-            return;
-        }
-        let Some(joystick) = self.joystick() else {
-            return;
-        };
-        for (button, down) in changes {
-            if !unsafe { SDL_SetJoystickVirtualButton(joystick, button as i32, down) } {
-                log::error!("Couldn't pass on a wheel button: {}", sdl3::get_error());
-            }
-        }
-        // Sends the button events now, rather than when the main thread next takes its events: a
-        // press let go before then would be lost
-        unsafe { SDL_UpdateJoysticks() };
-    }
-
-    /// The virtual joystick, attached the first time it's needed.
-    fn joystick(&mut self) -> Option<*mut SDL_Joystick> {
-        if let Some((_, joystick)) = self.joystick {
-            return Some(joystick);
-        }
-        let desc = SDL_VirtualJoystickDesc {
-            vendor_id: self.vendor,
-            product_id: self.product,
-            nbuttons: self.buttons.len() as u16,
-            name: self.name.as_ptr(),
-            ..Default::default()
-        };
-        let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
-        if id.0 == 0 {
-            log::error!("Couldn't pass on wheel buttons: {}", sdl3::get_error());
-            return None;
-        }
-        let joystick = unsafe { SDL_OpenJoystick(id) };
-        if joystick.is_null() {
-            log::error!("Couldn't pass on wheel buttons: {}", sdl3::get_error());
-            unsafe { SDL_DetachVirtualJoystick(id) };
-            return None;
-        }
-        self.joystick = Some((id, joystick));
-        Some(joystick)
-    }
-}
-
-impl Device {
-    /// Unplugs the virtual joystick, if attached.
-    fn detach(&mut self) {
-        if let Some((id, joystick)) = self.joystick.take() {
-            unsafe {
-                SDL_CloseJoystick(joystick);
-                SDL_DetachVirtualJoystick(id);
-            }
-        }
-    }
-}
-
-impl Drop for Device {
-    /// The device was unplugged: so is its virtual joystick.
-    fn drop(&mut self) {
-        self.detach();
+        changes(&self.buttons, &mut self.pressed, report[0], down)
     }
 }
 
@@ -463,6 +465,126 @@ fn changes(
         }
     }
     changes
+}
+
+/// The devices read through Raw Input, as SDL virtual joysticks. Only used on the main thread.
+#[derive(Default)]
+pub struct Wheels(HashMap<usize, Wheel>);
+
+struct Wheel {
+    vendor: u16,
+    product: u16,
+    buttons: u16,
+    name: CString,
+    /// The virtual joystick, once a button changed.
+    joystick: Option<Attached>,
+}
+
+/// A virtual joystick: detached once dropped.
+struct Attached {
+    id: SDL_JoystickID,
+    joystick: Joystick,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        unsafe { SDL_DetachVirtualJoystick(self.id) };
+    }
+}
+
+impl Wheels {
+    /// Starts reading the devices.
+    pub fn new() -> Self {
+        start();
+        Self::default()
+    }
+
+    /// Passes on what the devices did since the last update.
+    pub fn update(&mut self, subsystem: &JoystickSubsystem) {
+        let changes = std::mem::take(&mut *CHANGES.lock().unwrap_or_else(|e| e.into_inner()));
+        for change in changes {
+            match change {
+                Change::Plugged {
+                    device,
+                    vendor,
+                    product,
+                    buttons,
+                } => {
+                    let name = CString::new(format!("HID {vendor:04x}:{product:04x}")).unwrap();
+                    let wheel = Wheel {
+                        vendor,
+                        product,
+                        buttons,
+                        name,
+                        joystick: None,
+                    };
+                    self.0.insert(device, wheel);
+                }
+                Change::Button {
+                    device,
+                    button,
+                    down,
+                } => {
+                    let Some(wheel) = self.0.get_mut(&device) else {
+                        continue;
+                    };
+                    // SDL found the device after its first presses came through here: those
+                    // buttons let go now
+                    if sdl_reads(wheel.vendor, wheel.product) {
+                        wheel.joystick = None;
+                        continue;
+                    }
+                    // Don't attach a virtual joystick just to report a release (e.g. after SDL
+                    // stopped reading the device while a button was held)
+                    if wheel.joystick.is_none() && !down {
+                        continue;
+                    }
+                    let Some(attached) = wheel.attach(subsystem) else {
+                        continue;
+                    };
+                    let joystick = attached.joystick.raw();
+                    if !unsafe { SDL_SetJoystickVirtualButton(joystick, button.into(), down) } {
+                        log::error!("Couldn't pass on a wheel button: {}", sdl3::get_error());
+                    }
+                    // Sends the button's event now: a press let go before the next update would
+                    // be lost
+                    unsafe { SDL_UpdateJoysticks() };
+                }
+                Change::Unplugged { device } => {
+                    self.0.remove(&device);
+                }
+            }
+        }
+    }
+}
+
+impl Wheel {
+    /// The virtual joystick, attached the first time it's needed.
+    fn attach(&mut self, subsystem: &JoystickSubsystem) -> Option<&Attached> {
+        if self.joystick.is_none() {
+            let desc = SDL_VirtualJoystickDesc {
+                vendor_id: self.vendor,
+                product_id: self.product,
+                nbuttons: self.buttons,
+                name: self.name.as_ptr(),
+                ..Default::default()
+            };
+            let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            if id.0 == 0 {
+                log::error!("Couldn't pass on wheel buttons: {}", sdl3::get_error());
+                return None;
+            }
+            match subsystem.open(id.0.into()) {
+                Ok(joystick) => self.joystick = Some(Attached { id, joystick }),
+                Err(e) => {
+                    log::error!("Couldn't pass on wheel buttons: {e}");
+                    unsafe { SDL_DetachVirtualJoystick(id) };
+                    return None;
+                }
+            }
+        }
+        self.joystick.as_ref()
+    }
 }
 
 /// Whether SDL reads a device with this vendor and product itself (an Xbox or PlayStation
@@ -506,5 +628,75 @@ mod tests {
         assert_eq!(pressed, [true, false, true]);
         assert_eq!(changes(&buttons, &mut pressed, 2, &[]), [(2, false)]);
         assert!(changes(&buttons, &mut pressed, 2, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_tap_passed_on_in_one_update_presses_the_button() {
+        use sdl3::sys::events::{
+            SDL_EVENT_JOYSTICK_BUTTON_DOWN, SDL_EVENT_JOYSTICK_BUTTON_UP, SDL_GETEVENT,
+            SDL_PeepEvents,
+        };
+        let _sdl = crate::button::tests::SDL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sdl = sdl3::init().unwrap();
+        let joystick = sdl.joystick().unwrap();
+        let device = usize::MAX;
+        let mut wheels = Wheels::default();
+
+        // A release before any press doesn't attach a virtual joystick
+        CHANGES.lock().unwrap().extend([
+            Change::Plugged {
+                device,
+                vendor: 0xb0b0,
+                product: 0x0409,
+                buttons: 4,
+            },
+            Change::Button {
+                device,
+                button: 2,
+                down: false,
+            },
+        ]);
+        wheels.update(&joystick);
+        assert!(wheels.0[&device].joystick.is_none());
+
+        // A press and release queued in the same update both reach SDL
+        CHANGES.lock().unwrap().extend([
+            Change::Button {
+                device,
+                button: 2,
+                down: true,
+            },
+            Change::Button {
+                device,
+                button: 2,
+                down: false,
+            },
+        ]);
+        wheels.update(&joystick);
+        let attached = wheels.0[&device].joystick.as_ref().unwrap();
+        let mut events: [SDL_Event; 16] = unsafe { zeroed() };
+        let down = SDL_EVENT_JOYSTICK_BUTTON_DOWN.0;
+        let up = SDL_EVENT_JOYSTICK_BUTTON_UP.0;
+        let count =
+            unsafe { SDL_PeepEvents(events.as_mut_ptr(), 16, SDL_GETEVENT, down, up) }.max(0);
+        let events = &events[..count as usize];
+        let pressed = events.iter().any(|event| unsafe {
+            event.r#type == down
+                && event.jbutton.which == attached.id
+                && event.jbutton.button == 2
+                && event.jbutton.down
+        });
+        let released = events.iter().any(|event| unsafe {
+            event.r#type == up
+                && event.jbutton.which == attached.id
+                && event.jbutton.button == 2
+                && !event.jbutton.down
+        });
+        assert!(pressed && released);
+        CHANGES.lock().unwrap().push(Change::Unplugged { device });
+        wheels.update(&joystick);
+        assert!(wheels.0.is_empty());
     }
 }

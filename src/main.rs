@@ -475,6 +475,9 @@ fn main() -> ExitCode {
         // SDL objects are disposed on their owning thread while their worker runtime is alive.
         drop(std::mem::replace(&mut *lifecycle, Lifecycle::Stopped));
     }
+    // Before SDL quits: the Raw Input thread mustn't push wake events after that
+    #[cfg(windows)]
+    button::raw_input::stop();
     drop(ctx);
     drop(event_pump);
     drop(sdl);
