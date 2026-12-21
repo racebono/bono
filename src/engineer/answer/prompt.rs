@@ -142,6 +142,7 @@ pub fn build_easy_prompt(style: EngineerStyle, can_escalate: bool) -> String {
             ),
         };
     let easy = EASY
+        .replace("\r\n", "\n")
         .replace("{{SCHEDULE_UNSUPPORTED}}", schedule_unsupported)
         .replace("{{SCHEDULED_NO_ESCALATE}}", scheduled_no_escalate)
         .replace("{{MOTIVATION_NO_ESCALATE}}", motivation_no_escalate)
@@ -171,7 +172,10 @@ pub fn build_prompts(
     corner_names: bool,
     style: EngineerStyle,
 ) -> AnswerPrompts {
-    let mut parts = vec![HARD.trim_end().to_owned(), engineer::tool::sim_notes(sim)];
+    let mut parts = vec![
+        HARD.trim_end().replace("\r\n", "\n"),
+        engineer::tool::sim_notes(sim),
+    ];
     if has_pit {
         parts.push(HARD_PIT.to_owned());
     }
@@ -521,9 +525,11 @@ mod tests {
             ["sql", "track", "schema", "schedule"]
         );
 
-        let hard = build_prompts(Some("lmu"), true, true, EngineerStyle::Neutral).hard;
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::Neutral);
+        let hard = prompts.hard;
         let hard_no_pit = build_prompts(Some("lmu"), false, false, EngineerStyle::Spicy).hard;
         // Dedicated v2 Hard prompt, sim-scoped and pit-scoped, stays compact
+        assert!(!hard.contains('\r') && !prompts.easy.contains('\r'));
         assert!(hard.starts_with("# Race engineer"));
         assert!(hard.contains("VM_*") && !hard.contains("iRacing") && !hard.contains("RaceRoom"));
         assert!(hard.contains("## Pit service") && !hard_no_pit.contains("## Pit service"));
