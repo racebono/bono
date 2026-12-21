@@ -1,5 +1,5 @@
-//! The analyst in the app (`ENGINEER_V2_ANALYST.md`, "Activation & lease ownership"): whether it
-//! runs for the race being driven, its worker, and the race it's told about tick by tick.
+//! The analyst in the app: whether it runs for the race being driven, its worker, and the race
+//! it's told about tick by tick.
 //!
 //! It runs in LMU races only, for a signed-in account whose Bono Cloud plan has the analyst, with
 //! the setting on: until all of that holds, no worker starts and no lease is opened. What it asks

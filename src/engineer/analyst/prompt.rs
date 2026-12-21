@@ -1,7 +1,6 @@
-//! What the analyst is told on every wake (`ENGINEER_V2_ANALYST.md`, "Tools" and "The Living
-//! Brief & Proactive Call Output"): its rules, and its two tools.
+//! What the analyst is told on every wake: its rules, and its two tools.
 //!
-//! The prompt and the tools are the same on every wake, so the server can cache them.
+//! The prompt and the tools stay identical across wakes.
 
 use crate::{config::EngineerStyle, engineer::answer::prompt::tyres_by_corner_schema};
 use serde_json::{Value, json};

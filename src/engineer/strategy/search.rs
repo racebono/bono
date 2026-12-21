@@ -1,7 +1,7 @@
-//! Stage 2's search (`ENGINEER_V2_STRATEGY.md`, 2.1 and 2.2.6): our legal moves for the end of
-//! this lap, each run on the same simulated races, ranked by the run-dry gate, then class
-//! position, then race time, and summarised for the analyst with what each hinges on, what
-//! follows it and when each rival stops under the leading move.
+//! Stage 2's search: our legal moves for the end of this lap, each run on the same simulated
+//! races, ranked by the run-dry gate, then class position, then race time, and summarised for the
+//! analyst with what each hinges on, what follows it and when each rival stops under the leading
+//! move.
 //!
 //! Plain CPU work: the worker thread calls it between messages, never the UI thread.
 
@@ -48,7 +48,7 @@ const MAX_CONDITIONAL_TARGETS: usize = 2;
 /// forecast's next change
 const RAINY_CHANCE: f64 = 0.5;
 
-/// The search's knobs (the spec's "left to the builder")
+/// Configuration parameters for the strategy search
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
     /// Races a batch runs every move on. The worker runs one between messages, so it stays short:

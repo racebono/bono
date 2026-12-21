@@ -1,5 +1,4 @@
-//! Feeds the strategy engine from the derived thread (`ENGINEER_V2_STRATEGY.md`, 1.1, "Wake-up
-//! events & re-rooting" and "Outputs & connections"), and mirrors what it publishes into
+//! Feeds the strategy engine from the derived thread, and mirrors what it publishes into
 //! `strategy_now`.
 //!
 //! Every tick it reads a few signals: our last lap, our damage, the session's phase and full-course
@@ -586,7 +585,7 @@ impl Followed {
     ) -> rusqlite::Result<Signals> {
         let weather = lock(&shared.weather);
         let weather = weather.as_ref();
-        // The proactive calls' rule for a weather call (`ENGINEER_V2_PROACTIVE.md`, section 1)
+        // The proactive calls' rule for a weather call
         let thresholds = ProactiveThresholds::default();
         let surprise = (weather.and_then(|w| w.surprise.as_ref()))
             .filter(|s| thresholds.weather_is_surprising(s));

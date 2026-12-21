@@ -1,6 +1,5 @@
 //! The living brief the analyst keeps for the answer path, the proactive call it may propose, and
-//! when the brief goes stale (`ENGINEER_V2_ANALYST.md`, "The Living Brief & Proactive Call
-//! Output").
+//! when the brief goes stale.
 //!
 //! The brief holds standing judgment, not live figures: the answer path reads those from
 //! `strategy_now`, `weather_now` and telemetry alongside it.
@@ -163,7 +162,7 @@ pub enum PitFuelMode {
     Keep,
 }
 
-/// The pit menu the analyst wants for the stop it calls or pre-stages (`bono-web`'s schema)
+/// The pit menu the analyst wants for the stop it calls or pre-stages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PitSetup {
     pub fuel_mode: PitFuelMode,
@@ -751,7 +750,7 @@ mod tests {
                         for_this_lap: true,
                     }
                 );
-                // And back, as `bono-web` writes it
+                // And back, in the wire format
                 let back = serde_json::to_value(&setup).unwrap();
                 assert_eq!(back["fuel_mode"], fuel);
                 assert_eq!(back["repair"], serde_json::json!(repair));
@@ -771,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn pit_setup_reads_bono_webs_tyres_by_corner() {
+    fn pit_setup_reads_tyres_by_corner() {
         let json = r#"{"fuel_mode": "keep", "fuel_leave_l": null, "energy_leave_pct": null,
             "tyres": null, "tyres_by_corner": {"fl": {"compound": "Medium", "used": false,
             "tread_pct": null}, "fr": null, "rl": null, "rr": null}, "repair": null,

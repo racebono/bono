@@ -3063,8 +3063,8 @@ fn move_text(m: &Move) -> String {
     }
 }
 
-/// Mixed tyre stops against real races (`ENGINEER_V2_MIXED_TYRES.md`, Validation 3 to 5 and 7),
-/// an evaluation only: nothing is tuned against it. On `D:\LMUData\v2-5` (Monza, Hypercar: our
+/// Mixed tyre stops against real races, an evaluation only: nothing is tuned against it. On
+/// `D:\LMUData\v2-5` (Monza, Hypercar: our
 /// stop with in lap 21, stationary in lap 22 as the box comes after the line, fitted 2 new Hard
 /// fronts and 2 used Medium rears): the corner model, our lap times by stint against the fit, and
 /// the root before that stop as it stood (2 new dry tyres left, the used Mediums it fitted in the

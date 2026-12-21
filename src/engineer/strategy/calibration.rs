@@ -1,7 +1,7 @@
-//! Stage 1 (`ENGINEER_V2_STRATEGY.md`, 1.1 to 1.3): one pool of every car's laps and stops, this
-//! weekend's and Bono Cloud's, what a stop costs, each class rival's hidden state (its fuel or
-//! energy, its burn, and whether its last stop changed tyres), and the fits the simulator runs
-//! on: lap time, fuel or energy use, our tyre wear and the passing chance.
+//! Stage 1: one pool of every car's laps and stops, this weekend's and Bono Cloud's, what a stop
+//! costs, each class rival's hidden state (its fuel or energy, its burn, and whether its last
+//! stop changed tyres), and the fits the simulator runs on: lap time, fuel or energy use, our
+//! tyre wear and the passing chance.
 //!
 //! An energy car's energy is read: LMU sends rivals' virtual energy online. A fuel car's fuel
 //! isn't (it's stuck at half the tank), so it's inferred from its stops on a small grid over its
@@ -1698,7 +1698,6 @@ pub struct CompoundPace {
 }
 
 /// Calibration's reads for the analyst and `strategy_now`, in every session
-/// (`ENGINEER_V2_STRATEGY.md`, "Outputs & connections", 2)
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalibrationSnapshot {
     /// By compound we can fit or have laps on
@@ -3366,7 +3365,7 @@ fn knot_entries(offset: usize, wetness: f64) -> impl Iterator<Item = (usize, f64
 }
 
 /// How many times the lap-time and other fits are solved, reweighing laps by their residual
-/// between solves (`ENGINEER_V2_STRATEGY.md`'s 2–3 passes)
+/// between solves
 const PASSES: usize = 3;
 /// Huber's threshold in residual spreads (the usual 1.345, 95% efficient on clean laps)
 const HUBER_K: f64 = 1.345;

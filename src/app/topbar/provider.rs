@@ -1253,12 +1253,12 @@ mod tests {
     #[test]
     fn deep_analysis_is_shown_only_from_80_percent_used() {
         let week = |hard: serde_json::Value| {
-            json!({"used": 100000, "budget": 550000, "reserved": 0,
+            json!({"used": 200, "budget": 1000, "reserved": 0,
                 "startedAt": "2026-11-30T00:00:00.000Z", "resetsAt": "2026-12-07T00:00:00.000Z",
                 "hard": hard})
         };
         let hard = |hard: serde_json::Value| {
-            let entitlement = json!({"status": "active", "tier": "plus", "week": week(hard)});
+            let entitlement = json!({"status": "active", "week": week(hard)});
             hard_text(&serde_json::from_value(entitlement).unwrap())
         };
         let low = Some((t!("provider.bono_cloud_hard_low").to_owned(), false));
@@ -1268,20 +1268,20 @@ mod tests {
         assert_eq!(hard_text(&older), None);
         let mut no_hard = week(json!(null));
         no_hard.as_object_mut().unwrap().remove("hard");
-        let older = json!({"status": "active", "tier": "plus", "week": no_hard});
+        let older = json!({"status": "active", "week": no_hard});
         assert_eq!(hard_text(&serde_json::from_value(older).unwrap()), None);
-        // Base
+        // Uncapped / absent
         assert_eq!(hard(json!(null)), None);
         // At the top level, where no website sends it
         let top = json!({"status": "active", "week": week(json!(null)),
             "hard": {"used": 100, "budget": 100, "exhausted": true}});
         assert_eq!(hard_text(&serde_json::from_value(top).unwrap()), None);
         assert_eq!(
-            hard(json!({"budget": 330000, "used": 80000, "remaining": 250000, "exhausted": false})),
+            hard(json!({"budget": 600, "used": 100, "remaining": 500, "exhausted": false})),
             None
         );
         assert_eq!(
-            hard(json!({"budget": 330000, "used": 330000, "remaining": 0, "exhausted": true})),
+            hard(json!({"budget": 600, "used": 600, "remaining": 0, "exhausted": true})),
             Some((t!("provider.bono_cloud_hard_exhausted").to_owned(), true))
         );
         assert_eq!(hard(json!({"used": 79, "budget": 100})), None);

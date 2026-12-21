@@ -7,9 +7,9 @@
 use serde::Serialize;
 use std::collections::VecDeque;
 
-/// How many exchanges [`SpokenTranscript::for_answer`] keeps (the design's 6–10)
+/// How many exchanges [`SpokenTranscript::for_answer`] keeps
 pub const ANSWER_EXCHANGES: usize = 8;
-/// How many exchanges [`SpokenTranscript::for_orchestrator`] is asked for (the design's 3–5)
+/// How many exchanges [`SpokenTranscript::for_orchestrator`] is asked for
 #[allow(dead_code)] // the website picks the Orchestrator's own
 pub const ORCHESTRATOR_EXCHANGES: usize = 4;
 /// How many proactive calls [`SpokenTranscript::for_commentary`] keeps alongside the last pilot

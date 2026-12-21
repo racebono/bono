@@ -1,6 +1,6 @@
-//! Engineer v2's weather model (`ENGINEER_V2_WEATHER.md`): the hidden water on the track behind
-//! LMU's wetness steps, rain as steps between the plugin's levels driven by the forecast, the
-//! scenarios the strategy search samples, and how surprising the live weather is.
+//! The weather model: the hidden water on the track behind LMU's wetness steps, rain as steps
+//! between the plugin's levels driven by the forecast, the scenarios the strategy search samples,
+//! and how surprising the live weather is.
 //!
 //! Plain Rust over data passed in, keeping no globals. The only I/O is reading the session from the
 //! recording (`history`, `live`) and the two files of `history`, and the only thread is the
@@ -131,7 +131,7 @@ pub struct Forecast {
     pub points: Vec<ForecastPoint>,
 }
 
-/// The spec's numbers, for tests across the model's modules
+/// Reference parameters for tests across the model's modules
 #[cfg(test)]
 pub(crate) mod test_model {
     use super::*;
@@ -149,7 +149,7 @@ pub(crate) mod test_model {
         }
     }
 
-    /// The spec's numbers, with the spread measured so far and a rough track temperature fit
+    /// Reference parameters with the spread measured so far and a rough track temperature fit
     pub fn fitted() -> Fitted {
         Fitted {
             water: water(),

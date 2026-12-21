@@ -2,8 +2,8 @@
 //! account's access token as the bearer token (`403` to accounts without access).
 //!
 //! Each game session's requests draw on a [`Lease`]: a share of the account's weekly allowance
-//! reserved for it up front (`/v1/sessions`). Requests without one count against a rolling
-//! 24-hour ceiling instead, a fraction of the week, which a long race can run into midway.
+//! reserved for it up front (`/v1/sessions`). Requests without one count against the daily limit
+//! instead, which a long race can reach midway.
 
 use super::{ModelOption, claude};
 use crate::account::{Account, Status};
@@ -36,9 +36,8 @@ const STREAM_TIMEOUT: Duration = Duration::from_mins(10);
 /// How often a failed request is retried, when retrying can help: as often as a conversation's
 const MAX_RETRIES: u32 = 2;
 
-/// How long an engineer session's connection may sit idle before it's pinged: short enough to
-/// keep it, and the website's worker and its database connection, from going cold between turns.
-/// Each wait is up to a fifth longer, at random, so clients don't ping in step.
+/// How long an engineer session's connection may sit idle before it's pinged to keep it warm
+/// between turns. Each wait is up to a fifth longer, at random, so clients don't ping in step.
 const KEEP_WARM: Duration = Duration::from_secs(60);
 
 /// How long the pings go on without a turn: past it, the pilot isn't talking to the engineer
@@ -211,7 +210,7 @@ pub struct AnalystEntitlement {
     pub week: Option<Week>,
 }
 
-/// The week's allowance, in micro-USD.
+/// The week's allowance, in the website's own units.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Week {
@@ -223,7 +222,7 @@ pub struct Week {
     #[serde(default)]
     pub resets_at: Option<String>,
     /// The week's share of the allowance for deep analysis (the answer path's Hard), from
-    /// websites with plans that cap it. Without it (`null` on Base, or one that can't be read),
+    /// websites with plans that cap it. Without it (`null`, or one that can't be read),
     /// it's not offered: the rest of the allowance says.
     #[serde(default, deserialize_with = "or_none")]
     pub hard: Option<HardAllowance>,
@@ -383,7 +382,7 @@ impl GameSession {
 
 /// An account's Cloud session lease, shared by the engineer's conversation and the race analyst: a
 /// share of the week's allowance the website reserves for one game session, which their requests
-/// draw on (sent as their `session_id`) instead of the daily ceiling. Started before the session's
+/// draw on (sent as their `session_id`) instead of the daily limit. Started before the session's
 /// first request, and ended when the session changes or by whoever holds it (the engineer) once
 /// it's not needed, though not before the turns pinned to it are over (see [`TurnLease`]). One
 /// never ended expires on its own, and gives back what it held then.
@@ -1112,7 +1111,7 @@ impl Lease {
                 } else {
                     log::warn!(
                         "Couldn't start a Cloud session lease, asking without one (it counts \
-                         against the daily ceiling): {e:#}"
+                         against the daily limit): {e:#}"
                     );
                 }
                 self.state().retry_at = Some(Instant::now() + LEASE_RETRY);
@@ -1816,28 +1815,28 @@ pub(crate) mod tests {
         }
     }
 
-    /// The deep-analysis share, in `week.hard`: none from older websites, as `null` (Base), or
-    /// when it can't be read, which leaves the rest readable
+    /// The deep-analysis share, in `week.hard`: omitted from older responses, `null` when
+    /// uncapped, or unreadable — all leaving the rest of the payload readable
     #[test]
     fn hard_allowance_is_optional_and_never_breaks_the_rest() {
         for hard in ["", r#","hard":null"#, r#","hard":"yes""#, r#","hard":{"used":1}"#] {
             let entitlement: Entitlement = serde_json::from_str(&format!(
-                r#"{{"status":"active","tier":"base","week":{{"used":100000,"budget":550000,"reserved":0,"startedAt":"2026-11-30T00:00:00.000Z","resetsAt":"2026-12-07T00:00:00.000Z"{hard}}},"estimatedHoursLeft":3.5}}"#
+                r#"{{"status":"active","week":{{"used":200,"budget":1000,"reserved":0,"startedAt":"2026-11-30T00:00:00.000Z","resetsAt":"2026-12-07T00:00:00.000Z"{hard}}},"estimatedHoursLeft":3.5}}"#
             ))
             .unwrap();
             let week = entitlement.week.unwrap();
             assert!(week.hard.is_none(), "{hard}");
-            assert_eq!(week.budget, 550_000);
+            assert_eq!(week.budget, 1000);
             assert_eq!(entitlement.estimated_hours_left, Some(3.5));
         }
 
-        // As the website sends it on Plus
-        let plus: Entitlement = serde_json::from_str(
-            r#"{"status":"active","tier":"plus","week":{"used":100000,"budget":550000,"reserved":0,"startedAt":"2026-11-30T00:00:00.000Z","resetsAt":"2026-12-07T00:00:00.000Z","hard":{"budget":330000,"used":80000,"remaining":250000,"exhausted":false}},"trial":null,"estimatedHoursLeft":3.5,"analyst":{"enabled":false}}"#,
+        // With a capped deep-analysis allowance
+        let capped: Entitlement = serde_json::from_str(
+            r#"{"status":"active","week":{"used":200,"budget":1000,"reserved":0,"startedAt":"2026-11-30T00:00:00.000Z","resetsAt":"2026-12-07T00:00:00.000Z","hard":{"budget":600,"used":100,"remaining":500,"exhausted":false}},"trial":null,"estimatedHoursLeft":3.5,"analyst":{"enabled":false}}"#,
         )
         .unwrap();
-        let hard = plus.week.unwrap().hard.unwrap();
-        assert_eq!((hard.used, hard.budget), (80_000.0, 330_000.0));
+        let hard = capped.week.unwrap().hard.unwrap();
+        assert_eq!((hard.used, hard.budget), (100.0, 600.0));
         assert!(!hard.is_low() && !hard.is_exhausted());
 
         let hard = |json: &str| {

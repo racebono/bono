@@ -1,6 +1,6 @@
-//! When the engineer speaks (`ENGINEER_V2_PROACTIVE.md` §3–4): the player's quiet windows on
-//! track, read from their latest clean lap, and the track now, published by the data thread every
-//! 100 ms for the engineer to time its calls by.
+//! When the engineer speaks: the player's quiet windows on track, read from their latest clean
+//! lap, and the track now, published by the data thread every 100 ms for the engineer to time its
+//! calls by.
 
 use crate::engineer::{
     analyst::brief::BriefCheckState,

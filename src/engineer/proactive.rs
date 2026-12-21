@@ -1,5 +1,5 @@
 //! When a change in the race earns an unasked radio call, and the call the analyst hands the
-//! desktop to say (`ENGINEER_V2_PROACTIVE.md`, sections 1 and 2).
+//! desktop to say.
 //!
 //! Pure rules and types: nothing here waits, reads the database or talks to the model.
 

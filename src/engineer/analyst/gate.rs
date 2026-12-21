@@ -1,5 +1,4 @@
-//! When the analyst wakes (`ENGINEER_V2_ANALYST.md`, "Wake Gate & Session Lifecycle"): in races
-//! only, on the race's inflection points, never every lap.
+//! When the analyst wakes: in races only, on the race's inflection points, never every lap.
 //!
 //! Urgent changes start a wake at once, superseding one in flight. Standard ones wait for the wake
 //! in flight and the cooldown, and batch into one wake. One wake runs at a time. In the pit lane,

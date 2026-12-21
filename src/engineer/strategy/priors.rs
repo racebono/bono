@@ -1,8 +1,7 @@
 //! The offline priors shipped with Bono (`shipped_priors.json`): pace, tyre-age slope and tyre
 //! wear by compound and wetness, fuel load, pit stop costs, the passing chance and the rival stop
 //! model. Stage 1's fits are centred on them, so a weekend with no wet laps still knows that Wets
-//! beat slicks on a wet track, and they give way as laps come in (`ENGINEER_V2_STRATEGY.md`, 1.3
-//! and 2.3).
+//! beat slicks on a wet track, and they give way as laps come in.
 //!
 //! The numbers are fitted from the LMU recordings in `D:\LMUData` by the ignored test
 //! `strategy::offline::writes_shipped_priors`, which rewrites the file; knots the recordings don't
@@ -157,7 +156,7 @@ pub struct PassingPrior {
 }
 
 /// One draw of the rival stop model: `P(pits) = sigmoid(λ·Δ + φ·ln(laps of fuel left) +
-/// κ·cover + δ·damage + b)` (`ENGINEER_V2_STRATEGY.md`, 2.2.3)
+/// κ·cover + δ·damage + b)`
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct StopModelParams {
     pub lambda: f64,

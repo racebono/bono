@@ -1,5 +1,5 @@
-//! The Race Digest (`ENGINEER_V2_ANALYST.md`, "The Race Digest"): what the analyst reads at each
-//! wake, as one compact plain-text block built afresh from the race as it is now.
+//! The Race Digest: what the analyst reads at each wake, as one compact plain-text block built
+//! afresh from the race as it is now.
 //!
 //! Everything in it comes from the simulator, other drivers, the network or the radio, so it's
 //! framed as untrusted between [`BEGIN_MARKER`] and [`END_MARKER`]. Its text can't forge either:

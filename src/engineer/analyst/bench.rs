@@ -1,11 +1,11 @@
-//! The analyst's model benchmark (`ENGINEER_V2_ANALYST.md`, "Model Selection & Benchmarking
-//! Process"): frozen race cases run on the shortlisted models through the worker's own tool loop
-//! (`worker::take_turns`: its 4-call cap, its 5 turns, its tool handling), the analyst's own
-//! prompt and tools, and the brief's own validation, so a model scores as it would in a race.
+//! The analyst's model benchmark: frozen race cases run on the shortlisted models through the
+//! worker's own tool loop (`worker::take_turns`: its 4-call cap, its 5 turns, its tool handling),
+//! the analyst's own prompt and tools, and the brief's own validation, so a model scores as it
+//! would in a race.
 //!
-//! It calls the providers' APIs directly, as `bono-web` would: Anthropic's Messages API, OpenAI's
-//! Responses API and Gemini's `generateContent`, with `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
-//! `GEMINI_API_KEY`. It spends money, so it's an ignored test, run by hand:
+//! It calls the providers' APIs directly — Anthropic's Messages API, OpenAI's Responses API and
+//! Gemini's `generateContent` — with `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`.
+//! It spends money, so it's an ignored test, run by hand:
 //!
 //! ```text
 //! BENCH_CASES=<dir> BENCH_MODELS=gpt-6.2-sol:medium,gemini-4-neon:low BENCH_REPEATS=3 \
@@ -110,7 +110,7 @@ impl Provider {
     }
 }
 
-/// A shortlisted model (`ENGINEER_V2_ANALYST.md`, "Shortlist")
+/// A model in the benchmark's shortlist
 struct ModelInfo {
     alias: &'static str,
     provider: Provider,
@@ -234,9 +234,9 @@ impl TokenUsage {
     }
 }
 
-/// What a wake's turns carry from one to the next (as `bono-web`'s signed `turn_state` would):
-/// the tools of its first turn, and the conversation in the provider's own shape, every item the
-/// model returned kept as it came (reasoning, thought signatures, thinking blocks)
+/// What a wake's turns carry from one to the next in `turn_state`: the tools of its first turn,
+/// and the conversation in the provider's own shape, every item the model returned kept as it
+/// came (reasoning, thought signatures, thinking blocks)
 #[derive(Serialize, Deserialize)]
 struct History {
     tools: Value,
@@ -394,7 +394,7 @@ impl ProviderClient {
             // https://platform.claude.com/docs/en/api/messages/create: `output_config.effort`
             // (low to max) and `output_config.format` (json_schema). Thinking isn't set: Fable 5.2
             // always thinks and Sonnet 5.5 defaults to adaptive; neither accepts `disabled`. The
-            // top-level `cache_control` caches the prefix as `bono-web` would
+            // top-level `cache_control` caches the prefix
             // (https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
             Provider::Anthropic => {
                 let mut body = json!({
@@ -630,8 +630,7 @@ impl ProviderClient {
         }
     }
 
-    /// Layer C: the answer to `question`, asked once, without tools (Anthropic only, as the
-    /// answer path runs on Claude)
+    /// Layer C: the answer to `question`, asked once, without tools (Anthropic Messages API)
     async fn ask(&self, system: &str, question: &str) -> anyhow::Result<String> {
         let body = json!({
             "model": self.model,
@@ -702,7 +701,7 @@ fn output_schema(provider: Provider) -> Value {
             "deadline": text,
             "invalidate_when": texts,
         }))),
-        // As `bono-web` asks for it (`brief::PitSetup`)
+        // Matches `brief::PitSetup`
         "pit_setup": nullable(object(json!({
             "fuel_mode": {"type": "string", "enum": ["to_finish", "full", "exact", "keep"]},
             "fuel_leave_l": nullable(json!({"type": "number"})),
