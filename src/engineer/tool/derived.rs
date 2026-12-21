@@ -6788,7 +6788,7 @@ impl Stream {
             .as_ref()
             .filter(|applied| applied.track == track)
             .map(|applied| applied.calibration);
-        if applied.is_some_and(|applied| !calibration.improves_on(&applied, self.player)) {
+        if applied.is_some_and(|applied| !calibration.improves_on(&applied)) {
             return Ok(());
         }
         // Less than `SHIFT_MIN` from where it is (not moved, without a calibration), the
@@ -6884,6 +6884,7 @@ impl Stream {
                         turns: apexes.len(),
                         vehicle,
                         lap: *best_no,
+                        player: self.player == Some(vehicle),
                     }),
                 );
             }
@@ -6910,6 +6911,7 @@ impl Stream {
                     turns: apexes.len(),
                     vehicle,
                     lap: lap.lap,
+                    player: self.player == Some(vehicle),
                 }),
             );
         }
@@ -17757,6 +17759,7 @@ mod tests {
             turns: 11,
             vehicle: 1,
             lap: 2,
+            player: true,
         });
         let out = format_track_summary(&track, Some(5000.0), cal, "timing");
         assert!(
@@ -18537,7 +18540,8 @@ mod tests {
         );
         assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
 
-        // Rows recorded meanwhile: read past where the tables had got to, they're still behind
+        // Rows recorded meanwhile, the player's newest last: read past where the tables had got
+        // to, they're still behind
         let conn = super::super::tests::open_recording(dir.path());
         conn.execute_batch("BEGIN").unwrap();
         for _ in 0..CHUNK {
@@ -18547,6 +18551,20 @@ mod tests {
             )
             .unwrap();
         }
+        conn.execute(
+            "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_start_time, \
+             lap_distance, speed) VALUES (1, 1, 313.0, 4, 300.0, 130.0, 10.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE tyres AS SELECT * FROM telemetry_wheel WHERE telemetry_id = {tyres};
+             UPDATE tyres SET telemetry_id = {};
+             INSERT INTO telemetry_wheel SELECT * FROM tyres;
+             DROP TABLE tyres;",
+            conn.last_insert_rowid()
+        ))
+        .unwrap();
         conn.execute_batch("COMMIT").unwrap();
         drop(conn);
         data.stream.tick(&data.conn, &shared).unwrap();
@@ -18573,11 +18591,10 @@ mod tests {
         data.follow_progress(&shared);
         let after = lock(&shared.progress).clone().unwrap();
         assert!(after.seq > before.seq);
-        assert_eq!(
-            format!("{:?}", after.tyre_wear),
-            format!("{:?}", before.tyre_wear)
-        );
-        assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
+        assert!(after.tyre_wear.is_some());
+        // And the track now is the player's newest row again
+        let caught_up = lock(&shared.track_now).clone().unwrap();
+        assert_eq!(caught_up.session_time_s, 313.0);
     }
 
     /// A lap lining up no more of the description's turns than the shift in use leaves it, and
@@ -18618,6 +18635,7 @@ mod tests {
                             turns: 5,
                             vehicle: 1,
                             lap: 1,
+                            player: true,
                         },
                     });
                 }
