@@ -4986,9 +4986,14 @@ pub(super) struct Stream {
     pub epoch: Epoch,
     /// The last telemetry row read
     pub cursor: i64,
-    /// The session's rows are being read again: rewound (a new layout, say) after some were read,
-    /// until caught up with the recording. What was published of how things are now stays
+    /// The session's rows are being read again: rewound (a new layout, say) after the session had
+    /// caught up with the recording, until caught up again. What was published of how things are
+    /// now stays
     pub rereading: bool,
+    /// The stream has caught up with the recording at least once in this session
+    caught_up: bool,
+    /// A new session started since `shared.progress` was last cleared
+    session_reset: bool,
     /// (session_time, vehicle_id) of the row at `cursor`, to notice a recreated file
     last_row: Option<(Option<f64>, Option<i64>)>,
     player_t: Option<f64>,
@@ -5121,6 +5126,10 @@ impl Stream {
     pub fn tick(&mut self, conn: &Connection, shared: &Shared) -> anyhow::Result<()> {
         let result = self.advance(conn, shared);
         self.failed = result.is_err();
+        if std::mem::take(&mut self.session_reset) {
+            let stale = lock(&shared.progress).take();
+            drop(stale);
+        }
         let weather = self.weather.as_ref().and_then(LiveWeather::now);
         let track_now = self.track_now(shared, weather.as_ref());
         // Reading the session again (a new layout, say), the player's rows are the past: the track
@@ -5361,6 +5370,7 @@ impl Stream {
             // Started mid-weekend (Bono restarted, say): the epochs before it weren't followed
             self.hydrate_earlier(conn, epoch)?;
             self.started = true;
+            self.session_reset = true;
         } else if epoch.id != self.epoch.id {
             // Another session (or another part of the timeline), with or without the player's
             // rows or the clock going back to say so
@@ -5438,6 +5448,7 @@ impl Stream {
             return Err(e.into());
         }
         if !self.behind {
+            self.caught_up = true;
             self.rereading = false;
         }
         self.follow_player(&samples);
@@ -5465,7 +5476,7 @@ impl Stream {
     }
 
     fn rewind_memory(&mut self) {
-        self.rereading |= self.cursor >= self.session_start;
+        self.rereading |= self.caught_up;
         self.cars.clear();
         self.opening_lap = OpeningLap::default();
         self.cursor = self.session_start - 1;
@@ -5509,10 +5520,12 @@ impl Stream {
         {
             self.layout = None;
         }
-        self.rewind(conn)?;
-        // Another session's rows, or another file's: none of them read before
+        // Another session's rows, or another file's: none of them caught up before
+        self.caught_up = false;
         self.rereading = false;
-        Ok(())
+        self.session_reset = true;
+        self.player_row = None;
+        self.rewind(conn)
     }
 
     /// The row last read must still be the same row, or the file's a new one.
@@ -18446,10 +18459,14 @@ mod tests {
         data.stream.failed = true;
         data.follow_progress(&shared);
         assert!(lock(&shared.progress).is_none());
-        // Nor into another session: its rows weren't read before
+        // Nor into another session: its rows haven't caught up yet, even if some are read and
+        // rewound before it does
         data.stream
             .start_session(&data.conn, data.stream.session_start)
             .unwrap();
+        assert!(!data.stream.rereading);
+        data.stream.cursor = data.stream.session_start;
+        data.stream.rewind(&data.conn).unwrap();
         assert!(!data.stream.rereading);
 
         // Back once the tables are
@@ -18459,6 +18476,84 @@ mod tests {
         data.watch.published = None;
         data.follow_progress(&shared);
         assert!(lock(&shared.progress).is_some());
+    }
+
+    /// Moving to a new session clears the previous session's published state right on `tick` (even
+    /// before `follow_progress` runs, as in `catch_up` and `Job::Track`), and a rewind during the
+    /// new session's initial catch-up (e.g. `find_braking_zones` on its first chunk) does not
+    /// engage `rereading` or keep the previous session's `progress` or `track_now`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_session_drops_the_previous_sessions_live_state_even_if_it_rewinds() {
+        use bono_sim::sql::{EpochReason, begin_epoch};
+
+        let (dir, engineer) = race();
+        drop(engineer);
+        let (shared, mut data) = data_for(&dir);
+        data.sync(&shared).unwrap();
+        data.follow_progress(&shared);
+        let epoch1_progress = lock(&shared.progress).clone().unwrap();
+        let epoch1_now = lock(&shared.track_now).clone().unwrap();
+
+        // A second session whose first chunk already contains complete player laps with braking
+        // zones, shifted in session time so its rows are distinct from session 1's.
+        let conn = super::super::tests::open_recording(dir.path());
+        conn.execute_batch("BEGIN").unwrap();
+        begin_epoch(&conn, i64::MAX, EpochReason::Session).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE s2 AS SELECT * FROM session;
+             UPDATE s2 SET id = NULL, session_time = session_time + 1000.0;
+             INSERT INTO session SELECT * FROM s2;
+             DROP TABLE s2;
+             CREATE TEMP TABLE st2 AS SELECT * FROM standings;
+             UPDATE st2 SET id = NULL, session_time = session_time + 1000.0;
+             INSERT INTO standings SELECT * FROM st2;
+             DROP TABLE st2;
+             CREATE TEMP TABLE t2 AS SELECT * FROM telemetry;
+             UPDATE t2 SET id = NULL, session_time = session_time + 1000.0,
+                           lap_start_time = lap_start_time + 1000.0;
+             INSERT INTO telemetry SELECT * FROM t2;
+             DROP TABLE t2;",
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+
+        // First tick of the new epoch: `enter_epoch` resets the session and `find_braking_zones`
+        // immediately rewinds on its first chunk. Even before `follow_progress` runs, epoch 1's
+        // `progress` and `track_now` must not survive.
+        data.stream.tick(&data.conn, &shared).unwrap();
+        assert_eq!(data.stream.epoch.id, Some(i64::MAX));
+        assert_eq!(
+            data.stream.layout.as_ref().map(|layout| layout.source),
+            Some("braking zones")
+        );
+        assert!(data.stream.behind);
+        assert!(!data.stream.rereading);
+        assert!(lock(&shared.progress).is_none());
+        let epoch2_now = lock(&shared.track_now).clone().unwrap();
+        assert_ne!(epoch2_now.session_time_s, epoch1_now.session_time_s);
+        assert!(epoch2_now.session_time_s >= 1000.0, "{epoch2_now:?}");
+
+        // `follow_progress` keeps `progress` empty until epoch 2 catches up
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        assert!(lock(&shared.progress).is_none());
+
+        // Once caught up, epoch 2 publishes its own progress, and a subsequent same-session rewind
+        // keeps it
+        data.sync(&shared).unwrap();
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        let epoch2_progress = lock(&shared.progress).clone().unwrap();
+        assert_eq!(epoch2_progress.epoch, Some(i64::MAX));
+        assert!(epoch2_progress.seq > epoch1_progress.seq);
+        data.stream.rewind(&data.conn).unwrap();
+        assert!(data.stream.rereading);
+        data.follow_progress(&shared);
+        assert_eq!(
+            lock(&shared.progress).as_ref().map(|p| p.seq),
+            Some(epoch2_progress.seq)
+        );
     }
 
     /// A new layout has the tables read the session again, more of it than a tick reads: what
