@@ -1,6 +1,5 @@
-//! Engineer v2's strategy engine (`ENGINEER_V2_STRATEGY.md`): calibration from every session's
-//! laps and stops, then, in races, one full-field simulator and a depth-1 search over our moves
-//! for the end of this lap.
+//! The strategy engine: calibration from every session's laps and stops, then, in races, one
+//! full-field simulator and a depth-1 search over our moves for the end of this lap.
 //!
 //! Plain Rust over data passed in, keeping no globals.
 

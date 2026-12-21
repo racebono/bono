@@ -98,10 +98,8 @@ returns an error if revocation is pending, or if the OS credential store cannot 
 the change. Closing the app does not log out. A working OS credential store is required
 to guarantee login/logout persistence across restarts.
 
-The website must first deploy the matching `/api/desktop/auth/` endpoints and apply its
-`0001_desktop_auth.sql` migration. The website checkout's `docs/desktop-auth.md` documents
-the protocol, token lifetimes, and deployment configuration. Neither deployment nor a
-production migration is performed by the desktop application.
+The website must expose the matching `/api/desktop/auth/` endpoints before desktop sign-in can be
+used.
 
 Run the account module's tests (requires the application's native build prerequisites):
 

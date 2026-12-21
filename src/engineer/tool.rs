@@ -209,8 +209,8 @@ impl Engineer {
         Self::start(db, true, None, Some(worker::spawn(pit, config)))
     }
 
-    /// [`Self::with_weather`], also running the strategy engine (`ENGINEER_V2_STRATEGY.md`) on
-    /// what the data thread follows, reading the pit menu through `pit` when there's one
+    /// [`Self::with_weather`], also running the strategy engine on what the data thread follows,
+    /// reading the pit menu through `pit` when there's one
     pub fn with_strategy(
         db: Pool,
         learning: Option<Learning>,

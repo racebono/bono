@@ -1,6 +1,6 @@
-//! The analyst worker (`ENGINEER_V2_ANALYST.md`, "Timing, concurrency & graceful degradation"):
-//! one background task that passes the race to the wake gate tick by tick, runs one wake at a time
-//! against Bono Cloud with the analyst's two tools, and publishes the brief.
+//! The analyst worker: one background task that passes the race to the wake gate tick by tick,
+//! runs one wake at a time against Bono Cloud with the analyst's two tools, and publishes the
+//! brief.
 //!
 //! Nothing here blocks its caller. The handle's messages go over an unbounded channel: the task
 //! handles each one without waiting on anything (the wake runs beside it, and `brief_now` is

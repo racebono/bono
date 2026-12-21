@@ -1,7 +1,7 @@
-//! One turn of Bono Cloud's answer path (`POST /api/cloud/v1/answer`, `ENGINEER_V2_ANSWER_PATH.md`),
-//! its tool rounds included. The website routes the turn to Easy or Hard and streams the answer
-//! back as server-sent events; the tools run here, and their results go back with the round's
-//! signed `turn_state`, which keeps the rest of the turn on the same engineer.
+//! One turn of Bono Cloud's answer path (`POST /api/cloud/v1/answer`), its tool rounds included.
+//! The website routes the turn to Easy or Hard and streams the answer back as server-sent events;
+//! the tools run here, and their results go back with the round's opaque `turn_state`, which keeps
+//! the rest of the turn on the same engineer.
 
 use super::{
     prompt::{AnswerPrompts, AnswerTools, ToolDef},
@@ -226,9 +226,8 @@ impl AnswerClient {
     }
 
     /// What Easy says about a moment nobody asked about, `request.question` telling it: one
-    /// response, never asked for again, its prompt and tools those of the pilot's turns (so the
-    /// website finds them already read). `request.mode` is set here. Doesn't keep the website
-    /// warm.
+    /// response, never asked for again, using the same prompts and tools as pilot turns.
+    /// `request.mode` is set here. Doesn't keep the website warm.
     pub async fn send_motivation(&self, request: AnswerRequest) -> Result<String, MotivationError> {
         let body = Body {
             turn_id: &request.turn_id,
@@ -1038,8 +1037,8 @@ mod tests {
         assert_eq!(decline(StopReason::Refusal, "it"), None);
     }
 
-    /// The engineer's own remarks share what the website keeps of Easy's prompt with the pilot's
-    /// turns: the prompt and tools sent are the same, to the byte
+    /// Unasked commentary turns send the exact same Easy prompt and tools as pilot turns, to the
+    /// byte
     #[tokio::test]
     async fn motivation_sends_same_easy_prompt_and_tools_as_pilot_with_null_turn_state_and_no_orchestrator()
      {
@@ -1132,7 +1131,7 @@ mod tests {
                     ("ack", json!({"text": "Copio, controllo."})),
                     calls(
                         json!([{"id": "call-1", "name": "sql", "input": {"query": "SELECT 1"}}]),
-                        "signed-1",
+                        "state-1",
                     ),
                     (
                         "done",
@@ -1214,7 +1213,7 @@ mod tests {
         assert!(next.get("snapshot").is_none());
         assert!(next["prompts"].get("orchestrator").is_none());
         assert_eq!(next["prompts"]["hard"], "Answer well.");
-        assert_eq!(next["turn_state"], "signed-1");
+        assert_eq!(next["turn_state"], "state-1");
         assert_eq!(
             next["tool_results"],
             json!([{"id": "call-1", "content": "ok", "is_error": false}])
@@ -1310,7 +1309,7 @@ mod tests {
             let call = |round: usize| {
                 calls(
                     json!([{"id": format!("call-{round}"), "name": tool, "input": {"action": "read"}}]),
-                    &format!("signed-{round}"),
+                    &format!("state-{round}"),
                 )
             };
             // Calls in every response, the last request's too
@@ -1341,7 +1340,7 @@ mod tests {
                 assert_eq!(empty, index == cap, "{route} request {index}");
                 assert_eq!(body["last_round"], index == cap, "{route} request {index}");
                 if index > 0 {
-                    assert_eq!(body["turn_state"], format!("signed-{}", index - 1));
+                    assert_eq!(body["turn_state"], format!("state-{}", index - 1));
                 }
             }
             match route {
@@ -1375,7 +1374,7 @@ mod tests {
                             // #2 may be on a condition, which Easy can't restate
                             {"id": "e", "name": "schedule", "input": {"action": "replace", "id": "#2", "trigger": {"kind": "laps", "count": 1}}},
                         ]),
-                        "signed-1",
+                        "state-1",
                     ),
                 ]),
                 sse(&[text("Reminder set for next lap."), done()]),
@@ -1420,7 +1419,7 @@ mod tests {
             // An acknowledgement, text, tool calls or an escalation were handed out
             (sse(&[hard(), ("ack", json!({"text": "Copy."})), failed("overloaded")]), false),
             (sse(&[hard(), text("Box")]), false),
-            (sse(&[hard(), calls(json!([]), "signed-1"), failed("overloaded")]), false),
+            (sse(&[hard(), calls(json!([]), "state-1"), failed("overloaded")]), false),
             (sse(&[meta("hard", true, None), failed("overloaded")]), false),
             // Asking again can't help
             (sse(&[hard(), failed("allowance_exhausted")]), false),
@@ -1460,8 +1459,8 @@ mod tests {
         let (url, requests) = mock_headers(
             vec![sse(&[
                 meta("hard", false, None),
-                calls(call("a"), "signed-1"),
-                calls(call("b"), "signed-2"),
+                calls(call("a"), "state-1"),
+                calls(call("b"), "state-2"),
                 done(),
             ])],
             "",
@@ -1484,7 +1483,7 @@ mod tests {
             meta("hard", false, None),
             calls(
                 json!([{"id": "call-1", "name": "sql", "input": {"query": "SELECT 1"}}]),
-                "signed-1",
+                "state-1",
             ),
         ])
     }
@@ -1532,7 +1531,7 @@ mod tests {
             assert_eq!(requests.len(), 6);
             assert_eq!(requests[1].1["session_id"], "old");
             assert_eq!(requests[2].1["session_id"], "old");
-            assert_eq!(requests[2].1["turn_state"], "signed-1");
+            assert_eq!(requests[2].1["turn_state"], "state-1");
             assert!((requests[3].0).starts_with("post /api/cloud/v1/sessions/old/end "));
             assert!((requests[4].0).starts_with("post /api/cloud/v1/sessions "));
             assert_eq!(requests[5].1["session_id"], "new");

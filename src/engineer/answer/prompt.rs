@@ -1,5 +1,5 @@
 //! The prompts and tools desktop sends Bono Cloud for a turn: the Orchestrator's routing rules,
-//! and Easy's and Hard's instructions and tools (`ENGINEER_V2_ANSWER_PATH.md`).
+//! and Easy's and Hard's instructions and tools.
 
 use crate::{
     config::EngineerStyle,
@@ -277,12 +277,9 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
     AnswerTools { easy, hard }
 }
 
-/// Hard's tool for scoring a stop plan `STRATEGY_NOW` doesn't list against the strategy search's
-/// current races: the strategy engine's `CustomPlan` (`ENGINEER_V2_STRATEGY.md`, "Outputs &
-/// connections"), read by [`crate::engineer::tool::ScorePlanTool`].
-///
-/// A stop's `tyres_by_corner`, as bono-web's `pit_setup` has it: each of `fl`, `fr`, `rl`, `rr` a
-/// tyre to fit (`compound`, `used`, `tread_pct`) or null to keep that corner's
+/// A stop's `tyres_by_corner`, matching [`crate::engineer::analyst::brief::PitSetup`]: each of
+/// `fl`, `fr`, `rl`, `rr` a tyre to fit (`compound`, `used`, `tread_pct`) or null to keep that
+/// corner's.
 pub fn tyres_by_corner_schema(description: &str) -> serde_json::Value {
     let tyre = serde_json::json!({
         "type": ["object", "null"],
@@ -303,9 +300,13 @@ pub fn tyres_by_corner_schema(description: &str) -> serde_json::Value {
     })
 }
 
-/// The analyst's `score_custom_plan` (`ENGINEER_V2_ANALYST.md`) takes the same input but for
-/// naming the rival: the analyst's digest gives car numbers, while Hard's snapshot and
-/// `strategy_now` give vehicle ids (`vehicle N`), and LMU's recordings have no car numbers.
+/// Hard's tool for scoring a stop plan `STRATEGY_NOW` doesn't list against the strategy search's
+/// current races: the strategy engine's `CustomPlan`, read by
+/// [`crate::engineer::tool::ScorePlanTool`].
+///
+/// The analyst's `score_custom_plan` takes the same input but for naming the rival: the analyst's
+/// digest gives car numbers, while Hard's snapshot and `strategy_now` give vehicle ids
+/// (`vehicle N`), and LMU's recordings have no car numbers.
 pub fn score_custom_plan_tool_def() -> ToolDef {
     ToolDef {
         name: "score_custom_plan".into(),

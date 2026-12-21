@@ -1,9 +1,8 @@
-//! The strategy engine's one background thread (`ENGINEER_V2_STRATEGY.md`, "Module layout &
-//! threading" and "Wake-up events & re-rooting"). The derived thread sends it laps, stops, the
-//! live state and wake-ups; it refits the calibration as new rows arrive (see [`REFIT_EVERY`])
-//! and, in races, re-roots the search on each wake-up and refines it a small batch at a time
-//! until the next message, publishing both snapshots behind short locks. The pit menu and the
-//! new tyres left are read here too, so their HTTP calls never run on the UI thread.
+//! The strategy engine's one background thread. The derived thread sends it laps, stops, the live
+//! state and wake-ups; it refits the calibration as new rows arrive (see [`REFIT_EVERY`]) and, in
+//! races, re-roots the search on each wake-up and refines it a small batch at a time until the
+//! next message, publishing both snapshots behind short locks. The pit menu and the new tyres
+//! left are read here too, so their HTTP calls never run on the UI thread.
 //!
 //! Between batches it drains every message waiting, so a burst of wake-ups re-roots once, on the
 //! newest live state, and an analyst's query is answered before the next batch.

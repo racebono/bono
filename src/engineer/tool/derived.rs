@@ -1175,8 +1175,8 @@ impl Data {
         analyst_race(&self.conn)
     }
 
-    /// Runs the analyst's `query` on the derived tables alone (`ENGINEER_V2_ANALYST.md`: no raw
-    /// telemetry), as `sql` runs the model's but without `PRAGMA` or `pragma_*` functions.
+    /// Runs the analyst's `query` on the derived tables alone (no raw telemetry), as `sql` runs
+    /// the model's but without `PRAGMA` or `pragma_*` functions.
     ///
     /// The recording is detached while it runs so no statement (including `NATURAL JOIN` and
     /// `USING`, for which SQLite builds join columns without invoking `SQLITE_READ`) can read it;

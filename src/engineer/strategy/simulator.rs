@@ -1,7 +1,7 @@
-//! Stage 2's simulator (`ENGINEER_V2_STRATEGY.md`, 2.2): the state a simulated race carries, the
-//! forecast look-ahead every car shares on a lap, the rivals' score-and-react stops, our default
-//! policy after the root move, and the full field run lap by lap in track order, with passing,
-//! from a root move on a race's seed.
+//! Stage 2's simulator: the state a simulated race carries, the forecast look-ahead every car
+//! shares on a lap, the rivals' score-and-react stops, our default policy after the root move,
+//! and the full field run lap by lap in track order, with passing, from a root move on a race's
+//! seed.
 
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use crate::engineer::weather::{
     scenario::{Scenario, WeatherState, advance, normal, start_scenario},
 };
 
-/// The look-ahead's continuation draws of the weather (the spec's 8)
+/// The look-ahead's continuation draws of the weather
 const LOOKAHEAD_DRAWS: usize = 8;
 /// Laps ahead the look-ahead draws the weather for at least; later laps keep the last one's
 /// wetness. Each lap is one step of `advance` per draw (its first half a lap), so `8 × 30` steps a

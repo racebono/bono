@@ -816,8 +816,8 @@ fn deserialize_provider<'de, D: Deserializer<'de>>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelProvider {
-    /// Bono Cloud: Claude, through Bono's website, for signed-in accounts with access to it. The
-    /// website chooses the model and its settings (and ignores any sent), so it has no settings
+    /// Bono Cloud: Bono's hosted service, for signed-in accounts with access to it. The website
+    /// chooses the model and its settings, so it has no settings
     BonoCloud,
     /// Claude, through the Claude API: needs an API key
     Claude,

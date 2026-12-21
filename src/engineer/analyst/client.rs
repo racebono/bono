@@ -1,10 +1,9 @@
-//! The analyst's turns with Bono Cloud (`POST /api/cloud/v1/analyst`, `ENGINEER_V2_ANALYST.md`,
-//! "Desktop ↔ `bono-web` Wire Contract"). The website chooses the model and its provider; this
-//! side sends the prompt, the tools, the Race Digest and the tools' results, and gets back either
-//! tool calls or the final brief.
+//! The analyst's turns with Bono Cloud (`POST /api/cloud/v1/analyst`). The website chooses the
+//! model and its provider; this side sends the prompt, the tools, the Race Digest and the tools'
+//! results, and gets back either tool calls or the final brief.
 //!
-//! A wake's turns are tied together by `turn_state`: an opaque blob the website signs and sends
-//! with its tool calls, which the next turn sends back unchanged with their results.
+//! A wake's turns are tied together by `turn_state`: an opaque blob the website sends with its
+//! tool calls, which the next turn sends back unchanged with their results.
 
 use super::brief::{AnalystOutput, Brief, ProactiveCallCandidate};
 use crate::provider::{
@@ -18,9 +17,9 @@ use reqwest::{StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 
-/// How long the website may take to answer a turn. It isn't streamed, and a reasoning model at
-/// high effort can take a minute or more (an estimate, not measured); an urgent wake cancels the
-/// turn sooner by dropping it. The benchmark holds its models to it too.
+/// How long the website may take to answer a turn. Turns aren't streamed and can take a minute or
+/// more; an urgent wake cancels the turn sooner by dropping it. The benchmark holds its models to
+/// it too.
 pub(super) const TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One turn of a wake, as it's sent.
@@ -261,7 +260,7 @@ enum WireResponse {
 }
 
 /// The final answer's proactive call, if it has a well-formed one: a malformed call is logged and
-/// dropped on its own, and the brief that came with it still published (spec §2)
+/// dropped on its own, and the brief that came with it is still published
 fn read_proactive_call(value: Option<serde_json::Value>) -> Option<ProactiveCallCandidate> {
     read_part(value, "proactive call")
 }
@@ -368,7 +367,7 @@ mod tests {
         let body = json!({
             "status": "tool_calls",
             "tool_calls": [{"id": "call_1", "name": "sql", "input": {"query": "SELECT 1"}}],
-            "turn_state": "signed-state-1",
+            "turn_state": "opaque-state-1",
             "usage": {"input_tokens": 3800, "cached_input_tokens": 2400, "output_tokens": 620}
         });
         (200, body.to_string())
@@ -499,7 +498,7 @@ mod tests {
 
         let requests = requests.lock().unwrap();
         let body = &requests[1].1;
-        assert_eq!(body["turn_state"], "signed-state-1");
+        assert_eq!(body["turn_state"], "opaque-state-1");
         assert!(body.get("input").is_none(), "{body}");
         assert_eq!(
             body["tool_results"],
@@ -632,7 +631,7 @@ mod tests {
         for body in [
             "not json".to_owned(),
             json!({"status": "thinking"}).to_string(),
-            json!({"status": "tool_calls", "tool_calls": [], "turn_state": "signed-state-1"})
+            json!({"status": "tool_calls", "tool_calls": [], "turn_state": "opaque-state-1"})
                 .to_string(),
             // A tag the desktop can't check
             final_body("when_it_rains").to_string(),
