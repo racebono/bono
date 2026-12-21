@@ -6731,6 +6731,10 @@ impl Stream {
         let layout = layout(turns, length, TRACK_DATA);
         if self.layout.as_ref() != Some(&layout) {
             self.layout = Some(layout);
+            // Another description (or the first) is lined up with the laps there are, not only
+            // the next; moved by a calibration, the same lap again leaves it be (see `calibrate`)
+            self.calibrated_laps = None;
+            self.calibrated_best = None;
             self.rewind(conn)?;
         }
         Ok(())
@@ -18548,7 +18552,10 @@ mod tests {
         data.stream.tick(&data.conn, &shared).unwrap();
         assert!(data.stream.behind && data.stream.rereading);
         data.follow_progress(&shared);
-        assert_eq!(lock(&shared.progress).as_ref().map(|p| p.seq), Some(before.seq));
+        assert_eq!(
+            lock(&shared.progress).as_ref().map(|p| p.seq),
+            Some(before.seq)
+        );
         assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
 
         // A tick failing on the way (the recording gone for a moment): not wound back either
@@ -18583,11 +18590,13 @@ mod tests {
         // where the laps are), then the shift and turns after the laps, and the first turn's apex
         for (applied, (shift, matched, apex)) in [
             // As many: stays 100 m on
-            (Some((-100.0, 5)), (-100.0, 5, 350.0)),
+            (Some((-100.0, 5, true)), (-100.0, 5, 350.0)),
             // More: moved 150 m on
-            (Some((-100.0, 4)), (-150.0, 5, 300.0)),
+            (Some((-100.0, 4, true)), (-150.0, 5, 300.0)),
             // More, but less than a move from where it is: stays 140 m on
-            (Some((-140.0, 4)), (-140.0, 5, 310.0)),
+            (Some((-140.0, 4, true)), (-140.0, 5, 310.0)),
+            // Another description of the track's: this one's lined up afresh
+            (Some((-100.0, 5, false)), (-150.0, 5, 300.0)),
             (None, (0.0, 5, 300.0)),
         ] {
             let (dir, engineer) = super::super::tests::shifted_ring();
@@ -18596,9 +18605,13 @@ mod tests {
             let file = dir.path().join(crate::track::TRACK_FILE);
             let mut track: Json = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
             match applied {
-                Some((shift, matched)) => {
+                Some((shift, matched, same)) => {
+                    let mut described = track.clone();
+                    if !same {
+                        described["turn"].as_array_mut().unwrap().pop();
+                    }
                     *lock(&shared.calibration) = Some(AppliedCalibration {
-                        track: track_key(&track),
+                        track: track_key(&described),
                         calibration: Calibration {
                             shift,
                             matched,
