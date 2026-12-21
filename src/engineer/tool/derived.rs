@@ -6783,7 +6783,7 @@ impl Stream {
             .as_ref()
             .filter(|applied| applied.track == track_key(&track))
             .map(|applied| applied.calibration);
-        if applied.is_some_and(|applied| !calibration.improves_on(&applied)) {
+        if applied.is_some_and(|applied| !calibration.improves_on(&applied, self.player)) {
             return Ok(());
         }
         log::info!(
@@ -18555,6 +18555,11 @@ mod tests {
                 true => assert!((shift + 150.0).abs() <= 5.0, "{matched}: {shift}"),
                 false => assert_eq!(shift, -100.0, "{matched}"),
             }
+            // The corners in use are where that puts them: the first turn's apex, 150 m on in
+            // the description, is at 300 m on the laps once lined up, 350 m left 100 m on
+            let apex = data.stream.layout.as_ref().unwrap().corners[0].apex;
+            let expected = if moved { 300.0 } else { 350.0 };
+            assert!((apex - expected).abs() <= 5.0, "{matched}: {apex}");
         }
     }
 
