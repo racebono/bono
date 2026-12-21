@@ -6780,31 +6780,41 @@ impl Stream {
         };
         // Read: the layout below may write
         drop(snapshot);
+        let track = track_key(&track);
         let applied = lock(&shared.calibration)
             .as_ref()
-            .filter(|applied| applied.track == track_key(&track))
+            .filter(|applied| applied.track == track)
             .map(|applied| applied.calibration);
         if applied.is_some_and(|applied| !calibration.improves_on(&applied, self.player)) {
             return Ok(());
         }
-        log::info!(
-            "Track description moved {:+.0} m to line up with lap {} ({} of {} turns)",
-            calibration.shift,
-            calibration.lap,
-            calibration.matched,
-            calibration.turns
-        );
-        *lock(&shared.calibration) = Some(AppliedCalibration {
-            track: track_key(&track),
-            calibration,
-        });
-        self.check_layout(conn, shared)?;
+        // Less than `SHIFT_MIN` from where it is (not moved, without a calibration), the
+        // description stays there: later laps are held to this one's turns all the same
+        let current = applied.map_or(0.0, |applied| applied.shift);
+        let moved = (calibration.shift - current).abs() >= SHIFT_MIN;
+        let calibration = Calibration {
+            shift: if moved { calibration.shift } else { current },
+            ..calibration
+        };
+        if moved {
+            log::info!(
+                "Track description moved {:+.0} m to line up with lap {} ({} of {} turns)",
+                calibration.shift,
+                calibration.lap,
+                calibration.matched,
+                calibration.turns
+            );
+        }
+        *lock(&shared.calibration) = Some(AppliedCalibration { track, calibration });
+        if moved {
+            self.check_layout(conn, shared)?;
+        }
         Ok(())
     }
 
     /// Lines the description's turns up with the corners of the player's best lap (or, before the
-    /// player has one, the quickest cars'). `None` when it's lined up already, or there's no
-    /// telling.
+    /// player has one, the quickest cars'). `None` when that lap was lined up with already, or
+    /// there's no telling.
     fn fit_calibration(
         &mut self,
         conn: &Connection,
@@ -10384,14 +10394,15 @@ fn add_rises(
 
 // --------------------------------------------------------------------------- the track description
 
-/// A key for the description, to tell whether a calibration is for it.
+/// A key for the description, to tell whether a calibration is for it: its track and its turns,
+/// as another description of the track (another layout, or one put right) has them elsewhere.
 pub(super) fn track_key(track: &Json) -> String {
-    track
+    let name = track
         .get("source_track")
         .or_else(|| track.get("name"))
         .and_then(Json::as_str)
-        .unwrap_or_default()
-        .to_owned()
+        .unwrap_or_default();
+    format!("{name} {}", track.get("turn").unwrap_or(&Json::Null))
 }
 
 /// The shift the description has been moved by, if it has.
@@ -18527,40 +18538,53 @@ mod tests {
     }
 
     /// A lap lining up no more of the description's turns than the shift in use leaves it, and
-    /// the tables as they are; one lining up more moves it. Here every lap lines up all five
-    /// turns 150 m on.
+    /// the tables as they are; one lining up more moves it, unless it's about where it is, when it
+    /// only holds later laps to its turns. A description lined up already is held to them too.
+    /// Here every lap lines up all five turns 150 m on.
     #[tokio::test(flavor = "multi_thread")]
     async fn only_a_lap_lining_up_more_turns_moves_the_description() {
-        for (matched, moved) in [(5, false), (4, true)] {
+        // The shift in use and the turns it lined up (none: no calibration, the description put
+        // where the laps are), then the shift and turns after the laps, and the first turn's apex
+        for (applied, (shift, matched, apex)) in [
+            // As many: stays 100 m on
+            (Some((-100.0, 5)), (-100.0, 5, 350.0)),
+            // More: moved 150 m on
+            (Some((-100.0, 4)), (-150.0, 5, 300.0)),
+            // More, but less than a move from where it is: stays 140 m on
+            (Some((-140.0, 4)), (-140.0, 5, 310.0)),
+            (None, (0.0, 5, 300.0)),
+        ] {
             let (dir, engineer) = super::super::tests::shifted_ring();
             drop(engineer);
             let (shared, mut data) = data_for(&dir);
-            // Lined up already, 100 m on
-            *lock(&shared.calibration) = Some(AppliedCalibration {
-                track: "Shifted Ring".to_owned(),
-                calibration: Calibration {
-                    shift: -100.0,
-                    matched,
-                    turns: 5,
-                    vehicle: 1,
-                    lap: 1,
-                },
-            });
-            data.sync(&shared).unwrap();
-            let shift = lock(&shared.calibration)
-                .as_ref()
-                .unwrap()
-                .calibration
-                .shift;
-            match moved {
-                true => assert!((shift + 150.0).abs() <= 5.0, "{matched}: {shift}"),
-                false => assert_eq!(shift, -100.0, "{matched}"),
+            let file = dir.path().join(crate::track::TRACK_FILE);
+            let mut track: Json = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            match applied {
+                Some((shift, matched)) => {
+                    *lock(&shared.calibration) = Some(AppliedCalibration {
+                        track: track_key(&track),
+                        calibration: Calibration {
+                            shift,
+                            matched,
+                            turns: 5,
+                            vehicle: 1,
+                            lap: 1,
+                        },
+                    });
+                }
+                None => {
+                    shift_track(&mut track, -150.0 / 2000.0);
+                    std::fs::write(&file, track.to_string()).unwrap();
+                }
             }
-            // The corners in use are where that puts them: the first turn's apex, 150 m on in
-            // the description, is at 300 m on the laps once lined up, 350 m left 100 m on
-            let apex = data.stream.layout.as_ref().unwrap().corners[0].apex;
-            let expected = if moved { 300.0 } else { 350.0 };
-            assert!((apex - expected).abs() <= 5.0, "{matched}: {apex}");
+            data.sync(&shared).unwrap();
+            let applied = lock(&shared.calibration).as_ref().unwrap().calibration;
+            assert!((applied.shift - shift).abs() <= 5.0, "{applied:?}");
+            assert_eq!(applied.matched, matched, "{applied:?}");
+            // The corners in use are where that puts them: the first turn's apex is 150 m on in
+            // the description, at 300 m on the laps
+            let first = data.stream.layout.as_ref().unwrap().corners[0].apex;
+            assert!((first - apex).abs() <= 5.0, "{applied:?}: {first}");
         }
     }
 

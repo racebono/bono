@@ -2246,18 +2246,14 @@ struct Calibration {
 }
 
 impl Calibration {
-    /// Whether it replaces `applied`, the one in use for a description of the same name: moving
-    /// the turns at least `SHIFT_MIN`, it must line up more of them (or be of a description with
-    /// another number of turns). A lap that lines up as many or fewer is no better, its corners
-    /// only a little off the last one's, and each move has the session read again. Only the
-    /// `player`'s lap replaces another car's lining up as many: their own rows are the closest.
+    /// Whether it's a better fit than `applied`, the one in use for the same description: it
+    /// lines up more of the turns. A lap lining up as many or fewer is no better, its corners only
+    /// a little off the last one's, and each move has the session read again. Only the `player`'s
+    /// lap replaces another car's lining up as many: their own rows are the closest.
     fn improves_on(&self, applied: &Calibration, player: Option<i64>) -> bool {
         let over_another_car =
             player.is_some_and(|player| self.vehicle == player && applied.vehicle != player);
-        (self.shift - applied.shift).abs() >= SHIFT_MIN
-            && (self.turns != applied.turns
-                || self.matched > applied.matched
-                || (over_another_car && self.matched == applied.matched))
+        self.matched > applied.matched || (over_another_car && self.matched == applied.matched)
     }
 }
 
@@ -2273,7 +2269,7 @@ const SHIFT_CAP: f64 = 100.0;
 const SHIFT_MATCH: f64 = 50.0;
 /// Fewer turns lined up, and there's no telling
 const SHIFT_MIN_MATCHED: usize = 4;
-/// Less is left alone: a car's slowest point isn't exactly where the data puts the apex
+/// A move less than this is none: a car's slowest point isn't exactly where the data puts the apex
 const SHIFT_MIN: f64 = 20.0;
 /// The most a description is moved, and the step it's searched in
 const SHIFT_MAX: f64 = 400.0;
@@ -2282,8 +2278,8 @@ const SHIFT_STEP: f64 = 2.0;
 /// The shift (metres, added to every apex) lining `apexes` up with a lap's `corners`, and how many
 /// apexes it lines up: each apex counts its distance to the nearest corner, up to `SHIFT_CAP`, and
 /// the shift with the least in all wins, refined to the median of the lined up ones' distances.
-/// `None` when it's under `SHIFT_MIN`, lines up too few, or another shift does about as well (the
-/// corners are evenly spaced, say).
+/// `None` when it lines up too few, or another shift does about as well (the corners are evenly
+/// spaced, say).
 fn fit_shift(apexes: &[f64], corners: &[f64], length: f64) -> Option<(f64, usize)> {
     if corners.is_empty() || length <= 0.0 {
         return None;
@@ -2335,8 +2331,7 @@ fn fit_shift(apexes: &[f64], corners: &[f64], length: f64) -> Option<(f64, usize
         return None;
     }
     lined_up.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let shift = best + lined_up[lined_up.len() / 2];
-    (shift.abs() >= SHIFT_MIN).then_some((shift, lined_up.len()))
+    Some((best + lined_up[lined_up.len() / 2], lined_up.len()))
 }
 
 /// A sector end this near the line is at it (a fraction of the lap): descriptions can be rounded
@@ -6831,16 +6826,17 @@ SETUP "), "{out}");
         assert!((-140.0..=-115.0).contains(&shift), "{shift}");
         assert!(matched >= 6, "{matched}");
 
-        // Already lined up: left alone
+        // Already lined up: less than a move (see `Stream::calibrate`)
         let (length, corners, fractions) = IMOLA;
-        assert_eq!(
-            fit_shift(&fractions.map(|f| f * length), &corners, length),
-            None
-        );
-        // And lined up once shifted back
+        let (aligned, _) =
+            fit_shift(&fractions.map(|f| f * length), &corners, length).expect("lined up");
+        assert!(aligned.abs() < SHIFT_MIN, "{aligned}");
+        // And lined up once shifted back, with as many turns
         let shifted = apexes.map(|a| a + shift);
         let (length, corners, _) = SILVERSTONE;
-        assert_eq!(fit_shift(&shifted, &corners, length), None);
+        let (back, again) = fit_shift(&shifted, &corners, length).expect("lined up");
+        assert!(back.abs() < SHIFT_MIN, "{back}");
+        assert_eq!(again, matched);
     }
 
     #[test]
@@ -6858,40 +6854,36 @@ SETUP "), "{out}");
         );
     }
 
-    /// A later lap moves the description only by lining up more of its turns: one lining up
-    /// fewer, or as many a little elsewhere, would have the session read again for nothing.
+    /// A later lap is a better fit only by lining up more of the description's turns: one lining
+    /// up fewer, or as many a little elsewhere, would have the session read again for nothing.
     #[test]
     fn only_a_better_fit_replaces_the_calibration() {
-        let lap = |vehicle, shift, matched, turns| Calibration {
+        let lap = |vehicle, shift, matched| Calibration {
             shift,
             matched,
-            turns,
+            turns: 12,
             vehicle,
             lap: 2,
         };
-        let fit = |shift, matched, turns| lap(1, shift, matched, turns);
+        let fit = |shift, matched| lap(1, shift, matched);
         let player = Some(1);
         // Lined up in qualifying with 8 of 12 turns
-        let applied = fit(202.0, 8, 12);
+        let applied = fit(202.0, 8);
         // A race lap lining up 6 of them 23 m on, then 6 back near where it was
-        assert!(!fit(225.0, 6, 12).improves_on(&applied, player));
-        assert!(!fit(204.0, 6, 12).improves_on(&applied, player));
+        assert!(!fit(225.0, 6).improves_on(&applied, player));
+        assert!(!fit(204.0, 6).improves_on(&applied, player));
         // As many lined up elsewhere, either way
-        assert!(!fit(240.0, 8, 12).improves_on(&applied, player));
-        assert!(!fit(160.0, 8, 12).improves_on(&applied, player));
-        // More of them: a poor early fit put right, from `SHIFT_MIN` on
-        assert!(fit(240.0, 10, 12).improves_on(&applied, player));
-        assert!(fit(202.0 - SHIFT_MIN, 10, 12).improves_on(&applied, player));
-        assert!(!fit(210.0, 10, 12).improves_on(&applied, player));
-        // Another description of the track, with another number of turns
-        assert!(fit(240.0, 6, 14).improves_on(&applied, player));
+        assert!(!fit(240.0, 8).improves_on(&applied, player));
+        assert!(!fit(160.0, 8).improves_on(&applied, player));
+        // More of them: a poor early fit put right
+        assert!(fit(240.0, 10).improves_on(&applied, player));
 
         // Lined up with another car's lap, before the player had a clean one: the player's own
         // replaces it lining up as many, and another car's doesn't
-        let theirs = lap(7, 202.0, 8, 12);
-        assert!(fit(240.0, 8, 12).improves_on(&theirs, player));
-        assert!(!fit(240.0, 7, 12).improves_on(&theirs, player));
-        assert!(!lap(9, 240.0, 8, 12).improves_on(&theirs, player));
+        let theirs = lap(7, 202.0, 8);
+        assert!(fit(240.0, 8).improves_on(&theirs, player));
+        assert!(!fit(240.0, 7).improves_on(&theirs, player));
+        assert!(!lap(9, 240.0, 8).improves_on(&theirs, player));
     }
 
     #[test]
