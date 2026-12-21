@@ -1,6 +1,6 @@
 [package]
 name = "bono-phonemizer"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 publish = false
 # It links espeak-ng and implements Piper's GPL-3.0 Japanese phonemization. Bono only talks to it
