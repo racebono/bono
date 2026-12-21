@@ -112,6 +112,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
     # LMU's Pit Request key
     "Win32_UI_Input_KeyboardAndMouse",
+    # Wheel buttons, read through Raw Input
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input",
 ] }
 
 [features]

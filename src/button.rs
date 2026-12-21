@@ -8,6 +8,9 @@ use sdl3::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[cfg(windows)]
+mod raw_input;
+
 /// Every joystick plugged in (wheels, button boxes, pedals), kept open: SDL only reports the
 /// buttons of the joysticks that are open.
 pub struct Joysticks {
@@ -17,6 +20,9 @@ pub struct Joysticks {
 
 impl Joysticks {
     pub fn new(subsystem: &JoystickSubsystem) -> Self {
+        // SDL's DirectInput is off (see `main`): wheels come through Raw Input instead
+        #[cfg(windows)]
+        raw_input::start();
         let mut this = Self {
             subsystem: subsystem.clone(),
             open: HashMap::new(),
@@ -107,14 +113,7 @@ impl ConfigButton {
                 Event::JoyButtonDown {
                     which, button_idx, ..
                 },
-            ) => {
-                button == button_idx
-                    && unsafe {
-                        sdl3::sys::joystick::SDL_GetJoystickGUIDForID(
-                            sdl3::sys::joystick::SDL_JoystickID(which.raw()),
-                        )
-                    } == *guid
-            }
+            ) => button == button_idx && is_joystick(guid, *which),
             _ => false,
         }
     }
@@ -134,17 +133,32 @@ impl ConfigButton {
                 Event::JoyButtonUp {
                     which, button_idx, ..
                 },
-            ) => {
-                button == button_idx
-                    && unsafe {
-                        sdl3::sys::joystick::SDL_GetJoystickGUIDForID(
-                            sdl3::sys::joystick::SDL_JoystickID(which.raw()),
-                        )
-                    } == *guid
-            }
+            ) => button == button_idx && is_joystick(guid, *which),
             _ => false,
         }
     }
+}
+
+/// Whether `which` is the joystick saved as `guid`. A wheel read through Raw Input (Windows) is a
+/// virtual joystick, whose GUID isn't the one SDL's DirectInput gave the wheel before: it's the
+/// same wheel if the vendor and product are.
+fn is_joystick(guid: &SDL_GUID, which: JoystickId) -> bool {
+    use sdl3::sys::joystick::{
+        SDL_GetJoystickGUIDForID, SDL_GetJoystickGUIDInfo, SDL_GetJoystickProductForID,
+        SDL_GetJoystickVendorForID, SDL_IsJoystickVirtual, SDL_JoystickID,
+    };
+    let id = SDL_JoystickID(which.raw());
+    if unsafe { SDL_GetJoystickGUIDForID(id) } == *guid {
+        return true;
+    }
+    if !unsafe { SDL_IsJoystickVirtual(id) } {
+        return false;
+    }
+    let (mut vendor, mut product, mut version, mut crc) = (0, 0, 0, 0);
+    unsafe { SDL_GetJoystickGUIDInfo(*guid, &mut vendor, &mut product, &mut version, &mut crc) };
+    vendor != 0
+        && unsafe { SDL_GetJoystickVendorForID(id) } == vendor
+        && unsafe { SDL_GetJoystickProductForID(id) } == product
 }
 
 pub struct ButtonWatcher {
@@ -275,6 +289,38 @@ mod tests {
             serde_json::json!({"Key": -1}),
         ] {
             assert!(serde_json::from_value::<ConfigButton>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn virtual_joysticks_match_saved_wheels_by_vendor_and_product() {
+        use sdl3::sys::joystick::*;
+        let sdl = sdl3::init().unwrap();
+        let _joystick = sdl.joystick().unwrap();
+        let attach = |vendor, product, name: &std::ffi::CStr| {
+            let desc = SDL_VirtualJoystickDesc {
+                vendor_id: vendor,
+                product_id: product,
+                nbuttons: 1,
+                name: name.as_ptr(),
+                ..Default::default()
+            };
+            let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            assert_ne!(id.0, 0, "{}", sdl3::get_error());
+            id
+        };
+        let saved = attach(0x346e, 0x0006, c"saved");
+        let same = attach(0x346e, 0x0006, c"same");
+        let other = attach(0x346e, 0x0007, c"saved");
+        let guid = unsafe { SDL_GetJoystickGUIDForID(saved) };
+        assert_ne!(guid, unsafe { SDL_GetJoystickGUIDForID(same) });
+        assert!(is_joystick(&guid, saved.0.into()));
+        assert!(is_joystick(&guid, same.0.into()));
+        assert!(!is_joystick(&guid, other.0.into()));
+        // A GUID without a vendor can't match by it
+        assert!(!is_joystick(&SDL_GUID { data: [0; 16] }, same.0.into()));
+        for id in [saved, same, other] {
+            unsafe { SDL_DetachVirtualJoystick(id) };
         }
     }
 
