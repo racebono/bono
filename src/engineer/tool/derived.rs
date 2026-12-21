@@ -916,6 +916,9 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
         // opened anew, as one that failed to open is
         if data.as_ref().is_some_and(|data| data.detached) {
             data = None;
+            let stale_progress = lock(&shared.progress).take();
+            drop(stale_progress);
+            *lock(&shared.track_now) = None;
         }
         if data.is_none() {
             match open(&shared.path) {
@@ -1247,8 +1250,12 @@ impl Data {
     }
 
     /// Publishes progress when it's due. Only once the tables have caught up with the recording,
-    /// so the laps don't race through its history: while they're catching up, there's none.
+    /// so the laps don't race through its history: while they're catching up, there's none, unless
+    /// they're reading the session again (a new layout, say), when the last snapshot stays.
     fn follow_progress(&mut self, shared: &Shared) {
+        if self.stream.behind && !self.stream.failed && self.stream.rereading {
+            return;
+        }
         // A failed tick may have left them behind too
         if self.stream.behind || self.stream.failed {
             let stale = lock(&shared.progress).take();
@@ -1286,8 +1293,9 @@ impl Data {
         if let Some(mut progress) = self.measure(shared, &conditions)? {
             let mut latest = lock(&shared.progress);
             // The last one was never read (a UI hitch, a window not updating while minimized), or
-            // was taken unread while the tables caught up: its epochs, and the session starts and
-            // boundaries they tell of, carry on, so this one lists every epoch since the last read
+            // was taken unread (the tables catching up with the recording, or a failed tick): its
+            // epochs, and the session starts and boundaries they tell of, carry on, so this one
+            // lists every epoch since the last read
             if shared.read.load(AtomicOrdering::Relaxed) + 1 < progress.seq {
                 let new = std::mem::take(&mut progress.new_epochs);
                 progress.new_epochs = std::mem::take(&mut self.watch.new_epochs);
@@ -4987,6 +4995,14 @@ pub(super) struct Stream {
     pub epoch: Epoch,
     /// The last telemetry row read
     pub cursor: i64,
+    /// The session's rows are being read again: rewound (a new layout, say) after the session had
+    /// caught up with the recording, until caught up again. What was published of how things are
+    /// now stays
+    pub rereading: bool,
+    /// The stream has caught up with the recording at least once in this session
+    caught_up: bool,
+    /// A new session started since `shared.progress` was last cleared
+    session_reset: bool,
     /// (session_time, vehicle_id) of the row at `cursor`, to notice a recreated file
     last_row: Option<(Option<f64>, Option<i64>)>,
     player_t: Option<f64>,
@@ -5119,9 +5135,18 @@ impl Stream {
     pub fn tick(&mut self, conn: &Connection, shared: &Shared) -> anyhow::Result<()> {
         let result = self.advance(conn, shared);
         self.failed = result.is_err();
+        let reset = std::mem::take(&mut self.session_reset);
+        if reset {
+            let stale = lock(&shared.progress).take();
+            drop(stale);
+        }
         let weather = self.weather.as_ref().and_then(LiveWeather::now);
         let track_now = self.track_now(shared, weather.as_ref());
-        *lock(&shared.track_now) = track_now;
+        // Reading the session again (a new layout, say), the player's rows are the past: the track
+        // now stays as it was until they're caught up
+        if reset || !self.rereading {
+            *lock(&shared.track_now) = track_now;
+        }
         let replaced = std::mem::replace(&mut *lock(&shared.weather), weather);
         drop(replaced);
         result
@@ -5355,6 +5380,7 @@ impl Stream {
             // Started mid-weekend (Bono restarted, say): the epochs before it weren't followed
             self.hydrate_earlier(conn, epoch)?;
             self.started = true;
+            self.session_reset = true;
         } else if epoch.id != self.epoch.id {
             // Another session (or another part of the timeline), with or without the player's
             // rows or the clock going back to say so
@@ -5431,6 +5457,10 @@ impl Stream {
             self.rewind(conn)?;
             return Err(e.into());
         }
+        if !self.behind {
+            self.caught_up = true;
+            self.rereading = false;
+        }
         self.follow_player(&samples);
         self.follow_weather(conn, shared);
 
@@ -5456,6 +5486,7 @@ impl Stream {
     }
 
     fn rewind_memory(&mut self) {
+        self.rereading |= self.caught_up;
         self.cars.clear();
         self.opening_lap = OpeningLap::default();
         self.cursor = self.session_start - 1;
@@ -5499,6 +5530,11 @@ impl Stream {
         {
             self.layout = None;
         }
+        // Another session's rows, or another file's: none of them caught up before
+        self.caught_up = false;
+        self.rereading = false;
+        self.session_reset = true;
+        self.player_row = None;
         self.rewind(conn)
     }
 
@@ -6700,17 +6736,21 @@ impl Stream {
         let name = session.as_ref().and_then(|s| s.text("track"));
         let session_length = session.as_ref().and_then(|s| s.f("track_length"));
         // Without one, the layout comes from the player's lap (see `find_braking_zones`)
-        let turns = read_track(&shared.path, name).and_then(|mut track| {
+        let found = read_track(&shared.path, name).and_then(|mut track| {
             let length = track_length(&track, session_length).filter(|l| *l > 0.0)?;
             if let Some(applied) = applied_shift(shared, &track) {
                 shift_track(&mut track, applied / length);
             }
+            let pit_entry_m = num(&track, "pitentry").map(|entry| entry.rem_euclid(1.0) * length);
             let turns = track_turns(&track, length);
-            (!turns.is_empty()).then_some((turns, length))
+            (!turns.is_empty()).then_some((turns, length, pit_entry_m))
         });
-        let Some((turns, length)) = turns else {
+        let Some((turns, length, pit_entry_m)) = found else {
             if self.layout.as_ref().is_some_and(|l| l.source == TRACK_DATA) {
                 self.layout = None;
+                if let Some(epoch_track) = &mut self.epoch_track {
+                    epoch_track.pit_entry_m = None;
+                }
                 self.rewind(conn)?;
             }
             return Ok(());
@@ -6718,6 +6758,13 @@ impl Stream {
         let layout = layout(turns, length, TRACK_DATA);
         if self.layout.as_ref() != Some(&layout) {
             self.layout = Some(layout);
+            if let Some(epoch_track) = &mut self.epoch_track {
+                epoch_track.pit_entry_m = pit_entry_m;
+            }
+            // Another description (or the first) is lined up with the laps there are, not only
+            // the next; moved by a calibration, the same lap again leaves it be (see `calibrate`)
+            self.calibrated_laps = None;
+            self.calibrated_best = None;
             self.rewind(conn)?;
         }
         Ok(())
@@ -6766,28 +6813,41 @@ impl Stream {
         };
         // Read: the layout below may write
         drop(snapshot);
-        let applied = applied_shift(shared, &track);
-        if applied.is_some_and(|applied| (applied - calibration.shift).abs() < SHIFT_MIN) {
+        let track = track_key(&track);
+        let applied = lock(&shared.calibration)
+            .as_ref()
+            .filter(|applied| applied.track == track)
+            .map(|applied| applied.calibration);
+        if applied.is_some_and(|applied| !calibration.improves_on(&applied)) {
             return Ok(());
         }
-        log::info!(
-            "Track description moved {:+.0} m to line up with lap {} ({} of {} turns)",
-            calibration.shift,
-            calibration.lap,
-            calibration.matched,
-            calibration.turns
-        );
-        *lock(&shared.calibration) = Some(AppliedCalibration {
-            track: track_key(&track),
-            calibration,
-        });
-        self.check_layout(conn, shared)?;
+        // Less than `SHIFT_MIN` from where it is (not moved, without a calibration), the
+        // description stays there: later laps are held to this one's turns all the same
+        let current = applied.map_or(0.0, |applied| applied.shift);
+        let moved = (calibration.shift - current).abs() >= SHIFT_MIN;
+        let calibration = Calibration {
+            shift: if moved { calibration.shift } else { current },
+            ..calibration
+        };
+        if moved {
+            log::info!(
+                "Track description moved {:+.0} m to line up with lap {} ({} of {} turns)",
+                calibration.shift,
+                calibration.lap,
+                calibration.matched,
+                calibration.turns
+            );
+        }
+        *lock(&shared.calibration) = Some(AppliedCalibration { track, calibration });
+        if moved {
+            self.check_layout(conn, shared)?;
+        }
         Ok(())
     }
 
     /// Lines the description's turns up with the corners of the player's best lap (or, before the
-    /// player has one, the quickest cars'). `None` when it's lined up already, or there's no
-    /// telling.
+    /// player has one, the quickest cars'). `None` when that lap was lined up with already, or
+    /// there's no telling.
     fn fit_calibration(
         &mut self,
         conn: &Connection,
@@ -6854,6 +6914,7 @@ impl Stream {
                         turns: apexes.len(),
                         vehicle,
                         lap: *best_no,
+                        player: self.player == Some(vehicle),
                     }),
                 );
             }
@@ -6880,6 +6941,7 @@ impl Stream {
                     turns: apexes.len(),
                     vehicle,
                     lap: lap.lap,
+                    player: self.player == Some(vehicle),
                 }),
             );
         }
@@ -10367,14 +10429,15 @@ fn add_rises(
 
 // --------------------------------------------------------------------------- the track description
 
-/// A key for the description, to tell whether a calibration is for it.
+/// A key for the description, to tell whether a calibration is for it: its track and its turns,
+/// as another description of the track (another layout, or one put right) has them elsewhere.
 pub(super) fn track_key(track: &Json) -> String {
-    track
+    let name = track
         .get("source_track")
         .or_else(|| track.get("name"))
         .and_then(Json::as_str)
-        .unwrap_or_default()
-        .to_owned()
+        .unwrap_or_default();
+    format!("{name} {}", track.get("turn").unwrap_or(&Json::Null))
 }
 
 /// The shift the description has been moved by, if it has.
@@ -17726,6 +17789,7 @@ mod tests {
             turns: 11,
             vehicle: 1,
             lap: 2,
+            player: true,
         });
         let out = format_track_summary(&track, Some(5000.0), cal, "timing");
         assert!(
@@ -18367,40 +18431,411 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn no_progress_while_behind_or_failing() {
-        let (dir, engineer) = race();
-        drop(engineer);
+    /// The data thread's state, on the recording in `dir`, with nothing read yet
+    fn data_for(dir: &tempfile::TempDir) -> (Shared, Data) {
         let shared = shared_for(
             bono_sim::recorder::latest_recording(dir.path())
                 .unwrap_or_else(|| dir.path().join(DATABASE)),
         );
-        let mut data = Data {
+        let data = Data {
             conn: open(&shared.path).unwrap(),
             stream: Stream::default(),
             watch: Watch::default(),
             detached: false,
             feed: None,
         };
+        (shared, data)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn progress_stays_only_while_the_session_is_read_again() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        let (shared, mut data) = data_for(&dir);
         data.sync(&shared).unwrap();
         data.follow_progress(&shared);
-        assert!(lock(&shared.progress).is_some());
+        let seq = lock(&shared.progress).as_ref().map(|progress| progress.seq);
+        assert!(seq.is_some());
 
-        for (behind, failed) in [(true, false), (false, true)] {
-            data.stream.behind = behind;
-            data.stream.failed = failed;
-            data.follow_progress(&shared);
-            assert!(
-                lock(&shared.progress).is_none(),
-                "behind {behind}, failed {failed}"
-            );
-            // Back once the tables are
-            data.stream.behind = false;
-            data.stream.failed = false;
-            data.watch.published = None;
-            data.follow_progress(&shared);
-            assert!(lock(&shared.progress).is_some());
+        // Behind the recording's newest rows: none until caught up
+        data.stream.behind = true;
+        data.follow_progress(&shared);
+        assert!(lock(&shared.progress).is_none());
+        data.stream.behind = false;
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        let seq = lock(&shared.progress).as_ref().map(|progress| progress.seq);
+        assert!(seq.is_some());
+
+        // Reading the session again from its start: the snapshot stays
+        data.stream.rewind(&data.conn).unwrap();
+        assert!(data.stream.rereading);
+        data.follow_progress(&shared);
+        assert_eq!(lock(&shared.progress).as_ref().map(|p| p.seq), seq);
+        // But not through a failed tick
+        data.stream.failed = true;
+        data.follow_progress(&shared);
+        assert!(lock(&shared.progress).is_none());
+        // Nor into another session: its rows haven't caught up yet, even if some are read and
+        // rewound before it does
+        data.stream
+            .start_session(&data.conn, data.stream.session_start)
+            .unwrap();
+        assert!(!data.stream.rereading);
+        data.stream.cursor = data.stream.session_start;
+        data.stream.rewind(&data.conn).unwrap();
+        assert!(!data.stream.rereading);
+
+        // Back once the tables are
+        data.stream.failed = false;
+        data.sync(&shared).unwrap();
+        assert!(!data.stream.rereading);
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        assert!(lock(&shared.progress).is_some());
+    }
+
+    /// Moving to a new session clears the previous session's published state right on `tick` (even
+    /// before `follow_progress` runs, as in `catch_up` and `Job::Track`), and a rewind during the
+    /// new session's initial catch-up (e.g. `find_braking_zones` on its first chunk) does not
+    /// engage `rereading` or keep the previous session's `progress` or `track_now`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_session_drops_the_previous_sessions_live_state_even_if_it_rewinds() {
+        use bono_sim::sql::{EpochReason, begin_epoch};
+
+        let (dir, engineer) = race();
+        drop(engineer);
+        let (shared, mut data) = data_for(&dir);
+        data.sync(&shared).unwrap();
+        data.follow_progress(&shared);
+        let epoch1_progress = lock(&shared.progress).clone().unwrap();
+        let epoch1_now = lock(&shared.track_now).clone().unwrap();
+
+        // A second session whose first chunk already contains complete player laps with braking
+        // zones, shifted in session time so its rows are distinct from session 1's.
+        let conn = super::super::tests::open_recording(dir.path());
+        conn.execute_batch("BEGIN").unwrap();
+        begin_epoch(&conn, i64::MAX, EpochReason::Session).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE s2 AS SELECT * FROM session;
+             UPDATE s2 SET id = NULL, session_time = session_time + 1000.0;
+             INSERT INTO session SELECT * FROM s2;
+             DROP TABLE s2;
+             CREATE TEMP TABLE st2 AS SELECT * FROM standings;
+             UPDATE st2 SET id = NULL, session_time = session_time + 1000.0;
+             INSERT INTO standings SELECT * FROM st2;
+             DROP TABLE st2;
+             CREATE TEMP TABLE t2 AS SELECT * FROM telemetry;
+             UPDATE t2 SET id = NULL, session_time = session_time + 1000.0,
+                           lap_start_time = lap_start_time + 1000.0;
+             INSERT INTO telemetry SELECT * FROM t2;
+             DROP TABLE t2;",
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+
+        // First tick of the new epoch: `enter_epoch` resets the session and `find_braking_zones`
+        // immediately rewinds on its first chunk. Even before `follow_progress` runs, epoch 1's
+        // `progress` and `track_now` must not survive.
+        data.stream.tick(&data.conn, &shared).unwrap();
+        assert_eq!(data.stream.epoch.id, Some(i64::MAX));
+        assert_eq!(
+            data.stream.layout.as_ref().map(|layout| layout.source),
+            Some("braking zones")
+        );
+        assert!(data.stream.behind);
+        assert!(!data.stream.rereading);
+        assert!(lock(&shared.progress).is_none());
+        let epoch2_now = lock(&shared.track_now).clone().unwrap();
+        assert_ne!(epoch2_now.session_time_s, epoch1_now.session_time_s);
+        assert!(epoch2_now.session_time_s >= 1000.0, "{epoch2_now:?}");
+
+        // `follow_progress` keeps `progress` empty until epoch 2 catches up
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        assert!(lock(&shared.progress).is_none());
+
+        // Once caught up, epoch 2 publishes its own progress, and a subsequent same-session rewind
+        // keeps it
+        data.sync(&shared).unwrap();
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        let epoch2_progress = lock(&shared.progress).clone().unwrap();
+        assert_eq!(epoch2_progress.epoch, Some(i64::MAX));
+        assert!(epoch2_progress.seq > epoch1_progress.seq);
+        data.stream.rewind(&data.conn).unwrap();
+        assert!(data.stream.rereading);
+        data.follow_progress(&shared);
+        assert_eq!(
+            lock(&shared.progress).as_ref().map(|p| p.seq),
+            Some(epoch2_progress.seq)
+        );
+
+        // A fresh stream (startup or reconnect after `detached`) whose first `< CHUNK` tick
+        // catches up and immediately rewinds via `find_braking_zones` must still clear stale
+        // `progress` and replace stale `track_now` on that reset tick.
+        *lock(&shared.track_now) = Some(epoch1_now.clone());
+        let mut fresh = Stream::default();
+        fresh.tick(&data.conn, &shared).unwrap();
+        assert!(fresh.behind && fresh.rereading);
+        assert!(lock(&shared.progress).is_none());
+        let fresh_now = lock(&shared.track_now).clone().unwrap();
+        assert_ne!(fresh_now.session_time_s, epoch1_now.session_time_s);
+        assert!(fresh_now.session_time_s >= 1000.0, "{fresh_now:?}");
+    }
+
+    /// A new layout has the tables read the session again, more of it than a tick reads: what
+    /// the pilot's questions are answered from stays as it was until they've caught up, not
+    /// taken away (no tyre wear, no strategy) or wound back to the session's start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_layout_keeps_the_live_state_while_the_tables_catch_up() {
+        let (dir, engineer) = race();
+        drop(engineer);
+        // Another car's rows, then the player's newest, with the tyres the player's last had
+        let conn = super::super::tests::open_recording(dir.path());
+        conn.execute_batch("BEGIN").unwrap();
+        for _ in 0..CHUNK {
+            conn.execute(
+                "INSERT INTO telemetry (vehicle_id, is_player, session_time) VALUES (3, 0, 310.0)",
+                [],
+            )
+            .unwrap();
         }
+        let tyres: i64 = conn
+            .query_row(
+                "SELECT MAX(telemetry_id) FROM telemetry_wheel \
+                 WHERE telemetry_id IN (SELECT id FROM telemetry WHERE vehicle_id = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        for k in 1..=5 {
+            let t = 310.0 + f64::from(k) * 0.5;
+            conn.execute(
+                "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, \
+                 lap_start_time, lap_distance, speed) VALUES (1, 1, ?1, 4, 300.0, ?2, 10.0)",
+                params![t, t * 10.0 - 3000.0],
+            )
+            .unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TEMP TABLE tyres AS SELECT * FROM telemetry_wheel WHERE telemetry_id = {tyres};
+                 UPDATE tyres SET telemetry_id = {};
+                 INSERT INTO telemetry_wheel SELECT * FROM tyres;
+                 DROP TABLE tyres;",
+                conn.last_insert_rowid()
+            ))
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+
+        let (shared, mut data) = data_for(&dir);
+        data.sync(&shared).unwrap();
+        data.follow_progress(&shared);
+        let before = lock(&shared.progress).clone().unwrap();
+        assert!(before.tyre_wear.is_some());
+        let now = lock(&shared.track_now).clone().unwrap();
+        assert_eq!(now.session_time_s, 312.5);
+
+        // A description of the track: a new layout, looked for at the next tick
+        std::fs::write(
+            dir.path().join(crate::track::TRACK_FILE),
+            serde_json::json!({
+                "name": "Test Ring",
+                "length": 1000.0,
+                "source_track": "Test Ring",
+                "turn": [{"number": 1, "start": 0.38, "marker": 0.45, "end": 0.5}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        data.stream.checked_layout = None;
+        data.stream.tick(&data.conn, &shared).unwrap();
+        assert!(data.stream.behind);
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        let kept = lock(&shared.progress).clone().unwrap();
+        assert_eq!(kept.seq, before.seq);
+        // As `quick` answers from them
+        assert_eq!(
+            format!("{:?}", kept.tyre_wear),
+            format!("{:?}", before.tyre_wear)
+        );
+        assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
+
+        // Rows recorded meanwhile, the player's newest last: read past where the tables had got
+        // to, they're still behind
+        let conn = super::super::tests::open_recording(dir.path());
+        conn.execute_batch("BEGIN").unwrap();
+        for _ in 0..CHUNK {
+            conn.execute(
+                "INSERT INTO telemetry (vehicle_id, is_player, session_time) VALUES (3, 0, 312.5)",
+                [],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_start_time, \
+             lap_distance, speed) VALUES (1, 1, 313.0, 4, 300.0, 130.0, 10.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE tyres AS SELECT * FROM telemetry_wheel WHERE telemetry_id = {tyres};
+             UPDATE tyres SET telemetry_id = {};
+             INSERT INTO telemetry_wheel SELECT * FROM tyres;
+             DROP TABLE tyres;",
+            conn.last_insert_rowid()
+        ))
+        .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+        data.stream.tick(&data.conn, &shared).unwrap();
+        assert!(data.stream.behind && data.stream.rereading);
+        data.follow_progress(&shared);
+        assert_eq!(
+            lock(&shared.progress).as_ref().map(|p| p.seq),
+            Some(before.seq)
+        );
+        assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
+
+        // A tick failing on the way (the recording gone for a moment): not wound back either
+        data.conn.flush_prepared_statement_cache();
+        data.conn.execute("DETACH DATABASE recording", []).unwrap();
+        assert!(data.stream.tick(&data.conn, &shared).is_err());
+        assert!(data.stream.failed && data.stream.rereading);
+        assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
+        attach(&data.conn, &shared.path).unwrap();
+        data.stream.refreshed = None;
+        data.stream.standings_ver = None;
+
+        // Caught up: measured afresh, with the layout
+        data.sync(&shared).unwrap();
+        data.follow_progress(&shared);
+        let after = lock(&shared.progress).clone().unwrap();
+        assert!(after.seq > before.seq);
+        assert!(after.tyre_wear.is_some());
+        // And the track now is the player's newest row again
+        let caught_up = lock(&shared.track_now).clone().unwrap();
+        assert_eq!(caught_up.session_time_s, 313.0);
+    }
+
+    /// A lap lining up no more of the description's turns than the shift in use leaves it, and
+    /// the tables as they are; one lining up more moves it, unless it's about where it is, when it
+    /// only holds later laps to its turns. A description lined up already is held to them too.
+    /// Here every lap lines up all five turns 150 m on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_lap_lining_up_more_turns_moves_the_description() {
+        // The shift in use and the turns it lined up (none: no calibration, the description put
+        // where the laps are), then the shift and turns after the laps, and the first turn's apex
+        for (applied, (shift, matched, apex)) in [
+            // As many: stays 100 m on
+            (Some((-100.0, 5, true)), (-100.0, 5, 350.0)),
+            // More: moved 150 m on
+            (Some((-100.0, 4, true)), (-150.0, 5, 300.0)),
+            // More, but less than a move from where it is: stays 140 m on
+            (Some((-140.0, 4, true)), (-140.0, 5, 310.0)),
+            // Another description of the track's: this one's lined up afresh
+            (Some((-100.0, 5, false)), (-150.0, 5, 300.0)),
+            (None, (0.0, 5, 300.0)),
+        ] {
+            let (dir, engineer) = super::super::tests::shifted_ring();
+            drop(engineer);
+            let (shared, mut data) = data_for(&dir);
+            let file = dir.path().join(crate::track::TRACK_FILE);
+            let mut track: Json = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            match applied {
+                Some((shift, matched, same)) => {
+                    let mut described = track.clone();
+                    if !same {
+                        described["turn"].as_array_mut().unwrap().pop();
+                    }
+                    *lock(&shared.calibration) = Some(AppliedCalibration {
+                        track: track_key(&described),
+                        calibration: Calibration {
+                            shift,
+                            matched,
+                            turns: 5,
+                            vehicle: 1,
+                            lap: 1,
+                            player: true,
+                        },
+                    });
+                }
+                None => {
+                    shift_track(&mut track, -150.0 / 2000.0);
+                    std::fs::write(&file, track.to_string()).unwrap();
+                }
+            }
+            data.sync(&shared).unwrap();
+            let applied = lock(&shared.calibration).as_ref().unwrap().calibration;
+            assert!((applied.shift - shift).abs() <= 5.0, "{applied:?}");
+            assert_eq!(applied.matched, matched, "{applied:?}");
+            // The corners in use are where that puts them: the first turn's apex is 150 m on in
+            // the description, at 300 m on the laps
+            let first = data.stream.layout.as_ref().unwrap().corners[0].apex;
+            assert!((first - apex).abs() <= 5.0, "{applied:?}: {first}");
+        }
+    }
+
+    /// `TrackNow.pit_entry_m` moves with the description when `calibrate` shifts it mid-epoch
+    /// (after `epoch_track` was already initialized on an earlier tick), and resets if the
+    /// description is removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pit_entry_moves_when_the_description_is_calibrated_mid_epoch() {
+        let (dir, engineer) = super::super::tests::shifted_ring();
+        drop(engineer);
+        let file = dir.path().join(crate::track::TRACK_FILE);
+        let mut track: Json = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        track["pitentry"] = serde_json::json!(0.95);
+        std::fs::write(&file, track.to_string()).unwrap();
+
+        let (shared, mut data) = data_for(&dir);
+        // Hide lap 2+ on the first sync so lap 1 hasn't finished yet, populating `epoch_track`
+        // with the unshifted pit entry (0.95 * 2000 = 1900 m) before calibration can run.
+        let conn = super::super::tests::open_recording(dir.path());
+        let split_id: i64 = conn
+            .query_row("SELECT MIN(id) FROM telemetry WHERE lap = 2", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE saved_tel AS SELECT * FROM telemetry WHERE id >= {split_id};
+             CREATE TEMP TABLE saved_wheel AS SELECT * FROM telemetry_wheel WHERE telemetry_id >= {split_id};
+             DELETE FROM telemetry_wheel WHERE telemetry_id >= {split_id};
+             DELETE FROM telemetry WHERE id >= {split_id};"
+        ))
+        .unwrap();
+        data.sync(&shared).unwrap();
+        let before = lock(&shared.track_now).clone().expect("track_now before calibration");
+        assert_eq!(before.pit_entry_m, Some(1900.0));
+        assert!(lock(&shared.calibration).is_none());
+
+        // Restore lap 2+ so lap 1 completes and `calibrate` moves the description by -150 m
+        conn.execute_batch(
+            "INSERT INTO telemetry SELECT * FROM saved_tel;
+             INSERT INTO telemetry_wheel SELECT * FROM saved_wheel;
+             DROP TABLE saved_wheel;
+             DROP TABLE saved_tel;",
+        )
+        .unwrap();
+        drop(conn);
+        data.sync(&shared).unwrap();
+        let applied = lock(&shared.calibration).as_ref().expect("calibrated").calibration;
+        assert!((applied.shift - (-150.0)).abs() <= 5.0, "{applied:?}");
+        let expected = ((0.95 + applied.shift / 2000.0).rem_euclid(1.0)) * 2000.0;
+        let after = lock(&shared.track_now).clone().expect("track_now after calibration");
+        assert!(
+            after.pit_entry_m.is_some_and(|p| (p - expected).abs() < 1e-6),
+            "expected {expected}, got {:?}",
+            after.pit_entry_m
+        );
+
+        // Removing the description mid-epoch clears the description's pit entry back to default
+        std::fs::remove_file(&file).unwrap();
+        data.stream.checked_layout = None;
+        data.sync(&shared).unwrap();
+        let removed = lock(&shared.track_now).clone().expect("track_now after removal");
+        assert_eq!(removed.pit_entry_m, Some(1800.0));
     }
 
     #[tokio::test(flavor = "multi_thread")]

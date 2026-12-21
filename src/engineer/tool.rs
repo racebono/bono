@@ -151,8 +151,9 @@ struct Shared {
     path: PathBuf,
     /// How far the track description has been moved to line up with the laps
     calibration: Mutex<Option<AppliedCalibration>>,
-    /// The data thread's latest progress snapshot, none while its tables are catching up. Locked
-    /// only to copy it or put a new one in, so the UI thread never waits on it.
+    /// The data thread's latest progress snapshot: none while its tables catch up with the
+    /// recording or after a failed tick (reading their session again, they keep the last one).
+    /// Locked only to copy it or put a new one in, so the UI thread never waits on it.
     progress: Mutex<Option<Progress>>,
     /// The `seq` of the last snapshot [read](Engineer::progress), 0 before the first: one
     /// published over an unread one carries its `new_epochs` on. Set with `progress` locked.
@@ -163,7 +164,8 @@ struct Shared {
     /// copy it or put a new one in.
     weather: Mutex<Option<WeatherNow>>,
     /// The track now, for timing the engineer's calls: written every tick once the player's car
-    /// has a row. Locked only to copy it or put a new one in.
+    /// has a row, but for those reading the session again. Locked only to copy it or put a new one
+    /// in.
     track_now: Mutex<Option<TrackNow>>,
     /// The race analyst's brief, while its worker runs on this recording: `quick`'s `BRIEF_NOW`.
     /// Locked only to copy or swap it.
@@ -424,8 +426,8 @@ impl Engineer {
 
     /// What the data thread last measured for the scheduled requests (see [`Progress`]), without
     /// waiting for it, read to step the schedule through: the next snapshot's `new_epochs` start
-    /// after it. `None` until its first snapshot, and while its tables are catching up with the
-    /// recording.
+    /// after it. `None` until its first snapshot, while its tables catch up with the recording
+    /// (but for reading their session again), and after a failed tick.
     pub fn progress(&self) -> Option<Progress> {
         let progress = lock(&self.inner.shared.progress);
         let copy = progress.clone();
@@ -454,7 +456,7 @@ impl Engineer {
         self.ask(derived::Job::Progress).await.map(|_| ())
     }
 
-    /// Takes the progress away, as a tick that falls behind the recording does.
+    /// Takes the progress away, as a failed tick does.
     #[cfg(test)]
     pub fn take_progress(&self) -> Option<Progress> {
         lock(&self.inner.shared.progress).take()
@@ -2262,6 +2264,19 @@ struct Calibration {
     /// The lap it was lined up with
     vehicle: i64,
     lap: i64,
+    /// The lap was the player's: their car's slot can be another in the next session
+    player: bool,
+}
+
+impl Calibration {
+    /// Whether it's a better fit than `applied`, the one in use for the same description: it
+    /// lines up more of the turns. A lap lining up as many or fewer is no better, its corners only
+    /// a little off the last one's, and each move has the session read again. Only the player's
+    /// lap replaces another car's lining up as many: their own rows are the closest.
+    fn improves_on(&self, applied: &Calibration) -> bool {
+        self.matched > applied.matched
+            || (self.player && !applied.player && self.matched == applied.matched)
+    }
 }
 
 /// The calibration in use, and the description it's for.
@@ -2276,7 +2291,7 @@ const SHIFT_CAP: f64 = 100.0;
 const SHIFT_MATCH: f64 = 50.0;
 /// Fewer turns lined up, and there's no telling
 const SHIFT_MIN_MATCHED: usize = 4;
-/// Less is left alone: a car's slowest point isn't exactly where the data puts the apex
+/// A move less than this is none: a car's slowest point isn't exactly where the data puts the apex
 const SHIFT_MIN: f64 = 20.0;
 /// The most a description is moved, and the step it's searched in
 const SHIFT_MAX: f64 = 400.0;
@@ -2285,8 +2300,8 @@ const SHIFT_STEP: f64 = 2.0;
 /// The shift (metres, added to every apex) lining `apexes` up with a lap's `corners`, and how many
 /// apexes it lines up: each apex counts its distance to the nearest corner, up to `SHIFT_CAP`, and
 /// the shift with the least in all wins, refined to the median of the lined up ones' distances.
-/// `None` when it's under `SHIFT_MIN`, lines up too few, or another shift does about as well (the
-/// corners are evenly spaced, say).
+/// `None` when it lines up too few, or another shift does about as well (the corners are evenly
+/// spaced, say).
 fn fit_shift(apexes: &[f64], corners: &[f64], length: f64) -> Option<(f64, usize)> {
     if corners.is_empty() || length <= 0.0 {
         return None;
@@ -2338,8 +2353,7 @@ fn fit_shift(apexes: &[f64], corners: &[f64], length: f64) -> Option<(f64, usize
         return None;
     }
     lined_up.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let shift = best + lined_up[lined_up.len() / 2];
-    (shift.abs() >= SHIFT_MIN).then_some((shift, lined_up.len()))
+    Some((best + lined_up[lined_up.len() / 2], lined_up.len()))
 }
 
 /// A sector end this near the line is at it (a fraction of the lap): descriptions can be rounded
@@ -6834,16 +6848,17 @@ SETUP "), "{out}");
         assert!((-140.0..=-115.0).contains(&shift), "{shift}");
         assert!(matched >= 6, "{matched}");
 
-        // Already lined up: left alone
+        // Already lined up: less than a move (see `Stream::calibrate`)
         let (length, corners, fractions) = IMOLA;
-        assert_eq!(
-            fit_shift(&fractions.map(|f| f * length), &corners, length),
-            None
-        );
-        // And lined up once shifted back
+        let (aligned, _) =
+            fit_shift(&fractions.map(|f| f * length), &corners, length).expect("lined up");
+        assert!(aligned.abs() < SHIFT_MIN, "{aligned}");
+        // And lined up once shifted back, with as many turns
         let shifted = apexes.map(|a| a + shift);
         let (length, corners, _) = SILVERSTONE;
-        assert_eq!(fit_shift(&shifted, &corners, length), None);
+        let (back, again) = fit_shift(&shifted, &corners, length).expect("lined up");
+        assert!(back.abs() < SHIFT_MIN, "{back}");
+        assert_eq!(again, matched);
     }
 
     #[test]
@@ -6859,6 +6874,39 @@ SETUP "), "{out}");
             fit_shift(&[100.0, 900.0, 1500.0, 2200.0], &[], 3000.0),
             None
         );
+    }
+
+    /// A later lap is a better fit only by lining up more of the description's turns: one lining
+    /// up fewer, or as many a little elsewhere, would have the session read again for nothing.
+    #[test]
+    fn only_a_better_fit_replaces_the_calibration() {
+        let lap = |vehicle, player, shift, matched| Calibration {
+            shift,
+            matched,
+            turns: 12,
+            vehicle,
+            lap: 2,
+            player,
+        };
+        // The player's laps: in qualifying in slot 3, in the race in slot 7
+        let (qualifying, race) = (|s, m| lap(3, true, s, m), |s, m| lap(7, true, s, m));
+        // Lined up in qualifying with 8 of 12 turns
+        let applied = qualifying(202.0, 8);
+        // A race lap lining up 6 of them 23 m on, then 6 back near where it was
+        assert!(!race(225.0, 6).improves_on(&applied));
+        assert!(!race(204.0, 6).improves_on(&applied));
+        // As many lined up elsewhere, either way, though the player's car has another slot now
+        assert!(!race(240.0, 8).improves_on(&applied));
+        assert!(!race(160.0, 8).improves_on(&applied));
+        // More of them: a poor early fit put right
+        assert!(race(240.0, 10).improves_on(&applied));
+
+        // Lined up with another car's lap, before the player had a clean one: the player's own
+        // replaces it lining up as many (in whatever slot), and another car's doesn't
+        let theirs = lap(7, false, 202.0, 8);
+        assert!(race(240.0, 8).improves_on(&theirs));
+        assert!(!race(240.0, 7).improves_on(&theirs));
+        assert!(!lap(9, false, 240.0, 8).improves_on(&theirs));
     }
 
     #[test]
