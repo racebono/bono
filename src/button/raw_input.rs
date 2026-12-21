@@ -17,11 +17,11 @@ use sdl3::sys::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     ffi::CString,
     mem::{size_of, zeroed},
     ptr::{addr_of_mut, null, null_mut},
-    sync::Once,
+    sync::{Mutex, Once},
 };
 use windows_sys::Win32::{
     Devices::HumanInterfaceDevice::{
@@ -55,6 +55,15 @@ const BUTTONS: u16 = 0x09;
 /// The most buttons DirectInput reads (`DIJOYSTATE2`), so they're numbered as before. SDL's virtual
 /// joysticks also count their buttons in a `Uint8`, so they can't have 256.
 const MAX_BUTTONS: usize = 128;
+
+/// Whether the devices are still read: SDL can't be called once its joysticks have quit.
+static READING: Mutex<bool> = Mutex::new(true);
+
+/// Stops passing on the devices' buttons, before SDL's joysticks quit. Waits for the buttons being
+/// passed on, if any.
+pub fn stop() {
+    *READING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+}
 
 /// Starts reading the devices, once per process: a second registration would take the devices'
 /// input from the first.
@@ -146,17 +155,26 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // `READING` is held while SDL is called, so `stop` waits for it
     match msg {
         WM_INPUT => {
-            unsafe { input(lparam as HRAWINPUT) };
+            let reading = READING.lock().unwrap_or_else(|e| e.into_inner());
+            if *reading {
+                unsafe { input(lparam as HRAWINPUT) };
+            }
+            drop(reading);
             // Lets the system clean up the input
             unsafe { DefWindowProcW(window, msg, wparam, lparam) }
         }
         // Unplugged, or plugged in with a handle an unplugged device had: either way the handle's
         // device, if any, is gone
         WM_INPUT_DEVICE_CHANGE => {
-            let removed = DEVICES.with_borrow_mut(|devices| devices.remove(&(lparam as HANDLE)));
-            drop(removed);
+            let reading = READING.lock().unwrap_or_else(|e| e.into_inner());
+            if *reading {
+                let removed =
+                    DEVICES.with_borrow_mut(|devices| devices.remove(&(lparam as HANDLE)));
+                drop(removed);
+            }
             0
         }
         _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },
@@ -193,15 +211,23 @@ unsafe fn input(input: HRAWINPUT) {
         return;
     }
     let (report_size, count) = unsafe { ((*hid).dwSizeHid as usize, (*hid).dwCount as usize) };
-    if report_size == 0 || offset + report_size * count > read as usize {
+    let Some(len) = report_size.checked_mul(count) else {
+        return;
+    };
+    if report_size == 0 || offset.saturating_add(len) > read as usize {
         return;
     }
-    let reports = unsafe { std::slice::from_raw_parts_mut(data, report_size * count) };
+    let reports = unsafe { std::slice::from_raw_parts_mut(data, len) };
 
     DEVICES.with_borrow_mut(|devices| {
-        let device = devices
-            .entry(header.hDevice)
-            .or_insert_with(|| unsafe { Device::new(header.hDevice) });
+        let device = match devices.entry(header.hDevice) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => match unsafe { Device::new(header.hDevice) } {
+                Ok(device) => entry.insert(device),
+                // Tried again on its next report
+                Err(()) => return,
+            },
+        };
         if let Some(device) = device {
             for report in reports.chunks_exact_mut(report_size) {
                 device.read(report);
@@ -228,8 +254,8 @@ struct Device {
 }
 
 impl Device {
-    /// The device, or `None` if it has no buttons or can't be described.
-    unsafe fn new(handle: HANDLE) -> Option<Self> {
+    /// The device, `None` if it has no buttons to read, or `Err` if Windows couldn't describe it.
+    unsafe fn new(handle: HANDLE) -> Result<Option<Self>, ()> {
         let mut info = RID_DEVICE_INFO {
             cbSize: size_of::<RID_DEVICE_INFO>() as u32,
             ..unsafe { zeroed() }
@@ -238,8 +264,11 @@ impl Device {
         let read = unsafe {
             GetRawInputDeviceInfoW(handle, RIDI_DEVICEINFO, (&raw mut info).cast(), &mut size)
         };
-        if read == u32::MAX || info.dwType != RIM_TYPEHID {
-            return None;
+        if read == u32::MAX {
+            return Err(());
+        }
+        if info.dwType != RIM_TYPEHID {
+            return Ok(None);
         }
         let hid = unsafe { info.Anonymous.hid };
         let (vendor, product) = (hid.dwVendorId as u16, hid.dwProductId as u16);
@@ -252,12 +281,18 @@ impl Device {
         let read = unsafe {
             GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, name.as_mut_ptr().cast(), &mut len)
         };
-        if read == u32::MAX || String::from_utf16_lossy(&name).contains("IG_") {
-            return None;
+        if read == u32::MAX {
+            return Err(());
+        }
+        if String::from_utf16_lossy(&name).contains("IG_") {
+            return Ok(None);
         }
 
         let mut size = 0;
         unsafe { GetRawInputDeviceInfoW(handle, RIDI_PREPARSEDDATA, null_mut(), &mut size) };
+        if size == 0 {
+            return Err(());
+        }
         let mut preparsed = vec![0u64; (size as usize).div_ceil(8)];
         let read = unsafe {
             GetRawInputDeviceInfoW(
@@ -267,14 +302,14 @@ impl Device {
                 &mut size,
             )
         };
-        if size == 0 || read == u32::MAX {
-            return None;
+        if read == u32::MAX {
+            return Err(());
         }
         let data = preparsed.as_ptr() as isize;
 
         let mut caps: HIDP_CAPS = unsafe { zeroed() };
         if unsafe { HidP_GetCaps(data, &mut caps) } != HIDP_STATUS_SUCCESS {
-            return None;
+            return Ok(None);
         }
         let mut count = caps.NumberInputButtonCaps;
         let mut button_caps = vec![HIDP_BUTTON_CAPS::default(); count as usize];
@@ -282,11 +317,12 @@ impl Device {
             && unsafe { HidP_GetButtonCaps(HidP_Input, button_caps.as_mut_ptr(), &mut count, data) }
                 != HIDP_STATUS_SUCCESS
         {
-            return None;
+            return Ok(None);
         }
         let mut buttons = Vec::new();
         for cap in button_caps.iter().take(count as usize) {
-            if cap.UsagePage != BUTTONS {
+            // An alias is another usage of the button its last one describes
+            if cap.UsagePage != BUTTONS || cap.IsAlias {
                 continue;
             }
             let usages = match cap.IsRange {
@@ -296,18 +332,18 @@ impl Device {
             buttons.extend(usages.map(|usage| (usage, cap.ReportID)));
         }
         buttons.sort_unstable();
-        buttons.dedup_by_key(|(usage, _)| *usage);
+        buttons.dedup();
         buttons.truncate(MAX_BUTTONS);
         let max_usages = unsafe { HidP_MaxUsageListLength(HidP_Input, BUTTONS, data) };
         if buttons.is_empty() || max_usages == 0 {
-            return None;
+            return Ok(None);
         }
         log::info!(
             "Reading {} buttons of {vendor:04x}:{product:04x} (usage {:#04x}) through Raw Input",
             buttons.len(),
             hid.usUsage
         );
-        Some(Self {
+        Ok(Some(Self {
             vendor,
             product,
             name: CString::new(format!("HID {vendor:04x}:{product:04x}")).unwrap(),
@@ -316,7 +352,7 @@ impl Device {
             buttons,
             usages: vec![0; max_usages as usize],
             joystick: None,
-        })
+        }))
     }
 
     /// Passes on the buttons `report` presses and lets go of.

@@ -65,6 +65,14 @@ impl Joysticks {
     }
 }
 
+impl Drop for Joysticks {
+    /// Before the subsystem quits: Raw Input mustn't pass on wheel buttons to SDL after that.
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        raw_input::stop();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Button {
     Key(Scancode),
