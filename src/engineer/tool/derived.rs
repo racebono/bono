@@ -1247,20 +1247,15 @@ impl Data {
     }
 
     /// Publishes progress when it's due. Only once the tables have caught up with the recording,
-    /// so the laps don't race through its history: while they're catching up, the last snapshot
-    /// of their epoch stays (they're reading it again: a new layout, say), and there's none of
-    /// another epoch.
+    /// so the laps don't race through its history: while they're catching up, there's none, unless
+    /// they're reading the session again (a new layout, say), when the last snapshot stays.
     fn follow_progress(&mut self, shared: &Shared) {
-        // A failed tick may have left them behind too
-        if self.stream.failed {
-            let stale = lock(&shared.progress).take();
-            drop(stale);
+        if self.stream.behind && !self.stream.failed && self.stream.rereading() {
             return;
         }
-        if self.stream.behind {
-            let mut progress = lock(&shared.progress);
-            let stale = progress.take_if(|progress| progress.epoch != self.stream.epoch.id);
-            drop(progress);
+        // A failed tick may have left them behind too
+        if self.stream.behind || self.stream.failed {
+            let stale = lock(&shared.progress).take();
             drop(stale);
             return;
         }
@@ -4991,6 +4986,9 @@ pub(super) struct Stream {
     pub epoch: Epoch,
     /// The last telemetry row read
     pub cursor: i64,
+    /// The furthest `cursor` has been in the session: further on than it, the session's being
+    /// read again (see `Stream::rereading`)
+    followed: i64,
     /// (session_time, vehicle_id) of the row at `cursor`, to notice a recreated file
     last_row: Option<(Option<f64>, Option<i64>)>,
     player_t: Option<f64>,
@@ -5125,17 +5123,11 @@ impl Stream {
         self.failed = result.is_err();
         let weather = self.weather.as_ref().and_then(LiveWeather::now);
         let track_now = self.track_now(shared, weather.as_ref());
-        let mut published = lock(&shared.track_now);
-        // Reading its epoch again (a new layout, say), the player's rows are the past: the track
+        // Reading the session again (a new layout, say), the player's rows are the past: the track
         // now stays as it was until they're caught up
-        let reread = self.behind
-            && (published.as_ref().zip(track_now.as_ref())).is_some_and(|(published, now)| {
-                published.epoch == now.epoch && now.session_time_s < published.session_time_s
-            });
-        if !reread {
-            *published = track_now;
+        if !self.rereading() {
+            *lock(&shared.track_now) = track_now;
         }
-        drop(published);
         let replaced = std::mem::replace(&mut *lock(&shared.weather), weather);
         drop(replaced);
         result
@@ -5189,6 +5181,12 @@ impl Stream {
                 .map(|length| scheduler::pit_entry_m(length, known_pit_entry))
                 .or(known_pit_entry),
         })
+    }
+
+    /// Whether the session's rows are being read again, rewound to its start since they were
+    /// first read: what was published of how things are now stays until they're caught up
+    pub fn rereading(&self) -> bool {
+        self.cursor < self.followed
     }
 
     /// Whether the player is on a flying lap that still counts
@@ -5365,6 +5363,7 @@ impl Stream {
             self.standings_cursor = epoch.standings_from - 1;
             self.session_start = session_start(conn, epoch)?;
             self.cursor = self.session_start - 1;
+            self.followed = self.cursor;
             self.weather = live_weather(shared);
             // Started mid-weekend (Bono restarted, say): the epochs before it weren't followed
             self.hydrate_earlier(conn, epoch)?;
@@ -5445,6 +5444,7 @@ impl Stream {
             self.rewind(conn)?;
             return Err(e.into());
         }
+        self.followed = self.followed.max(self.cursor);
         self.follow_player(&samples);
         self.follow_weather(conn, shared);
 
@@ -5500,6 +5500,8 @@ impl Stream {
 
     fn start_session(&mut self, conn: &Connection, start: i64) -> rusqlite::Result<()> {
         self.session_start = start;
+        // Another session's rows, or another file's: none of them read yet
+        self.followed = start - 1;
         self.stint_ids = StintIds::default();
         self.projections.clear();
         self.calibrated_laps = None;
@@ -18412,7 +18414,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn no_progress_while_failing_or_behind_in_another_epoch() {
+    async fn progress_stays_only_while_the_session_is_read_again() {
         let (dir, engineer) = race();
         drop(engineer);
         let (shared, mut data) = data_for(&dir);
@@ -18421,29 +18423,33 @@ mod tests {
         let seq = lock(&shared.progress).as_ref().map(|progress| progress.seq);
         assert!(seq.is_some());
 
-        // Catching up with its own epoch: the snapshot stays
+        // Behind the recording's newest rows: none until caught up
         data.stream.behind = true;
         data.follow_progress(&shared);
-        assert_eq!(lock(&shared.progress).as_ref().map(|p| p.seq), seq);
+        assert!(lock(&shared.progress).is_none());
+        data.stream.behind = false;
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        let seq = lock(&shared.progress).as_ref().map(|progress| progress.seq);
+        assert!(seq.is_some());
 
-        for (behind, failed, epoch) in [(false, true, 0), (true, false, 1)] {
-            data.stream.behind = behind;
-            data.stream.failed = failed;
-            let own = data.stream.epoch.id;
-            data.stream.epoch.id = own.map(|id| id + epoch);
-            data.follow_progress(&shared);
-            assert!(
-                lock(&shared.progress).is_none(),
-                "behind {behind}, failed {failed}, epoch +{epoch}"
-            );
-            // Back once the tables are
-            data.stream.epoch.id = own;
-            data.stream.behind = false;
-            data.stream.failed = false;
-            data.watch.published = None;
-            data.follow_progress(&shared);
-            assert!(lock(&shared.progress).is_some());
-        }
+        // Reading the session again from its start: the snapshot stays
+        data.stream.rewind(&data.conn).unwrap();
+        assert!(data.stream.rereading());
+        data.follow_progress(&shared);
+        assert_eq!(lock(&shared.progress).as_ref().map(|p| p.seq), seq);
+        // But not through a failed tick
+        data.stream.failed = true;
+        data.follow_progress(&shared);
+        assert!(lock(&shared.progress).is_none());
+
+        // Back once the tables are
+        data.stream.failed = false;
+        data.sync(&shared).unwrap();
+        assert!(!data.stream.rereading());
+        data.watch.published = None;
+        data.follow_progress(&shared);
+        assert!(lock(&shared.progress).is_some());
     }
 
     /// A new layout has the tables read the session again, more of it than a tick reads: what
@@ -18524,6 +18530,16 @@ mod tests {
             format!("{:?}", before.tyre_wear)
         );
         assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
+
+        // A tick failing on the way (the recording gone for a moment): not wound back either
+        data.conn.flush_prepared_statement_cache();
+        data.conn.execute("DETACH DATABASE recording", []).unwrap();
+        assert!(data.stream.tick(&data.conn, &shared).is_err());
+        assert!(data.stream.failed && data.stream.rereading());
+        assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
+        attach(&data.conn, &shared.path).unwrap();
+        data.stream.refreshed = None;
+        data.stream.standings_ver = None;
 
         // Caught up: measured afresh, with the layout
         data.sync(&shared).unwrap();
