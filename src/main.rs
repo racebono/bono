@@ -351,6 +351,13 @@ fn main() -> ExitCode {
         log::warn!("Wheel buttons won't work while the game has focus");
     }
 
+    // DirectInput opens a force-feedback wheel exclusively and resets its effects, taking the
+    // game's force feedback away. Bono reads wheels through Raw Input instead (see `button`)
+    #[cfg(windows)]
+    if !sdl3::hint::set("SDL_JOYSTICK_DIRECTINPUT", "0") {
+        log::warn!("Opening a wheel may take the game's force feedback away");
+    }
+
     let sdl = match sdl3::init() {
         Ok(sdl) => sdl,
         Err(e) => {
@@ -468,6 +475,9 @@ fn main() -> ExitCode {
         // SDL objects are disposed on their owning thread while their worker runtime is alive.
         drop(std::mem::replace(&mut *lifecycle, Lifecycle::Stopped));
     }
+    // Before SDL quits: the Raw Input thread mustn't push wake events after that
+    #[cfg(windows)]
+    button::raw_input::stop();
     drop(ctx);
     drop(event_pump);
     drop(sdl);
