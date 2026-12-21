@@ -151,9 +151,9 @@ struct Shared {
     path: PathBuf,
     /// How far the track description has been moved to line up with the laps
     calibration: Mutex<Option<AppliedCalibration>>,
-    /// The data thread's latest progress snapshot: none while its tables catch up with another
-    /// epoch or after a failed tick (reading their epoch again, they keep the last one). Locked
-    /// only to copy it or put a new one in, so the UI thread never waits on it.
+    /// The data thread's latest progress snapshot: none while its tables catch up with the
+    /// recording or after a failed tick (reading their session again, they keep the last one).
+    /// Locked only to copy it or put a new one in, so the UI thread never waits on it.
     progress: Mutex<Option<Progress>>,
     /// The `seq` of the last snapshot [read](Engineer::progress), 0 before the first: one
     /// published over an unread one carries its `new_epochs` on. Set with `progress` locked.
@@ -425,8 +425,8 @@ impl Engineer {
 
     /// What the data thread last measured for the scheduled requests (see [`Progress`]), without
     /// waiting for it, read to step the schedule through: the next snapshot's `new_epochs` start
-    /// after it. `None` until its first snapshot, while its tables catch up with another epoch,
-    /// and after a failed tick.
+    /// after it. `None` until its first snapshot, while its tables catch up with the recording
+    /// (but for reading their session again), and after a failed tick.
     pub fn progress(&self) -> Option<Progress> {
         let progress = lock(&self.inner.shared.progress);
         let copy = progress.clone();
