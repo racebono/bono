@@ -1330,6 +1330,26 @@ pub(super) fn session_end(s: &Row) -> Option<f64> {
     ((left - s.f("time_remaining")?).abs() < 1.0).then_some(end)
 }
 
+/// Parses a `session` row into a [`progress::LiveSession`] when both `track` and `session_type`
+/// are non-empty (skipping empty or lobby rows).
+pub(super) fn live_session(s: &Row) -> Option<progress::LiveSession> {
+    let track = s.text("track").map(str::trim).filter(|t| !t.is_empty())?;
+    let session_type = s
+        .text("session_type")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())?;
+    let key = format!(
+        "{track}|{session_type}|{}",
+        s.i("session_number").unwrap_or_default()
+    );
+    let game = crate::provider::bono_cloud::GameSession::new(key, "", session_type, session_end(s));
+    Some(progress::LiveSession {
+        key: game.key,
+        session_type: game.session_type,
+        expected_minutes: game.expected_minutes,
+    })
+}
+
 /// Whether the lap the leading `car` is on began after the clock ran out at `clock_end`: for every
 /// car on it, as the first of them led over the line, whoever leads now. Only by the `frame`: the
 /// standings keep the last row of a car that left.

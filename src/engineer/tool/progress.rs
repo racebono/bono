@@ -75,6 +75,15 @@ pub struct TyreWear {
     pub per_lap_pct: Option<f64>,
 }
 
+/// The active game session in the recording's current epoch, without the simulator id (see
+/// [`Progress::game_session`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSession {
+    pub key: String,
+    pub session_type: crate::provider::bono_cloud::SessionType,
+    pub expected_minutes: u32,
+}
+
 /// What the data thread has measured, published about once a second for the engineer's schedule
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
@@ -88,6 +97,9 @@ pub struct Progress {
     pub new_epochs: Vec<String>,
     /// The current session's type
     pub session_type: Option<String>,
+    /// The active game session in the recording's current epoch, once both track and session
+    /// type are known (excluding empty/lobby rows)
+    pub session: Option<LiveSession>,
     /// The pilot's fuel and virtual energy outlook, for `quick`, with the car it's of (see
     /// `derived::strategy_line`)
     pub strategy: Option<(i64, String)>,
@@ -123,6 +135,24 @@ pub struct Progress {
     /// The session for the engineer's commentary, in every kind of session: none while the tables
     /// of how things are now aren't written (see `pulse::pulse_sample`)
     pub pulse: Option<PulseSample>,
+}
+
+impl Progress {
+    /// The active [`crate::provider::bono_cloud::GameSession`] for `sim`, if the recording's
+    /// current epoch has one.
+    pub fn game_session(
+        &self,
+        sim: &'static str,
+    ) -> Option<crate::provider::bono_cloud::GameSession> {
+        let session = self.session.as_ref()?;
+        Some(crate::provider::bono_cloud::GameSession {
+            key: session.key.clone(),
+            sim,
+            session_type: session.session_type,
+            expected_minutes: session.expected_minutes,
+            weekend: self.weekend,
+        })
+    }
 }
 
 /// The player's race as the race analyst's wake gate reads it, from `race_state`, `cars_now` and
