@@ -7,21 +7,20 @@
 //! joystick, so its presses reach Bono as the same joystick button events as any other's.
 
 use sdl3::sys::{
-    events::{SDL_Event, SDL_PushEvent, SDL_RegisterEvents},
     joystick::{
         SDL_AttachVirtualJoystick, SDL_CloseJoystick, SDL_DetachVirtualJoystick,
         SDL_GetJoystickProductForID, SDL_GetJoystickVendorForID, SDL_GetJoysticks,
         SDL_IsJoystickVirtual, SDL_Joystick, SDL_JoystickID, SDL_OpenJoystick,
-        SDL_SetJoystickVirtualButton, SDL_VirtualJoystickDesc,
+        SDL_SetJoystickVirtualButton, SDL_UpdateJoysticks, SDL_VirtualJoystickDesc,
     },
     stdinc::SDL_free,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashMap,
     ffi::CString,
     mem::{size_of, zeroed},
-    ptr::{addr_of, null, null_mut},
+    ptr::{addr_of_mut, null, null_mut},
     sync::Once,
 };
 use windows_sys::Win32::{
@@ -35,11 +34,12 @@ use windows_sys::Win32::{
         Input::{
             GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
             RAWINPUTHEADER, RID_DEVICE_INFO, RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK,
-            RIDI_DEVICEINFO, RIDI_PREPARSEDDATA, RIM_TYPEHID, RegisterRawInputDevices,
+            RIDI_DEVICEINFO, RIDI_DEVICENAME, RIDI_PREPARSEDDATA, RIM_TYPEHID,
+            RegisterRawInputDevices,
         },
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GIDC_REMOVAL, GetMessageW,
-            HWND_MESSAGE, MSG, RegisterClassW, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WNDCLASSW,
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+            RegisterClassW, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WNDCLASSW,
         },
     },
 };
@@ -52,8 +52,9 @@ const GENERIC_DESKTOP: u16 = 0x01;
 const CONTROLLERS: [u16; 3] = [0x04, 0x05, 0x08];
 /// The HID usage page of buttons.
 const BUTTONS: u16 = 0x09;
-/// The most buttons a joystick button event can tell apart.
-const MAX_BUTTONS: usize = u8::MAX as usize + 1;
+/// The most buttons DirectInput reads (`DIJOYSTATE2`), so they're numbered as before. SDL's virtual
+/// joysticks also count their buttons in a `Uint8`, so they can't have 256.
+const MAX_BUTTONS: usize = 128;
 
 /// Starts reading the devices, once per process: a second registration would take the devices'
 /// input from the first.
@@ -73,14 +74,11 @@ thread_local! {
     /// Every device a report came from, or `None` for the ones without buttons. Only the thread
     /// reading the devices uses it.
     static DEVICES: RefCell<HashMap<HANDLE, Option<Device>>> = RefCell::new(HashMap::new());
-    /// The event that wakes the main thread to apply the buttons' changes, or 0 without one.
-    static WAKE: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Listens to the devices' reports in the background until the process exits.
 fn run() {
     unsafe {
-        WAKE.set(SDL_RegisterEvents(1));
         let class_name = wide("BonoRawInput");
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -154,12 +152,11 @@ unsafe extern "system" fn window_proc(
             // Lets the system clean up the input
             unsafe { DefWindowProcW(window, msg, wparam, lparam) }
         }
+        // Unplugged, or plugged in with a handle an unplugged device had: either way the handle's
+        // device, if any, is gone
         WM_INPUT_DEVICE_CHANGE => {
-            if wparam as u32 == GIDC_REMOVAL {
-                let removed =
-                    DEVICES.with_borrow_mut(|devices| devices.remove(&(lparam as HANDLE)));
-                drop(removed);
-            }
+            let removed = DEVICES.with_borrow_mut(|devices| devices.remove(&(lparam as HANDLE)));
+            drop(removed);
             0
         }
         _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },
@@ -184,22 +181,22 @@ unsafe fn input(input: HRAWINPUT) {
             header_size,
         )
     };
-    if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
+    let raw = buffer.as_mut_ptr().cast::<RAWINPUT>();
+    let hid = unsafe { addr_of_mut!((*raw).data.hid) };
+    let data = unsafe { addr_of_mut!((*hid).bRawData) }.cast::<u8>();
+    let offset = data as usize - raw as usize;
+    if read == u32::MAX || (read as usize) < offset {
         return;
     }
-    let raw = buffer.as_ptr().cast::<RAWINPUT>();
     let header = unsafe { (*raw).header };
     if header.dwType != RIM_TYPEHID {
         return;
     }
-    let hid = unsafe { addr_of!((*raw).data.hid) };
     let (report_size, count) = unsafe { ((*hid).dwSizeHid as usize, (*hid).dwCount as usize) };
-    let data = unsafe { addr_of!((*hid).bRawData) }.cast::<u8>();
-    let offset = data as usize - raw as usize;
     if report_size == 0 || offset + report_size * count > read as usize {
         return;
     }
-    let reports = unsafe { std::slice::from_raw_parts_mut(data.cast_mut(), report_size * count) };
+    let reports = unsafe { std::slice::from_raw_parts_mut(data, report_size * count) };
 
     DEVICES.with_borrow_mut(|devices| {
         let device = devices
@@ -246,6 +243,18 @@ impl Device {
         }
         let hid = unsafe { info.Anonymous.hid };
         let (vendor, product) = (hid.dwVendorId as u16, hid.dwProductId as u16);
+
+        // An Xbox controller (its name has "IG_") is SDL's, through XInput, which may not know its
+        // vendor and product to tell it's the same controller
+        let mut len = 0;
+        unsafe { GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, null_mut(), &mut len) };
+        let mut name = vec![0u16; len as usize];
+        let read = unsafe {
+            GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, name.as_mut_ptr().cast(), &mut len)
+        };
+        if read == u32::MAX || String::from_utf16_lossy(&name).contains("IG_") {
+            return None;
+        }
 
         let mut size = 0;
         unsafe { GetRawInputDeviceInfoW(handle, RIDI_PREPARSEDDATA, null_mut(), &mut size) };
@@ -332,7 +341,12 @@ impl Device {
         let down = &self.usages[..len as usize];
         // Every report starts with its ID, 0 if the device doesn't number them
         let changes = changes(&self.buttons, &mut self.pressed, report[0], down);
-        if changes.is_empty() || sdl_reads(self.vendor, self.product) {
+        if changes.is_empty() {
+            return;
+        }
+        // SDL found the device after its first presses came through here: those buttons let go now
+        if sdl_reads(self.vendor, self.product) {
+            self.detach();
             return;
         }
         let Some(joystick) = self.joystick() else {
@@ -343,13 +357,9 @@ impl Device {
                 log::error!("Couldn't pass on a wheel button: {}", sdl3::get_error());
             }
         }
-        // SDL applies the changes when the main thread next takes its events
-        let wake = WAKE.get();
-        if wake != 0 {
-            let mut event: SDL_Event = unsafe { zeroed() };
-            event.r#type = wake;
-            unsafe { SDL_PushEvent(&mut event) };
-        }
+        // Sends the button events now, rather than when the main thread next takes its events: a
+        // press let go before then would be lost
+        unsafe { SDL_UpdateJoysticks() };
     }
 
     /// The virtual joystick, attached the first time it's needed.
@@ -380,15 +390,22 @@ impl Device {
     }
 }
 
-impl Drop for Device {
-    /// The device was unplugged: so is its virtual joystick.
-    fn drop(&mut self) {
+impl Device {
+    /// Unplugs the virtual joystick, if attached.
+    fn detach(&mut self) {
         if let Some((id, joystick)) = self.joystick.take() {
             unsafe {
                 SDL_CloseJoystick(joystick);
                 SDL_DetachVirtualJoystick(id);
             }
         }
+    }
+}
+
+impl Drop for Device {
+    /// The device was unplugged: so is its virtual joystick.
+    fn drop(&mut self) {
+        self.detach();
     }
 }
 
