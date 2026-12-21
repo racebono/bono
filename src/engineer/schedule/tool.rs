@@ -20,7 +20,8 @@ use std::{
 };
 
 /// How long a call waits for a progress snapshot when there's none: the data thread publishes
-/// about once a second, and has none for a moment while its tables catch up or after a failed tick
+/// about once a second, and has none for a moment while its tables catch up with a new epoch or
+/// after a failed tick
 const PROGRESS_WAIT: Duration = Duration::from_secs(3);
 
 /// How often a call waiting for a progress snapshot looks for one
@@ -207,7 +208,7 @@ impl ScheduleTool {
     }
 
     /// The latest progress snapshot, waiting a little for one when there's none: the data thread
-    /// has none for a moment while its tables catch up with the recording, or after a failed tick.
+    /// has none for a moment while its tables catch up with a new epoch, or after a failed tick.
     /// Polls without blocking, since the snapshot is only ever copied out of shared state.
     async fn wait_for_progress(&self) -> anyhow::Result<Progress> {
         let deadline = tokio::time::Instant::now() + self.progress_wait;

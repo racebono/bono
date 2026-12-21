@@ -425,8 +425,8 @@ impl Engineer {
 
     /// What the data thread last measured for the scheduled requests (see [`Progress`]), without
     /// waiting for it, read to step the schedule through: the next snapshot's `new_epochs` start
-    /// after it. `None` until its first snapshot, and while its tables are catching up with the
-    /// recording.
+    /// after it. `None` until its first snapshot, while its tables catch up with another epoch,
+    /// and after a failed tick.
     pub fn progress(&self) -> Option<Progress> {
         let progress = lock(&self.inner.shared.progress);
         let copy = progress.clone();

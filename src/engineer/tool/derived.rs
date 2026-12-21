@@ -1295,8 +1295,9 @@ impl Data {
         if let Some(mut progress) = self.measure(shared, &conditions)? {
             let mut latest = lock(&shared.progress);
             // The last one was never read (a UI hitch, a window not updating while minimized), or
-            // was taken unread while the tables caught up: its epochs, and the session starts and
-            // boundaries they tell of, carry on, so this one lists every epoch since the last read
+            // was taken unread (the tables catching up with a new epoch, or a failed tick): its
+            // epochs, and the session starts and boundaries they tell of, carry on, so this one
+            // lists every epoch since the last read
             if shared.read.load(AtomicOrdering::Relaxed) + 1 < progress.seq {
                 let new = std::mem::take(&mut progress.new_epochs);
                 progress.new_epochs = std::mem::take(&mut self.watch.new_epochs);

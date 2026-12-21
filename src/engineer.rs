@@ -1446,7 +1446,8 @@ impl Engineer {
         let Some(tool) = &self.tool else {
             return;
         };
-        // None while catching up: the last snapshot is kept
+        // None while catching up with a new epoch, or after a failed tick: the last snapshot is
+        // kept
         let Some(seq) = tool.progress_seq() else {
             return;
         };
