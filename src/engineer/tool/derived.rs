@@ -1250,7 +1250,7 @@ impl Data {
     /// so the laps don't race through its history: while they're catching up, there's none, unless
     /// they're reading the session again (a new layout, say), when the last snapshot stays.
     fn follow_progress(&mut self, shared: &Shared) {
-        if self.stream.behind && !self.stream.failed && self.stream.rereading() {
+        if self.stream.behind && !self.stream.failed && self.stream.rereading {
             return;
         }
         // A failed tick may have left them behind too
@@ -4986,9 +4986,9 @@ pub(super) struct Stream {
     pub epoch: Epoch,
     /// The last telemetry row read
     pub cursor: i64,
-    /// The furthest `cursor` has been in the session: further on than it, the session's being
-    /// read again (see `Stream::rereading`)
-    followed: i64,
+    /// The session's rows are being read again: rewound (a new layout, say) after some were read,
+    /// until caught up with the recording. What was published of how things are now stays
+    pub rereading: bool,
     /// (session_time, vehicle_id) of the row at `cursor`, to notice a recreated file
     last_row: Option<(Option<f64>, Option<i64>)>,
     player_t: Option<f64>,
@@ -5125,7 +5125,7 @@ impl Stream {
         let track_now = self.track_now(shared, weather.as_ref());
         // Reading the session again (a new layout, say), the player's rows are the past: the track
         // now stays as it was until they're caught up
-        if !self.rereading() {
+        if !self.rereading {
             *lock(&shared.track_now) = track_now;
         }
         let replaced = std::mem::replace(&mut *lock(&shared.weather), weather);
@@ -5181,12 +5181,6 @@ impl Stream {
                 .map(|length| scheduler::pit_entry_m(length, known_pit_entry))
                 .or(known_pit_entry),
         })
-    }
-
-    /// Whether the session's rows are being read again, rewound to its start since they were
-    /// first read: what was published of how things are now stays until they're caught up
-    pub fn rereading(&self) -> bool {
-        self.cursor < self.followed
     }
 
     /// Whether the player is on a flying lap that still counts
@@ -5363,7 +5357,6 @@ impl Stream {
             self.standings_cursor = epoch.standings_from - 1;
             self.session_start = session_start(conn, epoch)?;
             self.cursor = self.session_start - 1;
-            self.followed = self.cursor;
             self.weather = live_weather(shared);
             // Started mid-weekend (Bono restarted, say): the epochs before it weren't followed
             self.hydrate_earlier(conn, epoch)?;
@@ -5444,7 +5437,9 @@ impl Stream {
             self.rewind(conn)?;
             return Err(e.into());
         }
-        self.followed = self.followed.max(self.cursor);
+        if !self.behind {
+            self.rereading = false;
+        }
         self.follow_player(&samples);
         self.follow_weather(conn, shared);
 
@@ -5470,6 +5465,7 @@ impl Stream {
     }
 
     fn rewind_memory(&mut self) {
+        self.rereading |= self.cursor >= self.session_start;
         self.cars.clear();
         self.opening_lap = OpeningLap::default();
         self.cursor = self.session_start - 1;
@@ -5500,8 +5496,6 @@ impl Stream {
 
     fn start_session(&mut self, conn: &Connection, start: i64) -> rusqlite::Result<()> {
         self.session_start = start;
-        // Another session's rows, or another file's: none of them read yet
-        self.followed = start - 1;
         self.stint_ids = StintIds::default();
         self.projections.clear();
         self.calibrated_laps = None;
@@ -5515,7 +5509,10 @@ impl Stream {
         {
             self.layout = None;
         }
-        self.rewind(conn)
+        self.rewind(conn)?;
+        // Another session's rows, or another file's: none of them read before
+        self.rereading = false;
+        Ok(())
     }
 
     /// The row last read must still be the same row, or the file's a new one.
@@ -18435,18 +18432,23 @@ mod tests {
 
         // Reading the session again from its start: the snapshot stays
         data.stream.rewind(&data.conn).unwrap();
-        assert!(data.stream.rereading());
+        assert!(data.stream.rereading);
         data.follow_progress(&shared);
         assert_eq!(lock(&shared.progress).as_ref().map(|p| p.seq), seq);
         // But not through a failed tick
         data.stream.failed = true;
         data.follow_progress(&shared);
         assert!(lock(&shared.progress).is_none());
+        // Nor into another session: its rows weren't read before
+        data.stream
+            .start_session(&data.conn, data.stream.session_start)
+            .unwrap();
+        assert!(!data.stream.rereading);
 
         // Back once the tables are
         data.stream.failed = false;
         data.sync(&shared).unwrap();
-        assert!(!data.stream.rereading());
+        assert!(!data.stream.rereading);
         data.watch.published = None;
         data.follow_progress(&shared);
         assert!(lock(&shared.progress).is_some());
@@ -18531,11 +18533,29 @@ mod tests {
         );
         assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
 
+        // Rows recorded meanwhile: read past where the tables had got to, they're still behind
+        let conn = super::super::tests::open_recording(dir.path());
+        conn.execute_batch("BEGIN").unwrap();
+        for _ in 0..CHUNK {
+            conn.execute(
+                "INSERT INTO telemetry (vehicle_id, is_player, session_time) VALUES (3, 0, 312.5)",
+                [],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+        data.stream.tick(&data.conn, &shared).unwrap();
+        assert!(data.stream.behind && data.stream.rereading);
+        data.follow_progress(&shared);
+        assert_eq!(lock(&shared.progress).as_ref().map(|p| p.seq), Some(before.seq));
+        assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
+
         // A tick failing on the way (the recording gone for a moment): not wound back either
         data.conn.flush_prepared_statement_cache();
         data.conn.execute("DETACH DATABASE recording", []).unwrap();
         assert!(data.stream.tick(&data.conn, &shared).is_err());
-        assert!(data.stream.failed && data.stream.rereading());
+        assert!(data.stream.failed && data.stream.rereading);
         assert_eq!(lock(&shared.track_now).as_ref(), Some(&now));
         attach(&data.conn, &shared.path).unwrap();
         data.stream.refreshed = None;

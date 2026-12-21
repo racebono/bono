@@ -164,7 +164,8 @@ struct Shared {
     /// copy it or put a new one in.
     weather: Mutex<Option<WeatherNow>>,
     /// The track now, for timing the engineer's calls: written every tick once the player's car
-    /// has a row. Locked only to copy it or put a new one in.
+    /// has a row, but for those reading the session again. Locked only to copy it or put a new one
+    /// in.
     track_now: Mutex<Option<TrackNow>>,
     /// The race analyst's brief, while its worker runs on this recording: `quick`'s `BRIEF_NOW`.
     /// Locked only to copy or swap it.
