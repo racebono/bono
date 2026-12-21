@@ -274,12 +274,23 @@ async fn call<F>(account: &Account, send: impl Fn(&str) -> F) -> anyhow::Result<
 where
     F: Future<Output = reqwest::Result<reqwest::Response>>,
 {
-    let token = access_token(account).await?;
+    call_with_token(account, send).await.map(|(resp, _)| resp)
+}
+
+/// Like [`call`], also returning the bearer token that succeeded.
+async fn call_with_token<F>(
+    account: &Account,
+    send: impl Fn(&str) -> F,
+) -> anyhow::Result<(reqwest::Response, String)>
+where
+    F: Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    let mut token = access_token(account).await?;
     let mut resp = send(&token)
         .await
         .context(t!("provider.bono_cloud_unreachable"))?;
     if resp.status() == StatusCode::UNAUTHORIZED {
-        let token = refresh_token(account, &token).await?;
+        token = refresh_token(account, &token).await?;
         resp = send(&token)
             .await
             .context(t!("provider.bono_cloud_unreachable"))?;
@@ -287,7 +298,7 @@ where
     if !resp.status().is_success() {
         return Err(claude::ApiError::read(resp).await.into());
     }
-    Ok(resp)
+    Ok((resp, token))
 }
 
 /// The game session a conversation is about, for its [`Lease`].
@@ -300,6 +311,9 @@ pub struct GameSession {
     pub session_type: SessionType,
     /// How long it's expected to last: the lease reserves the allowance for as long
     pub expected_minutes: u32,
+    /// The recording's weekend id, when it has epochs: a new weekend at the same track and
+    /// session still gets its own lease
+    pub weekend: Option<i64>,
 }
 
 /// A session's type, as leases know them.
@@ -358,7 +372,12 @@ impl GameSession {
             sim,
             session_type,
             expected_minutes,
+            weekend: None,
         }
+    }
+
+    fn same_session(&self, other: &Self) -> bool {
+        self.key == other.key && self.weekend == other.weekend
     }
 }
 
@@ -395,29 +414,44 @@ struct LeaseState {
     pinned: Vec<String>,
     /// The pinned leases no new request draws on: each ends with the last turn pinned to it
     pending_end: Vec<String>,
+    /// Unpinned leases let go and waiting to be ended on the website: drained inside `starting`
+    /// (and by `close`), so `close_and_wait` and subsequent `acquire` calls never overtake an end.
+    ending: Vec<String>,
     /// How many leases were asked for, numbering the next `client_session_id`
     started: u64,
     /// After one failed to start, no other is tried before then
     retry_at: Option<Instant>,
-    /// The token the last request was sent with: once the account signs out, the lease is
-    /// ended with it
+    /// The token the last request or lease start was sent with: once the account signs out, the
+    /// lease is ended with it
     token: Option<String>,
     /// When the conversation last sent a request (pings and the analyst's turns aren't counted)
     last_request: Option<Instant>,
+    /// When the current lease was proactively started or warmed: `keep_warm` also pings for
+    /// [`KEEP_WARM_IDLE`] after this, so the connection stays warm before the pilot's first call
+    warm_since: Option<Instant>,
+    /// Bumped whenever proactive warming stops or a lease is let go/closed, so an in-flight
+    /// proactive task can't re-arm `warm_since` after `stop_warming()`.
+    warm_epoch: u64,
     /// Ended for good (see [`Lease::close`]): no request starts another
     closed: bool,
 }
 
 impl LeaseState {
-    /// Lets go of the lease, if there's one: the next request starts another. Returns its id if
-    /// it's to end now, rather than with the last turn pinned to it.
-    fn let_go(&mut self) -> Option<String> {
-        let id = self.id.take()?;
+    /// Lets go of the lease, if there's one: the next request starts another. Returns `true` if
+    /// an unpinned lease was queued in [`Self::ending`] to be ended now, rather than waiting for
+    /// the last turn pinned to it.
+    fn let_go(&mut self) -> bool {
+        self.warm_since = None;
+        self.warm_epoch += 1;
+        let Some(id) = self.id.take() else {
+            return false;
+        };
         if self.pinned.contains(&id) {
             self.pending_end.push(id);
-            return None;
+            return false;
         }
-        Some(id)
+        self.ending.push(id);
+        true
     }
 
     /// Takes one turn's pin off `id`. Returns it if it's to end now: it was only kept for the
@@ -437,7 +471,10 @@ impl LeaseState {
     fn close(&mut self) -> Vec<String> {
         self.closed = true;
         self.started += 1;
-        let mut ended = std::mem::take(&mut self.pending_end);
+        self.warm_since = None;
+        self.warm_epoch += 1;
+        let mut ended = std::mem::take(&mut self.ending);
+        ended.extend(std::mem::take(&mut self.pending_end));
         ended.extend(self.id.take());
         ended
     }
@@ -480,34 +517,149 @@ impl Lease {
     /// The game session the requests are for now: another one ends the lease (once no turn is
     /// pinned to it), and the next request starts one for it.
     pub fn set_game(&self, game: GameSession) {
-        let ended = {
+        let queued = {
             let mut state = self.state();
-            let same = state.game.as_ref().is_some_and(|g| g.key == game.key);
+            let same = state.game.as_ref().is_some_and(|g| g.same_session(&game));
             state.game = Some(game);
             match same {
-                true => None,
+                true => false,
                 false => {
+                    state.started += 1;
                     state.retry_at = None;
                     state.let_go()
                 }
             }
         };
-        if let Some(id) = ended {
-            self.end_in_background(id);
+        if queued {
+            self.spawn_drain_ending();
         }
+    }
+
+    /// Sets the active game session and proactively starts its lease in the background on `rt`
+    /// (ending any unpinned previous session's lease inside `starting` first so its reservation
+    /// is released before asking for the next).
+    pub fn warm_on(&self, rt: &Handle, game: GameSession) {
+        let (queued, start) = {
+            let mut state = self.state();
+            if state.closed {
+                return;
+            }
+            let same = state.game.as_ref().is_some_and(|g| g.same_session(&game));
+            state.game = Some(game);
+            if same {
+                if state.id.is_some() {
+                    if state.warm_since.is_none() {
+                        state.warm_since = Some(Instant::now());
+                    }
+                    (false, None)
+                } else {
+                    let needs_start = !state.retry_at.is_some_and(|at| Instant::now() < at);
+                    (false, needs_start.then_some((state.started, state.warm_epoch)))
+                }
+            } else {
+                state.started += 1;
+                state.retry_at = None;
+                let queued = state.let_go();
+                (queued, Some((state.started, state.warm_epoch)))
+            }
+        };
+        if !queued && start.is_none() {
+            return;
+        }
+        let lease = self.clone();
+        rt.spawn(async move {
+            let _starting = lease.0.starting.lock().await;
+            if let Some(proactive) = start {
+                let _ = lease.acquire_locked(false, Some(proactive)).await;
+            } else {
+                lease.drain_ending_locked().await;
+            }
+        });
+    }
+
+    /// Clears the active game session and ends any unpinned lease in the background on `rt`.
+    pub fn clear_game_on(&self, rt: &Handle) {
+        let queued = {
+            let mut state = self.state();
+            state.game = None;
+            state.started += 1;
+            state.retry_at = None;
+            state.let_go()
+        };
+        if queued {
+            self.spawn_drain_ending_on(rt);
+        }
+    }
+
+    /// Ends any unpinned lease held for an earlier weekend than `weekend`, clearing its game
+    /// session.
+    pub fn clear_if_different_weekend(&self, weekend: i64) {
+        if self.queue_if_different_weekend(weekend) {
+            self.spawn_drain_ending();
+        }
+    }
+
+    /// Like [`Self::clear_if_different_weekend`], spawning the end request on `rt` directly.
+    pub fn clear_if_different_weekend_on(&self, rt: &Handle, weekend: i64) {
+        if self.queue_if_different_weekend(weekend) {
+            self.spawn_drain_ending_on(rt);
+        }
+    }
+
+    fn queue_if_different_weekend(&self, weekend: i64) -> bool {
+        let mut state = self.state();
+        if state
+            .game
+            .as_ref()
+            .is_some_and(|g| g.weekend != Some(weekend))
+        {
+            state.game = None;
+            state.started += 1;
+            state.retry_at = None;
+            state.let_go()
+        } else {
+            false
+        }
+    }
+
+    /// Stops pre-turn keep-warm eligibility without ending the lease (e.g. when Bono Cloud is no
+    /// longer the active radio provider while the race analyst still draws on the lease).
+    pub fn stop_warming(&self) {
+        let mut state = self.state();
+        state.warm_since = None;
+        state.warm_epoch += 1;
+    }
+
+    /// The currently active lease id, for test synchronization.
+    #[cfg(test)]
+    pub(crate) fn current_id(&self) -> Option<String> {
+        self.state().id.clone()
     }
 
     /// Ends the lease, if there's one, without waiting for the website: the next request starts
     /// another. Turns pinned to it finish first.
     pub fn end(&self) {
-        let ended = {
+        let queued = {
             let mut state = self.state();
             state.started += 1;
             state.retry_at = None;
             state.let_go()
         };
-        if let Some(id) = ended {
-            self.end_in_background(id);
+        if queued {
+            self.spawn_drain_ending();
+        }
+    }
+
+    /// Like [`Self::end`], spawning the end request on `rt` directly.
+    pub fn end_on(&self, rt: &Handle) {
+        let queued = {
+            let mut state = self.state();
+            state.started += 1;
+            state.retry_at = None;
+            state.let_go()
+        };
+        if queued {
+            self.spawn_drain_ending_on(rt);
         }
     }
 
@@ -520,11 +672,24 @@ impl Lease {
         }
     }
 
+    /// Like [`Self::close`], spawning the end requests on `rt` directly.
+    pub fn close_on(&self, rt: &Handle) {
+        let ended = self.state().close();
+        for id in ended {
+            rt.spawn(self.clone().end_lease(id));
+        }
+    }
+
     /// Ends the lease for good, as [`Lease::close`], and waits for the website to say so (e.g.
-    /// as the app quits, when nothing would be left to wait for it).
+    /// as the app quits, when nothing would be left to wait for it), including any in-flight
+    /// lease start that finishes after close.
     pub async fn close_and_wait(&self) {
         let ended = self.state().close();
-        join_all(ended.into_iter().map(|id| self.clone().end_lease(id))).await;
+        let end_known = join_all(ended.into_iter().map(|id| self.clone().end_lease(id)));
+        let drain_starting = async {
+            let _ = self.0.starting.lock().await;
+        };
+        tokio::join!(end_known, drain_starting);
     }
 
     /// The lease for one turn's requests, all of them drawing on the one the first draws on.
@@ -534,6 +699,28 @@ impl Lease {
             lease: self.clone(),
             drawn: Mutex::default(),
             runtime: Handle::try_current().ok(),
+        }
+    }
+
+    async fn drain_ending_locked(&self) {
+        let ended = std::mem::take(&mut self.state().ending);
+        if !ended.is_empty() {
+            join_all(ended.into_iter().map(|id| self.clone().end_lease(id))).await;
+        }
+    }
+
+    fn spawn_drain_ending_on(&self, rt: &Handle) {
+        let lease = self.clone();
+        rt.spawn(async move {
+            let _starting = lease.0.starting.lock().await;
+            lease.drain_ending_locked().await;
+        });
+    }
+
+    fn spawn_drain_ending(&self) {
+        match Handle::try_current() {
+            Ok(rt) => self.spawn_drain_ending_on(&rt),
+            Err(_) => log::debug!("Not ending Cloud session lease: no runtime available"),
         }
     }
 
@@ -582,23 +769,30 @@ impl Lease {
 
     /// Pings the website with a cheap authenticated request whenever the conversation's gone
     /// [`KEEP_WARM`] without one, until aborted. Only while a lease is held (a session's being
-    /// raced) and the pilot's spoken in the last [`KEEP_WARM_IDLE`]; failures and `429`s back
-    /// off (as long as `Retry-After` says, if longer), and `401`s and `403`s stop the pings.
+    /// raced) and within [`KEEP_WARM_IDLE`] of either a proactive lease start or the pilot's last
+    /// turn; failures and `429`s back off (as long as `Retry-After` says, if longer), and `401`s
+    /// and `403`s stop the pings.
     async fn keep_warm(self) {
+        self.keep_warm_with(KEEP_WARM, KEEP_WARM_IDLE).await;
+    }
+
+    async fn keep_warm_with(self, interval: Duration, idle_limit: Duration) {
         let keeper = &self.0;
         let url = format!("{}/v1/models", keeper.base_url);
-        let mut backoff = KEEP_WARM;
+        let min_wait = interval.min(Duration::from_secs(1));
+        let max_backoff = KEEP_WARM_MAX_BACKOFF.max(interval);
+        let mut backoff = interval;
         loop {
-            let jitter = KEEP_WARM.mul_f64(rand::random::<f64>() * 0.2);
-            let (leased, last_request) = {
+            let jitter = interval.mul_f64(rand::random::<f64>() * 0.2);
+            let (leased, active_at) = {
                 let state = self.state();
-                (state.id.is_some(), state.last_request)
+                (state.id.is_some(), state.last_request.max(state.warm_since))
             };
-            let idle = last_request.map_or(Duration::MAX, |at| at.elapsed());
-            if !leased || idle >= KEEP_WARM_IDLE || idle < KEEP_WARM {
-                // Nothing to keep warm, or a turn did it: wait for the next chance
-                let wait = KEEP_WARM.saturating_sub(idle.min(KEEP_WARM));
-                tokio::time::sleep(wait.max(Duration::from_secs(1)) + jitter).await;
+            let idle = active_at.map_or(Duration::MAX, |at| at.elapsed());
+            if !leased || idle >= idle_limit || idle < interval {
+                // Nothing to keep warm, or a turn/lease start did it: wait for the next chance
+                let wait = interval.saturating_sub(idle.min(interval));
+                tokio::time::sleep(wait.max(min_wait) + jitter).await;
                 continue;
             }
             if !matches!(keeper.account.status(), Status::SignedIn(_)) {
@@ -615,19 +809,23 @@ impl Lease {
                     .send()
             };
             let result = async {
-                let token = access_token(&keeper.account).await?;
+                let mut token = access_token(&keeper.account).await?;
                 let mut resp = send(&token).await?;
                 if resp.status() == StatusCode::UNAUTHORIZED {
-                    let token = refresh_token(&keeper.account, &token).await?;
+                    token = refresh_token(&keeper.account, &token).await?;
+                    self.state().token = Some(token.clone());
                     resp = send(&token).await?;
+                }
+                if resp.status().is_success() {
+                    self.state().token = Some(token);
                 }
                 anyhow::Ok(resp)
             }
             .await;
             let wait = match result {
                 Ok(resp) if resp.status().is_success() => {
-                    backoff = KEEP_WARM;
-                    KEEP_WARM
+                    backoff = interval;
+                    interval
                 }
                 Ok(resp)
                     if matches!(
@@ -651,7 +849,7 @@ impl Lease {
                             None
                         }
                     };
-                    backoff = (backoff * 2).min(KEEP_WARM_MAX_BACKOFF);
+                    backoff = (backoff * 2).min(max_backoff);
                     backoff.max(retry_after.unwrap_or_default())
                 }
             };
@@ -712,8 +910,12 @@ impl Lease {
         Ok(resp)
     }
 
-    /// Asks the website for a lease for `game`.
-    async fn start(&self, game: &GameSession, client_session_id: &str) -> anyhow::Result<String> {
+    /// Asks the website for a lease for `game`, returning its id and the bearer token used.
+    async fn start(
+        &self,
+        game: &GameSession,
+        client_session_id: &str,
+    ) -> anyhow::Result<(String, String)> {
         #[derive(Serialize)]
         struct NewLease<'a> {
             client_session_id: &'a str,
@@ -730,7 +932,7 @@ impl Lease {
             session_type: game.session_type.as_str(),
             expected_minutes: game.expected_minutes,
         };
-        let resp = call(&keeper.account, |token| {
+        let (resp, token) = call_with_token(&keeper.account, |token| {
             keeper
                 .client
                 .post(&url)
@@ -744,7 +946,7 @@ impl Lease {
             .json::<LeaseBody>()
             .await
             .context("Bono Cloud sent a session lease that couldn't be read")?;
-        Ok(lease.id)
+        Ok((lease.id, token))
     }
 }
 
@@ -806,19 +1008,47 @@ impl Lease {
         }
         // One lease is asked for at a time: a request that waited for it finds it started
         let _starting = self.0.starting.lock().await;
+        self.acquire_locked(pin, None).await
+    }
+
+    /// Runs with `self.0.starting` held so lease end/start transitions and concurrent callers
+    /// never overlap or double-reserve.
+    async fn acquire_locked(
+        &self,
+        pin: bool,
+        proactive: Option<(u64, u64)>,
+    ) -> anyhow::Result<Option<String>> {
+        self.drain_ending_locked().await;
         let (game, client_session_id, generation) = {
             let mut state = self.state();
             if state.closed {
-                anyhow::bail!("the Cloud session lease was closed");
+                return match proactive.is_some() {
+                    true => Ok(None),
+                    false => anyhow::bail!("the Cloud session lease was closed"),
+                };
             }
             let Some(game) = state.game.clone() else {
                 return Ok(None);
             };
+            if let Some((_, expected_warm_epoch)) = proactive
+                && (state.warm_epoch != expected_warm_epoch
+                    || !matches!(self.0.account.status(), Status::SignedIn(_)))
+            {
+                return Ok(None);
+            }
             if let Some(id) = state.id.clone() {
                 if pin {
                     state.pinned.push(id.clone());
                 }
+                if proactive.is_some() && state.warm_since.is_none() {
+                    state.warm_since = Some(Instant::now());
+                }
                 return Ok(Some(id));
+            }
+            if let Some((expected_started, _)) = proactive
+                && state.started != expected_started
+            {
+                return Ok(None);
             }
             if state.retry_at.is_some_and(|at| Instant::now() < at) {
                 return Ok(None);
@@ -829,36 +1059,62 @@ impl Lease {
         };
 
         match self.start(&game, &client_session_id).await {
-            Ok(id) => {
-                let mut state = self.state();
-                let current = state.game.as_ref().is_some_and(|g| g.key == game.key);
-                if current && state.started == generation && state.id.is_none() {
-                    log::info!(
-                        "Started Cloud session lease {id} for {} ({} minutes)",
-                        game.key,
-                        game.expected_minutes
-                    );
-                    state.id = Some(id.clone());
-                    if pin {
-                        state.pinned.push(id.clone());
+            Ok((id, token)) => {
+                let closed = {
+                    let mut state = self.state();
+                    state.token = Some(token);
+                    let current = state.game.as_ref().is_some_and(|g| g.same_session(&game));
+                    if current && state.started == generation && state.id.is_none() && !state.closed
+                    {
+                        log::info!(
+                            "Started Cloud session lease {id} for {} ({} minutes)",
+                            game.key,
+                            game.expected_minutes
+                        );
+                        state.id = Some(id.clone());
+                        if pin {
+                            state.pinned.push(id.clone());
+                        }
+                        if let Some((_, expected_warm_epoch)) = proactive
+                            && state.warm_epoch == expected_warm_epoch
+                        {
+                            state.warm_since = Some(Instant::now());
+                        }
+                        return Ok(Some(id));
                     }
-                    return Ok(Some(id));
-                }
-                // The session changed meanwhile, or the lease was closed: it isn't this one's
-                let closed = state.closed;
-                drop(state);
-                self.end_in_background(id);
-                match closed {
+                    state.closed
+                };
+                // The session changed meanwhile, or the lease was closed: end it before releasing
+                // `starting` so `close_and_wait` waits for it and the next session doesn't overlap.
+                self.clone().end_lease(id).await;
+                match closed && proactive.is_none() {
                     true => anyhow::bail!("the Cloud session lease was closed"),
                     false => Ok(None),
                 }
             }
-            Err(e) if no_lease_allowed(&e) => Err(readable_error(e)),
+            Err(e) if no_lease_allowed(&e) => {
+                if proactive.is_some() {
+                    log::debug!(
+                        "Not starting proactive Cloud session lease for {}: {e:#}",
+                        game.key
+                    );
+                    Ok(None)
+                } else {
+                    Err(readable_error(e))
+                }
+            }
             Err(e) => {
-                log::warn!(
-                    "Couldn't start a Cloud session lease, asking without one (it counts \
-                     against the daily ceiling): {e:#}"
-                );
+                if proactive.is_some() {
+                    log::warn!(
+                        "Couldn't proactively start a Cloud session lease for {}: {e:#}",
+                        game.key
+                    );
+                } else {
+                    log::warn!(
+                        "Couldn't start a Cloud session lease, asking without one (it counts \
+                         against the daily ceiling): {e:#}"
+                    );
+                }
                 self.state().retry_at = Some(Instant::now() + LEASE_RETRY);
                 Ok(None)
             }
@@ -979,38 +1235,36 @@ fn no_lease_allowed(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A hold on the account's shared [`Lease`] (see `Engineer::cloud_lease`) for one conversation:
-/// it keeps the website warm while the conversation follows a game session. Ending the lease is
-/// its owner's (the engineer's), not the hold's.
+/// A hold on the account's shared [`Lease`] (see `Engineer::cloud_lease`) that keeps the website
+/// warm while the engineer follows a live game session. Ending or closing the lease is its
+/// owner's (the engineer's), not the hold's.
 pub struct HeldLease {
     lease: Lease,
+    rt: Handle,
     /// Keeps the website warm while the engineer follows a game session
     keep_warm: Option<tokio::task::AbortHandle>,
 }
 
 impl HeldLease {
-    /// A hold on `lease`, not yet keeping the website warm
-    pub fn new(lease: Lease) -> Self {
+    /// A hold on `lease`, starting its `keep_warm` task on `rt`.
+    pub fn new(lease: Lease, rt: &Handle) -> Self {
+        let keep_warm = Some(rt.spawn(lease.clone().keep_warm()).abort_handle());
         Self {
             lease,
-            keep_warm: None,
+            rt: rt.clone(),
+            keep_warm,
         }
     }
 
-    #[inline]
-    pub fn lease(&self) -> &Lease {
-        &self.lease
+    /// Sets the active game session and proactively starts its lease in the background.
+    pub fn warm(&self, game: GameSession) {
+        self.lease.warm_on(&self.rt, game);
     }
 
-    /// The game session the requests are for now (see [`Lease::set_game`]): the website is kept
-    /// warm from the first one on.
-    pub fn set_game(&mut self, game: &GameSession) {
-        self.lease.set_game(game.clone());
-        if self.keep_warm.is_none()
-            && let Ok(rt) = Handle::try_current()
-        {
-            self.keep_warm = Some(rt.spawn(self.lease.clone().keep_warm()).abort_handle());
-        }
+    /// Ends any unpinned lease held for an earlier weekend than `weekend`, clearing its game
+    /// session.
+    pub fn clear_if_different_weekend(&self, weekend: i64) {
+        self.lease.clear_if_different_weekend_on(&self.rt, weekend);
     }
 }
 
@@ -1019,6 +1273,7 @@ impl Drop for HeldLease {
         if let Some(keep_warm) = self.keep_warm.take() {
             keep_warm.abort();
         }
+        self.lease.stop_warming();
     }
 }
 
@@ -1801,5 +2056,508 @@ pub(crate) mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
+    }
+
+    async fn wait_for_lease_id(lease: &Lease, expected: Option<&str>) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lease.current_id().as_deref() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn proactive_warm_acquires_lease_before_first_question() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let (url, requests) = mock(vec![lease_body("proactive-1"), ok(), ok()]).await;
+        let account = signed_in(url, "access-1");
+        let rt = Handle::current();
+        let lease = Lease::new(account, reqwest::Client::new());
+        let held = HeldLease::new(lease.clone(), &rt);
+        let session = game("track|race|1");
+
+        // Lease is acquired proactively before any pilot turn runs
+        held.warm(session.clone());
+        wait_for_lease_id(&lease, Some("proactive-1")).await;
+        {
+            let requests = requests.lock().unwrap();
+            assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
+            assert_eq!(requests[0].1["session_type"], "race");
+        }
+
+        // First pilot turn reuses the proactively acquired lease without another /v1/sessions call
+        let body = json!({"question": "Pit?"});
+        lease
+            .for_turn()
+            .post("/v1/answer", &body, &mut single_attempt())
+            .await
+            .unwrap();
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].0.starts_with("post /api/cloud/v1/answer "));
+            assert_eq!(requests[1].1["session_id"], "proactive-1");
+        }
+
+        // Dropping HeldLease aborts keep_warm and clears warm_since without ending the shared Lease
+        drop(held);
+        assert!(lease.state().warm_since.is_none());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // Closing the shared Lease cleanly ends the lease
+        lease.close_and_wait().await;
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[2]
+                .0
+                .starts_with("post /api/cloud/v1/sessions/proactive-1/end ")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_question_coalesces_with_in_flight_proactive_lease() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded = requests.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            let mut release_rx = Some(release_rx);
+            let ok = (200, json!({"ok": true}).to_string());
+            for (status, body) in [lease_body("coalesced"), ok.clone(), ok] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0; 4096];
+                let body_start = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                while buf.len() < body_start + length {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let request = serde_json::from_slice(&buf[body_start..]).unwrap_or(Value::Null);
+                recorded.lock().unwrap().push((head, request));
+
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+
+                let response = format!(
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let rt = Handle::current();
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        let held = HeldLease::new(lease.clone(), &rt);
+        held.warm(game("track|race|1"));
+        started_rx.await.unwrap();
+
+        let turn_lease = lease.clone();
+        let turn_task = tokio::spawn(async move {
+            let body = json!({"question": "Pit?"});
+            turn_lease
+                .for_turn()
+                .post("/v1/answer", &body, &mut single_attempt())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release_tx.send(()).unwrap();
+        turn_task.await.unwrap().unwrap();
+
+        drop(held);
+        lease.close_and_wait().await;
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
+        assert!(requests[1].0.starts_with("post /api/cloud/v1/answer "));
+        assert_eq!(requests[1].1["session_id"], "coalesced");
+        assert!(
+            requests[2]
+                .0
+                .starts_with("post /api/cloud/v1/sessions/coalesced/end ")
+        );
+    }
+
+    #[tokio::test]
+    async fn proactive_session_and_weekend_transitions_end_old_lease_first() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let (url, requests) = mock(vec![
+            lease_body("p1"),
+            ok(),
+            lease_body("r1"),
+            ok(),
+            lease_body("r2"),
+            ok(),
+        ])
+        .await;
+        let rt = Handle::current();
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        let held = HeldLease::new(lease.clone(), &rt);
+
+        let mut practice = GameSession::new("spa|practice|1".into(), "lmu", "practice", None);
+        practice.weekend = Some(1);
+        held.warm(practice);
+        wait_for_lease_id(&lease, Some("p1")).await;
+
+        let mut race = GameSession::new("spa|race|1".into(), "lmu", "race", Some(3600.0));
+        race.weekend = Some(1);
+        held.warm(race.clone());
+        wait_for_lease_id(&lease, Some("r1")).await;
+
+        // Same track & session key in a new weekend still transitions to a fresh lease
+        let mut next_weekend = race;
+        next_weekend.weekend = Some(2);
+        held.warm(next_weekend);
+        wait_for_lease_id(&lease, Some("r2")).await;
+
+        drop(held);
+        lease.close_and_wait().await;
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
+        assert!(requests[1].0.starts_with("post /api/cloud/v1/sessions/p1/end "));
+        assert!(requests[2].0.starts_with("post /api/cloud/v1/sessions "));
+        assert!(requests[3].0.starts_with("post /api/cloud/v1/sessions/r1/end "));
+        assert!(requests[4].0.starts_with("post /api/cloud/v1/sessions "));
+        assert!(requests[5].0.starts_with("post /api/cloud/v1/sessions/r2/end "));
+    }
+
+    #[tokio::test]
+    async fn keep_warm_pings_after_proactive_lease_and_stops_past_idle_limit() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let mut responses = vec![lease_body("warm-1"), ok()];
+        // Supply far more ping responses than the idle window allows so a broken idle check fails
+        responses.extend((0..12).map(|_| model_list()));
+        let (url, requests) = mock(responses).await;
+        let rt = Handle::current();
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        let session = game("track|race|1");
+
+        let ping_task = rt
+            .spawn(
+                lease
+                    .clone()
+                    .keep_warm_with(Duration::from_millis(50), Duration::from_millis(220)),
+            )
+            .abort_handle();
+
+        // Background-only request (commentary/analyst) acquires the lease without activating keep_warm
+        lease.set_game(session.clone());
+        lease
+            .post_background(
+                "/v1/answer",
+                &json!({"question": "Moment"}),
+                &mut single_attempt(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(lease.state().last_request.is_none());
+        assert!(lease.state().warm_since.is_none());
+
+        // Proactive warm activates keep_warm on the existing lease before any pilot turn
+        lease.warm_on(&rt, session);
+        received(&requests, 3).await;
+        {
+            let requests = requests.lock().unwrap();
+            assert!(requests[2].0.starts_with("get /api/cloud/v1/models "));
+        }
+        assert!(lease.state().last_request.is_none());
+
+        // Past idle_limit without a pilot turn, pings stop well short of exhausting the 12 mocks
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let count_after_idle = requests.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let final_count = requests.lock().unwrap().len();
+        assert_eq!(final_count, count_after_idle);
+        let pings = final_count - 2;
+        assert!((1..=6).contains(&pings), "unexpected ping count: {pings}");
+
+        ping_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proactive_failure_respects_retry_backoff_and_no_lease_allowed() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let rt = Handle::current();
+        let session = game("track|race|1");
+
+        // Transient 503 sets retry_at so Call #1 falls back without another /v1/sessions call
+        let (url, requests) = mock(vec![cloud_error(503, "unavailable"), ok()]).await;
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        let held = HeldLease::new(lease.clone(), &rt);
+        held.warm(session.clone());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lease.state().retry_at.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        lease
+            .for_turn()
+            .post(
+                "/v1/answer",
+                &json!({"question": "Pit?"}),
+                &mut single_attempt(),
+            )
+            .await
+            .unwrap();
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
+            assert!(requests[1].0.starts_with("post /api/cloud/v1/answer "));
+            assert!(requests[1].1.get("session_id").is_none());
+        }
+        drop(held);
+        lease.close_and_wait().await;
+
+        // no_lease_allowed (403 / allowance_exhausted) does not set retry_at, so a subsequent
+        // pilot turn still gets the server's authoritative decision
+        for (status, code) in [(403, "forbidden"), (429, "allowance_exhausted")] {
+            let (url, requests) =
+                mock(vec![cloud_error(status, code), cloud_error(status, code)]).await;
+            let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+            let held = HeldLease::new(lease.clone(), &rt);
+            held.warm(session.clone());
+            received(&requests, 1).await;
+            // Wait for the proactive task to finish and release `starting`
+            let _ = lease.0.starting.lock().await;
+
+            assert!(
+                lease
+                    .for_turn()
+                    .post(
+                        "/v1/answer",
+                        &json!({"question": "Pit?"}),
+                        &mut single_attempt(),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            drop(held);
+            lease.close_and_wait().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn proactive_lease_ends_cleanly_after_sign_out_without_any_turn() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let (url, requests) = mock(vec![lease_body("signed-out-lease"), ok(), ok()]).await;
+        let account = signed_in(url, "access-proactive");
+        let rt = Handle::current();
+        let lease = Lease::new(account.clone(), reqwest::Client::new());
+        let held = HeldLease::new(lease.clone(), &rt);
+        held.warm(game("track|race|1"));
+        wait_for_lease_id(&lease, Some("signed-out-lease")).await;
+
+        // Sign out before any conversation turn was ever sent
+        account.logout().await.unwrap();
+        assert_eq!(account.status(), Status::SignedOut);
+
+        // Closing the lease still succeeds using the bearer token saved during Lease::start
+        drop(held);
+        lease.close_and_wait().await;
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
+        assert!(requests[1].0.starts_with("post /api/desktop/auth/logout "));
+        assert!(
+            requests[2]
+                .0
+                .starts_with("post /api/cloud/v1/sessions/signed-out-lease/end ")
+        );
+        assert!(requests[2].0.contains("authorization: bearer access-proactive"));
+    }
+
+    #[tokio::test]
+    async fn close_and_wait_waits_for_in_flight_proactive_start_and_ends_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded = requests.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            let mut release_rx = Some(release_rx);
+            for (status, body) in [
+                lease_body("in-flight"),
+                (200, json!({"ok": true}).to_string()),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0; 4096];
+                let body_start = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                while buf.len() < body_start + length {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let request = serde_json::from_slice(&buf[body_start..]).unwrap_or(Value::Null);
+                recorded.lock().unwrap().push((head, request));
+
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+
+                let response = format!(
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let rt = Handle::current();
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        lease.warm_on(&rt, game("track|race|1"));
+        started_rx.await.unwrap();
+
+        let close_lease = lease.clone();
+        let closing = tokio::spawn(async move { close_lease.close_and_wait().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Must still be waiting because the in-flight start hasn't returned and ended yet
+        assert!(!closing.is_finished());
+        release_tx.send(()).unwrap();
+        closing.await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
+        assert!(
+            requests[1]
+                .0
+                .starts_with("post /api/cloud/v1/sessions/in-flight/end ")
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_warm_token_refresh_updates_saved_token_for_sign_out_end() {
+        let ok = || (200, json!({"ok": true}).to_string());
+        let (url, requests) = mock(vec![
+            lease_body("refreshed-lease"),
+            rejected(),
+            (200, tokens().to_string()),
+            model_list(),
+            ok(),
+            ok(),
+        ])
+        .await;
+        let account = signed_in(url, "access-old");
+        let rt = Handle::current();
+        let lease = Lease::new(account.clone(), reqwest::Client::new());
+        let ping_task = rt
+            .spawn(
+                lease
+                    .clone()
+                    .keep_warm_with(Duration::from_millis(250), Duration::from_secs(10)),
+            )
+            .abort_handle();
+
+        lease.warm_on(&rt, game("track|race|1"));
+        wait_for_lease_id(&lease, Some("refreshed-lease")).await;
+        // Wait until keep_warm refreshes the token and completes the retried /v1/models ping
+        received(&requests, 4).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lease.state().token.as_deref() != Some("access-new") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        ping_task.abort();
+
+        account.logout().await.unwrap();
+        lease.close_and_wait().await;
+        let requests = requests.lock().unwrap();
+        let end = requests.last().unwrap();
+        assert!(
+            end.0
+                .starts_with("post /api/cloud/v1/sessions/refreshed-lease/end ")
+        );
+        assert!(end.0.contains("authorization: bearer access-new"));
+    }
+
+    #[tokio::test]
+    async fn stop_warming_prevents_in_flight_proactive_start_from_rearming_warm_since() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            let (_, body) = lease_body("still-valid");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let rt = Handle::current();
+        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
+        let held = HeldLease::new(lease.clone(), &rt);
+        held.warm(game("track|race|1"));
+        started_rx.await.unwrap();
+
+        // Dropping HeldLease calls stop_warming() while /v1/sessions is still in flight
+        drop(held);
+        release_tx.send(()).unwrap();
+        wait_for_lease_id(&lease, Some("still-valid")).await;
+        assert!(lease.state().warm_since.is_none());
     }
 }

@@ -1325,12 +1325,17 @@ impl Data {
         let session_time_s = scalar::<f64>(conn, "SELECT session_time_s FROM race_state", [])?;
         // From the session's own scoring: `race_state` has nothing until the player's first
         // telemetry row of the epoch, which can come well after the session's first scoring row
-        let session_type = scalar::<String>(
+        let session_row = row(
             conn,
-            "SELECT session_type FROM recording.session \
+            "SELECT track, session_type, session_number, phase, session_time, time_remaining, \
+             session_end_time FROM recording.session \
              WHERE id >= ? AND session_type IS NOT NULL ORDER BY id DESC LIMIT 1",
             [stream.epoch.session_from],
         )?;
+        let session_type = session_row
+            .as_ref()
+            .and_then(|s| s.text("session_type").map(str::to_owned));
+        let session = session_row.as_ref().and_then(live_session);
         let laps_completed = scalar::<i64>(
             conn,
             "SELECT laps_completed FROM cars_now WHERE is_player = 1",
@@ -1488,6 +1493,7 @@ impl Data {
             epoch,
             new_epochs,
             session_type,
+            session,
             strategy,
             strategy_now,
             last_lap,

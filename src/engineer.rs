@@ -9,7 +9,7 @@ use crate::{
     language::{self, LanguageDetector},
     provider::{
         Reply, Steer, StopReason, Tools,
-        bono_cloud::{GameSession, HeldLease, Lease},
+        bono_cloud::{self, CommentaryAccess, GameSession, HeldLease, Lease},
     },
     sim::{
         Sim,
@@ -65,7 +65,7 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use pit::PitTool;
-use tool::{ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool, row, session_end};
+use tool::{ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool, live_session, row};
 use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
@@ -124,6 +124,9 @@ pub enum NotListening {
     /// The speech to text model is still loading
     Loading,
 }
+
+/// How long after checking Bono Cloud entitlement for proactive leasing failed it's asked again.
+const CLOUD_ACCESS_RETRY: Duration = Duration::from_secs(60);
 
 /// How many times in a row nothing can be understood before the pilot is told what to check.
 const MISHEARD_HINT: u32 = 3;
@@ -244,9 +247,15 @@ pub struct Engineer {
     /// `auto_session` is off (the old `Session` is dropped to release its database pool).
     carried_transcript: Option<CarriedTranscript>,
     /// Bono Cloud's session lease for the signed-in account (its user id), which the
-    /// conversation and the race analyst share: ended here, once the game's over, neither uses
-    /// it, the account changes, or the app quits
+    /// conversation, the race analyst, and commentary share: ended here, once the game's over,
+    /// neither uses it, the account changes, or the app quits
     cloud_lease: Option<(String, Lease)>,
+    /// Proactively warms [`Self::cloud_lease`] and keeps the connection warm while Bono Cloud is
+    /// the active provider and a live simulator session is detected, before the pilot's first call
+    proactive_lease: Option<ProactiveLease>,
+    /// Cached Bono Cloud entitlement for the signed-in account, gating proactive lease creation
+    /// so unentitled accounts aren't hit on every session and trials never start passively
+    cloud_access: Option<CloudAccess>,
     /// The schedule's clock, when a test sets it: it stands still, and the test moves it on
     #[cfg(test)]
     clock: Option<Instant>,
@@ -791,13 +800,34 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the signed-in account may proactively open a Bono Cloud lease before the first call.
+struct CloudAccess {
+    user: String,
+    asked: Instant,
+    check: Option<Task<anyhow::Result<CommentaryAccess>>>,
+    access: Option<CommentaryAccess>,
+}
+
+struct ProactiveLease {
+    /// The recording this proactive warm follows
+    db: PathBuf,
+    /// The account's user id this proactive warm belongs to
+    user: String,
+    /// Holds the `keep_warm` task on the shared [`Lease`]
+    held: HeldLease,
+    /// The weekend last seen in progress, to clear the lease when a new weekend empties the DB
+    weekend: Option<i64>,
+    /// The `(weekend, game.key)` last warmed, so the same session isn't re-warmed every frame
+    last_game: Option<(Option<i64>, String)>,
+}
+
 struct SessionState {
     answers: Box<dyn Answers>,
     /// What tool calls run on: Bono Cloud registers `engineer`, full `schedule`, optional `pit`,
     /// and optional `score_custom_plan`; BYOK registers simple `schedule` and optional `pit`
     tools: Tools,
-    /// Bono Cloud's session lease hold. `None` for BYOK or tests
-    lease: Option<HeldLease>,
+    /// Bono Cloud's shared session lease. `None` for BYOK or tests
+    lease: Option<Lease>,
     /// What was said on the radio, sent with each turn: locked only to read or push, never
     /// across a wait
     transcript: Arc<std::sync::Mutex<SpokenTranscript>>,
@@ -835,6 +865,8 @@ impl Engineer {
             played_before_session: VecDeque::new(),
             carried_transcript: None,
             cloud_lease: None,
+            proactive_lease: None,
+            cloud_access: None,
             client,
             account,
             chat: Vec::new(),
@@ -1496,7 +1528,7 @@ impl Engineer {
     /// and what it asks of the website or the recording runs on the runtime.
     fn follow_race(&mut self, rt: &Handle, sim: Option<&Sim>, config: &Config) -> Vec<AnalystEvent> {
         let lang = self.language(config);
-        let lease = self.cloud_lease();
+        let lease = self.cloud_lease(rt);
         let config_now = config.get();
         let race = Race {
             enabled: *config_now.race_analyst(),
@@ -1547,7 +1579,7 @@ impl Engineer {
             recent_analyst_rival_stop_s: self.analyst.last_rival_stop_s(),
             ..self.quiet
         };
-        let lease = self.cloud_lease();
+        let lease = self.cloud_lease(rt);
         let config_now = config.get();
         let lang = (config_now.engineer_reply_language())
             .unwrap_or_else(|| self.language(config));
@@ -1909,7 +1941,7 @@ impl Engineer {
 
     /// Bono Cloud's lease for the signed-in account, made the first time it's asked for. Another
     /// account's is closed: a turn of its still under way can't start another.
-    fn cloud_lease(&mut self) -> Option<Lease> {
+    fn cloud_lease(&mut self, rt: &Handle) -> Option<Lease> {
         let user = self
             .account
             .as_ref()
@@ -1917,16 +1949,172 @@ impl Engineer {
                 Status::SignedIn(user) => Some(user.id),
                 Status::SignedOut => None,
             });
-        if self.cloud_lease.as_ref().map(|(id, _)| id) != user.as_ref()
-            && let Some((_, lease)) = self.cloud_lease.take()
-        {
-            lease.close();
+        if self.cloud_lease.as_ref().map(|(id, _)| id) != user.as_ref() {
+            self.proactive_lease = None;
+            self.cloud_access = None;
+            if let Some((_, lease)) = self.cloud_lease.take() {
+                lease.close_on(rt);
+            }
         }
         let (user, account) = (user?, self.account.as_ref()?);
         let (_, lease) = self
             .cloud_lease
             .get_or_insert_with(|| (user, Lease::new(account.clone(), self.client.clone())));
         Some(lease.clone())
+    }
+
+    /// Asks `/v1/entitlement` once per signed-in account (retrying after [`CLOUD_ACCESS_RETRY`]
+    /// on transient errors) so proactive leasing only runs for active/grace subscribers, or for
+    /// trial accounts after the pilot has already used Bono Cloud in this session.
+    fn follow_cloud_access(
+        &mut self,
+        rt: &Handle,
+        account: &Account,
+        user: &str,
+    ) -> Option<CommentaryAccess> {
+        let ask = self.cloud_access.as_ref().is_none_or(|state| {
+            state.user != user
+                || (state.check.is_none()
+                    && state.access.is_none()
+                    && state.asked.elapsed() >= CLOUD_ACCESS_RETRY)
+        });
+        if ask {
+            let (account, client) = (account.clone(), self.client.clone());
+            let _entered = rt.enter();
+            self.cloud_access = Some(CloudAccess {
+                user: user.to_owned(),
+                asked: Instant::now(),
+                check: Some(Task::spawn(async move {
+                    bono_cloud::commentary_access(&account, &client).await
+                })),
+                access: None,
+            });
+        }
+        let state = self.cloud_access.as_mut()?;
+        if let Some(check) = &mut state.check
+            && let Some(result) = check.update(rt)
+        {
+            state.check = None;
+            match result {
+                Ok(access) => state.access = Some(access),
+                Err(e) => log::debug!("Couldn't check Bono Cloud access for proactive lease: {e:#}"),
+            }
+        }
+        state.access
+    }
+
+    /// Keeps Bono Cloud's shared session lease and `keep_warm` task in sync with the running
+    /// simulator's live session so the first radio call doesn't pay cold-start latency. Releases
+    /// the proactive hold immediately when Bono Cloud isn't selected, the account signs out, or
+    /// the simulator stops.
+    fn follow_cloud_lease(&mut self, rt: &Handle, sim_running: bool, config: &Config) {
+        let bono_cloud = matches!(config.get().model.provider(), ModelProvider::BonoCloud);
+        // Always reconcile `cloud_lease` with the signed-in account so sign-out or account switch
+        // closes the old lease right away.
+        let lease = self.cloud_lease(rt);
+        let user = self.cloud_lease.as_ref().map(|(id, _)| id.clone());
+        let recording = sim_running
+            .then(|| {
+                self.tool
+                    .as_ref()
+                    .and_then(|tool| Some((tool.sim()?, tool.path().to_owned())))
+            })
+            .flatten();
+
+        let (Some(lease), Some(user), Some((sim, db))) =
+            (lease.filter(|_| bono_cloud), user, recording)
+        else {
+            self.proactive_lease = None;
+            return;
+        };
+
+        if self
+            .proactive_lease
+            .as_ref()
+            .is_some_and(|p| p.user != user || p.db != db)
+        {
+            self.proactive_lease = None;
+        }
+
+        let Some(account) = self.account.clone() else {
+            self.proactive_lease = None;
+            return;
+        };
+        let access = self.follow_cloud_access(rt, &account, &user);
+        let can_proactively_warm = match access {
+            Some(CommentaryAccess::Subscriber) => true,
+            // Never start a trial passively: only warm proactively once the pilot has asked in
+            // this recording (on Call #1 `start()` already attaches `HeldLease` for `keep_warm`).
+            Some(CommentaryAccess::Trial) => self.pilot_asked,
+            Some(CommentaryAccess::None) | None => false,
+        };
+        if !can_proactively_warm {
+            // If a Trial account crossed into a new session without asking yet, release the
+            // previous session's proactive hold and lease without opening the next one. While
+            // `/v1/entitlement` is still pending (`None`), preserve a `HeldLease` created by
+            // `start()` for a live Cloud conversation.
+            let trial_not_asked =
+                matches!(access, Some(CommentaryAccess::Trial)) && !self.pilot_asked;
+            let live_cloud_conversation = self.session.as_ref().is_some_and(|s| {
+                matches!(s.model.provider(), ModelProvider::BonoCloud) && s.db == db
+            });
+            if trial_not_asked {
+                if self.proactive_lease.take().is_some() && !self.analyst.draws_on_lease() {
+                    lease.clear_game_on(rt);
+                }
+            } else if !(access.is_none() && live_cloud_conversation) {
+                self.proactive_lease = None;
+            }
+            return;
+        }
+
+        let Some(progress) = &self.progress else {
+            return;
+        };
+
+        let Some(live) = &progress.session else {
+            // In-place weekend clear with no new session yet: end the old weekend's lease now.
+            // When `progress.session` is already populated, `warm()` below handles the transition
+            // atomically (ending the old lease inside `starting` before starting the next).
+            if let Some(proactive) = &mut self.proactive_lease
+                && let Some(weekend) = progress.weekend
+                && proactive.weekend != Some(weekend)
+            {
+                proactive.held.clear_if_different_weekend(weekend);
+                proactive.weekend = Some(weekend);
+                proactive.last_game = None;
+            }
+            return;
+        };
+
+        // Steady-state fast path: attempt proactive warming at most once per `(weekend, key)` so
+        // transient failures don't spam retries every frame; the first pilot turn retries after
+        // `LEASE_RETRY`.
+        if self.proactive_lease.as_ref().is_some_and(|p| {
+            p.last_game
+                .as_ref()
+                .is_some_and(|(w, k)| *w == progress.weekend && k == &live.key)
+        }) {
+            return;
+        }
+
+        let Some(game) = progress.game_session(sim) else {
+            return;
+        };
+
+        let proactive = self
+            .proactive_lease
+            .get_or_insert_with(|| ProactiveLease {
+                db,
+                user,
+                held: HeldLease::new(lease, rt),
+                weekend: progress.weekend,
+                last_game: None,
+            });
+
+        proactive.weekend = progress.weekend;
+        proactive.last_game = Some((game.weekend, game.key.clone()));
+        proactive.held.warm(game);
     }
 
     /// Whether the signed-in account may use the race analyst, as last asked
@@ -2197,8 +2385,10 @@ impl Engineer {
             // does the commentary.
             self.analyst.stop();
             self.commentary.stop();
+            self.proactive_lease = None;
+            self.cloud_access = None;
             if let Some((_, lease)) = &self.cloud_lease {
-                lease.end();
+                lease.clear_game_on(rt);
             }
             // Registered with the tool that's gone, and per-recording clock/quiet state must not
             // carry across a weekend rotation.
@@ -2409,7 +2599,7 @@ impl Engineer {
             || self.session.as_ref().is_none_or(|s| s.db != db)
         {
             let tool = self.tool_for(rt, sim, &pool, pit.clone());
-            let session = self.start(config, sim, pool, tool, pit)?;
+            let session = self.start(rt, config, sim, pool, tool, pit)?;
             self.drop_session(rt);
             self.session = Some(session);
             self.new_session = false;
@@ -2843,6 +3033,9 @@ impl Engineer {
     ) {
         self.languages.update(rt, config.get().voices());
         // The game stopped: the conversation lets go of the database, so the plugin can delete it
+        if sim.is_none() {
+            self.proactive_lease = None;
+        }
         if sim.is_none() && self.session.is_some() {
             let tone = self.interruption_owes_tone();
             let turn = self.turn.take();
@@ -2862,13 +3055,14 @@ impl Engineer {
                 }
             }
         }
-        // Bono Cloud's no longer picked, and the race analyst doesn't draw on the lease (it isn't
-        // running, or Bono Cloud halted it): the lease isn't needed until one of them asks again
-        if !matches!(config.get().model.provider(), ModelProvider::BonoCloud)
+        // Bono Cloud's no longer picked (or the game stopped), and the race analyst doesn't draw
+        // on the lease (it isn't running, or Bono Cloud halted it): the lease isn't needed until
+        // one of them asks again
+        if (sim.is_none() || !matches!(config.get().model.provider(), ModelProvider::BonoCloud))
             && !self.analyst.draws_on_lease()
             && let Some((_, lease)) = &self.cloud_lease
         {
-            lease.end();
+            lease.end_on(rt);
         }
 
         // The game stopped: its race's proactive call isn't said
@@ -2885,6 +3079,8 @@ impl Engineer {
         for event in self.follow_race(rt, sim.as_deref(), config) {
             self.analyst_event(rt, config, synth, event);
         }
+        // Run after `follow_race` so `analyst.draws_on_lease()` reflects this frame's state.
+        self.follow_cloud_lease(rt, sim.is_some(), config);
         // The race analyst was turned off, the account signed out, or its worker stopped: any
         // proactive call still waiting doesn't play later
         let signed_out = self
@@ -3418,6 +3614,7 @@ impl Engineer {
 
     fn start(
         &mut self,
+        rt: &Handle,
         config: &Config,
         sim: &'static str,
         pool: Pool,
@@ -3431,12 +3628,13 @@ impl Engineer {
         let model = config.get().model.clone();
         let corner_names = *config.get().corner_names();
         let style = *config.get().engineer_style();
+        let db = pool.database().path().to_owned();
         // Taken before the conversation: if the account signs out meanwhile, it ends next frame
         let (user, answers, tools, lease): (
             Option<String>,
             Box<dyn Answers>,
             Tools,
-            Option<HeldLease>,
+            Option<Lease>,
         ) = match model.provider() {
             ModelProvider::BonoCloud => {
                 let user = match self.account.as_ref().map(Account::status) {
@@ -3445,10 +3643,28 @@ impl Engineer {
                         anyhow::bail!(t!("provider.bono_cloud_sign_in"))
                     }
                 };
-                let Some(lease) = self.cloud_lease() else {
+                let Some(lease) = self.cloud_lease(rt) else {
                     anyhow::bail!(t!("provider.bono_cloud_sign_in"));
                 };
-                let lease = HeldLease::new(lease);
+                // Ensure `keep_warm` is active even if the first question arrives before the
+                // first progress snapshot creates `proactive_lease`.
+                let reuse = self
+                    .proactive_lease
+                    .as_ref()
+                    .is_some_and(|p| p.db == db && p.user == user);
+                if !reuse {
+                    self.proactive_lease = Some(ProactiveLease {
+                        db: db.clone(),
+                        user: user.clone(),
+                        held: HeldLease::new(lease.clone(), rt),
+                        weekend: self.progress.as_ref().and_then(|p| p.weekend),
+                        // Seed from the current progress snapshot so a stale snapshot doesn't
+                        // overwrite the turn's newer live-DB session on the next UI frame.
+                        last_game: self.progress.as_ref().and_then(|p| {
+                            p.session.as_ref().map(|s| (p.weekend, s.key.clone()))
+                        }),
+                    });
+                }
                 let mut tools = session_tools(&tool, &schedule_tool, pit_tool.as_ref());
                 let tool_defs = answer_tools(&tool, has_pit, &mut tools);
                 let prompts = build_prompts(Some(sim), has_pit, corner_names, style);
@@ -3457,10 +3673,10 @@ impl Engineer {
                     if let Some(make) = &self.answers_factory {
                         make()
                     } else {
-                        Box::new(AnswerClient::new(lease.lease().clone(), prompts, tool_defs))
+                        Box::new(AnswerClient::new(lease.clone(), prompts, tool_defs))
                     }
                     #[cfg(not(test))]
-                    Box::new(AnswerClient::new(lease.lease().clone(), prompts, tool_defs))
+                    Box::new(AnswerClient::new(lease.clone(), prompts, tool_defs))
                 };
                 (Some(user), answers, tools, Some(lease))
             }
@@ -3490,7 +3706,6 @@ impl Engineer {
             user.as_deref(),
             auto_session,
         )));
-        let db = pool.database().path().to_owned();
         log::info!("Engineer session started on {}", db.display());
         let starts = Arc::<AtomicU32>::default();
         Ok(Session {
@@ -3531,6 +3746,8 @@ impl Engineer {
             ("race analyst", self.analyst.quit()),
             ("commentary", self.commentary.quit()),
         ];
+        self.proactive_lease = None;
+        self.cloud_access = None;
         let lease = self.cloud_lease.take().map(|(_, lease)| lease);
         let session = self.session.take();
         let tool = self.tool.take();
@@ -3839,12 +4056,17 @@ impl SessionState {
                 self.starts.fetch_add(1, atomic::Ordering::Relaxed);
                 started_over = true;
             }
+            if current.is_none()
+                && let Some(lease) = &self.lease
+            {
+                lease.clear_if_different_weekend(weekend);
+            }
             self.weekend = Some(weekend);
         }
         if let Some(current) = current
-            && let Some(lease) = &mut self.lease
+            && let Some(lease) = &self.lease
         {
-            lease.set_game(&current);
+            lease.set_game(current);
         }
         started_over
     }
@@ -3917,17 +4139,17 @@ async fn game_session(
             let session = row(
                 conn,
                 "SELECT track, session_type, session_number, phase, session_time, time_remaining, \
-                 session_end_time FROM session WHERE id >= ?1 ORDER BY id DESC LIMIT 1",
+                 session_end_time FROM session WHERE id >= ?1 AND session_type IS NOT NULL \
+                 ORDER BY id DESC LIMIT 1",
                 [epoch.session_from],
             )?
-            .map(|s| {
-                let session_type = s.text("session_type").unwrap_or_default();
-                let key = format!(
-                    "{}|{session_type}|{}",
-                    s.text("track").unwrap_or_default(),
-                    s.i("session_number").unwrap_or_default()
-                );
-                GameSession::new(key, sim, session_type, session_end(&s))
+            .and_then(|s| live_session(&s))
+            .map(|s| GameSession {
+                key: s.key,
+                sim,
+                session_type: s.session_type,
+                expected_minutes: s.expected_minutes,
+                weekend,
             });
             Ok::<_, rusqlite::Error>((weekend, session))
         })
@@ -10473,5 +10695,672 @@ mod tests {
             );
         }
         cloud_engineer.quit(&rt).await.unwrap();
+    }
+
+    #[test]
+    fn proactively_leases_and_cleans_up_across_session_provider_signout_and_quit() {
+        use reqwest::Url;
+        use serde_json::{Value, json};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let rt = runtime.handle().clone();
+        let (url, requests) = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+            let recorded = requests.clone();
+            let next_lease = Arc::new(AtomicU32::new(0));
+            let next_lease_in = next_lease.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let recorded = recorded.clone();
+                    let next_lease = next_lease_in.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0; 4096];
+                        let body_start = loop {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break end + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                        while buf.len() < body_start + length {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let req_line = head.lines().next().unwrap_or_default().to_owned();
+                        let body: Value =
+                            serde_json::from_slice(&buf[body_start..]).unwrap_or(Value::Null);
+                        recorded.lock().unwrap().push((req_line.clone(), body));
+
+                        let (content_type, resp_body) =
+                            if req_line.starts_with("post /api/cloud/v1/sessions ") {
+                                let n = next_lease.fetch_add(1, atomic::Ordering::SeqCst) + 1;
+                                (
+                                    "application/json",
+                                    json!({
+                                        "id": format!("lease-{n}"),
+                                        "status": "active",
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    })
+                                    .to_string(),
+                                )
+                            } else if req_line.starts_with("post /api/cloud/v1/answer ") {
+                                (
+                                    "text/event-stream",
+                                    concat!(
+                                        "event: meta\n",
+                                        "data: {\"route\":\"easy\",\"escalated\":false,\"wake_analyst\":null}\n\n",
+                                        "event: text_delta\n",
+                                        "data: {\"text\":\"Box this lap.\"}\n\n",
+                                        "event: done\n",
+                                        "data: {\"stop_reason\":\"end_turn\",\"usage\":{}}\n\n"
+                                    )
+                                    .to_owned(),
+                                )
+                            } else if req_line.starts_with("get /api/cloud/v1/entitlement") {
+                                (
+                                    "application/json",
+                                    json!({"status": "active", "analyst": {"enabled": false}})
+                                        .to_string(),
+                                )
+                            } else if req_line.starts_with("get /api/cloud/v1/models") {
+                                (
+                                    "application/json",
+                                    json!({"data": [{"id": "claude-sonnet-5-5"}], "has_more": false})
+                                        .to_string(),
+                                )
+                            } else {
+                                ("application/json", json!({"ok": true}).to_string())
+                            };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            (url, requests)
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
+        // Empty/lobby scoring row (no track) produces no proactive lease even on Bono Cloud
+        let mut lobby = bono_session_info::default();
+        lobby.session_type = Some("practice".to_owned()).into();
+        recorder.push_scoring(lobby, Vec::new());
+        recorder.flush();
+        let path = recorder.active_path().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(Database::read_only(Arc::new(path)), one, one);
+        let mut sim = crate::sim::recording(pool);
+
+        let account = crate::account::tests::signed_in(url, "access-1");
+        let config = Config::from_raw(
+            serde_json::from_value(json!({
+                "model": {"provider": "ollama"},
+                "race_analyst": false,
+                "proactive_commentary": false
+            }))
+            .unwrap(),
+        );
+        let mut synth = Synthesizer::new(&rt, &crate::config::RawConfig::default());
+        let mut engineer = Engineer::new(reqwest::Client::new(), Some(account.clone()));
+        engineer.acknowledge_after = None;
+
+        let wait_requests = |pred: &dyn Fn(&[(String, Value)]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pred(&requests.lock().unwrap()) {
+                assert!(Instant::now() < deadline, "timed out waiting for requests");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        engineer.follow_recording(&rt, Some(&mut *sim), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .progress
+            .as_ref()
+            .and_then(|p| p.session_type.as_deref())
+            != Some("practice")
+        {
+            assert!(Instant::now() < deadline, "lobby progress not published");
+            let _ = runtime.block_on(engineer.tool.as_ref().unwrap().publish_progress());
+            engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        config.update(|raw| raw.model.set_provider(ModelProvider::BonoCloud));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer.cloud_access.as_ref().and_then(|a| a.access)
+            != Some(CommentaryAccess::Subscriber)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "entitlement check did not settle during lobby"
+            );
+            engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..5 {
+            engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engineer.proactive_lease.is_none());
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions "))
+        );
+
+        // Non-BonoCloud provider does not proactively lease even with a real live session
+        config.update(|raw| raw.model.set_provider(ModelProvider::Ollama));
+        recorder.push_scoring(session("practice", 1), Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .progress
+            .as_ref()
+            .and_then(|p| p.session.as_ref())
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "practice session not published");
+            runtime
+                .block_on(engineer.tool.as_ref().unwrap().publish_progress())
+                .unwrap();
+            engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(engineer.proactive_lease.is_none());
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions "))
+        );
+
+        // Switching to Bono Cloud proactively creates lease-1 before any question is asked
+        config.update(|raw| raw.model.set_provider(ModelProvider::BonoCloud));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .cloud_lease
+            .as_ref()
+            .and_then(|(_, l)| l.current_id())
+            .as_deref()
+            != Some("lease-1")
+        {
+            assert!(Instant::now() < deadline, "lease-1 not installed");
+            engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engineer.session.is_none());
+        assert!(engineer.proactive_lease.is_some());
+
+        // Transitioning to Race ends lease-1 and proactively starts lease-2
+        recorder.push_scoring(session("race", 1), Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .cloud_lease
+            .as_ref()
+            .and_then(|(_, l)| l.current_id())
+            .as_deref()
+            != Some("lease-2")
+        {
+            assert!(Instant::now() < deadline, "lease-2 not installed");
+            let _ = runtime.block_on(engineer.tool.as_ref().unwrap().publish_progress());
+            engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/lease-1/end "))
+        );
+
+        // First pilot question uses lease-2 with NO additional /v1/sessions call
+        engineer.ask_text(&rt, Some(&mut *sim), &config, &mut synth, "Pit?".into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer.is_thinking() {
+            assert!(Instant::now() < deadline, "first turn did not finish");
+            engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let reqs = requests.lock().unwrap();
+            let starts = reqs
+                .iter()
+                .filter(|(r, _)| r.starts_with("post /api/cloud/v1/sessions "))
+                .count();
+            assert_eq!(starts, 2);
+            let msg = reqs
+                .iter()
+                .find(|(r, _)| r.starts_with("post /api/cloud/v1/answer "))
+                .unwrap();
+            assert_eq!(msg.1["session_id"], "lease-2");
+        }
+
+        // New weekend rotation with the same track & session ends lease-2, starts lease-3
+        // proactively, and the next question uses lease-3 with NO additional /v1/sessions call
+        recorder.clear();
+        recorder.push_scoring(session("race", 1), Vec::new());
+        recorder.flush();
+        let rotated_path = recorder.active_path().unwrap();
+        let rotated_pool = Pool::new(Database::read_only(Arc::new(rotated_path)), one, one);
+        let mut rotated_sim = crate::sim::recording(rotated_pool);
+        engineer.follow_recording(&rt, Some(&mut *rotated_sim), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .cloud_lease
+            .as_ref()
+            .and_then(|(_, l)| l.current_id())
+            .as_deref()
+            != Some("lease-3")
+        {
+            assert!(Instant::now() < deadline, "lease-3 not installed");
+            let _ = runtime.block_on(engineer.tool.as_ref().unwrap().publish_progress());
+            engineer.update(&rt, Some(&mut *rotated_sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_requests(&|reqs| {
+            reqs.iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/lease-2/end "))
+        });
+
+        engineer.ask_text(
+            &rt,
+            Some(&mut *rotated_sim),
+            &config,
+            &mut synth,
+            "Fuel?".into(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer.is_thinking() {
+            assert!(Instant::now() < deadline, "second turn did not finish");
+            engineer.update(&rt, Some(&mut *rotated_sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let reqs = requests.lock().unwrap();
+            let starts = reqs
+                .iter()
+                .filter(|(r, _)| r.starts_with("post /api/cloud/v1/sessions "))
+                .count();
+            assert_eq!(starts, 3);
+            let msg = reqs
+                .iter()
+                .rev()
+                .find(|(r, _)| r.starts_with("post /api/cloud/v1/answer "))
+                .unwrap();
+            assert_eq!(msg.1["session_id"], "lease-3");
+        }
+
+        // In-place weekend clear with no session yet ends lease-3; next session starts lease-4
+        let next_weekend = engineer.progress.as_ref().and_then(|p| p.weekend).unwrap_or(0) + 10;
+        let prev_session = engineer.progress.as_ref().and_then(|p| p.session.clone());
+        if let Some(p) = engineer.progress.as_mut() {
+            p.weekend = Some(next_weekend);
+            p.session = None;
+        }
+        engineer.follow_cloud_lease(&rt, true, &config);
+        wait_requests(&|reqs| {
+            reqs.iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/lease-3/end "))
+        });
+        if let Some(p) = engineer.progress.as_mut() {
+            p.session = prev_session;
+        }
+        engineer.follow_cloud_lease(&rt, true, &config);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .cloud_lease
+            .as_ref()
+            .and_then(|(_, l)| l.current_id())
+            .as_deref()
+            != Some("lease-4")
+        {
+            assert!(Instant::now() < deadline, "lease-4 not installed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Switching provider away from Bono Cloud drops proactive_lease and ends lease-4
+        config.update(|raw| raw.model.set_provider(ModelProvider::Ollama));
+        engineer.update(&rt, Some(&mut *rotated_sim), &config, &mut synth, None, false);
+        assert!(engineer.proactive_lease.is_none());
+        wait_requests(&|reqs| {
+            reqs.iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/lease-4/end "))
+        });
+
+        // Switching back to Bono Cloud re-acquires lease-5; calling update with sim=None while
+        // tool is still Some ends lease-5 without churning a new lease
+        config.update(|raw| raw.model.set_provider(ModelProvider::BonoCloud));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .cloud_lease
+            .as_ref()
+            .and_then(|(_, l)| l.current_id())
+            .as_deref()
+            != Some("lease-5")
+        {
+            assert!(Instant::now() < deadline, "lease-5 not installed");
+            engineer.update(&rt, Some(&mut *rotated_sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engineer.update(&rt, None, &config, &mut synth, None, false);
+        assert!(engineer.proactive_lease.is_none());
+        wait_requests(&|reqs| {
+            reqs.iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/lease-5/end "))
+        });
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(r, _)| r.starts_with("post /api/cloud/v1/sessions "))
+                .count(),
+            5
+        );
+        engineer.follow_recording(&rt, None, true);
+
+        // Reconnecting acquires lease-6; quit() awaits ending lease-6
+        engineer.follow_recording(&rt, Some(&mut *rotated_sim), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer
+            .cloud_lease
+            .as_ref()
+            .and_then(|(_, l)| l.current_id())
+            .as_deref()
+            != Some("lease-6")
+        {
+            assert!(Instant::now() < deadline, "lease-6 not installed");
+            let _ = runtime.block_on(engineer.tool.as_ref().unwrap().publish_progress());
+            engineer.update(&rt, Some(&mut *rotated_sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        runtime.block_on(engineer.quit(&rt)).unwrap();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/lease-6/end "))
+        );
+
+        // Sign-out cleanup with a fresh engineer that never asked a question
+        let mut engineer2 = Engineer::new(reqwest::Client::new(), Some(account.clone()));
+        engineer2.follow_recording(&rt, Some(&mut *rotated_sim), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer2
+            .cloud_lease
+            .as_ref()
+            .and_then(|(_, l)| l.current_id())
+            .as_deref()
+            != Some("lease-7")
+        {
+            assert!(Instant::now() < deadline, "lease-7 not installed");
+            let _ = runtime.block_on(engineer2.tool.as_ref().unwrap().publish_progress());
+            engineer2.update(&rt, Some(&mut *rotated_sim), &config, &mut synth, None, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        runtime.block_on(account.logout()).unwrap();
+        engineer2.update(&rt, Some(&mut *rotated_sim), &config, &mut synth, None, false);
+        assert!(engineer2.proactive_lease.is_none());
+        wait_requests(&|reqs| {
+            reqs.iter()
+                .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/lease-7/end "))
+        });
+        runtime.block_on(engineer2.quit(&rt)).unwrap();
+        drop(recorder);
+    }
+
+    #[test]
+    fn proactive_lease_respects_trial_and_non_entitled_accounts() {
+        use reqwest::Url;
+        use serde_json::{Value, json};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        for entitlement_status in ["none", "trial"] {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let rt = runtime.handle().clone();
+            let (url, requests) = runtime.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url =
+                    Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+                let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+                let recorded = requests.clone();
+                let status = entitlement_status.to_owned();
+                let next_lease = Arc::new(AtomicU32::new(0));
+                let next_lease_in = next_lease.clone();
+
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let recorded = recorded.clone();
+                        let status = status.clone();
+                        let next_lease = next_lease_in.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut chunk = [0; 4096];
+                            let body_start = loop {
+                                let Ok(n) = stream.read(&mut chunk).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break end + 4;
+                                }
+                            };
+                            let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                            while buf.len() < body_start + length {
+                                let Ok(n) = stream.read(&mut chunk).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            let req_line = head.lines().next().unwrap_or_default().to_owned();
+                            let body: Value =
+                                serde_json::from_slice(&buf[body_start..]).unwrap_or(Value::Null);
+                            recorded.lock().unwrap().push((req_line.clone(), body));
+
+                            let (content_type, resp_body) =
+                                if req_line.starts_with("get /api/cloud/v1/entitlement") {
+                                    (
+                                        "application/json",
+                                        json!({"status": status, "analyst": {"enabled": false}})
+                                            .to_string(),
+                                    )
+                                } else if req_line.starts_with("post /api/cloud/v1/sessions ") {
+                                    let n = next_lease.fetch_add(1, atomic::Ordering::SeqCst) + 1;
+                                    (
+                                        "application/json",
+                                        json!({
+                                            "id": format!("trial-lease-{n}"),
+                                            "status": "active",
+                                            "expires_at": "2099-01-01T00:00:00Z"
+                                        })
+                                        .to_string(),
+                                    )
+                                } else if req_line.starts_with("post /api/cloud/v1/answer ") {
+                                    (
+                                        "text/event-stream",
+                                        concat!(
+                                            "event: meta\n",
+                                            "data: {\"route\":\"easy\",\"escalated\":false,\"wake_analyst\":null}\n\n",
+                                            "event: text_delta\n",
+                                            "data: {\"text\":\"Copy.\"}\n\n",
+                                            "event: done\n",
+                                            "data: {\"stop_reason\":\"end_turn\",\"usage\":{}}\n\n"
+                                        )
+                                        .to_owned(),
+                                    )
+                                } else {
+                                    ("application/json", json!({"ok": true}).to_string())
+                                };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        });
+                    }
+                });
+                (url, requests)
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let recorder = Recorder::new(dir.path()).unwrap();
+            recorder.push_scoring(session("practice", 1), Vec::new());
+            recorder.flush();
+            let path = recorder.active_path().unwrap();
+            let one = NonZeroUsize::new(1).unwrap();
+            let pool = Pool::new(Database::read_only(Arc::new(path)), one, one);
+            let mut sim = crate::sim::recording(pool);
+
+            let account = crate::account::tests::signed_in(url, "access-1");
+            let config = Config::from_raw(
+                serde_json::from_value(json!({
+                    "model": {"provider": "bono_cloud"},
+                    "race_analyst": false,
+                    "proactive_commentary": false
+                }))
+                .unwrap(),
+            );
+            let mut synth = Synthesizer::new(&rt, &crate::config::RawConfig::default());
+            let mut engineer = Engineer::new(reqwest::Client::new(), Some(account));
+            engineer.acknowledge_after = None;
+            engineer.follow_recording(&rt, Some(&mut *sim), true);
+
+            // Wait for both live session progress and entitlement check to settle
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engineer.progress.as_ref().and_then(|p| p.session.as_ref()).is_none()
+                || engineer.cloud_access.as_ref().and_then(|a| a.access).is_none()
+            {
+                assert!(Instant::now() < deadline, "{entitlement_status} did not settle");
+                let _ = runtime.block_on(engineer.tool.as_ref().unwrap().publish_progress());
+                engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Extra frames after entitlement settled: neither `none` nor `trial` may proactively
+            // open a lease before the pilot asks
+            for _ in 0..5 {
+                engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(engineer.proactive_lease.is_none(), "{entitlement_status}");
+            assert!(
+                !requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions ")),
+                "{entitlement_status} must not open a lease before pilot speaks"
+            );
+
+            // Once a Trial pilot asks Call #1 themselves, their active session opens its lease
+            // and holds `keep_warm`; when the next session starts (`pilot_asked` resets to false),
+            // the prior session's lease ends without proactively opening a new lease.
+            if entitlement_status == "trial" {
+                engineer.ask_text(&rt, Some(&mut *sim), &config, &mut synth, "Pit?".into());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while engineer.is_thinking() {
+                    assert!(Instant::now() < deadline, "trial turn did not finish");
+                    engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(engineer.pilot_asked);
+                assert!(engineer.proactive_lease.is_some());
+                assert_eq!(
+                    engineer
+                        .cloud_lease
+                        .as_ref()
+                        .and_then(|(_, l)| l.current_id())
+                        .as_deref(),
+                    Some("trial-lease-1")
+                );
+
+                recorder.push_scoring(session("race", 1), Vec::new());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(r, _)| r.starts_with("post /api/cloud/v1/sessions/trial-lease-1/end "))
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "trial previous session lease did not end on transition"
+                    );
+                    let _ = runtime.block_on(engineer.tool.as_ref().unwrap().publish_progress());
+                    engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                for _ in 0..5 {
+                    engineer.update(&rt, Some(&mut *sim), &config, &mut synth, None, false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!engineer.pilot_asked);
+                assert!(engineer.proactive_lease.is_none());
+                assert_eq!(
+                    requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(r, _)| r.starts_with("post /api/cloud/v1/sessions "))
+                        .count(),
+                    1,
+                    "trial must not proactively open a lease for the next session before pilot asks"
+                );
+            }
+
+            runtime.block_on(engineer.quit(&rt)).unwrap();
+            drop(recorder);
+        }
     }
 }
