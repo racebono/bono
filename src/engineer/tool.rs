@@ -5315,7 +5315,8 @@ SETUP "), "{out}");
     pub(super) type SetupRow<'a> = (&'a str, Option<&'a str>);
 
     /// Writes a setup set into the recording in `dir` for `vehicle`, at the player's first
-    /// telemetry row on `lap`, as the recorder does: only the rows given.
+    /// telemetry row on `lap`, as the recorder does: only the rows given, in one transaction (the
+    /// data thread reads a set only once, and may do so between two commits).
     pub(super) fn write_setup_set(
         dir: &tempfile::TempDir,
         vehicle: Option<i64>,
@@ -5324,7 +5325,8 @@ SETUP "), "{out}");
         rows: &[SetupRow<'_>],
     ) {
         let conn = open_recording(dir.path());
-        let inserted = conn.execute(
+        let tx = conn.unchecked_transaction().unwrap();
+        let inserted = tx.execute(
             "INSERT INTO setup_set (telemetry_id, player_telemetry_id, vehicle_id, session_time, \
              file_name, modified, source, session_type, session_number) \
              SELECT id, id, ?1, session_time, ?3, ?4, ?5, \
@@ -5335,14 +5337,15 @@ SETUP "), "{out}");
         )
         .unwrap();
         assert_eq!(inserted, 1, "no player row on lap {lap}");
-        let set = conn.last_insert_rowid();
+        let set = tx.last_insert_rowid();
         for (name, value) in rows {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO setup (setup_set_id, name, value) VALUES (?, ?, ?)",
                 params![set, name, value],
             )
             .unwrap();
         }
+        tx.commit().unwrap();
     }
 
     /// A lap of a 2000 m track with five corners (braking hard into each, slowest at the apex),

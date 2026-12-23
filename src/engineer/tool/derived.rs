@@ -16550,20 +16550,23 @@ mod tests {
         write_setup_set(&dir, Some(1), 2, set, &[("A", Some("1"))]);
         write_setup_set(&dir, Some(1), 3, set, &[("A", Some("2"))]);
         let conn = super::super::tests::open_recording(dir.path());
-        conn.execute("UPDATE setup_set SET session_type = 'practice'", [])
+        // At once: the data thread reads a set only once, and may do so between two commits
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute("UPDATE setup_set SET session_type = 'practice'", [])
             .unwrap();
         // Qualifying, as scoring names it, its clock a few seconds in
-        conn.execute(
+        tx.execute(
             "INSERT INTO session (session_type, session_time) VALUES ('qualifying', 5)",
             [],
         )
         .unwrap();
-        conn.execute(
+        tx.execute(
             "UPDATE setup_set SET session_type = 'qualifying', session_time = 5 \
              WHERE id = (SELECT max(id) FROM setup_set)",
             [],
         )
         .unwrap();
+        tx.commit().unwrap();
         drop(conn);
 
         let changes = query(
