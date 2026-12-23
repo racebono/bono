@@ -1,0 +1,3 @@
+# Embedded in the engineer's prompts: the same text whatever the checkout's line endings
+skill/*.md text eol=lf
+src/engineer/answer/*.md text eol=lf
