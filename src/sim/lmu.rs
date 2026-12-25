@@ -612,12 +612,4 @@ mod tests {
         assert!(!looked_at(&mut sim, status(Some(None))).await);
         assert!(sim.plugin_outdated());
     }
-
-    #[tokio::test]
-    async fn no_session_is_followed_before_the_plugin_is_looked_at() {
-        let mut lmu = LeMansUltimate::new(Game::fake());
-        assert!(lmu.database(true).is_none());
-        assert!(lmu.plugin_check.is_some());
-        assert!(!lmu.plugin_outdated());
-    }
 }

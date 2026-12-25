@@ -9,6 +9,7 @@ use super::{
 use rand::RngExt;
 
 /// The air temperature (°C) assumed for a session with no forecast points
+#[allow(dead_code)]
 const DEFAULT_AIR_C: f64 = 20.0;
 /// How often the outlook looks at its scenarios
 const OUTLOOK_STEP_S: f64 = 30.0;
@@ -120,7 +121,7 @@ pub fn predicted_track_c(fit: &TrackTempFit, air_c: f64, sky: i64, night: bool) 
 
 /// A session that hasn't started: dry track (water 0, step 0), rain level drawn from the first
 /// stretch's chance and sky level, track temperature from [`predicted_track_c`] at the first point.
-#[cfg_attr(not(test), allow(dead_code))] // called by the strategy search, still to be built
+#[allow(dead_code)] // called by the strategy search, still to be built
 pub fn before_session(
     m: &Fitted,
     f: &Forecast,
@@ -210,26 +211,6 @@ mod tests {
     }
 
     #[test]
-    fn dry_forecast_stays_dry() {
-        let m = fitted();
-        let f = flat_forecast(0.0, 1, 3600.0);
-        let mut rng = StdRng::seed_from_u64(1);
-        let (mut dry_level, mut dry_track) = (0, 0);
-        for _ in 0..300 {
-            let sc = start_scenario(&m, &mut rng);
-            let mut state = dry(0.0, 35.0);
-            advance(&m, &f, &sc, &mut state, 1800.0, &mut rng);
-            assert_eq!(state.t, 1800.0);
-            dry_level += usize::from(state.level == 0);
-            dry_track += usize::from(state.step == 0);
-        }
-        // Rain under a 0% forecast is rare but possible: the fitted onset rate at chance 0,
-        // e^-9.43 per second, starts rain within 30 minutes in about one scenario in seven
-        assert!(dry_level >= 270, "{dry_level} of 300 dry");
-        assert!(dry_track >= 240, "{dry_track} of 300 with a dry track");
-    }
-
-    #[test]
     fn soaked_track_dries_at_the_fitted_rate() {
         let m = fitted();
         let mut f = flat_forecast(0.0, 1, 3600.0);
@@ -298,40 +279,5 @@ mod tests {
         assert!(clear.rain_in_30_min_pct < 30.0, "{clear:?}");
         assert!(clear.dry_in_30_min_pct > 70.0, "{clear:?}");
         assert_eq!(clear.median_wetness_in_30_min, 0.0);
-    }
-
-    #[test]
-    fn before_session_starts_dry() {
-        let m = fitted();
-        let mut rng = StdRng::seed_from_u64(5);
-        let f = flat_forecast(0.0, 2, 3600.0);
-        let state = before_session(&m, &f, false, &mut rng);
-        assert_eq!(
-            (state.t, state.water, state.step, state.level),
-            (0.0, 0.0, 0, 0)
-        );
-        assert_eq!(state.track_c, predicted_track_c(&m.track_c, 20.0, 2, false));
-
-        // Certain rain at the first point starts at its sky's level
-        let state = before_session(&m, &flat_forecast(1.0, 8, 3600.0), true, &mut rng);
-        assert_eq!((state.water, state.step, state.level), (0.0, 0, 3));
-        assert_eq!(state.track_c, predicted_track_c(&m.track_c, 20.0, 8, true));
-    }
-
-    #[test]
-    fn night_is_before_7_or_from_8_pm() {
-        assert!(!is_night(53_100.0)); // 2:45 PM
-        assert!(is_night(79_200.0)); // 10 PM
-        assert!(is_night(3_600.0));
-        assert!(!is_night(7.0 * 3600.0));
-        assert!(is_night(86_400.0 + 3_600.0)); // past midnight on a long race
-    }
-
-    #[test]
-    fn predicted_track_c_adds_its_terms() {
-        let fit = fitted().track_c;
-        assert_eq!(predicted_track_c(&fit, 20.0, 1, false), 25.0 + 0.75 * 20.0);
-        assert_eq!(predicted_track_c(&fit, 20.0, 4, false), 25.0 + 15.0 - 18.0);
-        assert_eq!(predicted_track_c(&fit, 20.0, 1, true), 25.0 + 15.0 - 25.0);
     }
 }

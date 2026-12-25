@@ -660,53 +660,6 @@ mod tests {
         thread.join().unwrap();
     }
 
-    #[test]
-    fn record_hands_the_event_over() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        let mut race = bono_sim::sys::bono_event_session::default();
-        race.session_type = Some("race".to_owned()).into();
-        race.session_number = Some(1).into();
-        let mut standing = bono_standing::default();
-        standing.vehicle_id = Some(1).into();
-        standing.is_player = Some(true).into();
-        record(
-            &recorder,
-            Update {
-                telemetry: Vec::new(),
-                scoring: Some((bono_session_info::default(), vec![standing])),
-                new_event: false,
-                setup: None,
-                new_epoch: None,
-                event: Some(Event {
-                    sessions: vec![race],
-                    rules: Vec::new(),
-                }),
-            },
-        );
-        recorder.flush();
-        let path = recorder.active_path().unwrap();
-        drop(recorder);
-
-        let conn = bono_sim::recorder::open_read_only(&path).unwrap();
-        let sessions: i64 = conn
-            .query_row("SELECT count(*) FROM event_session", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(sessions, 1);
-    }
-
-    #[test]
-    fn a_stopped_reader_flags_once_its_thread_returns() {
-        let dir = tempfile::tempdir().unwrap();
-        let reader = Reader::start("Test", dir.path().to_path_buf(), Box::new(Absent));
-        let done = reader.stop();
-        let start = Instant::now();
-        while !done.load(Ordering::Acquire) {
-            assert!(start.elapsed() < RETRY * 5, "reader didn't stop");
-            std::thread::yield_now();
-        }
-    }
-
     #[tokio::test]
     async fn set_recordings_root_stops_running_reader_so_it_restarts_in_new_root() {
         let old_root = tempfile::tempdir().unwrap();

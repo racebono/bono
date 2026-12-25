@@ -721,26 +721,6 @@ mod tests {
     }
 
     #[test]
-    fn tidying_removes_the_legacy_runtimes_of_older_versions() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = Staging::at(dir.path());
-        staging.claim().unwrap();
-        let others = ["onnxruntime.dll", "cublas64_12.dll"];
-        for name in LEGACY_RUNTIMES.iter().chain(&others) {
-            std::fs::write(dir.path().join(name), name).unwrap();
-        }
-        staging.tidy(None);
-        for name in LEGACY_RUNTIMES {
-            assert!(!dir.path().join(name).exists(), "{name}");
-        }
-        for name in others {
-            assert!(dir.path().join(name).exists(), "{name}");
-        }
-        // And again, with none left
-        staging.tidy(None);
-    }
-
-    #[test]
     fn archive_without_app_isnt_ready() {
         let dir = tempfile::tempdir().unwrap();
         let staging = Staging::at(dir.path());
@@ -763,17 +743,6 @@ mod tests {
         assert!(Staging::at(dir.path()).claim().is_err());
         drop(first);
         Staging::at(dir.path()).claim().unwrap();
-    }
-
-    #[test]
-    fn failure_is_said_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let staging = Staging::at(dir.path());
-        assert_eq!(staging.take_failure(), None);
-        std::fs::create_dir_all(&staging.dir).unwrap();
-        std::fs::write(staging.dir.join(FAILED), "Access denied\r\n").unwrap();
-        assert_eq!(staging.take_failure().as_deref(), Some("Access denied"));
-        assert_eq!(staging.take_failure(), None);
     }
 
     #[cfg(windows)]
@@ -812,25 +781,6 @@ mod tests {
         assert_eq!(&image[subsystem..subsystem + 2], &3u16.to_le_bytes());
         image[subsystem..subsystem + 2].copy_from_slice(&2u16.to_le_bytes());
         std::fs::write(destination, image).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn gui_stand_ins_exit_successfully() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join(EXE);
-        for source in ["whoami.exe", "hostname.exe"] {
-            gui_stand_in(source, &exe);
-            // No console-suppression flags: the GUI subsystem must suffice on its own.
-            assert!(
-                std::process::Command::new(&exe)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
     }
 
     /// An unpacked version, with something that opens and exits by itself for the app

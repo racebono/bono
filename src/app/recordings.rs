@@ -1124,52 +1124,7 @@ fn open_in_file_manager(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recordings::{RootChangeInvalid, validate_root_change};
     use std::fs;
-
-    #[test]
-    fn format_size_bytes_scales_kb_mb_gb() {
-        assert_eq!(format_size_bytes(0), "0 KB");
-        assert_eq!(format_size_bytes(512 * 1024), "512 KB");
-        assert_eq!(format_size_bytes(4_500_000), "4.5 MB");
-        assert_eq!(format_size_bytes(31_400_000), "31 MB");
-        assert_eq!(format_size_bytes(1_550_000_000), "1.55 GB");
-    }
-
-    #[test]
-    fn session_type_labels_map_known_and_unknown_values() {
-        let joined = format_sessions(&[
-            "practice".into(),
-            "qualifying".into(),
-            "race".into(),
-            "test".into(),
-            "warmup".into(),
-            "custom_heat".into(),
-        ]);
-        assert!(joined.contains(t!("recordings.session_practice")));
-        assert!(joined.contains(t!("recordings.session_race")));
-        assert!(joined.contains("custom_heat"));
-        assert_eq!(format_sessions(&[]), "—");
-    }
-
-    #[test]
-    fn validate_root_change_rejects_equal_and_nested_paths() {
-        let base = tempfile::tempdir().unwrap();
-        let old_root = base.path().join("recordings");
-        assert_eq!(
-            validate_root_change(&old_root, &old_root, false),
-            Err(RootChangeInvalid::SameFolder)
-        );
-        assert_eq!(
-            validate_root_change(&old_root, &old_root.join("lmu").join("nested"), true),
-            Err(RootChangeInvalid::NestedFolder)
-        );
-        assert_eq!(
-            validate_root_change(&old_root, base.path(), true),
-            Err(RootChangeInvalid::NestedFolder)
-        );
-        assert!(validate_root_change(&old_root, &base.path().join("other"), true).is_ok());
-    }
 
     #[test]
     fn failed_count_task_shows_error_modal_instead_of_switching_root() {

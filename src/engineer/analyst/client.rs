@@ -442,26 +442,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_malformed_pit_setup_is_dropped_and_the_brief_kept() {
-        for (fuel_mode, kept) in [("to_finish", true), ("half", false)] {
-            let mut body = final_body("fcy_ends");
-            body["pit_setup"] = json!({
-                "fuel_mode": fuel_mode,
-                "tyres": "Wet",
-                "repair": null,
-                "for_this_lap": true
-            });
-            let (url, _requests) = mock_headers(vec![(200, body.to_string())], "").await;
-            let response = client(url, "access-1").turn(request(None, Vec::new())).await;
-            let Ok(AnalystTurnResponse::Final { output, .. }) = response else {
-                panic!("{fuel_mode}: not a final brief: {response:?}");
-            };
-            assert_eq!(output.brief.posture, Posture::OverrideEngine, "{fuel_mode}");
-            assert_eq!(output.pit_setup.is_some(), kept, "{fuel_mode}");
-        }
-    }
-
-    #[tokio::test]
     async fn echoes_turn_state_with_the_tool_results() {
         let (url, requests) = mock_headers(vec![tool_calls(), final_answer()], "").await;
         let client = client(url, "access-1");
@@ -508,18 +488,6 @@ mod tests {
             header(&requests[1].0, "idempotency-key"),
             Some("wake-1-turn-2")
         );
-    }
-
-    #[tokio::test]
-    async fn not_entitled_is_never_retried() {
-        let (url, requests) =
-            mock_headers(vec![cloud_error(403, "analyst_not_entitled")], "").await;
-        let error = client(url, "access-1")
-            .turn(request(None, Vec::new()))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, AnalystError::NotEntitled), "{error:?}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

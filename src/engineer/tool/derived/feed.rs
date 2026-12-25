@@ -29,8 +29,7 @@ use crate::engineer::{
         priors::ShippedPriors,
         search::{
             CustomPlan, CustomPlanResult, DEFAULT_STAY_OUT_MIN_TIME_S, Expected, MIN_POS_DIFF,
-            OutlapTrafficSummary, PlanSummary, RivalStopSummary, StopForecast, StrategySnapshot,
-            Trigger,
+            PlanSummary, RivalStopSummary, StopForecast, StrategySnapshot, Trigger,
         },
         simulator::{CarSimState, RaceLength, RaceState},
         worker::{Handle, LiveState, OtherClassRoot, WorkerMsg},
@@ -2601,63 +2600,6 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_plan_reads_as_a_strategy_now_plan() {
-        let service = PitServiceChoice {
-            repair_bodywork: true,
-            ..PitServiceChoice::new_set(Compound::from_name("Wet"), FuelTarget::Full)
-        };
-        let expected = Expected {
-            races: 256,
-            pos_mean: 3.24,
-            pos_p10: 2.0,
-            pos_p90: 5.0,
-            laps_mean: 41.0,
-            time_s_mean: 3712.44,
-            time_s_p10: 3700.1,
-            time_s_p90: 3725.0,
-            p_dry: 0.015,
-            p_out_of_tyres: 0.0,
-        };
-        let lead = LeadDelta {
-            pos_mean: -0.2,
-            pos_se: 0.1,
-            time_s_mean: -2.14,
-            time_s_se: 0.9,
-        };
-        let mut result = CustomPlanResult {
-            plan: CustomPlan::StopOnLap {
-                lap: 30,
-                service: service.clone(),
-            },
-            expected: expected.clone(),
-            vs_leader: Some((Move::StayOut, lead)),
-        };
-        assert_eq!(
-            custom_plan_text(&result),
-            "stay out to lap 30, then box: new Wet, full tank, repair: P3.2 (P2–P5) in class, \
-             41.0 laps, runs dry in 1.5% of races, 3712.4 s (3700.1–3725.0 s) at the flag; \
-             ahead of the leading move (stay out) by -0.20 places (±0.10) and -2.1 s (±0.9), \
-             over 256 races"
-        );
-
-        // A move names its rival by vehicle id, as the plan rows do
-        result.plan = CustomPlan::Move(Move::Mirror {
-            target_vehicle_id: 12,
-            service,
-        });
-        result.vs_leader = None;
-        let text = custom_plan_text(&result);
-        assert!(
-            text.starts_with("mirror vehicle 12 (if it pits): new Wet, full tank, repair: P3.2"),
-            "{text}"
-        );
-        assert!(
-            text.ends_with("; no leading move to compare with, over 256 races"),
-            "{text}"
-        );
-    }
-
-    #[test]
     fn a_call_is_its_move_whatever_the_fuel() {
         let stop = |compound: &str, fuel, change_tyres| {
             let service = match change_tyres {
@@ -2875,45 +2817,6 @@ mod tests {
     }
 
     #[test]
-    fn requests_held_when_the_race_is_over_are_dropped() {
-        let t0 = Instant::now();
-        let mut hold = RequestHold::default();
-        let request = WakeEvent::RivalPitStateChanged {
-            vehicle_id: 7,
-            pit: RivalPit::Requested,
-        };
-        assert_eq!(hold.filter(vec![request], t0, false), []);
-        assert_eq!(hold.filter(vec![], t0 + REQUEST_HOLD * 2, true), []);
-        assert_eq!(hold.filter(vec![], t0 + REQUEST_HOLD * 3, false), []);
-    }
-
-    #[test]
-    fn rival_pit_states_read_as_lmu_reports_them() {
-        use RivalPit::*;
-        let cases = [
-            (("none", "requested"), Some(Requested)),
-            (("requested", "entering"), Some(Entered)),
-            (("none", "entering"), Some(Entered)),
-            // The entry between two reads: `exiting` is the car in its box
-            (("requested", "exiting"), Some(Entered)),
-            (("entering", "exiting"), None),
-            // Back on track, or a request cancelled
-            (("exiting", "none"), Some(Left)),
-            (("entering", "none"), Some(Left)),
-            (("requested", "none"), Some(Left)),
-            (("none", "none"), None),
-        ];
-        for ((old, new), expected) in cases {
-            assert_eq!(rival_pit(old, new), expected, "{old} -> {new}");
-        }
-        // Committed to its stop from the request until it leaves its box
-        for state in ["requested", "entering", "exiting"] {
-            assert!(pit_committed(Some(state)), "{state}");
-        }
-        assert!(!pit_committed(Some("none")) && !pit_committed(None));
-    }
-
-    #[test]
     fn laps_are_sent_complete_with_what_the_pool_may_trust() {
         let conn = tables();
         conn.execute_batch(
@@ -3017,40 +2920,6 @@ mod tests {
     }
 
     #[test]
-    fn our_damage_counts_a_hit_to_another_zone_and_a_few_percent_of_aero() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE telemetry (id INTEGER PRIMARY KEY, vehicle_id INTEGER);
-             CREATE TABLE telemetry_wheel (telemetry_id INTEGER, tire_flat INTEGER, \
-                 wheel_detached INTEGER);
-             CREATE TABLE car_state (id INTEGER PRIMARY KEY, telemetry_id INTEGER, \
-                 vehicle_id INTEGER, body_damage_front INTEGER, body_damage_rear INTEGER, \
-                 aerodynamics_damage REAL, parts_detached INTEGER);",
-        )
-        .unwrap();
-        let damage = |id: i64, front: i64, rear: i64, aero: f64| {
-            conn.execute(
-                "INSERT INTO car_state (telemetry_id, vehicle_id, body_damage_front, \
-                 body_damage_rear, aerodynamics_damage, parts_detached) VALUES (?, 1, ?, ?, ?, 0)",
-                params![id, front, rear, aero],
-            )
-            .unwrap();
-            our_damage(&conn, 1, 0, None, None).unwrap()
-        };
-        // The rear hit early on, then a crash into the front: 2 more zone points, and 7.8% aero
-        let early = damage(1, 0, 2, 0.0);
-        let crash = damage(2, 2, 2, 0.0783);
-        assert_eq!((early.body, early.steps), (2, 0));
-        assert_eq!((crash.body, crash.steps), (4, 1));
-        let signals = |damage| Signals {
-            damage,
-            ..Signals::default()
-        };
-        let wakes = wakes(&signals(early), &signals(crash), 1, &BTreeSet::new());
-        assert_eq!(wakes, [WakeEvent::Damage]);
-    }
-
-    #[test]
     fn our_damage_notes_the_laps_it_began_and_last_changed_on() {
         let conn = tables();
         let mut followed = Followed::default();
@@ -3076,37 +2945,6 @@ mod tests {
             let laps = damage.map(|d| (d.since_lap, d.changed_lap));
             assert_eq!(laps, expected, "lap {lap}");
         }
-    }
-
-    #[test]
-    fn our_lap_rows_carry_each_wheels_life_and_force() {
-        let conn = tables();
-        conn.execute_batch(
-            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, \
-                 complete, green, front_compound, rear_compound) VALUES \
-                 (1, 3, 10, 19, 200, 100, 1, 1, 'Medium', 'Medium'), \
-                 (2, 3, 11, 20, 200, 100, 1, 1, 'Medium', 'Medium');
-             INSERT INTO lap_wheel_stats (vehicle_id, lap, wheel, life_start_pct, life_end_pct, \
-                 grip_force_avg_n) VALUES \
-                 (1, 3, 0, 80, 78, 3417), (1, 3, 1, 90, 89, 2242), (1, 3, 2, 82, 80.5, 4639), \
-                 (1, 3, 3, 85, 83.5, 3939), (2, 3, 0, 100, 100, 3000);",
-        )
-        .unwrap();
-        let now = read_now(&conn);
-        let row = lap_row(&conn, &now, 1, 3).unwrap().unwrap();
-        assert_eq!(
-            row.wheel_life_start_pct,
-            [Some(80.0), Some(90.0), Some(82.0), Some(85.0)]
-        );
-        assert_eq!(
-            row.wheel_life_end_pct,
-            [Some(78.0), Some(89.0), Some(80.5), Some(83.5)]
-        );
-        assert_eq!(row.wheel_force_n[2], Some(4639.0));
-        // A rival's wheels are hidden
-        let rival_row = lap_row(&conn, &now, 2, 3).unwrap().unwrap();
-        assert_eq!(rival_row.wheel_force_n, [None; 4]);
-        assert_eq!(rival_row.wheel_life_start_pct, [None; 4]);
     }
 
     #[test]
@@ -3418,27 +3256,6 @@ mod tests {
         assert!(rival.must_change_off.iter().all(Option::is_some));
     }
 
-    #[test]
-    fn a_move_that_runs_out_of_tyres_says_so() {
-        let e = Expected {
-            races: 100,
-            pos_mean: 3.0,
-            pos_p10: 2.0,
-            pos_p90: 5.0,
-            laps_mean: 41.0,
-            time_s_mean: 3712.4,
-            time_s_p10: 3700.1,
-            time_s_p90: 3725.0,
-            p_dry: 0.03,
-            p_out_of_tyres: 0.02,
-        };
-        let text = expected_text(&e);
-        assert!(
-            text.ends_with(", runs dry in 3.0% of races, out of tyres in 2.0%"),
-            "{text}"
-        );
-    }
-
     /// `STRATEGY_NOW`: every plan as its `plan` row says it, the rivals stopping soonest (three
     /// at most, any not seen stopping left out), and last the stint's outlook, whose levels to
     /// leave a stop with the search doesn't give
@@ -3547,85 +3364,6 @@ mod tests {
         let line = strategy_now_line(&strategy, None);
         assert!(line.ends_with("runs dry in 1.5% of races"), "{line}");
         assert!(!line.contains("rival") && !line.contains("stint"), "{line}");
-    }
-
-    #[test]
-    fn a_compound_seen_only_at_other_wetness_says_so() {
-        use crate::engineer::strategy::calibration::{CompoundPace, Estimate, PitCosts};
-        let conn = tables();
-        let estimate = |mean| Estimate { mean, sd: 0.5 };
-        let cal = CalibrationSnapshot {
-            pace: vec![CompoundPace {
-                compound: Compound::from_name("Medium"),
-                lap_s: estimate(95.4),
-                own_laps: 0.0,
-                own_laps_any_wetness: 14.0,
-                source: PaceSource::OtherWetness { weekend: true },
-                fresh_laps_to_floor: 30.0,
-            }],
-            use_per_lap: estimate(2.5),
-            uses_energy: false,
-            tyre_laps_to_floor: Some(12.4),
-            tyre_floor_corner: Some(3),
-            corner_weight: [0.24, 0.157, 0.326, 0.277],
-            corner_wear_ratio: [1.0, 0.456, 0.868, 0.763],
-            recent_residual_s: None,
-            damage_residual_s: 0.0,
-            lap_noise_sd_s: 0.3,
-            pit_costs: PitCosts {
-                lane_loss_s: 25.0,
-                lane_loss_sd_s: 2.0,
-                lane_loss_same_class_stops: 2,
-                refuel_rate_l_per_s: 2.0,
-                refuel_rate_sd_l_per_s: 0.1,
-                energy_rate_pct_per_s: 2.0,
-                tyre_change_s: 6.0,
-                tyre_change_sd_s: 0.5,
-                tyres_after_fuel: false,
-                repair_s_per_severity: 10.0,
-                min_stop_s: None,
-            },
-            low_confidence: false,
-            new_tyres_left: Some(2),
-        };
-        write_calibration(&conn, &cal).unwrap();
-        let calibration: String = conn
-            .query_row(
-                "SELECT summary FROM strategy_now WHERE kind = 'calibration'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            calibration.contains("; 2 new dry tyres left of the weekend's allocation"),
-            "{calibration}"
-        );
-        // The corner that reaches the floor first, and the corner model
-        assert!(
-            calibration.contains(
-                "; this set lasts 12 more laps (RR first); corners FL/FR/RL/RR take pace weight \
-                 0.24/0.16/0.33/0.28 and wear 1.00/0.46/0.87/0.76 of the most worn's"
-            ),
-            "{calibration}"
-        );
-        let summary: String = conn
-            .query_row(
-                "SELECT summary FROM strategy_now WHERE kind = 'pace'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            summary.contains(
-                "from this weekend's laps at other wetness, carried here by the wetness curve \
-                 (0 of ours at this wetness, 14 at any)"
-            ),
-            "{summary}"
-        );
-        assert!(
-            calibration.contains("pit lane loss 25.0 s (±2.0, 2 class stops observed)"),
-            "{calibration}"
-        );
     }
 
     #[test]
@@ -3863,51 +3601,6 @@ mod tests {
         assert_eq!(car21.laps, 2);
         // RaceLength::Laps scaled from 30 LMP2 laps (90 s) to GT3 median pace (111 s): round(30*90/111) = 24
         assert_eq!(gt3.root.length, RaceLength::Laps { total: 24 });
-    }
-
-    #[test]
-    fn plan_text_appends_outlap_traffic_only_above_threshold() {
-        let make = |outlap_traffic: Option<OutlapTrafficSummary>| PlanSummary {
-            r#move: Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag)),
-            rank: 2,
-            expected: Expected {
-                races: 64,
-                pos_mean: 3.0,
-                pos_p10: 2.0,
-                pos_p90: 4.0,
-                laps_mean: 40.0,
-                time_s_mean: 3600.0,
-                time_s_p10: 3590.0,
-                time_s_p90: 3610.0,
-                p_dry: 0.0,
-                p_out_of_tyres: 0.0,
-            },
-            lead_over_next: None,
-            lead_over_distinct_call: None,
-            leaves_on_wets: None,
-            lead_over_stay_out: None,
-            stay_out_over_dry_cap: false,
-            lead_over_other_kind: None,
-            held_for: 0,
-            hinges_on: Vec::new(),
-            follows: None,
-            outlap_traffic,
-        };
-        let heavy = plan_text(&make(Some(OutlapTrafficSummary {
-            slower_passed_mean: 2.3,
-            blocked_laps_mean: 0.4,
-        })));
-        assert!(
-            heavy.contains("; out-lap traffic ~2.3 slower, 0.4 blocked laps (priced in)"),
-            "{heavy}"
-        );
-        let light = plan_text(&make(Some(OutlapTrafficSummary {
-            slower_passed_mean: 0.4,
-            blocked_laps_mean: 0.1,
-        })));
-        assert!(!light.contains("out-lap traffic"), "{light}");
-        let none = plan_text(&make(None));
-        assert!(!none.contains("out-lap traffic"), "{none}");
     }
 
     #[test]

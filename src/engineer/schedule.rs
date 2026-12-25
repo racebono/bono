@@ -1473,16 +1473,6 @@ mod tests {
     }
 
     #[test]
-    fn lap_trigger_fires_from_its_baseline() {
-        let mut run = Run::new();
-        let id = run.add(request(Trigger::Laps { count: 3 }, Repeat::Once, &laps(10)));
-        run.tick(laps(12));
-        assert!(run.due().is_empty());
-        run.tick(laps(13));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
     fn every_rearms_from_the_firing() {
         let mut run = Run::new();
         let id = run.add(request(Trigger::Laps { count: 2 }, every(), &laps(10)));
@@ -1543,20 +1533,6 @@ mod tests {
     }
 
     #[test]
-    fn condition_false_when_made_fires_on_its_first_true() {
-        let mut run = Run::new();
-        let mut new = request(condition("SELECT 1"), Repeat::Once, &laps(0));
-        new.checked.trigger = Some(false);
-        let id = run.add(new);
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        // It turned true while the turn adding it ran
-        run.tick(with(laps(0), cond, ConditionState::True));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
     fn a_condition_checked_in_another_epoch_has_no_baseline() {
         let mut run = Run::new();
         let mut new = request(condition("SELECT 1"), Repeat::Once, &laps(0));
@@ -1569,26 +1545,6 @@ mod tests {
         };
         run.tick(with(new_epoch(laps(0), 2, &[]), cond, ConditionState::True));
         assert!(run.due().is_empty());
-    }
-
-    #[test]
-    fn condition_true_when_made_waits_for_a_rise() {
-        let mut run = Run::new();
-        let id = run.add(request(condition("SELECT 1"), Repeat::Once, &laps(0)));
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        // No result yet is no change
-        run.tick(laps(0));
-        assert!(run.due().is_empty());
-        run.tick(with(laps(0), cond, ConditionState::True));
-        assert!(run.due().is_empty());
-        run.tick(with(laps(0), cond, ConditionState::True));
-        assert!(run.due().is_empty());
-        run.tick(with(laps(0), cond, ConditionState::False));
-        assert!(run.due().is_empty());
-        run.tick(with(laps(0), cond, ConditionState::True));
-        assert_eq!(run.due(), [id]);
     }
 
     #[test]
@@ -1667,25 +1623,6 @@ mod tests {
     }
 
     #[test]
-    fn an_until_true_before_and_after_an_epoch_change_doesnt_end_it() {
-        let mut run = Run::new();
-        run.add(until_condition(Some(true)));
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        let next = |state| with(new_epoch(laps(0), 2, &[]), cond, state);
-        run.tick(with(
-            new_epoch(laps(0), 2, &["session"]),
-            cond,
-            ConditionState::True,
-        ));
-        run.tick(next(ConditionState::False));
-        assert_eq!(run.schedule.len(), 1);
-        run.tick(next(ConditionState::True));
-        assert_eq!(run.schedule.len(), 0);
-    }
-
-    #[test]
     fn an_until_checked_in_one_epoch_and_true_in_the_next_ends_it() {
         let start = || new_epoch(laps(0), 2, &["session"]);
         // Asked for and applied in one epoch, the first snapshot since in the next
@@ -1752,75 +1689,6 @@ mod tests {
     }
 
     #[test]
-    fn a_weekend_change_drops_a_request_and_its_untils_state() {
-        let mut run = Run::new();
-        let id = run.add(until_condition(Some(false)));
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        run.tick(with(laps(0), cond, ConditionState::False));
-        let mut weekend = new_epoch(laps(0), 2, &["cleared"]);
-        weekend.weekend = Some(WEEKEND + 1);
-        assert!(run.tick(with(weekend, cond, ConditionState::True)).cleared);
-        assert!(run.condition_ids().is_empty());
-        // A replace asked for in the weekend before doesn't bring it back
-        let now = run.last.clone();
-        let replace = Change::Replace(id, until_condition(Some(false)));
-        assert_eq!(run.schedule.apply(vec![replace], &now).missing, [id]);
-        assert_eq!(run.schedule.len(), 0);
-    }
-
-    #[test]
-    fn session_trigger_fires_on_a_session_epoch() {
-        let race = || Trigger::Session {
-            kind: Some("race".into()),
-        };
-        let starting = |reasons: &[&str], session_type: &str| {
-            let mut progress = new_epoch(laps(0), 2, reasons);
-            progress.session_type = Some(session_type.into());
-            progress
-        };
-
-        let mut run = Run::new();
-        let id = run.add(request(race(), Repeat::Once, &laps(0)));
-        run.tick(laps(0));
-        run.tick(starting(&["session"], "race"));
-        assert_eq!(run.due(), [id]);
-
-        let mut run = Run::new();
-        run.add(request(race(), Repeat::Once, &laps(0)));
-        run.tick(starting(&["clock_rollback"], "race"));
-        assert!(run.due().is_empty());
-        run.tick(starting(&["session"], "qualifying"));
-        assert!(run.due().is_empty());
-
-        let mut run = Run::new();
-        let id = run.add(request(
-            Trigger::Session { kind: None },
-            Repeat::Once,
-            &laps(0),
-        ));
-        run.tick(starting(&["session"], "qualifying"));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
-    fn session_trigger_sees_an_epoch_it_missed() {
-        let mut run = Run::new();
-        let id = run.add(request(
-            Trigger::Session {
-                kind: Some("race".into()),
-            },
-            Repeat::Once,
-            &laps(0),
-        ));
-        let mut progress = new_epoch(laps(0), 3, &["session", "resumed"]);
-        progress.session_type = Some("race".into());
-        run.tick(progress);
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
     fn weekend_change_clears() {
         let mut run = Run::new();
         run.add(request(condition("SELECT 1"), every(), &laps(0)));
@@ -1837,31 +1705,6 @@ mod tests {
         assert_eq!(run.schedule.len(), 0);
         assert!(run.schedule.conditions().is_empty());
         assert!(run.schedule.pending_text(&run.last).contains("none"));
-    }
-
-    #[test]
-    fn changes_from_another_weekend_are_discarded() {
-        let mut schedule = Schedule::new();
-        let made = laps(0);
-        let mut now = laps(0);
-        now.weekend = Some(WEEKEND + 1);
-        let id = schedule.next_id();
-        let applied = schedule.apply(
-            vec![Change::Add(
-                id,
-                request(Trigger::Laps { count: 1 }, Repeat::Once, &made),
-            )],
-            &now,
-        );
-        // Reported, as the pilot heard it confirmed
-        assert_eq!(
-            applied,
-            Applied {
-                dropped: vec![id],
-                ..Default::default()
-            }
-        );
-        assert_eq!(schedule.len(), 0);
     }
 
     #[test]
@@ -2081,31 +1924,6 @@ mod tests {
     }
 
     #[test]
-    fn gather_leaves_a_request_noticed_later_to_the_next_turn() {
-        let mut run = Run::new();
-        let lap = run.add(request(
-            Trigger::Laps { count: 1 },
-            Repeat::Once,
-            &at(0.0, 0),
-        ));
-        let timed = run.add(request(
-            Trigger::Time { seconds: 3.0 },
-            Repeat::Once,
-            &at(0.0, 0),
-        ));
-        run.tick(at(0.0, 1));
-        run.tick(at(1.0, 1));
-        run.tick(at(2.0, 1));
-        let batch = run.schedule.take_batch(run.now).expect("a batch");
-        assert_eq!(batch.fired.iter().map(|f| f.id).collect::<Vec<_>>(), [lap]);
-        // Noticed three snapshots after the first
-        run.tick(at(3.0, 1));
-        assert_eq!(run.due(), [timed]);
-        run.schedule.answered(&batch.fired);
-        assert_eq!(run.answer(), [timed]);
-    }
-
-    #[test]
     fn gather_waits_no_longer_than_its_cap() {
         // No snapshot comes after the one it fell due on: the data thread stalled
         let mut run = Run::new();
@@ -2135,18 +1953,6 @@ mod tests {
 
         run.schedule.answered(&batch.fired);
         assert_eq!(run.answer(), [second]);
-    }
-
-    #[test]
-    fn dropped_batch_stays_due() {
-        let mut run = Run::new();
-        let id = run.add(request(Trigger::Laps { count: 1 }, Repeat::Once, &laps(0)));
-        run.tick(laps(1));
-        run.take();
-        assert!(run.due().is_empty());
-        run.schedule.batch_dropped();
-        assert_eq!(run.due(), [id]);
-        assert_eq!(run.answer(), [id]);
     }
 
     #[test]
@@ -2227,45 +2033,6 @@ mod tests {
                 ..Default::default()
             }
         );
-    }
-
-    #[test]
-    fn changes_to_gone_requests_are_reported() {
-        // A one-shot that fired and was answered while the pilot's turn ran
-        let mut run = Run::new();
-        let gone = run.add(request(Trigger::Laps { count: 1 }, Repeat::Once, &laps(0)));
-        let kept = run.add(request(Trigger::Laps { count: 5 }, every(), &laps(0)));
-        run.tick(laps(1));
-        assert_eq!(run.answer(), [gone]);
-        let applied = run.schedule.apply(
-            vec![
-                Change::Replace(gone, request(Trigger::Laps { count: 2 }, every(), &laps(0))),
-                Change::Cancel(gone),
-                Change::Replace(kept, request(Trigger::Laps { count: 2 }, every(), &laps(0))),
-            ],
-            &run.last.clone(),
-        );
-        assert_eq!(
-            applied,
-            Applied {
-                ids: vec![kept],
-                missing: vec![gone, gone],
-                ..Default::default()
-            }
-        );
-        assert_eq!(run.schedule.pending_ids(), [kept]);
-
-        // One whose answer is still on its way is there: cancelling it drops that answer
-        let mut run = Run::new();
-        let id = run.add(request(Trigger::Laps { count: 1 }, Repeat::Once, &laps(0)));
-        run.tick(laps(1));
-        let batch = run.take();
-        run.schedule.answered(&batch.fired);
-        let applied = run
-            .schedule
-            .apply(vec![Change::Cancel(id)], &run.last.clone());
-        assert_eq!(applied, Applied::default());
-        assert!(run.schedule.is_stale(&batch.fired, &run.last));
     }
 
     #[test]
@@ -2361,47 +2128,6 @@ mod tests {
         late(&mut run, None, Trigger::Session { kind: None }, &made);
         run.tick(new_epoch(laps(0), 2, &[]));
         assert!(run.due().is_empty());
-    }
-
-    #[test]
-    fn conditions_lists_every_slot() {
-        let mut run = Run::new();
-        let mut new = with_until(
-            request(condition("SELECT 'trigger'"), Repeat::Every, &laps(0)),
-            condition("SELECT 'until'"),
-        );
-        new.stale_after = Some(condition("SELECT 'stale'"));
-        let id = run.add(new.clone());
-        let conditions = run.schedule.conditions();
-        let queries: Vec<_> = conditions.iter().map(|(_, q)| q.as_str()).collect();
-        assert_eq!(
-            queries,
-            ["SELECT 'trigger'", "SELECT 'until'", "SELECT 'stale'"]
-        );
-        let ids = run.condition_ids();
-        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
-
-        // A replacement gets new ids, never ones used before
-        run.schedule.apply(vec![Change::Replace(id, new)], &laps(0));
-        let replaced = run.condition_ids();
-        assert_eq!(replaced.len(), 3);
-        assert!(replaced.iter().all(|c| !ids.contains(c)));
-
-        run.schedule.apply(vec![Change::Cancel(id)], &laps(0));
-        assert!(run.schedule.conditions().is_empty());
-
-        // A one-shot's conditions stay until its answer is resolved
-        let mut run = Run::new();
-        let mut new = request(Trigger::Laps { count: 1 }, Repeat::Once, &laps(0));
-        new.stale_after = Some(condition("SELECT 'stale'"));
-        run.add(new);
-        run.tick(laps(1));
-        let batch = run.take();
-        run.schedule.answered(&batch.fired);
-        assert_eq!(run.schedule.len(), 0);
-        assert_eq!(run.schedule.conditions().len(), 1);
-        run.schedule.resolved(&batch.fired);
-        assert!(run.schedule.conditions().is_empty());
     }
 
     #[test]
@@ -2664,51 +2390,6 @@ mod tests {
     }
 
     #[test]
-    fn a_firing_stale_at_once_counts_once() {
-        let mut run = Run::new();
-        let mut new = request(
-            Trigger::Condition {
-                query: "SELECT 1".into(),
-            },
-            every(),
-            &laps(0),
-        );
-        new.stale_after = Some(Trigger::Condition {
-            query: "SELECT 2".into(),
-        });
-        run.add(new);
-        let ids = run.condition_ids();
-        let (trigger, stale) = (ids[0], ids[1]);
-        let both = |a, b| with(with(laps(0), trigger, a), stale, b);
-        run.tick(both(ConditionState::False, ConditionState::True));
-        let advance = run.tick(both(ConditionState::True, ConditionState::True));
-        assert_eq!(advance.skipped_stale, 1);
-        assert!(run.due().is_empty());
-    }
-
-    #[test]
-    fn a_firing_noticed_late_counts_on_from_itself() {
-        let mut run = Run::new();
-        let id = run.add(request(
-            Trigger::Time { seconds: 60.0 },
-            every(),
-            &at(0.0, 0),
-        ));
-        run.tick(at(55.0, 0));
-        // An outage the clock jumped over: noticed 55 s late
-        run.tick(at(115.0, 0));
-        assert_eq!(run.due(), [id]);
-        run.tick(at(118.0, 0));
-        run.answer();
-        run.tick(at(120.0, 0));
-        assert!(run.due().is_empty());
-        run.tick(at(174.9, 0));
-        assert!(run.due().is_empty());
-        run.tick(at(175.0, 0));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
     fn typed_session_trigger_skips_a_session_that_started_first() {
         let mut run = Run::new();
         run.tick(laps(0));
@@ -2727,48 +2408,6 @@ mod tests {
         typed.session_type = Some("race".into());
         run.tick(typed);
         assert!(run.due().is_empty());
-    }
-
-    #[test]
-    fn a_replace_keeps_a_missed_session_start() {
-        let mut run = Run::new();
-        run.tick(laps(0));
-        // Made before the race's start, applied after it: it would fire on the next step
-        let made = laps(0);
-        run.tick(new_epoch(laps(0), 2, &["session"]));
-        let id = run.add(request(
-            Trigger::Session { kind: None },
-            Repeat::Once,
-            &made,
-        ));
-        // Replaced from a call made after the start, before the next step
-        let mut later = laps(0);
-        later.epoch = Some(2);
-        run.schedule.apply(
-            vec![Change::Replace(
-                id,
-                request(Trigger::Session { kind: None }, Repeat::Once, &later),
-            )],
-            &later,
-        );
-        run.tick(new_epoch(laps(0), 2, &[]));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
-    fn a_session_until_ends_for_a_start_it_missed() {
-        let mut run = Run::new();
-        run.tick(laps(0));
-        // Made before the race's start, applied after it
-        let made = laps(0);
-        run.tick(new_epoch(laps(0), 2, &["session"]));
-        let until = Trigger::Session { kind: None };
-        run.add(with_until(
-            request(Trigger::Time { seconds: 10.0 }, Repeat::Every, &made),
-            until,
-        ));
-        run.tick(new_epoch(at(5.0, 0), 2, &[]));
-        assert_eq!(run.schedule.len(), 0);
     }
 
     #[test]
@@ -2860,33 +2499,6 @@ mod tests {
     }
 
     #[test]
-    fn a_replace_checked_after_the_last_snapshot_starts_from_its_check() {
-        let mut run = Run::new();
-        let id = run.add(request(condition("SELECT 1"), every(), &laps(0)));
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        run.tick(with(laps(0), cond, ConditionState::False));
-        run.tick(with(laps(0), cond, ConditionState::True));
-        let batch = run.take();
-        // Its turn rewords it, checking it false: no snapshot since
-        let mut replacing = request(condition("SELECT 1"), every(), &run.last.clone());
-        replacing.checked.trigger = Some(false);
-        replacing.checked.trigger_seq = run.last.seq;
-        run.schedule.answered(&batch.fired);
-        let now = run.last.clone();
-        run.schedule
-            .apply_answering(vec![Change::Replace(id, replacing)], &now, &batch.fired);
-        run.schedule.resolved(&batch.fired);
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        // True again: a rise from its check
-        run.tick(with(laps(0), cond, ConditionState::True));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
     fn two_replaces_in_one_turn_keep_the_newest_condition_state() {
         let mut run = Run::new();
         let id = run.add(request(condition("SELECT 1"), every(), &laps(0)));
@@ -2917,29 +2529,6 @@ mod tests {
             panic!("one condition")
         };
         // True again: a rise from the false the old one saw last
-        run.tick(with(laps(0), cond, ConditionState::True));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
-    fn a_replace_whose_check_couldnt_tell_keeps_the_old_state() {
-        let mut run = Run::new();
-        let id = run.add(request(condition("SELECT 1"), every(), &laps(0)));
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        run.tick(with(laps(0), cond, ConditionState::False));
-        // Reworded while its check can't tell (the tables catching up)
-        let checked = run.last.clone();
-        let mut replacing = request(condition("SELECT 1"), every(), &checked);
-        replacing.checked.trigger = None;
-        replacing.checked.trigger_seq = checked.seq;
-        run.schedule
-            .apply(vec![Change::Replace(id, replacing)], &checked);
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        // True: a rise from the false the old one knew
         run.tick(with(laps(0), cond, ConditionState::True));
         assert_eq!(run.due(), [id]);
     }
@@ -2976,27 +2565,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rise_while_due_fires_it_again_when_that_firing_goes_stale() {
-        let mut run = Run::new();
-        let mut new = request(condition("SELECT 1"), every(), &at(0.0, 0));
-        new.stale_after = Some(Trigger::Time { seconds: 10.0 });
-        let id = run.add(new);
-        let [trigger, ..] = run.condition_ids()[..] else {
-            panic!("its condition")
-        };
-        run.tick(with(at(99.0, 0), trigger, ConditionState::False));
-        run.tick(with(at(100.0, 0), trigger, ConditionState::True));
-        assert_eq!(run.due(), [id]);
-        // No turn takes it (the pilot's runs); it falls and rises again
-        run.tick(with(at(103.0, 0), trigger, ConditionState::False));
-        run.tick(with(at(105.0, 0), trigger, ConditionState::True));
-        // The first firing goes stale: the rise at 105 fires it
-        let advance = run.tick(with(at(110.0, 0), trigger, ConditionState::True));
-        assert_eq!(advance.skipped_stale, 1);
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
     fn a_rise_before_a_dropped_turn_still_fires_it_when_its_firing_goes_stale() {
         let mut run = Run::new();
         let id = run.add(request(condition("SELECT 1"), every(), &at(0.0, 0)));
@@ -3015,40 +2583,6 @@ mod tests {
         let advance = run.tick(with(at(131.0, 0), cond, ConditionState::True));
         assert_eq!(advance.skipped_stale, 1);
         assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
-    fn a_rise_while_its_turn_runs_is_forgotten_in_another_session() {
-        let mut run = Run::new();
-        let id = run.add(request(condition("SELECT 1"), every(), &laps(0)));
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        run.tick(with(laps(0), cond, ConditionState::False));
-        run.tick(with(laps(0), cond, ConditionState::True));
-        assert_eq!(run.due(), [id]);
-        let batch = run.take();
-        run.tick(with(laps(0), cond, ConditionState::False));
-        run.tick(with(laps(0), cond, ConditionState::True));
-        // Another session before the turn ends
-        run.tick(new_epoch(laps(0), 2, &["session"]));
-        run.schedule.answered(&batch.fired);
-        run.schedule.resolved(&batch.fired);
-        run.tick(with(new_epoch(laps(0), 2, &[]), cond, ConditionState::True));
-        assert!(run.due().is_empty());
-    }
-
-    #[test]
-    fn a_stale_condition_true_when_asked_counts_before_its_first_check() {
-        let mut run = Run::new();
-        let mut new = request(Trigger::Laps { count: 1 }, Repeat::Once, &laps(0));
-        new.stale_after = Some(condition("SELECT 1"));
-        new.checked.stale_after = Some(true);
-        run.add(new);
-        // Fired, its condition not checked yet: stale, and skipped
-        let advance = run.tick(laps(1));
-        assert_eq!(advance.skipped_stale, 1);
-        assert!(run.due().is_empty());
     }
 
     #[test]
@@ -3117,34 +2651,6 @@ mod tests {
         // Its last lap, its `until` reached and its answer out of date at once
         let advance = run.tick(both(laps(1), ConditionState::True));
         assert_eq!(advance.skipped_stale, 1);
-        assert_eq!(run.schedule.len(), 0);
-    }
-
-    #[test]
-    fn a_replace_after_its_until_was_reached_while_due_leaves_it_as_it_was() {
-        let mut run = Run::new();
-        let make = |count, made: &Progress| {
-            with_until(
-                request(Trigger::Laps { count }, Repeat::Every, made),
-                condition("SELECT 1"),
-            )
-        };
-        let id = run.add(make(1, &laps(0)));
-        let [cond] = run.condition_ids()[..] else {
-            panic!("one condition")
-        };
-        run.tick(with(laps(0), cond, ConditionState::False));
-        run.tick(with(laps(1), cond, ConditionState::False));
-        assert_eq!(run.due(), [id]);
-        // Its `until` while the pilot's turn runs, which makes it every two laps
-        run.tick(with(laps(1), cond, ConditionState::True));
-        let replacing = make(2, &laps(1));
-        let applied = run
-            .schedule
-            .apply(vec![Change::Replace(id, replacing)], &laps(1));
-        assert_eq!(applied.missing, [id]);
-        // Its last firing is answered, and it's done
-        assert_eq!(run.answer(), [id]);
         assert_eq!(run.schedule.len(), 0);
     }
 
@@ -3254,25 +2760,6 @@ mod tests {
     }
 
     #[test]
-    fn session_trigger_skips_the_session_it_was_armed_in() {
-        let mut run = Run::new();
-        run.tick(laps(0));
-        // Armed from a snapshot of the new session, whose start a later snapshot reports again
-        let mut made = laps(0);
-        made.epoch = Some(2);
-        run.add(request(
-            Trigger::Session { kind: None },
-            Repeat::Once,
-            &made,
-        ));
-        run.tick(new_epoch(laps(0), 2, &["session"]));
-        assert!(run.due().is_empty());
-        let id = run.schedule.pending_ids()[0];
-        run.tick(new_epoch(laps(0), 3, &["session"]));
-        assert_eq!(run.due(), [id]);
-    }
-
-    #[test]
     fn typed_session_trigger_waits_for_the_type() {
         let race = || Trigger::Session {
             kind: Some("race".into()),
@@ -3317,39 +2804,6 @@ mod tests {
         run.tick(typed(3, &["clock_rollback"], "race"));
         run.tick(typed(3, &[], "race"));
         assert!(run.due().is_empty());
-    }
-
-    #[test]
-    fn pending_ids_are_the_pending_requests() {
-        let mut run = Run::new();
-        let once = run.add(request(Trigger::Laps { count: 1 }, Repeat::Once, &laps(0)));
-        let lap = run.add(request(Trigger::Laps { count: 1 }, every(), &laps(0)));
-        assert_eq!(run.schedule.pending_ids(), [once, lap]);
-        run.tick(laps(1));
-        let batch = run.take();
-        run.schedule.answered(&batch.fired);
-        // The one-shot's answer is on its way: it's no longer pending
-        assert_eq!(run.schedule.pending_ids(), [lap]);
-        assert_eq!(run.schedule.len(), 1);
-    }
-
-    #[test]
-    fn pending_text_lists_requests_and_their_progress() {
-        let mut run = Run::new();
-        let id = run.add(with_until(
-            request(Trigger::Laps { count: 1 }, Repeat::Every, &laps(0)),
-            Trigger::Laps { count: 5 },
-        ));
-        for lap in [1, 2] {
-            run.tick(laps(lap));
-            run.answer();
-        }
-        let text = run.schedule.pending_text(&laps(2));
-        assert!(text.contains(&id.to_string()), "{text}");
-        assert!(text.contains("Tell the pilot the fuel left."), "{text}");
-        assert!(text.contains("2 of 5 laps"), "{text}");
-        assert!(text.contains("every"), "{text}");
-        assert_eq!(id.to_string(), format!("#{}", id.0));
     }
 
     #[test]

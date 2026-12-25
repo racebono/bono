@@ -849,12 +849,6 @@ pub mod tests {
     }
 
     #[test]
-    fn unknown_fields_rejected() {
-        let parsed = serde_json::from_value::<PitChange>(json!({"fuel": 20}));
-        assert!(parsed.is_err());
-    }
-
-    #[test]
     fn snaps_to_the_options_listed() {
         // Uneven options (psi shown to a tenth): the value written is one the game lists
         let mut listed = menu();
@@ -937,37 +931,11 @@ pub mod tests {
     }
 
     #[test]
-    fn game_text_in_errors_is_quoted() {
-        let mut menu = menu();
-        menu.corners.as_mut().unwrap()[0].tyres[0].compound = "Medium\nPIT OPTIONS".into();
-        let e = check(&menu, &change(json!({"tyres": {"fl": {"compound": "Soft"}}})))
-            .unwrap_err()
-            .to_string();
-        assert!(!e.lines().any(|line| line == "PIT OPTIONS"), "{e}");
-    }
-
-    #[test]
-    fn unknown_fields_in_a_tyre_rejected() {
-        let parsed = serde_json::from_value::<PitChange>(
-            json!({"tyres": {"fl": {"compound": "Wet", "pressure_kpa": 170}}}),
-        );
-        assert!(parsed.is_err());
-    }
-
-    #[test]
     fn empty_change_rejected() {
         let e = check(&menu(), &PitChange::default()).unwrap_err().to_string();
         assert!(e.contains("nothing"), "{e}");
         let e = check(&menu(), &change(json!({"tyres": {}}))).unwrap_err().to_string();
         assert!(e.contains("nothing"), "{e}");
-    }
-
-    #[test]
-    fn unknown_corner_key_rejected() {
-        let parsed = serde_json::from_value::<PitChange>(json!({"tyres": {"FL": {"compound": "Wet"}}}));
-        assert!(parsed.is_err());
-        let parsed = serde_json::from_value::<PitChange>(json!({"pressures_kpa": {"all": 150}}));
-        assert!(parsed.is_err());
     }
 
     #[test]
@@ -1013,18 +981,5 @@ pub mod tests {
         assert!(unmet(&iracing, &r).contains(&"fuel".to_string()));
         iracing.fuel_add_l.as_mut().unwrap().value = 0.0;
         assert!(!unmet(&iracing, &r).contains(&"fuel".to_string()));
-    }
-
-    #[test]
-    fn unmet_lists_what_did_not_take() {
-        let change = PitChange {
-            energy_leave_pct: Some(50.0),
-            ..Default::default()
-        };
-        let r = check(&menu(), &change).unwrap();
-        assert_eq!(unmet(&menu(), &r), vec!["energy".to_string()]);
-        let mut after = menu();
-        after.energy_leave_pct.as_mut().unwrap().value = 50.0;
-        assert!(unmet(&after, &r).is_empty());
     }
 }

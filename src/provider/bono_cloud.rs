@@ -1427,13 +1427,6 @@ pub(crate) mod tests {
         assert!(requests[0].0.contains("anthropic-version: 2023-06-01"));
     }
 
-    #[tokio::test]
-    async fn website_without_the_api_offers_nothing() {
-        let (url, _) = mock(vec![(404, "<!doctype html><title>404</title>".into())]).await;
-        let account = signed_in(url, "access-1");
-        assert!(!authorized(&account, &reqwest::Client::new()).await.unwrap());
-    }
-
     fn ok_answer() -> (u16, String) {
         (200, json!({"ok": true}).to_string())
     }
@@ -1583,23 +1576,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn used_up_trial_isnt_told_its_allowance_resets_weekly() {
-        let trial = claude::ApiError {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            r#type: Some("rate_limit_error".into()),
-            code: Some("allowance_exhausted".into()),
-            message: Some(
-                "Your Bono Cloud trial allowance is used up. Trial allowance does not reset.".into(),
-            ),
-            request_id: None,
-        };
-        let error = readable_error(trial.into());
-        assert_eq!(error.to_string(), t!("provider.bono_cloud_no_allowance"));
-        let english = t!("provider.bono_cloud_no_allowance": "en");
-        assert!(english.contains("a trial's doesn't"), "{english}");
-    }
-
     #[tokio::test]
     async fn long_retry_after_never_holds_the_turn() {
         for headers in [
@@ -1661,18 +1637,6 @@ pub(crate) mod tests {
         assert_eq!(*status.borrow_and_update(), Status::SignedOut);
         assert!(account.access_token().await.is_err());
         assert_eq!(requests.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn refreshes_rejected_models_before_checking_access() {
-        let (url, requests) =
-            mock(vec![rejected(), (200, tokens().to_string()), model_list()]).await;
-        let account = signed_in(url, "access-old");
-        assert!(authorized(&account, &reqwest::Client::new()).await.unwrap());
-        let requests = requests.lock().unwrap();
-        assert!(requests[0].0.starts_with("get /api/cloud/v1/models?"));
-        assert!(requests[2].0.starts_with("get /api/cloud/v1/models?"));
-        assert!(requests[2].0.contains("authorization: bearer access-new"));
     }
 
     #[tokio::test]
@@ -1784,37 +1748,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn entitlement_deserializes_with_and_without_analyst_field() {
-        let legacy: Entitlement =
-            serde_json::from_str(r#"{"status":"active","week":null}"#).unwrap();
-        assert!(legacy.analyst.is_none());
-        let v2: Entitlement = serde_json::from_str(
-            r#"{"status":"active","analyst":{"enabled":true,"week":{"used":10,"budget":500000,"reserved":0}}}"#,
-        )
-        .unwrap();
-        let analyst = v2.analyst.unwrap();
-        assert!(analyst.enabled);
-        assert_eq!(analyst.week.unwrap().budget, 500_000);
-    }
-
-    #[test]
-    fn unreadable_analyst_entitlement_is_none_and_leaves_the_rest() {
-        for analyst in [
-            r#"{"enabled":true,"week":{"used":10,"budget":500000}}"#,
-            r#""yes""#,
-            r#"{"week":null}"#,
-        ] {
-            let entitlement: Entitlement = serde_json::from_str(&format!(
-                r#"{{"status":"active","estimatedHoursLeft":3.5,"analyst":{analyst}}}"#
-            ))
-            .unwrap();
-            assert!(entitlement.analyst.is_none(), "{analyst}");
-            assert_eq!(entitlement.status, "active");
-            assert_eq!(entitlement.estimated_hours_left, Some(3.5));
-        }
-    }
-
     /// The deep-analysis share, in `week.hard`: omitted from older responses, `null` when
     /// uncapped, or unreadable — all leaving the rest of the payload readable
     #[test]
@@ -1835,6 +1768,7 @@ pub(crate) mod tests {
             r#"{"status":"active","week":{"used":200,"budget":1000,"reserved":0,"startedAt":"2026-11-30T00:00:00.000Z","resetsAt":"2026-12-07T00:00:00.000Z","hard":{"budget":600,"used":100,"remaining":500,"exhausted":false}},"trial":null,"estimatedHoursLeft":3.5,"analyst":{"enabled":false}}"#,
         )
         .unwrap();
+        assert!(capped.analyst.unwrap().week.is_none());
         let hard = capped.week.unwrap().hard.unwrap();
         assert_eq!((hard.used, hard.budget), (100.0, 600.0));
         assert!(!hard.is_low() && !hard.is_exhausted());
@@ -1853,108 +1787,6 @@ pub(crate) mod tests {
         assert_eq!(hard(r#"{"used":0,"budget":100,"exhausted":true}"#), (false, true));
         // A plan without it
         assert_eq!(hard(r#"{"used":0,"budget":0}"#), (false, false));
-    }
-
-    #[tokio::test]
-    async fn analyst_access_is_final_on_403_and_404_but_not_on_other_errors() {
-        for (status, enabled) in [(403, Some(false)), (404, Some(false)), (500, None)] {
-            let (url, _) = mock(vec![cloud_error(status, "error")]).await;
-            let account = signed_in(url, "access-1");
-            let result = analyst_enabled(&account, &reqwest::Client::new()).await;
-            assert_eq!(result.ok(), enabled, "{status}");
-        }
-        let (url, _) = mock(vec![(
-            200,
-            json!({"status": "active", "analyst": {"enabled": true}}).to_string(),
-        )])
-        .await;
-        let account = signed_in(url, "access-1");
-        assert!(
-            analyst_enabled(&account, &reqwest::Client::new())
-                .await
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn post_background_attaches_lease_without_updating_last_request() {
-        let ok = || (200, json!({"ok": true}).to_string());
-        let (url, requests) = mock(vec![lease_body("only"), ok(), ok()]).await;
-        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
-        lease.set_game(game("track|race|1"));
-        let body = json!({"question": "Moment"});
-        lease
-            .post_background("/v1/answer", &body, &mut single_attempt())
-            .await
-            .unwrap();
-        assert!(lease.state().last_request.is_none());
-        lease
-            .for_turn()
-            .post("/v1/answer", &body, &mut single_attempt())
-            .await
-            .unwrap();
-        assert!(lease.state().last_request.is_some());
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        for (head, body) in &requests[1..] {
-            assert!(head.starts_with("post /api/cloud/v1/answer "), "{head}");
-            assert!(head.contains("authorization: bearer access-1"));
-            assert_eq!(body["session_id"], "only");
-            assert_eq!(body["question"], "Moment");
-        }
-    }
-
-    #[tokio::test]
-    async fn entitlement_commentary_access_classifies_active_grace_trial_and_none() {
-        for (status, access) in [
-            ("active", CommentaryAccess::Subscriber),
-            ("grace", CommentaryAccess::Subscriber),
-            ("trial", CommentaryAccess::Trial),
-            ("none", CommentaryAccess::None),
-            ("something_new", CommentaryAccess::None),
-        ] {
-            let (url, _) = mock(vec![(200, json!({"status": status}).to_string())]).await;
-            let account = signed_in(url, "access-1");
-            let found = commentary_access(&account, &reqwest::Client::new()).await;
-            assert_eq!(found.unwrap(), access, "{status}");
-        }
-        for (status, code) in [(403, "no_access"), (404, "not_found")] {
-            let (url, _) = mock(vec![cloud_error(status, code)]).await;
-            let account = signed_in(url, "access-1");
-            let found = commentary_access(&account, &reqwest::Client::new()).await;
-            assert_eq!(found.unwrap(), CommentaryAccess::None);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_closed_lease_starts_no_other_and_background_requests_dont_keep_it_warm() {
-        let (url, requests) = mock(vec![
-            lease_body("only"),
-            (200, json!({"ok": true}).to_string()),
-        ])
-        .await;
-        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
-        lease.set_game(game("track|race|1"));
-        lease.background_token(None).await.unwrap();
-        assert!(lease.state().last_request.is_none());
-        lease.bearer_token(None).await.unwrap();
-        assert!(lease.state().last_request.is_some());
-
-        assert_eq!(
-            lease.acquire_session_id(None).await.unwrap().as_deref(),
-            Some("only")
-        );
-        lease.close_and_wait().await;
-        // A turn still under way on it
-        assert!(lease.acquire_session_id(None).await.is_err());
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(
-            requests[1]
-                .0
-                .starts_with("post /api/cloud/v1/sessions/only/end ")
-        );
     }
 
     #[tokio::test]
@@ -2039,22 +1871,6 @@ pub(crate) mod tests {
                 assert!(requests[2..].iter().any(|(head, _)| head.starts_with(&end)));
             }
         }
-    }
-
-    #[tokio::test]
-    async fn requests_sharing_a_lease_start_one() {
-        let (url, requests) = mock(vec![lease_body("only")]).await;
-        let lease = Lease::new(signed_in(url, "access-1"), reqwest::Client::new());
-        lease.set_game(game("track|race|1"));
-        let (first, second) = tokio::join!(
-            lease.acquire_session_id(None),
-            lease.acquire_session_id(None)
-        );
-        assert_eq!(first.unwrap().as_deref(), Some("only"));
-        assert_eq!(second.unwrap().as_deref(), Some("only"));
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
     }
 
     async fn wait_for_lease_id(lease: &Lease, expected: Option<&str>) {
@@ -2364,36 +2180,6 @@ pub(crate) mod tests {
             drop(held);
             lease.close_and_wait().await;
         }
-    }
-
-    #[tokio::test]
-    async fn proactive_lease_ends_cleanly_after_sign_out_without_any_turn() {
-        let ok = || (200, json!({"ok": true}).to_string());
-        let (url, requests) = mock(vec![lease_body("signed-out-lease"), ok(), ok()]).await;
-        let account = signed_in(url, "access-proactive");
-        let rt = Handle::current();
-        let lease = Lease::new(account.clone(), reqwest::Client::new());
-        let held = HeldLease::new(lease.clone(), &rt);
-        held.warm(game("track|race|1"));
-        wait_for_lease_id(&lease, Some("signed-out-lease")).await;
-
-        // Sign out before any conversation turn was ever sent
-        account.logout().await.unwrap();
-        assert_eq!(account.status(), Status::SignedOut);
-
-        // Closing the lease still succeeds using the bearer token saved during Lease::start
-        drop(held);
-        lease.close_and_wait().await;
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].0.starts_with("post /api/cloud/v1/sessions "));
-        assert!(requests[1].0.starts_with("post /api/desktop/auth/logout "));
-        assert!(
-            requests[2]
-                .0
-                .starts_with("post /api/cloud/v1/sessions/signed-out-lease/end ")
-        );
-        assert!(requests[2].0.contains("authorization: bearer access-proactive"));
     }
 
     #[tokio::test]

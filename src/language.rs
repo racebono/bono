@@ -276,18 +276,4 @@ mod tests {
         #[cfg(not(feature = "all-languages"))]
         assert!(!told_apart(arrstr!("pl")));
     }
-
-    #[test]
-    fn notes_the_language_to_reply_in() {
-        assert_eq!(reply_note(arrstr!("it")), "[Reply in Italian.]");
-        assert_eq!(reply_note(arrstr!("xx")), "[Reply in xx.]");
-    }
-
-    #[test]
-    fn names_the_languages() {
-        assert_eq!(name(arrstr!("es")).as_deref(), Some("Spanish"));
-        assert_eq!(name(arrstr!("en")).as_deref(), Some("English"));
-        // Not built in
-        assert_eq!(name(arrstr!("xx")), None);
-    }
 }

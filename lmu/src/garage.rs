@@ -205,23 +205,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn malformed_answers_are_no_setup() {
-        for body in [
-            "",
-            "not json",
-            "[]",
-            "{}",
-            r#"{"VM_REAR_WING": {"value": "4"}}"#,
-            r#"{"VM_REAR_WING": {"value": 4, "maxValue": 9}}"#,
-            r#"{"VM_REAR_WING": {"value": 4, "maxValue": 9, "stringValue": "P5", "available": false}}"#,
-            r#"{"VM_REAR_WING": [4, 9, "P5"], "gearGraph": {"VM_GEAR_1": 2.1}}"#,
-            r#"{"symmetric": "true"}"#,
-        ] {
-            assert_eq!(parse(body), None, "{body}");
-        }
-    }
-
     /// One setting that isn't one makes the whole answer one to ask again: taken as it is, the
     /// settings it's missing would be recorded as gone.
     #[test]

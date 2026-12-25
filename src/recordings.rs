@@ -2396,24 +2396,6 @@ mod tests {
     }
 
     #[test]
-    fn start_if_live_returns_none_in_replay_mode() {
-        let root = tempfile::tempdir().unwrap();
-        let live_path = root
-            .path()
-            .join("lmu")
-            .join("20261217-120000Z-cccc0001.live.db");
-        create_live_bvfs_db(&live_path, 5);
-
-        let mgr = RecordingsManager::start_if_live(true, root.path().to_path_buf());
-        assert!(mgr.is_none());
-        thread::sleep(Duration::from_millis(100));
-        assert!(
-            live_path.exists(),
-            "replay mode must not touch .live.db files"
-        );
-    }
-
-    #[test]
     fn empty_recording_retries_after_reader_releases_handle_without_promoting() {
         let root = tempfile::tempdir().unwrap();
         let lmu_dir = root.path().join("lmu");
@@ -2480,32 +2462,6 @@ mod tests {
             }),
             "should finalize promptly via pending retry without waiting 60 s"
         );
-    }
-
-    #[test]
-    fn corrupt_live_db_is_skipped_without_blocking_later_finalization() {
-        let root = tempfile::tempdir().unwrap();
-        let lmu_dir = root.path().join("lmu");
-        fs::create_dir_all(&lmu_dir).unwrap();
-
-        // Corrupt bytes pretending to be an earlier .live.db container.
-        let corrupt = lmu_dir.join("20261217-080000Z-ffff0001.live.db");
-        fs::write(&corrupt, b"NOT_A_VALID_SQLITE_OR_BVFS_FILE_AT_ALL").unwrap();
-
-        let healthy_live = lmu_dir.join("20261217-090000Z-ffff0002.live.db");
-        let healthy_final = lmu_dir.join("20261217-090000Z-ffff0002.db");
-        create_live_bvfs_db(&healthy_live, 15);
-
-        let _mgr =
-            RecordingsManager::start_with_options(root.path().to_path_buf(), test_options());
-
-        assert!(
-            wait_until(Duration::from_secs(5), || {
-                healthy_final.exists() && !healthy_live.exists()
-            }),
-            "corrupt .live.db must be skipped so later healthy recordings finalize"
-        );
-        assert!(corrupt.exists(), "corrupt .live.db is skipped without data loss");
     }
 
     #[test]

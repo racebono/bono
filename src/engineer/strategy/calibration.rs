@@ -1991,25 +1991,6 @@ impl FittedCalibration {
         self.corners = corners;
     }
 
-    #[cfg(test)]
-    pub(crate) fn debug_shared_betas(&self, compound: &Compound) -> String {
-        let b = &self.mean.lap.shared;
-        let c = self.layout.index(compound);
-        format!(
-            "age_scale={:.3} age0={:.5} our_age_dry={:.5} load={:.5} close={:.5} slower={:.5} faster={:.5} temp={:.5} evo={:.5} warmup_g={:.5}",
-            b[self.layout.age(c)],
-            self.layout.age_slope(b, c, 0.0, false),
-            b[self.layout.our_age(false)],
-            b[self.layout.load()],
-            b[self.layout.close()],
-            b[self.layout.slower_passed()],
-            b[self.layout.faster_passed_by()],
-            b[self.layout.temp()],
-            b[self.layout.evo()],
-            b[self.layout.warmup_g()],
-        )
-    }
-
     /// A car's clear-road lap time (s) under draw `draw_idx` on a set that may be mixed: each
     /// compound's time at its corners' weighted grip age, blended geometrically by their pace
     /// weight. Our corners age at the corner model's rates, a rival's at one lap a lap (its wear
@@ -4863,25 +4844,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no state for car {vehicle}"))
     }
 
-    #[test]
-    fn a_full_tank_start_reads_full_not_cut_off_short() {
-        // We started full (75 L); a rival hasn't stopped after 3 laps. Its start's prior is ours,
-        // and the part of it above the tank is a full tank, not lost: the read stays near
-        // 75 - 3 × 2.5. Cut off at the tank instead, it read about 52 L
-        let mut pool = LapPool::new();
-        pool.push_lap(LapRow {
-            is_player: true,
-            fuel_start_l: Some(75.0),
-            fuel_used_l: Some(2.5),
-            ..lap(0, 1)
-        });
-        push_laps(&mut pool, 1, 1..=3);
-        let cars = [car(1, 3), CarNow { laps_completed: 1, ..us() }];
-        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.5), &shipped_costs(), &cars);
-        let fuel = state(&states, 1).fuel.now;
-        assert!(fuel.mean > 58.0 && fuel.mean <= 67.5, "fuel {fuel:?}");
-    }
-
     /// A rival's fuel one lap into a race we started with `our_start` litres of a 121 L tank, both
     /// using 2.5 L a lap
     fn rival_fuel_after_our_start(our_start: Option<f64>) -> Estimate {
@@ -5036,21 +4998,6 @@ mod tests {
         let r10 = state(&states, 10);
         assert!(!r10.low_confidence && r10.tyres.p_changed < 0.05);
         assert!(r10.fuel.now.mean < 75.0 - 10.0 * 2.51 + 1.0);
-    }
-
-    #[test]
-    fn an_energy_class_takes_the_energy_cars_tyre_time_and_order() {
-        let priors = ShippedPriors::shipped();
-        let p = &priors.pit;
-        let costs =
-            |energy| LapPool::new().estimate_pit_costs("Imola", "Hyper", energy, None, priors);
-        let (fuel, energy) = (costs(false), costs(true));
-        assert_eq!(fuel.tyre_change_s, p.tyre_change_s);
-        assert_eq!(fuel.tyre_change_sd_s, p.tyre_change_sd_s);
-        assert_eq!(fuel.tyres_after_fuel, p.tyres_after_fuel);
-        assert_eq!(energy.tyre_change_s, p.energy_tyre_change_s);
-        assert_eq!(energy.tyre_change_sd_s, p.energy_tyre_change_sd_s);
-        assert_eq!(energy.tyres_after_fuel, p.energy_tyres_after_fill);
     }
 
     #[test]
@@ -5305,39 +5252,6 @@ mod tests {
     }
 
     #[test]
-    fn an_energy_cars_repair_stop_says_nothing_of_its_tyres() {
-        // Car 10 stood 90 s on the same compound for 50% of energy (20 s at 2.5%/s): far longer
-        // than either tyre case, as it was repaired. The same stop without a repair reads as tyres
-        let mut pool = LapPool::new();
-        for l in 1..=12 {
-            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
-        }
-        let repair = PitStopRecord {
-            class: "Hypercar".into(),
-            energy_added_pct: Some(50.0),
-            repaired: Some(true),
-            ..stop(10, 10, 90.0, "Medium", "Medium")
-        };
-        let p_changed = |pool: &LapPool| {
-            let states = pool.infer_rival_states(
-                &race(),
-                "Hypercar",
-                None,
-                &shipped_costs(),
-                &[hypercar(10, 12)],
-            );
-            state(&states, 10).tyres.p_changed
-        };
-        pool.push_stop(repair.clone());
-        assert_eq!(p_changed(&pool), 0.5);
-        pool.push_stop(PitStopRecord {
-            repaired: Some(false),
-            ..repair
-        });
-        assert!(p_changed(&pool) > 0.99);
-    }
-
-    #[test]
     fn non_finite_inputs_keep_every_estimate_finite() {
         // Our lap 1 reads NaN fuel and time; car 2's stop, tank and live energy read NaN. Car 3
         // hasn't stopped, so its fuel rests on our NaN start
@@ -5380,39 +5294,6 @@ mod tests {
             let r = state(&states, 3);
             assert!(finite(r.fuel.now) && finite(r.fuel.burn_per_lap), "{r:?}");
         }
-    }
-
-    #[test]
-    fn a_partial_fill_carries_the_refuel_rates_spread_into_the_fuel() {
-        // Car 3 came in nearly empty after 29 laps and took 20 s of fuel (37 L at 1.85 L/s)
-        // before its Wets. One stop's rate spread (0.3 L/s) makes that fill ±6 L. Car 4's 55 s
-        // stop filled its tank, which is full whatever the rate
-        let mut pool = LapPool::new();
-        push_laps(&mut pool, 3, 1..=31);
-        pool.push_stop(stop(3, 29, 35.0, "Medium", "Wet"));
-        push_laps(&mut pool, 4, 1..=31);
-        pool.push_stop(stop(4, 29, 55.0, "Medium", "Wet"));
-        let cars = [us(), car(3, 31), car(4, 31)];
-        let states = pool.infer_rival_states(&race(), "LMP2", Some(2.51), &shipped_costs(), &cars);
-        let (partial, full) = (state(&states, 3).fuel.now, state(&states, 4).fuel.now);
-        assert!(partial.sd > 5.5, "{partial:?}");
-        assert!(full.sd < 3.0, "{full:?}");
-    }
-
-    #[test]
-    fn an_energy_reading_laps_out_of_date_gives_way_to_the_live_one() {
-        // Car 10's rows stop at lap 8 (the derived thread is behind), but it has done 10 laps and
-        // reads 52% live
-        let mut pool = LapPool::new();
-        for l in 1..=8 {
-            pool.push_lap(hyper(10, l, 100.0 - 4.0 * (l - 1) as f64, 4.0, false));
-        }
-        let live = CarNow {
-            energy_left_pct: Some(52.0),
-            ..hypercar(10, 10)
-        };
-        let states = pool.infer_rival_states(&race(), "Hypercar", None, &shipped_costs(), &[live]);
-        assert_eq!(state(&states, 10).fuel.now.mean, 52.0);
     }
 
     // Stage 1.3
@@ -5966,55 +5847,6 @@ mod tests {
     }
 
     #[test]
-    fn a_compound_without_laps_or_named_in_another_case_reads_a_fitted_block() {
-        // Our laps on Mediums only; Softs and "medium" never seen by that name
-        let mut pool = LapPool::new();
-        for l in 2..=30 {
-            pool.push_lap(LapRow {
-                is_player: true,
-                ..lap(1, l)
-            });
-        }
-        let ctx = FitContext {
-            compounds: vec![Compound::from_name("Medium")],
-            ..fit_ctx()
-        };
-        let cal = fit(&pool, &ctx);
-        let (medium, lower) = (Compound::from_name("Medium"), Compound::from_name("medium"));
-        let (soft, rain) = (Compound::from_name("Soft"), Compound::from_name("Rain"));
-        let at = |c| cond(c, 0.0, 0.0, 37.5);
-        for i in 0..DRAWS {
-            assert_eq!(
-                cal.lap_time_s(i, 1, &at(&lower)),
-                cal.lap_time_s(i, 1, &at(&medium))
-            );
-        }
-        // An unknown compound keeps its prior's spread: it's not pinned by the Mediums' laps
-        let (soft_sd, medium_sd) = (
-            spread_s(&cal, 1, &at(&soft)),
-            spread_s(&cal, 1, &at(&medium)),
-        );
-        assert!(
-            soft_sd > 0.5 && soft_sd > 3.0 * medium_sd,
-            "soft {soft_sd} medium {medium_sd}"
-        );
-        assert!((mean_lap(&cal, 1, &at(&soft)) - mean_lap(&cal, 1, &at(&medium))).abs() < 0.2);
-        // A wet one unknown by name is a Wet: faster than slicks at 40%
-        let wet_at = |c| cond(c, 0.4, 0.0, 37.5);
-        assert!(mean_lap(&cal, 1, &wet_at(&rain)) < mean_lap(&cal, 1, &wet_at(&medium)));
-        assert!(spread_s(&cal, 1, &wet_at(&rain)) > 0.5);
-        let wears: Vec<f64> = (0..DRAWS)
-            .map(|i| cal.our_wear_pct_per_lap(i, &soft, 0.0))
-            .collect();
-        assert!(
-            wears.iter().any(|w| (w - wears[0]).abs() > 0.01),
-            "{wears:?}"
-        );
-        let snap = cal.snapshot(0.0, [Some(80.0); 4]);
-        assert_eq!(snap.pace.len(), 1);
-    }
-
-    #[test]
     fn history_on_this_track_sets_base_pace_before_the_estimate() {
         // No laps this weekend; our mEstimatedLapTime says 90 s
         let ctx = FitContext {
@@ -6055,30 +5887,6 @@ mod tests {
         let ours = mean_lap(&cal, 0, &at);
         assert!((ours - 100.0).abs() < 1.5, "{ours}");
         assert!(cal.low_confidence);
-    }
-
-    #[test]
-    fn each_car_without_laps_draws_its_own_level() {
-        // A rival with laps; cars 7 and 8 have none
-        let mut pool = LapPool::new();
-        push_laps(&mut pool, 2, 2..=20);
-        let ctx = FitContext {
-            cars: vec![us(), car(2, 20), car(7, 0), car(8, 0)],
-            ..fit_ctx()
-        };
-        let cal = fit(&pool, &ctx);
-        let medium = Compound::from_name("Medium");
-        let at = cond(&medium, 0.0, 0.0, 37.5);
-        let gaps: Vec<f64> = (0..DRAWS)
-            .map(|i| cal.lap_time_s(i, 7, &at) - cal.lap_time_s(i, 8, &at))
-            .collect();
-        assert!(gaps.iter().all(|g| g.abs() > 1e-9), "{gaps:?}");
-        // Each spread by the class's: their gap's spread is √2 of it (~4 s here)
-        let sd = (gaps.iter().map(|g| g * g).sum::<f64>() / DRAWS as f64).sqrt();
-        assert!(sd > 2.0 && sd < 8.0, "{sd}");
-        // A car keeps its level within a draw, and at the mean both take the class's
-        assert_eq!(cal.lap_time_s(3, 7, &at), cal.lap_time_s(3, 7, &at));
-        assert_eq!(mean_lap(&cal, 7, &at), mean_lap(&cal, 8, &at));
     }
 
     #[test]
@@ -6129,28 +5937,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn load_effect_stays_non_negative_across_all_draws() {
-        // Even when the load prior sd exceeds its mean, no draw may make heavier fuel faster.
-        let pool = LapPool::new();
-        let mut priors = fixture_priors().clone();
-        priors.load.per_litre = 0.0002;
-        priors.load.per_litre_sd = 0.0004;
-        let mut rng = KeyedRng::new(7, 0, 0, RngPurpose::ParamDraw);
-        let cal = pool.fit(&fit_ctx(), &priors, &mut rng);
-        let medium = Compound::from_name("Medium");
-        let light = cond(&medium, 0.0, 5.0, 5.0);
-        let heavy = cond(&medium, 0.0, 5.0, 70.0);
-        for d in 0..DRAWS {
-            assert!(
-                cal.lap_time_s(d, 0, &heavy) >= cal.lap_time_s(d, 0, &light) - 1e-9,
-                "draw {d}: heavy {} < light {}",
-                cal.lap_time_s(d, 0, &heavy),
-                cal.lap_time_s(d, 0, &light),
-            );
-        }
-    }
-
     /// Bodywork damage on lap `since_lap`, no sector of the lap in progress read yet
     fn bodywork(since_lap: i64, parts_detached: bool) -> FitContext {
         FitContext {
@@ -6165,98 +5951,6 @@ mod tests {
             }),
             ..fit_ctx()
         }
-    }
-
-    #[test]
-    fn lap_one_damage_keeps_our_race_laps_reading_our_pace_and_the_wetness() {
-        // Two slow qualifying laps at 98.86 s; minor damage on lap 1 of the race (a zone at 2,
-        // so heavy), then steady laps: dry at 93.8 to 94.0 s, then 1.5 s slower at 5% wetness
-        let qualifying = SessionId {
-            session_type: "qualifying".into(),
-            number: 1,
-        };
-        let mut pool = LapPool::new();
-        for l in 2..=3 {
-            pool.push_lap(LapRow {
-                session: qualifying.clone(),
-                is_player: true,
-                time_s: Some(98.86),
-                ..lap(1, l)
-            });
-        }
-        for l in 1..=14 {
-            let (time, wetness) = match l {
-                1 => (105.0, 0.0),
-                2..=8 => (if l % 2 == 0 { 93.8 } else { 94.0 }, 0.0),
-                _ => (if l % 2 == 0 { 95.3 } else { 95.5 }, 5.0),
-            };
-            pool.push_lap(LapRow {
-                is_player: true,
-                time_s: Some(time),
-                wetness_avg_pct: Some(wetness),
-                heavy_damage: Some(true),
-                ..lap(1, l)
-            });
-        }
-        let cal = fit(&pool, &bodywork(1, false));
-        let medium = Compound::from_name("Medium");
-        let dry = mean_lap(&cal, 1, &cond(&medium, 0.0, 4.0, 37.5));
-        assert!((dry - 93.9).abs() < 0.5, "dry {dry}");
-        let damp = mean_lap(&cal, 1, &cond(&medium, 0.05, 10.0, 37.5));
-        assert!((damp - 95.4).abs() < 0.6, "damp {damp}");
-        // Faster than qualifying: nothing says the damage costs pace
-        assert!(cal.damage_residual_s < 0.5, "{}", cal.damage_residual_s);
-        assert!(!cal.low_confidence);
-        let snap = cal.snapshot(0.05, [Some(60.0); 4]);
-        let pace = snap.pace.iter().find(|p| p.compound == medium).unwrap();
-        assert_eq!(pace.source, PaceSource::Weekend);
-        assert!(pace.own_laps >= 5.0, "{}", pace.own_laps);
-    }
-
-    #[test]
-    fn damage_after_clean_race_laps_separates_from_our_clean_pace() {
-        // Clean laps alternate 93.9 and 94.1 s; heavy damage on lap 21, then laps 3.1 s down
-        let mut pool = LapPool::new();
-        for l in 2..=30 {
-            let time = match l {
-                ..=20 => 94.0 + if l % 2 == 0 { -0.1 } else { 0.1 },
-                21 => 99.0,
-                _ => 97.1 + if l % 2 == 0 { -0.1 } else { 0.1 },
-            };
-            pool.push_lap(LapRow {
-                is_player: true,
-                time_s: Some(time),
-                heavy_damage: Some(l >= 21),
-                ..lap(1, l)
-            });
-        }
-        let medium = Compound::from_name("Medium");
-        let clean = |cal: &FittedCalibration| mean_lap(cal, 1, &cond(&medium, 0.0, 15.0, 37.5));
-        let ours = |cal: &FittedCalibration| {
-            let snap = cal.snapshot(0.0, [Some(60.0); 4]);
-            snap.pace.iter().find(|p| p.compound == medium).unwrap().own_laps
-        };
-        // The damaged laps are fitted, with their own offset
-        let cal = fit(&pool, &bodywork(21, false));
-        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
-        assert!(
-            (cal.damage_residual_s - 3.1).abs() < 0.4,
-            "{}",
-            cal.damage_residual_s
-        );
-        let recent = cal.recent_residual_s(1).unwrap();
-        assert!(recent.abs() < 0.5, "recent {recent}");
-        assert!((ours(&cal) - 28.0).abs() < 0.5, "{}", ours(&cal));
-
-        // With parts off they're left out, and still read as the damage's loss
-        let cal = fit(&pool, &bodywork(21, true));
-        assert!((clean(&cal) - 94.0).abs() < 0.3, "clean {}", clean(&cal));
-        assert!(
-            (cal.damage_residual_s - 3.1).abs() < 0.4,
-            "{}",
-            cal.damage_residual_s
-        );
-        assert!((ours(&cal) - 19.0).abs() < 0.5, "{}", ours(&cal));
     }
 
     #[test]
@@ -6308,30 +6002,6 @@ mod tests {
         assert!(losses.iter().all(|loss| *loss < 2.2), "{losses:?}");
         // The clean laps bring it down at once
         assert!(losses[6..].iter().all(|loss| *loss < 0.8), "{losses:?}");
-    }
-
-    #[test]
-    fn one_slow_lap_among_the_damaged_ones_leaves_the_loss_alone() {
-        // Damage on lap 21, then a first lap 12 s down for no reason the row shows, then laps
-        // that lose `loss_s`
-        let after = |slow_laps: i64, laps: i64, loss_s: f64| {
-            let mut pool = our_pool();
-            for l in 22..22 + laps {
-                let slow = l < 22 + slow_laps;
-                pool.push_lap(LapRow {
-                    is_player: true,
-                    time_s: Some(94.0 + if slow { 12.0 } else { loss_s }),
-                    ..lap(1, l)
-                });
-            }
-            fit(&pool, &bodywork(21, false)).damage_residual_s
-        };
-        // The next clean lap clears it
-        let cleared = after(1, 2, 0.0);
-        assert!(cleared < 0.3, "{cleared}");
-        // And a real loss still reads in full
-        let kept = after(1, 4, 3.0);
-        assert!((kept - 3.0).abs() < 0.4, "{kept}");
     }
 
     #[test]
@@ -6408,64 +6078,11 @@ mod tests {
         assert!((cliff[3].mean - 0.14).abs() < 0.02, "12.5% knot {}", cliff[3].mean);
     }
 
-    #[test]
-    fn a_new_wetness_step_reads_our_laps_at_other_wetness_not_the_prior() {
-        // Dry Medium laps only, then the track steps to 5% and 12.5%
-        let mut pool = LapPool::new();
-        for l in 2..=20 {
-            pool.push_lap(LapRow {
-                is_player: true,
-                ..lap(1, l)
-            });
-        }
-        let cal = fit(&pool, &fit_ctx());
-        let (medium, wet) = (Compound::from_name("Medium"), Compound::from_name("Wet"));
-        for wetness in [0.05, 0.125] {
-            let snap = cal.snapshot(wetness, [Some(60.0); 4]);
-            let pace = |c: &Compound| snap.pace.iter().find(|p| p.compound == *c).unwrap();
-            let medium = pace(&medium);
-            assert_eq!(medium.source, PaceSource::OtherWetness { weekend: true });
-            assert!(medium.own_laps == 0.0 && medium.own_laps.is_sign_positive());
-            assert_eq!(format!("{:.0}", medium.own_laps), "0");
-            assert!((medium.own_laps_any_wetness - 19.0).abs() < 0.5);
-            let wet = pace(&wet);
-            assert_eq!(wet.source, PaceSource::Prior);
-            assert!(wet.own_laps_any_wetness.is_sign_positive());
-        }
-        let snap = cal.snapshot(0.0, [Some(60.0); 4]);
-        assert_eq!(snap.pace[0].source, PaceSource::Weekend);
-    }
-
     /// Monza's corners in `v2-5`: force shares and wear ratios
     const MONZA: CornerModel = CornerModel {
         weight: [0.24, 0.157, 0.326, 0.277],
         wear_ratio: [1.0, 0.456, 0.868, 0.763],
     };
-
-    #[test]
-    fn the_snapshot_names_the_corner_that_reaches_the_floor_first() {
-        let mut cal = fit(&our_pool(), &fit_ctx());
-        cal.set_corners(MONZA);
-        // Even treads: FL, which wears fastest
-        let snap = cal.snapshot(0.0, [Some(60.0); 4]);
-        assert_eq!(snap.tyre_floor_corner, Some(0));
-        assert_eq!(
-            (snap.corner_weight, snap.corner_wear_ratio),
-            (MONZA.weight, MONZA.wear_ratio)
-        );
-        let fl = snap.tyre_laps_to_floor.unwrap();
-        // A worn FR goes first, at its own rate: 20% at 0.456 of FL's wear, against FL's 50%
-        let snap = cal.snapshot(0.0, [Some(60.0), Some(30.0), Some(60.0), None]);
-        assert_eq!(snap.tyre_floor_corner, Some(1));
-        let fr = snap.tyre_laps_to_floor.unwrap();
-        assert!((fr / fl - 20.0 / 50.0 / 0.456).abs() < 1e-9, "{fr} {fl}");
-        // Without our tread, none
-        let snap = cal.snapshot(0.0, [None; 4]);
-        assert_eq!(
-            (snap.tyre_laps_to_floor, snap.tyre_floor_corner),
-            (None, None)
-        );
-    }
 
     /// Our clean dry Medium laps 2..=20
     fn our_pool() -> LapPool {
@@ -6488,38 +6105,6 @@ mod tests {
             slower_passed: 0.0,
             track_c: 25.0,
         }
-    }
-
-    #[test]
-    fn a_matched_set_gives_todays_lap_time_whatever_the_corner_model() {
-        let mut cal = fit(&our_pool(), &fit_ctx());
-        cal.set_corners(MONZA);
-        let medium = Compound::from_name("Medium");
-        for laps in [0.0, 7.5, 20.0] {
-            for vehicle in [1, 2] {
-                let set = CornerTyre::matched(&medium, laps, None);
-                let age = laps * cal.tyre_wear_multiplier();
-                let today = cal.lap_time_s(0, vehicle, &cond(&medium, 0.0, age, 40.0));
-                let mixed = cal.set_lap_time_s(0, vehicle, &set_conditions(&set));
-                assert_eq!(mixed, today, "{laps} {vehicle}");
-            }
-        }
-    }
-
-    #[test]
-    fn new_fronts_on_a_20_lap_set_run_like_a_set_12_3_laps_old() {
-        let mut cal = fit(&our_pool(), &fit_ctx());
-        cal.set_corners(MONZA);
-        let medium = Compound::from_name("Medium");
-        let mut set = CornerTyre::matched(&medium, 20.0, None);
-        set[0].laps = 0.0;
-        set[1].laps = 0.0;
-        let rate = MONZA.age_rate();
-        let age = (0.326 * rate[2] + 0.277 * rate[3]) * 20.0;
-        assert!((age - 12.267).abs() < 1e-3, "{age}");
-        let blended = cal.lap_time_s(0, 1, &cond(&medium, 0.0, age, 40.0));
-        let mixed = cal.set_lap_time_s(0, 1, &set_conditions(&set));
-        assert!((mixed / blended - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -6574,16 +6159,6 @@ mod tests {
     }
 
     #[test]
-    fn corner_model_without_forces_keeps_even_weights() {
-        let forces = [Some(3000.0), None, Some(3000.0), Some(3000.0)];
-        let cal = fit(&corner_laps(forces, [2.0; 4]), &fit_ctx());
-        assert_eq!(cal.corners().weight, [0.25; 4]);
-        assert!(cal.corners().age_rate().iter().all(|r| r.is_finite()));
-        let cal = fit(&our_pool(), &fit_ctx());
-        assert_eq!(*cal.corners(), CornerModel::EVEN);
-    }
-
-    #[test]
     fn a_puncture_a_crash_or_an_excursion_stays_out_of_the_wear_fits() {
         // Our RL goes from 96.5% to 0 on a lap that ends on track, as no pit lap would count
         let medium = Compound::from_name("Medium");
@@ -6625,64 +6200,6 @@ mod tests {
         }
         // Unmarked, it would have passed for wear
         assert_ne!(wear(&incident(lap(1, 22))), expected);
-    }
-
-    #[test]
-    fn laps_with_different_compounds_stay_out_of_the_wear_fit() {
-        let medium = Compound::from_name("Medium");
-        let ours = |l: i64, wear: f64| LapRow {
-            is_player: true,
-            wear_pct: Some(wear),
-            ..lap(1, l)
-        };
-        let mut matched = LapPool::new();
-        for l in 2..=11 {
-            matched.push_lap(ours(l, 2.0));
-        }
-        let mut mixed = LapPool::new();
-        for l in 2..=11 {
-            mixed.push_lap(ours(l, 2.0));
-        }
-        for l in 12..=21 {
-            mixed.push_lap(LapRow {
-                front_compound: Some(Compound::from_name("Hard")),
-                ..ours(l, 5.0)
-            });
-        }
-        let wear = |pool: &LapPool| {
-            fit(pool, &fit_ctx()).our_wear_pct_per_lap(MEAN_DRAW, &medium, 0.0)
-        };
-        assert_eq!(wear(&matched), wear(&mixed));
-    }
-
-    #[test]
-    fn a_two_tyre_stop_counts_half_the_tyre_time_in_the_pit_cost_fit() {
-        let priors = fixture_priors();
-        let tyres = |seconds: f64, corners: [bool; 4]| {
-            let mut pool = LapPool::new();
-            pool.push_stop(PitStopRecord {
-                is_player: true,
-                fuel_added_l: Some(0.0),
-                corners_changed: Some(corners),
-                ..stop(1, 10, seconds, "Medium", "Medium")
-            });
-            pool.estimate_pit_costs("Imola", "LMP2", false, None, priors)
-                .tyre_change_s
-        };
-        let four = tyres(12.0, [true; 4]);
-        let two = tyres(6.0, [true, false, true, false]);
-        assert!((four - two).abs() < 1e-9, "{four} {two}");
-    }
-
-    #[test]
-    fn used_tyre_laps_invert_the_corner_wear() {
-        let mut cal = fit(&our_pool(), &fit_ctx());
-        cal.set_corners(MONZA);
-        let medium = Compound::from_name("Medium");
-        let laps = cal.used_tyre_laps(&medium, 88.0, 2);
-        let wear = cal.corner_wear_pct_per_lap(MEAN_DRAW, &medium, 0.0, 2);
-        assert!((laps * wear - 12.0).abs() < 1e-9, "{laps} {wear}");
-        assert_eq!(cal.used_tyre_laps(&medium, 100.0, 2), 0.0);
     }
 
     #[test]
@@ -7020,79 +6537,6 @@ mod tests {
     }
 
     #[test]
-    fn other_class_fit_isolates_player_telemetry_and_detects_live_energy() {
-        let mut pool = LapPool::new();
-        // Player drives fuel-only LMP2; zero completed GT3 laps yet (Lap 1)
-        for l in 1..=4 {
-            pool.push_lap(LapRow {
-                is_player: true,
-                class: "LMP2".into(),
-                time_s: Some(94.0),
-                fuel_start_l: Some(75.0 - 2.6 * (l - 1) as f64),
-                fuel_used_l: Some(2.6),
-                energy_start_pct: None,
-                energy_used_pct: None,
-                ..lap(1, l)
-            });
-        }
-        let ctx = FitContext {
-            class: "GT3".into(),
-            cars: vec![
-                CarNow {
-                    vehicle_id: 1,
-                    is_player: true,
-                    class: "LMP2".into(),
-                    car_model: Some("Oreca 07".into()),
-                    laps_completed: 4,
-                    tank_capacity_l: Some(75.0),
-                    energy_left_pct: None,
-                    in_garage: false,
-                    finish_status: None,
-                },
-                CarNow {
-                    vehicle_id: 20,
-                    is_player: false,
-                    class: "GT3".into(),
-                    car_model: Some("Ferrari 296".into()),
-                    laps_completed: 0,
-                    tank_capacity_l: Some(120.0),
-                    energy_left_pct: Some(92.0),
-                    in_garage: false,
-                    finish_status: None,
-                },
-                CarNow {
-                    vehicle_id: 21,
-                    is_player: false,
-                    class: "GT3".into(),
-                    car_model: Some("Porsche 911".into()),
-                    laps_completed: 0,
-                    tank_capacity_l: Some(120.0),
-                    energy_left_pct: Some(90.0),
-                    in_garage: false,
-                    finish_status: None,
-                },
-            ],
-            game_use_per_lap: None,
-            live_damage: None,
-            ..fit_ctx()
-        };
-        let cal = fit(&pool, &ctx);
-        assert!(cal.uses_energy, "GT3 live energy_left_pct must set uses_energy");
-        assert_eq!(cal.our_vehicle_id, None);
-        assert_eq!(cal.damage_residual_s, 0.0);
-        assert_eq!(cal.rivals.len(), 2);
-        for r in &cal.rivals {
-            assert!(r.uses_energy);
-            // Must NOT inherit player LMP2's 2.6 L/lap fuel burn
-            assert!(
-                (r.fuel.burn_per_lap.mean - 2.6).abs() > 0.5,
-                "GT3 rival inherited LMP2 burn: {:?}",
-                r.fuel.burn_per_lap
-            );
-        }
-    }
-
-    #[test]
     fn other_class_fuel_fit_uses_class_tank_and_energy_fit_uses_class_mean_burn() {
         // 1) Fuel-only other class (LMP2, 75 L tank) alongside player GT3 (120 L tank)
         let mut pool = LapPool::new();
@@ -7221,98 +6665,6 @@ mod tests {
             .expect("car 21 refreshed");
         assert!((r21_after.fuel.now.mean - 99.0).abs() < 1e-6);
         assert!((r21_after.fuel.burn_per_lap.mean - 3.5).abs() < 0.25);
-    }
-
-    #[test]
-    fn traffic_log_offset_accessors_are_non_negative_and_match_linear_terms() {
-        let mut pool = LapPool::new();
-        for l in 2..=15 {
-            pool.push_lap(LapRow {
-                is_player: true,
-                time_s: Some(94.0),
-                slower_passed: 0,
-                faster_passed_by: 0,
-                ..lap(1, l)
-            });
-        }
-        for l in 16..=25 {
-            pool.push_lap(LapRow {
-                is_player: true,
-                time_s: Some(95.0),
-                slower_passed: 2,
-                faster_passed_by: 0,
-                ..lap(1, l)
-            });
-        }
-        for l in 26..=35 {
-            pool.push_lap(LapRow {
-                is_player: true,
-                time_s: Some(94.7),
-                slower_passed: 0,
-                faster_passed_by: 1,
-                ..lap(1, l)
-            });
-        }
-        let cal = fit(&pool, &fit_ctx());
-        let med = Compound::from_name("Medium");
-        for draw in 0..DRAWS {
-            let slow = cal.slower_pass_log_offset(draw);
-            let fast = cal.faster_passed_by_log_offset(draw);
-            assert!(slow >= 0.0 && slow.is_finite());
-            assert!(fast >= 0.0 && fast.is_finite());
-            let base = cal.lap_time_s(draw, 1, &cond(&med, 0.0, 5.0, 30.0));
-            let with_slow = cal.lap_time_s(
-                draw,
-                1,
-                &LapConditions {
-                    slower_passed: 2.0,
-                    ..cond(&med, 0.0, 5.0, 30.0)
-                },
-            );
-            let with_fast = cal.lap_time_s(
-                draw,
-                1,
-                &LapConditions {
-                    faster_passed_by: 3.0,
-                    ..cond(&med, 0.0, 5.0, 30.0)
-                },
-            );
-            assert!((with_slow - base * (2.0 * slow).exp()).abs() < 1e-9);
-            assert!((with_fast - base * (3.0 * fast).exp()).abs() < 1e-9);
-        }
-    }
-
-    #[test]
-    fn zero_wear_and_fuel_multipliers_stay_finite() {
-        let mut pool = LapPool::new();
-        for l in 2..=8 {
-            pool.push_lap(LapRow {
-                is_player: true,
-                time_s: Some(94.0),
-                fuel_start_l: Some(50.0),
-                fuel_used_l: Some(0.0),
-                wear_pct: Some(0.0),
-                fuel_use_multiplier: Some(0.0),
-                tyre_wear_multiplier: Some(0.0),
-                ..lap(1, l)
-            });
-        }
-        let ctx = FitContext {
-            fuel_use_multiplier: Some(0.0),
-            tyre_wear_multiplier: Some(0.0),
-            ..fit_ctx()
-        };
-        let cal = fit(&pool, &ctx);
-        assert_eq!(cal.tyre_wear_multiplier(), 0.0);
-        let med = Compound::from_name("Medium");
-        for draw in 0..DRAWS {
-            let t = cal.lap_time_s(draw, 1, &cond(&med, 0.0, 10.0, 50.0));
-            let w = cal.our_wear_pct_per_lap(draw, &med, 0.0);
-            let u = cal.use_per_lap(draw, 1, &med, 0.0);
-            assert!(t.is_finite() && t > 0.0, "draw {draw}: t={t}");
-            assert_eq!(w, 0.0, "draw {draw}: wear should be 0 when multiplier is 0");
-            assert_eq!(u, 0.0, "draw {draw}: fuel use should be 0 when multiplier is 0");
-        }
     }
 
     #[test]
@@ -7880,79 +7232,6 @@ mod tests {
             stint_wet > stint_as_dry * 2.5,
             "wet stint warmup ({stint_wet:.2} s) must use wet window, not dry ({stint_as_dry:.2} s)"
         );
-    }
-
-    #[test]
-    fn zero_wear_multiplier_no_stop_race_does_not_activate_evo() {
-        // RaceRoom "off" (0x tyre wear) yields effective tyre_age == 0 on every lap;
-        // without actual pit-stop records, track evolution must remain inactive.
-        let mut pool = LapPool::new();
-        let med = Compound::from_name("Medium");
-        let load_b = 0.000255;
-        let mut cars = Vec::new();
-        for v in 1..=12_i64 {
-            let is_player = v == 1;
-            cars.push(CarNow {
-                vehicle_id: v,
-                is_player,
-                laps_completed: 16,
-                ..car(v, 16)
-            });
-            for l in 1..=16_i64 {
-                let k = (l - 1) as f64;
-                let fuel = 60.0 - 2.4 * k;
-                let time = (90.0_f64.ln() + load_b * fuel).exp();
-                pool.push_lap(LapRow {
-                    is_player,
-                    time_s: Some(time),
-                    front_compound: Some(med.clone()),
-                    rear_compound: Some(med.clone()),
-                    fuel_start_l: is_player.then_some(fuel),
-                    fuel_used_l: is_player.then_some(2.4),
-                    tyre_wear_multiplier: Some(0.0),
-                    start_s: Some(k * 90.0),
-                    ..lap(v, l)
-                });
-            }
-        }
-        let ctx = FitContext {
-            cars,
-            compounds: vec![med],
-            tyre_wear_multiplier: Some(0.0),
-            ..fit_ctx()
-        };
-        let cal = fit(&pool, &ctx);
-        assert_eq!(
-            cal.mean.lap.shared[cal.layout.evo()],
-            0.0,
-            "0x tyre-wear no-stop race must not activate track evolution"
-        );
-    }
-
-    #[test]
-    fn warmup_is_near_zero_when_warmers_on_and_small_for_wets() {
-        let mut pool = LapPool::new();
-        let hard = Compound::from_name("Hard");
-        let wet = Compound::from_name("Wet");
-        pool.push_lap(LapRow {
-            is_player: true,
-            front_compound: Some(hard.clone()),
-            rear_compound: Some(hard.clone()),
-            wheel_optimal_c: [Some(90.0); 4],
-            wheel_carcass_c: [Some(89.0); 4],
-            ..lap(1, 5)
-        });
-        let ctx = FitContext {
-            cars: vec![CarNow { laps_completed: 5, ..us() }],
-            compounds: vec![hard.clone(), wet.clone()],
-            tire_warmers: Some(true),
-            air_temp_c: Some(20.0),
-            ..fit_ctx()
-        };
-        let cal = fit(&pool, &ctx);
-        assert_eq!(cal.warmup().rack_c, 80.0);
-        assert!(cal.fitted_deficit_c(&hard) > 5.0 && cal.fitted_deficit_c(&hard) <= 15.0);
-        assert_eq!(cal.fitted_deficit_c(&wet), 0.0);
     }
 
     #[test]

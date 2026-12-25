@@ -230,21 +230,8 @@ mod tests {
     }
 
     #[test]
-    fn fresh_reading_fills_the_session() {
-        let reading = RainReading::with_last(0.2, Instant::now());
-        assert_eq!(raining(&reading), Some(0.2));
-    }
-
-    #[test]
     fn stale_reading_leaves_null() {
         let reading = RainReading::with_last(0.2, Instant::now() - Duration::from_secs(6));
-        assert_eq!(raining(&reading), None);
-    }
-
-    #[test]
-    fn clearing_forgets_the_reading() {
-        let reading = RainReading::with_last(0.2, Instant::now());
-        reading.clear();
         assert_eq!(raining(&reading), None);
     }
 

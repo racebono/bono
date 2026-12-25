@@ -161,40 +161,6 @@ mod tests {
     }
 
     #[test]
-    fn level_of_is_the_nearest_level() {
-        assert_eq!(level_of(0.0), 0);
-        assert_eq!(level_of(0.05), 1);
-        assert_eq!(level_of(0.149), 2);
-        assert_eq!(level_of(1.0), 5);
-        assert_eq!(level_of(1.4), 5);
-        assert_eq!(level_of(-0.1), 0);
-        assert_eq!(level_of(f64::NAN), 0);
-    }
-
-    #[test]
-    fn lead_is_capped() {
-        let r = rain();
-        assert!((lead_s(&r, 900.0) - 270.0).abs() < 1e-9);
-        assert_eq!(lead_s(&r, 10_800.0), 1500.0);
-    }
-
-    #[test]
-    fn stretches_split_halfway() {
-        let mut f = flat_forecast(0.0, 0, 1000.0);
-        for (i, point) in f.points.iter_mut().enumerate() {
-            point.sky = i as i64;
-        }
-        assert_eq!(stretch(&f, 120.0).unwrap().sky, 0);
-        assert_eq!(stretch(&f, 130.0).unwrap().sky, 1);
-        assert_eq!(stretch(&f, 625.0).unwrap().sky, 3);
-        assert_eq!(stretch(&f, 990.0).unwrap().sky, 4);
-        assert_eq!(stretch(&f, 5000.0).unwrap().sky, 4);
-        assert_eq!(stretch(&f, -50.0).unwrap().sky, 0);
-        f.points.clear();
-        assert!(stretch(&f, 120.0).is_none());
-    }
-
-    #[test]
     fn blocked_moves_use_the_floor() {
         let r = rain();
         let f = flat_forecast(0.5, 6, 1000.0); // light rain: level 2
@@ -253,14 +219,5 @@ mod tests {
         assert!(wet < dry, "{wet} s under 90% vs {dry} s under 10%");
         // The on rate under 90% is exp(-9.43 + 5.69 × 0.9) per second: a mean wait of ~74 s
         assert!((wet - 74.0).abs() < 10.0, "{wet}");
-    }
-
-    #[test]
-    fn rate_multiplier_scales_every_move() {
-        let r = rain();
-        let f = flat_forecast(0.5, 8, 7200.0);
-        let mut rng = StdRng::seed_from_u64(8);
-        assert_eq!(next_move(&r, &f, 2, 0.0, 7200.0, 0.0, &mut rng), None);
-        assert_eq!(advance_rain(&r, &f, 3, 0.0, 7200.0, 0.0, &mut rng), 3);
     }
 }

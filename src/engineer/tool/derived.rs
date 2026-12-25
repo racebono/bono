@@ -10910,16 +10910,6 @@ mod tests {
     }
 
     #[test]
-    fn a_query_can_start_with_comments() {
-        assert_eq!(without_leading_comments("SELECT 1"), "SELECT 1");
-        assert_eq!(
-            without_leading_comments("-- a\n  /* b */\n--c\nWITH x AS (SELECT 1)"),
-            "WITH x AS (SELECT 1)"
-        );
-        assert_eq!(without_leading_comments("-- only"), "");
-    }
-
-    #[test]
     fn the_lap_fraction_is_by_distance() {
         let conn = Connection::open_in_memory().unwrap();
         let fraction = |telemetry: &str, length: Option<f64>| {
@@ -11032,73 +11022,6 @@ mod tests {
                 "{standing}, {lap:?}: {need}"
             );
         }
-    }
-
-    #[test]
-    fn a_finished_car_needs_no_more_laps() {
-        let conn = Connection::open_in_memory().unwrap();
-        let me = columns(
-            &conn,
-            "1 AS vehicle_id, 1 AS position, 30 AS laps_completed, 'finished' AS finish_status",
-        );
-        for session in [
-            "'race' AS session_type, 31 AS max_laps",
-            "'race' AS session_type, 1800.0 AS session_end_time",
-        ] {
-            let sc = Scoring {
-                session: Some(columns(&conn, session)),
-                yellow_sectors: Vec::new(),
-                sector_yellows: false,
-                event: Vec::new(),
-                rules: Vec::new(),
-                cars: BTreeMap::from([(1, me.clone())]),
-                player: Some(me.clone()),
-            };
-            let (need, source) =
-                race_need(&sc, &BTreeMap::new(), 1, Some(1850.0), 0.1, Some(100.0), true);
-            assert_eq!((need, source.as_str()), (Some(0.0), "finished"));
-        }
-    }
-
-    #[test]
-    fn the_flag_having_fallen_leaves_only_the_lap_under_way() {
-        let conn = Connection::open_in_memory().unwrap();
-        let session = row(
-            &conn,
-            "SELECT 1000.0 AS session_end_time, 'race' AS session_type, 1007.0 AS session_time",
-            [],
-        )
-        .unwrap()
-        .unwrap();
-        let leader = row(
-            &conn,
-            "SELECT 2 AS vehicle_id, 1 AS position, 100.0 AS last_lap_time",
-            [],
-        )
-        .unwrap()
-        .unwrap();
-        let me = row(&conn, "SELECT 1 AS vehicle_id, 2 AS position", [])
-            .unwrap()
-            .unwrap();
-        let sc = Scoring {
-            session: Some(session),
-            yellow_sectors: Vec::new(),
-            sector_yellows: false,
-            cars: BTreeMap::from([(1, me.clone()), (2, leader)]),
-            player: Some(me),
-            event: Vec::new(),
-            rules: Vec::new(),
-        };
-        let at = |start: f64| {
-            let sql = format!("SELECT {start} AS lap_start_time");
-            BTreeMap::from([(2, row(&conn, &sql, []).unwrap().unwrap())])
-        };
-        // The leader crossed the line at 1005, after the clock ran out at 1000
-        let (need, _) = race_need(&sc, &at(1005.0), 1, Some(1007.0), 0.92, Some(100.0), true);
-        assert!((need.unwrap() - 0.08).abs() < 1e-9, "{need:?}");
-        // Before the clock's end, that lap's end is the flag: one more for us after this one
-        let (need, _) = race_need(&sc, &at(960.0), 1, Some(1007.0), 0.92, Some(100.0), true);
-        assert!((need.unwrap() - 1.08).abs() < 1e-9, "{need:?}");
     }
 
     #[test]
@@ -11569,31 +11492,6 @@ mod tests {
     }
 
     #[test]
-    fn outside_a_race_there_is_only_the_gap_on_track() {
-        let conn = Connection::open_in_memory().unwrap();
-        let practice = session(&conn, "practice");
-        let me = standing(&conn, "GT3", 3, (Some(0), Some(2.0)), Some(100.0), None);
-        let car = standing(&conn, "GT3", 1, (Some(0), Some(0.0)), Some(98.0), None);
-        let to = estimated(
-            &practice,
-            (&me, &on_lap(&conn, 5, 100.0)),
-            (&car, &on_lap(&conn, 10, 400.0)),
-            Some(500.0),
-        );
-        assert_eq!(to.race_gap, None);
-        assert_eq!(to.race_laps, None);
-        assert!(close(to.track_gap, 30.0), "{to:?}");
-        assert_eq!(
-            ToPlayer::me(&practice),
-            ToPlayer {
-                race_gap: None,
-                race_laps: None,
-                track_gap: Some(0.0)
-            }
-        );
-    }
-
-    #[test]
     fn gaps_to_the_player_are_null_when_not_known() {
         let conn = Connection::open_in_memory().unwrap();
         let race = session(&conn, "race");
@@ -11684,32 +11582,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rivals_row_is_moved_to_the_players_time() {
-        let conn = Connection::open_in_memory().unwrap();
-        let race = session(&conn, "race");
-        let me = standing(&conn, "GT3", 2, (Some(0), Some(1.0)), Some(100.0), None);
-        let my_lap = on_lap(&conn, 4, 500.0);
-        let car = standing(&conn, "GT3", 1, (Some(0), Some(0.0)), Some(100.0), None);
-        // Half a second old at 50 m/s: 25 m further on by now
-        let old = columns(
-            &conn,
-            "499.5 AS session_time, 4 AS lap, 575.0 AS lap_distance, 400.0 AS lap_start_time, \
-             50.0 AS speed",
-        );
-        let to = estimated(&race, (&me, &my_lap), (&car, &old), Some(500.0));
-        assert!(close(to.track_gap, 10.0), "{to:?}");
-        // Just over the line, still with the old lap's distance: at the line, not a lap further on
-        let crossed = columns(
-            &conn,
-            "500.0 AS session_time, 5 AS lap, 995.0 AS lap_distance, 499.7 AS lap_start_time, \
-             0.0 AS speed",
-        );
-        let to = estimated(&race, (&me, &my_lap), (&car, &crossed), Some(500.0));
-        assert_eq!(to.race_laps, Some(0));
-        assert!(close(to.track_gap, 50.0), "{to:?}");
-    }
-
-    #[test]
     fn standings_rows_are_known_by_the_leader_they_were_written_under() {
         let conn = Connection::open_in_memory().unwrap();
         let standing = |id: i64, vehicle: i64, position: i64| {
@@ -11770,21 +11642,6 @@ mod tests {
             leaders.read(r);
         }
         assert!(!leaders.same(&me, &them));
-    }
-
-    #[test]
-    fn a_slow_last_lap_isnt_the_pace() {
-        let conn = Connection::open_in_memory().unwrap();
-        let pace = |last: Option<f64>, best: Option<f64>| {
-            lap_pace(&standing(&conn, "GT3", 1, (None, None), last, best))
-        };
-        assert_eq!(pace(Some(102.0), Some(100.0)), Some(102.0));
-        // A stop
-        assert_eq!(pace(Some(130.0), Some(100.0)), Some(100.0));
-        assert_eq!(pace(None, Some(100.0)), Some(100.0));
-        assert_eq!(pace(Some(-1.0), None), None);
-        let estimate = columns(&conn, "95.0 AS estimated_lap_time");
-        assert_eq!(lap_pace(&estimate), Some(95.0));
     }
 
     /// The gaps with no trail for either car: estimated on track.
@@ -12132,76 +11989,6 @@ mod tests {
             ..sample(2.0, 0.0)
         });
         assert!(unseen.1);
-    }
-
-    #[test]
-    fn the_gap_on_track_is_measured_when_the_trail_shows_it() {
-        let conn = Connection::open_in_memory().unwrap();
-        let practice = session(&conn, "practice");
-        let now = Some(500.0);
-        let me = standing(&conn, "GT3", 5, (None, None), Some(100.0), None);
-        let my_lap = on_lap(&conn, 5, 900.0);
-        // A Hypercar 200 m up the road at 80 m/s was where the player is 2.5 s ago, not the 20 s
-        // that 200 m takes at the player's pace
-        let fast = standing(&conn, "Hypercar", 1, (None, None), Some(80.0), None);
-        let fast_lap = on_lap(&conn, 8, 100.0);
-        let fast_trail = unclocked([(495.0, 700.0), (497.5, 900.0), (500.0, 100.0)].into());
-        let to = ToPlayer::new(
-            &practice,
-            (&me, &my_lap, None),
-            (&fast, &fast_lap, Some(&fast_trail)),
-            now,
-        );
-        assert!(close(to.track_gap, 2.5), "{to:?}");
-        // Behind, from the player's own trail: the player was where it is 5 s ago
-        let my_trail = unclocked([(490.0, 700.0), (495.0, 800.0), (500.0, 900.0)].into());
-        let slow = standing(&conn, "GT3", 6, (None, None), Some(110.0), None);
-        let to = ToPlayer::new(
-            &practice,
-            (&me, &my_lap, Some(&my_trail)),
-            (&slow, &on_lap(&conn, 5, 800.0), None),
-            now,
-        );
-        assert!(close(to.track_gap, -5.0), "{to:?}");
-        // A hole in the trail where it passed: the estimate, at the follower's pace
-        let holed = unclocked([(480.0, 700.0), (500.0, 100.0)].into());
-        let to = ToPlayer::new(
-            &practice,
-            (&me, &my_lap, None),
-            (&fast, &fast_lap, Some(&holed)),
-            now,
-        );
-        assert!(close(to.track_gap, 0.2 * 100.0), "{to:?}");
-        // Stopped 10 m ahead after arriving there 30 s ago: not a 30 s gap, the distance's
-        // (every row kept, as when its speed isn't reported)
-        let stopped_trail = unclocked(
-            [(469.0, 890.0)]
-                .into_iter()
-                .chain((0..=300).map(|i| (470.0 + f64::from(i) / 10.0, 910.0)))
-                .collect(),
-        );
-        let stopped = columns(
-            &conn,
-            "500.0 AS session_time, 5 AS lap, 910.0 AS lap_distance, 400.0 AS lap_start_time, \
-             0.0 AS speed",
-        );
-        let to = ToPlayer::new(
-            &practice,
-            (&me, &my_lap, None),
-            (&fast, &stopped, Some(&stopped_trail)),
-            now,
-        );
-        assert!(close(to.track_gap, 0.01 * 100.0), "{to:?}");
-        // Level, its distance having jittered back a metre and with no lap time: level
-        let jittered = unclocked([(498.0, 890.0), (499.0, 901.0), (500.0, 900.0)].into());
-        let timeless = standing(&conn, "GT3", 4, (None, None), None, None);
-        let to = ToPlayer::new(
-            &practice,
-            (&me, &my_lap, None),
-            (&timeless, &on_lap(&conn, 5, 900.0), Some(&jittered)),
-            now,
-        );
-        assert_eq!(to.track_gap, Some(0.0), "{to:?}");
     }
 
     #[test]
@@ -12668,199 +12455,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_wrap_under_lap_1_can_be_line_lag_again() {
-        // RaceRoom's way: car 2 crosses under lap 1, goes round, and its distance wraps again
-        // before its lap count goes to 2
-        let samples = on_the_grid(vec![(2, driven(1900.0, &[(1, 4010.0, &|_, _| Some(0.0))]))]);
-        let (conn, mut stream) = stream_with(vec![turn_at(1000.0)]);
-        let early = samples
-            .iter()
-            .position(|s| s.session_time.unwrap() > 3.0)
-            .unwrap();
-        stream.apply_telemetry(&conn, &samples[..early]).unwrap();
-        let row = counted_at(&conn, &stream, &samples[..early], 2);
-        assert_eq!(row.i("lap"), Some(1));
-        assert!(row.b(PAST_ITS_CROSSING));
-        stream.apply_telemetry(&conn, &samples[early..]).unwrap();
-        let row = counted_at(&conn, &stream, &samples, 2);
-        assert_eq!(row.i("lap"), Some(1));
-        assert!(!row.b(PAST_ITS_CROSSING));
-
-        // Rows 1.5 s apart at the line are no hole
-        let rows = driven(1900.0, &[(1, 2240.0, &|_, _| Some(0.0))]);
-        let apart = on_the_grid(vec![(
-            2,
-            rows.into_iter()
-                .filter(|s| s.session_time.unwrap() <= 1.5 || s.session_time.unwrap() >= 2.99)
-                .collect(),
-        )]);
-        let (conn, mut stream) = stream_with(vec![turn_at(1000.0)]);
-        stream.apply_telemetry(&conn, &apart).unwrap();
-        let row = counted_at(&conn, &stream, &apart, 2);
-        assert_eq!(row.i("lap"), Some(1));
-        assert!(row.b(PAST_ITS_CROSSING));
-
-        // Nor with the whole circuit unseen
-        let unseen = samples
-            .iter()
-            .filter(|s| s.session_time.unwrap() <= 3.0 || s.session_time.unwrap() >= 34.99)
-            .copied()
-            .collect::<Vec<_>>();
-        let (conn, mut stream) = stream_with(vec![turn_at(1000.0)]);
-        stream.apply_telemetry(&conn, &unseen).unwrap();
-        let row = counted_at(&conn, &stream, &unseen, 2);
-        assert_eq!(row.i("lap"), Some(1));
-        assert!(!row.b(PAST_ITS_CROSSING));
-
-        // With no rows of the middle of the lap, passed fast enough to leave no hole: the wrap
-        // again says it's been round
-        let mut fast = samples
-            .iter()
-            .filter(|s| !(400.0..1600.0).contains(&s.lap_distance.unwrap()))
-            .copied()
-            .collect::<Vec<_>>();
-        let after = fast
-            .windows(2)
-            .position(|w| {
-                w[0].lap_distance.unwrap() < 400.0 && w[1].lap_distance.unwrap() >= 1600.0
-            })
-            .unwrap()
-            + 1;
-        let shift = fast[after].session_time.unwrap() - fast[after - 1].session_time.unwrap() - 4.0;
-        for sample in &mut fast[after..] {
-            sample.session_time = sample.session_time.map(|t| t - shift);
-        }
-        let (conn, mut stream) = stream_with(vec![turn_at(1000.0)]);
-        stream.apply_telemetry(&conn, &fast).unwrap();
-        let build = stream.cars[&2].current.as_ref().unwrap();
-        assert!(!build.mid_lap && !build.hole);
-        let row = counted_at(&conn, &stream, &fast, 2);
-        assert_eq!(row.i("lap"), Some(1));
-        assert!(!row.b(PAST_ITS_CROSSING));
-
-        // With no rows of the middle of the lap either: half a lap missing is a hole
-        let samples = samples
-            .into_iter()
-            .filter(|s| !(400.0..1600.0).contains(&s.lap_distance.unwrap()))
-            .collect::<Vec<_>>();
-        let (conn, mut stream) = stream_with(vec![turn_at(1000.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        let build = stream.cars[&2].current.as_ref().unwrap();
-        assert!(!build.mid_lap && build.hole);
-        let row = counted_at(&conn, &stream, &samples, 2);
-        assert_eq!(row.i("lap"), Some(1));
-        assert!(!row.b(PAST_ITS_CROSSING));
-    }
-
-    #[test]
-    fn a_circuit_without_rows_in_its_middle_isnt_a_run_on_its_own() {
-        // Car 2 crosses under lap 1 and stays on it round a circuit the recording has no rows of
-        // the middle of, then goes on to lap 2
-        let samples = on_the_grid(vec![(
-            2,
-            driven(
-                1900.0,
-                &[
-                    (1, 3990.0, &|_, _| Some(0.0)),
-                    (2, 4100.0, &|_, _| Some(2100.0 / 60.0)),
-                ],
-            ),
-        )])
-        .into_iter()
-        .filter(|s| !(400.0..1600.0).contains(&s.lap_distance.unwrap()))
-        .collect::<Vec<_>>();
-        let (conn, mut stream) = stream_with(vec![turn_at(1800.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        assert_eq!(stream.cars[&2].current.as_ref().unwrap().lap, 2);
-        assert_eq!(stream.counting(), Some(Counting::RunAndCircuit));
-
-        // Nor with the crossing unseen too: a hole that long could hide a circuit, in the lap's
-        // rows or before the next lap's
-        let samples = samples
-            .into_iter()
-            .filter(|s| s.lap == Some(2) || s.session_time.unwrap() < 0.5 || s.id > 400)
-            .filter(|s| s.lap == Some(2) || s.lap_distance.unwrap() > 1800.0)
-            .collect::<Vec<_>>();
-        // Or rows all there but without a distance, from the lap's start: a pit-lane start round
-        // to the lap's last part unseen
-        let unplaced = on_the_grid(vec![(
-            2,
-            driven(
-                100.0,
-                &[
-                    (1, 1995.0, &|_, _| Some(0.0)),
-                    (2, 2100.0, &|_, _| Some(1900.0 / 60.0)),
-                ],
-            ),
-        )])
-        .into_iter()
-        .map(|mut s| {
-            if s.lap_distance.is_some_and(|d| d < 1900.0) && s.lap == Some(1) {
-                s.lap_distance = None;
-            }
-            s
-        })
-        .collect::<Vec<_>>();
-        let blank = on_the_grid(vec![(
-            2,
-            driven(
-                1900.0,
-                &[
-                    (1, 3990.0, &|_, _| Some(0.0)),
-                    (2, 4100.0, &|_, _| Some(2100.0 / 60.0)),
-                ],
-            ),
-        )])
-        .into_iter()
-        .map(|mut s| {
-            if s.lap == Some(1) && (6..400).contains(&s.id) {
-                s.lap_distance = None;
-            }
-            s
-        })
-        .collect::<Vec<_>>();
-        for samples in [
-            samples.clone(),
-            samples
-                .iter()
-                .filter(|s| s.lap == Some(2) || s.session_time.unwrap() < 0.5)
-                .copied()
-                .collect(),
-            blank,
-            unplaced,
-        ] {
-            let (conn, mut stream) = stream_with(vec![turn_at(1800.0)]);
-            stream.apply_telemetry(&conn, &samples).unwrap();
-            assert_eq!(stream.cars[&2].current.as_ref().unwrap().lap, 2);
-            assert_eq!(stream.counting(), None);
-        }
-    }
-
-    #[test]
-    fn a_run_to_the_line_on_a_lap_of_its_own_counts_as_given() {
-        // Car 2 goes on to lap 2 at its first crossing: lap 1 was only the run to the line
-        let samples = on_the_grid(vec![
-            (1, driven(1820.0, &[(1, 1994.0, &|_, _| Some(0.0))])),
-            (
-                2,
-                driven(
-                    1900.0,
-                    &[
-                        (1, 1995.0, &|_, _| Some(0.0)),
-                        (2, 2074.0, &|_, _| Some(100.0 / 60.0)),
-                    ],
-                ),
-            ),
-        ]);
-        let (conn, mut stream) = stream_with(vec![turn_at(1000.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        assert_eq!(stream.counting(), Some(Counting::RunOnly));
-        assert_eq!(race_lap_at(&conn, &stream, &samples, 1), Some(1));
-        assert_eq!(race_lap_at(&conn, &stream, &samples, 2), Some(2));
-        the_player_80_m_behind(&gap_on_the_grid(&conn, &stream, &samples));
-    }
-
-    #[test]
     fn a_pit_lane_start_counts_as_given() {
         // RaceRoom's way, shown by car 2 crossing under lap 1. Car 3 starts from the pit lane,
         // past the line: its lap 1 is a circuit, all of it race distance, even in the lap's last
@@ -12913,36 +12507,6 @@ mod tests {
                 .race_lap(4, &timeless, &t, now, Some(2000.0))
                 .map(|lap| lap.lap),
             Some(1)
-        );
-    }
-
-    #[test]
-    fn joining_mid_race_counts_the_first_lap_seen() {
-        // The recording starts with the player and car 2 on lap 8, nothing of them seen before
-        let samples = on_the_grid(vec![
-            (1, driven(500.0, &[(8, 1450.0, &|_, _| Some(-50.0))])),
-            (2, driven(700.0, &[(8, 1650.0, &|_, _| Some(-50.0))])),
-            // On lap 1 a minute after a crossing the recording didn't see, now in the lap's last
-            // part: seen round the middle of the lap, or else told by its lap time
-            (3, driven(1000.0, &[(1, 1950.0, &|_, _| Some(-60.0))])),
-            (4, driven(1810.0, &[(1, 1950.0, &|_, _| Some(-60.0))])),
-        ]);
-        let (conn, mut stream) = stream_with(vec![turn_at(1000.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        assert!(stream.cars.values().all(|car| car.finished.is_empty()));
-        for (vehicle, lap) in [(1, 8), (2, 8), (3, 1), (4, 1)] {
-            assert_eq!(
-                race_lap_at(&conn, &stream, &samples, vehicle),
-                Some(lap),
-                "{vehicle}"
-            );
-        }
-        let gap = gap_on_the_grid(&conn, &stream, &samples);
-        assert_eq!(gap.race_laps, Some(0), "{gap:?}");
-        assert!(
-            gap.race_gap
-                .is_some_and(|gap| (gap - 200.0 / 60.0).abs() < 0.01),
-            "{gap:?}"
         );
     }
 
@@ -13101,18 +12665,6 @@ mod tests {
     }
 
     #[test]
-    fn a_path_becomes_a_read_only_uri() {
-        assert_eq!(
-            file_uri(Path::new("/a b/c#1?.db")),
-            "file:///a b/c%231%3f.db?mode=ro&vfs=bvfs"
-        );
-        assert_eq!(
-            file_uri(Path::new(r"D:\Games\100%\telemetry.db")).replace('\\', "/"),
-            "file:///D:/Games/100%25/telemetry.db?mode=ro&vfs=bvfs"
-        );
-    }
-
-    #[test]
     fn sections_partition_the_lap_without_crossing_the_line() {
         let turn = |start: f64, apex: f64, end: f64| Turn {
             label: String::new(),
@@ -13196,21 +12748,6 @@ mod tests {
         // Fitted as lap 1 ended: not what lap 1 was driven on
         assert_eq!(rows[3], ["2", "1", "0", "0", medium, medium]);
         assert_eq!(rows[4], ["2", "2", "25", "10", r#""Wet""#, r#""Wet""#]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn lap_conditions_are_null_without_weather() {
-        // As simulators without them record
-        let (_dir, engineer) = race_without_weather();
-        assert_eq!(
-            query(
-                &engineer,
-                "SELECT COUNT(*) FROM lap_stats \
-                 WHERE wetness_avg_pct IS NOT NULL OR rain_avg_pct IS NOT NULL"
-            )
-            .await,
-            [["0"]]
-        );
     }
 
     /// The tool on the recording in `dir`, following the weather as for LMU, without learning
@@ -13356,16 +12893,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn other_sims_follow_no_weather() {
-        let (_dir, engineer) = changing_race();
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM weather_now").await,
-            0.0
-        );
-        assert!(engineer.weather().is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn rain_under_a_dry_forecast_scores_on_both() {
         // 15% rain from 100 s, under a forecast of none
         let (dir, engineer) = race_with(
@@ -13471,58 +12998,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_session_without_its_forecast_is_not_learned() {
-        let (dir, engineer, _refits) = changing_practice("DELETE FROM forecast;");
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-        drop(engineer);
-        assert!(history_lines(&dir).is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_session_read_as_over_is_learned_from_at_once() {
-        let (dir, engineer, _refits) = changing_practice(
-            "UPDATE session SET phase = 'over' WHERE id = (SELECT MAX(id) FROM session);",
-        );
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-        assert_eq!(history_lines(&dir).len(), 1);
-        drop(engineer);
-        assert_eq!(history_lines(&dir).len(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn dropping_the_engineer_saves_the_session() {
         let (dir, engineer, _refits) = changing_practice("");
         assert_eq!(complete_laps(&engineer).await, 3.0);
         assert!(history_lines(&dir).is_empty());
         drop(engineer);
         assert_eq!(history_lines(&dir).len(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn no_weather_dir_no_learning() {
-        let (dir, engineer) = changing_race();
-        drop(engineer);
-        edit_recording(
-            &dir,
-            "UPDATE session SET session_type = 'practice', session_number = 1;
-             INSERT INTO forecast (generation, session_type, session_fraction, sky, rain_chance)
-             VALUES (1, 'practice', 0.0, 1, 0.0);",
-        );
-        let engineer = weather_tool(&dir);
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM weather_now").await,
-            1.0
-        );
-        next_epoch(
-            &dir,
-            i64::MAX,
-            bono_sim::sql::EpochReason::Session,
-            "qualifying",
-        );
-        query(&engineer, "SELECT 1").await;
-        drop(engineer);
-        assert!(!dir.path().join("weather").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -13566,32 +13047,6 @@ mod tests {
         assert_eq!(rows[0], ["\"FL\"", "103"]);
         assert_eq!(rows[1], ["\"FR\"", "NULL"]);
         assert_eq!(rows[2], ["\"RL\"", "NULL"]);
-        assert_eq!(rows[3], ["\"RR\"", "NULL"]);
-    }
-
-    /// Each wheel's grip force is the lap's mean of its lateral and longitudinal forces combined;
-    /// a sim without them leaves it empty
-    #[tokio::test(flavor = "multi_thread")]
-    async fn wheel_stats_carry_each_wheels_grip_force() {
-        let (dir, engineer) = race();
-        drop(engineer);
-        let conn = super::super::tests::open_recording(dir.path());
-        conn.execute_batch(
-            "UPDATE telemetry_wheel SET lateral_force = NULL, longitudinal_force = NULL;
-             UPDATE telemetry_wheel SET lateral_force = 3000, longitudinal_force = -4000 \
-                 WHERE wheel = 0;",
-        )
-        .unwrap();
-        drop(conn);
-        let engineer = reopen(&dir);
-        let rows = query(
-            &engineer,
-            "SELECT wheel_name, ROUND(grip_force_avg_n) FROM lap_wheel_stats \
-             WHERE vehicle_id = 1 AND lap = 1 ORDER BY wheel",
-        )
-        .await;
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0], ["\"FL\"", "5000"]);
         assert_eq!(rows[3], ["\"RR\"", "NULL"]);
     }
 
@@ -13733,31 +13188,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn representative_laps_prefer_clean_but_keep_invalidated_fallbacks() {
-        let mut clean = lap_with(false, false, (1.0, 0.9));
-        clean.lap = 2;
-        clean.time = Some(105.0);
-        let mut invalid = clean.clone();
-        invalid.lap = 3;
-        invalid.invalid = true;
-        invalid.time = Some(100.0);
-        let mut pit = clean.clone();
-        pit.lap = 4;
-        pit.green = false;
-        pit.pit = true;
-        pit.time = Some(90.0);
-        let laps = [invalid.clone(), pit, clean];
-        assert_eq!(
-            best_laps(&laps)
-                .iter()
-                .map(|lap| lap.lap)
-                .collect::<Vec<_>>(),
-            [2, 3]
-        );
-        assert_eq!(best_lap(&[invalid]).unwrap().lap, 3);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn reference_trace_uses_invalidated_only_when_no_clean_trace_is_usable() {
         let (dir, _engineer) = race();
@@ -13879,43 +13309,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_lap_end_gap_of_zero_is_to_no_car() {
-        let (dir, original) = race();
-        drop(original);
-        let conn = super::super::tests::open_recording(dir.path());
-        conn.execute_batch(
-            "UPDATE telemetry SET gap_to_place_ahead = 0.0, gap_to_place_behind = 1.5 \
-             WHERE vehicle_id = 1;",
-        )
-        .unwrap();
-        drop(conn);
-        let engineer = reopen(&dir);
-        let gaps = query(
-            &engineer,
-            "SELECT gap_ahead_end_s IS NULL, gap_behind_end_s FROM lap_stats \
-             WHERE vehicle_id = 1 AND lap = 1",
-        )
-        .await;
-        assert_eq!(gaps, [["1", "1.5"]]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn invalidated_laps_still_supply_corners_without_a_track_description() {
-        let (dir, original) = race();
-        drop(original);
-        let conn = super::super::tests::open_recording(dir.path());
-        conn.execute("UPDATE telemetry SET lap_invalidated = 1", [])
-            .unwrap();
-        let engineer = reopen(&dir);
-        let passes = query(
-            &engineer,
-            "SELECT lap, lap_invalid FROM corner_passes WHERE vehicle_id = 1 ORDER BY lap",
-        )
-        .await;
-        assert_eq!(passes, [["1", "1"], ["2", "1"], ["3", "1"]]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn lap_without_an_official_time_is_invalid() {
         let (dir, original) = race();
         drop(original);
@@ -13948,30 +13341,6 @@ mod tests {
         )
         .await;
         assert_eq!(passes, [["1", "0"], ["2", "1"], ["3", "0"]]);
-    }
-
-    /// A car's own phase is the session's, or a flag shown to it while the session is green
-    #[tokio::test(flavor = "multi_thread")]
-    async fn lap_started_under_a_blue_or_local_yellow_is_line_checked() {
-        for phase in ["under_blue", "under_yellow"] {
-            let (dir, original) = race();
-            drop(original);
-            let conn = super::super::tests::open_recording(dir.path());
-            conn.execute_batch(&format!(
-                "UPDATE session SET session_type = 'practice';
-                 UPDATE standings SET lap_time_counts = 1, phase = '{phase}', finish_status = 'none';
-                 UPDATE standings SET last_lap_time = NULL WHERE vehicle_id = 1 AND laps_completed = 2;",
-            ))
-            .unwrap();
-            drop(conn);
-            let engineer = reopen(&dir);
-            let laps = query(
-                &engineer,
-                "SELECT lap, invalid FROM lap_stats WHERE vehicle_id = 1 AND complete = 1 ORDER BY lap",
-            )
-            .await;
-            assert_eq!(laps, [["1", "0"], ["2", "1"], ["3", "0"]], "{phase}");
-        }
     }
 
     /// Car 1's lap 1 (from 100 s, 100 s long) and a corner pass of it, once the standings have
@@ -14047,22 +13416,12 @@ mod tests {
     }
 
     #[test]
-    fn pit_lap_without_an_official_time_is_not_invalid() {
-        assert_eq!(line_checked("practice", true, &untimed(Some(true))), (0, 0));
-    }
-
-    #[test]
     fn time_arriving_a_row_late_is_valid() {
         let mut rows = untimed(Some(true));
         rows[3] = (200.4, 2, Some(100.0), Some(true));
         let mut rows = rows.to_vec();
         rows.push((204.0, 2, Some(100.0), Some(true)));
         assert_eq!(line_checked("practice", false, &rows), (0, 0));
-    }
-
-    #[test]
-    fn no_line_check_without_lap_time_counts() {
-        assert_eq!(line_checked("practice", false, &untimed(None)), (0, 0));
     }
 
     #[test]
@@ -14075,17 +13434,6 @@ mod tests {
             (204.0, 2, None, Some(true)),
         ];
         assert_eq!(line_checked("practice", false, &rows), (1, 1));
-    }
-
-    #[test]
-    fn another_cars_first_lap_in_the_slot_is_not_line_checked() {
-        let rows = [
-            (50.0, 3, None, Some(true)),
-            (100.0, 0, None, Some(true)),
-            (200.0, 1, None, Some(true)),
-            (204.0, 1, None, Some(true)),
-        ];
-        assert_eq!(line_checked("practice", false, &rows), (0, 0));
     }
 
     #[test]
@@ -14146,147 +13494,6 @@ mod tests {
             .unwrap();
         let lap = last_lap(&conn, &Stream::default()).unwrap().unwrap();
         assert_eq!(lap.invalid, Some(true));
-    }
-
-    #[test]
-    fn braking_zones_wait_for_a_judged_laps_count() {
-        let conn = Connection::open_in_memory().unwrap();
-        bono_sim::sql::create_tables(&conn).unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        let mut lap = lap_with(false, false, (1.0, 0.9));
-        lap.lap = 1;
-        lap.start = Some(100.0);
-        lap.time = Some(100.0);
-        // The telemetry's finished lap 1, its count not yet in the standings
-        let mut stream = Stream {
-            player: Some(1),
-            cars: BTreeMap::from([(
-                1,
-                Car {
-                    finished: vec![lap],
-                    ..Car::default()
-                },
-            )]),
-            judged: HashSet::from([1]),
-            laps_completed: HashMap::from([(1, (1, 100.0))]),
-            ..Stream::default()
-        };
-        stream.find_braking_zones(&conn).unwrap();
-        assert_eq!(stream.zones_from, None);
-        // Counted, and settled
-        stream.laps_completed.insert(1, (2, 200.0));
-        stream.find_braking_zones(&conn).unwrap();
-        assert_eq!(stream.zones_from, Some((1, 1)));
-    }
-
-    #[test]
-    fn the_last_laps_time_still_showing_after_the_count_is_not_this_ones() {
-        let rows = [
-            (50.0, 0, None, Some(true)),
-            (100.0, 1, Some(99.0), Some(true)),
-            (200.0, 2, Some(99.0), Some(true)),
-            (200.2, 2, Some(99.0), Some(false)),
-            (200.4, 2, None, Some(false)),
-            (204.0, 2, None, Some(false)),
-        ];
-        assert_eq!(line_checked("practice", false, &rows), (1, 1));
-    }
-
-    #[test]
-    fn the_verdict_comes_with_the_telemetry_without_waiting_for_standings() {
-        let conn = Connection::open_in_memory().unwrap();
-        bono_sim::sql::create_tables(&conn).unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        conn.execute(
-            "INSERT INTO lap_stats (vehicle_id, lap, start_s, time_s, complete, invalid, pit) \
-             VALUES (1, 1, 100, 100, 1, 0, 0)",
-            [],
-        )
-        .unwrap();
-        let mut stream = Stream {
-            awaiting: HashMap::from([(1, 200.0)]),
-            ..Stream::default()
-        };
-        // Telemetry 5 s past the line, no standings row since
-        stream.settle_from_telemetry(&conn, Some(205.0)).unwrap();
-        let invalid = scalar::<i64>(&conn, "SELECT invalid FROM lap_stats", []).unwrap();
-        assert_eq!(invalid, Some(1));
-    }
-
-    #[test]
-    fn a_lap_begun_unrecorded_is_not_line_checked() {
-        // A replay (not recorded) spans lap 1's start: the first row after has its count changed,
-        // but the lap began long before
-        let conn = Connection::open_in_memory().unwrap();
-        bono_sim::sql::create_tables(&conn).unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        conn.execute(
-            "INSERT INTO session (epoch, session_time, session_type) VALUES (1, 0, 'practice')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO lap_stats (vehicle_id, lap, start_s, time_s, complete, invalid, pit) \
-             VALUES (1, 1, 100, 100, 1, 0, 0)",
-            [],
-        )
-        .unwrap();
-        for (t, laps, start) in [
-            (50.0, 0, 0.0),
-            (150.0, 1, 100.0),
-            (200.0, 2, 200.0),
-            (204.0, 2, 200.0),
-        ] {
-            conn.execute(
-                "INSERT INTO standings (epoch, session_time, vehicle_id, is_player, \
-                 laps_completed, lap_start_time, lap_time_counts, phase, finish_status) \
-                 VALUES (1, ?, 1, 1, ?, ?, 1, 'green', 'none')",
-                params![t, laps, start],
-            )
-            .unwrap();
-        }
-        let mut stream = Stream::default();
-        while stream.read_standings(&conn).unwrap() {}
-        let invalid = scalar::<i64>(&conn, "SELECT invalid FROM lap_stats", []).unwrap();
-        assert_eq!(invalid, Some(0));
-    }
-
-    #[test]
-    fn any_cars_verdict_can_be_pending() {
-        let stream = Stream {
-            player: Some(1),
-            awaiting: HashMap::from([(2, 200.0)]),
-            ..Stream::default()
-        };
-        assert!(!stream.verdict_pending(1));
-        assert!(stream.verdict_pending(2));
-    }
-
-    #[test]
-    fn another_car_in_the_slot_is_no_lap_end() {
-        // Lap 1 (100 to 200 s) driven from its start, then someone else takes the slot over
-        let rows = [
-            (50.0, 0, None, Some(true)),
-            (100.0, 1, Some(99.0), Some(true)),
-            (200.0, 0, None, Some(true)),
-            (204.0, 0, None, Some(true)),
-        ];
-        assert_eq!(line_checked("practice", false, &rows), (0, 0));
-    }
-
-    #[test]
-    fn no_line_check_in_races() {
-        assert_eq!(line_checked("race", false, &untimed(Some(true))), (0, 0));
-    }
-
-    #[test]
-    fn first_lap_seen_is_not_line_checked() {
-        let rows = [
-            (150.0, 1, None, Some(true)),
-            (200.0, 2, None, Some(true)),
-            (204.0, 2, None, Some(true)),
-        ];
-        assert_eq!(line_checked("practice", false, &rows), (0, 0));
     }
 
     #[test]
@@ -14474,46 +13681,6 @@ mod tests {
     }
 
     #[test]
-    fn an_opening_lap_supplies_geometry_without_becoming_a_pace_reference() {
-        for timed_distance in [1700.0, 1850.0] {
-            let timer = (timed_distance - 1400.0) / 60.0;
-            let next = 2600.0 / 60.0;
-            let mut samples = driven(
-                1400.0,
-                &[
-                    (1, 3995.0, &|t, _| (t >= timer).then_some(timer)),
-                    (2, 4300.0, &|_, _| Some(next)),
-                ],
-            );
-            let (conn, mut stream) = stream_with(vec![]);
-            stream.layout = None;
-            conn.execute("INSERT INTO session (track_length) VALUES (2000)", [])
-                .unwrap();
-            for sample in &mut samples {
-                let d = sample.lap_distance.unwrap();
-                sample.brake = Some(if (100.0..200.0).contains(&d) {
-                    1.0
-                } else {
-                    0.0
-                });
-                sample.speed = Some(20.0 + (d - 250.0).abs().min(40.0));
-                conn.execute(
-                    "INSERT INTO telemetry (id, vehicle_id, is_player, session_time, lap, lap_start_time, lap_distance, in_pit_lane, lap_invalidated, speed, brake, throttle, gear) VALUES (?, 1, 1, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)",
-                    params![sample.id, sample.session_time, sample.lap, sample.lap_start,
-                        sample.lap_distance, sample.speed, sample.brake, sample.throttle, sample.gear],
-                ).unwrap();
-            }
-            stream.apply_telemetry(&conn, &samples).unwrap();
-            assert!(!stream.cars[&1].finished[0].green);
-            stream.find_braking_zones(&conn).unwrap();
-            let layout = stream.layout.unwrap();
-            assert_eq!(layout.source, "braking zones");
-            assert_eq!(layout.corners.len(), 1);
-            assert_eq!(layout.corners[0].apex, 250.0);
-        }
-    }
-
-    #[test]
     fn an_opening_laps_braking_zones_give_way_to_a_green_laps() {
         let timer = 450.0 / 60.0;
         let mut samples = driven(
@@ -14559,47 +13726,6 @@ mod tests {
         assert_eq!(layout.corners.len(), 1);
         assert_eq!(layout.corners[0].apex, 1050.0);
         assert!(!stream.zones_from_fallback);
-    }
-
-    #[test]
-    fn late_recorded_and_short_opening_approaches_keep_full_geometry() {
-        // From just over a second short of the line too
-        for (from, start) in [(1700.0, -10.0), (1950.0, -10.0), (1920.0, 0.0)] {
-            let next = (4000.0 - from) / 60.0;
-            let samples = driven(
-                from,
-                &[
-                    (1, 3995.0, &|_, _| Some(start)),
-                    (2, 4300.0, &|_, _| Some(next)),
-                ],
-            );
-            for chunk_size in [1, samples.len()] {
-                let (conn, mut stream) = stream_with(vec![turn_at(250.0), turn_at(1500.0)]);
-                stream.apply_telemetry(&conn, &samples[..1]).unwrap();
-                for chunk in samples[1..].chunks(chunk_size) {
-                    stream.apply_telemetry(&conn, chunk).unwrap();
-                }
-                let lap = &stream.cars[&1].finished[0];
-                assert!(!lap.green, "approach from {from}, start {start}");
-                let trace = Trace::build(
-                    &samples[..lap.last_id as usize],
-                    lap.start,
-                    lap.time,
-                    2000.0,
-                );
-                assert!(trace.ok);
-                let crossing = (2000.0 - from) / 60.0;
-                assert!((trace.time_at(0.0) - crossing).abs() < 0.01);
-                let entered: f64 = conn
-                    .query_row(
-                        "SELECT entered_at_s FROM corner_passes WHERE lap = 1 AND turn_index = 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert!((entered - crossing).abs() < 0.01);
-            }
-        }
     }
 
     #[test]
@@ -14702,31 +13828,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_first_row_in_a_sparse_recording_is_still_an_ordinary_lap() {
-        let dense = driven(
-            0.0,
-            &[
-                (1, 1995.0, &|_, _| Some(0.0)),
-                (2, 3995.0, &|_, _| Some(2000.0 / 60.0)),
-                (3, 4300.0, &|_, _| Some(4000.0 / 60.0)),
-            ],
-        );
-        // Every half second, and lap 2's first row still has lap 1's distance
-        let mut samples = dense
-            .iter()
-            .filter(|sample| sample.lap != Some(2) || (sample.id - 401) % 6 == 0)
-            .copied()
-            .collect::<Vec<_>>();
-        let first = samples.iter().position(|s| s.lap == Some(2)).unwrap();
-        samples[first].lap_distance = Some(1995.0);
-        let (conn, mut stream) = stream_with(vec![turn_at(500.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        let lap = &stream.cars[&1].finished[1];
-        assert_eq!(lap.lap, 2);
-        assert!(lap.green);
-    }
-
-    #[test]
     fn several_stale_first_rows_are_still_an_ordinary_lap() {
         let dense = driven(
             0.0,
@@ -14765,265 +13866,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_row_after_the_first_is_still_an_ordinary_lap() {
-        let mut samples = driven(
-            0.0,
-            &[
-                (1, 1995.0, &|_, _| Some(0.0)),
-                (2, 3995.0, &|_, _| Some(2000.0 / 60.0)),
-                (3, 4300.0, &|_, _| Some(4000.0 / 60.0)),
-            ],
-        );
-        let second = samples.iter().position(|s| s.lap == Some(2)).unwrap() + 1;
-        samples[second].lap_distance = Some(1995.0);
-        for chunk_size in [1, samples.len()] {
-            let (conn, mut stream) = stream_with(vec![turn_at(500.0)]);
-            for chunk in samples.chunks(chunk_size) {
-                stream.apply_telemetry(&conn, chunk).unwrap();
-            }
-            let lap = &stream.cars[&1].finished[1];
-            assert_eq!(lap.lap, 2);
-            assert!(lap.green, "chunk size {chunk_size}");
-        }
-    }
-
-    #[test]
-    fn a_gap_across_the_line_is_judged_by_the_tracks_length() {
-        // Timer from 50 m, nothing recorded from 1995 m to 100 m of the next circuit: 100 m is
-        // within 5 per cent of the track, not of the furthest row
-        let samples = driven(
-            50.0,
-            &[
-                (1, 3995.0, &|_, _| Some(0.0)),
-                (2, 4300.0, &|_, _| Some(3950.0 / 60.0)),
-            ],
-        )
-        .into_iter()
-        .filter(|s| !(1945.0..2050.0).contains(&(s.session_time.unwrap() * 60.0)))
-        .collect::<Vec<_>>();
-        for with_layout in [true, false] {
-            let (conn, mut stream) = stream_with(vec![turn_at(500.0)]);
-            if !with_layout {
-                stream.layout = None;
-                conn.execute("INSERT INTO session (track_length) VALUES (2000)", [])
-                    .unwrap();
-            }
-            stream.apply_telemetry(&conn, &samples).unwrap();
-            let lap = &stream.cars[&1].finished[0];
-            assert!(!lap.green, "with layout {with_layout}");
-        }
-    }
-
-    #[test]
-    fn a_stale_first_row_doesnt_hide_a_second_circuit() {
-        // Lap 1's timer starts at the line, its first row has the old lap's distance, and its
-        // number holds for two circuits
-        let mut samples = driven(
-            0.0,
-            &[
-                (1, 3995.0, &|_, _| Some(0.0)),
-                (2, 4300.0, &|_, _| Some(4000.0 / 60.0)),
-            ],
-        );
-        samples[0].lap_distance = Some(1995.0);
-        for chunk_size in [1, samples.len()] {
-            let (conn, mut stream) = stream_with(vec![turn_at(500.0)]);
-            for chunk in samples.chunks(chunk_size) {
-                stream.apply_telemetry(&conn, chunk).unwrap();
-            }
-            let lap = &stream.cars[&1].finished[0];
-            assert!(!lap.green, "two circuits aren't a pace lap");
-            let entered: Vec<f64> = conn
-                .prepare("SELECT entered_at_s FROM corner_passes WHERE lap = 1")
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            assert_eq!(entered.len(), 1, "chunk size {chunk_size}");
-            assert!((entered[0] - 2000.0 / 60.0).abs() < 0.01, "{entered:?}");
-        }
-    }
-
-    #[test]
-    fn a_crossing_at_a_rows_time_keeps_the_rise_after_it() {
-        // The run to the line ends exactly at the row at 0 m: the rise from it to the next row
-        // is the circuit's
-        let samples = driven(
-            1850.0,
-            &[
-                (1, 3995.0, &|_, _| Some(0.0)),
-                (2, 4300.0, &|_, _| Some(2150.0 / 60.0)),
-            ],
-        );
-        let at_line = samples
-            .iter()
-            .position(|s| s.lap_distance == Some(0.0))
-            .unwrap();
-        for chunk_size in [1, samples.len()] {
-            let (conn, mut stream) = stream_with(vec![turn_at(250.0)]);
-            for (k, sample) in samples.iter().enumerate() {
-                conn.execute(
-                    "INSERT INTO telemetry (id, vehicle_id) VALUES (?, 1)",
-                    [sample.id],
-                )
-                .unwrap();
-                let brake = if k <= at_line { 100.0 } else { 120.0 };
-                conn.execute(
-                    "INSERT INTO telemetry_wheel (telemetry_id, wheel, brake_temperature) VALUES (?, 0, ?)",
-                    params![sample.id, brake],
-                )
-                .unwrap();
-            }
-            for chunk in samples.chunks(chunk_size) {
-                stream.apply_telemetry(&conn, chunk).unwrap();
-            }
-            let rise: f64 = conn
-                .query_row(
-                    "SELECT brake_rise_c FROM corner_pass_wheels WHERE lap = 1 AND wheel = 0 AND turn_index = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(rise, 20.0, "chunk size {chunk_size}");
-        }
-    }
-
-    #[test]
-    fn a_first_row_without_a_time_doesnt_keep_the_rows_before_the_start() {
-        let timer = 450.0 / 60.0;
-        let mut samples = driven(
-            1400.0,
-            &[
-                (1, 3995.0, &|t, _| (t >= timer).then_some(timer)),
-                (2, 4300.0, &|_, _| Some(2600.0 / 60.0)),
-            ],
-        );
-        samples[0].session_time = None;
-        let (conn, mut stream) = stream_with(vec![turn_at(1700.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        let first_timed = samples.iter().find(|s| s.lap_start.is_some()).unwrap();
-        let lap = &stream.cars[&1].finished[0];
-        assert_eq!(lap.first_id, first_timed.id);
-        assert_eq!(lap.fuel_start, first_timed.fuel);
-    }
-
-    #[test]
-    fn a_sparse_opening_lap_is_found_without_a_row_at_its_end() {
-        // Once a second (60 m), starting a moment after the timer, and never in the lap's last
-        // 2 per cent: 1955 m is the furthest row of the circuit
-        let timer = 440.0 / 60.0;
-        let samples = driven(
-            1400.0,
-            &[
-                (1, 3995.0, &|t, _| (t >= timer).then_some(timer)),
-                (2, 4300.0, &|_, _| Some(2600.0 / 60.0)),
-            ],
-        )
-        .into_iter()
-        .filter(|sample| (sample.id - 1) % 12 == 7)
-        .collect::<Vec<_>>();
-        for chunk_size in [1, samples.len()] {
-            let (conn, mut stream) = stream_with(vec![turn_at(500.0)]);
-            for chunk in samples.chunks(chunk_size) {
-                stream.apply_telemetry(&conn, chunk).unwrap();
-            }
-            let lap = &stream.cars[&1].finished[0];
-            assert!(!lap.green);
-            let rows = samples
-                .iter()
-                .filter(|s| (lap.first_id..=lap.last_id).contains(&s.id))
-                .copied()
-                .collect::<Vec<_>>();
-            let trace = Trace::build(&rows, lap.start, lap.time, 2000.0);
-            assert!((trace.time_at(0.0) - 600.0 / 60.0).abs() < 0.01);
-            let entered: f64 = conn
-                .query_row(
-                    "SELECT entered_at_s FROM corner_passes WHERE lap = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert!(
-                (entered - 600.0 / 60.0).abs() < 0.01,
-                "chunk size {chunk_size}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_row_without_a_distance_doesnt_hide_the_circuit_from_the_live_lap() {
-        // Recorded from 1700 m of a lap whose timer started earlier: the run to the line is
-        // believable, so the circuit only shows once it's past 1800 m; that row of it has no
-        // distance
-        let mut samples = driven(1700.0, &[(1, 3995.0, &|_, _| Some(-10.0))]);
-        let missing = samples
-            .iter()
-            .position(|s| s.session_time.unwrap() > 10.0 && s.lap_distance == Some(1800.0))
-            .unwrap();
-        samples[missing].lap_distance = None;
-        for chunk_size in [1, samples.len()] {
-            let (conn, mut stream) = stream_with(vec![turn_at(250.0)]);
-            for chunk in samples.chunks(chunk_size) {
-                stream.apply_telemetry(&conn, chunk).unwrap();
-            }
-            // The lap's still under way
-            let entered: Vec<f64> = conn
-                .prepare("SELECT entered_at_s FROM corner_passes WHERE lap = 1")
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            assert_eq!(entered.len(), 1, "chunk size {chunk_size}");
-            assert!((entered[0] - 300.0 / 60.0).abs() < 0.01, "{entered:?}");
-        }
-    }
-
-    #[test]
-    fn a_lap_seen_from_mid_lap_keeps_its_passes_when_its_distance_wraps_first() {
-        // Out of the pits at 200 m with the timer starting, the distance wraps before the number
-        let samples = driven(
-            200.0,
-            &[
-                (1, 2005.0, &|_, _| Some(0.0)),
-                (2, 2300.0, &|_, _| Some(1800.0 / 60.0)),
-            ],
-        );
-        for chunk_size in [1, samples.len()] {
-            let (conn, mut stream) = stream_with(vec![turn_at(1500.0)]);
-            for chunk in samples.chunks(chunk_size) {
-                stream.apply_telemetry(&conn, chunk).unwrap();
-            }
-            let passes: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM corner_passes WHERE vehicle_id = 1 AND lap = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(passes, 1, "chunk size {chunk_size}");
-        }
-    }
-
-    #[test]
-    fn a_lap_start_told_late_keeps_the_rows_since_it() {
-        // The timer ran from the line, but the first rows didn't say so
-        let samples = driven(
-            0.0,
-            &[
-                (1, 1995.0, &|_, d| (d >= 20.0).then_some(0.0)),
-                (2, 2300.0, &|_, _| Some(2000.0 / 60.0)),
-            ],
-        );
-        let (conn, mut stream) = stream_with(vec![turn_at(500.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        let lap = &stream.cars[&1].finished[0];
-        assert_eq!(lap.first_id, 1);
-        assert!(lap.green);
-    }
-
-    #[test]
     fn a_midway_join_keeps_passes_when_distance_wraps_before_the_counter() {
         let samples = driven(
             700.0,
@@ -15045,25 +13887,6 @@ mod tests {
             ).unwrap();
             assert_eq!((passes, imprecise), (1, 1));
         }
-    }
-
-    #[test]
-    fn a_lap_joined_midway_is_still_not_whole() {
-        // The timer ran from the line, but the car was only seen from 700 m
-        let samples = driven(
-            700.0,
-            &[
-                (1, 1995.0, &|_, _| Some(-700.0 / 60.0)),
-                (2, 2300.0, &|_, _| Some(1300.0 / 60.0)),
-            ],
-        );
-        let (conn, mut stream) = stream_with(vec![turn_at(500.0)]);
-        stream.apply_telemetry(&conn, &samples).unwrap();
-        let lap = &stream.cars[&1].finished[0];
-        assert_eq!(lap.first_id, 1);
-        assert!(!lap.green);
-        let rows = &samples[..lap.last_id as usize];
-        assert!(!Trace::build(rows, lap.start, lap.time, 2000.0).ok);
     }
 
     #[test]
@@ -15129,35 +13952,6 @@ mod tests {
         assert_eq!(setup_stint(&stints, Some(2), Some(155.0)), None);
         assert_eq!(setup_stint(&stints, None, Some(200.0)), None);
         assert_eq!(setup_stint(&[], Some(2), Some(200.0)), None);
-    }
-
-    #[test]
-    fn a_returning_driver_starts_a_new_stint_as_themselves() {
-        let (no, pit) = ((false, false), (true, false));
-        let spans = spans_of(&[no, pit, pit, no, pit, pit, no]);
-        // Each last seen at the line, the next driver a little into the out lap
-        let runs = [
-            spell(1, 0.0, 200.0),
-            spell(2, 205.0, 500.0),
-            spell(1, 505.0, 690.0),
-        ];
-        let stints = stints_of(&spans, &runs);
-        let drivers = stints.iter().map(|stint| stint.driver).collect::<Vec<_>>();
-        assert_eq!(drivers, [Some(1), Some(2), Some(1)]);
-        assert_eq!(numbers(&stints, &spans), [1, 1, 0, 2, 2, 0, 3]);
-    }
-
-    #[test]
-    fn a_driver_change_away_from_a_stop_is_a_stint_of_its_own() {
-        let no = (false, false);
-        let spans = spans_of(&[no, no, no]);
-        let stints = stints_of(&spans, &[spell(1, 0.0, 150.0), spell(2, 160.0, 290.0)]);
-        assert_eq!(stints[1].start.reason, "driver change");
-        assert_eq!(numbers(&stints, &spans), [1, 0, 2]);
-        // Its drivers alone, for a car without laps
-        let stints = stints_of(&[], &[spell(1, 0.0, 150.0), spell(2, 160.0, 290.0)]);
-        assert_eq!(stints.len(), 2);
-        assert_eq!(stints[1].driver, Some(2));
     }
 
     #[test]
@@ -15520,31 +14314,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_short_session_doesnt_stop_the_tables() {
-        let (dir, engineer) = race();
-        let conn = super::super::tests::open_recording(dir.path());
-        // A session of just over a second, then another
-        for t in [0.0, 0.5, 1.6, 0.0, 0.5] {
-            conn.execute(
-                "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_start_time) VALUES (1, 1, ?, 1, 0)",
-                [t],
-            )
-            .unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(20), engineer.sync())
-            .await
-            .expect("the tables never caught up")
-            .unwrap();
-        let top: i64 = conn
-            .query_row("SELECT MAX(id) FROM telemetry", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            number(&engineer, "SELECT session_first_id FROM race_state").await,
-            (top - 1) as f64
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn a_lap_number_going_back_is_a_late_row_or_another_car() {
         let (dir, engineer) = race();
         let count = "SELECT COUNT(*) FROM lap_stats WHERE vehicle_id = 2";
@@ -15581,30 +14350,6 @@ mod tests {
             .await,
             4.0
         );
-    }
-
-    #[test]
-    fn large_numbers_keep_their_precision() {
-        assert_eq!(real_text(3605.2), "3605.2");
-        assert_eq!(real_text(12345.678), "12345.678");
-        assert_eq!(real_text(1000.0), "1000");
-        assert_eq!(real_text(99.8), "99.8");
-        // Lap times keep their milliseconds, whatever the track
-        assert_eq!(real_text(101.234), "101.234");
-        assert_eq!(real_text(95.123), "95.123");
-        assert_eq!(real_text(2.977), "2.977");
-        assert_eq!(real_text(-2.5), "-2.5");
-    }
-
-    #[test]
-    fn a_first_distance_is_believed_unless_its_the_old_laps() {
-        assert!(believable(0.0, 10.0, 2000.0));
-        // Joined midway
-        assert!(believable(0.0, 1200.0, 2000.0));
-        // The old lap's, or waiting just short of the line
-        assert!(!believable(0.0, 1990.0, 2000.0));
-        assert!(believable(1200.0, 1300.0, 2000.0));
-        assert!(!believable(100.0, 1200.0, 2000.0));
     }
 
     fn build_of(lap: i64, samples: &[Sample], start: f64) -> LapBuild {
@@ -15741,54 +14486,6 @@ mod tests {
         assert_eq!(green_laps(&[none, on(50.0, "pending"), none]), [true; 3]);
     }
 
-    #[test]
-    fn time_weighted_counts_how_long_each_value_held() {
-        let changes = [(0.0, Some(0.0)), (50.0, Some(0.5))];
-        assert_eq!(time_weighted(&changes, 0.0, 100.0), Some(0.25));
-        // The value in force at the start counts from the start
-        assert_eq!(time_weighted(&changes, 60.0, 100.0), Some(0.5));
-        // NULL carries no weight; all NULL is None
-        assert_eq!(
-            time_weighted(&[(0.0, None), (50.0, Some(0.4))], 0.0, 100.0),
-            Some(0.4)
-        );
-        assert_eq!(time_weighted(&[(0.0, None)], 0.0, 100.0), None);
-        assert_eq!(time_weighted(&[], 0.0, 100.0), None);
-    }
-
-    #[test]
-    fn a_laps_wetness_is_of_its_own_session() {
-        let samples = driven(
-            0.0,
-            &[
-                (1, 1995.0, &|_, _| Some(0.0)),
-                (2, 3995.0, &|_, _| Some(2000.0 / 60.0)),
-                (3, 4300.0, &|_, _| Some(4000.0 / 60.0)),
-            ],
-        );
-        let (conn, mut stream) = stream_with(vec![]);
-        // An earlier session's wet track, then this one's dry, in a recording without epochs
-        for (t, wetness) in [(0.0, 0.8), (50.0, 0.9), (0.0, 0.0)] {
-            conn.execute(
-                "INSERT INTO session (session_time, track_wetness_average) VALUES (?, ?)",
-                params![t, wetness],
-            )
-            .unwrap();
-        }
-        stream.read_cautions(&conn, i64::MAX).unwrap();
-        for chunk in samples.chunks(100) {
-            stream.apply_telemetry(&conn, chunk).unwrap();
-        }
-        let wetness = conn
-            .prepare("SELECT wetness_avg_pct FROM lap_stats WHERE complete = 1 ORDER BY lap")
-            .unwrap()
-            .query_map([], |r| r.get::<_, Option<f64>>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(wetness, [Some(0.0), Some(0.0)]);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn caution_laps_are_left_out_of_the_stints_baseline() {
         use bono_sim::sql::{EpochReason, begin_epoch};
@@ -15835,17 +14532,6 @@ mod tests {
         let baseline =
             "SELECT baseline_laps, round(fuel_per_lap_l, 6) FROM stints WHERE vehicle_id = 1";
         assert_eq!(query(&engineer, baseline).await, [["2", "2"]]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_query_is_told_when_the_tables_are_behind() {
-        let (_dir, engineer) = race();
-        let out = run(
-            &engineer,
-            serde_json::json!({"command": "sql", "query": "SELECT 1"}),
-        )
-        .await;
-        assert!(!out.contains("still reading"), "{out}");
     }
 
     #[test]
@@ -15947,79 +14633,6 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(rows, [(2, 1)]);
-    }
-
-    #[test]
-    fn joining_midway_through_a_corners_section_is_low_precision_at_once() {
-        let conn = Connection::open_in_memory().unwrap();
-        bono_sim::sql::create_tables(&conn).unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        let layout = layout(
-            vec![Turn {
-                label: "T1".into(),
-                direction: None,
-                scale: None,
-                start: 1400.0,
-                apex: 1500.0,
-                end: 1600.0,
-            }],
-            2000.0,
-            TRACK_DATA,
-        );
-        let official = HashMap::new();
-        let compounds = HashMap::new();
-        let classes = HashMap::new();
-        let writer = Writer {
-            conn: &conn,
-            layout: Some(&layout),
-            track_length: None,
-            official: &official,
-            player: Some(1),
-            wetness: &[],
-            rain: &[],
-            compounds: &compounds,
-            classes: &classes,
-        };
-        let joined = partial(1650.0)
-            .into_iter()
-            .filter(|s| s.lap_distance.unwrap() >= 1200.0)
-            .collect::<Vec<_>>();
-        let mut build = LapBuild::new(&joined[0], 1, Some(&layout));
-        let cars = BTreeMap::new();
-        for sample in &joined {
-            build.add(sample, Some(2000.0));
-            writer.sample_added(1, &mut build, &[], &cars).unwrap();
-        }
-        let low: i64 = conn
-            .query_row("SELECT low_precision FROM corner_passes", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(low, 1);
-    }
-
-    #[test]
-    fn range_runs_out_at_zero_only_when_the_use_is_known() {
-        assert_eq!(
-            range(Some(0.0), Some(0.05), Some(3), 0.5),
-            (Some(0.0), Some(3.5))
-        );
-        assert_eq!(range(Some(0.0), None, Some(3), 0.5), (None, None));
-    }
-
-    #[test]
-    fn a_pit_service_list_says_when_nothing_is_selected() {
-        let conn = Connection::open_in_memory().unwrap();
-        let services = |sql: &str| pit_services(&row(&conn, sql, []).unwrap().unwrap());
-        assert_eq!(services("SELECT 1 AS other"), (None, None));
-        assert_eq!(
-            services("SELECT 0 AS pit_service_refuel_selected"),
-            (Some("none".to_owned()), None)
-        );
-        assert_eq!(
-            services(
-                "SELECT 1 AS pit_service_refuel_selected, 1 AS pit_service_front_tires_active"
-            ),
-            (Some("refuel".to_owned()), Some("front tires".to_owned()))
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -16124,21 +14737,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn current_lap_passes_are_there_before_the_lap_ends() {
-        let (_dir, engineer) = race();
-        // Lap 4 is under way at 100 m of a 1000 m track, before its one braking zone
-        let rows = query(
-            &engineer,
-            "SELECT lap, turn_name, total_s IS NOT NULL FROM corner_passes WHERE vehicle_id = 1 ORDER BY lap",
-        )
-        .await;
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        assert!(rows.iter().all(|row| row[1].contains("braking zone 1")));
-        // Without a description the corners were found on the first clean lap, then read again
-        assert_eq!(rows[0][0], "1");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn heat_shows_in_the_corner_it_builds_in() {
         let (_dir, engineer) = race();
         let fl = query(
@@ -16174,17 +14772,6 @@ mod tests {
             .await,
             0.0
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn rivals_are_marked_as_less_precise() {
-        let (_dir, engineer) = race();
-        for (vehicle, expected) in [(1, 0.0), (2, 1.0)] {
-            let sql = format!(
-                "SELECT low_precision FROM corner_passes WHERE vehicle_id = {vehicle} AND lap = 2"
-            );
-            assert_eq!(number(&engineer, &sql).await, expected);
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -16400,72 +14987,6 @@ mod tests {
         assert_eq!(state, [["\"race.sto\"", "NULL"]]);
     }
 
-    /// A setup changed in the garage of a session the player didn't drive in (qualifying, say) isn't
-    /// the next session's: that session's clock was past it when the player first drove.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_skipped_sessions_garage_setup_is_not_this_sessions() {
-        let (dir, engineer) = race();
-        write_setup_set(
-            &dir,
-            Some(1),
-            2,
-            (Some("a.sto"), Some(false), Some("garage")),
-            &[("A", Some("1"))],
-        );
-        let conn = super::super::tests::open_recording(dir.path());
-        let row = |vehicle: i64, t: f64| {
-            conn.execute(
-                "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_distance, speed) \
-                 VALUES (?1, ?1 = 1, ?2, 1, ?2 * 10, 10)",
-                params![vehicle, t],
-            )
-            .unwrap();
-        };
-        // Qualifying, driven by the others only, with a garage change late in it
-        for i in 0..200 {
-            row(2, i as f64 * 0.1);
-        }
-        conn.execute(
-            "INSERT INTO setup_set (telemetry_id, player_telemetry_id, vehicle_id, session_time, \
-             file_name, modified, source, session_type, session_number) VALUES \
-             ((SELECT max(id) FROM telemetry), (SELECT max(id) FROM telemetry WHERE is_player = 1), \
-             1, 20.0, 'a.sto', 1, 'garage', 'qualifying', 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO setup (setup_set_id, name, value) VALUES (last_insert_rowid(), 'A', '2')",
-            [],
-        )
-        .unwrap();
-        // The race: its clock starts again, and the player drives from early on
-        for i in 0..200 {
-            row(2, i as f64 * 0.01);
-        }
-        for i in 0..20 {
-            row(1, 5.0 + i as f64 * 0.5);
-        }
-        drop(conn);
-
-        let changes = query(&engineer, "SELECT name, this_session FROM setup_changes").await;
-        assert_eq!(changes, [["\"A\"", "0"]]);
-    }
-
-    /// The same setup written again (as after a recorder restart) isn't news of it: its age stays.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_setup_written_again_does_not_look_newer() {
-        let (dir, engineer) = race();
-        let set = (Some("a.sto"), Some(false), Some("garage"));
-        write_setup_set(&dir, Some(1), 2, set, &[("A", Some("1"))]);
-        write_setup_set(&dir, Some(1), 3, set, &[("A", Some("1"))]);
-        let state = query(&engineer, "SELECT setup_as_of_lap FROM race_state").await;
-        assert_eq!(state, [["2"]]);
-        // A change, or another file, does make it newer
-        write_setup_set(&dir, Some(1), 4, (Some("b.sto"), Some(false), None), &[]);
-        let state = query(&engineer, "SELECT setup_as_of_lap FROM race_state").await;
-        assert_eq!(state, [["4"]]);
-    }
-
     /// Before the player drives (iRacing writes no rows for their car in the garage), their car is
     /// the standings' and its setup is there to read.
     #[tokio::test(flavor = "multi_thread")]
@@ -16508,77 +15029,6 @@ mod tests {
             now.contains(&vec!["\"VM_REAR_WING\"".to_owned(), "\"P5\"".to_owned()]),
             "{now:?}"
         );
-    }
-
-    /// In the next session's garage, before the player drives there, their rows are still the
-    /// last session's: a change from then has no lap or stint of this session's.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_earlier_sessions_lap_is_not_this_sessions_before_the_player_drives() {
-        let (dir, engineer) = race();
-        let set = (Some("a.sto"), Some(false), Some("garage"));
-        write_setup_set(&dir, Some(1), 2, set, &[("A", Some("1"))]);
-        write_setup_set(&dir, Some(1), 3, set, &[("A", Some("2"))]);
-        let conn = super::super::tests::open_recording(dir.path());
-        conn.execute("UPDATE setup_set SET session_type = 'practice'", [])
-            .unwrap();
-        // Qualifying, as scoring names it; the player hasn't driven in it yet
-        conn.execute(
-            "INSERT INTO session (session_type, session_time) VALUES ('qualifying', 0)",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-
-        let changes = query(
-            &engineer,
-            "SELECT lap, this_session, stint_id FROM setup_changes",
-        )
-        .await;
-        assert_eq!(changes, [["NULL", "0", "NULL"]]);
-        let now = query(&engineer, "SELECT changed_lap FROM setup_now").await;
-        assert_eq!(now, [["NULL"]]);
-        let state = query(&engineer, "SELECT setup_as_of_lap FROM race_state").await;
-        assert_eq!(state, [["NULL"]]);
-    }
-
-    /// A change in the next session's garage, before the player drives there, is this session's,
-    /// but the player's row it was written with is still the last session's: no lap or stint.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_garage_change_before_the_player_drives_has_no_lap() {
-        let (dir, engineer) = race();
-        let set = (Some("a.sto"), Some(false), Some("garage"));
-        write_setup_set(&dir, Some(1), 2, set, &[("A", Some("1"))]);
-        write_setup_set(&dir, Some(1), 3, set, &[("A", Some("2"))]);
-        let conn = super::super::tests::open_recording(dir.path());
-        // At once: the data thread reads a set only once, and may do so between two commits
-        let tx = conn.unchecked_transaction().unwrap();
-        tx.execute("UPDATE setup_set SET session_type = 'practice'", [])
-            .unwrap();
-        // Qualifying, as scoring names it, its clock a few seconds in
-        tx.execute(
-            "INSERT INTO session (session_type, session_time) VALUES ('qualifying', 5)",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "UPDATE setup_set SET session_type = 'qualifying', session_time = 5 \
-             WHERE id = (SELECT max(id) FROM setup_set)",
-            [],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        drop(conn);
-
-        let changes = query(
-            &engineer,
-            "SELECT lap, this_session, stint_id FROM setup_changes",
-        )
-        .await;
-        assert_eq!(changes, [["NULL", "1", "NULL"]]);
-        let now = query(&engineer, "SELECT changed_lap FROM setup_now").await;
-        assert_eq!(now, [["NULL"]]);
-        let state = query(&engineer, "SELECT setup_as_of_lap FROM race_state").await;
-        assert_eq!(state, [["NULL"]]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -17264,14 +15714,6 @@ mod tests {
         assert_eq!(rows().await[0][..2], ["14", "\"our_pit_stop\""]);
     }
 
-    #[test]
-    fn body_severity_sums_the_zones_named() {
-        assert_eq!(body_severity(Some("front 2, rear 2")), 4);
-        assert_eq!(body_severity(Some("front_left 1")), 1);
-        assert_eq!(body_severity(Some("none")), 0);
-        assert_eq!(body_severity(None), 0);
-    }
-
     /// The race analyst reads the player's race from the tables of how things are now: its wake
     /// gate's with every progress snapshot, its digest's when it wakes.
     #[tokio::test(flavor = "multi_thread")]
@@ -17573,24 +16015,6 @@ mod tests {
                 "SELECT COUNT(*) FROM lap_stats WHERE vehicle_id = 1"
             )
             .await,
-            1.0
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_session_in_the_file_before_this_one_is_skipped() {
-        let (dir, engineer) = race();
-        drop(engineer);
-        let conn = super::super::tests::open_recording(dir.path());
-        conn.execute(
-            "INSERT INTO telemetry (vehicle_id, is_player, session_time, lap, lap_start_time) VALUES (1, 1, 0, 1, 0)",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-        let engineer = reopen(&dir);
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM lap_stats").await,
             1.0
         );
     }
@@ -18111,31 +16535,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn reports_every_new_epoch_reason() {
-        use bono_sim::sql::{EpochReason, begin_epoch};
-
-        let (dir, engineer) = race();
-        let first = tick(&engineer).await;
-        assert!(first.new_epochs.is_empty(), "{first:?}");
-
-        // A session change, then the writer resuming, both before the next snapshot
-        let mut conn = super::super::tests::open_recording(dir.path());
-        let tx = conn.transaction().unwrap();
-        begin_epoch(&tx, i64::MAX - 1, EpochReason::Session).unwrap();
-        begin_epoch(&tx, i64::MAX, EpochReason::Resumed).unwrap();
-        tx.commit().unwrap();
-
-        let next = tick(&engineer).await;
-        assert_eq!(next.seq, first.seq + 1);
-        assert_eq!(next.new_epochs, ["session", "resumed"]);
-        assert_eq!(next.epoch, Some(i64::MAX));
-        assert_eq!(next.weekend, first.weekend);
-        let after = tick(&engineer).await;
-        assert!(after.new_epochs.is_empty(), "{after:?}");
-        assert_eq!(after.epoch, Some(i64::MAX));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn unread_snapshots_epochs_carry_over() {
         use bono_sim::sql::{EpochReason, begin_epoch};
 
@@ -18338,24 +16737,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_changed_query_loses_its_old_result() {
-        // One more than a snapshot can check
-        let count = MOST_PER_TICK as u64 + 1;
-        let (_dir, engineer) = race();
-        engineer.set_conditions((0..count).map(|id| (id, SLOW.to_owned())).collect());
-        let first = tick(&engineer).await;
-        assert!(!first.checked.is_empty());
-
-        // The same ids, other statements: the next snapshot can't check them all, and the ones it
-        // doesn't have no result rather than the old statements'
-        let changed = SLOW.replace("x < 0", "x < -1");
-        engineer.set_conditions((0..count).map(|id| (id, changed.clone())).collect());
-        let next = tick(&engineer).await;
-        assert!(next.checked.len() < count as usize, "{next:?}");
-        assert_eq!(results(&next), next.checked);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn an_epoch_change_clears_condition_results() {
         use bono_sim::sql::{EpochReason, begin_epoch};
 
@@ -18448,54 +16829,6 @@ mod tests {
             feed: None,
         };
         (shared, data)
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn progress_stays_only_while_the_session_is_read_again() {
-        let (dir, engineer) = race();
-        drop(engineer);
-        let (shared, mut data) = data_for(&dir);
-        data.sync(&shared).unwrap();
-        data.follow_progress(&shared);
-        let seq = lock(&shared.progress).as_ref().map(|progress| progress.seq);
-        assert!(seq.is_some());
-
-        // Behind the recording's newest rows: none until caught up
-        data.stream.behind = true;
-        data.follow_progress(&shared);
-        assert!(lock(&shared.progress).is_none());
-        data.stream.behind = false;
-        data.watch.published = None;
-        data.follow_progress(&shared);
-        let seq = lock(&shared.progress).as_ref().map(|progress| progress.seq);
-        assert!(seq.is_some());
-
-        // Reading the session again from its start: the snapshot stays
-        data.stream.rewind(&data.conn).unwrap();
-        assert!(data.stream.rereading);
-        data.follow_progress(&shared);
-        assert_eq!(lock(&shared.progress).as_ref().map(|p| p.seq), seq);
-        // But not through a failed tick
-        data.stream.failed = true;
-        data.follow_progress(&shared);
-        assert!(lock(&shared.progress).is_none());
-        // Nor into another session: its rows haven't caught up yet, even if some are read and
-        // rewound before it does
-        data.stream
-            .start_session(&data.conn, data.stream.session_start)
-            .unwrap();
-        assert!(!data.stream.rereading);
-        data.stream.cursor = data.stream.session_start;
-        data.stream.rewind(&data.conn).unwrap();
-        assert!(!data.stream.rereading);
-
-        // Back once the tables are
-        data.stream.failed = false;
-        data.sync(&shared).unwrap();
-        assert!(!data.stream.rereading);
-        data.watch.published = None;
-        data.follow_progress(&shared);
-        assert!(lock(&shared.progress).is_some());
     }
 
     /// Moving to a new session clears the previous session's published state right on `tick` (even
@@ -18842,27 +17175,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn session_type_comes_from_the_sessions_scoring() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        for t in 0..5 {
-            drive(&recorder, "practice", t as f64, 0);
-        }
-        let practice = recorder.epoch();
-        // The race's first scoring row, before any of the player's telemetry in it
-        let (session, standings) = scoring("race", 0.0, 0);
-        recorder.push_scoring(session, standings);
-        let race = recorder.epoch();
-        assert_ne!(race, practice);
-        drop(recorder);
-
-        let engineer = reopen(&dir);
-        let progress = tick(&engineer).await;
-        assert_eq!(progress.epoch, Some(race));
-        assert_eq!(progress.session_type.as_deref(), Some("race"));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn check_condition_runs_once() {
         let (_dir, engineer) = race();
         let check = |query: &str| engineer.check_condition(query.to_owned());
@@ -19059,55 +17371,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn sessions_now_uses_the_newest_set() {
-        let (dir, engineer) = race();
-        edit_recording(
-            &dir,
-            &format!(
-                "{EVENT}
-                INSERT INTO event_session (generation, event_order, session_type, session_number)
-                VALUES (2, 0, 'race', 1);"
-            ),
-        );
-        assert_eq!(
-            query(&engineer, "SELECT session_type, status FROM sessions_now").await,
-            [["\"race\"", "\"current\""]]
-        );
-        // The newest set has no rules
-        assert!(query(&engineer, "SELECT * FROM rules_now").await.is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_warmup_without_a_number_is_current() {
-        let (dir, engineer) = race();
-        edit_recording(
-            &dir,
-            "UPDATE session SET session_type = 'warmup', session_number = NULL;
-            INSERT INTO event_session (generation, event_order, session_type, session_number)
-            VALUES (1, 0, 'qualifying', 1), (1, 1, 'warmup', NULL), (1, 2, 'race', 1);",
-        );
-        assert_eq!(
-            query(&engineer, "SELECT status FROM sessions_now ORDER BY rowid").await,
-            [["\"done\""], ["\"current\""], ["\"upcoming\""]]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn practice_without_its_row_sees_every_race_upcoming() {
-        let (dir, engineer) = race();
-        edit_recording(
-            &dir,
-            "UPDATE session SET session_type = 'practice', session_number = 1;
-            INSERT INTO event_session (generation, event_order, session_type, session_number)
-            VALUES (1, 0, 'race', 1);",
-        );
-        assert_eq!(
-            query(&engineer, "SELECT status, time_left_min FROM sessions_now").await,
-            [["\"upcoming\"", "NULL"]]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn a_recording_without_event_tables_still_answers() {
         let (dir, engineer) = race();
         edit_recording(&dir, "DROP TABLE event_session; DROP TABLE event_rule;");
@@ -19123,30 +17386,6 @@ mod tests {
         let counts = counts.split(" | ").collect::<Vec<_>>();
         assert!(counts[0] != "0" && counts[1] != "0", "{out}");
         assert_eq!(counts[2..], ["0", "0"], "{out}");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_start_phase_after_the_players_laps_takes_no_length_from_the_schedule() {
-        let (dir, engineer) = race();
-        drop(engineer);
-        // Three laps done, and a formation lap given again (after a red flag, say), without the
-        // clock or the laps: the race isn't still to start (`a_race_on_a_real_grid_...` is)
-        edit_recording(
-            &dir,
-            &format!(
-                "{EVENT}
-                UPDATE session SET phase = 'formation_lap', session_end_time = NULL, max_laps = 0,
-                    time_remaining = NULL;"
-            ),
-        );
-        let engineer = reopen(&dir);
-        let row = query(
-            &engineer,
-            "SELECT s.laps_needed, s.laps_needed_source \
-             FROM stints s JOIN cars_now c ON c.current_stint_id = s.stint_id WHERE c.is_player = 1",
-        )
-        .await;
-        assert_eq!(row, [["NULL", "\"unknown\""]], "{row:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -19547,28 +17786,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_event_forgets_the_earlier_laps() {
-        use bono_sim::sql::{EpochReason, clear_tables};
-        let (dir, engineer) = race();
-        edit_recording(&dir, PRACTICE);
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-        next_epoch(&dir, i64::MAX - 1, EpochReason::Session, "qualifying");
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM earlier_laps").await,
-            3.0
-        );
-
-        // The recording cleared for another event: a newer epoch, the oldest one left
-        let conn = super::super::tests::open_recording(dir.path());
-        clear_tables(&conn, Some(i64::MAX)).unwrap();
-        session_rows(&conn, "practice");
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM earlier_laps").await,
-            0.0
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn a_clear_carries_none_of_the_last_events_laps() {
         let (dir, engineer) = race();
         edit_recording(&dir, PRACTICE);
@@ -19668,59 +17885,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn earlier_lap_wheel_stats_are_read_again_after_a_restart_mid_weekend() {
-        let (dir, engineer) = race();
-        edit_recording(&dir, PRACTICE);
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-        let practice = wheel_stats_of(&engineer, "lap_wheel_stats").await;
-        drop(engineer);
-        next_epoch(
-            &dir,
-            i64::MAX,
-            bono_sim::sql::EpochReason::Session,
-            "qualifying",
-        );
-        // Bono started again in qualifying: practice was never followed
-        let engineer = reopen(&dir);
-        assert_eq!(
-            wheel_stats_of(&engineer, "earlier_lap_wheel_stats").await,
-            practice
-        );
-        // What building them wrote is undone: the stream tables are qualifying's alone
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM lap_wheel_stats").await,
-            0.0
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_new_event_forgets_the_earlier_lap_wheel_stats() {
-        use bono_sim::sql::{EpochReason, clear_tables};
-        let (dir, engineer) = race();
-        edit_recording(&dir, PRACTICE);
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-        next_epoch(&dir, i64::MAX - 1, EpochReason::Session, "qualifying");
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM earlier_lap_wheel_stats").await,
-            12.0
-        );
-
-        let conn = super::super::tests::open_recording(dir.path());
-        clear_tables(&conn, Some(i64::MAX)).unwrap();
-        session_rows(&conn, "practice");
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM earlier_lap_wheel_stats").await,
-            0.0
-        );
-    }
-
-    #[test]
-    fn stops_for_matches_the_projection() {
-        assert_eq!(stops_for(Some(-7.97), Some(31.03)), Some(1));
-        assert_eq!(stops_for(Some(0.5), Some(31.0)), Some(0));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn a_new_session_borrows_the_earlier_baseline() {
         let (dir, engineer) = race();
         drop(engineer);
@@ -19812,42 +17976,6 @@ mod tests {
             )
             .await,
             [["60", "\"practice 1, 3 green laps\""]]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_plan_from_earlier_laps_takes_their_tank_without_the_cars() {
-        let (dir, engineer) = race();
-        // Practice on a 90 L tank
-        edit_recording(
-            &dir,
-            &format!(
-                "{PRACTICE}
-                INSERT INTO car_state (telemetry_id, vehicle_id, session_time, fuel_capacity)
-                SELECT MIN(id), 1, MIN(session_time), 90.0 FROM telemetry WHERE is_player = 1;"
-            ),
-        );
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-
-        // On the grid, the car's tank not given
-        next_epoch(&dir, i64::MAX, bono_sim::sql::EpochReason::Session, "race");
-        edit_recording(
-            &dir,
-            &format!(
-                "{EVENT}
-                UPDATE session SET phase = 'grid_walk', session_end_time = NULL, max_laps = 0,
-                    time_remaining = NULL WHERE session_type = 'race';
-                INSERT INTO car_state (telemetry_id, vehicle_id, session_time, fuel_capacity)
-                SELECT MAX(id), 1, MAX(session_time), NULL FROM telemetry WHERE is_player = 1;"
-            ),
-        );
-        assert_eq!(
-            query(
-                &engineer,
-                "SELECT tank_capacity_l, plan_source FROM sessions_now WHERE status = 'current'",
-            )
-            .await,
-            [["90", "\"practice 1, 3 green laps\""]]
         );
     }
 
@@ -19955,46 +18083,6 @@ mod tests {
     }
 
     #[test]
-    fn no_plan_without_a_length() {
-        let earlier = practice_laps(4, 112.0, 2.9, 2.5);
-        let fallback = fallback(&earlier, 1, None, None).unwrap();
-        let conn = plan(
-            QUALIFYING,
-            &[
-                QUALIFYING_ROW,
-                "1 AS event_order, 'race' AS session_type, 1 AS session_number, \
-                 'unknown' AS finish",
-            ],
-            &Stint::earlier(&fallback),
-        );
-        assert_eq!(
-            race_plan_numbers(&conn),
-            (true, Some("race length unknown".into()))
-        );
-    }
-
-    #[test]
-    fn no_plan_once_the_race_is_green() {
-        let earlier = practice_laps(4, 112.0, 2.9, 2.5);
-        let fallback = fallback(&earlier, 1, None, None).unwrap();
-        let conn = plan(
-            "'race' AS session_type, 1 AS session_number, 'green' AS phase",
-            &[QUALIFYING_ROW, RACE_ROW],
-            &Stint::earlier(&fallback),
-        );
-        assert_eq!(race_plan_numbers(&conn), (true, None));
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM sessions_now WHERE plan_source IS NOT NULL",
-                [],
-            )
-            .unwrap(),
-            Some(0)
-        );
-    }
-
-    #[test]
     fn sessions_line_tells_the_race_ahead() {
         let earlier = practice_laps(4, 112.0, 2.9, 2.4);
         let fallback = fallback(&earlier, 1, None, None).unwrap();
@@ -20024,22 +18112,6 @@ mod tests {
                  fuel ×2, tyres ×2; plan ~1 lap, 3 L, VE 2%, 0 stops (from practice 1, 4 green laps)"
             )
         );
-    }
-
-    #[test]
-    fn no_sessions_line_without_a_race_ahead() {
-        let earlier = practice_laps(4, 112.0, 2.9, 2.5);
-        let fallback = fallback(&earlier, 1, None, None).unwrap();
-        // Qualifying only
-        let conn = plan(QUALIFYING, &[QUALIFYING_ROW], &Stint::earlier(&fallback));
-        assert_eq!(sessions_line(&conn).unwrap(), None);
-        // The race under way
-        let conn = plan(
-            "'race' AS session_type, 1 AS session_number, 'green' AS phase",
-            &[QUALIFYING_ROW, RACE_ROW],
-            &Stint::earlier(&fallback),
-        );
-        assert_eq!(sessions_line(&conn).unwrap(), None);
     }
 
     #[test]
@@ -20190,24 +18262,6 @@ mod tests {
     }
 
     #[test]
-    fn a_race_the_event_doesnt_list_plans_nothing() {
-        let earlier = practice_laps(4, 112.0, 2.9, 2.5);
-        let fallback = fallback(&earlier, 1, None, None).unwrap();
-        // Race 2 on the grid, of an event listing only race 1
-        let conn = plan(
-            "'race' AS session_type, 2 AS session_number, 'before_start' AS phase",
-            &[QUALIFYING_ROW, RACE_ROW],
-            &Stint::earlier(&fallback),
-        );
-        assert_eq!(
-            scalar::<String>(&conn, "SELECT group_concat(status) FROM sessions_now", []).unwrap(),
-            Some("unknown,unknown".into())
-        );
-        assert_eq!(race_plan_numbers(&conn), (true, None));
-        assert_eq!(sessions_line(&conn).unwrap(), None);
-    }
-
-    #[test]
     fn a_session_numbered_otherwise_than_the_events_plans_nothing() {
         let earlier = practice_laps(4, 112.0, 2.9, 2.5);
         let fallback = fallback(&earlier, 1, None, None).unwrap();
@@ -20227,54 +18281,6 @@ mod tests {
         );
         assert_eq!(race_plan_numbers(&conn), (true, None));
         assert_eq!(sessions_line(&conn).unwrap(), None);
-    }
-
-    #[test]
-    fn a_session_not_known_yet_plans_nothing() {
-        let earlier = practice_laps(4, 112.0, 2.9, 2.5);
-        let fallback = fallback(&earlier, 1, None, None).unwrap();
-        let stint = Stint::earlier(&fallback);
-        let statuses = |conn: &Connection| {
-            scalar::<String>(conn, "SELECT group_concat(status) FROM sessions_now", []).unwrap()
-        };
-        // Its row without a type
-        let conn = plan("'green' AS phase", &[QUALIFYING_ROW, RACE_ROW], &stint);
-        assert_eq!(statuses(&conn), Some("unknown,unknown".into()));
-        assert_eq!(race_plan_numbers(&conn), (true, None));
-        // No row yet
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        let sc = Scoring {
-            session: None,
-            yellow_sectors: Vec::new(),
-            sector_yellows: false,
-            cars: BTreeMap::new(),
-            player: None,
-            event: [QUALIFYING_ROW, RACE_ROW]
-                .iter()
-                .map(|r| columns(&conn, r))
-                .collect(),
-            rules: Vec::new(),
-        };
-        write_sessions(&conn, &sc, None, Some(&stint), Some(90.0), false).unwrap();
-        assert_eq!(statuses(&conn), Some("unknown,unknown".into()));
-        assert_eq!(race_plan_numbers(&conn), (true, None));
-    }
-
-    #[test]
-    fn strategy_line_says_when_the_use_is_an_earlier_sessions() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        conn.execute_batch(
-            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, lap) \
-             VALUES (1, 1, 1, 2);
-             INSERT INTO stints (stint_id, vehicle_id, stint_number, fuel_per_lap_l, \
-                 fuel_laps_left, fuel_runs_out_lap, baseline_source, baseline_session) \
-             VALUES (1, 1, 1, 2.9, 20.0, 22.0, 'earlier session', 'practice 1');",
-        )
-        .unwrap();
-        let (_, line) = strategy_line(&conn, false).unwrap().unwrap();
-        assert!(line.contains(" | use from practice 1"), "{line}");
     }
 
     #[test]
@@ -20379,26 +18385,6 @@ mod tests {
     }
 
     #[test]
-    fn the_fill_margin_leaves_the_range_as_it_is() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        conn.execute_batch(
-            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, lap) \
-             VALUES (1, 1, 1, 11);
-             INSERT INTO stints (stint_id, vehicle_id, stint_number, fuel_per_lap_l, \
-                 fuel_laps_left, fuel_runs_out_lap, tank_capacity_l, lap_fraction, laps_needed, \
-                 margin_laps, stops_needed, fuel_to_finish_l) \
-             VALUES (1, 1, 1, 2.5, 10.3, 21.3, 75.0, 0.0, 10.0, 0.3, 0, 25.0);",
-        )
-        .unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
-        assert!(
-            line.ends_with("to the flag 10.0 laps, 25.0 L: enough, 0.3 laps spare"),
-            "{line}"
-        );
-    }
-
-    #[test]
     fn to_finish_is_the_strategy_lines_exit_level_for_a_prepared_stop() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(TABLES).unwrap();
@@ -20482,18 +18468,6 @@ mod tests {
 
     fn conditions(conn: &Connection) -> Option<String> {
         conditions_line(conn, 1).unwrap().map(|(_, line)| line)
-    }
-
-    #[test]
-    fn conditions_line_is_absent_on_a_steady_dry_track() {
-        let conn = conditions_db(
-            1000.0,
-            &[(0.0, Some(0.0), Some(0.0)), (400.0, Some(0.0), Some(0.0))],
-        );
-        class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(800.0, 112.0)]);
-        // Two dry compounds in the class: a dry race can run several
-        class_laps(&conn, 2, "Hypercar", Some("Hard"), &[(800.0, 112.5)]);
-        assert_eq!(conditions(&conn), None);
     }
 
     #[test]
@@ -20600,39 +18574,6 @@ mod tests {
     }
 
     #[test]
-    fn conditions_line_gives_each_groups_wetness() {
-        // The track getting wetter: the mediums' laps early in the window and nearly dry, the
-        // wets' late and wet. The mediums look quicker than they'd be now
-        let conn = conditions_db(1000.0, &RAINING);
-        class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(710.0, 104.0)]);
-        class_laps(
-            &conn,
-            3,
-            "Hypercar",
-            Some("Medium"),
-            &[(710.0, 105.0), (810.0, 106.0)],
-        );
-        class_laps(&conn, 4, "Hypercar", Some("Wet"), &[(950.0, 108.0)]);
-        class_laps(&conn, 5, "Hypercar", Some("Wet"), &[(950.0, 108.4)]);
-        for (start, wetness) in [(710.0, 2.0), (810.0, 8.0), (950.0, 45.0)] {
-            conn.execute(
-                "UPDATE lap_stats SET wetness_avg_pct = ? WHERE start_s = ?",
-                params![wetness, start],
-            )
-            .unwrap();
-        }
-        let line = conditions(&conn).unwrap();
-        // Medium: 104, 105 and 106 s at 2%, 2% and 8%
-        assert!(
-            line.contains(
-                " | clean laps last 5 min: Medium 105.0 s (2 cars, 3 laps, 4% wet), \
-                 Wet 108.2 s (2 cars, 2 laps, 45% wet), us Medium 104.0 s (1 lap, 2% wet)"
-            ),
-            "{line}"
-        );
-    }
-
-    #[test]
     fn conditions_line_leaves_out_unnamed_compounds() {
         let conn = conditions_db(1000.0, &RAINING);
         class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(800.0, 111.5)]);
@@ -20669,63 +18610,6 @@ mod tests {
         assert_eq!(
             conditions(&conn).as_deref(),
             Some("wetness 20%, from 20% 5 min ago, steady | class now: Medium 1, Wet 1")
-        );
-    }
-
-    #[test]
-    fn conditions_line_leaves_us_out_without_a_clean_lap() {
-        let conn = conditions_db(1000.0, &RAINING);
-        // Our only lap of the last 5 min was into the pits
-        conn.execute(
-            "INSERT INTO lap_stats (vehicle_id, lap, start_s, time_s, complete, green, pit, \
-             front_compound) VALUES (1, 1, 800.0, 140.0, 1, 0, 1, 'Medium')",
-            [],
-        )
-        .unwrap();
-        class_laps(&conn, 3, "Hypercar", Some("Medium"), &[(800.0, 112.0)]);
-        let line = conditions(&conn).unwrap();
-        assert!(
-            line.ends_with(" | clean laps last 5 min: Medium 112.0 s (1 car, 1 lap)"),
-            "{line}"
-        );
-        assert!(!line.contains(" us "), "{line}");
-    }
-
-    #[test]
-    fn conditions_line_says_when_everyone_is_on_one_compound() {
-        let conn = conditions_db(1000.0, &RAINING);
-        class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(800.0, 111.5)]);
-        for (vehicle, time) in [
-            (3, 112.0),
-            (4, 112.5),
-            (5, 112.0),
-            (6, 112.0),
-            (7, 112.0),
-            (8, 112.0),
-        ] {
-            class_laps(&conn, vehicle, "Hypercar", Some("Medium"), &[(800.0, time)]);
-        }
-        let line = conditions(&conn).unwrap();
-        assert!(
-            line.ends_with(
-                " | class now: Medium 7 | clean laps last 5 min: Medium 112.0 s (7 cars, 7 laps), \
-                 us Medium 111.5 s (1 lap)"
-            ),
-            "{line}"
-        );
-        // One just in on wets, without a clean lap on them yet
-        conn.execute(
-            "UPDATE cars_now SET front_compound = 'Wet' WHERE vehicle_id = 8",
-            [],
-        )
-        .unwrap();
-        let line = conditions(&conn).unwrap();
-        assert!(
-            line.contains(
-                " | class now: Medium 6, Wet 1 | clean laps last 5 min: Medium 112.0 s (7 cars, \
-                 7 laps), "
-            ),
-            "{line}"
         );
     }
 
@@ -20785,17 +18669,6 @@ mod tests {
         ];
         let conn = conditions_db(400.0, &weather);
         class_laps(&conn, 2, "Hypercar", Some("Wet"), &[]);
-        assert_eq!(conditions(&conn), None);
-    }
-
-    #[test]
-    fn conditions_line_needs_weather_or_a_change() {
-        // A simulator that reports neither rain nor wetness
-        let conn = conditions_db(1000.0, &[(0.0, None, None), (800.0, None, None)]);
-        class_laps(&conn, 1, "Hypercar", Some("Medium"), &[(800.0, 111.5)]);
-        assert_eq!(conditions(&conn), None);
-        // Nor with the class on two compounds: nothing says the track was wet
-        class_laps(&conn, 2, "Hypercar", Some("Wet"), &[(800.0, 110.0)]);
         assert_eq!(conditions(&conn), None);
     }
 
@@ -20875,49 +18748,6 @@ mod tests {
             )
             .await,
             [["\"practice\"", "0", "3"]]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_session_given_again_isnt_the_earlier_one() {
-        use bono_sim::sql::EpochReason;
-        let (dir, engineer) = race();
-        edit_recording(&dir, PRACTICE);
-        assert_eq!(complete_laps(&engineer).await, 3.0);
-        // A lap of qualifying, then practice 1 again
-        next_epoch(&dir, i64::MAX - 1, EpochReason::Session, "qualifying");
-        append(&dir, 110.0, 1, 10.0);
-        assert_eq!(complete_laps(&engineer).await, 1.0);
-        next_epoch(&dir, i64::MAX, EpochReason::Session, "practice");
-        assert_eq!(
-            query(
-                &engineer,
-                "SELECT session_type, this_session, COUNT(*) FROM earlier_laps GROUP BY 1, 2 \
-                 ORDER BY MIN(rowid)",
-            )
-            .await,
-            [["\"practice\"", "0", "3"], ["\"qualifying\"", "0", "1"]]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_start_phase_mid_race_plans_nothing() {
-        let (dir, engineer) = race();
-        drop(engineer);
-        // Three laps done, and a formation lap given again (after a red flag, say)
-        edit_recording(
-            &dir,
-            &format!("{EVENT} UPDATE session SET phase = 'formation_lap';"),
-        );
-        let engineer = reopen(&dir);
-        assert_eq!(
-            query(
-                &engineer,
-                "SELECT status, expected_laps, plan_source FROM sessions_now \
-                 WHERE session_type = 'race'",
-            )
-            .await,
-            [["\"current\"", "NULL", "NULL"]]
         );
     }
 

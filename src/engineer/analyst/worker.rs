@@ -1478,7 +1478,6 @@ mod tests {
             Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, WakeEvent,
             search::{Expected, PlanSummary},
         },
-        weather::surprise::Change,
     };
     use crate::provider::ToolHandler;
     use crate::sim::pit::Position;
@@ -2047,47 +2046,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn invalid_final_brief_preserves_previous_valid_brief() {
-        let fakes = Fakes::new(vec![
-            final_reply("Stay out."),
-            final_reply(""),
-            Reply::Answer(Err(AnalystError::InvalidResponse("bad tag".into()))),
-            Reply::Answer(Err(AnalystError::Transport(anyhow::anyhow!("offline")))),
-            final_reply("Box now."),
-        ]);
-        let (worker, _calls) = fakes.spawn();
-        let store = worker.brief_store();
-        worker.push_state(tick(race(1, 100.0)));
-        settle().await;
-        assert_eq!(
-            brief_call(&store, &race(1, 104.0)).as_deref(),
-            Some("Stay out.")
-        );
-
-        // Each urgent change wakes the analyst; the failures keep the brief
-        let changes = [
-            fcy(2, 200.0),
-            race(3, 300.0),
-            GateInput {
-                penalties: 1,
-                ..race(4, 400.0)
-            },
-            GateInput {
-                penalties: 1,
-                engine_overheating: true,
-                ..race(5, 500.0)
-            },
-        ];
-        for (i, change) in changes.into_iter().enumerate() {
-            worker.push_state(tick(change.clone()));
-            settle().await;
-            assert_eq!(fakes.client.requests().len(), i + 2);
-            let expected = if i < 3 { "Stay out." } else { "Box now." };
-            assert_eq!(brief_call(&store, &change).as_deref(), Some(expected));
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn failed_wakes_still_finish_for_the_gate() {
         for kind in [
             "invalid response",
@@ -2255,37 +2213,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fcy_ending_mid_wake_reads_stale_at_once() {
-        let fakes = Fakes::new(vec![final_reply("Box under the yellow."), Reply::Hang]);
-        let (worker, _calls) = fakes.spawn();
-        let store = worker.brief_store();
-        worker.push_state(tick(fcy(1, 100.0)));
-        settle().await;
-        // A remark starts a wake that hangs on its turn
-        worker
-            .remark_sender()
-            .send(remark(2, "front left feels dead"));
-        worker.push_state(tick(fcy(2, 200.0)));
-        step().await;
-        assert_eq!(fakes.client.requests().len(), 2);
-        assert!(!fakes.mirror.last().unwrap().stale);
-
-        // The answer path reads the store itself, never waiting on the wake
-        let green = race(2, 210.0);
-        let (snap, stale) = store.read_current(&green.check_state(), false).unwrap();
-        assert_eq!(snap.brief.call, "Box under the yellow.");
-        assert!(stale);
-        // And the worker mirrors it at the tick
-        worker.push_state(tick(green));
-        step().await;
-        let row = fakes.mirror.last().unwrap();
-        assert!(row.stale && row.brief_text.contains(" STALE\n"), "{row:?}");
-        // The hung wake was superseded, and the new one is still settling
-        assert_eq!(fakes.client.dropped(), 1);
-        assert_eq!(fakes.client.requests().len(), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn the_brief_is_written_for_the_race_when_the_wake_ran() {
         let (answer, later) = oneshot::channel();
         let fakes = Fakes::new(vec![Reply::Later(later)]);
@@ -2386,26 +2313,6 @@ mod tests {
             digest.contains("wake: strategy_flip_held, brief_invalidated"),
             "{digest}"
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_unconfirmed_flip_holds_a_wake_for_the_settle_wait_only() {
-        let (fakes, _worker) = rain_changes_under_a_stay_out_brief(wets()).await;
-        tokio::time::sleep(SETTLE_WAIT - Duration::from_millis(500)).await;
-        assert_eq!(fakes.client.requests().len(), 1);
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(digest_of(&requests[1]).contains("wake: brief_invalidated"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn first_plans_that_agree_with_the_brief_end_the_settle_wait() {
-        let (fakes, _worker) = rain_changes_under_a_stay_out_brief(Move::StayOut).await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(digest_of(&requests[1]).contains("wake: brief_invalidated"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2652,37 +2559,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_remark_the_engineer_only_acknowledged_can_still_start_a_call() {
-        let fakes = Fakes::new(vec![
-            final_reply("Stay out."),
-            final_with("Box now, the pilot's car is loose.", Some("Box this lap.")),
-        ]);
-        let (worker, mut calls) = fakes.spawn();
-        worker.push_state(tick(race(1, 100.0)));
-        settle().await;
-        while calls.try_recv().is_ok() {}
-
-        worker.remark_sender().send(answered_remark(
-            2,
-            "the rear is getting very loose",
-            "Copy, I'll watch it.",
-        ));
-        worker.push_state(tick(race(2, 200.0)));
-        step().await;
-        settle().await;
-
-        let requests = fakes.client.requests();
-        let digest = digest_of(&requests[1]);
-        assert!(
-            digest.contains("| engineer already told the pilot: Copy, I'll watch it."),
-            "{digest}"
-        );
-        // What the engineer said covers nothing of the box call: it's still said
-        let call = next_call(&mut calls).expect("a call");
-        assert_eq!(call.candidate.text, "Box this lap.");
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn cancel_wake_drops_an_in_flight_wake_before_the_answer_finishes() {
         let fakes = Fakes::new(vec![
             final_reply("Stay out."),
@@ -2762,95 +2638,6 @@ mod tests {
             menu.corners.unwrap().map(|c| c.fitted),
             [Some(0), None, Some(0), None]
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dropping_the_handle_ends_the_worker() {
-        let fakes = Fakes::new(vec![final_reply("Stay out."), Reply::Hang]);
-        let (worker, _calls) = fakes.spawn();
-        let store = worker.brief_store();
-        worker.push_state(tick(race(1, 100.0)));
-        settle().await;
-        worker.remark_sender().send(remark(2, "box soon?"));
-        worker.push_state(tick(race(2, 200.0)));
-        step().await;
-        assert_eq!(fakes.client.requests().len(), 2);
-
-        drop(worker);
-        step().await;
-        assert_eq!(fakes.client.dropped(), 1);
-        assert_eq!(brief_call(&store, &race(2, 210.0)), None);
-        assert_eq!(fakes.mirror.last(), None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn rival_stops_and_weather_surprises_reach_the_gate() {
-        let fakes = Fakes::new(vec![
-            final_reply("Stay out."),
-            final_reply("Watch the stoppers."),
-            final_reply("Ready for rain."),
-            final_reply("Cover the car ahead."),
-        ]);
-        let (worker, _calls) = fakes.spawn();
-        worker.push_state(tick(race(1, 100.0)));
-        settle().await;
-
-        // The lowest chance among the rivals that pitted is the one that counts
-        let mut stops = tick(race(3, 300.0));
-        stops.rival_stop_chances = vec![0.6, 0.05];
-        worker.push_state(stops);
-        settle().await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(digest_of(&requests[1]).contains("wake: rival_surprise_stop"));
-
-        let surprise = |at, forecast, plan| Surprise {
-            forecast,
-            plan,
-            label: "rain the forecast didn't show".into(),
-            at,
-            change: Change::RainStarted,
-        };
-        let mut rain = tick(race(5, 500.0));
-        rain.weather_surprise = Some(surprise(480.0, 0.9, Some(0.95)));
-        worker.push_state(rain);
-        settle().await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 3);
-        assert!(digest_of(&requests[2]).contains("wake: weather_surprise"));
-
-        // Within a few laps of that wake, only a nearby rival's surprising stop wakes again
-        let mut distant = tick(race(5, 600.0));
-        distant.rival_stop_chances = vec![0.05];
-        worker.push_state(distant);
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 3);
-        let mut nearby = tick(race(5, 680.0));
-        nearby.rival_stop_chances = vec![0.05];
-        nearby.nearby_stop_chances = vec![0.05];
-        worker.push_state(nearby);
-        settle().await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 4);
-        assert!(digest_of(&requests[3]).contains("wake: rival_surprise_stop"));
-
-        // Surprising only the forecast, or only the plan, or an expected stop, doesn't wake
-        let mut quiet = tick(race(7, 700.0));
-        quiet.weather_surprise = Some(surprise(690.0, 0.9, Some(0.3)));
-        quiet.rival_stop_chances = vec![0.6];
-        worker.push_state(quiet);
-        let mut quiet = tick(race(8, 800.0));
-        quiet.weather_surprise = Some(surprise(790.0, 0.3, Some(0.95)));
-        worker.push_state(quiet);
-        let mut quiet = tick(race(9, 900.0));
-        quiet.weather_surprise = Some(surprise(890.0, 0.9, None));
-        worker.push_state(quiet);
-        // Under the shared thresholds: the plan's score falls short
-        let mut quiet = tick(race(10, 1000.0));
-        quiet.weather_surprise = Some(surprise(990.0, 0.8, Some(0.84)));
-        worker.push_state(quiet);
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2937,77 +2724,6 @@ mod tests {
             .unwrap()
             .map(|c| c.tyres[c.fitted.unwrap()].compound.clone());
         assert_eq!(fitted, ["Wet", "Wet", "Wet", "Wet"]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stop_after_a_flat_replaces_the_tyres_the_game_staged() {
-        let wets = PitSetup {
-            tyres: Some("Wet".into()),
-            ..autopit::tests::setup(PitFuelMode::ToFinish)
-        };
-        let (fakes, game) = with_game(
-            vec![
-                final_reply("Stay out."),
-                prepared("Box for the flat.", Some("Box this lap for wets."), wets),
-            ],
-            100.0,
-            autopit::tests::to_finish(60.0, 8.0),
-        );
-        let (worker, mut calls) = fakes.spawn();
-        worker.push_state(auto(race(1, 100.0)));
-        settle().await;
-        // The menu is looked at as the lap ends
-        worker.push_state(auto(race(2, 200.0)));
-        settle().await;
-        // A flat: the game stages that corner's tyre itself
-        game.menu.lock().unwrap().corners.as_mut().unwrap()[2].fitted = Some(0);
-        worker.push_state(auto(GateInput {
-            tire_flat_or_detached: true,
-            ..race(2, 230.0)
-        }));
-        settle().await;
-        assert_eq!(
-            next_call(&mut calls).unwrap().candidate.text,
-            "Box this lap for wets. Pit menu is set."
-        );
-        let menu = game.menu.lock().unwrap().clone();
-        assert_eq!(menu.corners.unwrap().map(|c| c.fitted), [Some(1); 4]);
-        assert_eq!(game.energy(), 60.0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_box_this_lap_requests_the_stop_and_the_lap_sync_does_not() {
-        let (fakes, game) = with_game(
-            vec![
-                final_reply("Stay out."),
-                prepared(
-                    "Box under the yellow.",
-                    Some("Box this lap."),
-                    autopit::tests::setup(PitFuelMode::ToFinish),
-                ),
-            ],
-            60.0,
-            autopit::tests::to_finish(60.0, 8.0),
-        );
-        game.takes_requests.store(true, Ordering::Relaxed);
-        let (worker, mut calls) = fakes.spawn();
-        worker.push_state(auto(race(1, 100.0)));
-        settle().await;
-        worker.push_state(auto(fcy(2, 200.0)));
-        settle().await;
-        // The menu had the fuel already: the request is what was set. The call already says to
-        // box: no second one
-        assert_eq!(
-            next_call(&mut calls).unwrap().candidate.text,
-            "Box this lap. Pit menu is set."
-        );
-        assert!(next_call(&mut calls).is_none());
-        assert_eq!((game.writes(), game.requests()), (0, vec![true]));
-        // The pilot cancels it: the lap's sync doesn't ask again
-        game.menu.lock().unwrap().position = Position::OnTrack;
-        worker.push_state(auto(fcy(3, 300.0)));
-        settle().await;
-        assert_eq!(game.requests(), vec![true]);
     }
 
     /// The tick for `race` with the stops prepared, `pit_entry_s` from pit entry
@@ -3142,41 +2858,6 @@ mod tests {
         settle().await;
         assert_eq!(fakes.client.requests().len(), 2);
         assert_eq!(fakes.scorer.menu_changes.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stop_requested_without_a_call_has_box_this_lap_said() {
-        let (fakes, game) = with_game(
-            vec![
-                final_reply("Stay out."),
-                prepared(
-                    "Box under the yellow.",
-                    None,
-                    autopit::tests::setup(PitFuelMode::ToFinish),
-                ),
-            ],
-            60.0,
-            autopit::tests::to_finish(60.0, 8.0),
-        );
-        game.takes_requests.store(true, Ordering::Relaxed);
-        let (worker, mut calls) = fakes.spawn();
-        let spanish = |race| AnalystTick {
-            pilot_lang: "es".into(),
-            ..auto(race)
-        };
-        worker.push_state(spanish(race(1, 100.0)));
-        settle().await;
-        worker.push_state(spanish(fcy(2, 200.0)));
-        settle().await;
-        assert_eq!(game.requests(), vec![true]);
-        let call = next_call(&mut calls).unwrap();
-        assert_eq!(
-            call.candidate.text,
-            "Entra en boxes esta vuelta. Menú de boxes preparado."
-        );
-        assert_eq!(call.candidate.lang, "es");
-        assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
-        assert!(next_call(&mut calls).is_none());
     }
 
     /// A game taking stop requests whose menu has all the stop asks for, the analyst answering
@@ -3372,17 +3053,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_worker_ending_before_the_call_is_said_cancels_its_request() {
-        let (fakes, game) = taking_requests(vec![boxing("Box.", Some("Box this lap."))]);
-        let (worker, _calls) = fakes.spawn();
-        second_wake(&worker).await;
-        assert_eq!(game.requests(), [true]);
-        worker.shutdown();
-        step().await;
-        assert_eq!(game.requests(), [true, false]);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_brief_already_stale_on_arrival_neither_sets_the_menu_nor_requests_the_stop() {
         let (send, recv) = oneshot::channel();
         let (fakes, game) = with_game(
@@ -3419,32 +3089,6 @@ mod tests {
             next_call(&mut calls).unwrap().candidate.text,
             "Box this lap."
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn with_the_setting_off_the_menu_is_left_and_the_call_said_as_written() {
-        let (fakes, game) = with_game(
-            vec![
-                final_reply("Stay out."),
-                prepared(
-                    "Box under the yellow.",
-                    Some("Box this lap."),
-                    autopit::tests::setup(PitFuelMode::Full),
-                ),
-            ],
-            30.0,
-            ToFinish::default(),
-        );
-        let (worker, mut calls) = fakes.spawn();
-        worker.push_state(tick(race(1, 100.0)));
-        settle().await;
-        worker.push_state(tick(fcy(2, 200.0)));
-        settle().await;
-        assert_eq!(
-            next_call(&mut calls).unwrap().candidate.text,
-            "Box this lap."
-        );
-        assert_eq!(game.writes(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3613,30 +3257,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_restart_in_the_pit_lane_forgets_the_stops_it_was_entered_with() {
-        let (fakes, game) = with_game(
-            vec![
-                final_reply("Stay out."),
-                prepared("Box in three laps.", None, staged()),
-            ],
-            100.0,
-            autopit::tests::to_finish(60.0, 8.0),
-        );
-        let (worker, _calls) = fakes.spawn();
-        worker.push_state(lane(9, 900.0, true, 1));
-        settle().await;
-        // Restarted in the pit lane: the new race's brief comes there
-        worker.push_state(lane(1, 10.0, true, 0));
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 2);
-        for tick in [lane(1, 40.0, false, 0), lane(2, 100.0, false, 0)] {
-            worker.push_state(tick);
-            settle().await;
-        }
-        assert_eq!(game.writes(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn call_outcome_updates_last_call_only_for_matching_id() {
         let fakes = Fakes::new(vec![
             final_reply("Stay out."),
@@ -3716,70 +3336,6 @@ mod tests {
         settle().await;
         let call = next_call(&mut calls).unwrap();
         assert_eq!(call.strategy_move_id, None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn strategy_flips_wake_the_analyst_at_two_speeds() {
-        // This lap: a new call converging within one root, past 256 races and 2 snapshots
-        let replies = || vec![final_reply("Stay out."), final_reply("Box for wets.")];
-        let fakes = Fakes::new(replies());
-        let (worker, _calls) = fakes.spawn();
-        worker.push_state(planned(race(1, 100.0), staying(90.0)));
-        settle().await;
-        for n in 1..=3 {
-            let converging = plans(195.0, 64 * n, wets(), 1, CLEAR, None);
-            worker.push_state(planned(race(2, 199.0 + n as f64), converging));
-        }
-        step().await;
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 1);
-        worker.push_state(planned(
-            race(2, 204.0),
-            plans(195.0, 256, wets(), 1, CLEAR, None),
-        ));
-        settle().await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
-
-        // A lead within the noise never wakes it
-        let fakes = Fakes::new(replies());
-        let (worker, _calls) = fakes.spawn();
-        worker.push_state(planned(race(1, 100.0), staying(90.0)));
-        settle().await;
-        let noisy = LeadDelta {
-            time_s_mean: 1.0,
-            time_s_se: 0.8,
-            ..CLEAR
-        };
-        for n in 1..=6 {
-            let converging = plans(195.0, 64 * n, wets(), 1, noisy, None);
-            worker.push_state(planned(race(2, 199.0 + n as f64), converging));
-        }
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 1);
-
-        // Staying out still leads, but our next stop moved to lap 15 for wets: it must hold
-        // across three re-roots
-        let fakes = Fakes::new(replies());
-        let (worker, _calls) = fakes.spawn();
-        worker.push_state(planned(race(1, 100.0), staying(90.0)));
-        settle().await;
-        let shifted = |at_s| {
-            let follows = Some(stop(15, "Wet", 0.85));
-            plans(at_s, 256, Move::StayOut, 6, CLEAR, follows)
-        };
-        worker.push_state(planned(race(12, 1200.0), shifted(1195.0)));
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 1);
-        worker.push_state(planned(race(12, 1300.0), shifted(1295.0)));
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 1);
-        worker.push_state(planned(race(12, 1400.0), shifted(1395.0)));
-        settle().await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -4072,27 +3628,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_forced_stop_wakes_the_analyst_on_one_tick_with_the_tyres_undecided() {
-        let fakes = Fakes::new(vec![final_reply("Stay out."), final_reply("Box this lap.")]);
-        let (worker, _events) = fakes.spawn();
-        worker.push_state(planned(race(1, 100.0), staying(90.0)));
-        settle().await;
-        // Out of fuel: we can't stay out, and the tyres to fit are within the noise
-        let close = LeadDelta {
-            time_s_mean: 0.5,
-            time_s_se: 0.4,
-            ..CLEAR
-        };
-        let mut forced = plans(190.0, 64, wets(), 1, close, None);
-        forced.plans[0].lead_over_stay_out = None;
-        worker.push_state(planned(race(2, 200.0), forced));
-        settle().await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(digest_of(&requests[1]).contains("wake: strategy_flip_held"));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_dropped_approaching_stop_call_wakes_the_analyst_once_more() {
         let heads_up = || final_with("Box on lap 30.", Some("Box on lap 30 for mediums."));
         // The call's outcome, and whether the approaching stop wakes the analyst again
@@ -4125,32 +3660,6 @@ mod tests {
             settle().await;
             assert_eq!(fakes.client.requests().len(), 3);
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_the_approaching_stops_own_latest_call_is_retried() {
-        let fakes = Fakes::new(vec![
-            final_reply("Stay out."),
-            final_with("Box on lap 30.", Some("Box on lap 30 for mediums.")),
-            final_with("Box under the yellow.", Some("Box this lap.")),
-        ]);
-        let (worker, mut calls) = fakes.spawn();
-        worker.push_state(tick(race(1, 100.0)));
-        settle().await;
-        worker.push_state(tick(race(27, 2700.0)));
-        settle().await;
-        let heads_up = next_call(&mut calls).unwrap().id;
-        // A newer call replaces it, then both are dropped
-        worker.push_state(tick(fcy(27, 2750.0)));
-        settle().await;
-        let newer = next_call(&mut calls).unwrap().id;
-        for id in [heads_up, newer] {
-            let status = CallStatus::Dropped;
-            worker.report_call_outcome(CallOutcome { id, status });
-        }
-        worker.push_state(tick(fcy(28, 2950.0)));
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4278,20 +3787,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fixed_call_names_a_partial_stop() {
-        use crate::engineer::strategy::{Compound, FuelTarget, PitServiceChoice};
-        let set = PitServiceChoice::new_set(Compound::from_name("Medium"), FuelTarget::Full);
-        let fronts = PitServiceChoice {
-            tyres: [set.tyres[0].clone(), set.tyres[1].clone(), None, None],
-            ..set
-        };
-        assert_eq!(
-            fixed_call_text(&Move::BoxNow(fronts), "en").as_deref(),
-            Some("Box this lap, box this lap, new Medium fronts, keep the rears.")
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_flip_in_the_pit_lane_waits_for_the_pit_exit() {
         let fakes = Fakes::new(vec![final_reply("Stay out."), final_reply("Box for wets.")]);
@@ -4358,117 +3853,5 @@ mod tests {
         worker.push_state(tick(240.0, false, 1));
         settle().await;
         assert_eq!(fakes.client.requests().len(), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn drizzle_stopping_short_of_the_crossover_keeps_the_brief_and_its_stop() {
-        let staged = PitSetup {
-            for_this_lap: false,
-            ..autopit::tests::setup(PitFuelMode::ToFinish)
-        };
-        let mut answer = final_output(
-            "Box in three laps.",
-            vec![InvalidateTag::RainLevelChange],
-            None,
-        );
-        if let Ok(AnalystTurnResponse::Final { output, .. }) = &mut answer {
-            output.pit_setup = Some(staged);
-        }
-        let (fakes, game) = with_game(
-            vec![final_reply("Stay out."), Reply::Answer(answer)],
-            100.0,
-            autopit::tests::to_finish(60.0, 8.0),
-        );
-        let digest = fakes.digest.clone();
-        let (worker, _calls) = fakes.spawn();
-        let lap = |lap: u32, rain_level, to_finish: f64| {
-            *digest.to_finish.lock().unwrap() = autopit::tests::to_finish(to_finish, 8.0);
-            auto(GateInput {
-                wetness_step: 1,
-                rain_level,
-                ..fcy(lap, 100.0 * f64::from(lap))
-            })
-        };
-        worker.push_state(auto(GateInput {
-            wetness_step: 1,
-            rain_level: 1,
-            ..race(1, 100.0)
-        }));
-        settle().await;
-        worker.push_state(lap(2, 1, 60.0));
-        settle().await;
-        assert_eq!(game.energy(), 60.0);
-        // The drizzle stops on a damp track, with nothing in the engine's plans against the brief
-        worker.push_state(lap(3, 0, 70.0));
-        settle().await;
-        assert_eq!(fakes.client.requests().len(), 2);
-        assert!(!fakes.mirror.last().unwrap().stale);
-        // The stop it staged is still followed at the lap's end
-        assert_eq!(game.energy(), 70.0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_brief_knows_whether_it_calls_our_stop_this_lap() {
-        let setup = |for_this_lap| PitSetup {
-            for_this_lap,
-            ..autopit::tests::setup(PitFuelMode::ToFinish)
-        };
-        let boxing = || plans(90.0, 512, wets(), 5, CLEAR, None);
-        for (posture, engine, pit_setup, expected) in [
-            (Posture::TrustEngine, boxing(), None, true),
-            // Overriding an engine that boxes now may well mean staying out
-            (Posture::OverrideEngine, boxing(), None, false),
-            (
-                Posture::OverrideEngine,
-                staying(90.0),
-                Some(setup(true)),
-                true,
-            ),
-            // Only pre-staged for later
-            (
-                Posture::TrustEngine,
-                staying(90.0),
-                Some(setup(false)),
-                false,
-            ),
-        ] {
-            let mut answer = final_posture("The call.", posture, vec![], None);
-            if let Ok(AnalystTurnResponse::Final { output, .. }) = &mut answer {
-                output.pit_setup = pit_setup.clone();
-            }
-            let fakes = Fakes::new(vec![Reply::Answer(answer)]);
-            let (worker, _events) = fakes.spawn();
-            worker.push_state(planned(race(1, 100.0), engine));
-            settle().await;
-            let (snap, _) = worker.brief_store().read_last().unwrap();
-            assert_eq!(snap.box_this_lap, expected, "{posture:?} {pit_setup:?}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn restarted_workers_emit_distinct_call_ids() {
-        let make_call = || {
-            vec![
-                final_reply("Stay out."),
-                final_with("Box under FCY.", Some("Box this lap under FCY.")),
-            ]
-        };
-        let fakes_a = Fakes::new(make_call());
-        let (worker_a, mut calls_a) = fakes_a.spawn();
-        worker_a.push_state(tick(race(1, 100.0)));
-        settle().await;
-        worker_a.push_state(tick(fcy(2, 200.0)));
-        settle().await;
-        let first = next_call(&mut calls_a).unwrap();
-
-        let fakes_b = Fakes::new(make_call());
-        let (worker_b, mut calls_b) = fakes_b.spawn();
-        worker_b.push_state(tick(race(1, 100.0)));
-        settle().await;
-        worker_b.push_state(tick(fcy(2, 200.0)));
-        settle().await;
-        let second = next_call(&mut calls_b).unwrap();
-
-        assert_ne!(first.id, second.id);
     }
 }

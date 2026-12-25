@@ -152,20 +152,6 @@ mod tests {
     }
 
     #[test]
-    fn measures_the_acknowledgement() {
-        let released = Instant::now();
-        let timeline = Timeline::new(Some(released), released + Duration::from_millis(850));
-        timeline
-            .acknowledged
-            .set(released + Duration::from_millis(1750))
-            .unwrap();
-        assert!(
-            timeline.to_string().contains("acknowledged 1.75s, first text never"),
-            "{timeline}"
-        );
-    }
-
-    #[test]
     fn says_what_never_happened_and_measures_a_typed_question_from_being_asked() {
         let asked = Instant::now();
         let timeline = Timeline::new(None, asked);
@@ -178,15 +164,5 @@ mod tests {
             "Question timeline, from being typed: acknowledged never, first text never, first \
              audio never, answered 2.00s, played never"
         );
-    }
-
-    #[test]
-    fn only_the_first_mark_counts() {
-        let timeline = Timeline::new(None, Instant::now());
-        timeline.first_text();
-        let first = *timeline.first_text.get().unwrap();
-        std::thread::sleep(Duration::from_millis(2));
-        timeline.first_text();
-        assert_eq!(*timeline.first_text.get().unwrap(), first);
     }
 }

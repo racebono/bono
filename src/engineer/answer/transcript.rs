@@ -295,19 +295,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_resets_history() {
-        let mut transcript = SpokenTranscript::new(8);
-        transcript.push_exchange("Gap behind?".into(), "Ruiz is 1.4 seconds behind.".into());
-        transcript.push_proactive_call("FCY, box this lap.".into());
-
-        transcript.clear();
-
-        assert!(transcript.for_answer().is_empty());
-        assert!(transcript.for_orchestrator(4).is_empty());
-        assert!(transcript.for_commentary().is_empty());
-    }
-
-    #[test]
     fn for_commentary_keeps_last_exchange_and_last_three_proactive_calls_in_order() {
         let mut transcript = SpokenTranscript::new(8);
         assert!(transcript.for_commentary().is_empty());

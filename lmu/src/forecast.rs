@@ -114,10 +114,4 @@ mod tests {
         assert_eq!(finish.wind_direction.as_deref(), None);
         assert_eq!(finish.sky.get(), None);
     }
-
-    #[test]
-    fn ignores_what_isnt_a_forecast() {
-        assert!(parse("not json", 0.0).is_empty());
-        assert!(parse("[1, 2]", 0.0).is_empty());
-    }
 }

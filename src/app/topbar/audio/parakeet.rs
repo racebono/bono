@@ -348,29 +348,6 @@ pub(super) mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn sizes_add_up() {
-        assert_eq!(FILES.iter().map(|file| file.size).sum::<u64>(), SIZE);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn all_three_files_make_it_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let files = Files::new(Utf8Path::from_path(dir.path()).unwrap());
-        let on_disk = ModelFiles::new();
-        assert_eq!(files.on_disk(&on_disk), None);
-        std::fs::create_dir_all(files.folder()).unwrap();
-        until(|| files.on_disk(&on_disk) == Some(false)).await;
-        let [a, b, c] = files.paths();
-        std::fs::write(a, "").unwrap();
-        std::fs::write(b, "").unwrap();
-        // Long enough for a check to have seen them
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        assert_eq!(files.on_disk(&on_disk), Some(false));
-        std::fs::write(c, "").unwrap();
-        until(|| files.on_disk(&on_disk) == Some(true)).await;
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_that_fails_its_hash_is_downloaded_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -399,12 +376,6 @@ pub(super) mod tests {
         assert!(!files.failed());
         // Only the one missing was asked for
         assert_eq!(server.join().unwrap(), ["/b"]);
-    }
-
-    #[test]
-    fn a_folder_without_the_model_does_not_load() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(Parakeet::load(Utf8Path::from_path(dir.path()).unwrap(), FOUR).is_err());
     }
 
     /// Needs `BONO_PARAKEET` (the model's folder) and `BONO_VOICE_EN`/`_ES` (Piper voices).

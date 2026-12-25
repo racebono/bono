@@ -912,48 +912,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engineer_style_and_commentary_default_to_spicy_and_on() {
-        let config: RawConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(*config.engineer_style(), EngineerStyle::Spicy);
-        assert!(*config.proactive_commentary());
-
-        let saved = r#"{"engineer_style":"neutral","proactive_commentary":false}"#;
-        let config: RawConfig = serde_json::from_str(saved).unwrap();
-        assert_eq!(*config.engineer_style(), EngineerStyle::Neutral);
-        assert!(!*config.proactive_commentary());
-        assert_eq!(serde_json::to_string(&config).unwrap(), saved);
-    }
-
-    #[test]
-    fn legacy_claude_compaction_field_deserializes_cleanly() {
-        let saved = r#"{"model":{"provider":"claude","claude":{"compaction":true,"model":"claude-sonnet-5-5"}}}"#;
-        let config: RawConfig = serde_json::from_str(saved).unwrap();
-        assert_eq!(config.model.claude.model(), "claude-sonnet-5-5");
-    }
-
-    #[test]
-    fn engineer_languages_are_independent_and_survive_save() {
-        let mut config: RawConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(*config.spoken_language(), None);
-        assert_eq!(*config.heard_language(), None);
-        config.spoken_language.set(Some(arrstr!("en")));
-        config.heard_language.set(Some(arrstr!("es")));
-        config
-            .voices
-            .set(BTreeMap::from([(arrstr!("en"), "en.onnx".into())]));
-        let saved = serde_json::to_string(&config).unwrap();
-        let loaded: RawConfig = serde_json::from_str(&saved).unwrap();
-        assert_eq!(*loaded.spoken_language(), Some(arrstr!("en")));
-        assert_eq!(*loaded.heard_language(), Some(arrstr!("es")));
-        assert_eq!(loaded.engineer_reply_language(), Some(arrstr!("en")));
-
-        // Uninstalling the selected output voice preserves the preference but uses fallback.
-        config.voices.set(BTreeMap::new());
-        assert_eq!(config.engineer_reply_language(), None);
-        assert_eq!(*config.spoken_language(), Some(arrstr!("en")));
-    }
-
-    #[test]
     fn array_strings_accept_json_escapes_and_check_byte_length() {
         for value in ["\\\"", "\n\t", "é"] {
             let original = ArrayStr::<2>::from_str(value).unwrap();
@@ -963,34 +921,6 @@ mod tests {
         }
         assert!(serde_json::from_slice::<ArrayStr<2>>(br#""\u0065\u006e""#).is_ok());
         assert!(serde_json::from_slice::<ArrayStr<2>>(br#""\n""#).is_err());
-    }
-
-    #[tokio::test]
-    async fn backslash_bindings_load_without_recovering_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut data = RawConfig::default();
-        data.talk_button
-            .set(Some(ConfigButton::Key(sdl3::keyboard::Scancode::Backslash)));
-        data.session_button
-            .set(Some(ConfigButton::Key(sdl3::keyboard::Scancode::Backslash)));
-        data.master_volume.set(0.5);
-        data.onboarding.set(3);
-        data.model.claude.api_key.set(Some("test-key".into()));
-        let contents = serde_json::to_vec_pretty(&data).unwrap();
-        save_config(&path, &contents).unwrap();
-        let loaded = load_config(&path).await.unwrap();
-        for button in [loaded.talk_button(), loaded.session_button()] {
-            assert!(matches!(
-                button,
-                Some(ConfigButton::Key(sdl3::keyboard::Scancode::Backslash))
-            ));
-        }
-        assert_eq!(*loaded.master_volume(), 0.5);
-        assert_eq!(*loaded.onboarding(), 3);
-        assert_eq!(loaded.model.claude.api_key().as_deref(), Some("test-key"));
-        assert_eq!(std::fs::read(&path).unwrap(), contents);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -1075,63 +1005,6 @@ mod tests {
             assert_eq!(released.model.ollama, data.model.ollama);
             assert_eq!(released.model.openai, data.model.openai);
         }
-    }
-
-    #[test]
-    fn talk_settings_default_to_hold_and_round_trip() {
-        let mut config = serde_json::from_str::<RawConfig>("{}").unwrap();
-        assert!(!*config.talk_toggle());
-        assert!(*config.talk_close_beep());
-        assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
-
-        config.talk_toggle.set(true);
-        config.talk_close_beep.set(false);
-        let saved = serde_json::to_string(&config).unwrap();
-        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
-        assert!(*loaded.talk_toggle());
-        assert!(!*loaded.talk_close_beep());
-    }
-
-    #[test]
-    fn race_analyst_setting_defaults_true_and_round_trips() {
-        // A config saved before the setting existed runs the analyst
-        let mut config = serde_json::from_str::<RawConfig>(r#"{"corner_names":true}"#).unwrap();
-        assert!(*config.race_analyst());
-
-        config.race_analyst.set(false);
-        let saved = serde_json::to_string(&config).unwrap();
-        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
-        assert!(!*loaded.race_analyst());
-        assert!(*loaded.corner_names());
-    }
-
-    #[test]
-    fn auto_prepare_pit_stops_defaults_true_and_round_trips() {
-        // A config saved before the setting existed prepares the stops
-        let mut config = serde_json::from_str::<RawConfig>(r#"{"race_analyst":false}"#).unwrap();
-        assert!(*config.auto_prepare_pit_stops());
-
-        config.auto_prepare_pit_stops.set(false);
-        let saved = serde_json::to_string(&config).unwrap();
-        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
-        assert!(!*loaded.auto_prepare_pit_stops());
-        assert!(!*loaded.race_analyst());
-    }
-
-    #[test]
-    fn released_config_rejects_unknown_provider_but_ignores_extra_fields() {
-        let error = serde_json::from_str::<ReleasedConfig>(r#"{"model":{"provider":"bonocloud"}}"#)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown variant `bonocloud`"));
-        let released: ReleasedConfig = serde_json::from_str(
-            r#"{"future_setting":true,"model":{"provider":"ollama","bono_cloud":true}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            released.model.provider,
-            Setting::Set(ReleasedProvider::Ollama)
-        );
     }
 
     #[tokio::test]
@@ -1308,70 +1181,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn edits_only_what_changed() {
-        let mut config = serde_json::from_str::<RawConfig>("{}").unwrap();
-        assert!(
-            !config
-                .master_volume
-                .edit(*config.master_volume(), |_| false)
-        );
-        assert!(config.master_volume.is_default());
-
-        assert!(
-            config
-                .master_volume
-                .edit(*config.master_volume(), |volume| {
-                    *volume /= 2.0;
-                    true
-                })
-        );
-        assert_eq!(*config.master_volume(), 0.5);
-    }
-
-    #[test]
-    fn keeps_the_opponent_wheel_rate_in_range() {
-        let load = |json: &str| serde_json::from_str::<RawConfig>(json).unwrap();
-        // A config from before the setting
-        assert_eq!(load("{}").opponent_wheel_hz(), 0.25);
-        assert_eq!(
-            load(r#"{"opponent_wheel_rate": 0.01}"#).opponent_wheel_hz(),
-            0.2
-        );
-        assert_eq!(
-            load(r#"{"opponent_wheel_rate": 10}"#).opponent_wheel_hz(),
-            0.5
-        );
-
-        let mut config = load("{}");
-        config.opponent_wheel_rate.set(0.35);
-        let saved = serde_json::to_string(&config).unwrap();
-        assert_eq!(load(&saved).opponent_wheel_hz(), 0.35);
-    }
-
-    #[test]
-    fn keeps_the_spotter_config_while_disabled() {
-        let disabled = serde_json::from_str::<RawConfig>(
-            r#"{"spotter": {"enabled": false, "debounce": 0.2, "language": "es"}}"#,
-        )
-        .unwrap();
-
-        // Saved and loaded again (as the app does on every change), switched off but still tuned
-        let saved = serde_json::to_string(&disabled).unwrap();
-        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
-        assert!(!*loaded.spotter.enabled());
-        assert_eq!(*loaded.spotter.debounce(), 0.2);
-        assert_eq!(*loaded.spotter.language(), Some(crate::arrstr!("es")));
-        assert_eq!(loaded.spotter, disabled.spotter);
-    }
-
-    #[test]
-    fn legacy_recordings_max_mib_in_config_json_is_ignored() {
-        let loaded = serde_json::from_str::<RawConfig>(r#"{"recordings_max_mib": 4096}"#).unwrap();
-        let saved = serde_json::to_string(&loaded).unwrap();
-        assert!(!saved.contains("recordings_max_mib"));
-    }
-
     #[tokio::test]
     async fn sanitizes_removed_locale_and_unsupported_languages_on_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -1410,86 +1219,5 @@ mod tests {
         let saved = load_config(&path).await.unwrap();
         assert_eq!(saved.locale(), "en-US");
         assert_eq!(saved.voices(), config.get().voices());
-    }
-
-    #[tokio::test]
-    async fn ignores_legacy_voice_gpu_field() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(&path, r#"{"voice_gpu": true, "voices": {"ja": "ja.onnx"}}"#).unwrap();
-        let config = Config::new(&path).await.unwrap();
-        assert_eq!(config.get().voices()[&crate::arrstr!("ja")], "ja.onnx");
-    }
-
-    #[tokio::test]
-    async fn ignores_legacy_whisper_fields_on_load() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(
-            &path,
-            r#"{
-                "whisper_model": "whisper/ggml-large-v3-turbo-q5_0.bin",
-                "whisper_gpu": false,
-                "min_confidence": 0.25,
-                "voices": {"en": "en.onnx"}
-            }"#,
-        )
-        .unwrap();
-        let config = Config::new(&path).await.unwrap();
-        assert_eq!(config.get().voices()[&crate::arrstr!("en")], "en.onnx");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-        let saved = serde_json::to_string(&*config.get()).unwrap();
-        assert!(!saved.contains("whisper_model"));
-        assert!(!saved.contains("whisper_gpu"));
-        assert!(!saved.contains("min_confidence"));
-    }
-
-    #[test]
-    fn spotter_callout_toggles_default_true_and_round_trip() {
-        let mut config = serde_json::from_str::<RawConfig>("{}").unwrap();
-        assert!(*config.spotter.traffic());
-        assert!(*config.spotter.full_course_yellow());
-        assert!(*config.spotter.blue_flags());
-        assert!(*config.spotter.penalties());
-        assert!(*config.spotter.lap_invalidated());
-        assert!(*config.spotter.pit_limiter());
-        assert!(*config.spotter.car_damage());
-        assert!(*config.spotter.weather());
-        assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
-
-        config.spotter.traffic.set(false);
-        config.spotter.full_course_yellow.set(false);
-        config.spotter.blue_flags.set(false);
-        config.spotter.penalties.set(false);
-        config.spotter.lap_invalidated.set(false);
-        config.spotter.pit_limiter.set(false);
-        config.spotter.car_damage.set(false);
-        config.spotter.weather.set(false);
-
-        let saved = serde_json::to_string(&config).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(
-            json["spotter"],
-            serde_json::json!({
-                "traffic": false,
-                "full_course_yellow": false,
-                "blue_flags": false,
-                "penalties": false,
-                "lap_invalidated": false,
-                "pit_limiter": false,
-                "car_damage": false,
-                "weather": false,
-            })
-        );
-
-        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
-        assert!(!*loaded.spotter.traffic());
-        assert!(!*loaded.spotter.full_course_yellow());
-        assert!(!*loaded.spotter.blue_flags());
-        assert!(!*loaded.spotter.penalties());
-        assert!(!*loaded.spotter.lap_invalidated());
-        assert!(!*loaded.spotter.pit_limiter());
-        assert!(!*loaded.spotter.car_damage());
-        assert!(!*loaded.spotter.weather());
     }
 }

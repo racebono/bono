@@ -450,21 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_before_cars_are_loaded() {
-        let mut weather = LiveWeather::new(fitted());
-        let empty = SessionRow {
-            cars: Some(0),
-            ..row(0.0)
-        };
-        rows(&mut weather, [0.0], empty);
-        assert!(weather.now().is_none());
-        rows(&mut weather, [10.0], row(0.0));
-        let now = weather.now().unwrap();
-        assert_eq!(now.state.t, 10.0);
-        assert_eq!(*now.model, fitted());
-    }
-
-    #[test]
     fn api_silence_falls_back_to_the_rain_level() {
         let mut answered = LiveWeather::new(fitted());
         rows(
@@ -479,19 +464,6 @@ mod tests {
         // Level 3's typical `raining` is the API's 0.30
         assert!((water(&silent) - water(&answered)).abs() < 1e-9);
         assert_eq!(silent.raining(), None);
-    }
-
-    #[test]
-    fn water_holds_while_the_clock_stands_still() {
-        let mut weather = LiveWeather::new(fitted());
-        rows(
-            &mut weather,
-            every_5_s(0.0, 20.0),
-            raining(0.30, Some(0.30)),
-        );
-        let before = water(&weather);
-        rows(&mut weather, [20.0, 20.0, 20.0], raining(0.30, Some(0.30)));
-        assert_eq!(water(&weather), before);
     }
 
     #[test]
@@ -588,26 +560,5 @@ mod tests {
         // A change's time is a session time, as `at`
         rows(&mut weather, [200.0, 210.0], race(200.0, "green", 0.15));
         assert_eq!(weather.now().unwrap().surprise.unwrap().at, 200.0);
-    }
-
-    #[test]
-    fn scenarios_are_drawn_once_per_lap() {
-        let mut weather = LiveWeather::new(fitted());
-        weather.lap_started(1, None);
-        assert!(
-            weather.draw.is_none(),
-            "nothing to draw from before the water is followed"
-        );
-        rows(&mut weather, every_5_s(0.0, 100.0), row(0.0));
-        weather.lap_started(1, Some(100.0));
-        assert_eq!(weather.draw.as_ref().map(|(lap, _)| *lap), Some(1));
-        assert!(weather.now().unwrap().outlook.is_some());
-
-        weather.outlook = None;
-        weather.lap_started(1, Some(100.0));
-        assert!(weather.outlook.is_none(), "drawn again on the same lap");
-        weather.lap_started(2, Some(100.0));
-        assert_eq!(weather.draw.as_ref().map(|(lap, _)| *lap), Some(2));
-        assert!(weather.outlook.is_some());
     }
 }

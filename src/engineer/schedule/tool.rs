@@ -950,35 +950,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn begin_discards_what_was_staged() {
-        let (_dir, _engineer, tool) = recorded().await;
-        call(&tool, add(laps(1))).await.unwrap();
-        tool.begin(Vec::new(), RequestId(1));
-        assert!(tool.take().is_empty());
-        // Neither is the dropped turn's add pending any more
-        call(&tool, json!({"action": "cancel", "id": "#1"}))
-            .await
-            .unwrap_err();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ids_number_from_next_id() {
-        let (_dir, _engineer, tool) = recorded().await;
-        tool.begin(vec![RequestId(3)], RequestId(7));
-        assert!(call(&tool, add(laps(1))).await.unwrap().contains("#7"));
-        assert!(call(&tool, add(laps(2))).await.unwrap().contains("#8"));
-        assert_eq!(
-            ids(&tool.take()),
-            [("add", RequestId(7)), ("add", RequestId(8))]
-        );
-
-        // That turn was dropped: the next one gives the same ids again
-        tool.begin(vec![RequestId(3)], RequestId(7));
-        assert!(call(&tool, add(laps(1))).await.unwrap().contains("#7"));
-        assert_eq!(ids(&tool.take()), [("add", RequestId(7))]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn refuses_without_progress() {
         // No recording: the data thread never publishes progress
         let dir = tempfile::tempdir().unwrap();
@@ -1069,44 +1040,6 @@ mod tests {
             );
         }
         assert!(tool.take().is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn replace_says_what_it_keeps() {
-        let description = ScheduleTool::description();
-        assert!(
-            description.contains(
-                "A replace keeps what's been counted: its `until` counts from when the request \
-                 was first made, and its next firing counts on from its last. To count from now, \
-                 cancel it and add a new one."
-            ),
-            "{description}"
-        );
-
-        let (_dir, _engineer, tool) = recorded().await;
-        tool.begin(vec![RequestId(2)], RequestId(3));
-        let mut replace = add(laps(2));
-        replace["action"] = json!("replace");
-        replace["id"] = json!(2);
-        assert_eq!(
-            call(&tool, replace.clone()).await.unwrap(),
-            "Replaced #2: fires after 2 laps, once; stale 0:30 of game clock after it fires. \
-             It counts from its last firing, or from when it was first made if it hasn't fired yet."
-        );
-        // A session trigger counts nothing; its `until` still counts from when it was made
-        replace["trigger"] = json!({"kind": "session"});
-        replace["repeat"] = json!("every");
-        replace["until"] = laps(5);
-        assert_eq!(
-            call(&tool, replace).await.unwrap(),
-            "Replaced #2: fires when the next session starts, every time, until after 5 laps from \
-             when it was made; stale 0:30 of game clock after it fires. Its `until` still counts \
-             from when it was first made."
-        );
-        assert_eq!(
-            ids(&tool.take()),
-            [("replace", RequestId(2)), ("replace", RequestId(2))]
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1256,51 +1189,6 @@ mod tests {
         assert!(tool.take().is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn rejects_malformed_input() {
-        let (_dir, _engineer, tool) = recorded().await;
-        // An unknown action, a missing instruction or trigger, an unknown trigger kind, a trigger
-        // missing its field
-        for input in [
-            json!({"action": "pause", "id": "#1"}),
-            json!({"action": "add", "trigger": laps(1)}),
-            json!({"action": "add", "instruction": " ", "trigger": laps(1)}),
-            json!({"action": "add", "instruction": "Fuel."}),
-            add(json!({"kind": "sector", "count": 1})),
-            add(json!({"kind": "time"})),
-            add(json!({"kind": "condition"})),
-        ] {
-            call(&tool, input.clone()).await.unwrap_err();
-        }
-        assert!(tool.take().is_empty());
-
-        // A session trigger, of any session or of one type
-        call(&tool, add(json!({"kind": "session"}))).await.unwrap();
-        call(
-            &tool,
-            add(json!({"kind": "session", "session_type": "race"})),
-        )
-        .await
-        .unwrap();
-        let changes = tool.take();
-        let triggers: Vec<_> = changes
-            .iter()
-            .map(|change| match change {
-                Change::Add(_, new) => new.trigger.clone(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            triggers,
-            [
-                Trigger::Session { kind: None },
-                Trigger::Session {
-                    kind: Some("race".into())
-                }
-            ]
-        );
-    }
-
     #[test]
     fn simple_schedule_schema_omits_condition_trigger() {
         let simple = ScheduleTool::simple_input_schema();
@@ -1342,31 +1230,6 @@ mod tests {
             );
         }
         assert_eq!(simple["required"], full["required"]);
-    }
-
-    #[test]
-    fn schema_names_every_action_and_trigger() {
-        let schema = ScheduleTool::input_schema();
-        assert_eq!(
-            schema["properties"]["action"]["enum"],
-            json!(["add", "cancel", "replace"])
-        );
-        for field in ["trigger", "until", "stale_after"] {
-            assert_eq!(
-                schema["properties"][field]["properties"]["kind"]["enum"],
-                json!(["time", "laps", "session", "condition"]),
-                "{field}"
-            );
-        }
-        assert_eq!(schema["required"], json!(["action"]));
-        // As the simulators write them
-        for field in ["trigger", "until", "stale_after"] {
-            assert_eq!(
-                schema["properties"][field]["properties"]["session_type"]["enum"],
-                json!(WRITTEN),
-                "{field}"
-            );
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

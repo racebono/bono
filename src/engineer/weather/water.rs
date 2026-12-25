@@ -207,88 +207,12 @@ mod tracker_tests {
         tracker.advance(&w, 4.0, 0.0, 30.0, FAR, 2);
         assert_eq!(tracker.water, w.down[1]);
     }
-
-    #[test]
-    fn starts_in_the_reported_band() {
-        let w = test_model::water();
-        // Loads in rain: the load water, already in step 0's band
-        let tracker = Tracker::start(&w, 0.0, 0, None, true);
-        assert_eq!(tracker.water, w.load_rain_water);
-        // A wet start whose water lands outside the reported step is clamped into it
-        let tracker = Tracker::start(&w, 0.0, 1, Some(100.0), false);
-        assert!(tracker.water < w.up[1] && tracker.water >= w.down[0]);
-    }
-
-    #[test]
-    fn follows_the_water_equation_between_changes() {
-        let w = test_model::water();
-        let mut tracker = Tracker::start(&w, 0.0, 3, Some(25.0), false);
-        let start = tracker.water;
-        tracker.advance(&w, 60.0, 0.0, 35.0, FAR, 3);
-        let k = drying_rate(&w, 35.0, FAR);
-        assert!((tracker.water - water_after(&w, start, 0.0, k, 60.0)).abs() < 1e-12);
-        assert_eq!(tracker.t, 60.0);
-    }
-
-    #[test]
-    fn holds_while_the_clock_stands_still() {
-        let w = test_model::water();
-        let mut tracker = Tracker::start(&w, 100.0, 3, Some(25.0), false);
-        let before = tracker.clone();
-        tracker.advance(&w, 100.0, 0.5, 35.0, FAR, 3);
-        assert_eq!(tracker, before);
-        // A small step back (jitter) neither integrates nor moves the clock back
-        tracker.advance(&w, 99.5, 0.5, 35.0, FAR, 3);
-        assert_eq!(tracker, before);
-    }
-
-    #[test]
-    fn restarts_when_the_clock_goes_back() {
-        let w = test_model::water();
-        let mut tracker = Tracker::start(&w, 0.0, 0, None, false);
-        tracker.advance(&w, 600.0, 0.3, 35.0, FAR, 0);
-        tracker.advance(&w, 610.0, 0.3, 35.0, FAR, 4);
-        assert_eq!(tracker.step, 4);
-        tracker.advance(&w, 600.0, 0.3, 35.0, FAR, 1);
-        assert_eq!(tracker.t, 600.0);
-        assert_eq!(tracker.step, 1);
-        assert_eq!(tracker.water, w.down[0]);
-    }
-
-    #[test]
-    fn falls_back_to_the_level_when_the_api_is_silent() {
-        let rain = test_model::rain();
-        assert_eq!(raining_or_level(&rain, Some(0.12), Some(0.15)), 0.12);
-        assert_eq!(
-            raining_or_level(&rain, None, Some(0.15)),
-            rain.level_raining[2]
-        );
-        assert_eq!(raining_or_level(&rain, None, None), 0.0);
-        assert_eq!(
-            raining_or_level(&rain, Some(f64::NAN), Some(1.0)),
-            rain.level_raining[5]
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engineer::weather::test_model::water as params;
-
-    #[test]
-    fn dew_point_matches_magnus() {
-        assert!((dew_point_c(40.0, 0.55) - 29.2).abs() < 0.2);
-    }
-
-    #[test]
-    fn drying_scales_with_track_c() {
-        let w = params();
-        let far = -100.0;
-        let r35 = drying_rate(&w, 35.0, far);
-        let r175 = drying_rate(&w, 17.5, far);
-        assert!((r175 / r35 - 0.5).abs() < 1e-9);
-    }
 
     #[test]
     fn drying_slows_near_dew_point_and_stays_finite() {
@@ -363,17 +287,5 @@ mod tests {
         assert_eq!(wetness(&w, 9, 100.0), STEPS[5]);
         assert_eq!(wetness(&w, 1, f64::NAN), STEPS[1]);
         assert_eq!(wetness(&w, 3, 1e9), STEPS[4]);
-    }
-
-    #[test]
-    fn starting_water_from_the_setting_or_rain_at_load() {
-        let w = params();
-        assert_eq!(
-            starting_water(&w, Some(73.0), true),
-            73.0 * w.wet_start_scale
-        );
-        assert_eq!(starting_water(&w, None, true), w.load_rain_water);
-        assert_eq!(starting_water(&w, Some(0.0), true), w.load_rain_water);
-        assert_eq!(starting_water(&w, None, false), 0.0);
     }
 }

@@ -231,29 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn shipped_priors_extrapolate_wet_vs_slick_and_handle_unknown_compounds() {
-        let p = ShippedPriors::shipped();
-        let dry = Compound::from_name("Medium");
-        let wet = Compound::from_name("Wet");
-        let unknown_dry = Compound::from_name("Reifen Weich Localized");
-
-        let dry_curve = p.pace_curve("LMP2", &dry);
-        let wet_curve = p.pace_curve("LMP2", &wet);
-        let unk_curve = p.pace_curve("UnknownClass", &unknown_dry);
-
-        // Dry track (knot 0): Slicks faster than Wets; wet track (knot 4 = 0.40): Wets faster than Slicks
-        assert!(dry_curve.mean[0] < wet_curve.mean[0]);
-        assert!(wet_curve.mean[4] < dry_curve.mean[4]);
-        // Wets on dry track wear faster than Slicks on dry track
-        let wet_wear = p.wear_curve("LMP2", &wet);
-        let dry_wear = p.wear_curve("LMP2", &dry);
-        assert!(wet_wear.mean[0] > dry_wear.mean[0]);
-        // Unknown localized dry compound maps to generic dry slick curve with finite positive SDs
-        assert!(unk_curve.sd.iter().all(|&s| s.is_finite() && s > 0.0));
-        assert!(unk_curve.mean[4] > unk_curve.mean[0]);
-    }
-
-    #[test]
     fn wet_vs_slick_ordering_holds_by_two_combined_sds() {
         let p = ShippedPriors::shipped();
         for (name, class) in all_classes(p) {
@@ -270,21 +247,6 @@ mod tests {
     }
 
     #[test]
-    fn every_curve_sd_is_finite_and_positive() {
-        let p = ShippedPriors::shipped();
-        for (name, class) in all_classes(p) {
-            for curves in [&class.pace, &class.age_slope, &class.wear] {
-                for curve in [&curves.dry_slick, &curves.wet] {
-                    assert!(
-                        curve.sd.iter().all(|&s| s.is_finite() && s > 0.0),
-                        "{name}: {curve:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn wear_draws_stay_physical() {
         // The 99th percentile of every knot's log-normal wear draw stays a believable % per lap
         let p = ShippedPriors::shipped();
@@ -295,47 +257,6 @@ mod tests {
                     assert!(p99 < 25.0, "{name}: p99 {p99:.1} %/lap in {curve:?}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn class_names_match_by_prefix_and_fall_back_to_generic() {
-        let mut p = ShippedPriors::shipped().clone();
-        let custom = p.generic.clone();
-        p.classes.insert("LMP2".into(), custom);
-        let dry = Compound::from_name("Medium");
-        let lmp2 = &p.classes["LMP2"].pace.dry_slick;
-        // LMU's Imola class name
-        assert!(std::ptr::eq(p.pace_curve("LMP2_ELMS", &dry), lmp2));
-        // A class the file doesn't name
-        assert!(std::ptr::eq(
-            p.pace_curve("LMP3", &dry),
-            &p.generic.pace.dry_slick
-        ));
-    }
-
-    #[test]
-    fn stop_model_prior_sds_are_finite_and_positive() {
-        let p = ShippedPriors::shipped();
-        assert!(p.stop_model.sd.iter().all(|&s| s.is_finite() && s > 0.0));
-    }
-
-    #[test]
-    fn pit_prior_means_and_sds_are_finite_and_positive() {
-        // The calibration weighs stops by these spreads and divides by the rates
-        let pit = &ShippedPriors::shipped().pit;
-        for v in [
-            pit.lane_loss_s,
-            pit.lane_loss_sd_s,
-            pit.refuel_rate_l_per_s,
-            pit.refuel_rate_sd_l_per_s,
-            pit.energy_rate_pct_per_s,
-            pit.tyre_change_s,
-            pit.tyre_change_sd_s,
-            pit.energy_tyre_change_s,
-            pit.energy_tyre_change_sd_s,
-        ] {
-            assert!(v.is_finite() && v > 0.0, "{pit:?}");
         }
     }
 

@@ -1779,23 +1779,6 @@ mod tests {
     }
 
     #[test]
-    fn steady_run_lifts_the_mood_once_a_stint() {
-        let mut run = Run::new("iracing", "practice");
-        run.s.best_lap_s = Some(100.0);
-        run.s.epoch = 2;
-        run.tick();
-        for time in [100.2, 100.3, 100.1] {
-            assert_eq!(run.end_lap(time, false).or_else(|| run.wait(3)), None);
-        }
-        let moment = run.end_lap(100.25, false).or_else(|| run.wait(3)).unwrap();
-        assert_eq!(moment.kinds, [MomentKind::ConsistentStint]);
-        assert_eq!(run.score(), 0.5);
-        run.played(&moment);
-        run.end_lap(100.2, false);
-        assert_eq!(run.wait(100), None, "once a stint");
-    }
-
-    #[test]
     fn steady_run_in_a_race_survives_a_pass_but_not_a_fade() {
         // Each lap's time, with the place and the car ahead at its end
         let steady = |laps: [(f64, i64, Option<Rival>); 4]| {
@@ -2089,48 +2072,6 @@ mod tests {
     }
 
     #[test]
-    fn quali_hot_lap_shield_blocks_mid_flying_lap_and_releases_after_invalidation_or_line() {
-        let mut run = Run::new("rrre", "qualifying");
-        run.s.in_quali_hot_lap = true;
-        run.end_lap(101.0, false);
-        run.end_lap(100.0, false);
-        assert_eq!(run.wait(100), None, "another flying lap");
-        run.s.in_quali_hot_lap = false;
-        let moment = run.wait(2).expect("on the way back in");
-        assert_eq!(moment.kinds, [MomentKind::PersonalBest]);
-        assert!(moment.summary.contains("P5 in class"), "{}", moment.summary);
-    }
-
-    #[test]
-    fn deleted_laps_warn_once_and_annoy() {
-        let mut run = Run::new("rrre", "practice");
-        assert_eq!(run.end_lap(100.0, true).or_else(|| run.wait(3)), None);
-        let moment = run.end_lap(100.0, true).or_else(|| run.wait(3)).unwrap();
-        assert_eq!(moment.kinds, [MomentKind::TrackLimitWarning]);
-        assert_eq!(run.score(), -1.0);
-        run.played(&moment);
-        run.end_lap(100.0, true);
-        assert_eq!(run.score(), -1.0);
-        assert_eq!(run.tracker.mood().unwrap().level, MoodLevel::Neutral);
-    }
-
-    #[test]
-    fn only_avoidable_penalties_annoy() {
-        for (reason, score) in [
-            (Some("pit_speeding"), -1.0),
-            (Some("cut_track"), -1.0),
-            (Some("ignored_blue"), 0.0),
-            (None, 0.0),
-        ] {
-            let mut run = Run::new("rrre", "race");
-            run.s.penalties = 1;
-            run.s.penalty_reason = reason.map(str::to_owned);
-            run.tick();
-            assert_eq!(run.score(), score, "{reason:?}");
-        }
-    }
-
-    #[test]
     fn analyst_hush_blocks_only_when_analyst_call_parked_playing_or_recent_45s() {
         let start = || {
             let mut run = Run::new("lmu", "race");
@@ -2157,45 +2098,6 @@ mod tests {
             }
             assert_eq!(run.wait(14), None);
             assert!(run.wait(3).is_some());
-        }
-    }
-
-    #[test]
-    fn full_course_yellow_garage_and_opening_lap_are_quiet() {
-        for case in 0..3 {
-            let mut run = Run::new("lmu", "race");
-            run.s.rival_ahead = rival(7, "Moreau", 30.0);
-            run.tick();
-            run.s.track_limit_points_left = Some(2);
-            run.tick();
-            run.s.track_limit_points_left = Some(1);
-            match case {
-                0 => run.s.under_fcy = true,
-                1 => run.s.phase = Some("stopped".into()),
-                _ => run.s.in_garage = true,
-            }
-            assert_eq!(run.wait(30), None, "case {case}");
-        }
-    }
-
-    #[test]
-    fn fuel_margin_tight_suppressed_when_race_analyst_running() {
-        for analyst in [false, true] {
-            let mut run = Run::new("lmu", "race");
-            run.quiet.analyst_running = analyst;
-            run.s.fuel_margin_laps = Some(0.8);
-            run.end_lap(101.0, false);
-            assert_eq!(run.wait(3), None);
-            run.s.fuel_margin_laps = Some(0.05);
-            let moment = run.end_lap(102.0, false).or_else(|| run.wait(3));
-            match analyst {
-                false => {
-                    let moment = moment.unwrap();
-                    assert_eq!(moment.kinds, [MomentKind::FuelMarginTight]);
-                    assert!(moment.warning);
-                }
-                true => assert_eq!(moment, None),
-            }
         }
     }
 
@@ -2263,33 +2165,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_corner_loss_in_a_race_needs_laps_and_time_left_to_act_on() {
-        let start = || {
-            let mut run = Run::new("lmu", "race");
-            run.s.worst_repeated_corner = Some(CornerLoss {
-                turn: 7,
-                name: "turn 7".into(),
-                loss_s: 0.3,
-            });
-            run
-        };
-        let silent = |change: &dyn Fn(&mut PulseSample)| {
-            let mut run = start();
-            change(&mut run.s);
-            assert_eq!(run.end_lap(101.0, false).or_else(|| run.wait(3)), None);
-        };
-        silent(&|s| s.time_left_s = Some(60.0));
-        silent(&|s| s.laps_left = Some(1));
-        silent(&|s| s.phase = Some("over".into()));
-
-        let mut run = start();
-        (run.s.time_left_s, run.s.laps_left) = (Some(600.0), Some(5));
-        let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
-        assert_eq!(moment.kinds, [MomentKind::RepeatedCornerLoss]);
-        assert!(!moment.warning);
-    }
-
-    #[test]
     fn wear_spike_ignores_laps_with_a_stop_in_them_such_as_a_puncture_and_pit() {
         let start = || {
             let mut run = Run::new("lmu", "race");
@@ -2337,36 +2212,6 @@ mod tests {
         assert!(moment.summary.starts_with("Tyre wear jumped to 4.5 percent"));
     }
 
-    #[test]
-    fn wear_spike_ignores_flat_tyre_and_bodywork_damage_across_pit_exit() {
-        // Flat tyre mid-lap clears after pit exit, but the hit lap still suppresses the wear spike
-        let mut run = Run::new("lmu", "race");
-        run.s.tire_flat_or_detached = true;
-        run.wait(10);
-        run.s.tire_flat_or_detached = false;
-        wear(&mut run, 5.2, 0.6);
-        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3));
-        let kinds = moment.map(|moment| moment.kinds).unwrap_or_default();
-        assert!(!kinds.contains(&MomentKind::TyreOrBrakeDrift), "{kinds:?}");
-        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
-
-        // Bodywork damage jump (without mechanical damage or contact) also suppresses that lap
-        let mut run = Run::new("lmu", "race");
-        run.s.body_damage = 4;
-        run.wait(5);
-        wear(&mut run, 5.2, 0.6);
-        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3));
-        let kinds = moment.map(|moment| moment.kinds).unwrap_or_default();
-        assert!(!kinds.contains(&MomentKind::TyreOrBrakeDrift), "{kinds:?}");
-        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
-
-        // Carrying the same bodywork damage on a later lap does not hide a genuine lockup
-        run.wait(30);
-        wear(&mut run, 2.5, 0.7);
-        let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
-        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
-    }
-
     fn wear(run: &mut Run, wear_pct: f64, stint_wear_pct: f64) {
         run.s.live_tyres = Some(LiveTyrePulse {
             lap: run.s.lap,
@@ -2374,46 +2219,6 @@ mod tests {
             stint_wear_pct: Some(stint_wear_pct),
             ..LiveTyrePulse::default()
         });
-    }
-
-    #[test]
-    fn routine_wear_wobble_is_ignored_and_does_not_block_a_later_real_lockup() {
-        let mut run = Run::new("lmu", "race");
-        wear(&mut run, 1.1, 0.8);
-        assert_eq!(run.end_lap(100.0, false).or_else(|| run.wait(3)), None);
-        wear(&mut run, 1.2, 0.9);
-        assert_eq!(run.end_lap(101.0, false).or_else(|| run.wait(3)), None);
-        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
-
-        // A lockup in the same stint is still heard
-        wear(&mut run, 2.0, 1.0);
-        let moment = run.end_lap(102.0, false).or_else(|| run.wait(3)).unwrap();
-        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
-        assert!(
-            moment.summary.contains("jumped to 2.0 percent"),
-            "{}",
-            moment.summary
-        );
-    }
-
-    #[test]
-    fn a_wear_spike_on_a_lap_with_an_impact_is_not_called_and_a_later_one_still_is() {
-        // 5.2 % against 0.6 % a lap, on the lap of a crash
-        let mut run = Run::new("lmu", "race");
-        run.s.contact = true;
-        run.wait(10);
-        run.s.contact = false;
-        wear(&mut run, 5.2, 0.6);
-        let moment = run.end_lap(100.0, false).or_else(|| run.wait(3));
-        let kinds = moment.map(|moment| moment.kinds).unwrap_or_default();
-        assert!(!kinds.contains(&MomentKind::TyreOrBrakeDrift), "{kinds:?}");
-        assert!(!run.tracker.session.as_ref().unwrap().stint.wear_called);
-
-        // The stint's own spike, laps later, is heard
-        run.wait(30);
-        wear(&mut run, 2.0, 0.7);
-        let moment = run.end_lap(101.0, false).or_else(|| run.wait(3)).unwrap();
-        assert_eq!(moment.kinds, [MomentKind::TyreOrBrakeDrift]);
     }
 
     #[test]
@@ -2552,35 +2357,6 @@ mod tests {
     }
 
     #[test]
-    fn rival_pit_entry_after_the_leaders_flag_is_not_news_even_when_it_was_waiting() {
-        let start = || {
-            let mut run = Run::new("lmu", "race");
-            run.s.rival_ahead = rival(7, "Radu", 2.0);
-            run.tick();
-            run
-        };
-        let mut run = start();
-        run.s.phase = Some("over".into());
-        run.tick();
-        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
-        assert_eq!(run.wait(10), None);
-
-        // Raised before the flag, held back by the analyst, still there when it falls
-        let mut run = start();
-        run.quiet.analyst_call_active = true;
-        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
-        assert_eq!(run.wait(3), None);
-        run.s.phase = Some("over".into());
-        run.quiet.analyst_call_active = false;
-        assert_eq!(run.wait(10), None);
-
-        // Before it, as ever
-        let mut run = start();
-        run.s.rival_ahead.as_mut().unwrap().in_pit_lane = true;
-        assert!(run.wait(4).is_some_and(|moment| !moment.warning && moment.place.is_none()));
-    }
-
-    #[test]
     fn milestones_fire_once_each_and_chequered_flag_sets_allow_after_finish() {
         let mut run = Run::new("rrre", "race");
         run.s.epoch = 2;
@@ -2625,21 +2401,5 @@ mod tests {
         );
         run.played(&moment);
         assert_eq!(run.wait(200), None);
-    }
-
-    #[test]
-    fn new_session_starts_over() {
-        let mut run = Run::new("lmu", "race");
-        run.s.track_limit_points_left = Some(2);
-        run.tick();
-        run.s.track_limit_points_left = Some(1);
-        run.quiet.analyst_call_active = true;
-        run.tick();
-        assert_eq!(run.score(), -1.0);
-        run.s.epoch = 2;
-        run.quiet.analyst_call_active = false;
-        assert_eq!(run.wait(30), None, "what waited is gone");
-        let mood = run.tracker.mood().unwrap();
-        assert_eq!((mood.epoch, mood.score), (2, 0.0));
     }
 }

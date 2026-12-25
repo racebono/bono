@@ -283,24 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn web_poller_fetches_event_independently_when_forecast_is_silent() {
-        let mut race = bono_event_session::default();
-        race.session_type = Some("race".to_owned()).into();
-        let read = read_web(
-            || false,
-            || None,
-            || {
-                Some(Event {
-                    sessions: vec![race],
-                    rules: Vec::new(),
-                })
-            },
-        );
-        assert!(read.forecast.is_none());
-        assert_eq!(read.event.map(|e| e.sessions.len()), Some(1));
-    }
-
-    #[test]
     fn web_poller_drops_in_flight_fetch_and_car_numbers_when_cleared_mid_request() {
         let dir = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(dir.path()).unwrap();

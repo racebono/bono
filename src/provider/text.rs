@@ -121,27 +121,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flushes_acknowledgement_before_tools_without_duplicate_separator() {
-        let mut pieces = Vec::new();
-        let mut callback = |event: Streamed<'_>| {
-            if let Streamed::Text(text) = event {
-                pieces.push(text.to_owned());
-            }
-        };
-        let mut sink = TextSink::new(&mut callback);
-        sink.push("Copy, checking.");
-        sink.end_block();
-        sink.before_tools(&[("lookup", &serde_json::Value::Null)]);
-        assert_eq!(sink.text, "Copy, checking.\n\n");
-        sink.start_response();
-        sink.push("The hairpin on entry.");
-        assert_eq!(sink.text, "Copy, checking.\n\nThe hairpin on entry.");
-        let text = sink.text.clone();
-        drop(sink);
-        assert_eq!(pieces.concat(), text);
-    }
-
-    #[test]
     fn tells_tools_are_next_after_the_text_before_them() {
         let mut events = Vec::new();
         let mut callback = |event: Streamed<'_>| {

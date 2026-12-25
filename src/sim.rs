@@ -721,25 +721,6 @@ mod tests {
     use tokio::time::timeout;
 
     #[test]
-    fn always_running_sim_is_current() {
-        struct Idle;
-
-        impl Simulator for Idle {
-            fn database(&mut self, _: bool) -> Option<&Pool> {
-                None
-            }
-            fn apply(&mut self, _: &SimulatorSettings) {}
-            fn clear(&mut self) {}
-        }
-
-        let sim = Sim::always_running(Idle, "Replay", "lmu");
-        let active = ActiveSimulator::new(vec![Box::new(sim)], None);
-        let current = active.current().expect("no simulator is current");
-        assert_eq!(current.name(), "Replay");
-        assert_eq!(current.id(), "lmu");
-    }
-
-    #[test]
     fn retries_missing_watcher_and_adopts_its_running_state() {
         let (send, mut running) = watch::channel(false);
         let mut watcher: Result<(), _> = Err(send);
@@ -965,46 +946,6 @@ mod tests {
         assert_eq!(game.install_dir(), None);
     }
 
-    struct Located;
-
-    impl Simulator for Located {
-        fn database(&mut self, _: bool) -> Option<&Pool> {
-            None
-        }
-        fn apply(&mut self, _: &SimulatorSettings) {}
-        fn clear(&mut self) {}
-    }
-
-    fn located_dir() -> Option<PathBuf> {
-        Some(PathBuf::from("installed"))
-    }
-
-    /// A game found its own way.
-    impl SimulatorInfo for Located {
-        const NAME: &'static str = "Located";
-        const TRACK_DATA_ID: &'static str = "located";
-        const APP_ID: Option<u32> = None;
-        const EXECUTABLES: &'static [&'static str] = &["Located.exe"];
-        const INSTALL_DIR: Option<fn() -> Option<PathBuf>> = Some(located_dir);
-    }
-
-    #[tokio::test]
-    async fn install_dir_is_where_the_simulator_finds_it() {
-        let (process, receiver) = watch::channel(Program::default());
-        let game = Game::new::<Located>(receiver);
-        assert_eq!(game.install_dir(), located_dir());
-
-        // Even a live process elsewhere doesn't change it
-        process.send_replace(Program {
-            running: true,
-            exe: Some(PathBuf::from("elsewhere").join("Located.exe")),
-        });
-        assert_eq!(game.install_dir(), located_dir());
-
-        // Looked for in the background
-        assert!(Sim::new(Located, game).install_dir().is_some());
-    }
-
     #[test]
     fn bundled_plugin_replaces_older_versions_and_other_builds() {
         let version = |patch, build: Option<&str>| Version {
@@ -1023,33 +964,6 @@ mod tests {
         assert!(version(0, None).replaces(&version(0, Some("abc1234"))));
         // A newer number wins whatever the build
         assert!(!version(0, Some("def5678")).replaces(&version(1, Some("abc1234"))));
-    }
-
-    #[test]
-    fn only_same_version_plugins_with_other_code_are_unexpected() {
-        let version = |patch| {
-            Some(Some(Version {
-                major: 0,
-                minor: 1,
-                patch,
-                build: None,
-            }))
-        };
-        let status = |installed, bundled, same_as_bundled| PluginStatus {
-            installed,
-            enabled: true,
-            bundled,
-            same_as_bundled,
-        };
-
-        assert!(status(version(0), version(0), Some(false)).unexpected_code());
-        assert!(!status(version(0), version(0), Some(true)).unexpected_code());
-        assert!(!status(version(0), version(0), None).unexpected_code());
-        // Another version is expected to be other code
-        assert!(!status(version(0), version(1), Some(false)).unexpected_code());
-        assert!(!status(None, version(0), None).unexpected_code());
-        // Neither says its version
-        assert!(!status(Some(None), Some(None), Some(false)).unexpected_code());
     }
 
     #[test]

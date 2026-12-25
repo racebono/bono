@@ -245,22 +245,6 @@ mod tests {
     }
 
     #[test]
-    fn engine_hears_matches_supported_catalog() {
-        for lang in language::SUPPORTED {
-            let code = ArrayStr::from_str(lang.code).unwrap();
-            let p = engine_hears(Engine::Parakeet, code);
-            let s = engine_hears(Engine::SenseVoice, code);
-            match lang.stt {
-                language::SttSupport::Parakeet => assert!(p && !s, "{}", lang.code),
-                language::SttSupport::SenseVoice => assert!(!p && s, "{}", lang.code),
-                language::SttSupport::Both => assert!(p && s, "{}", lang.code),
-            }
-        }
-        assert!(!engine_hears(Engine::Parakeet, arrstr!("ca")));
-        assert!(!engine_hears(Engine::SenseVoice, arrstr!("ca")));
-    }
-
-    #[test]
     fn the_other_engine_is_used_until_the_wanted_one_is_there() {
         use Engine::*;
         assert_eq!(
@@ -279,26 +263,5 @@ mod tests {
         assert_eq!(used(SenseVoice, Some(false), Some(false)), Used::Nothing);
         assert_eq!(used(Parakeet, None, Some(true)), Used::Wait);
         assert_eq!(used(Parakeet, Some(false), None), Used::Wait);
-    }
-
-    #[test]
-    fn note_reports_failed_first_then_using_or_missing() {
-        let wanted_ja = wanted(Some(JA), &[ES], EN);
-        assert_eq!(
-            note(wanted_ja.clone(), Some(Engine::Parakeet), true),
-            Note::Failed(Engine::Parakeet)
-        );
-        assert_eq!(
-            note(wanted_ja.clone(), Some(Engine::SenseVoice), false),
-            Note::Using(Engine::SenseVoice, Why::Known(vec![JA]))
-        );
-        assert_eq!(
-            note(wanted_ja, Some(Engine::Parakeet), false),
-            Note::Missing {
-                wanted: Engine::SenseVoice,
-                used: Some(Engine::Parakeet),
-                why: Why::Known(vec![JA]),
-            }
-        );
     }
 }

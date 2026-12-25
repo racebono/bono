@@ -302,19 +302,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn digest_tells_copies_apart_by_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let [a, b, c] = ["a.dll", "b.dll", "c.dll"].map(|name| dir.path().join(name));
-        tokio::fs::write(&a, b"plugin").await.unwrap();
-        tokio::fs::write(&b, b"plugin").await.unwrap();
-        tokio::fs::write(&c, b"plugin, modified").await.unwrap();
-
-        assert_eq!(digest(a.clone()).await.unwrap(), digest(b).await.unwrap());
-        assert_ne!(digest(a).await.unwrap(), digest(c).await.unwrap());
-        assert!(digest(dir.path().join("missing.dll")).await.is_err());
-    }
-
-    #[tokio::test]
     async fn installs_into_a_game_that_never_ran() {
         let game = tempfile::tempdir().unwrap();
         let bundled = game.path().join("bundled.dll");

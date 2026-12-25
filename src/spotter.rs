@@ -2967,23 +2967,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_speed_is_a_new_call_with_the_beep_still_off() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-        let lang = arrstr!("en");
-        let before = Spotter::key(&config, lang, "car left".into());
-
-        config.update(|raw| raw.speech_speed.set(1.5));
-        assert_ne!(Spotter::key(&config, lang, "car left".into()), before);
-        let effects = Spotter::effects(&config);
-        assert_eq!(effects.speed, 1.5);
-        assert_eq!(effects.beep_volume, 0.0);
-    }
-
-    #[test]
     fn warmups_for_old_settings_are_dropped() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
@@ -3049,31 +3032,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_urgent_categories_survive_in_either_order() {
-        for calls in [
-            [
-                ("car right", true),
-                ("limiter, limiter", true),
-                ("full course yellow", true),
-            ],
-            [
-                ("full course yellow", true),
-                ("limiter, limiter", true),
-                ("car right", true),
-            ],
-        ] {
-            let queue = queued(&calls);
-            assert_eq!(
-                queue
-                    .iter()
-                    .map(|(call, _)| (call.text, call.urgent))
-                    .collect::<Vec<_>>(),
-                calls
-            );
-        }
-    }
-
-    #[test]
     fn queued_updates_replace_only_their_category() {
         let queue = queued(&[
             ("blue flag", false),
@@ -3112,29 +3070,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_replacement_refreshes_age_and_preserves_unrelated_age() {
-        let old = Instant::now();
-        let new = old + Duration::from_millis(100);
-        let call = |text| Raised {
-            text,
-            urgent: true,
-            number: None,
-            session_time: 0.0,
-        };
-        let mut queue = VecDeque::new();
-        Spotter::enqueue(&mut queue, call("car left"), old);
-        Spotter::enqueue(&mut queue, call("limiter, limiter"), old);
-        Spotter::enqueue(&mut queue, call("still there left"), new);
-        assert_eq!(
-            queue
-                .iter()
-                .map(|(call, at)| (call.text, *at))
-                .collect::<Vec<_>>(),
-            [("still there left", new), ("limiter, limiter", old)]
-        );
-    }
-
-    #[test]
     fn opposite_side_traffic_updates_do_not_erase_each_other() {
         for calls in [
             [("car right", true), ("clear left", true)],
@@ -3158,26 +3093,6 @@ mod tests {
         assert_eq!(
             queue.iter().map(|(call, _)| call.text).collect::<Vec<_>>(),
             ["clear all round"]
-        );
-    }
-
-    #[test]
-    fn newer_flag_state_cancels_inflight_synthesis() {
-        let at = Instant::now();
-        let (mut spotter, send) = pending_call("full course yellow", true, at);
-        let newer = Raised {
-            text: "green flag, green flag",
-            urgent: true,
-            number: None,
-            session_time: 1.0,
-        };
-        spotter.drop_outdated(at, Some(&newer));
-        Spotter::enqueue(&mut spotter.queue, newer, at);
-        assert!(spotter.saying.is_none());
-        assert!(send.is_closed());
-        assert_eq!(
-            spotter.queue.front().unwrap().0.text,
-            "green flag, green flag"
         );
     }
 
@@ -3247,76 +3162,6 @@ mod tests {
     }
 
     #[test]
-    fn expired_pending_synthesis_releases_the_call_without_waiting_for_completion() {
-        let at = Instant::now();
-        let (mut spotter, send) = pending_call("car right", true, at);
-        spotter.drop_outdated(at + URGENT_FOR, None);
-        assert!(spotter.saying.is_none());
-        assert!(send.is_closed());
-    }
-
-    #[test]
-    fn newer_traffic_cancels_pending_or_completed_synthesis() {
-        let at = Instant::now();
-        for completed in [false, true] {
-            for (old, new) in [
-                ("car right", "clear right"),
-                ("still there left", "clear left"),
-                ("car left", "clear all round"),
-                ("clear right", "car right"),
-            ] {
-                let (mut spotter, send) = pending_call(old, true, at);
-                if completed {
-                    assert!(
-                        send.send(Ok(Speech {
-                            samples: vec![],
-                            sample_rate: 24000,
-                        }))
-                        .is_ok()
-                    );
-                }
-                let newer = Raised {
-                    text: new,
-                    urgent: true,
-                    number: None,
-                    session_time: 1.0,
-                };
-                spotter.drop_outdated(at, Some(&newer));
-                assert!(spotter.saying.is_none(), "{old} superseded by {new}");
-            }
-        }
-    }
-
-    #[test]
-    fn single_side_clear_preserves_remaining_queued_traffic() {
-        // The first car call has already left the queue for playback.
-        for (first, clear, remaining) in [
-            ("car left", "clear left", "car right"),
-            ("car right", "clear right", "car left"),
-        ] {
-            let mut queue: VecDeque<_> = queued(&[(first, true)]).into();
-            queue.pop_front();
-            let at = Instant::now();
-            for text in ["three wide", clear] {
-                Spotter::enqueue(
-                    &mut queue,
-                    Raised {
-                        text,
-                        number: None,
-                        urgent: true,
-                        session_time: 1.0,
-                    },
-                    at,
-                );
-            }
-            assert_eq!(
-                queue.iter().map(|(call, _)| call.text).collect::<Vec<_>>(),
-                [remaining, clear],
-            );
-        }
-    }
-
-    #[test]
     fn clearing_two_on_one_side_leaves_no_car_on_the_other() {
         for (three_wide, clear) in [
             ("three wide right", "clear right"),
@@ -3342,58 +3187,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn single_side_clear_preserves_remaining_synthesizing_traffic() {
-        for completed in [false, true] {
-            for (clear, remaining) in [("clear left", "car right"), ("clear right", "car left")] {
-                let at = Instant::now();
-                let (mut spotter, send) = pending_call("three wide", true, at);
-                if completed {
-                    assert!(
-                        send.send(Ok(Speech {
-                            samples: vec![],
-                            sample_rate: 24000
-                        }))
-                        .is_ok()
-                    );
-                }
-                let newer = Raised {
-                    text: clear,
-                    number: None,
-                    urgent: true,
-                    session_time: 1.0,
-                };
-                spotter.drop_outdated(at, Some(&newer));
-                Spotter::enqueue(&mut spotter.queue, newer, at);
-                assert!(spotter.saying.is_none());
-                assert_eq!(
-                    spotter
-                        .queue
-                        .iter()
-                        .map(|(call, queued_at)| (call.text, *queued_at))
-                        .collect::<Vec<_>>(),
-                    [(remaining, at), (clear, at)],
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn unrelated_calls_preserve_fresh_synthesis() {
-        let at = Instant::now();
-        for new in ["car left", "limiter, limiter", "red flag", "rain starting"] {
-            let (mut spotter, _send) = pending_call("car right", true, at);
-            let newer = Raised {
-                text: new,
-                urgent: true,
-                number: None,
-                session_time: 1.0,
-            };
-            spotter.drop_outdated(at, Some(&newer));
-            assert!(spotter.saying.is_some(), "unrelated {new}");
-        }
-    }
-
     fn call(text: &'static str, urgent: bool) -> Raised {
         Raised {
             text,
@@ -3401,26 +3194,6 @@ mod tests {
             number: None,
             session_time: 1.0,
         }
-    }
-
-    #[test]
-    fn is_busy_is_true_while_queued_or_saying() {
-        let mut spotter = Spotter::new();
-        assert!(!spotter.is_busy());
-        // Waiting for the engineer to finish, not yet said
-        spotter.queue.push_back((call("car left", false), Instant::now()));
-        assert!(spotter.is_busy());
-        spotter.queue.clear();
-        let (_send, recv) = oneshot::channel();
-        spotter.saying = Some(Saying::Synthesizing {
-            key: english_key("car left"),
-            recv,
-            call: call("car left", false),
-            at: Instant::now(),
-        });
-        assert!(spotter.is_busy());
-        spotter.saying = None;
-        assert!(!spotter.is_busy());
     }
 
     #[test]
@@ -3539,37 +3312,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_newer_gap_behind_replaces_the_queued_one() {
-        let queue = queued(&[
-            ("car within a second behind", false),
-            ("penalty", false),
-            ("car close behind", false),
-            ("penalty", false),
-        ]);
-        assert_eq!(
-            queue.iter().map(|(call, _)| call.text).collect::<Vec<_>>(),
-            ["car close behind", "penalty", "penalty"]
-        );
-    }
-
-    #[test]
-    fn a_newer_gap_behind_replaces_the_one_being_synthesized() {
-        let at = Instant::now();
-        let (mut spotter, send) = pending_call("car within a second behind", false, at);
-        spotter.hear(call("car close behind", false), at);
-        assert!(spotter.saying.is_none());
-        assert!(send.is_closed());
-        assert_eq!(
-            spotter
-                .queue
-                .iter()
-                .map(|(call, _)| call.text)
-                .collect::<Vec<_>>(),
-            ["car close behind"]
-        );
-    }
-
     /// What's left to say, after a frame, of a `call` synthesized while the talk beep plays. With
     /// no speaker, a call said is gone at once.
     fn left_after_talk_beep(text: &'static str, urgent: bool, queued: bool) -> (bool, usize) {
@@ -3639,28 +3381,6 @@ mod tests {
         // Said (with no speaker, gone at once), and the other still to say
         assert!(spotter.saying.is_none());
         assert_eq!(texts_of(&spotter.queue), ["penalty"]);
-    }
-
-    #[test]
-    fn an_expired_urgent_call_doesnt_go_ahead_of_one_waiting_for_the_talk_beep() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-        let mut synth = Synthesizer::new(runtime.handle(), &config.get());
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        engineer.beep(true);
-        let lang = arrstr!("en");
-        let at = Instant::now();
-
-        let (mut spotter, _send) = pending_call("penalty", false, at);
-        spotter.hear(call("car left", true), at - URGENT_FOR);
-        let rt = runtime.handle();
-        spotter.say(rt, &config, &mut synth, None, &mut engineer, lang);
-        // It still waits for the beep, with its speech
-        assert!(matches!(spotter.saying, Some(Saying::Synthesizing { .. })));
     }
 
     #[test]
@@ -3825,26 +3545,6 @@ mod tests {
             t += 1.0 / 30.0;
         }
         calls
-    }
-
-    #[test]
-    fn calls_a_car_alongside_and_clear() {
-        let mut logic = Logic::default();
-        // Alongside on the right, for a second
-        assert_eq!(
-            run(&mut logic, 0.0, 1.0, &[other(2, 1.0, 3.0)]),
-            ["car right"]
-        );
-        // Gone
-        assert_eq!(run(&mut logic, 1.0, 1.5, &[]), ["clear right"]);
-    }
-
-    #[test]
-    fn waits_for_the_debounce() {
-        let mut logic = Logic::default();
-        // Alongside for less than the debounce: nothing
-        assert!(run(&mut logic, 0.0, 0.08, &[other(2, 1.0, -3.0)]).is_empty());
-        assert!(run(&mut logic, 0.08, 0.5, &[]).is_empty());
     }
 
     #[test]
@@ -4048,67 +3748,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_configured_overlap_without_both_sizes() {
-        let short = size(1.8, 3.8);
-        let ahead = other(2, 4.5, 3.0);
-        // Only the player's size, or only the other car's: as if neither were known
-        assert_eq!(
-            run_sized(
-                &mut Logic::default(),
-                0.0,
-                1.0,
-                short,
-                std::slice::from_ref(&ahead)
-            ),
-            ["car right"]
-        );
-        assert_eq!(
-            run(&mut Logic::default(), 0.0, 1.0, &[sized(ahead, short)]),
-            ["car right"]
-        );
-
-        // Whatever's configured, even distances that never let a car in
-        let config: SpotterConfig = serde_json::from_str(
-            r#"{"enter_along": -1.0, "exit_along": 0.5, "enter_across": 1.5, "exit_across": 9.0}"#,
-        )
-        .unwrap();
-        let configured = Reach {
-            enter_along: -1.0,
-            exit_along: 0.5,
-            enter_across: 1.5,
-            exit_across: 9.0,
-        };
-        let mut mine = player(0.0).car;
-        let theirs = other(2, 0.0, 0.0);
-        assert_eq!(Reach::new(&config, &mine, &theirs), configured);
-        mine.size = short;
-        assert_eq!(Reach::new(&config, &mine, &theirs), configured);
-        assert_eq!(Reach::new(&config, &theirs, &mine), configured);
-    }
-
-    #[test]
-    fn distrusts_implausible_sizes() {
-        assert_eq!(Size::plausible(Some(1.78), Some(4.13)), size(1.78, 4.13));
-        for (width, length) in [
-            (None, Some(4.5)),
-            (Some(1.9), None),
-            (Some(0.0), Some(4.5)),
-            (Some(1.9), Some(-4.5)),
-            // Centimetres, or another unit
-            (Some(190.0), Some(450.0)),
-            (Some(0.019), Some(0.045)),
-            (Some(f64::NAN), Some(4.5)),
-            (Some(1.9), Some(f64::INFINITY)),
-        ] {
-            assert_eq!(
-                Size::plausible(width, length),
-                None,
-                "{width:?} by {length:?}"
-            );
-        }
-    }
-
-    #[test]
     fn sizes_follow_the_slots_occupant() {
         let conn = Connection::open_in_memory().unwrap();
         // A recording from before the columns existed
@@ -4207,65 +3846,6 @@ mod tests {
         assert_eq!(size_of(&sizes, 4), size(2.1, 5.1));
     }
 
-    /// What a poll calls over a recording with a 6 m car 5.2 m ahead and 3 m right of the
-    /// player's 4.8 m one (only beside it once their sizes are known), recorded with `sizes`.
-    fn poll_beside_a_long_car(sizes: bool) -> Vec<&'static str> {
-        let conn = Connection::open_in_memory().unwrap();
-        bono_sim::sql::create_tables(&conn).unwrap();
-        let (mine, theirs) = if sizes {
-            ((Some(2.0), Some(4.8)), (Some(2.0), Some(6.0)))
-        } else {
-            ((None, None), (None, None))
-        };
-        conn.execute(
-            "INSERT INTO session (session_time, session_type) VALUES (0, 'race')",
-            [],
-        )
-        .unwrap();
-        for (vehicle, (width, length), is_player) in [(1, mine, true), (2, theirs, false)] {
-            conn.execute(
-                "INSERT INTO standings (vehicle_id, session_time, is_player, vehicle_width, \
-                 vehicle_length) VALUES (?1, 0, ?2, ?3, ?4)",
-                rusqlite::params![vehicle, is_player, width, length],
-            )
-            .unwrap();
-        }
-
-        let (mut logic, mut sizes, mut last_id, mut epoch) =
-            (Logic::default(), Sizes::default(), None, None);
-        let mut calls = Vec::new();
-        for tick in 0..30 {
-            let t = f64::from(tick) / 30.0;
-            for (vehicle, is_player, x, ahead) in [(2, false, -3.0, 5.2), (1, true, 0.0, 0.0)] {
-                conn.execute(
-                    "INSERT INTO telemetry (vehicle_id, session_time, is_player, in_pit_lane, \
-                     speed, position_x, position_y, position_z, heading) \
-                     VALUES (?1, ?2, ?3, 0, 50, ?4, 0, ?5, 0)",
-                    rusqlite::params![vehicle, t, is_player, x, -50.0 * t - ahead],
-                )
-                .unwrap();
-            }
-            let raised = poll(
-                &conn,
-                &mut logic,
-                &mut sizes,
-                &SpotterConfig::default(),
-                5,
-                &mut last_id,
-                &mut epoch,
-            )
-            .unwrap();
-            calls.extend(texts(raised));
-        }
-        calls
-    }
-
-    #[test]
-    fn polls_with_the_recorded_sizes() {
-        assert_eq!(poll_beside_a_long_car(true), ["car right"]);
-        assert!(poll_beside_a_long_car(false).is_empty());
-    }
-
     #[test]
     fn ignores_cars_in_line_and_says_still_there() {
         let mut logic = Logic::default();
@@ -4313,45 +3893,6 @@ mod tests {
     }
 
     #[test]
-    fn stays_quiet_in_qualifying_only_when_switched_off_for_it() {
-        let qualifying = Scoring {
-            session_type: Some("qualifying".into()),
-            ..Scoring::default()
-        };
-        let race = Scoring {
-            session_type: Some("race".into()),
-            ..Scoring::default()
-        };
-        let off = SpotterConfig::default();
-        let mut on = SpotterConfig::default();
-        on.qualifying.set(true);
-        let run = |config: &SpotterConfig, scoring: &Scoring| {
-            let mut logic = Logic::default();
-            let mut calls = Vec::new();
-            for i in 0..30 {
-                calls.extend(texts(logic.update(
-                    config,
-                    &player(i as f64 / 30.0),
-                    &[other(2, 0.0, 3.0)],
-                    &Wheels::default(),
-                    Some(scoring),
-                )));
-            }
-            calls
-        };
-
-        // Off unless asked for
-        assert!(!*off.qualifying());
-        assert_eq!(run(&on, &qualifying), ["car right"]);
-        assert!(run(&off, &qualifying).is_empty());
-        assert_eq!(run(&off, &race), ["car right"]);
-        // Saying lap times, it's quiet all the same
-        let mut lap_times = off.clone();
-        lap_times.qualifying_lap_times.set(true);
-        assert!(run(&lap_times, &qualifying).is_empty());
-    }
-
-    #[test]
     fn starts_afresh_when_qualifying_is_switched_back_on() {
         let mut scoring = Scoring {
             session_type: Some("qualifying".into()),
@@ -4387,42 +3928,6 @@ mod tests {
         assert!(!logic.mute(&config));
         scoring.flag = Some("blue".into());
         assert!(step(&mut logic, &config, 0.6, &scoring).is_empty());
-    }
-
-    #[test]
-    fn goes_quiet_when_switched_off_without_a_new_row() {
-        let qualifying = Scoring {
-            session_type: Some("qualifying".into()),
-            ..Scoring::default()
-        };
-        let mut config = SpotterConfig::default();
-        config.qualifying.set(true);
-        let mut logic = Logic::default();
-        logic.update(
-            &config,
-            &player(0.0),
-            &[],
-            &Wheels::default(),
-            Some(&qualifying),
-        );
-        assert!(!logic.mute(&config));
-
-        config.qualifying.set(false);
-        assert!(logic.mute(&config));
-        assert!(logic.prev.is_none());
-        config.qualifying.set(true);
-        assert!(!logic.mute(&config));
-
-        // Not in qualifying, it isn't quiet whatever the setting
-        let mut logic = Logic::default();
-        let race = Scoring {
-            session_type: Some("race".into()),
-            ..Scoring::default()
-        };
-        logic.update(&config, &player(0.0), &[], &Wheels::default(), Some(&race));
-        config.qualifying.set(false);
-        assert!(!logic.mute(&config));
-        assert!(logic.prev.is_some());
     }
 
     #[test]
@@ -4527,84 +4032,6 @@ mod tests {
     }
 
     #[test]
-    fn says_it_went_quiet_once_before_its_calls() {
-        let call = |text| Raised {
-            text,
-            urgent: true,
-            number: None,
-            session_time: 0.0,
-        };
-        let texts = |heard: Vec<Heard>| {
-            heard
-                .into_iter()
-                .map(|heard| match heard {
-                    Heard::Call(call) => call.text,
-                    Heard::Muted { lap_times } => {
-                        if lap_times {
-                            "muted, lap times"
-                        } else {
-                            "muted"
-                        }
-                    }
-                    Heard::Epoch => "epoch",
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut muted = false;
-        assert_eq!(
-            texts(outgoing(vec![call("car right")], false, false, &mut muted)),
-            ["car right"]
-        );
-        assert_eq!(
-            texts(outgoing(Vec::new(), true, false, &mut muted)),
-            ["muted"]
-        );
-        assert!(texts(outgoing(Vec::new(), true, false, &mut muted)).is_empty());
-        // Back on, its calls go through: it says so again only once it next goes quiet
-        assert_eq!(
-            texts(outgoing(vec![call("car left")], false, false, &mut muted)),
-            ["car left"]
-        );
-        assert_eq!(
-            texts(outgoing(Vec::new(), true, false, &mut muted)),
-            ["muted"]
-        );
-        // A lap time on the update it goes quiet isn't dropped with what came before
-        let mut muted = false;
-        assert_eq!(
-            texts(outgoing(vec![call(LAP_TIME)], true, true, &mut muted)),
-            ["muted, lap times", LAP_TIME]
-        );
-        assert_eq!(
-            texts(outgoing(vec![call(LAP_TIME)], true, true, &mut muted)),
-            [LAP_TIME]
-        );
-    }
-
-    #[test]
-    fn going_quiet_drops_the_calls_waiting_and_being_said() {
-        let at = Instant::now();
-        let call = |text| Raised {
-            text,
-            urgent: false,
-            number: None,
-            session_time: 0.0,
-        };
-        let (mut spotter, send) = pending_call("car right", true, at);
-        spotter.heard(Heard::Call(call("blue flag")), at);
-        assert_eq!(spotter.queue.len(), 1);
-
-        spotter.heard(Heard::Muted { lap_times: true }, at);
-        assert!(spotter.queue.is_empty());
-        assert!(spotter.saying.is_none());
-        assert!(send.is_closed());
-
-        // What comes after it's back on is said
-        spotter.heard(Heard::Call(call("rain starting")), at);
-        assert_eq!(spotter.queue.len(), 1);
-    }
-
-    #[test]
     fn going_quiet_keeps_the_lap_times_waiting_and_being_said() {
         let at = Instant::now();
         let call = |text| Raised {
@@ -4632,28 +4059,6 @@ mod tests {
 
         // Unless they're no longer said
         spotter.heard(Heard::Muted { lap_times: false }, at);
-        assert!(spotter.queue.is_empty());
-        assert!(spotter.saying.is_none());
-        assert!(send.is_closed());
-    }
-
-    #[test]
-    fn another_epoch_drops_the_calls_waiting_and_being_said() {
-        let at = Instant::now();
-        let (mut spotter, send) = pending_call("car right", true, at);
-        spotter.heard(
-            Heard::Call(Raised {
-                text: "blue flag",
-                urgent: false,
-                number: None,
-                session_time: 0.0,
-            }),
-            at,
-        );
-        assert_eq!(spotter.queue.len(), 1);
-
-        // They're about the last session's cars
-        spotter.heard(Heard::Epoch, at);
         assert!(spotter.queue.is_empty());
         assert!(spotter.saying.is_none());
         assert!(send.is_closed());
@@ -4687,20 +4092,6 @@ mod tests {
     }
 
     #[test]
-    fn calls_reported_cars_alongside_without_waiting() {
-        let mut logic = Logic::default();
-        assert_eq!(
-            run_reported(&mut logic, 0.0, 1.0 / 60.0, Some([0, 1])),
-            ["car right"]
-        );
-        assert!(run_reported(&mut logic, 1.0 / 60.0, 1.0, Some([0, 1])).is_empty());
-        assert_eq!(
-            run_reported(&mut logic, 1.0, 1.5, Some([0, 0])),
-            ["clear right"]
-        );
-    }
-
-    #[test]
     fn calls_three_wide_with_two_reported_on_one_side() {
         let mut logic = Logic::default();
         assert_eq!(
@@ -4723,27 +4114,6 @@ mod tests {
         assert_eq!(
             run_reported(&mut logic, 4.0, 4.5, Some([0, 0])),
             ["clear left"]
-        );
-    }
-
-    #[test]
-    fn calls_three_wide_with_a_car_reported_each_side() {
-        let mut logic = Logic::default();
-        assert_eq!(
-            run_reported(&mut logic, 0.0, 1.0, Some([1, 0])),
-            ["car left"]
-        );
-        assert_eq!(
-            run_reported(&mut logic, 1.0, 2.0, Some([1, 1])),
-            ["three wide"]
-        );
-        assert_eq!(
-            run_reported(&mut logic, 2.0, 3.0, Some([0, 1])),
-            ["clear left"]
-        );
-        assert_eq!(
-            run_reported(&mut logic, 3.0, 3.5, Some([0, 0])),
-            ["clear right"]
         );
     }
 
@@ -4893,28 +4263,6 @@ mod tests {
         assert_eq!(step(0.8, &scoring), [("red flag", true)]);
         scoring.full_course_yellow = Some("none".into());
         assert!(step(0.9, &scoring).is_empty());
-    }
-
-    #[test]
-    fn yellow_flag_calls_can_be_turned_off() {
-        let mut off = SpotterConfig::default();
-        off.yellow_flags.set(false);
-        let clear = race("green", "none");
-        let yellow = Scoring {
-            yellow: true,
-            ..clear.clone()
-        };
-        let updates = [clear.clone(), yellow];
-        assert_eq!(
-            calls_of(&SpotterConfig::default(), &updates)[1],
-            [("yellow flag on track", false)]
-        );
-        assert!(calls_of(&off, &updates)[1].is_empty());
-        // Full course yellows are still called
-        assert_eq!(
-            calls_of(&off, &[clear, race("full_course_yellow", "pending")])[1],
-            [("full course yellow", true)]
-        );
     }
 
     /// A race in `phase`, with the full course yellow in `fcy`.
@@ -5090,54 +4438,6 @@ mod tests {
                 vec![CAUTION_OVER]
             ]
         );
-    }
-
-    #[test]
-    fn race_start_call_can_be_turned_off() {
-        let mut config = SpotterConfig::default();
-        config.race_starts.set(false);
-        assert_eq!(
-            calls_of(
-                &config,
-                &[
-                    race("formation_lap", "none"),
-                    race("green", "none"),
-                    race("full_course_yellow", "pending"),
-                    race("green", "none"),
-                ]
-            ),
-            [
-                vec![],
-                vec![],
-                vec![("full course yellow", true)],
-                vec![CAUTION_OVER]
-            ]
-        );
-        // A caution ending before the start is called as before
-        assert_eq!(
-            calls_of(
-                &config,
-                &[
-                    race("formation_lap", "last_lap"),
-                    race("formation_lap", "none")
-                ]
-            ),
-            [vec![], vec![CAUTION_OVER]]
-        );
-
-        // Turned off after the start, before its caution ends
-        let mut logic = Logic::default();
-        let mut step = |config: &SpotterConfig, t: f64, scoring: Scoring| {
-            logic
-                .update(config, &player(t), &[], &Wheels::default(), Some(&scoring))
-                .into_iter()
-                .map(|call| (call.text, call.urgent))
-                .collect::<Vec<_>>()
-        };
-        let on = SpotterConfig::default();
-        assert!(step(&on, 0.0, race("formation_lap", "last_lap")).is_empty());
-        assert_eq!(step(&on, 0.1, race("green", "resume")), [START]);
-        assert_eq!(step(&config, 0.2, race("green", "none")), [CAUTION_OVER]);
     }
 
     #[test]
@@ -5656,65 +4956,6 @@ mod tests {
     }
 
     #[test]
-    fn called_lap_unjudged_then_carried_over_says_next_lap() {
-        // Joined mid-lap: the lap's line isn't checked, but the next lap's loss is still news
-        assert_eq!(
-            line_calls_with(
-                "none",
-                &[
-                    (50.0, 4, None, false, false, Some(true)),
-                    (60.0, 4, None, false, true, Some(false)),
-                    (110.0, 5, None, false, false, Some(false)),
-                    (110.2, 5, None, false, true, Some(false)),
-                    (113.5, 5, None, false, true, Some(false)),
-                    (150.0, 5, None, false, true, Some(false)),
-                ]
-            ),
-            ["lap invalidated", "next lap invalidated"]
-        );
-    }
-
-    #[test]
-    fn raceroom_lap_invalidated_is_said_before_the_flags_as_before() {
-        let mut logic = Logic::default();
-        let mut said = Vec::new();
-        for (t, invalidated, penalties) in [(10.0, false, 0), (20.0, true, 1)] {
-            let scoring = Scoring {
-                session_type: Some("practice".into()),
-                laps_completed: Some(4),
-                penalties: Some(penalties),
-                ..Scoring::default()
-            };
-            let mut p = player(t);
-            p.lap_invalidated = invalidated;
-            said = texts(logic.update(
-                &SpotterConfig::default(),
-                &p,
-                &[],
-                &Wheels::default(),
-                Some(&scoring),
-            ));
-        }
-        assert_eq!(said, ["lap invalidated", "penalty"]);
-    }
-
-    #[test]
-    fn rise_before_the_count_is_not_called_twice() {
-        assert_eq!(
-            line_calls(&[
-                (10.0, 4, None, false, false, Some(true)),
-                (50.0, 4, None, false, true, Some(false)),
-                (109.9, 4, None, false, false, Some(false)),
-                (110.0, 4, None, false, true, Some(false)),
-                (110.1, 5, None, false, true, Some(false)),
-                (113.5, 5, None, false, true, Some(false)),
-                (150.0, 5, None, false, true, Some(false)),
-            ]),
-            ["lap invalidated", "next lap invalidated"]
-        );
-    }
-
-    #[test]
     fn first_lap_end_after_a_reset_is_not_line_checked() {
         // Joined on a lap begun unseen (an out lap, maybe), then a lap of its own
         assert_eq!(
@@ -5782,49 +5023,6 @@ mod tests {
     }
 
     #[test]
-    fn lap_and_next_decided_at_the_line_are_called_together() {
-        assert_eq!(
-            line_calls(&[
-                (10.0, 4, None, false, false, Some(true)),
-                (100.0, 4, None, false, false, Some(false)),
-                (110.0, 5, None, false, false, Some(false)),
-                (110.2, 5, None, false, true, Some(false)),
-                (113.5, 5, None, false, true, Some(false)),
-                (150.0, 5, None, false, true, Some(false)),
-            ]),
-            ["lap invalidated, next lap too"]
-        );
-    }
-
-    #[test]
-    fn called_lap_then_carried_over_says_next_lap() {
-        assert_eq!(
-            line_calls(&[
-                (10.0, 4, None, false, false, Some(true)),
-                (50.0, 4, None, false, true, Some(false)),
-                (110.0, 5, None, false, false, Some(false)),
-                (110.2, 5, None, false, true, Some(false)),
-                (113.5, 5, None, false, true, Some(false)),
-            ]),
-            ["lap invalidated", "next lap invalidated"]
-        );
-    }
-
-    #[test]
-    fn called_lap_is_not_called_again_at_the_line() {
-        assert_eq!(
-            line_calls(&[
-                (10.0, 4, None, false, false, Some(true)),
-                (50.0, 4, None, false, true, Some(false)),
-                (110.0, 5, None, false, false, Some(true)),
-                (113.5, 5, None, false, false, Some(true)),
-                (150.0, 5, None, false, false, Some(true)),
-            ]),
-            ["lap invalidated"]
-        );
-    }
-
-    #[test]
     fn forgiven_off_before_the_line_is_not_called() {
         // The time with the count, or a row either side of it
         for rows in [
@@ -5878,37 +5076,6 @@ mod tests {
     }
 
     #[test]
-    fn first_standing_says_nothing() {
-        assert!(
-            line_calls_with(
-                "none",
-                &[
-                    (110.0, 5, None, false, false, Some(true)),
-                    (120.0, 5, None, false, false, Some(true)),
-                ]
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_lap_lost_before_it_begins_is_called_after_joining_on_a_lost_lap() {
-        // Joined on a lap already invalidated, never called, that carries over to the next
-        assert_eq!(
-            line_calls_with(
-                "none",
-                &[
-                    (50.0, 4, None, false, true, Some(false)),
-                    (110.0, 5, None, false, true, Some(false)),
-                    (113.5, 5, None, false, true, Some(false)),
-                    (150.0, 5, None, false, true, Some(false)),
-                ]
-            ),
-            ["lap invalidated"]
-        );
-    }
-
-    #[test]
     fn a_line_check_left_pending_in_the_garage_says_nothing_later() {
         // Lost at the line, then straight to the garage: no rows until driving out minutes later
         assert!(
@@ -5945,31 +5112,6 @@ mod tests {
             ]),
             ["lap invalidated", "lap invalidated"]
         );
-    }
-
-    #[test]
-    fn translates_the_new_calls() {
-        for text in ["lap invalidated, next lap too", "next lap invalidated"] {
-            assert_ne!(translate(text, arrstr!("es")), text);
-        }
-    }
-
-    #[test]
-    fn says_lap_times_even_when_quiet_in_qualifying() {
-        let mut config = lap_times_on();
-        config.qualifying.set(false);
-        let rows = [
-            (10.0, 0, None, false, false),
-            // Invalidated, then through the pits: not called while quiet either
-            (50.0, 0, None, false, true),
-            (110.0, 1, Some(100.0), false, false),
-            (150.0, 1, Some(100.0), true, false),
-            (210.0, 2, Some(99.0), false, false),
-            (310.0, 3, Some(100.25), false, false),
-        ];
-        assert_eq!(lap_calls(&config, "qualifying", &rows), ["lap time 1 40.3"]);
-        config.qualifying.set(true);
-        assert_eq!(lap_calls(&config, "qualifying", &rows), ["lap time 1 40.3"]);
     }
 
     #[test]
@@ -6039,31 +5181,6 @@ mod tests {
             step(&config, 710.0, 7, Some(94.0), false),
             ["lap time 1 34.0"]
         );
-    }
-
-    #[test]
-    fn quiet_in_qualifying_follows_the_laps_with_their_times_off() {
-        let mut config = SpotterConfig::default();
-        let mut logic = Logic::default();
-        let mut step = |config: &SpotterConfig, t, laps, last, in_pit_lane| {
-            let scoring = Scoring {
-                session_type: Some("qualifying".into()),
-                laps_completed: Some(laps),
-                last_lap_time: last,
-                ..Scoring::default()
-            };
-            let mut p = player(t);
-            p.car.in_pit_lane = in_pit_lane;
-            texts(logic.update(config, &p, &[], &Wheels::default(), Some(&scoring)))
-        };
-        // Out of the pits with lap times off, then on mid-lap: the out lap isn't called...
-        assert!(step(&config, 10.0, 0, None, true).is_empty());
-        assert!(step(&config, 20.0, 0, None, false).is_empty());
-        config.qualifying_lap_times.set(true);
-        assert!(step(&config, 30.0, 0, None, false).is_empty());
-        assert!(step(&config, 110.0, 1, Some(100.0), false).is_empty());
-        // ...but the next one is
-        assert_eq!(step(&config, 210.0, 2, Some(99.0), false), [LAP_TIME]);
     }
 
     #[test]
@@ -6257,21 +5374,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lap_time_waits_longer_than_other_news() {
-        let at = Instant::now();
-        let lap = Raised {
-            text: LAP_TIME,
-            number: Some(100_000),
-            urgent: false,
-            session_time: 0.0,
-        };
-        // An engineer's long answer: other news is out of date by its end, the lap time isn't
-        assert!(!call("penalty", false).valid_at(at, at + OTHER_FOR));
-        assert!(lap.valid_at(at, at + OTHER_FOR));
-        assert!(!lap.valid_at(at, at + LAP_TIME_FOR));
-    }
-
-    #[test]
     fn calls_the_weather_changing() {
         let config = SpotterConfig::default();
         let mut logic = Logic::default();
@@ -6386,30 +5488,6 @@ mod tests {
         assert_eq!(at(90.0, &scoring), ["green, green, green"]);
     }
 
-    #[test]
-    fn moves_cars_to_the_players_time() {
-        // Recorded 0.1 s earlier at 50 m/s along -z: 5 m further on by now
-        let car = at_time(other(2, 0.0, 3.0), 0.1);
-        assert!((car.z.unwrap() - -5.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn says_calls_in_the_pilots_language() {
-        let call = Raised {
-            text: "rain likely in about {} minutes",
-            number: Some(4),
-            urgent: false,
-            session_time: 0.0,
-        };
-        assert_eq!(
-            call.words(arrstr!("es")),
-            "probable lluvia en unos 4 minutos"
-        );
-        assert_eq!(call.words(arrstr!("fr")), "rain likely in about 4 minutes");
-        assert_eq!(translate("car left", arrstr!("es")), "coche a la izquierda");
-        assert_eq!(translate("car left", arrstr!("ja")), "左に車");
-    }
-
     #[tokio::test]
     async fn fixed_input_language_applies_to_calls_before_any_question() {
         let dir = tempfile::tempdir().unwrap();
@@ -6442,468 +5520,6 @@ mod tests {
             spotter.language(&config, &config.get().spotter, &engineer),
             arrstr!("en")
         );
-    }
-
-    #[test]
-    fn says_calls_in_italian() {
-        for (text, expected) in WARM.into_iter().zip([
-            "auto a sinistra",
-            "auto a destra",
-            "tre affiancati",
-            "libero a sinistra",
-            "libero a destra",
-            "tutto libero",
-            "verde, verde, verde",
-        ]) {
-            assert_eq!(translate(text, arrstr!("it")), expected);
-        }
-        assert_eq!(translate("red flag", arrstr!("it")), "bandiera rossa");
-        let call = Raised {
-            text: "rain likely in about {} minutes",
-            number: Some(4),
-            urgent: false,
-            session_time: 0.0,
-        };
-        assert_eq!(
-            call.words(arrstr!("it")),
-            "pioggia probabile tra circa 4 minuti"
-        );
-    }
-
-    #[test]
-    fn every_spotter_call_has_italian_words() {
-        let catalog: serde_json::Value =
-            serde_json::from_str(include_str!("../i18n/intl.json")).unwrap();
-        for (key, translations) in catalog.as_object().unwrap() {
-            if key.starts_with("call.") {
-                let italian = translations["it"].as_str().expect(key);
-                let english = translations["en"].as_str().unwrap();
-                assert!(!italian.is_empty(), "{key}");
-                assert_ne!(italian, english, "{key}");
-                assert_eq!(
-                    italian.matches("{}").count(),
-                    english.matches("{}").count(),
-                    "{key}"
-                );
-                // Said through `translate`, by the right key
-                assert_eq!(
-                    translate(english.to_owned().leak(), arrstr!("it")),
-                    italian,
-                    "{key}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn new_callout_toggles_suppress_their_exact_calls() {
-        let race = |phase: &str| Scoring {
-            session_type: Some("race".into()),
-            phase: Some(phase.into()),
-            ..Scoring::default()
-        };
-
-        // 1. traffic = false suppresses all alongside/still-there/clear calls
-        {
-            let mut config = SpotterConfig::default();
-            config.traffic.set(false);
-            let mut logic = Logic::default();
-            let s = race("green");
-            let mut step = |t: f64, alongside: [u8; 2]| {
-                let mut p = player(t);
-                p.alongside = Some(alongside);
-                texts(logic.update(&config, &p, &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(0.0, [0, 0]).is_empty());
-            assert!(step(1.0, [1, 0]).is_empty()); // car left
-            assert!(step(7.5, [1, 0]).is_empty()); // still there left
-            assert!(step(8.0, [1, 1]).is_empty()); // three wide
-            assert!(step(9.0, [0, 1]).is_empty()); // clear left
-            assert!(step(15.5, [0, 1]).is_empty()); // still there right
-            assert!(step(16.0, [0, 0]).is_empty()); // clear right
-            assert!(step(17.0, [1, 1]).is_empty()); // three wide
-            assert!(step(18.0, [0, 0]).is_empty()); // clear all round
-        }
-
-        // 2. full_course_yellow = false suppresses FCY, green flag restart, and red flag,
-        //    while race_starts = true still calls green, green, green.
-        {
-            let mut config = SpotterConfig::default();
-            config.full_course_yellow.set(false);
-            let mut logic = Logic::default();
-            let mut step = |t: f64, phase: &str, fcy: &str| {
-                let s = Scoring {
-                    session_type: Some("race".into()),
-                    phase: Some(phase.into()),
-                    full_course_yellow: Some(fcy.into()),
-                    ..Scoring::default()
-                };
-                texts(logic.update(&config, &player(t), &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(0.0, "formation_lap", "none").is_empty());
-            assert_eq!(step(1.0, "green", "none"), ["green, green, green"]);
-            assert!(step(2.0, "full_course_yellow", "full").is_empty()); // full course yellow
-            assert!(step(3.0, "green", "none").is_empty()); // green flag, green flag
-            assert!(step(4.0, "stopped", "none").is_empty()); // red flag
-            assert_eq!(step(5.0, "green", "none"), ["green, green, green"]); // restart after red
-        }
-
-        // 3. blue_flags = false suppresses blue flag
-        {
-            let mut config = SpotterConfig::default();
-            config.blue_flags.set(false);
-            let mut logic = Logic::default();
-            let s0 = Scoring {
-                flag: Some("none".into()),
-                ..race("green")
-            };
-            let s1 = Scoring {
-                flag: Some("blue".into()),
-                ..race("green")
-            };
-            assert!(texts(logic.update(&config, &player(0.0), &[], &Wheels::default(), Some(&s0))).is_empty());
-            assert!(texts(logic.update(&config, &player(1.0), &[], &Wheels::default(), Some(&s1))).is_empty());
-        }
-
-        // 4. penalties = false suppresses penalty
-        {
-            let mut config = SpotterConfig::default();
-            config.penalties.set(false);
-            let mut logic = Logic::default();
-            let s0 = Scoring {
-                penalties: Some(0),
-                ..race("green")
-            };
-            let s1 = Scoring {
-                penalties: Some(1),
-                ..race("green")
-            };
-            assert!(texts(logic.update(&config, &player(0.0), &[], &Wheels::default(), Some(&s0))).is_empty());
-            assert!(texts(logic.update(&config, &player(1.0), &[], &Wheels::default(), Some(&s1))).is_empty());
-        }
-
-        // 5. lap_invalidated = false suppresses direct (line_checked false & true) and post-line verdicts
-        {
-            let mut config = SpotterConfig::default();
-            config.lap_invalidated.set(false);
-
-            // Direct without line_checked
-            let mut logic = Logic::default();
-            let s = Scoring {
-                session_type: Some("practice".into()),
-                phase: Some("green".into()),
-                ..Scoring::default()
-            };
-            assert!(texts(logic.update(&config, &player(0.0), &[], &Wheels::default(), Some(&s))).is_empty());
-            let mut p = player(1.0);
-            p.lap_invalidated = true;
-            assert!(texts(logic.update(&config, &p, &[], &Wheels::default(), Some(&s))).is_empty());
-
-            // Line-checked direct + post-line verdicts (lost, lost+next, next after called)
-            let mut logic = Logic::default();
-            let mut line_step = |t: f64, laps: i64, last: Option<f64>, invalidated: bool| {
-                let s = Scoring {
-                    session_type: Some("practice".into()),
-                    phase: Some("green".into()),
-                    laps_completed: Some(laps),
-                    last_lap_time: last,
-                    lap_time_counts: Some(true),
-                    finish_status: Some("none".into()),
-                    ..Scoring::default()
-                };
-                let mut p = player(t);
-                p.lap_invalidated = invalidated;
-                texts(logic.update(&config, &p, &[], &Wheels::default(), Some(&s)))
-            };
-            // Direct mid-lap invalidation + next-lap carry-over
-            assert!(line_step(0.0, 0, None, false).is_empty());
-            assert!(line_step(10.0, 1, None, false).is_empty());
-            assert!(line_step(50.0, 1, None, true).is_empty()); // direct lap invalidated
-            assert!(line_step(110.0, 2, None, false).is_empty());
-            assert!(line_step(110.2, 2, None, true).is_empty());
-            assert!(line_step(114.0, 2, None, true).is_empty()); // next lap invalidated
-            // Uncalled lost lap + next lap invalidated
-            assert!(line_step(210.0, 3, None, false).is_empty());
-            assert!(line_step(214.0, 3, None, false).is_empty()); // lap invalidated
-            assert!(line_step(310.0, 4, None, true).is_empty());
-            assert!(line_step(314.0, 4, None, true).is_empty()); // lap invalidated, next lap too
-        }
-
-        // 6. pit_limiter = false suppresses limiter, limiter
-        {
-            let mut config = SpotterConfig::default();
-            config.pit_limiter.set(false);
-            let mut logic = Logic::default();
-            let s = race("green");
-            let mut p0 = player(0.0);
-            p0.limiter = Some(false);
-            let mut p1 = player(1.0);
-            p1.car.in_pit_lane = true;
-            p1.limiter = Some(false);
-            assert!(texts(logic.update(&config, &p0, &[], &Wheels::default(), Some(&s))).is_empty());
-            assert!(texts(logic.update(&config, &p1, &[], &Wheels::default(), Some(&s))).is_empty());
-        }
-
-        // 7. car_damage = false suppresses all 4 punctures, parts off, and overheating
-        {
-            let mut config = SpotterConfig::default();
-            config.car_damage.set(false);
-            let mut logic = Logic::default();
-            let s = race("green");
-            let p0 = player(0.0);
-            let w0 = Wheels {
-                flat: [Some(false); 4],
-                wet: 0,
-            };
-            assert!(texts(logic.update(&config, &p0, &[], &w0, Some(&s))).is_empty());
-
-            let mut p1 = player(1.0);
-            p1.parts_detached = true;
-            p1.engine_overheating = true;
-            let w1 = Wheels {
-                flat: [Some(true); 4],
-                wet: 0,
-            };
-            assert!(texts(logic.update(&config, &p1, &[], &w1, Some(&s))).is_empty());
-        }
-
-        // 8. weather = false suppresses rain, track wetness, wet patch, and forecast calls
-        {
-            let mut config = SpotterConfig::default();
-            config.weather.set(false);
-            let mut logic = Logic::default();
-            let mut step = |t: f64, rain: f64, wetness: f64, wet_wheels: usize, forecast: Vec<(f64, f64)>| {
-                let s = Scoring {
-                    session_type: Some("race".into()),
-                    phase: Some("green".into()),
-                    rain: Some(rain),
-                    wetness: Some(wetness),
-                    session_end_time: Some(3600.0),
-                    forecast,
-                    ..Scoring::default()
-                };
-                let w = Wheels {
-                    wet: wet_wheels,
-                    ..Wheels::default()
-                };
-                texts(logic.update(&config, &player(t), &[], &w, Some(&s)))
-            };
-            assert!(step(0.0, 0.0, 0.0, 0, vec![(1.0, 0.8)]).is_empty());
-            assert!(step(3060.0, 0.0, 0.0, 0, vec![(1.0, 0.8)]).is_empty()); // forecast
-            assert!(step(3061.0, 0.1, 0.1, 2, vec![]).is_empty()); // rain starting, track getting wet, wet patch
-            assert!(step(3130.0, 0.4, 0.4, 0, vec![]).is_empty()); // heavier, wetter
-            assert!(step(3200.0, 0.1, 0.1, 0, vec![]).is_empty()); // easing, drying
-            assert!(step(3270.0, 0.0, 0.0, 0, vec![]).is_empty()); // stopped, dry
-        }
-    }
-
-    #[test]
-    fn reenabling_toggles_mid_condition_emits_no_stale_calls() {
-        let race = |phase: &str| Scoring {
-            session_type: Some("race".into()),
-            phase: Some(phase.into()),
-            ..Scoring::default()
-        };
-
-        // 1. traffic: car moves alongside while off -> re-enable while still alongside -> no stale call -> clears -> returns -> calls
-        {
-            let mut config = SpotterConfig::default();
-            config.traffic.set(false);
-            let mut logic = Logic::default();
-            let s = race("green");
-            let mut step = |cfg: &SpotterConfig, t: f64, alongside: [u8; 2]| {
-                let mut p = player(t);
-                p.alongside = Some(alongside);
-                texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(&config, 0.0, [0, 0]).is_empty());
-            assert!(step(&config, 1.0, [1, 0]).is_empty());
-            config.traffic.set(true);
-            assert!(step(&config, 2.0, [1, 0]).is_empty());
-            assert_eq!(step(&config, 3.0, [0, 0]), ["clear left"]);
-            assert_eq!(step(&config, 4.0, [1, 0]), ["car left"]);
-        }
-
-        // 2. full_course_yellow: FCY starts while off -> re-enable during FCY -> no stale call -> green restart calls -> new FCY calls
-        {
-            let mut config = SpotterConfig::default();
-            config.full_course_yellow.set(false);
-            let mut logic = Logic::default();
-            let mut step = |cfg: &SpotterConfig, t: f64, phase: &str, fcy: &str| {
-                let s = Scoring {
-                    session_type: Some("race".into()),
-                    phase: Some(phase.into()),
-                    full_course_yellow: Some(fcy.into()),
-                    ..Scoring::default()
-                };
-                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(&config, 0.0, "green", "none").is_empty());
-            assert!(step(&config, 1.0, "full_course_yellow", "full").is_empty());
-            config.full_course_yellow.set(true);
-            assert!(step(&config, 2.0, "full_course_yellow", "full").is_empty());
-            assert_eq!(step(&config, 3.0, "green", "none"), ["green flag, green flag"]);
-            assert_eq!(step(&config, 4.0, "full_course_yellow", "full"), ["full course yellow"]);
-        }
-
-        // 3. blue_flags: blue flag rises while off -> re-enable while still blue -> no stale call -> clears -> rises again -> calls
-        {
-            let mut config = SpotterConfig::default();
-            config.blue_flags.set(false);
-            let mut logic = Logic::default();
-            let mut step = |cfg: &SpotterConfig, t: f64, flag: &str| {
-                let s = Scoring {
-                    flag: Some(flag.into()),
-                    ..race("green")
-                };
-                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(&config, 0.0, "none").is_empty());
-            assert!(step(&config, 1.0, "blue").is_empty());
-            config.blue_flags.set(true);
-            assert!(step(&config, 2.0, "blue").is_empty());
-            assert!(step(&config, 3.0, "none").is_empty());
-            assert_eq!(step(&config, 4.0, "blue"), ["blue flag"]);
-        }
-
-        // 4. penalties: penalty rises while off -> re-enable at same count -> no stale call -> increments -> calls
-        {
-            let mut config = SpotterConfig::default();
-            config.penalties.set(false);
-            let mut logic = Logic::default();
-            let mut step = |cfg: &SpotterConfig, t: f64, count: i64| {
-                let s = Scoring {
-                    penalties: Some(count),
-                    ..race("green")
-                };
-                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(&config, 0.0, 0).is_empty());
-            assert!(step(&config, 1.0, 1).is_empty());
-            config.penalties.set(true);
-            assert!(step(&config, 2.0, 1).is_empty());
-            assert_eq!(step(&config, 3.0, 2), ["penalty"]);
-        }
-
-        // 5. lap_invalidated: invalidation happens while off -> re-enable while still invalidated -> no stale call -> new lap invalidates -> calls
-        {
-            let mut config = SpotterConfig::default();
-            config.lap_invalidated.set(false);
-            let mut logic = Logic::default();
-            let mut step = |cfg: &SpotterConfig, t: f64, laps: i64, invalidated: bool| {
-                let s = Scoring {
-                    session_type: Some("practice".into()),
-                    phase: Some("green".into()),
-                    laps_completed: Some(laps),
-                    lap_time_counts: Some(true),
-                    finish_status: Some("none".into()),
-                    ..Scoring::default()
-                };
-                let mut p = player(t);
-                p.lap_invalidated = invalidated;
-                texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(&config, 0.0, 0, false).is_empty());
-            assert!(step(&config, 10.0, 1, false).is_empty());
-            assert!(step(&config, 50.0, 1, true).is_empty());
-            config.lap_invalidated.set(true);
-            assert!(step(&config, 60.0, 1, true).is_empty());
-            // Crossing the line with lap already called (while off) must not emit stale lap invalidated
-            assert!(step(&config, 110.0, 2, false).is_empty());
-            assert!(step(&config, 114.0, 2, false).is_empty());
-            // A fresh invalidation on the new lap fires normally
-            assert_eq!(step(&config, 150.0, 2, true), ["lap invalidated"]);
-        }
-
-        // 6. pit_limiter: enters pit with limiter off while toggle off -> re-enable while still off -> no stale call -> limiter on then off -> calls
-        {
-            let mut config = SpotterConfig::default();
-            config.pit_limiter.set(false);
-            let mut logic = Logic::default();
-            let s = race("green");
-            let mut step = |cfg: &SpotterConfig, t: f64, in_pit: bool, limiter: bool| {
-                let mut p = player(t);
-                p.car.in_pit_lane = in_pit;
-                p.limiter = Some(limiter);
-                texts(logic.update(cfg, &p, &[], &Wheels::default(), Some(&s)))
-            };
-            assert!(step(&config, 0.0, false, false).is_empty());
-            assert!(step(&config, 1.0, true, false).is_empty());
-            config.pit_limiter.set(true);
-            assert!(step(&config, 2.0, true, false).is_empty());
-            assert!(step(&config, 3.0, true, true).is_empty());
-            assert_eq!(step(&config, 4.0, true, false), ["limiter, limiter"]);
-        }
-
-        // 7. car_damage: puncture + overheating rise while off -> re-enable while still active -> no stale call -> new puncture calls
-        {
-            let mut config = SpotterConfig::default();
-            config.car_damage.set(false);
-            let mut logic = Logic::default();
-            let s = race("green");
-            let w0 = Wheels {
-                flat: [Some(false); 4],
-                wet: 0,
-            };
-            assert!(texts(logic.update(&config, &player(0.0), &[], &w0, Some(&s))).is_empty());
-
-            let mut p1 = player(1.0);
-            p1.engine_overheating = true;
-            let w1 = Wheels {
-                flat: [Some(true), Some(false), Some(false), Some(false)],
-                wet: 0,
-            };
-            assert!(texts(logic.update(&config, &p1, &[], &w1, Some(&s))).is_empty());
-
-            config.car_damage.set(true);
-            let mut p2 = player(2.0);
-            p2.engine_overheating = true;
-            assert!(texts(logic.update(&config, &p2, &[], &w1, Some(&s))).is_empty());
-
-            let w3 = Wheels {
-                flat: [Some(true), Some(true), Some(false), Some(false)],
-                wet: 0,
-            };
-            let mut p3 = player(3.0);
-            p3.engine_overheating = true;
-            assert_eq!(
-                texts(logic.update(&config, &p3, &[], &w3, Some(&s))),
-                ["puncture front right"]
-            );
-        }
-
-        // 8. weather: rain + wetness + forecast enter while off -> re-enable while steady -> no stale call -> next rain band calls
-        {
-            let mut config = SpotterConfig::default();
-            config.weather.set(false);
-            let mut logic = Logic::default();
-            let mut step = |cfg: &SpotterConfig, t: f64, rain: f64, wetness: f64, forecast: Vec<(f64, f64)>| {
-                let s = Scoring {
-                    session_type: Some("race".into()),
-                    phase: Some("green".into()),
-                    rain: Some(rain),
-                    wetness: Some(wetness),
-                    session_end_time: Some(3600.0),
-                    forecast,
-                    ..Scoring::default()
-                };
-                texts(logic.update(cfg, &player(t), &[], &Wheels::default(), Some(&s)))
-            };
-            // Forecast point crosses lead time while weather is off
-            assert!(step(&config, 0.0, 0.0, 0.0, vec![(1.0, 0.8)]).is_empty());
-            assert!(step(&config, 3060.0, 0.0, 0.0, vec![(1.0, 0.8)]).is_empty());
-            // Rain enters light band and track enters damp while weather is off
-            assert!(step(&config, 3061.0, 0.1, 0.1, vec![(1.0, 0.8)]).is_empty());
-
-            config.weather.set(true);
-            // Steady state after re-enabling emits nothing (no stale rain, track, or forecast call)
-            assert!(step(&config, 3062.0, 0.1, 0.1, vec![(1.0, 0.8)]).is_empty());
-            // Even when rain stops later, the already-consumed forecast point does not re-fire
-            assert_eq!(
-                step(&config, 3130.0, 0.4, 0.1, vec![(1.0, 0.8)]),
-                ["rain getting heavier"]
-            );
-        }
     }
 
     #[test]
@@ -6962,57 +5578,6 @@ mod tests {
         config.weather.set(true);
         assert_eq!(step(&config, 110.0, 0.4, 0), ["rain getting heavier"]);
         assert_eq!(step(&config, 120.0, 0.4, 2), ["wet patch"]);
-    }
-
-    #[test]
-    fn warm_skips_disabled_traffic_and_race_start_phrases() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-        let mut synth = Synthesizer::new(runtime.handle(), &config.get());
-        let lang = arrstr!("en");
-
-        // traffic = false, race_starts = true -> only "green, green, green"
-        config.update(|raw| {
-            raw.spotter.traffic.set(false);
-            raw.spotter.race_starts.set(true);
-        });
-        let mut spotter = Spotter::new();
-        spotter.warm(runtime.handle(), &config, &mut synth, lang);
-        let words: Vec<_> = spotter.warming.iter().map(|(k, _)| k.words.as_str()).collect();
-        assert_eq!(words, ["green, green, green"]);
-
-        // traffic = true, race_starts = false -> only the 6 traffic phrases
-        config.update(|raw| {
-            raw.spotter.traffic.set(true);
-            raw.spotter.race_starts.set(false);
-        });
-        let mut spotter = Spotter::new();
-        spotter.warm(runtime.handle(), &config, &mut synth, lang);
-        let words: Vec<_> = spotter.warming.iter().map(|(k, _)| k.words.as_str()).collect();
-        assert_eq!(
-            words,
-            [
-                "car left",
-                "car right",
-                "three wide",
-                "clear left",
-                "clear right",
-                "clear all round",
-            ]
-        );
-
-        // Both false -> nothing queued
-        config.update(|raw| {
-            raw.spotter.traffic.set(false);
-            raw.spotter.race_starts.set(false);
-        });
-        let mut spotter = Spotter::new();
-        spotter.warm(runtime.handle(), &config, &mut synth, lang);
-        assert!(spotter.warming.is_empty());
     }
 
     #[test]

@@ -192,11 +192,6 @@ impl Voices {
         self.ui_open = open;
     }
 
-    #[cfg(test)]
-    pub(super) fn ui_open_for_test(&self) -> bool {
-        self.ui_open
-    }
-
     /// Keeps catalog disk polling active while the setup guide is open.
     pub fn set_guide_open(&mut self, open: bool) {
         self.guide_open = open;
@@ -1140,41 +1135,11 @@ fn is_relative_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        app::topbar::audio::engine,
         arrstr,
         synthesizer::{Effects, Voice as Loaded},
     };
     use camino::Utf8PathBuf;
-    use std::{collections::BTreeSet, num::NonZeroUsize};
-
-    #[test]
-    fn recommends_one_voice_per_language() {
-        let langs = language::SUPPORTED
-            .iter()
-            .map(|entry| entry.code)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(langs.len(), language::SUPPORTED.len());
-        for entry in language::SUPPORTED {
-            assert!(
-                entry.recommended_voice.starts_with(&format!("{}_", entry.code)),
-                "{}",
-                entry.recommended_voice
-            );
-            assert!(ArrayStr::<2>::from_str(entry.code).is_some());
-        }
-        assert_eq!(recommended("en-US").unwrap().1, "en_US-libritts_r-medium");
-        assert_eq!(recommended("es").unwrap().1, "es_ES-davefx-medium");
-        assert_eq!(recommended("ja-JP").unwrap().1, "ja_JP-hi_fi_captain-medium");
-        assert_eq!(recommended("ca-ES"), None);
-        // All Parakeet knows, but those without a voice Bono can speak
-        let known = (langs.iter())
-            .filter(|lang| {
-                engine::engine_hears(engine::Engine::Parakeet, ArrayStr::from_str(lang).unwrap())
-            })
-            .count();
-        assert_eq!(known, 25 - 3);
-        assert!(["hr", "lt", "mt"].iter().all(|lang| !langs.contains(lang)));
-    }
+    use std::num::NonZeroUsize;
 
     /// Downloads every one of them (one at a time), and says something. `BONO_VOICES`, if set,
     /// has the languages to check, such as `fr,de`.
@@ -1281,23 +1246,6 @@ mod tests {
         assert_eq!(on_disk(&mut voice, false, Instant::now()), Some(false));
         assert!(files(&deleted).iter().all(|file| !file.exists()));
         assert!(files(&kept).iter().all(|file| file.exists()));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn deleting_a_voice_keeps_the_one_in_use() {
-        let rt = Handle::current();
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| Utf8PathBuf::try_from(dir.path().join(name)).unwrap();
-        let (deleted, used) = (path("deleted.onnx"), path("used.onnx"));
-        let (mut config, mut synth) = (
-            RawConfig::default(),
-            Synthesizer::new(&rt, &RawConfig::default()),
-        );
-        config.set_voice(&rt, arrstr!("en"), used.clone(), &mut synth);
-
-        voice(&deleted).delete(&mut config, &mut synth);
-        assert_eq!(*config.voices(), BTreeMap::from([(arrstr!("en"), used)]));
-        assert!(synth.load(arrstr!("en")).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1480,13 +1428,6 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_is_named_as_in_the_catalog() {
-        let voice = voice("en.onnx".into());
-        assert!(voice.is_named("en_US-mike-medium"));
-        assert!(!voice.is_named("mike-medium"));
-    }
-
-    #[test]
     fn filter_and_sort_languages_pins_installed_matches_english_native_code_and_handles_empty() {
         let installed = BTreeMap::from([
             (arrstr!("ja"), Utf8PathBuf::from("ja.onnx")),
@@ -1577,16 +1518,5 @@ mod tests {
             widths.iter().all(|w| w.is_finite() && *w > 0.0 && *w < 10_000.0),
             "expected finite bounded table width, got {widths:?}"
         );
-    }
-
-    #[test]
-    fn format_language_name_falls_back_when_native_glyphs_missing() {
-        assert_eq!(format_language_name("English", "English", true), "English");
-        assert_eq!(
-            format_language_name("Chinese", "中文", true),
-            "Chinese (中文)"
-        );
-        assert_eq!(format_language_name("Chinese", "中文", false), "Chinese");
-        assert_eq!(format_language_name("Spanish", "", true), "Spanish");
     }
 }

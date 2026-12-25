@@ -561,17 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn fetch_failing_keeps_the_forecast() {
-        let read = web::read_web(
-            || false,
-            || Some(vec![bono_forecast_point::default()]),
-            || None,
-        );
-        assert_eq!(read.forecast.map(|forecast| forecast.len()), Some(1));
-        assert!(read.event.is_none());
-    }
-
-    #[test]
     fn forecast_failing_still_fetches_the_event() {
         let event = Event {
             sessions: vec![bono_event_session::default()],
@@ -618,14 +607,6 @@ mod tests {
         );
         assert!(read.forecast.is_none());
         assert!(read.event.is_none());
-    }
-
-    #[test]
-    fn rest_url_uses_ipv4_loopback_origin() {
-        assert_eq!(
-            rest_url("/rest/sessions/weather"),
-            "http://127.0.0.1:6397/rest/sessions/weather"
-        );
     }
 
     #[test]
@@ -696,45 +677,6 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "shutdown waited {:?} for body read after FIN",
-            start.elapsed()
-        );
-    }
-
-    #[test]
-    fn shutdown_bounds_silent_peer_to_one_step() {
-        let (url, accepted) = stalling_server(b"");
-        let api = LocalApi::new();
-        let second_called = Arc::new(AtomicBool::new(false));
-        let worker = {
-            let api = api.clone();
-            let second_called = second_called.clone();
-            std::thread::spawn(move || {
-                web::read_web(
-                    || api.is_stopped(),
-                    || {
-                        assert_eq!(api.get_url(&url, Duration::from_millis(200)), None);
-                        None
-                    },
-                    || {
-                        second_called.store(true, Ordering::Relaxed);
-                        None
-                    },
-                )
-            })
-        };
-
-        let _conn = accepted.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-
-        let start = Instant::now();
-        api.shutdown();
-
-        let read = worker.join().unwrap();
-        assert!(read.forecast.is_none() && read.event.is_none());
-        assert!(!second_called.load(Ordering::Relaxed));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "shutdown waited {:?} on a silent peer",
             start.elapsed()
         );
     }

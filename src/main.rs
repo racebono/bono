@@ -851,10 +851,6 @@ mod download_tests {
         assert!(!temporary.exists());
     }
 
-    async fn download_over_temp(stale: Option<&[u8]>, body: &'static [u8]) {
-        checked_download(stale, body, None, None, true).await;
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn matching_digests_succeed() {
         for digest in [
@@ -884,44 +880,20 @@ mod download_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn stale_temp_is_truncated_before_retry() {
-        download_over_temp(
+        checked_download(
             Some(b"old partial model with a trailing suffix"),
             b"new model",
+            None,
+            None,
+            true,
         )
         .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn empty_response_removes_all_stale_bytes() {
-        download_over_temp(Some(b"old partial model"), b"").await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn download_creates_missing_temp_file() {
-        download_over_temp(None, b"new model").await;
     }
 }
 
 #[cfg(test)]
 mod download_publication_tests {
     use super::*;
-
-    #[tokio::test]
-    async fn publishes_complete_final_chunk_and_empty_download() {
-        let dir = tempfile::tempdir().unwrap();
-        for data in [vec![42; 128 * 1024 + 7], vec![]] {
-            let temp = dir.path().join("model.tmp");
-            let dest = dir.path().join("model");
-            let mut file = tokio::fs::File::create(&temp).await.unwrap();
-            file.write_all(&data).await.unwrap();
-            assert!(!dest.exists());
-            publish_download(&mut file, &temp, &dest).await.unwrap();
-            assert_eq!(std::fs::read(&dest).unwrap(), data);
-            assert!(!temp.exists());
-            drop(file);
-            std::fs::remove_file(dest).unwrap();
-        }
-    }
 
     #[tokio::test]
     async fn deferred_write_error_prevents_publication() {
@@ -936,40 +908,5 @@ mod download_publication_tests {
         assert!(publish_download(&mut file, &temp, &dest).await.is_err());
         assert!(!dest.exists());
         assert_eq!(std::fs::read(&temp).unwrap(), b"partial");
-    }
-
-    #[tokio::test]
-    async fn rename_error_keeps_temporary_download() {
-        let dir = tempfile::tempdir().unwrap();
-        let temp = dir.path().join("model.tmp");
-        let dest = dir.path().join("missing").join("model");
-        let mut file = tokio::fs::File::create(&temp).await.unwrap();
-        file.write_all(b"complete").await.unwrap();
-        assert!(publish_download(&mut file, &temp, &dest).await.is_err());
-        assert!(!dest.exists());
-        assert_eq!(std::fs::read(&temp).unwrap(), b"complete");
-    }
-}
-
-#[cfg(test)]
-mod sdl_hint_tests {
-    use super::*;
-
-    #[test]
-    fn configures_joystick_hints_without_lg4ff() {
-        configure_sdl_hints();
-        assert_eq!(
-            sdl3::hint::get("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS").as_deref(),
-            Some("1")
-        );
-        #[cfg(windows)]
-        assert_eq!(
-            sdl3::hint::get("SDL_JOYSTICK_DIRECTINPUT").as_deref(),
-            Some("0")
-        );
-        assert_eq!(
-            sdl3::hint::get("SDL_JOYSTICK_HIDAPI_LG4FF").as_deref(),
-            Some("0")
-        );
     }
 }

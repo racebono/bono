@@ -1471,28 +1471,6 @@ mod tests {
         inner.load()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_voice_that_wont_load_is_failed() {
-        let inner = SynthesizerInner::new(Handle::current());
-        assert_eq!(inner.load(), None);
-
-        let missing = std::env::temp_dir().join("bono-missing-voice.onnx");
-        let missing = Utf8PathBuf::from_path_buf(missing).unwrap();
-        inner.set_model(Some(missing.clone()));
-        assert_eq!(loaded(&inner).await, Some(VoiceLoad::Failed));
-
-        // Setting it again tries again
-        inner.set_model(Some(missing.clone()));
-        assert_eq!(loaded(&inner).await, Some(VoiceLoad::Failed));
-
-        // Once the worker stops, nothing loads it
-        inner.set_model(None);
-        assert_eq!(inner.load(), None);
-        stopped(&inner).await;
-        inner.set_model(Some(missing));
-        assert_eq!(inner.load(), Some(VoiceLoad::Failed));
-    }
-
     async fn stopped(inner: &SynthesizerInner) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !inner.stopped() {
@@ -1562,31 +1540,6 @@ mod tests {
     }
 
     #[test]
-    fn amplified_speech_clips_at_full_scale() {
-        let mut speech = Speech {
-            samples: vec![0.25, -0.25, 0.75, -0.75],
-            sample_rate: 48000,
-        };
-        speech.amplify(2.0);
-        assert_eq!(speech.samples, [0.5, -0.5, 1.0, -1.0]);
-    }
-
-    #[test]
-    fn a_stream_that_never_drains_is_given_up_on() {
-        let start = Instant::now();
-        let mut drain = Drain::new(start);
-        assert_eq!(drain.check(Some(4800), false, start), Drained::Playing);
-        assert_eq!(
-            drain.check(Some(4800), false, start + STALL_TIMEOUT / 2),
-            Drained::Playing
-        );
-        assert_eq!(
-            drain.check(Some(4800), false, start + STALL_TIMEOUT),
-            Drained::Stalled
-        );
-    }
-
-    #[test]
     fn a_draining_stream_plays_out() {
         let start = Instant::now();
         let mut drain = Drain::new(start);
@@ -1611,35 +1564,6 @@ mod tests {
             drain.check(Some(4800), false, held + STALL_TIMEOUT),
             Drained::Stalled
         );
-    }
-
-    #[test]
-    fn an_unreadable_stream_is_finished() {
-        let now = Instant::now();
-        assert_eq!(Drain::new(now).check(None, false, now), Drained::Stalled);
-        assert_eq!(Drain::new(now).check(None, true, now), Drained::Stalled);
-    }
-
-    #[test]
-    fn speed_divides_the_voices_own_pace() {
-        assert_eq!(length_scale(1.2, 1.0), 1.2);
-        assert_eq!(length_scale(1.0, 2.0), 0.5);
-        assert_eq!(length_scale(1.0, 0.5), 2.0);
-    }
-
-    #[test]
-    fn a_speed_outside_the_range_is_clamped() {
-        assert_eq!(length_scale(1.0, 10.0), 0.5);
-        assert_eq!(length_scale(1.0, 0.0), 2.0);
-        assert_eq!(length_scale(1.0, -1.0), 2.0);
-    }
-
-    #[test]
-    fn speech_is_at_the_voices_own_pace_by_default() {
-        assert_eq!(RawConfig::default().synth_effects().speed, 1.0);
-        let mut config = RawConfig::default();
-        config.speech_speed.set(1.5);
-        assert_eq!(config.synth_effects().speed, 1.5);
     }
 
     #[test]

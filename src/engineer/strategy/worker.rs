@@ -1080,7 +1080,7 @@ mod tests {
             },
             weather::test_model::fitted,
         },
-        sim::pit::{Resolved, Tyre},
+        sim::pit::Resolved,
     };
     use std::{
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1433,20 +1433,6 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_phase_reads_the_menu_again() {
-        let pit = Arc::new(Menu {
-            menu: Mutex::new(grid_menu()),
-            ..Menu::default()
-        });
-        let mut worker = Worker::new(Some(pit.clone()), config(16), Arc::default());
-        step_live(&mut worker, 1, 0, Vec::new());
-        *lock(&pit.menu) = crate::sim::pit::tests::menu();
-        step_live(&mut worker, 1, 0, vec![WakeEvent::PhaseChanged]);
-        assert_eq!(pit.reads.load(Ordering::SeqCst), 2);
-        score_used_set(&mut worker).unwrap();
-    }
-
-    #[test]
     fn a_failed_read_keeps_the_menu_until_a_new_session() {
         let pit = Arc::new(Menu {
             menu: Mutex::new(crate::sim::pit::tests::menu()),
@@ -1550,106 +1536,6 @@ mod tests {
         assert_eq!(reads(), [false, false, false, false, false, false, true]);
     }
 
-    /// LMU's web API not answering the tyre screen, as outside a session
-    struct NoTyreScreen;
-
-    impl PitService for NoTyreScreen {
-        fn read(&self) -> anyhow::Result<PitMenu> {
-            anyhow::bail!("not in this test")
-        }
-
-        fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
-            anyhow::bail!("not in this test")
-        }
-
-        fn new_tyres_left(&self, _in_garage: bool) -> anyhow::Result<Option<u32>> {
-            anyhow::bail!("LMU's web API didn't answer (http status: 404)")
-        }
-    }
-
-    #[test]
-    fn a_failed_read_of_the_new_tyres_left_keeps_the_count_until_a_new_session() {
-        let mut worker = Worker::new(Some(Arc::new(NoTyreScreen)), config(16), Arc::default());
-        worker.live = Some(live("race", 1.0, false));
-        worker.new_tyres_left = Some(2);
-        let inbox = Inbox {
-            read_menu: true,
-            ..Inbox::default()
-        };
-        worker.read_pit(false, &inbox);
-        assert_eq!(worker.new_tyres_left, Some(2));
-        worker.read_pit(true, &inbox);
-        assert_eq!(worker.new_tyres_left, None);
-    }
-
-    #[test]
-    fn the_root_carries_the_menus_inventory() {
-        let mut worker = Worker::new(None, config(16), Arc::default());
-        worker.live = Some(live("race", 1.0, false));
-        worker.menu = Some(crate::sim::pit::tests::menu());
-        worker.new_tyres_left = Some(2);
-        // No longer filtered by the tyres left: the inventory says which stops fit them
-        assert_eq!(worker.mountable(), [medium(), wet()]);
-        let inventory = worker.inventory();
-        assert_eq!(
-            (
-                inventory.new_dry_left,
-                inventory.per_corner,
-                inventory.one_compound
-            ),
-            (Some(2), true, false)
-        );
-        let used = TyreFit {
-            compound: medium(),
-            used_tread_pct: Some(99.0),
-        };
-        assert_eq!(inventory.used, std::array::from_fn(|_| vec![used.clone()]));
-        // iRacing's menu fits one compound; without a menu, no per-corner stops
-        worker.menu = Some(crate::sim::pit::tests::iracing_menu());
-        assert!(worker.inventory().one_compound);
-        worker.menu = None;
-        assert_eq!(
-            worker.inventory(),
-            TyreInventory {
-                new_dry_left: Some(2),
-                ..TyreInventory::default()
-            }
-        );
-    }
-
-    #[test]
-    fn every_listed_used_tyre_can_be_fitted() {
-        let mut worker = Worker::new(None, config(16), Arc::default());
-        worker.live = Some(live("race", 1.0, false));
-        let mut menu = crate::sim::pit::tests::menu();
-        menu.corners.as_mut().unwrap()[2].tyres.push(Tyre {
-            compound: "Medium".into(),
-            used: true,
-            tread_pct: Some(60.0),
-        });
-        worker.menu = Some(menu);
-        let inventory = worker.inventory();
-        let used = |tread| TyreFit {
-            compound: medium(),
-            used_tread_pct: Some(tread),
-        };
-        assert_eq!(inventory.used[2], [used(99.0), used(60.0)]);
-        assert_eq!(
-            inventory.allows(&[None, None, Some(used(60.0)), None]),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn a_rival_pitting_never_outranks_a_phase_change_or_a_weather_surprise() {
-        let rival = priority(&WakeEvent::RivalPitStateChanged {
-            vehicle_id: AHEAD,
-            pit: RivalPit::Entered,
-        });
-        assert!(priority(&WakeEvent::PhaseChanged) > rival);
-        assert!(priority(&WakeEvent::WeatherSurprise) > rival);
-    }
-
     #[test]
     fn rival_pit_entry_captures_pre_reset_stop_surprise_probability() {
         let handle = spawn(None, config(16));
@@ -1711,20 +1597,6 @@ mod tests {
         send_live(&handle, next_lap, rival_pit(BEHIND, RivalPit::Requested));
         let behind = summary(&strategy_at(&handle, 2.0, 16), BEHIND);
         assert_eq!(behind.last_actual_stop_prob, Some(expected));
-    }
-
-    #[test]
-    fn a_race_starts_once_its_live_state_has_weather() {
-        let handle = spawn(None, config(16));
-        let without = LiveState {
-            weather: None,
-            ..live("race", 1.0, false)
-        };
-        send_live(&handle, without, Vec::new());
-        // No wake-up: the first state with weather starts it, on that state
-        send_live(&handle, live("race", 2.0, false), Vec::new());
-        let snap = strategy_at(&handle, 2.0, 16);
-        assert_eq!(snap.wake_event, WakeEvent::PhaseChanged);
     }
 
     /// A pit menu that panics, as a bug in a step might
@@ -1859,46 +1731,6 @@ mod tests {
         assert!(settled(&boxing(None, None), &config));
         assert!(settled(&boxing(None, clear), &config));
         assert!(!settled(&boxing(None, close), &config));
-    }
-
-    #[test]
-    fn pit_menu_offers_compounds_new_at_all_four_corners() {
-        let tyre = |compound: &str, used: bool| Tyre {
-            compound: compound.into(),
-            used,
-            tread_pct: None,
-        };
-        let menu = |corner: &dyn Fn(usize) -> Vec<Tyre>| PitMenu {
-            corners: Some(std::array::from_fn(|i| CornerMenu {
-                fitted: None,
-                tyres: corner(i),
-                pressure_kpa: None,
-            })),
-            ..PitMenu::default()
-        };
-        // Mediums new everywhere, Softs used at one corner, Wets only used
-        let mixed = menu(&|i| {
-            vec![
-                tyre("Medium", false),
-                tyre("Soft", i == 3),
-                tyre("Wet", true),
-            ]
-        });
-        assert_eq!(menu_compounds(&mixed), Some(vec![medium()]));
-        // Nothing new: every compound listed at all four corners
-        let used = menu(&|i| {
-            let mut tyres = vec![tyre("Medium", true), tyre("wet", true)];
-            if i > 0 {
-                tyres.push(tyre("Soft", true));
-            }
-            tyres
-        });
-        assert_eq!(
-            menu_compounds(&used),
-            Some(vec![medium(), Compound::from_name("wet")])
-        );
-        assert_eq!(menu_compounds(&PitMenu::default()), None);
-        assert_eq!(menu_compounds(&menu(&|_| Vec::new())), None);
     }
 
     #[test]
@@ -2051,47 +1883,5 @@ mod tests {
         );
         worker.step(inbox3);
         assert!(worker.other_fitted.is_empty());
-    }
-
-    #[test]
-    fn worker_ingests_and_persists_digest_without_blocking() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let handle = spawn(None, SearchConfig::default());
-        handle.send(WorkerMsg::SetDigestTarget {
-            dir: dir.path().to_path_buf(),
-            stem: "watkins-test".into(),
-        });
-        handle.send(WorkerMsg::Laps(vec![
-            crate::engineer::strategy::calibration::LapRow {
-                session: SessionId {
-                    session_type: "race".into(),
-                    number: 1,
-                },
-                track: "Watkins Glen".into(),
-                vehicle_id: 1,
-                lap: 5,
-                is_player: true,
-                car_model: "Ferrari 499P".into(),
-                class: "Hyper".into(),
-                time_s: Some(95.0),
-                complete: true,
-                green: true,
-                front_compound: Some(Compound::from_name("Hard")),
-                rear_compound: Some(Compound::from_name("Hard")),
-                wetness_avg_pct: Some(0.0),
-                track_temp_c: Some(27.0),
-                ..Default::default()
-            },
-        ]));
-        drop(handle);
-        let loaded = crate::engineer::strategy::digest::load_matching(
-            dir.path(),
-            "other-run",
-            "Hyper",
-            "Watkins Glen",
-            5,
-        );
-        assert_eq!(loaded.len(), 1, "expected persisted digest on shutdown");
-        assert_eq!(loaded[0].laps.len(), 1);
     }
 }

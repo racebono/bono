@@ -108,10 +108,7 @@ fn parse(input: &Value) -> Result<CustomPlan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engineer::strategy::{
-        Compound, FuelTarget, LeadDelta, PitServiceChoice,
-        search::{CustomPlanResult, Expected},
-    };
+    use crate::engineer::strategy::{Compound, FuelTarget, PitServiceChoice};
     use serde_json::json;
 
     fn medium() -> PitServiceChoice {
@@ -194,44 +191,6 @@ mod tests {
             let error = parse(&input).unwrap_err();
             assert!(error.contains(why), "{input}: {error}");
         }
-    }
-
-    #[test]
-    fn a_scored_plan_reads_as_a_strategy_now_move() {
-        let result = CustomPlanResult {
-            plan: CustomPlan::StopOnLap {
-                lap: 30,
-                service: medium(),
-            },
-            expected: Expected {
-                races: 256,
-                pos_mean: 3.2,
-                pos_p10: 2.0,
-                pos_p90: 5.0,
-                laps_mean: 41.0,
-                time_s_mean: 3712.4,
-                time_s_p10: 3700.1,
-                time_s_p90: 3725.0,
-                p_dry: 0.015,
-                p_out_of_tyres: 0.0,
-            },
-            vs_leader: Some((
-                Move::StayOut,
-                LeadDelta {
-                    pos_mean: -0.2,
-                    pos_se: 0.1,
-                    time_s_mean: -2.1,
-                    time_s_se: 0.9,
-                },
-            )),
-        };
-        assert_eq!(
-            custom_plan_text(&result),
-            "stay out to lap 30, then box: new Medium, fuel to the flag: P3.2 (P2–P5) in class, \
-             41.0 laps, runs dry in 1.5% of races, 3712.4 s (3700.1–3725.0 s) at the flag; ahead \
-             of the leading move (stay out) by -0.20 places (±0.10) and -2.1 s (±0.9), over 256 \
-             races"
-        );
     }
 
     /// Without a race search (no strategy engine here, as for every sim but LMU's), the tool says

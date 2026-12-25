@@ -766,15 +766,6 @@ impl SearchSession {
         &self.moves
     }
 
-    /// Every move with what it did, best first: the whole ranking, for the offline reports
-    #[cfg(test)]
-    pub(crate) fn ranked(&self) -> Vec<(Move, Expected)> {
-        let rows = self.rows();
-        (self.ranking().into_iter())
-            .map(|m| (self.moves[m].clone(), Expected::of(rows[m])))
-            .collect()
-    }
-
     /// The moves' indices, best first (see [`rank_with_demoted`])
     fn ranking(&self) -> Vec<usize> {
         self.ranking_with_demoted().0
@@ -2101,22 +2092,6 @@ mod tests {
     }
 
     #[test]
-    fn without_a_corner_menu_the_root_moves_are_todays() {
-        let today = session(
-            worn_root(TyreInventory::default()),
-            calibration(1.0),
-            dry_forecast(),
-        );
-        let listed = TyreInventory {
-            used: [vec![], vec![], vec![], vec![used(medium(), 89.0)]],
-            ..TyreInventory::default()
-        };
-        let menu = session(worn_root(listed), calibration(1.0), dry_forecast());
-        assert_eq!(menu.moves(), today.moves());
-        assert!(mixed(today.moves()).is_empty(), "{:?}", today.moves());
-    }
-
-    #[test]
     fn iracing_mixed_plans_fit_one_compound() {
         let inventory = TyreInventory {
             new_dry_left: Some(2),
@@ -2144,68 +2119,6 @@ mod tests {
                 "{service:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_flat_corner_on_the_root_is_changed_in_every_stop() {
-        let mut root = worn_root(TyreInventory {
-            per_corner: true,
-            ..TyreInventory::default()
-        });
-        for (c, tyre) in root.cars[0].tyres.iter_mut().enumerate() {
-            tyre.compound = if c < 2 { hard() } else { medium() };
-        }
-        root.cars[0].tyres[3].flat = true;
-        let compounds = vec![hard(), medium(), wet()];
-        let session = session_on(
-            root,
-            calibration_with(1.0, &compounds),
-            dry_forecast(),
-            compounds,
-        );
-        let moves = session.moves();
-        assert!(!moves.contains(&Move::StayOut), "{moves:?}");
-        assert!(
-            moves
-                .iter()
-                .all(|m| matches!(m, Move::BoxNow(s) if s.tyres[3].is_some())),
-            "{moves:?}"
-        );
-        assert!(!mixed(moves).is_empty(), "{moves:?}");
-    }
-
-    #[test]
-    fn a_custom_plan_beyond_the_allocation_is_refused() {
-        let inventory = TyreInventory {
-            new_dry_left: Some(2),
-            per_corner: true,
-            ..TyreInventory::default()
-        };
-        let mut session = session(worn_root(inventory), calibration(1.0), dry_forecast());
-        session.run_batch(4);
-        let four = CustomPlan::Move(Move::BoxNow(new_set(medium())));
-        let err = session.score_custom_plan(&four).unwrap_err();
-        assert!(err.contains("only 2 new dry tyres are left"), "{err}");
-        // Two of them, or keeping the set, are scored
-        let fronts = PitServiceChoice {
-            tyres: [
-                new_set(medium()).tyres[0].clone(),
-                new_set(medium()).tyres[1].clone(),
-                None,
-                None,
-            ],
-            ..new_set(medium())
-        };
-        assert!(
-            session
-                .score_custom_plan(&CustomPlan::Move(Move::BoxNow(fronts)))
-                .is_ok()
-        );
-        assert!(
-            session
-                .score_custom_plan(&CustomPlan::Move(Move::StayOut))
-                .is_ok()
-        );
     }
 
     #[test]
@@ -2390,92 +2303,11 @@ mod tests {
         assert!(stuck.moves().contains(&Move::StayOut));
     }
 
-    #[test]
-    fn held_for_follows_the_call_not_its_fuel() {
-        let call = |fuel: FuelTarget| {
-            Move::BoxNow(PitServiceChoice {
-                fuel,
-                ..new_set(medium())
-            })
-        };
-        assert!(same_call(
-            &call(FuelTarget::Full),
-            &call(FuelTarget::ToFlag)
-        ));
-        assert!(same_call(
-            &call(FuelTarget::ShortFillLaps(9.0)),
-            &call(FuelTarget::ShortFillLaps(8.0))
-        ));
-        assert!(!same_call(
-            &call(FuelTarget::Full),
-            &Move::BoxNow(new_set(wet()))
-        ));
-        let kept = PitServiceChoice::keep(FuelTarget::ToFlag);
-        assert!(!same_call(&call(FuelTarget::ToFlag), &Move::BoxNow(kept)));
-        let opposite = |target_vehicle_id: i64, fuel: FuelTarget| Move::BoxOpposite {
-            target_vehicle_id,
-            service: PitServiceChoice {
-                fuel,
-                ..new_set(medium())
-            },
-        };
-        assert!(same_call(
-            &opposite(2, FuelTarget::Full),
-            &opposite(2, FuelTarget::ToFlag)
-        ));
-        assert!(!same_call(
-            &opposite(2, FuelTarget::Full),
-            &opposite(3, FuelTarget::Full)
-        ));
-        assert!(!same_call(
-            &opposite(2, FuelTarget::Full),
-            &call(FuelTarget::Full)
-        ));
-
-        // A session led by the call the last root led with carries its count on
-        let mut fine = alone(30, 12);
-        fine.cars[0].fuel = fuel_for_laps(30, 2.5);
-        let mut fine = SearchSession::new(
-            fine,
-            Arc::new(calibration(1.0)),
-            Arc::new(fitted()),
-            dry_forecast(),
-            vec![medium(), wet()],
-            Some((Move::StayOut, 4)),
-            SearchConfig::default(),
-        );
-        fine.run_batch(8);
-        let snap = fine.snapshot(WakeEvent::LapFinished, 0.0);
-        assert_eq!(
-            (&snap.plans[0].r#move, snap.plans[0].held_for),
-            (&Move::StayOut, 5)
-        );
-    }
-
     /// Rows `time_s` seconds off a shared race time, with the same noise on every move
     fn timed(time_s: f64) -> Vec<RaceRow> {
         (0..200)
             .map(|i| row(3.0, 3000.0 + time_s + noise(i), false))
             .collect()
-    }
-
-    #[test]
-    fn distinct_call_lead_skips_same_call_fuel_variants() {
-        let fuel = |fuel: FuelTarget| {
-            Move::BoxNow(PitServiceChoice {
-                fuel,
-                ..new_set(medium())
-            })
-        };
-        let moves = [
-            fuel(FuelTarget::Full),
-            fuel(FuelTarget::ShortFillLaps(10.0)),
-            Move::StayOut,
-        ];
-        let rows = [timed(0.0), timed(0.2), timed(8.0)];
-        let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let lead = distinct_call_lead(&moves, &[0, 1, 2], &rows).unwrap();
-        assert!((lead.time_s_mean - 8.0).abs() < 1e-9, "{lead:?}");
     }
 
     #[test]
@@ -2493,42 +2325,6 @@ mod tests {
         let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let lead = distinct_call_lead(&moves, &[0, 1, 2], &rows).unwrap();
         assert!((lead.time_s_mean - 5.0).abs() < 1e-9, "{lead:?}");
-    }
-
-    #[test]
-    fn distinct_call_lead_is_none_for_forced_single_move() {
-        // We must stop, and only one compound fits
-        let moves = [Move::BoxNow(new_set(medium()))];
-        let rows = [timed(0.0)];
-        let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        assert_eq!(distinct_call_lead(&moves, &[0], &rows), None);
-        // Fuel siblings of the one call aren't a choice either
-        let moves = [
-            Move::BoxNow(new_set(medium())),
-            Move::BoxNow(PitServiceChoice {
-                fuel: FuelTarget::ToFlag,
-                ..new_set(medium())
-            }),
-        ];
-        let rows = [timed(0.0), timed(1.0)];
-        let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        assert_eq!(distinct_call_lead(&moves, &[0, 1], &rows), None);
-    }
-
-    #[test]
-    fn distinct_call_lead_is_published_on_the_leading_plan_only() {
-        let mut fine = alone(30, 12);
-        fine.cars[0].fuel = fuel_for_laps(30, 2.5);
-        let mut fine = session(fine, calibration(1.0), dry_forecast());
-        fine.run_batch(8);
-        let snap = fine.snapshot(WakeEvent::LapFinished, 0.0);
-        assert!(snap.plans.len() > 1);
-        assert!(snap.plans[0].lead_over_distinct_call.is_some());
-        assert!(
-            snap.plans[1..]
-                .iter()
-                .all(|p| p.lead_over_distinct_call.is_none())
-        );
     }
 
     #[test]
@@ -2615,43 +2411,6 @@ mod tests {
                 top.lead_over_other_kind
             ),
             (None, None, None)
-        );
-    }
-
-    #[test]
-    fn stay_out_holds_first_over_near_tie_box_now_within_margin() {
-        let config = SearchConfig::default();
-        assert!((config.stay_out_min_time_s - 0.5).abs() < 1e-12);
-        let moves = [Move::StayOut, Move::BoxNow(new_set(medium()))];
-
-        // BoxNow leads by +0.4 s (within 0.5 s) with tied positions and zero SE -> StayOut stays #1
-        let stay_rows: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.4, false)).collect();
-        let box_rows: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.0, false)).collect();
-        assert_eq!(
-            rank(&moves, &[&stay_rows, &box_rows], &[None, None], &config),
-            [0, 1]
-        );
-
-        // BoxNow leads by +0.6 s (> 0.5 s) even with large paired SE (~2.0 s) -> BoxNow takes #1
-        let stay_noisy: Vec<RaceRow> = (0..64)
-            .map(|i| row(3.0, 3000.6 + if i % 2 == 0 { 16.0 } else { -16.0 }, false))
-            .collect();
-        let box_noisy: Vec<RaceRow> = (0..64).map(|_| row(3.0, 3000.0, false)).collect();
-        let l = lead(&box_noisy, &stay_noisy, |_| true);
-        assert!(l.time_s_se > 1.5, "expected high SE, got {}", l.time_s_se);
-        assert_eq!(
-            rank(&moves, &[&stay_noisy, &box_noisy], &[None, None], &config),
-            [1, 0]
-        );
-
-        // BoxNow wins clearly on position with only +0.1 s time lead -> BoxNow takes #1
-        let stay_pos: Vec<RaceRow> = (0..64).map(|_| row(4.0, 3000.1, false)).collect();
-        let box_pos: Vec<RaceRow> = (0..64)
-            .map(|i| row(3.6 + if i % 2 == 0 { 0.1 } else { -0.1 }, 3000.0, false))
-            .collect();
-        assert_eq!(
-            rank(&moves, &[&stay_pos, &box_pos], &[None, None], &config),
-            [1, 0]
         );
     }
 

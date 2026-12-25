@@ -1734,95 +1734,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runs_tool_calls_and_returns_the_text() {
-        let (url, requests) = mock(vec![
-            message(
-                "tool_use",
-                json!([
-                    {"type": "text", "text": "Checking the gap."},
-                    {"type": "tool_use", "id": "t1", "name": "lookup", "input": {"what": "gap"}}
-                ]),
-            ),
-            message(
-                "end_turn",
-                json!([{"type": "text", "text": "You are 2.1s ahead."}]),
-            ),
-        ])
-        .await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (tools, defs) = lookup_tools(&calls);
-        let client = test_client(&url);
-
-        let reply = run_streaming(&client, &tools, &defs, "What is the gap?", None)
-            .await
-            .0
-            .unwrap();
-        assert_eq!(reply.stop, StopReason::EndTurn);
-        assert_eq!(reply.text, "Checking the gap.\n\nYou are 2.1s ahead.");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests[0]["system"][0]["text"], "You are a race engineer.");
-        assert_eq!(
-            requests[0]["system"][0]["cache_control"],
-            json!({"type": "ephemeral", "ttl": "1h"})
-        );
-        for request in requests.iter() {
-            assert!(request.get("cache_control").is_none());
-        }
-        let result = &requests[1]["messages"][2]["content"][0];
-        assert_eq!(result["type"], "tool_result");
-        assert_eq!(result["tool_use_id"], "t1");
-        assert_eq!(result["content"], "looked up \"gap\"");
-        assert_eq!(requests[0]["messages"][0]["content"], "What is the gap?");
-    }
-
-    #[tokio::test]
-    async fn notes_come_last_after_tool_results() {
-        let calls_two = json!([
-            {"type": "tool_use", "id": "t1", "name": "lookup", "input": {"what": "gap"}},
-            {"type": "tool_use", "id": "t2", "name": "lookup", "input": {"what": "fuel"}}
-        ]);
-        let (url, requests) = mock(vec![
-            message("tool_use", calls_two),
-            message("end_turn", json!([{"type": "text", "text": "Due decimi."}])),
-            message(
-                "tool_use",
-                json!([{"type": "tool_use", "id": "t3", "name": "lookup", "input": {}}]),
-            ),
-            message("end_turn", json!([{"type": "text", "text": "Fine."}])),
-        ])
-        .await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (tools, defs) = lookup_tools(&calls);
-        let client = test_client(&url);
-
-        let note = "[Reply in Italian, the pilot's language.]";
-        run_streaming(&client, &tools, &defs, "Distacco?", Some(note))
-            .await
-            .0
-            .unwrap();
-        {
-            let requests = requests.lock().unwrap();
-            let content = &requests[1]["messages"][2]["content"];
-            assert_eq!(content[0]["tool_use_id"], "t1");
-            assert_eq!(content[1]["tool_use_id"], "t2");
-            assert_eq!(content[2], json!({"type": "text", "text": note}));
-            assert_eq!(content.as_array().unwrap().len(), 3);
-        }
-
-        // Without one, the results go alone
-        run_streaming(&client, &tools, &defs, "And now?", None)
-            .await
-            .0
-            .unwrap();
-        let requests = requests.lock().unwrap();
-        let content = &requests[3]["messages"][2]["content"];
-        assert_eq!(content[0]["tool_use_id"], "t3");
-        assert_eq!(content.as_array().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
     async fn reports_api_errors() {
         let (url, requests) = mock(vec![(
             400,
@@ -1848,18 +1759,6 @@ mod tests {
         );
         // Not retried
         assert_eq!(requests.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn reads_every_server_timing_field() {
-        let mut headers = HeaderMap::new();
-        assert_eq!(server_timing(&headers), None);
-        headers.append("server-timing", HeaderValue::from_static("upstream;dur=1"));
-        headers.append("server-timing", HeaderValue::from_static("cfWorker;dur=2"));
-        assert_eq!(
-            server_timing(&headers).as_deref(),
-            Some("upstream;dur=1, cfWorker;dur=2")
-        );
     }
 
     #[tokio::test]

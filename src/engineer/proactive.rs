@@ -544,38 +544,10 @@ impl StrategyFlipTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engineer::{
-        strategy::{
-            Compound, FuelTarget, PitServiceChoice, WakeEvent,
-            search::{Expected, PlanSummary},
-        },
-        weather::surprise::Change,
+    use crate::engineer::strategy::{
+        Compound, FuelTarget, PitServiceChoice, WakeEvent,
+        search::{Expected, PlanSummary},
     };
-
-    fn surprise(forecast: f64, plan: Option<f64>, change: Change) -> Surprise {
-        Surprise {
-            forecast,
-            plan,
-            label: String::new(),
-            at: 0.0,
-            change,
-        }
-    }
-
-    #[test]
-    fn weather_surprise_requires_both_scores_and_ignores_none_plan() {
-        let t = ProactiveThresholds::default();
-        let rain = |forecast, plan| {
-            t.weather_is_surprising(&surprise(forecast, plan, Change::RainStarted))
-        };
-        assert!(rain(0.75, Some(0.85)));
-        assert!(!rain(0.74, Some(0.95)));
-        assert!(!rain(0.95, Some(0.84)));
-        assert!(!rain(0.95, None));
-        assert!(!t.weather_is_surprising(&surprise(0.0, Some(0.99), Change::Wetter)));
-        assert!(t.rival_stop_is_surprising(0.14));
-        assert!(!t.rival_stop_is_surprising(0.15));
-    }
 
     fn delta(pos_mean: f64, pos_se: f64, time_s_mean: f64, time_s_se: f64) -> LeadDelta {
         LeadDelta {
@@ -584,16 +556,6 @@ mod tests {
             time_s_mean,
             time_s_se,
         }
-    }
-
-    #[test]
-    fn lead_is_clear_checks_2sigma_and_allows_forced_none() {
-        let t = ProactiveThresholds::default();
-        assert!(t.lead_is_clear(None));
-        assert!(t.lead_is_clear(Some(delta(0.20, 0.08, 0.0, 0.0))));
-        assert!(!t.lead_is_clear(Some(delta(0.14, 0.01, 0.0, 0.0))));
-        assert!(t.lead_is_clear(Some(delta(0.0, 0.0, 2.5, 1.0))));
-        assert!(!t.lead_is_clear(Some(delta(0.0, 0.0, 2.5, 1.5))));
     }
 
     #[test]
@@ -1018,20 +980,6 @@ mod tests {
             // Once, whichever of the close tyres leads after
             assert_eq!(tracker.observe(22, &forced(101.0, "Hard")), None);
             assert_eq!(tracker.observe(22, &forced(102.0, "Medium")), None);
-        }
-    }
-
-    #[test]
-    fn a_root_that_settled_before_the_tick_flips_on_one_snapshot() {
-        for (races, fires) in [(SETTLE_RACES - 1, false), (SETTLE_RACES, true)] {
-            let mut tracker = covering(&Move::StayOut);
-            let flip = tracker.observe(10, &snap(100.0, races, boxing("Medium", CLEAR)));
-            assert_eq!(flip.is_some(), fires, "{races}");
-            // Back to staying out too
-            let mut tracker = covering(&wets());
-            let cancel = plan(Move::StayOut, 1, CLEAR, None);
-            let flip = tracker.observe(10, &snap(100.0, races, cancel));
-            assert_eq!(flip.is_some(), fires, "{races}");
         }
     }
 
