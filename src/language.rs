@@ -50,7 +50,7 @@ pub const SUPPORTED: [SupportedLanguage; 25] = [
     lang("da", "Danish", "Dansk", SttSupport::Parakeet, "da_DK-talesyntese-medium"),
     lang("de", "German", "Deutsch", SttSupport::Parakeet, "de_DE-thorsten-medium"),
     lang("el", "Greek", "Ελληνικά", SttSupport::Parakeet, "el_GR-joy-medium"),
-    lang("en", "English", "English", SttSupport::Both, "en_US-mike-medium"),
+    lang("en", "English", "English", SttSupport::Both, "en_US-libritts_r-medium"),
     lang("es", "Spanish", "Español", SttSupport::Parakeet, "es_ES-davefx-medium"),
     lang("et", "Estonian", "Eesti", SttSupport::Parakeet, "et_EE-news-medium"),
     lang("fi", "Finnish", "Suomi", SttSupport::Parakeet, "fi_FI-harri-medium"),
