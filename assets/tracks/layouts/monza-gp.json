@@ -1,0 +1,121 @@
+{
+  "name": "Autodromo Nazionale Monza",
+  "country": "IT",
+  "length": 5793,
+  "pitentry": 0.9572,
+  "pitexit": 0.0848,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Variante del Rettifilo",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.1573,
+      "marker": 0.1617,
+      "end": 0.1634
+    },
+    {
+      "number": 2,
+      "name": "Variante del Rettifilo",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.1651,
+      "marker": 0.1677,
+      "end": 0.1737
+    },
+    {
+      "number": 3,
+      "name": "Curva Grande",
+      "direction": 1,
+      "scale": 5,
+      "start": 0.2229,
+      "marker": 0.2307,
+      "end": 0.2782
+    },
+    {
+      "number": 4,
+      "name": "Variante della Roggia",
+      "direction": 0,
+      "scale": 1,
+      "start": 0.367,
+      "marker": 0.3713,
+      "end": 0.3748
+    },
+    {
+      "number": 5,
+      "name": "Variante della Roggia",
+      "direction": 1,
+      "scale": 1,
+      "start": 0.3757,
+      "marker": 0.3791,
+      "end": 0.3826
+    },
+    {
+      "number": 6,
+      "name": "Lesmo 1",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.43,
+      "marker": 0.4361,
+      "end": 0.455
+    },
+    {
+      "number": 7,
+      "name": "Lesmo 2",
+      "direction": 1,
+      "scale": 2,
+      "start": 0.493,
+      "marker": 0.4982,
+      "end": 0.5034
+    },
+    {
+      "number": 8,
+      "name": "Variante Ascari",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.6785,
+      "marker": 0.6829,
+      "end": 0.6872
+    },
+    {
+      "number": 9,
+      "name": "Variante Ascari",
+      "direction": 1,
+      "scale": 4,
+      "start": 0.6906,
+      "marker": 0.7044,
+      "end": 0.7105
+    },
+    {
+      "number": 10,
+      "name": "Variante Ascari",
+      "direction": 0,
+      "scale": 2,
+      "start": 0.7122,
+      "marker": 0.7157,
+      "end": 0.7208
+    },
+    {
+      "number": 11,
+      "name": "Curva Alboreto",
+      "direction": 1,
+      "scale": 3,
+      "start": 0.8831,
+      "marker": 0.8874,
+      "end": 0.9538
+    }
+  ],
+  "straight": [
+    {
+      "name": "Main Straight",
+      "start": 0.9538,
+      "end": 0.1573
+    },
+    {
+      "name": "Serraglio",
+      "start": 0.5034,
+      "end": 0.6785
+    }
+  ]
+}

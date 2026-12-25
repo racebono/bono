@@ -538,8 +538,8 @@ namespace {
         }
 
         // The database is created when the first session loads (while the pilot is still in the garage), not
-        // when the game starts. It lives in UserData\bono, where the app and the skill's scripts look
-        // for it while the game runs, holds a whole weekend, and is deleted when the game closes.
+        // when the game starts. It lives under %LOCALAPPDATA%\bono\recordings\lmu\ (resolved in Rust), holds
+        // a whole weekend per file, and rotates on Load() rather than running VACUUM.
         // Each session is an epoch of its own (a recording just started is one already), so its laps,
         // standings and car state aren't taken for the last session's, even if the clock doesn't go back.
         void StartSession() override {
@@ -585,13 +585,19 @@ namespace {
             set_realtime(false);
         }
 
+        // The game's build, kept for every recording this run. The SDK documents `version` as "version * 1000",
+        // but LMU v1.4200 passes 14200 (measured), so it's kept as an opaque build number: the engineer only
+        // compares builds, it never decodes one.
+        void Startup(long version) override {
+            _game_build = version;
+        }
+
         void Shutdown() override {
             close();
         }
 
-        // Stops recording and deletes the database. A reader that still has it open (the app only lets go once
-        // Steam reports the game closed, which is after this) keeps it from being deleted: the app deletes it
-        // once it has let go, and failing that the next run empties it.
+        // Stops recording within a bounded shutdown budget, leaving finished `.live.db` containers on disk for
+        // the Bono app to finalize and retain (or discard).
         // Takes the recorder once running updates are done with it (new ones stop taking the lock), and closes it
         // outside the lock: closing waits for its threads, which updates shouldn't. Updates hold the lock briefly,
         // so one still held after a second most likely belongs to a thread the system ended as the game exits.
@@ -689,14 +695,15 @@ namespace {
             if (_recorder && bono_lmu_failed(_recorder)) bono_lmu_restart(_recorder);
             if (_recorder) return;
             try {
-                const std::wstring dir = database_dir().native();
                 // Null if it can't: nothing is recorded this run, and the game carries on.
-                _recorder = bono_lmu_open(dir.data(), dir.size());
+                _recorder = bono_lmu_open(_game_build);
             } catch (...) {
             }
         }
 
         std::filesystem::path _user_data;
+        // From Startup, before any recording opens; 0 if it never came
+        long _game_build = 0;
         // The game may call the updates on other threads than the rest: they use the recorder under a shared
         // lock, and it's only opened, restarted or closed under an exclusive one.
         std::shared_timed_mutex _recorder_mutex;

@@ -1,0 +1,32 @@
+{
+  "name": "Eldora Speedway",
+  "country": "USA",
+  "length": 712,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099719,
+      "end": 0.248596,
+      "marker": 0.174157
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.398876,
+      "marker": 0.324438
+    },
+    {
+      "number": 3,
+      "start": 0.598315,
+      "end": 0.747191,
+      "marker": 0.672753
+    },
+    {
+      "number": 4,
+      "start": 0.748596,
+      "end": 0.897472,
+      "marker": 0.823034
+    }
+  ]
+}

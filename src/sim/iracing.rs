@@ -23,7 +23,11 @@ use sdk::{Frame, HEADER_LEN, Header, MEMORY_NAME, VERSION, Vars};
 use session::SessionInfo;
 use crate::sim::pit::PitService;
 use pit::IracingPit;
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 /// How often the session info is read again while its update count stays the same.
 const INFO_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -40,7 +44,7 @@ impl IRacing {
 
 impl SimulatorInfo for IRacing {
     const NAME: &'static str = "iRacing";
-    /// Lovely Sim Racing's track data's id for it
+    /// Bono track catalog id for it
     const TRACK_DATA_ID: &'static str = "iracing";
     /// Mostly installed with its own launcher; Steam reporting it running isn't needed to follow
     /// it, since its process is
@@ -62,6 +66,10 @@ impl Simulator for IRacing {
 
     fn clear(&mut self) {
         self.0.clear();
+    }
+
+    fn set_recordings_root(&mut self, root: &Path) {
+        self.0.set_recordings_root(root);
     }
 
     fn pit(&self) -> Option<Arc<dyn PitService>> {
@@ -390,7 +398,7 @@ impl Drop for SharedMemory {
 mod tests {
     use super::*;
     use crate::sim::memory::record;
-    use bono_sim::recorder::{DATABASE, Recorder};
+    use bono_sim::recorder::Recorder;
     use sdk::Ibt;
     use std::{path::Path, time::Duration};
 
@@ -399,7 +407,7 @@ mod tests {
     fn record_file(path: &Path, dir: &Path) -> usize {
         let ibt = Ibt::open(path).unwrap();
         let info = SessionInfo::new(&yaml::read(ibt.session_info()));
-        let recorder = Recorder::new(dir, None).unwrap();
+        let recorder = Recorder::new(dir).unwrap();
         let mut converter = Converter::default();
         let start = Instant::now();
         let mut recorded = 0;
@@ -422,6 +430,7 @@ mod tests {
             "{}: the recorder stopped writing",
             path.display()
         );
+        recorder.flush();
         drop(recorder);
         recorded
     }
@@ -493,7 +502,8 @@ mod tests {
         for path in files {
             let dir = tempfile::tempdir().unwrap();
             let recorded = record_file(&path, dir.path());
-            let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+            let path = bono_sim::recorder::latest_recording(dir.path()).unwrap();
+            let conn = bono_sim::recorder::open_read_only(&path).unwrap();
             let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
             let player_rows = count("SELECT count(*) FROM telemetry WHERE is_player = 1");
             println!(
@@ -537,7 +547,8 @@ mod tests {
         for path in saved_files() {
             let dir = tempfile::tempdir().unwrap();
             record_file(&path, dir.path());
-            let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+            let path = bono_sim::recorder::latest_recording(dir.path()).unwrap();
+            let conn = bono_sim::recorder::open_read_only(&path).unwrap();
             // Each lap's sectors, against the game's time for that lap (the next lap's rows)
             let mut statement = conn
                 .prepare(

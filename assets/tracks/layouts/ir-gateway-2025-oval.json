@@ -1,0 +1,32 @@
+{
+  "name": "World Wide Technology Raceway (Gateway) - Oval",
+  "country": "USA",
+  "length": 2012,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099901,
+      "end": 0.249503,
+      "marker": 0.174702
+    },
+    {
+      "number": 2,
+      "start": 0.25,
+      "end": 0.399602,
+      "marker": 0.324801
+    },
+    {
+      "number": 3,
+      "start": 0.599404,
+      "end": 0.749006,
+      "marker": 0.674205
+    },
+    {
+      "number": 4,
+      "start": 0.749503,
+      "end": 0.899105,
+      "marker": 0.824304
+    }
+  ]
+}

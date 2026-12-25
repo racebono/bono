@@ -1,0 +1,44 @@
+{
+  "name": "Hockenheimring Baden-Württemberg - Porsche Experience Center - Outer",
+  "country": "Germany",
+  "length": 1471,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.10741,
+      "end": 0.154997,
+      "marker": 0.131203
+    },
+    {
+      "number": 2,
+      "start": 0.156356,
+      "end": 0.195785,
+      "marker": 0.176071
+    },
+    {
+      "number": 3,
+      "start": 0.197145,
+      "end": 0.339905,
+      "marker": 0.268525
+    },
+    {
+      "number": 4,
+      "start": 0.42828,
+      "end": 0.469069,
+      "marker": 0.448674
+    },
+    {
+      "number": 5,
+      "start": 0.611829,
+      "end": 0.645819,
+      "marker": 0.628824
+    },
+    {
+      "number": 6,
+      "start": 0.790619,
+      "end": 0.872196,
+      "marker": 0.831407
+    }
+  ]
+}

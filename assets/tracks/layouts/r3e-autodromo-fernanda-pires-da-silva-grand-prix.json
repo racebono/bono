@@ -1,0 +1,103 @@
+{
+  "name": "Autódromo Fernanda Pires da Silva - Grand Prix",
+  "length": 4182.0,
+  "source": "Bono track catalog (MIT); geometry © bacinger/f1-circuits (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.096,
+      "marker": 0.1032,
+      "end": 0.114,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1236,
+      "marker": 0.126,
+      "end": 0.1296,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.1596,
+      "marker": 0.168,
+      "end": 0.1764,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.2148,
+      "marker": 0.222,
+      "end": 0.252,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2712,
+      "marker": 0.2832,
+      "end": 0.3084,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.3601,
+      "marker": 0.3637,
+      "end": 0.3685,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.4753,
+      "marker": 0.4837,
+      "end": 0.5209,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5941,
+      "marker": 0.6001,
+      "end": 0.6277,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.6733,
+      "marker": 0.6853,
+      "end": 0.6985,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.7237,
+      "marker": 0.7273,
+      "end": 0.7393,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.7465,
+      "marker": 0.7561,
+      "end": 0.7669,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.7753,
+      "marker": 0.7957,
+      "end": 0.8629,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

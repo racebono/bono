@@ -1,0 +1,111 @@
+{
+  "name": "[Legacy] Pocono Raceway - 2009 - East",
+  "length": 2196,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0664,
+      "marker": 0.0755,
+      "end": 0.0847,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1053,
+      "marker": 0.1419,
+      "end": 0.1487,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.3409,
+      "marker": 0.3501,
+      "end": 0.3798,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.4576,
+      "marker": 0.4737,
+      "end": 0.492,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.4988,
+      "marker": 0.5057,
+      "end": 0.5149,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.5446,
+      "marker": 0.5629,
+      "end": 0.5766,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.611,
+      "marker": 0.643,
+      "end": 0.6659,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.7231,
+      "marker": 0.7437,
+      "end": 0.7528,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 9,
+      "start": 0.8421,
+      "marker": 0.8489,
+      "end": 0.865,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 10,
+      "start": 0.8672,
+      "marker": 0.8741,
+      "end": 0.8947,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.9107,
+      "marker": 0.9313,
+      "end": 0.9496,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.9725,
+      "marker": 0.9862,
+      "end": 0.9931,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 13,
+      "start": 0.9954,
+      "marker": 1.0,
+      "end": 0.0091,
+      "direction": 0,
+      "scale": 1
+    }
+  ]
+}

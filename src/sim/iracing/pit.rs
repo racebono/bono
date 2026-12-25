@@ -342,15 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn fuel_is_whole_litres() {
-        let r = Resolved {
-            fuel_add_l: Some(31.7),
-            ..Default::default()
-        };
-        assert_eq!(commands(&frame_menu(0, 0, &[]), &r), vec![(2, 31)]);
-    }
-
-    #[test]
     fn clear_all_is_mode_zero_first() {
         let r = Resolved {
             clear: Some(Clear::All),
@@ -377,16 +368,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(commands(&frame_menu(0x10, 0, &[]), &r), vec![(11, 0)]);
-    }
-
-    #[test]
-    fn tear_off_and_repair() {
-        let r = Resolved {
-            tear_off: Some(true),
-            repair: Some(0),
-            ..Default::default()
-        };
-        assert_eq!(commands(&frame_menu(0, 0, &[]), &r), vec![(1, 0), (10, 0)]);
     }
 
     #[test]

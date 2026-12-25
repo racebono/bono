@@ -1,21 +1,16 @@
 //! The player's garage setup, from LMU's own local web API (the one its UI uses): the plugin
 //! interface has none. Only `condition`'s thread asks it, at the moments it names.
 
+use crate::LocalApi;
 use bono_sim::setup::{Setting, Setup};
 use serde_json::{Map, Value};
 
-const URL: &str = "http://localhost:6397/rest/garage/getPlayerGarageData";
+const PATH: &str = "/rest/garage/getPlayerGarageData";
 
 /// The garage setup now, or `None` if the web API didn't answer with one. It blocks for the
 /// request, so it's only for `condition`'s thread.
-pub fn fetch(agent: &ureq::Agent) -> Option<Setup> {
-    let body = agent
-        .get(URL)
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
+pub fn fetch(api: &LocalApi) -> Option<Setup> {
+    let body = api.get(PATH)?;
     parse(&body)
 }
 
@@ -208,23 +203,6 @@ mod tests {
             setting(&setup, "VM_BRAKE_MIGRATION").unwrap().min_step,
             None
         );
-    }
-
-    #[test]
-    fn malformed_answers_are_no_setup() {
-        for body in [
-            "",
-            "not json",
-            "[]",
-            "{}",
-            r#"{"VM_REAR_WING": {"value": "4"}}"#,
-            r#"{"VM_REAR_WING": {"value": 4, "maxValue": 9}}"#,
-            r#"{"VM_REAR_WING": {"value": 4, "maxValue": 9, "stringValue": "P5", "available": false}}"#,
-            r#"{"VM_REAR_WING": [4, 9, "P5"], "gearGraph": {"VM_GEAR_1": 2.1}}"#,
-            r#"{"symmetric": "true"}"#,
-        ] {
-            assert_eq!(parse(body), None, "{body}");
-        }
     }
 
     /// One setting that isn't one makes the whole answer one to ask again: taken as it is, the

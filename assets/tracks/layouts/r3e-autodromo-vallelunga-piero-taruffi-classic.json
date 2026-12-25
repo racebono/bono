@@ -1,0 +1,96 @@
+{
+  "name": "Autodromo Vallelunga Piero Taruffi - Classic",
+  "length": 3228.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1239,
+      "marker": 0.1703,
+      "end": 0.175,
+      "direction": 1,
+      "scale": 5,
+      "name": "Curvone"
+    },
+    {
+      "number": 2,
+      "start": 0.1951,
+      "marker": 0.1982,
+      "end": 0.2214,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 3,
+      "start": 0.305,
+      "marker": 0.319,
+      "end": 0.3669,
+      "direction": 1,
+      "scale": 2,
+      "name": "Cimini 1"
+    },
+    {
+      "number": 4,
+      "start": 0.4862,
+      "marker": 0.5047,
+      "end": 0.5094,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 5,
+      "start": 0.528,
+      "marker": 0.5435,
+      "end": 0.5574,
+      "direction": 0,
+      "scale": 4,
+      "name": "Trincea"
+    },
+    {
+      "number": 6,
+      "start": 0.6085,
+      "marker": 0.6348,
+      "end": 0.658,
+      "direction": 1,
+      "scale": 2,
+      "name": "Semaforo"
+    },
+    {
+      "number": 7,
+      "start": 0.6859,
+      "marker": 0.6983,
+      "end": 0.7138,
+      "direction": 0,
+      "scale": 1,
+      "name": "Tornantino"
+    },
+    {
+      "number": 8,
+      "start": 0.7478,
+      "marker": 0.7618,
+      "end": 0.7742,
+      "direction": 0,
+      "scale": 2,
+      "name": "Esse"
+    },
+    {
+      "number": 9,
+      "start": 0.7803,
+      "marker": 0.7958,
+      "end": 0.8067,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.8671,
+      "marker": 0.8903,
+      "end": 0.9352,
+      "direction": 1,
+      "scale": 3,
+      "name": "Roma"
+    }
+  ],
+  "pitentry": 0.8282,
+  "pitexit": 0.0526
+}

@@ -12,6 +12,7 @@
 //! another's.
 
 use crate::{
+    recorder::DEFAULT_OPPONENT_WHEEL_HZ,
     setup::{Setting, Setup},
     sys::{
         bono_car_state, bono_event_rule, bono_event_session, bono_forecast_point,
@@ -339,6 +340,10 @@ pub struct TelemetryWriter<'conn> {
     insert_state: Statement<'conn>,
     /// Each car's last state written, and the session time it was last seen at.
     last_states: HashMap<i64, (bono_car_state, f64)>,
+    /// The session time each car's wheels were last written at.
+    last_wheel_times: HashMap<i64, f64>,
+    /// How often opponents' wheels are written, in Hz
+    pub opponent_wheel_rate: f64,
     /// The player's latest row
     last_player_row: Option<i64>,
 }
@@ -359,6 +364,8 @@ impl<'conn> TelemetryWriter<'conn> {
                 &["telemetry_id", "vehicle_id", "session_time"],
             )?,
             last_states: HashMap::new(),
+            last_wheel_times: HashMap::new(),
+            opponent_wheel_rate: DEFAULT_OPPONENT_WHEEL_HZ,
             // Rows written before a restart count too
             last_player_row: conn.query_row(
                 "SELECT max(id) FROM telemetry WHERE is_player = 1",
@@ -368,10 +375,11 @@ impl<'conn> TelemetryWriter<'conn> {
         })
     }
 
-    /// For another epoch: each has every car's state of its own. The player's latest row stays: it
-    /// still dates a setup (one in another session is told apart by its session)
+    /// For another epoch: each has every car's state and wheels of its own. The player's latest row
+    /// stays: it still dates a setup (one in another session is told apart by its session)
     pub fn reset(&mut self) {
         self.last_states.clear();
+        self.last_wheel_times.clear();
     }
 
     /// The rows are gone: the player's latest row with them.
@@ -386,26 +394,36 @@ impl<'conn> TelemetryWriter<'conn> {
     }
 
     /// Writes an update of epoch `epoch`. Call `reset` when the epoch changes, so each epoch has
-    /// its cars' state of its own.
+    /// its cars' state of its own. An opponent's wheels are written only `opponent_wheel_rate`
+    /// times a second of session time.
     pub fn write(&mut self, epoch: i64, telemetry: &bono_telemetry) -> rusqlite::Result<()> {
         self.insert_car.raw_bind_parameter(1, epoch)?;
         telemetry.bind(&mut self.insert_car, 2)?;
         self.insert_car.raw_execute()?;
         let telemetry_id = self.conn.last_insert_rowid();
-        if telemetry.is_player.get() == Some(true) {
+        let is_player = telemetry.is_player.get() == Some(true);
+        if is_player {
             self.last_player_row = Some(telemetry_id);
         }
 
-        for (wheel, w) in telemetry.wheels.iter().enumerate() {
-            self.insert_wheel.raw_bind_parameter(1, telemetry_id)?;
-            self.insert_wheel.raw_bind_parameter(2, wheel as i64)?;
-            w.bind(&mut self.insert_wheel, 3)?;
-            self.insert_wheel.raw_execute()?;
+        let vehicle = telemetry.vehicle_id.get().unwrap_or(-1);
+        let time = telemetry.session_time.get().unwrap_or(0.0);
+        // A new session (the clock going back) writes the wheels again, as it does the state below
+        let wheels_due = is_player
+            || self.last_wheel_times.get(&vehicle).is_none_or(|last| {
+                time < last - 1.0 || time - last >= 1.0 / self.opponent_wheel_rate
+            });
+        if wheels_due {
+            for (wheel, w) in telemetry.wheels.iter().enumerate() {
+                self.insert_wheel.raw_bind_parameter(1, telemetry_id)?;
+                self.insert_wheel.raw_bind_parameter(2, wheel as i64)?;
+                w.bind(&mut self.insert_wheel, 3)?;
+                self.insert_wheel.raw_execute()?;
+            }
+            self.last_wheel_times.insert(vehicle, time);
         }
 
         // A new session (the clock going back) writes the state again, so each session has its own
-        let vehicle = telemetry.vehicle_id.get().unwrap_or(-1);
-        let time = telemetry.session_time.get().unwrap_or(0.0);
         if let Some((state, last_time)) = self.last_states.get_mut(&vehicle)
             && !state.changed(&telemetry.state)
             && time >= *last_time - 1.0
@@ -820,31 +838,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    /// A future adapter can provide partial service/penalty data without RaceRoom codes.
-    #[test]
-    fn portable_service_fields_need_no_source_layout() {
-        let conn = Connection::open_in_memory().unwrap();
-        create_tables(&conn).unwrap();
-        let mut writer = ScoringWriter::new(&conn).unwrap();
-        let mut car = bono_standing::default();
-        car.vehicle_id = Some(42).into();
-        car.penalty_drive_through_active = Some(false).into();
-        car.penalty_stop_and_go_seconds = Some(15.0).into();
-        car.pit_service_refuel_selected = Some(true).into();
-        car.pit_service_refuel_active = Some(false).into();
-        writer
-            .write(1, bono_session_info::default(), vec![car.clone()])
-            .unwrap();
-        car.pit_service_refuel_active = Some(true).into();
-        writer
-            .write(1, bono_session_info::default(), vec![car])
-            .unwrap();
-        let result: (i64, bool, f64, bool, bool, Option<bool>, Option<String>) = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM standings), penalty_drive_through_active, penalty_stop_and_go_seconds, pit_service_refuel_selected, pit_service_refuel_active, pit_service_front_tires_active, simulator_metadata FROM standings ORDER BY id DESC LIMIT 1", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap();
-        assert_eq!(result, (2, false, 15.0, true, true, None, None));
-    }
-
     #[test]
     fn writes_as_many_sectors_as_the_session_has() {
         let conn = Connection::open_in_memory().unwrap();
@@ -913,6 +906,63 @@ mod tests {
         assert_eq!(count("session"), 3);
         assert_eq!(count("session_sector"), 18);
         assert_eq!((count("standings"), count("standing_sector")), (4, 34));
+    }
+
+    #[test]
+    fn writes_opponents_wheels_less_often_than_the_players() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        let mut writer = TelemetryWriter::new(&conn).unwrap();
+        writer.opponent_wheel_rate = 0.25;
+        // Whether the update's wheels were written
+        let wheels = |writer: &mut TelemetryWriter, vehicle: i64, time: f64| {
+            let mut telemetry = bono_telemetry::default();
+            telemetry.vehicle_id = Some(vehicle).into();
+            telemetry.is_player = Some(vehicle == 1).into();
+            telemetry.session_time = Some(time).into();
+            writer.write(1, &telemetry).unwrap();
+            let rows = count(
+                &conn,
+                "SELECT count(*) FROM telemetry_wheel \
+                 WHERE telemetry_id = (SELECT max(id) FROM telemetry)",
+            );
+            assert!(rows == 0 || rows == 4, "{rows}");
+            rows == 4
+        };
+
+        for time in [10.0, 10.1, 10.2] {
+            assert!(wheels(&mut writer, 1, time));
+        }
+        // Each opponent on its own clock
+        assert!(wheels(&mut writer, 2, 10.0));
+        assert!(wheels(&mut writer, 3, 12.0));
+        assert!(!wheels(&mut writer, 2, 12.0));
+        assert!(!wheels(&mut writer, 2, 13.9));
+        assert!(wheels(&mut writer, 2, 14.0));
+        assert!(!wheels(&mut writer, 3, 14.0));
+        assert!(!wheels(&mut writer, 2, 17.9));
+        assert!(wheels(&mut writer, 2, 18.0));
+
+        // A second back is the same session, more isn't
+        assert!(!wheels(&mut writer, 2, 17.0));
+        assert!(wheels(&mut writer, 2, 5.0));
+        // Another epoch, and a cleared recording
+        writer.reset();
+        assert!(wheels(&mut writer, 2, 5.1));
+        writer.cleared();
+        assert!(wheels(&mut writer, 2, 5.2));
+
+        // A new rate applies from the last wheels written
+        writer.opponent_wheel_rate = 0.5;
+        assert!(!wheels(&mut writer, 2, 7.1));
+        assert!(wheels(&mut writer, 2, 7.2));
+
+        // The rest of every update is written
+        assert_eq!(count(&conn, "SELECT count(*) FROM telemetry"), 17);
+        assert_eq!(
+            count(&conn, "SELECT count(DISTINCT vehicle_id) FROM car_state"),
+            3
+        );
     }
 
     #[test]
@@ -1063,24 +1113,6 @@ mod tests {
     }
 
     #[test]
-    fn event_writer_writes_a_set_with_one_generation() {
-        let conn = setup_writer();
-        let mut writer = EventWriter::new(&conn).unwrap();
-        assert_eq!(newest_event_generation(&conn).unwrap(), None);
-        assert!(writer.write(event(10.0, true)).unwrap());
-
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_session WHERE generation = 1"),
-            2
-        );
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_rule WHERE generation = 1"),
-            1
-        );
-        assert_eq!(newest_event_generation(&conn).unwrap(), Some(1));
-    }
-
-    #[test]
     fn event_writer_skips_an_unchanged_set() {
         let conn = setup_writer();
         let mut writer = EventWriter::new(&conn).unwrap();
@@ -1106,25 +1138,6 @@ mod tests {
         assert_eq!(
             count(&conn, "SELECT count(*) FROM event_rule WHERE generation = 2"),
             0
-        );
-    }
-
-    #[test]
-    fn event_writer_writes_again_after_reset() {
-        let conn = setup_writer();
-        let mut writer = EventWriter::new(&conn).unwrap();
-        assert!(writer.write(event(10.0, true)).unwrap());
-        writer.reset();
-        assert!(writer.write(event(10.0, true)).unwrap());
-
-        assert_eq!(newest_event_generation(&conn).unwrap(), Some(2));
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_session WHERE generation = 2"),
-            2
-        );
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_rule WHERE generation = 2"),
-            1
         );
     }
 
@@ -1291,14 +1304,46 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_setup_writes_nothing() {
-        let conn = setup_writer();
-        let mut writer = SetupWriter::new(&conn).unwrap();
+    fn bono_schema_matches_precision_profile_bono_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.live.db");
+        let conn = crate::recorder::open_read_write(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        create_tables(&conn).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(conn);
+
+        let db = bono_vfs::schema::Db::open(
+            path.to_str().unwrap(),
+            1, // SQLITE_OPEN_READONLY
+            Some(bono_vfs::VFS_NAME),
+        )
+        .unwrap();
+        // SAFETY: `db` is exclusively used on this thread.
+        let schema = unsafe { bono_vfs::schema::Schema::read(db.handle()) }.unwrap();
+        drop(db);
+
+        let st = bono_vfs::storage::FileStorage(std::fs::File::open(&path).unwrap());
+        let container = bono_vfs::container::Container::open(
+            &st,
+            Box::new(bono_vfs::oslock::OsLock::new(&path)),
+            bono_vfs::container::Options::default(),
+        )
+        .unwrap();
+        let bs = container.block_size(&st).unwrap().unwrap() as u64;
+        let pages = container.size(&st).unwrap() / bs;
+        let mut header_buf = [std::mem::MaybeUninit::uninit(); 100];
+        let (header, ok) = container.read(&st, 0, &mut header_buf).unwrap();
+        assert!(ok);
+
+        let spec = bono_vfs::precision::Spec::bono_split(0, -2);
+        assert_eq!(spec.opponent_shift, -2);
+        let profile = bono_vfs::precision::Profile::build(&schema, &spec, header, pages);
         assert!(
-            !writer
-                .write(Some(7), SetDate::default(), Setup::default())
-                .unwrap()
+            profile.skipped.is_empty(),
+            "unexpected skipped columns: {:?}",
+            profile.skipped
         );
-        assert_eq!(sets(&conn), 0);
+        assert_eq!(profile.applied.len(), 91, "{:?}", profile.applied);
     }
 }

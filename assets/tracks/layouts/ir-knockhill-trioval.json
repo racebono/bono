@@ -1,0 +1,32 @@
+{
+  "name": "Knockhill Racing Circuit - Tri-Oval",
+  "country": "Scotland",
+  "length": 367,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100817,
+      "end": 0.188011,
+      "marker": 0.144414
+    },
+    {
+      "number": 2,
+      "start": 0.190736,
+      "end": 0.27248,
+      "marker": 0.231608
+    },
+    {
+      "number": 3,
+      "start": 0.487738,
+      "end": 0.678474,
+      "marker": 0.583106
+    },
+    {
+      "number": 4,
+      "start": 0.681199,
+      "end": 0.841962,
+      "marker": 0.76158
+    }
+  ]
+}

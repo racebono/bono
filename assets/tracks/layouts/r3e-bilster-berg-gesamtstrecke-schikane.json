@@ -1,0 +1,200 @@
+{
+  "name": "Bilster Berg - Gesamtstrecke Schikane",
+  "length": 4207.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0809,
+      "marker": 0.0904,
+      "end": 0.1308,
+      "direction": 1,
+      "scale": 2,
+      "name": "Oeynhausen-Kehre"
+    },
+    {
+      "number": 2,
+      "start": 0.1332,
+      "marker": 0.1451,
+      "end": 0.151,
+      "direction": 0,
+      "scale": 4,
+      "name": "Hügelgrab"
+    },
+    {
+      "number": 3,
+      "start": 0.157,
+      "marker": 0.1677,
+      "end": 0.17,
+      "direction": 1,
+      "scale": 5
+    },
+    {
+      "number": 4,
+      "start": 0.2473,
+      "marker": 0.3044,
+      "end": 0.3103,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3115,
+      "marker": 0.3151,
+      "end": 0.321,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 6,
+      "start": 0.3353,
+      "marker": 0.3389,
+      "end": 0.3425,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.4483,
+      "marker": 0.4554,
+      "end": 0.459,
+      "direction": 1,
+      "scale": 2,
+      "name": "Clubhaus S"
+    },
+    {
+      "number": 8,
+      "start": 0.4602,
+      "marker": 0.4637,
+      "end": 0.4721,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.4756,
+      "marker": 0.4899,
+      "end": 0.5042,
+      "direction": 1,
+      "scale": 3,
+      "name": "Hochsitz"
+    },
+    {
+      "number": 10,
+      "start": 0.5398,
+      "marker": 0.5565,
+      "end": 0.5624,
+      "direction": 0,
+      "scale": 3,
+      "name": "Bilster Kuppe"
+    },
+    {
+      "number": 11,
+      "start": 0.5898,
+      "marker": 0.6338,
+      "end": 0.6445,
+      "direction": 1,
+      "scale": 2,
+      "name": "Mausefalle"
+    },
+    {
+      "number": 12,
+      "start": 0.648,
+      "marker": 0.6611,
+      "end": 0.6659,
+      "direction": 0,
+      "scale": 4,
+      "name": "Kommandantur"
+    },
+    {
+      "number": 13,
+      "start": 0.6778,
+      "marker": 0.6849,
+      "end": 0.7027,
+      "direction": 1,
+      "scale": 2,
+      "name": "Telegrafenbogen"
+    },
+    {
+      "number": 14,
+      "start": 0.7206,
+      "marker": 0.7301,
+      "end": 0.7384,
+      "direction": 0,
+      "scale": 3,
+      "name": "Sauwechsel"
+    },
+    {
+      "number": 15,
+      "start": 0.7503,
+      "marker": 0.7551,
+      "end": 0.7681,
+      "direction": 0,
+      "scale": 3,
+      "name": "Hermannsschneise"
+    },
+    {
+      "number": 16,
+      "start": 0.7717,
+      "marker": 0.7788,
+      "end": 0.7967,
+      "direction": 1,
+      "scale": 4,
+      "name": "Driburger Lichtung"
+    },
+    {
+      "number": 17,
+      "start": 0.7979,
+      "marker": 0.8038,
+      "end": 0.8121,
+      "direction": 0,
+      "scale": 1,
+      "name": "Jägerbuche"
+    },
+    {
+      "number": 18,
+      "start": 0.8585,
+      "marker": 0.8656,
+      "end": 0.8799,
+      "direction": 1,
+      "scale": 2,
+      "name": "Munitionsfeld"
+    },
+    {
+      "number": 19,
+      "start": 0.8835,
+      "marker": 0.8882,
+      "end": 0.9001,
+      "direction": 0,
+      "scale": 2,
+      "name": "Pumpenhaus"
+    },
+    {
+      "number": 20,
+      "start": 0.9215,
+      "marker": 0.9299,
+      "end": 0.937,
+      "direction": 1,
+      "scale": 3,
+      "name": "Fledermaushügel"
+    },
+    {
+      "number": 21,
+      "start": 0.9394,
+      "marker": 0.9453,
+      "end": 0.9596,
+      "direction": 0,
+      "scale": 1,
+      "name": "Kugelkopf"
+    },
+    {
+      "number": 22,
+      "start": 0.9631,
+      "marker": 0.9786,
+      "end": 0.9881,
+      "direction": 1,
+      "scale": 5,
+      "name": "Turn One"
+    }
+  ]
+}

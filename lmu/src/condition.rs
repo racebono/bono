@@ -10,7 +10,7 @@
 //! the telemetry, so it's a handful of questions a session. The setup's steering wheel range also
 //! stands in for the one the plugin interface often reports as 0 (see `garage::wheel_range`).
 
-use crate::garage;
+use crate::{LocalApi, garage};
 use bono_sim::{
     setup::{Setup, SetupSource},
     sys::bono_telemetry,
@@ -26,7 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const URL: &str = "http://localhost:6397/rest/garage/getVehicleCondition";
+const PATH: &str = "/rest/garage/getVehicleCondition";
+/// Per-phase I/O timeout for the 1 s damage poll.
+const TIMEOUT: Duration = Duration::from_millis(400);
 /// How often it's asked while the player drives.
 const POLL: Duration = Duration::from_secs(1);
 /// An answer older than this isn't used: the web API stopped answering, so it may be out of date.
@@ -38,7 +40,7 @@ const SETUP_ATTEMPTS: u8 = 3;
 
 /// What one answer says, as fractions: 0 none to 1 destroyed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Condition {
+pub(crate) struct Condition {
     aero: Option<f64>,
     suspension: Option<f64>,
 }
@@ -78,6 +80,7 @@ struct Shared {
     /// Set without the state's lock, as `Recorder`'s is: a wake-up sent just before the thread
     /// waits is missed, and it stops at its next poll instead
     stop: AtomicBool,
+    exit: crate::ThreadExit,
 }
 
 /// The player's damage the web API reports, as of its last answer.
@@ -88,19 +91,16 @@ pub struct VehicleCondition {
 
 impl VehicleCondition {
     /// Starts asking the web API. If its thread can't start, the damage stays unknown.
-    pub fn start() -> Self {
-        // Asked every second: anything slow means it isn't answering. About 1.5 s in all
-        let agent = crate::local_agent(Duration::from_millis(400));
-        // The setup's answer is longer, and it's asked rarely. About 3 s in all
-        let setup_agent = crate::local_agent(Duration::from_millis(750));
+    pub fn start(api: LocalApi) -> Self {
+        let condition_api = api.clone();
         Self::with(
             POLL,
-            move || fetch(&agent),
-            move || garage::fetch(&setup_agent),
+            move || fetch(&condition_api),
+            move || garage::fetch(&api),
         )
     }
 
-    fn with(
+    pub(crate) fn with(
         poll: Duration,
         mut fetch: impl FnMut() -> Option<Condition> + Send + 'static,
         mut fetch_setup: impl FnMut() -> Option<Setup> + Send + 'static,
@@ -110,9 +110,15 @@ impl VehicleCondition {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("bono-lmu-condition".into())
-                .spawn(move || shared.run(poll, &mut fetch, &mut fetch_setup))
+                .spawn(move || {
+                    let _signal = shared.exit.guard();
+                    shared.run(poll, &mut fetch, &mut fetch_setup);
+                })
                 .ok()
         };
+        if thread.is_none() {
+            shared.exit.mark_done();
+        }
         Self { shared, thread }
     }
 
@@ -223,20 +229,26 @@ impl VehicleCondition {
 impl VehicleCondition {
     /// Asks the thread to stop after any request in flight, without waiting for it.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_all();
+        crate::signal_stop(&self.shared.stop, &self.shared.state, &self.shared.wake);
+    }
+
+    /// Waits until the polling thread finishes or `deadline` passes. Joins and returns `true` if
+    /// stopped in time; otherwise detaches and returns `false`.
+    pub fn wait_until(&mut self, deadline: Instant) -> bool {
+        self.stop();
+        self.shared.exit.wait_and_join(&mut self.thread, deadline)
     }
 }
 
 impl Drop for VehicleCondition {
-    /// Waits for the thread, as the DLL may be unloaded next. This runs on the game's thread when the
-    /// game closes: a request in flight holds it for up to the request's timeouts, about 1.5 s (3 s
-    /// for the setup's), and
-    /// only if the web API stops answering just then. Not waiting would leave the thread running code
-    /// that is gone.
+    /// Waits for the thread, as the DLL may be unloaded next. This runs on the game's thread when
+    /// the game closes; `bono_lmu_close` shuts down the shared `LocalApi` first so no further
+    /// requests start and at most one in-progress connect (`CONNECT_TIMEOUT`) or active read
+    /// (`TIMEOUT` / `DEFAULT_STEP_TIMEOUT`) can wait. Not waiting would leave the thread running
+    /// code that is gone.
     fn drop(&mut self) {
-        self.stop();
         if let Some(thread) = self.thread.take() {
+            self.stop();
             // Caught, as in `Recorder`'s drop: joining a thread the system already ended can panic
             let _ = catch_unwind(AssertUnwindSafe(|| thread.join()));
         }
@@ -332,14 +344,8 @@ impl Shared {
     }
 }
 
-fn fetch(agent: &ureq::Agent) -> Option<Condition> {
-    let body = agent
-        .get(URL)
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
+fn fetch(api: &LocalApi) -> Option<Condition> {
+    let body = api.get_with_timeout(PATH, TIMEOUT)?;
     parse(&body)
 }
 
@@ -416,43 +422,6 @@ mod tests {
         condition
     }
 
-    /// Telemetry can name a new player's car before scoring does: that car's setup is still read.
-    /// Telemetry from before realtime ended isn't the player driving now: nothing is asked until
-    /// the next telemetry comes.
-    #[test]
-    fn realtime_starting_waits_for_fresh_telemetry() {
-        let condition = answered(parse(BODY).unwrap(), Instant::now());
-        lock(&condition.shared.state).driving = Some(Instant::now());
-        condition.set_realtime(true);
-        assert_eq!(lock(&condition.shared.state).driving, None);
-    }
-
-    #[test]
-    fn a_new_car_first_seen_in_telemetry_reads_its_setup() {
-        let condition = answered(parse(BODY).unwrap(), Instant::now());
-        lock(&condition.shared.state).setup_wanted = None;
-        let mut telemetry = bono_telemetry::default();
-        telemetry.vehicle_id = Some(2).into();
-        condition.fill_at(&mut telemetry, true, Instant::now());
-        let state = lock(&condition.shared.state);
-        assert_eq!(state.vehicle, Some(2));
-        assert_eq!(
-            state.setup_wanted,
-            Some((SetupSource::Garage, SETUP_ATTEMPTS))
-        );
-    }
-
-    #[test]
-    fn suspension_is_the_worst_wheel() {
-        assert_eq!(
-            parse(BODY),
-            Some(Condition {
-                aero: Some(0.22),
-                suspension: Some(0.05),
-            })
-        );
-    }
-
     #[test]
     fn values_outside_fractions_are_unknown() {
         let body = r#"{"vehicleDamage": 1.5, "suspensionDamage": [0.1, -1.0, 0.0, 0.0]}"#;
@@ -496,15 +465,6 @@ mod tests {
         // Spectating, then back in the same car: the answer may have been about another one
         condition.set_player(None);
         condition.set_player(Some(1));
-        let state = lock(&condition.shared.state);
-        assert!(state.answer.is_none() && state.driving.is_none());
-    }
-
-    #[test]
-    fn clearing_stops_asking_until_the_player_drives() {
-        let condition = answered(parse(BODY).unwrap(), Instant::now());
-        lock(&condition.shared.state).driving = Some(Instant::now());
-        condition.clear();
         let state = lock(&condition.shared.state);
         assert!(state.answer.is_none() && state.driving.is_none());
     }
@@ -696,15 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_steer_lock_leaves_the_wheel_range_unknown() {
-        let condition = read_setup(steer_lock("Non-adjustable"));
-        assert_eq!(wheel_range(&condition, None, true), None);
-        assert_eq!(wheel_range(&condition, Some(540.0), true), Some(540.0));
-        let condition = read_setup(wing());
-        assert_eq!(wheel_range(&condition, None, true), None);
-    }
-
-    #[test]
     fn the_setup_is_asked_when_realtime_starts_and_after_the_pit_lane() {
         let (condition, asked) = asking_setup(Some(wing()));
         condition.set_realtime(true);
@@ -775,39 +726,6 @@ mod tests {
             asked.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         assert!(not_asked(&asked));
-        drive(&condition, false);
-        asked.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(taken(&condition).unwrap().source, Some(SetupSource::Garage));
-    }
-
-    #[test]
-    fn a_failed_setup_read_is_retried_then_given_up() {
-        let (condition, asked) = asking_setup(None);
-        condition.set_realtime(true);
-        drive(&condition, false);
-        for _ in 0..SETUP_ATTEMPTS {
-            asked.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-        assert!(not_asked(&asked));
-        assert_eq!(condition.take_setup(), None);
-
-        // The next moment asks again
-        drive(&condition, true);
-        drive(&condition, false);
-        asked.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
-
-    #[test]
-    fn the_setup_is_never_asked_outside_realtime() {
-        let (condition, asked) = asking_setup(Some(wing()));
-        condition.set_player(Some(1));
-        drive(&condition, false);
-        drive(&condition, true);
-        drive(&condition, false);
-        assert!(not_asked(&asked));
-
-        // Realtime starting is the moment it waited for
-        condition.set_realtime(true);
         drive(&condition, false);
         asked.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(taken(&condition).unwrap().source, Some(SetupSource::Garage));

@@ -1,0 +1,32 @@
+{
+  "name": "Knoxville Raceway",
+  "country": "USA",
+  "length": 821,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.075518,
+      "end": 0.199756,
+      "marker": 0.137637
+    },
+    {
+      "number": 2,
+      "start": 0.200974,
+      "end": 0.349574,
+      "marker": 0.275274
+    },
+    {
+      "number": 3,
+      "start": 0.535932,
+      "end": 0.684531,
+      "marker": 0.610231
+    },
+    {
+      "number": 4,
+      "start": 0.685749,
+      "end": 0.82095,
+      "marker": 0.75335
+    }
+  ]
+}

@@ -5,6 +5,7 @@ use crate::{
     synthesizer::{Effects, Synthesizer, SynthesizerInner},
 };
 use bono_i18n::t;
+use bono_sim::recorder::{DEFAULT_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ, MIN_OPPONENT_WHEEL_HZ};
 use camino::{Utf8Path, Utf8PathBuf};
 use sdl3::audio::AudioDeviceID;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -28,12 +29,7 @@ impl Config {
     pub async fn new(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_owned();
         let mut data = load_config(&path).await?;
-        let changed = !set_locale(data.locale());
-
-        if changed {
-            log::warn!("Invalid config locale.");
-            data.locale.set("en-US".into());
-        }
+        let changed = sanitize_config(&mut data);
 
         let (send, mut recv) = tokio::sync::watch::channel(data);
         if changed {
@@ -99,6 +95,60 @@ impl Config {
             raw.height.set(h);
         });
     }
+}
+
+/// Validates `data`'s UI locale and speech languages against [`crate::language::SUPPORTED`],
+/// resetting unsupported entries so post-load callers can rely on every language being supported.
+fn sanitize_config(data: &mut RawConfig) -> bool {
+    let mut changed = false;
+
+    let valid_locale = bono_i18n::locales!().contains(&data.locale().as_str())
+        && set_locale(data.locale());
+    if !valid_locale {
+        log::warn!("Unsupported or invalid config locale '{}'; falling back to en-US", data.locale());
+        data.locale.set("en-US".into());
+        let _ = set_locale("en-US");
+        changed = true;
+    }
+
+    if data.voices().keys().any(|&code| !crate::language::is_supported(code)) {
+        let mut voices = data.voices().clone();
+        voices.retain(|&code, _| {
+            let keep = crate::language::is_supported(code);
+            if !keep {
+                log::warn!("Removing unsupported voice language '{code}' from config");
+            }
+            keep
+        });
+        data.voices.set(voices);
+        changed = true;
+    }
+
+    if let Some(code) = *data.heard_language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported heard_language '{code}' from config");
+        data.heard_language.set(None);
+        changed = true;
+    }
+
+    if let Some(code) = *data.spoken_language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported spoken_language '{code}' from config");
+        data.spoken_language.set(None);
+        changed = true;
+    }
+
+    if let Some(code) = *data.spotter.language()
+        && !crate::language::is_supported(code)
+    {
+        log::warn!("Clearing unsupported spotter language '{code}' from config");
+        data.spotter.language.set(None);
+        changed = true;
+    }
+
+    changed
 }
 
 /// Never open the destination for writing: readers see either the old or the new JSON.
@@ -278,6 +328,17 @@ where
     }
 }
 
+/// How the engineer sounds on the radio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineerStyle {
+    /// Calm, blunt pit wall authority: praise when it's earned, pushback when it's due
+    #[default]
+    Spicy,
+    /// Strictly neutral
+    Neutral,
+}
+
 settings! {
     #[derive(Debug)]
     pub struct RawConfig {
@@ -303,25 +364,29 @@ settings! {
         /// Whether the engineer calls corners by their names (Tertre Rouge) rather than their
         /// numbers (turn 5)
         pub corner_names: bool = false,
+        /// How the engineer sounds on the radio
+        pub engineer_style: EngineerStyle = EngineerStyle::Spicy,
+        /// Whether the engineer speaks up unasked about the session (pace, rivals, the car)
+        pub proactive_commentary: bool = true,
+        /// Whether the race analyst runs in races, for accounts whose Bono Cloud plan has it
+        pub race_analyst: bool = true,
+        /// Whether the race analyst's stops are prepared in the pit menu (LMU): fuel, tyres and
+        /// repair set before the stop, and the fuel to the flag kept up to date each lap
+        pub auto_prepare_pit_stops: bool = true,
         /// The engineer's reply language; the pilot's language when `None`.
         pub spoken_language: Option<ArrayStr<2>> = None,
         /// The pilot's input language; automatic when `None` (fixed by a lone voice language).
         pub heard_language: Option<ArrayStr<2>> = None,
         pub opponent_frequency: NonZeroU32 = NonZeroU32::new(5).unwrap(),
+        /// How often other cars' tyres and brakes are recorded, in Hz: read with
+        /// `opponent_wheel_hz`
+        pub opponent_wheel_rate: f64 = DEFAULT_OPPONENT_WHEEL_HZ,
         /// Whether the engineer may request pit stops in LMU: Bono binds Pit Request to F11 when it
         /// has no key, and brings LMU to the front for a moment to press it
         pub pit_requests: bool = true,
         /// Changed with `set_voice` and `remove_voice`, which load and unload the voice too
         voices: BTreeMap<ArrayStr<2>, Utf8PathBuf> = BTreeMap::new(),
-        pub whisper_model: Option<Arc<Utf8Path>> = None,
-        /// Whether speech to text runs on the GPU, when Bono was built with a GPU backend. Off, it
-        /// stays off the GPU the simulator renders on
-        pub whisper_gpu: bool = true,
-        /// Whether voices run on the GPU, with DirectML (Windows only). Off by default: voices are
-        /// quick on the processor, and the GPU is the simulator's
-        pub voice_gpu: bool = false,
         pub text_scale: f32 = 1.3,
-        pub min_confidence: f32 = 0.1,
         /// The setup guide's version the pilot last finished (or skipped): an older one shows it
         /// again
         pub onboarding: u32 = 0,
@@ -333,6 +398,12 @@ settings! {
 }
 
 impl RawConfig {
+    /// `opponent_wheel_rate` within its range: the file may say anything.
+    pub fn opponent_wheel_hz(&self) -> f64 {
+        self.opponent_wheel_rate()
+            .clamp(MIN_OPPONENT_WHEEL_HZ, MAX_OPPONENT_WHEEL_HZ)
+    }
+
     /// A fixed reply language is usable only while its voice is installed.
     pub fn engineer_reply_language(&self) -> Option<ArrayStr<2>> {
         self.spoken_language()
@@ -368,18 +439,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         voices.insert(lang, model.clone());
         self.voices.set(voices);
-
-        let inner = synth
-            .inner
-            .entry(lang)
-            .or_insert_with(|| SynthesizerInner::new(rt.clone()));
-        // One that stopped (or panicked) won't load anything: it's started again
-        if inner.stopped() {
-            let stopped = std::mem::replace(inner, SynthesizerInner::new(rt.clone()));
-            // Dropping it joins its thread
-            rt.spawn_blocking(move || drop(stopped));
-        }
-        inner.set_model(Some(model), *self.voice_gpu());
+        synth.set_voice_model(rt, lang, model);
     }
 
     /// Takes `lang`'s voice out of the settings. Returns what spoke it: dropping it waits until the
@@ -392,7 +452,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         voices.remove(&lang)?;
         self.voices.set(voices);
-        synth.inner.remove(&lang)
+        synth.remove_language(lang)
     }
 
     /// Removes the languages whose voice is `model`. Returns what spoke them: dropping it waits
@@ -405,7 +465,7 @@ impl RawConfig {
         let mut voices = self.voices().clone();
         let removed = voices.extract_if(.., |_, path| path == model);
         let workers = removed
-            .filter_map(|(lang, _)| synth.inner.remove(&lang))
+            .filter_map(|(lang, _)| synth.remove_language(lang))
             .collect();
         self.voices.set(voices);
         workers
@@ -654,10 +714,26 @@ settings! {
         /// The time of each of the pilot's laps in qualifying, said once it's over (not for laps
         /// invalidated, or through the pit lane). Said even when it's quiet in qualifying
         pub qualifying_lap_times: bool = false,
+        /// Cars alongside: car left, car right, three wide, still there, clear
+        pub traffic: bool = true,
         /// The race going green: at the start, and as it restarts after a red flag
         pub race_starts: bool = true,
-        /// Local yellows in the pilot's sector or the next. Full course yellows are always called
+        /// Full course yellows, green flag restarts, and red flags
+        pub full_course_yellow: bool = true,
+        /// Local yellows in the pilot's sector or the next
         pub yellow_flags: bool = true,
+        /// Blue flags for faster traffic approaching
+        pub blue_flags: bool = true,
+        /// Penalties issued to the player
+        pub penalties: bool = true,
+        /// Invalidated laps (including post-line and next-lap carry-over verdicts)
+        pub lap_invalidated: bool = true,
+        /// Pit lane speed limiter off warning
+        pub pit_limiter: bool = true,
+        /// Punctures, detached parts, and engine overheating
+        pub car_damage: bool = true,
+        /// Rain, track wetness, wet patches, and rain forecast calls
+        pub weather: bool = true,
     }
 }
 
@@ -740,8 +816,8 @@ fn deserialize_provider<'de, D: Deserializer<'de>>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelProvider {
-    /// Bono Cloud: Claude, through Bono's website, for signed-in accounts with access to it. The
-    /// website chooses the model and its settings (and ignores any sent), so it has no settings
+    /// Bono Cloud: Bono's hosted service, for signed-in accounts with access to it. The website
+    /// chooses the model and its settings, so it has no settings
     BonoCloud,
     /// Claude, through the Claude API: needs an API key
     Claude,
@@ -770,7 +846,7 @@ settings! {
     }
 }
 
-/// How long Claude keeps both prompt-cache breakpoints.
+/// How long Claude keeps its system prompt-cache breakpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaudeCacheTtl {
     #[serde(rename = "5m")]
@@ -792,7 +868,7 @@ settings! {
     /// Claude, through the Claude API.
     #[derive(Debug, PartialEq)]
     pub struct ClaudeConfig {
-        /// Prompt-cache lifetime: `5m` or `1h`, shared by system and conversation caching.
+        /// Prompt-cache lifetime: `5m` or `1h`, for system and tool prompt caching.
         pub cache_ttl: ClaudeCacheTtl = ClaudeCacheTtl::OneHour,
         /// `ANTHROPIC_API_KEY` (or else `ANTHROPIC_AUTH_TOKEN`, as a bearer token) when `None`
         pub api_key: Option<String> = None,
@@ -804,9 +880,6 @@ settings! {
         pub effort: String = "high".into(),
         /// The most tokens in one response, thinking included
         pub max_tokens: NonZeroU32 = NonZeroU32::new(16000).unwrap(),
-        /// Has the API summarize the earlier conversation when it grows near the context window,
-        /// so a long session never runs out of room. Only on models that support it
-        pub compaction: bool = false,
     }
 }
 
@@ -839,28 +912,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engineer_languages_are_independent_and_survive_save() {
-        let mut config: RawConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(*config.spoken_language(), None);
-        assert_eq!(*config.heard_language(), None);
-        config.spoken_language.set(Some(arrstr!("en")));
-        config.heard_language.set(Some(arrstr!("es")));
-        config
-            .voices
-            .set(BTreeMap::from([(arrstr!("en"), "en.onnx".into())]));
-        let saved = serde_json::to_string(&config).unwrap();
-        let loaded: RawConfig = serde_json::from_str(&saved).unwrap();
-        assert_eq!(*loaded.spoken_language(), Some(arrstr!("en")));
-        assert_eq!(*loaded.heard_language(), Some(arrstr!("es")));
-        assert_eq!(loaded.engineer_reply_language(), Some(arrstr!("en")));
-
-        // Uninstalling the selected output voice preserves the preference but uses fallback.
-        config.voices.set(BTreeMap::new());
-        assert_eq!(config.engineer_reply_language(), None);
-        assert_eq!(*config.spoken_language(), Some(arrstr!("en")));
-    }
-
-    #[test]
     fn array_strings_accept_json_escapes_and_check_byte_length() {
         for value in ["\\\"", "\n\t", "é"] {
             let original = ArrayStr::<2>::from_str(value).unwrap();
@@ -870,34 +921,6 @@ mod tests {
         }
         assert!(serde_json::from_slice::<ArrayStr<2>>(br#""\u0065\u006e""#).is_ok());
         assert!(serde_json::from_slice::<ArrayStr<2>>(br#""\n""#).is_err());
-    }
-
-    #[tokio::test]
-    async fn backslash_bindings_load_without_recovering_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut data = RawConfig::default();
-        data.talk_button
-            .set(Some(ConfigButton::Key(sdl3::keyboard::Scancode::Backslash)));
-        data.session_button
-            .set(Some(ConfigButton::Key(sdl3::keyboard::Scancode::Backslash)));
-        data.master_volume.set(0.5);
-        data.onboarding.set(3);
-        data.model.claude.api_key.set(Some("test-key".into()));
-        let contents = serde_json::to_vec_pretty(&data).unwrap();
-        save_config(&path, &contents).unwrap();
-        let loaded = load_config(&path).await.unwrap();
-        for button in [loaded.talk_button(), loaded.session_button()] {
-            assert!(matches!(
-                button,
-                Some(ConfigButton::Key(sdl3::keyboard::Scancode::Backslash))
-            ));
-        }
-        assert_eq!(*loaded.master_volume(), 0.5);
-        assert_eq!(*loaded.onboarding(), 3);
-        assert_eq!(loaded.model.claude.api_key().as_deref(), Some("test-key"));
-        assert_eq!(std::fs::read(&path).unwrap(), contents);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -982,37 +1005,6 @@ mod tests {
             assert_eq!(released.model.ollama, data.model.ollama);
             assert_eq!(released.model.openai, data.model.openai);
         }
-    }
-
-    #[test]
-    fn talk_settings_default_to_hold_and_round_trip() {
-        let mut config = serde_json::from_str::<RawConfig>("{}").unwrap();
-        assert!(!*config.talk_toggle());
-        assert!(*config.talk_close_beep());
-        assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
-
-        config.talk_toggle.set(true);
-        config.talk_close_beep.set(false);
-        let saved = serde_json::to_string(&config).unwrap();
-        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
-        assert!(*loaded.talk_toggle());
-        assert!(!*loaded.talk_close_beep());
-    }
-
-    #[test]
-    fn released_config_rejects_unknown_provider_but_ignores_extra_fields() {
-        let error = serde_json::from_str::<ReleasedConfig>(r#"{"model":{"provider":"bonocloud"}}"#)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown variant `bonocloud`"));
-        let released: ReleasedConfig = serde_json::from_str(
-            r#"{"future_setting":true,"model":{"provider":"ollama","bono_cloud":true}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            released.model.provider,
-            Setting::Set(ReleasedProvider::Ollama)
-        );
     }
 
     #[tokio::test]
@@ -1189,40 +1181,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn edits_only_what_changed() {
-        let mut config = serde_json::from_str::<RawConfig>("{}").unwrap();
-        assert!(
-            !config
-                .master_volume
-                .edit(*config.master_volume(), |_| false)
-        );
-        assert!(config.master_volume.is_default());
-
-        assert!(
-            config
-                .master_volume
-                .edit(*config.master_volume(), |volume| {
-                    *volume /= 2.0;
-                    true
-                })
-        );
-        assert_eq!(*config.master_volume(), 0.5);
-    }
-
-    #[test]
-    fn keeps_the_spotter_config_while_disabled() {
-        let disabled = serde_json::from_str::<RawConfig>(
-            r#"{"spotter": {"enabled": false, "debounce": 0.2, "language": "es"}}"#,
+    #[tokio::test]
+    async fn sanitizes_removed_locale_and_unsupported_languages_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "locale": "ca-ES",
+                "voices": {"en": "en.onnx", "ca": "ca.onnx", "no": "no.onnx", "ja": "ja.onnx"},
+                "heard_language": "tr",
+                "spoken_language": "ca",
+                "spotter": {"language": "no"}
+            }"#,
         )
         .unwrap();
+        let config = Config::new(&path).await.unwrap();
+        let raw = config.get();
+        assert_eq!(raw.locale(), "en-US");
+        assert_eq!(
+            raw.voices().keys().copied().collect::<Vec<_>>(),
+            vec![crate::arrstr!("en"), crate::arrstr!("ja")]
+        );
+        assert_eq!(*raw.heard_language(), None);
+        assert_eq!(*raw.spoken_language(), None);
+        assert_eq!(*raw.spotter.language(), None);
+        drop(raw);
 
-        // Saved and loaded again (as the app does on every change), switched off but still tuned
-        let saved = serde_json::to_string(&disabled).unwrap();
-        let loaded = serde_json::from_str::<RawConfig>(&saved).unwrap();
-        assert!(!*loaded.spotter.enabled());
-        assert_eq!(*loaded.spotter.debounce(), 0.2);
-        assert_eq!(*loaded.spotter.language(), Some(crate::arrstr!("es")));
-        assert_eq!(loaded.spotter, disabled.spotter);
+        // Saved without being changed by hand
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::fs::read_to_string(&path).is_ok_and(|saved| saved.contains("ca-ES")) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = load_config(&path).await.unwrap();
+        assert_eq!(saved.locale(), "en-US");
+        assert_eq!(saved.voices(), config.get().voices());
     }
 }

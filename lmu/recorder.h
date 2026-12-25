@@ -16,14 +16,14 @@ extern "C" {
 
 typedef struct bono_lmu_recorder bono_lmu_recorder;
 
-// Starts recording into a new database in the folder `dir` (`len` UTF-16 units), replacing one left by an
-// earlier run. Null if it can't.
-bono_lmu_recorder* bono_lmu_open(const wchar_t* dir, size_t len);
+// Starts recording into a fresh container under %LOCALAPPDATA%\bono\recordings\lmu\.
+// `game_build` is the game's build from Startup, recorded with every session; 0 if unknown. Null if it can't.
+bono_lmu_recorder* bono_lmu_open(int64_t game_build);
 // Restarts a failed writer without deleting the recording.
 void bono_lmu_restart(bono_lmu_recorder* recorder);
-// Writes what's queued, stops recording and deletes the database.
+// Flushes at most one buffered batch and stops all plugin threads within a bounded exit budget.
 void bono_lmu_close(bono_lmu_recorder* recorder);
-// Deletes a database left in the folder `dir` (`len` UTF-16 units).
+// Deletes a legacy telemetry.db left in the folder `dir` (`len` UTF-16 units) from before the upgrade.
 void bono_lmu_remove_database(const wchar_t* dir, size_t len);
 
 // Called for every telemetry update of every car, before converting it: returns whether to convert it and pass

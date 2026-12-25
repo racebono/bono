@@ -1,13 +1,16 @@
-//! Text to IPA phonemes with espeak-ng, the way Piper voices are trained on.
+//! Text to IPA phonemes with espeak-ng and OpenJTalk (`jpreprocess`), the way Piper voices are
+//! trained on.
 //!
-//! espeak-ng is GPL, so it lives in this separate program, and Bono talks to it through
-//! its stdin and stdout:
+//! espeak-ng and Piper's Japanese label mapping are GPL-3.0, so they live in this separate
+//! program, and Bono talks to it through its stdin and stdout:
 //!
-//! - `bono-phonemizer --voice <voice> <text>...` prints the text's phonemes, one sentence
-//!   per line.
+//! - `bono-phonemizer --voice <voice> <text>...` prints espeak-ng phonemes, one sentence per line.
+//! - `bono-phonemizer --japanese <text>...` prints Japanese phonemes, one sentence per line.
 //! - `bono-phonemizer --serve` answers requests, one JSON object per line, until stdin
-//!   closes: `{"voice": "en-us", "text": "Hello."}` gets `{"sentences": ["həlˈoʊ."]}`, or
-//!   `{"error": "..."}` if it couldn't.
+//!   closes: `{"voice": "en-us", "text": "Hello."}` (or `{"kind": "japanese", "text": "..."}`)
+//!   gets `{"sentences": ["həlˈoʊ."]}`, or `{"error": "..."}` if it couldn't.
+
+mod japanese;
 
 use anyhow::{Context, bail};
 use espeak_rs_sys::{
@@ -21,19 +24,37 @@ use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Mutex, PoisonError},
     time::SystemTime,
 };
 
 const USAGE: &str = "usage: bono-phonemizer --voice <voice> <text>...\n       \
+                     bono-phonemizer --japanese <text>...\n       \
                      bono-phonemizer --serve";
+
+/// espeak-ng keeps unsynchronized C global state (initialized once, then voice + clause decoder).
+/// `--serve` handles one request at a time; the lock provides lazy init and makes parallel unit
+/// tests sound.
+static ESPEAK: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    #[default]
+    Espeak,
+    Japanese,
+}
 
 #[derive(Deserialize)]
 struct Request {
+    #[serde(default)]
+    kind: Kind,
+    #[serde(default)]
     voice: String,
     text: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Response {
     Sentences(Vec<String>),
@@ -45,6 +66,7 @@ fn main() -> ExitCode {
     let res = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--serve"] => serve(),
         ["--voice", voice, text @ ..] if !text.is_empty() => print(voice, &text.join(" ")),
+        ["--japanese", text @ ..] if !text.is_empty() => print_japanese(&text.join(" ")),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -61,16 +83,45 @@ fn main() -> ExitCode {
 }
 
 fn print(voice: &str, text: &str) -> anyhow::Result<()> {
-    init_espeak()?;
-    for sentence in phonemize(text, voice)? {
+    for sentence in phonemize_espeak(text, voice)? {
         println!("{sentence}");
     }
     Ok(())
 }
 
+fn print_japanese(text: &str) -> anyhow::Result<()> {
+    for sentence in japanese::phonemize(text)? {
+        println!("{sentence}");
+    }
+    Ok(())
+}
+
+fn phonemize_espeak(text: &str, voice: &str) -> anyhow::Result<Vec<String>> {
+    let mut state = ESPEAK.lock().unwrap_or_else(PoisonError::into_inner);
+    let init = state.get_or_insert_with(|| init_espeak().map_err(|e| format!("{e:#}")));
+    if let Err(e) = init {
+        return Err(anyhow::Error::msg(e.clone()));
+    }
+    phonemize(text, voice)
+}
+
+fn handle_line(line: &str) -> Response {
+    match serde_json::from_str::<Request>(line) {
+        Err(e) => Response::Error(format!("Invalid request: {e}")),
+        Ok(request) => match request.kind {
+            Kind::Espeak => match phonemize_espeak(&request.text, &request.voice) {
+                Ok(sentences) => Response::Sentences(sentences),
+                Err(e) => Response::Error(format!("{e:#}")),
+            },
+            Kind::Japanese => match japanese::phonemize(&request.text) {
+                Ok(sentences) => Response::Sentences(sentences),
+                Err(e) => Response::Error(format!("{e:#}")),
+            },
+        },
+    }
+}
+
 fn serve() -> anyhow::Result<()> {
-    // Failing to start is an answer too, so the first request learns why
-    let init = init_espeak().map_err(|e| format!("{e:#}"));
     let mut stdout = std::io::stdout().lock();
 
     for line in std::io::stdin().lock().lines() {
@@ -79,14 +130,7 @@ fn serve() -> anyhow::Result<()> {
             continue;
         }
 
-        let response = match (&init, serde_json::from_str::<Request>(&line)) {
-            (Err(e), _) => Response::Error(e.clone()),
-            (Ok(()), Err(e)) => Response::Error(format!("Invalid request: {e}")),
-            (Ok(()), Ok(request)) => match phonemize(&request.text, &request.voice) {
-                Ok(sentences) => Response::Sentences(sentences),
-                Err(e) => Response::Error(format!("{e:#}")),
-            },
-        };
+        let response = handle_line(&line);
 
         serde_json::to_writer(&mut stdout, &response)?;
         // Bono waits for the whole line, so it can't sit in a buffer
@@ -292,9 +336,11 @@ mod tests {
 
     #[test]
     fn phonemizes_sentences() {
-        init_espeak().unwrap();
-        let sentences =
-            phonemize("Hello, world. It costs 3.5 dollars; really! Does it?", "en-us").unwrap();
+        let sentences = phonemize_espeak(
+            "Hello, world. It costs 3.5 dollars; really! Does it?",
+            "en-us",
+        )
+        .unwrap();
 
         println!("{sentences:#?}");
         assert_eq!(sentences.len(), 3);
@@ -302,8 +348,28 @@ mod tests {
         assert!(sentences[1].contains("; ") && sentences[1].ends_with('!'));
         assert!(sentences[2].ends_with('?'));
 
-        assert!(phonemize("  ", "en-us").unwrap().is_empty());
-        assert!(phonemize("Hello.", "not-a-voice").is_err());
+        assert!(phonemize_espeak("  ", "en-us").unwrap().is_empty());
+        assert!(phonemize_espeak("Hello.", "not-a-voice").is_err());
+    }
+
+    #[test]
+    fn handles_espeak_and_japanese_json_requests() {
+        match handle_line(r#"{"kind":"japanese","text":"燃料はあと1.5周です。"}"#) {
+            Response::Sentences(sentences) => {
+                assert_eq!(sentences.len(), 1);
+                assert!(sentences[0].ends_with('.'));
+            }
+            Response::Error(e) => panic!("unexpected error: {e}"),
+        }
+        assert_eq!(
+            handle_line(r#"{"kind":"japanese","text":""}"#),
+            Response::Sentences(Vec::new())
+        );
+        match handle_line(r#"{"voice":"en-us","text":"Hello."}"#) {
+            Response::Sentences(sentences) => assert_eq!(sentences.len(), 1),
+            Response::Error(e) => panic!("unexpected error: {e}"),
+        }
+        assert!(matches!(handle_line("not json"), Response::Error(_)));
     }
 
     #[test]

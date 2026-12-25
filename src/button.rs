@@ -8,11 +8,17 @@ use sdl3::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[cfg(windows)]
+pub mod raw_input;
+
 /// Every joystick plugged in (wheels, button boxes, pedals), kept open: SDL only reports the
 /// buttons of the joysticks that are open.
 pub struct Joysticks {
     subsystem: JoystickSubsystem,
     open: HashMap<JoystickId, Joystick>,
+    /// SDL's DirectInput is off (see `main`): wheels come through Raw Input instead
+    #[cfg(windows)]
+    wheels: raw_input::Wheels,
 }
 
 impl Joysticks {
@@ -20,6 +26,8 @@ impl Joysticks {
         let mut this = Self {
             subsystem: subsystem.clone(),
             open: HashMap::new(),
+            #[cfg(windows)]
+            wheels: raw_input::Wheels::new(),
         };
         match subsystem.joysticks() {
             Ok(ids) => ids.into_iter().for_each(|id| this.open(id)),
@@ -30,6 +38,9 @@ impl Joysticks {
 
     /// Opens the joysticks plugged in later, and lets go of the ones unplugged.
     pub fn event(&mut self, event: &Event) {
+        // Any event will do: the wheels' thread sends one to wake the main thread for this
+        #[cfg(windows)]
+        self.wheels.update(&self.subsystem);
         match *event {
             Event::JoyDeviceAdded { which, .. } => self.open(which),
             Event::JoyDeviceRemoved { which, .. } => {
@@ -107,14 +118,7 @@ impl ConfigButton {
                 Event::JoyButtonDown {
                     which, button_idx, ..
                 },
-            ) => {
-                button == button_idx
-                    && unsafe {
-                        sdl3::sys::joystick::SDL_GetJoystickGUIDForID(
-                            sdl3::sys::joystick::SDL_JoystickID(which.raw()),
-                        )
-                    } == *guid
-            }
+            ) => button == button_idx && is_joystick(guid, *which),
             _ => false,
         }
     }
@@ -134,17 +138,32 @@ impl ConfigButton {
                 Event::JoyButtonUp {
                     which, button_idx, ..
                 },
-            ) => {
-                button == button_idx
-                    && unsafe {
-                        sdl3::sys::joystick::SDL_GetJoystickGUIDForID(
-                            sdl3::sys::joystick::SDL_JoystickID(which.raw()),
-                        )
-                    } == *guid
-            }
+            ) => button == button_idx && is_joystick(guid, *which),
             _ => false,
         }
     }
+}
+
+/// Whether `which` is the joystick saved as `guid`. A wheel read through Raw Input (Windows) is a
+/// virtual joystick, whose GUID isn't the one SDL's DirectInput gave the wheel before: it's the
+/// same wheel if the vendor and product are.
+fn is_joystick(guid: &SDL_GUID, which: JoystickId) -> bool {
+    use sdl3::sys::joystick::{
+        SDL_GetJoystickGUIDForID, SDL_GetJoystickGUIDInfo, SDL_GetJoystickProductForID,
+        SDL_GetJoystickVendorForID, SDL_IsJoystickVirtual, SDL_JoystickID,
+    };
+    let id = SDL_JoystickID(which.raw());
+    if unsafe { SDL_GetJoystickGUIDForID(id) } == *guid {
+        return true;
+    }
+    if !unsafe { SDL_IsJoystickVirtual(id) } {
+        return false;
+    }
+    let (mut vendor, mut product, mut version, mut crc) = (0, 0, 0, 0);
+    unsafe { SDL_GetJoystickGUIDInfo(*guid, &mut vendor, &mut product, &mut version, &mut crc) };
+    vendor != 0
+        && unsafe { SDL_GetJoystickVendorForID(id) } == vendor
+        && unsafe { SDL_GetJoystickProductForID(id) } == product
 }
 
 pub struct ButtonWatcher {
@@ -248,6 +267,9 @@ mod scancode {
 mod tests {
     use super::*;
 
+    /// Held by the tests that initialize SDL: the `sdl3` crate only lets one thread at a time.
+    pub(super) static SDL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn scancodes_round_trip_through_json() {
         for code in 0..Scancode::Count.to_i32() {
@@ -279,24 +301,35 @@ mod tests {
     }
 
     #[test]
-    fn watcher_ignores_unnamed_keys() {
-        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher = ButtonWatcherCallback { send };
-        let unnamed = Scancode::Reserved;
-        assert!(unnamed.name().is_empty());
-        for key in [unnamed, Scancode::Backslash] {
-            watcher.callback(Event::KeyDown {
-                timestamp: 0,
-                window_id: 0,
-                keycode: None,
-                scancode: Some(key),
-                keymod: sdl3::keyboard::Mod::NOMOD,
-                repeat: false,
-                which: 0,
-                raw: 0,
-            });
+    fn virtual_joysticks_match_saved_wheels_by_vendor_and_product() {
+        use sdl3::sys::joystick::*;
+        let _sdl = SDL.lock().unwrap_or_else(|e| e.into_inner());
+        let sdl = sdl3::init().unwrap();
+        let _joystick = sdl.joystick().unwrap();
+        let attach = |vendor, product, name: &std::ffi::CStr| {
+            let desc = SDL_VirtualJoystickDesc {
+                vendor_id: vendor,
+                product_id: product,
+                nbuttons: 1,
+                name: name.as_ptr(),
+                ..Default::default()
+            };
+            let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            assert_ne!(id.0, 0, "{}", sdl3::get_error());
+            id
+        };
+        let saved = attach(0x346e, 0x0006, c"saved");
+        let same = attach(0x346e, 0x0006, c"same");
+        let other = attach(0x346e, 0x0007, c"saved");
+        let guid = unsafe { SDL_GetJoystickGUIDForID(saved) };
+        assert_ne!(guid, unsafe { SDL_GetJoystickGUIDForID(same) });
+        assert!(is_joystick(&guid, saved.0.into()));
+        assert!(is_joystick(&guid, same.0.into()));
+        assert!(!is_joystick(&guid, other.0.into()));
+        // A GUID without a vendor can't match by it
+        assert!(!is_joystick(&SDL_GUID { data: [0; 16] }, same.0.into()));
+        for id in [saved, same, other] {
+            unsafe { SDL_DetachVirtualJoystick(id) };
         }
-        assert_eq!(recv.try_recv().unwrap(), Button::Key(Scancode::Backslash));
-        assert!(recv.try_recv().is_err());
     }
 }

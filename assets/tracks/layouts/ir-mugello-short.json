@@ -1,0 +1,55 @@
+{
+  "name": "Autodromo Internazionale del Mugello - Short",
+  "country": "Italy",
+  "length": 2543,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "San Donato",
+      "start": 0.250885,
+      "end": 0.33661,
+      "marker": 0.293748
+    },
+    {
+      "number": 2,
+      "name": "Luco",
+      "start": 0.348407,
+      "end": 0.397169,
+      "marker": 0.372788
+    },
+    {
+      "number": 3,
+      "name": "Poggio Secco",
+      "start": 0.408966,
+      "end": 0.465199,
+      "marker": 0.437082
+    },
+    {
+      "number": 4,
+      "start": 0.56626,
+      "end": 0.601258,
+      "marker": 0.583759
+    },
+    {
+      "number": 5,
+      "name": "Borgo San Lorenzo",
+      "start": 0.601652,
+      "end": 0.651986,
+      "marker": 0.626819
+    },
+    {
+      "number": 6,
+      "name": "Casanova",
+      "start": 0.745183,
+      "end": 0.792371,
+      "marker": 0.768777
+    },
+    {
+      "number": 7,
+      "start": 0.817932,
+      "end": 0.900904,
+      "marker": 0.859418
+    }
+  ]
+}

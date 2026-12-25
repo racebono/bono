@@ -1,0 +1,92 @@
+{
+  "name": "Nürburgring - Grand Prix - Grand Prix",
+  "length": 5148.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.1166,
+      "end": 0.134,
+      "marker": 0.1253,
+      "number": 1
+    },
+    {
+      "start": 0.1457,
+      "end": 0.1787,
+      "marker": 0.1622,
+      "number": 2
+    },
+    {
+      "start": 0.2001,
+      "end": 0.2195,
+      "marker": 0.2098,
+      "number": 3
+    },
+    {
+      "start": 0.2253,
+      "end": 0.2448,
+      "marker": 0.235,
+      "number": 4
+    },
+    {
+      "start": 0.3127,
+      "end": 0.338,
+      "marker": 0.3254,
+      "number": 5
+    },
+    {
+      "start": 0.3497,
+      "end": 0.373,
+      "marker": 0.3614,
+      "number": 6
+    },
+    {
+      "start": 0.4604,
+      "end": 0.4934,
+      "marker": 0.4769,
+      "number": 7
+    },
+    {
+      "start": 0.5381,
+      "end": 0.5614,
+      "marker": 0.5497,
+      "number": 8
+    },
+    {
+      "start": 0.5692,
+      "end": 0.5905,
+      "marker": 0.5798,
+      "number": 9
+    },
+    {
+      "start": 0.6527,
+      "end": 0.6721,
+      "marker": 0.6624,
+      "number": 10
+    },
+    {
+      "start": 0.6876,
+      "end": 0.7207,
+      "marker": 0.7042,
+      "number": 11
+    },
+    {
+      "start": 0.7692,
+      "end": 0.8003,
+      "marker": 0.7848,
+      "number": 12
+    },
+    {
+      "start": 0.8683,
+      "end": 0.8897,
+      "marker": 0.879,
+      "number": 13,
+      "name": "The Chicane"
+    },
+    {
+      "start": 0.9227,
+      "end": 0.9577,
+      "marker": 0.9402,
+      "number": 15
+    }
+  ]
+}

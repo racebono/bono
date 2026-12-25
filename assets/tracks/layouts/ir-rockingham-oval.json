@@ -1,0 +1,32 @@
+{
+  "name": "Rockingham Speedway - Oval - 2012",
+  "country": "USA",
+  "length": 1563,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099808,
+      "end": 0.24952,
+      "marker": 0.174664
+    },
+    {
+      "number": 2,
+      "start": 0.25016,
+      "end": 0.399232,
+      "marker": 0.324696
+    },
+    {
+      "number": 3,
+      "start": 0.598848,
+      "end": 0.74856,
+      "marker": 0.673704
+    },
+    {
+      "number": 4,
+      "start": 0.7492,
+      "end": 0.898273,
+      "marker": 0.823736
+    }
+  ]
+}

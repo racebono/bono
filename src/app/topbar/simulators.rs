@@ -3,12 +3,15 @@
 //! the one that comes with the app.
 
 use crate::{
-    app::topbar::setup_label,
+    app::topbar::{section_header, setup_label},
+    config::Config,
     sim::{ActiveSimulator, PluginStatus},
     task::MaybeDone,
 };
 use bono_i18n::t;
+use bono_sim::recorder::{MAX_OPPONENT_WHEEL_HZ, MIN_OPPONENT_WHEEL_HZ};
 use std::{
+    num::NonZeroU32,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -28,6 +31,8 @@ pub struct SimulatorsTopbar {
     open: bool,
     /// The last plugin install: its simulator's name, progress, and result.
     install: Option<(&'static str, MaybeDone<anyhow::Result<()>>)>,
+    /// Incremented whenever any lookup or install completes, for on-demand UI invalidation.
+    generation: u64,
 }
 
 /// What the disk says about a simulator: slow enough not to look every frame.
@@ -58,10 +63,39 @@ impl Found {
 }
 
 impl SimulatorsTopbar {
-    /// Whether an installed game's plugin needs installing, updating or enabling.
-    pub fn needs_setup(&mut self, rt: &Handle, simulators: &mut ActiveSimulator) -> bool {
-        self.refresh(rt, simulators);
+    /// Whether an installed game's plugin needs installing, updating or enabling (from the last lookup).
+    pub fn needs_setup(&self) -> bool {
         self.found.iter().any(Found::needs_setup)
+    }
+
+    /// Requests a fresh disk lookup on the next poll (e.g., when a simulator starts or stops,
+    /// or after onboarding installs/updates a plugin).
+    pub fn invalidate(&mut self) {
+        for found in &mut self.found {
+            found.dir_lookup = None;
+            found.lookup = None;
+        }
+        self.looked = None;
+    }
+
+    /// Advances in-flight lookups/installs and refreshes disk status on startup, after an
+    /// invalidation/install, or periodically while the Simulators menu is open.
+    pub fn poll(&mut self, rt: &Handle, simulators: &mut ActiveSimulator) {
+        self.refresh(rt, simulators);
+    }
+
+    /// Whether any simulator lookup or plugin installation is currently in flight.
+    pub fn has_pending_work(&self) -> bool {
+        matches!(self.install, Some((_, MaybeDone::Task(_))))
+            || self
+                .found
+                .iter()
+                .any(|found| found.dir_lookup.is_some() || found.lookup.is_some())
+    }
+
+    /// Monotonic counter incremented when any lookup or plugin install completes.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether any of the games is installed, as last looked up. Games whose simulators don't look
@@ -82,8 +116,11 @@ impl SimulatorsTopbar {
                 found.lookup = None;
             }
             self.looked = None;
+            self.generation = self.generation.wrapping_add(1);
         }
-        if self.looked.is_none_or(|at| at.elapsed() >= REFRESH_EVERY) {
+        let should_look = self.looked.is_none()
+            || (self.open && self.looked.is_some_and(|at| at.elapsed() >= REFRESH_EVERY));
+        if should_look {
             self.found
                 .resize_with(simulators.simulators().count(), Found::default);
             for (sim, found) in simulators.simulators().zip(&mut self.found) {
@@ -103,21 +140,31 @@ impl SimulatorsTopbar {
                 .as_mut()
                 .is_some_and(|lookup| lookup.update(rt).is_some())
                 && let Some(MaybeDone::Done(dir)) = found.dir_lookup.take()
+                && found.install_dir != dir
             {
                 found.install_dir = dir;
+                self.generation = self.generation.wrapping_add(1);
             }
             if found
                 .lookup
                 .as_mut()
                 .is_some_and(|lookup| lookup.update(rt).is_some())
                 && let Some(MaybeDone::Done(plugin)) = found.lookup.take()
+                && found.plugin.as_ref() != Some(&plugin)
             {
                 found.plugin = Some(plugin);
+                self.generation = self.generation.wrapping_add(1);
             }
         }
     }
 
-    pub fn update(&mut self, rt: &Handle, ui: &mut egui::Ui, simulators: &mut ActiveSimulator) {
+    /// Renders the simulator list and plugin install/update controls (also used by Onboarding).
+    pub fn update_plugins(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        simulators: &mut ActiveSimulator,
+    ) {
         if !self.open {
             self.open = true;
             self.looked = None;
@@ -203,6 +250,64 @@ impl SimulatorsTopbar {
         if let Some(sim) = install.and_then(|i| simulators.simulators().nth(i)) {
             self.install = Some((sim.name(), sim.install_plugin()));
         }
+    }
+
+    /// Renders the Simulators topbar dropdown: simulator/plugin list plus telemetry & pit controls.
+    pub fn update(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        simulators: &mut ActiveSimulator,
+        config: &mut Config,
+    ) {
+        self.update_plugins(rt, ui, simulators);
+
+        ui.separator();
+        section_header(ui, t!("simulators.section_telemetry"));
+        config.maybe_update(|raw| {
+            let mut changed = raw
+                .opponent_frequency
+                .edit(*raw.opponent_frequency(), |frequency| {
+                    let mut updates = frequency.get();
+                    let field = ui
+                        .add(
+                            egui::DragValue::new(&mut updates)
+                                .range(1..=60)
+                                .prefix(t!("settings.opponents_prefix"))
+                                .suffix(t!("settings.opponents_suffix")),
+                        )
+                        .on_hover_text(t!("settings.opponents_hover"));
+                    let changed = field.changed() && updates != frequency.get();
+                    if let Some(updates) = NonZeroU32::new(updates) {
+                        *frequency = updates;
+                    }
+                    changed
+                });
+            changed |= raw
+                .opponent_wheel_rate
+                .edit(raw.opponent_wheel_hz(), |rate| {
+                    ui.add(
+                        egui::Slider::new(rate, MIN_OPPONENT_WHEEL_HZ..=MAX_OPPONENT_WHEEL_HZ)
+                            .step_by(0.05)
+                            .suffix(" Hz")
+                            .text(t!("settings.opponent_wheels")),
+                    )
+                    .on_hover_text(t!("settings.opponent_wheels_hover"))
+                    .changed()
+                });
+            changed |= raw.pit_requests.edit(*raw.pit_requests(), |on| {
+                ui.checkbox(on, t!("settings.pit_requests"))
+                    .on_hover_text(t!("settings.pit_requests_hover"))
+                    .changed()
+            });
+            changed
+        });
+    }
+
+    /// Pauses periodic disk polling while the window is hidden/occluded without forgetting a
+    /// completed plugin install status or error message still shown when restored.
+    pub fn window_hidden(&mut self) {
+        self.open = false;
     }
 
     /// Looks again next time the menu opens, and forgets completed installs. Keeps a running

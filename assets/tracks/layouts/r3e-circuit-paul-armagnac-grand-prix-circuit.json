@@ -1,0 +1,91 @@
+{
+  "name": "Circuit Paul Armagnac - Grand Prix Circuit",
+  "length": 3636.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0468,
+      "end": 0.0866,
+      "marker": 0.0667,
+      "number": 1,
+      "name": "Premier Virage"
+    },
+    {
+      "start": 0.0963,
+      "end": 0.1279,
+      "marker": 0.1121,
+      "number": 2,
+      "name": "Virage de la Ferme"
+    },
+    {
+      "start": 0.1416,
+      "end": 0.242,
+      "marker": 0.1918,
+      "number": 3,
+      "name": "Double Droit de Caupenne"
+    },
+    {
+      "start": 0.2475,
+      "end": 0.2833,
+      "marker": 0.2654,
+      "number": 5
+    },
+    {
+      "start": 0.2957,
+      "end": 0.3479,
+      "marker": 0.3218,
+      "name": "Courbe de l'Aviation"
+    },
+    {
+      "start": 0.5226,
+      "end": 0.5597,
+      "marker": 0.5412,
+      "number": 6,
+      "name": "Épingle de l'École"
+    },
+    {
+      "start": 0.5652,
+      "end": 0.5954,
+      "marker": 0.5803,
+      "number": 8
+    },
+    {
+      "start": 0.6037,
+      "end": 0.6394,
+      "marker": 0.6216,
+      "name": "Courbe Roger Dubois"
+    },
+    {
+      "start": 0.6463,
+      "end": 0.6848,
+      "marker": 0.6655,
+      "number": 9,
+      "name": "Courbe Henri Oreiller"
+    },
+    {
+      "start": 0.7013,
+      "end": 0.7274,
+      "marker": 0.7144,
+      "number": 11
+    },
+    {
+      "start": 0.7384,
+      "end": 0.7687,
+      "marker": 0.7535,
+      "number": 12
+    },
+    {
+      "start": 0.7646,
+      "end": 0.8003,
+      "marker": 0.7824,
+      "name": "Courbe Claude Storez"
+    },
+    {
+      "start": 0.8636,
+      "end": 0.9722,
+      "marker": 0.9179,
+      "number": 13,
+      "name": "S du Lac"
+    }
+  ]
+}

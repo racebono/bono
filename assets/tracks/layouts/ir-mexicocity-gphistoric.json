@@ -1,0 +1,68 @@
+{
+  "name": "Autódromo Hermanos Rodríguez - Grand Prix Historic",
+  "country": "Mexico",
+  "length": 4180,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Esses Moises Solana",
+      "start": 0.265789,
+      "end": 0.297847,
+      "marker": 0.281818
+    },
+    {
+      "number": 2,
+      "start": 0.298086,
+      "end": 0.314833,
+      "marker": 0.306459
+    },
+    {
+      "number": 3,
+      "start": 0.315072,
+      "end": 0.339713,
+      "marker": 0.327392
+    },
+    {
+      "number": 4,
+      "name": "Ese del Lago",
+      "start": 0.473684,
+      "end": 0.495215,
+      "marker": 0.48445
+    },
+    {
+      "number": 5,
+      "start": 0.495455,
+      "end": 0.513158,
+      "marker": 0.504306
+    },
+    {
+      "number": 6,
+      "name": "Horquilla",
+      "start": 0.526316,
+      "end": 0.553828,
+      "marker": 0.540072
+    },
+    {
+      "number": 7,
+      "name": "First Esses",
+      "start": 0.607177,
+      "end": 0.682775,
+      "marker": 0.644976
+    },
+    {
+      "number": 8,
+      "name": "Second Esses",
+      "start": 0.694976,
+      "end": 0.763158,
+      "marker": 0.729067
+    },
+    {
+      "number": 9,
+      "name": "Peraltada",
+      "start": 0.890191,
+      "end": 0.983254,
+      "marker": 0.936722
+    }
+  ]
+}

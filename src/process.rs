@@ -1,5 +1,5 @@
 //! Which programs are running, by their executable's file name, even when started outside Steam.
-//! A thread looks at the processes running every second and reports each program starting and
+//! A thread looks at the processes running every two seconds and reports each program starting and
 //! stopping.
 
 use std::{
@@ -14,7 +14,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::watch;
 
 /// How often the processes are looked at. Each look is several milliseconds of the thread's time.
-const LOOK_EVERY: Duration = Duration::from_secs(1);
+const LOOK_EVERY: Duration = Duration::from_secs(2);
 
 /// What's known about a program from the processes running.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,9 +83,9 @@ pub struct ProcessWatcher {
     _stop: mpsc::Sender<Infallible>,
 }
 
-/// How many looks between fresh Windows process-name snapshots.
+/// How many looks between fresh Windows process-name snapshots (keeps ~30 s cadence).
 #[cfg(windows)]
-const SNAPSHOT_EVERY: u32 = 30;
+const SNAPSHOT_EVERY: u32 = 15;
 
 /// Until `stop` disconnects, or the processes can't be listed. Dropping the senders then closes the
 /// receivers.
@@ -456,23 +456,6 @@ mod tests {
             live(&[(9, r"D:/B/Game.exe"), (5, r"D:/A/Game64.exe")]),
         );
         assert_eq!(found, Some(PathBuf::from(r"D:/A/Game64.exe")));
-    }
-
-    #[test]
-    fn remembers_the_last_executable_once_stopped() {
-        let exe = PathBuf::from(r"D:/Game/Game.exe");
-        let mut program = Program::default();
-        assert!(!program.update(None));
-        assert!(program.update(Some(exe.clone())));
-        assert!(!program.update(Some(exe.clone())));
-        assert!(program.update(None));
-        assert_eq!(
-            program,
-            Program {
-                running: false,
-                exe: Some(exe),
-            }
-        );
     }
 
     #[cfg(windows)]

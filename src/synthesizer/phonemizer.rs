@@ -1,5 +1,6 @@
-//! Talks to `bono-phonemizer`, the separate program that turns text into phonemes with
-//! espeak-ng (which is GPL, so it isn't linked into Bono).
+//! Talks to `bono-phonemizer`, the separate GPL-3.0 program that turns text into phonemes with
+//! espeak-ng and Piper's OpenJTalk Japanese phonemizer (so neither GPL implementation is linked
+//! into Bono).
 //!
 //! Every voice shares one phonemizer process, started on first use and again if it dies. It
 //! answers one request at a time, so callers take turns.
@@ -19,7 +20,16 @@ const EXE_NAME: &str = "bono-phonemizer";
 static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Espeak,
+    Japanese,
+}
+
+#[derive(Serialize)]
 struct Request<'a> {
+    kind: Kind,
+    #[serde(skip_serializing_if = "str::is_empty")]
     voice: &'a str,
     text: &'a str,
 }
@@ -34,13 +44,31 @@ enum Response {
 /// Converts `text` to IPA phonemes with espeak-ng's `voice`, one string per sentence. Empty
 /// text only checks the voice exists (and starts the phonemizer).
 pub fn phonemize(text: &str, voice: &str) -> anyhow::Result<Vec<String>> {
+    send(&Request {
+        kind: Kind::Espeak,
+        voice,
+        text,
+    })
+}
+
+/// Converts Japanese `text` to Piper IPA + prosody phonemes via `bono-phonemizer`, one string
+/// per sentence. Empty text warms up the Japanese dictionary in the helper process.
+pub fn phonemize_japanese(text: &str) -> anyhow::Result<Vec<String>> {
+    send(&Request {
+        kind: Kind::Japanese,
+        voice: "",
+        text,
+    })
+}
+
+fn send(request: &Request<'_>) -> anyhow::Result<Vec<String>> {
     let mut process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
     let running = match &mut *process {
         Some(running) => running,
         None => process.insert(Process::spawn()?),
     };
 
-    match running.request(&Request { voice, text }) {
+    match running.request(request) {
         Ok(Response::Sentences(sentences)) => Ok(sentences),
         Ok(Response::Error(e)) => Err(anyhow::Error::msg(e).context("Phonemizer error")),
         // It's gone or out of step: the next request starts a new one
@@ -178,6 +206,12 @@ mod tests {
         assert!(phonemize("Hello.", "not-a-voice").is_err());
         // Its errors don't stop it
         assert_eq!(phonemize("Hello.", "en-us").unwrap().len(), 1);
+
+        let ja = phonemize_japanese("燃料はあと1.5周です。今周ピットに入りますか？").unwrap();
+        assert_eq!(ja.len(), 2);
+        assert!(ja[0].ends_with('.'));
+        assert!(ja[1].ends_with('?'));
+        assert!(phonemize_japanese("").unwrap().is_empty());
     }
 
     /// Needs the phonemizer: `cargo build -p bono-phonemizer` first.
@@ -194,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.bin");
         std::fs::write(&path, []).unwrap();
-        // As whisper.cpp opens models: inherited, and not shared for deletion
+        // As a native library may open models: inherited, and not shared for deletion
         let file = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)

@@ -1,0 +1,79 @@
+{
+  "name": "DEKRA Lausitzring - DEKRA Lausitzring - DTM Short Course",
+  "length": 3356.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0894,
+      "end": 0.1251,
+      "marker": 0.1072,
+      "number": 1
+    },
+    {
+      "start": 0.1251,
+      "end": 0.1475,
+      "marker": 0.1363,
+      "number": 2
+    },
+    {
+      "start": 0.1475,
+      "end": 0.1907,
+      "marker": 0.1691,
+      "number": 3
+    },
+    {
+      "start": 0.1937,
+      "end": 0.2026,
+      "marker": 0.1981,
+      "number": 4
+    },
+    {
+      "start": 0.2339,
+      "end": 0.2697,
+      "marker": 0.2518,
+      "number": 5
+    },
+    {
+      "start": 0.3397,
+      "end": 0.3948,
+      "marker": 0.3672,
+      "number": 6
+    },
+    {
+      "start": 0.4097,
+      "end": 0.4961,
+      "marker": 0.4529,
+      "number": 7
+    },
+    {
+      "start": 0.6153,
+      "end": 0.666,
+      "marker": 0.6406,
+      "number": 8
+    },
+    {
+      "start": 0.6838,
+      "end": 0.7241,
+      "marker": 0.7039,
+      "number": 9
+    },
+    {
+      "start": 0.7405,
+      "end": 0.7777,
+      "marker": 0.7591,
+      "number": 10
+    },
+    {
+      "start": 0.7777,
+      "end": 0.8209,
+      "marker": 0.7993,
+      "number": 11
+    },
+    {
+      "start": 0.8269,
+      "end": 0.9341,
+      "marker": 0.8805,
+      "number": 12
+    }
+  ]
+}

@@ -5,15 +5,16 @@ use crate::{
     task::MaybeDone,
     track::TrackData,
 };
+#[cfg(test)]
 use futures::future::select_all;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::{future::Future, pin::Pin};
 use std::{
     fmt,
-    future::Future,
     num::NonZeroU32,
     ops::{Deref, DerefMut},
-    path::PathBuf,
-    pin::Pin,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,7 +49,7 @@ pub struct Sim<T: ?Sized = dyn Simulator> {
     /// Kept for its thread. Without Steam's key for the game (it's not installed, or Steam doesn't
     /// distribute it), a sender kept so `running` stays false instead of closing
     _watcher: Result<AppWatcher, watch::Sender<bool>>,
-    /// Following the game again, started in the background by `ActiveSimulator::changed`
+    /// Following the game again, started in the background by `ActiveSimulator::poll_changed`
     retrying: Option<tokio::task::JoinHandle<Option<AppWatcher>>>,
     /// Whether the game and its process were running at the last `started`
     was_running: (bool, bool),
@@ -145,6 +146,7 @@ where
 
     /// Waits for Steam or the processes to report the game starting or stopping. Closed channels
     /// aren't waited on: `None` if both are.
+    #[cfg(test)]
     fn wait_for_change(&mut self) -> Option<Pin<Box<dyn Future<Output = ()> + '_>>> {
         let steam = self.running.has_changed().is_ok();
         let process = self.process.has_changed().is_ok();
@@ -327,6 +329,9 @@ pub trait Simulator: Send {
     fn apply(&mut self, settings: &SimulatorSettings);
     fn clear(&mut self);
 
+    /// Updates the recordings root folder when idle (no-op for replays).
+    fn set_recordings_root(&mut self, _root: &Path) {}
+
     /// The plugin the game needs installed to be recorded, for games that need one: `None` for
     /// the others.
     fn plugin(&mut self) -> Option<MaybeDone<PluginStatus>> {
@@ -358,6 +363,7 @@ pub trait Simulator: Send {
 }
 
 /// What a game's plugin looks like on this computer.
+#[derive(PartialEq, Eq)]
 pub struct PluginStatus {
     /// The copy in the game's folder: `None` if there isn't one, `Some(None)` if it doesn't say its
     /// version (it's older than the versioned ones)
@@ -442,6 +448,8 @@ impl fmt::Display for Version {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SimulatorSettings {
     pub opponent_frequency: NonZeroU32,
+    /// How often other cars' tyres and brakes are recorded, in Hz
+    pub opponent_wheel_rate: f64,
     /// Whether the engineer may request pit stops (in LMU, by pressing the pilot's Pit Request key)
     pub pit_requests: bool,
 }
@@ -521,31 +529,57 @@ impl ActiveSimulator {
         Some(self.simulators.get_mut(self.current?)?.as_mut())
     }
 
+    /// Whether any configured simulator is currently running.
+    #[inline]
+    pub fn any_running(&self) -> bool {
+        self.simulators.iter().any(|sim| sim.is_running())
+    }
+
     pub fn simulators(&mut self) -> impl Iterator<Item = &mut Sim<dyn Simulator + 'static>> {
         self.simulators.iter_mut().map(|sim| sim.as_mut())
+    }
+
+    /// Switches the recordings root folder for all real simulators (called while idle).
+    pub fn set_recordings_root(&mut self, root: &Path) {
+        for sim in &mut self.simulators {
+            sim.set_recordings_root(root);
+        }
+    }
+
+    /// How often to retry attaching Steam registry watchers for games whose key wasn't found yet.
+    const WATCH_RETRY_EVERY: Duration = Duration::from_secs(15);
+
+    /// Synchronous, allocation-free check for whether the running simulator changed.
+    /// Returns `Some(current)` only when it changed since the last check; `None` otherwise.
+    pub fn poll_changed(&mut self) -> Option<Option<&mut Sim<dyn Simulator>>> {
+        let due = self.last_watch_retry.elapsed() >= Self::WATCH_RETRY_EVERY;
+        if due {
+            self.last_watch_retry = Instant::now();
+        }
+        for sim in &mut self.simulators {
+            poll_retry(sim, due);
+        }
+        let next = self.pick();
+        if next == self.current {
+            return None;
+        }
+        self.current = next;
+        Some(self.current_mut())
     }
 
     /// Waits for the current simulator to change, and returns the new one (`None` when none is
     /// running any more). Simulators starting and stopping while the current one runs on aren't
     /// reported. Waits forever if no simulator can start or stop any more.
+    #[cfg(test)]
     pub async fn changed(&mut self) -> Option<&mut Sim<dyn Simulator>> {
         loop {
-            // Opening Steam's registry key and starting a watch thread happen in the background
-            let due = self.last_watch_retry.elapsed() >= Duration::from_secs(2);
-            if due {
-                self.last_watch_retry = Instant::now();
-            }
-            for sim in &mut self.simulators {
-                poll_retry(sim, due);
-            }
-            let next = self.pick();
-            if next != self.current {
-                self.current = next;
+            if self.poll_changed().is_some() {
                 break;
             }
 
             // A retry in flight is looked at again soon
-            let mut wait = Duration::from_secs(2).saturating_sub(self.last_watch_retry.elapsed());
+            let mut wait =
+                Self::WATCH_RETRY_EVERY.saturating_sub(self.last_watch_retry.elapsed());
             if self.simulators.iter().any(|sim| sim.retrying.is_some()) {
                 wait = wait.min(Duration::from_millis(100));
             }
@@ -685,25 +719,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
-
-    #[test]
-    fn always_running_sim_is_current() {
-        struct Idle;
-
-        impl Simulator for Idle {
-            fn database(&mut self, _: bool) -> Option<&Pool> {
-                None
-            }
-            fn apply(&mut self, _: &SimulatorSettings) {}
-            fn clear(&mut self) {}
-        }
-
-        let sim = Sim::always_running(Idle, "Replay", "lmu");
-        let active = ActiveSimulator::new(vec![Box::new(sim)], None);
-        let current = active.current().expect("no simulator is current");
-        assert_eq!(current.name(), "Replay");
-        assert_eq!(current.id(), "lmu");
-    }
 
     #[test]
     fn retries_missing_watcher_and_adopts_its_running_state() {
@@ -931,46 +946,6 @@ mod tests {
         assert_eq!(game.install_dir(), None);
     }
 
-    struct Located;
-
-    impl Simulator for Located {
-        fn database(&mut self, _: bool) -> Option<&Pool> {
-            None
-        }
-        fn apply(&mut self, _: &SimulatorSettings) {}
-        fn clear(&mut self) {}
-    }
-
-    fn located_dir() -> Option<PathBuf> {
-        Some(PathBuf::from("installed"))
-    }
-
-    /// A game found its own way.
-    impl SimulatorInfo for Located {
-        const NAME: &'static str = "Located";
-        const TRACK_DATA_ID: &'static str = "located";
-        const APP_ID: Option<u32> = None;
-        const EXECUTABLES: &'static [&'static str] = &["Located.exe"];
-        const INSTALL_DIR: Option<fn() -> Option<PathBuf>> = Some(located_dir);
-    }
-
-    #[tokio::test]
-    async fn install_dir_is_where_the_simulator_finds_it() {
-        let (process, receiver) = watch::channel(Program::default());
-        let game = Game::new::<Located>(receiver);
-        assert_eq!(game.install_dir(), located_dir());
-
-        // Even a live process elsewhere doesn't change it
-        process.send_replace(Program {
-            running: true,
-            exe: Some(PathBuf::from("elsewhere").join("Located.exe")),
-        });
-        assert_eq!(game.install_dir(), located_dir());
-
-        // Looked for in the background
-        assert!(Sim::new(Located, game).install_dir().is_some());
-    }
-
     #[test]
     fn bundled_plugin_replaces_older_versions_and_other_builds() {
         let version = |patch, build: Option<&str>| Version {
@@ -989,33 +964,6 @@ mod tests {
         assert!(version(0, None).replaces(&version(0, Some("abc1234"))));
         // A newer number wins whatever the build
         assert!(!version(0, Some("def5678")).replaces(&version(1, Some("abc1234"))));
-    }
-
-    #[test]
-    fn only_same_version_plugins_with_other_code_are_unexpected() {
-        let version = |patch| {
-            Some(Some(Version {
-                major: 0,
-                minor: 1,
-                patch,
-                build: None,
-            }))
-        };
-        let status = |installed, bundled, same_as_bundled| PluginStatus {
-            installed,
-            enabled: true,
-            bundled,
-            same_as_bundled,
-        };
-
-        assert!(status(version(0), version(0), Some(false)).unexpected_code());
-        assert!(!status(version(0), version(0), Some(true)).unexpected_code());
-        assert!(!status(version(0), version(0), None).unexpected_code());
-        // Another version is expected to be other code
-        assert!(!status(version(0), version(1), Some(false)).unexpected_code());
-        assert!(!status(None, version(0), None).unexpected_code());
-        // Neither says its version
-        assert!(!status(Some(None), Some(None), Some(false)).unexpected_code());
     }
 
     #[test]

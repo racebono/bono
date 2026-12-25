@@ -1,0 +1,41 @@
+{
+  "name": "Mobility Resort Motegi - West",
+  "length": 1475.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.2344,
+      "marker": 0.2712,
+      "end": 0.3549,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.6663,
+      "marker": 0.6897,
+      "end": 0.6998,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.7065,
+      "marker": 0.7132,
+      "end": 0.7299,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.7567,
+      "marker": 0.8337,
+      "end": 0.8538,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.7793,
+  "pitexit": 0.2241
+}

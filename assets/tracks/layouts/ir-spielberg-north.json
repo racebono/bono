@@ -1,0 +1,41 @@
+{
+  "name": "Red Bull Ring - North",
+  "country": "Austria",
+  "length": 1830,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 3,
+      "name": "Remus",
+      "start": 0.054645,
+      "end": 0.098361,
+      "marker": 0.076503
+    },
+    {
+      "number": 4,
+      "name": "Gosser",
+      "start": 0.491803,
+      "end": 0.57377,
+      "marker": 0.532787
+    },
+    {
+      "number": 5,
+      "start": 0.639344,
+      "end": 0.688525,
+      "marker": 0.663934
+    },
+    {
+      "number": 6,
+      "name": "Power Horse",
+      "start": 0.781421,
+      "end": 0.857923,
+      "marker": 0.819672
+    },
+    {
+      "name": "Last Corner",
+      "start": 0.863388,
+      "end": 0.895628,
+      "marker": 0.879508
+    }
+  ]
+}

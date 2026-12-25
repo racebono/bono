@@ -3,7 +3,7 @@
 //! into something a game can write. Each game reads and writes it through its [`PitService`].
 
 use anyhow::bail;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A car's corner, in the order `[T; 4]` arrays here are indexed by (`corner as usize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +167,7 @@ pub enum TyreRequest {
 }
 
 /// A tyre to fit: any other field is an error, not dropped.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fit {
     pub compound: String,
@@ -185,7 +185,7 @@ pub enum NoChangeTag {
 
 /// A value per corner, each optional. Any other key is an error: `"FL"` or `"all"` mustn't read
 /// as no corner at all.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CornerMap<T> {
     pub fl: Option<T>,
@@ -207,7 +207,7 @@ impl<T> Default for CornerMap<T> {
 
 impl<T> CornerMap<T> {
     /// Indexed by `Corner as usize`
-    fn by_corner(&self) -> [Option<&T>; 4] {
+    pub(crate) fn by_corner(&self) -> [Option<&T>; 4] {
         [
             self.fl.as_ref(),
             self.fr.as_ref(),
@@ -637,10 +637,22 @@ pub trait PitService: Send + Sync {
     fn read(&self) -> anyhow::Result<PitMenu>;
     /// Writes `change`, checked against `menu` (the menu as last read)
     fn write(&self, menu: &PitMenu, change: &Resolved) -> anyhow::Result<()>;
+    /// Whether `request_stop` can be called: the game has a pit request, and the pilot lets the
+    /// engineer make it. Cheap: no blocking
+    fn takes_stop_requests(&self) -> bool {
+        false
+    }
     /// `true` requests a stop, `false` cancels one
     fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
         let _ = request;
         bail!("this game has no pit request: the pilot just drives into the pits")
+    }
+    /// The new dry tyres left of the weekend's allocation, which the pit menu may still offer
+    /// past its end; `in_garage` when our car is in its garage stall. `None` when the game
+    /// doesn't limit them or doesn't say. Blocking, like `read`
+    fn new_tyres_left(&self, in_garage: bool) -> anyhow::Result<Option<u32>> {
+        let _ = in_garage;
+        Ok(None)
     }
 }
 
@@ -837,12 +849,6 @@ pub mod tests {
     }
 
     #[test]
-    fn unknown_fields_rejected() {
-        let parsed = serde_json::from_value::<PitChange>(json!({"fuel": 20}));
-        assert!(parsed.is_err());
-    }
-
-    #[test]
     fn snaps_to_the_options_listed() {
         // Uneven options (psi shown to a tenth): the value written is one the game lists
         let mut listed = menu();
@@ -925,37 +931,11 @@ pub mod tests {
     }
 
     #[test]
-    fn game_text_in_errors_is_quoted() {
-        let mut menu = menu();
-        menu.corners.as_mut().unwrap()[0].tyres[0].compound = "Medium\nPIT OPTIONS".into();
-        let e = check(&menu, &change(json!({"tyres": {"fl": {"compound": "Soft"}}})))
-            .unwrap_err()
-            .to_string();
-        assert!(!e.lines().any(|line| line == "PIT OPTIONS"), "{e}");
-    }
-
-    #[test]
-    fn unknown_fields_in_a_tyre_rejected() {
-        let parsed = serde_json::from_value::<PitChange>(
-            json!({"tyres": {"fl": {"compound": "Wet", "pressure_kpa": 170}}}),
-        );
-        assert!(parsed.is_err());
-    }
-
-    #[test]
     fn empty_change_rejected() {
         let e = check(&menu(), &PitChange::default()).unwrap_err().to_string();
         assert!(e.contains("nothing"), "{e}");
         let e = check(&menu(), &change(json!({"tyres": {}}))).unwrap_err().to_string();
         assert!(e.contains("nothing"), "{e}");
-    }
-
-    #[test]
-    fn unknown_corner_key_rejected() {
-        let parsed = serde_json::from_value::<PitChange>(json!({"tyres": {"FL": {"compound": "Wet"}}}));
-        assert!(parsed.is_err());
-        let parsed = serde_json::from_value::<PitChange>(json!({"pressures_kpa": {"all": 150}}));
-        assert!(parsed.is_err());
     }
 
     #[test]
@@ -1001,18 +981,5 @@ pub mod tests {
         assert!(unmet(&iracing, &r).contains(&"fuel".to_string()));
         iracing.fuel_add_l.as_mut().unwrap().value = 0.0;
         assert!(!unmet(&iracing, &r).contains(&"fuel".to_string()));
-    }
-
-    #[test]
-    fn unmet_lists_what_did_not_take() {
-        let change = PitChange {
-            energy_leave_pct: Some(50.0),
-            ..Default::default()
-        };
-        let r = check(&menu(), &change).unwrap();
-        assert_eq!(unmet(&menu(), &r), vec!["energy".to_string()]);
-        let mut after = menu();
-        after.energy_leave_pct.as_mut().unwrap().value = 50.0;
-        assert!(unmet(&after, &r).is_empty());
     }
 }

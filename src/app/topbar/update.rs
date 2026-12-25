@@ -5,12 +5,11 @@ use crate::{
     update::{self, Channel, Release, Staging},
 };
 use bono_i18n::t;
-use egui::IntoAtoms;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
 /// The color of the sign on the menu once a new version is ready to install
-const READY_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
+pub(in crate::app) const READY_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
 
 /// What a check found: how the last installation failed, if it did, and the newest version on
 /// this build's channel, if it's newer, with whether it's downloaded.
@@ -125,15 +124,35 @@ impl UpdateTopbar {
         matches!(self.state, State::Ready(_))
     }
 
-    /// The menu's label: with a sign when a new version is ready to install.
-    pub fn label(&self) -> egui::Atoms<'static> {
-        let mut atoms = t!("update").into_atoms();
-        if self.ready() {
-            atoms.push_left(
-                egui::RichText::new(egui_phosphor::bold::ARROW_CIRCLE_UP).color(READY_COLOR),
-            );
-        }
-        atoms
+    /// Whether an update check, download, unpack, install, or restart is currently in flight.
+    pub fn has_pending_work(&self) -> bool {
+        matches!(
+            self.state,
+            State::Checking { .. }
+                | State::Downloading(..)
+                | State::Cancelling(..)
+                | State::Unpacking(..)
+                | State::Installing(..)
+                | State::Restarting { .. }
+        )
+    }
+
+    /// Compact snapshot of UI-visible update state for on-demand redraw detection.
+    pub fn ui_state_key(&self) -> (u8, bool, bool, u16) {
+        let (tag, progress) = match &self.state {
+            State::Unsupported => (0, 0),
+            State::Checking { .. } => (1, 0),
+            State::CheckFailed(_) => (2, 0),
+            State::UpToDate => (3, 0),
+            State::Available(_) => (4, 0),
+            State::Downloading(_, d) => (5, (d.progress().clamp(0.0, 1.0) * 1000.0) as u16),
+            State::Cancelling(_, d) => (6, (d.progress().clamp(0.0, 1.0) * 1000.0) as u16),
+            State::Unpacking(..) => (7, 0),
+            State::Ready(_) => (8, 0),
+            State::Installing(..) => (9, 0),
+            State::Restarting { .. } => (10, 0),
+        };
+        (tag, self.popup, self.failure_popup, progress)
     }
 
     /// Follows what's going on, even while the menu is closed.
@@ -237,8 +256,8 @@ impl UpdateTopbar {
         };
     }
 
-    pub fn update(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(320.0);
+    /// Renders the `Settings → Updates` tab using the full available modal width.
+    pub fn update_modal(&mut self, ui: &mut egui::Ui) {
         let channel = match Channel::current() {
             Channel::Stable => t!("update.stable"),
             Channel::Nightly => t!("update.nightly"),

@@ -1,0 +1,32 @@
+{
+  "name": "New Hampshire Motor Speedway - Legends",
+  "country": "USA",
+  "length": 389,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100257,
+      "end": 0.249357,
+      "marker": 0.174807
+    },
+    {
+      "number": 2,
+      "start": 0.251928,
+      "end": 0.401028,
+      "marker": 0.326478
+    },
+    {
+      "number": 3,
+      "start": 0.601542,
+      "end": 0.750643,
+      "marker": 0.676093
+    },
+    {
+      "number": 4,
+      "start": 0.753213,
+      "end": 0.902314,
+      "marker": 0.827763
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "name": "Norisring - Grand Prix",
+  "length": 2300.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.2,
+      "end": 0.2348,
+      "marker": 0.2174,
+      "number": 1
+    },
+    {
+      "start": 0.3739,
+      "end": 0.4217,
+      "marker": 0.3978,
+      "number": 2,
+      "name": "The Chicane"
+    },
+    {
+      "start": 0.6826,
+      "end": 0.7217,
+      "marker": 0.7022,
+      "number": 4
+    },
+    {
+      "start": 0.7652,
+      "end": 0.8261,
+      "marker": 0.7956,
+      "number": 5
+    }
+  ]
+}

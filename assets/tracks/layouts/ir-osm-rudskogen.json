@@ -1,0 +1,103 @@
+{
+  "name": "Rudskogen Motorsenter",
+  "length": 3150.2,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0864,
+      "marker": 0.0941,
+      "end": 0.1003,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.1034,
+      "marker": 0.142,
+      "end": 0.179,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.3209,
+      "marker": 0.3981,
+      "end": 0.4212,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.449,
+      "marker": 0.4614,
+      "end": 0.4691,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.4706,
+      "marker": 0.4768,
+      "end": 0.4953,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.4999,
+      "marker": 0.5107,
+      "end": 0.5709,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.5771,
+      "marker": 0.5848,
+      "end": 0.6018,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 8,
+      "start": 0.6573,
+      "marker": 0.6836,
+      "end": 0.6913,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.7144,
+      "marker": 0.7314,
+      "end": 0.7391,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.7545,
+      "marker": 0.7669,
+      "end": 0.7761,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.8101,
+      "marker": 0.8178,
+      "end": 0.8271,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.8317,
+      "marker": 0.8394,
+      "end": 0.9088,
+      "direction": 1,
+      "scale": 3
+    }
+  ]
+}

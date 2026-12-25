@@ -1,0 +1,81 @@
+{
+  "name": "Summit Point Raceway - School",
+  "length": 3197.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0155,
+      "marker": 0.0404,
+      "end": 0.0466,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1491,
+      "marker": 0.1647,
+      "end": 0.1755,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.202,
+      "marker": 0.219,
+      "end": 0.2439,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 4,
+      "start": 0.247,
+      "marker": 0.261,
+      "end": 0.3169,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3247,
+      "marker": 0.3371,
+      "end": 0.3464,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.3635,
+      "marker": 0.3697,
+      "end": 0.4024,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.5266,
+      "marker": 0.5468,
+      "end": 0.5732,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.8435,
+      "marker": 0.8591,
+      "end": 0.9057,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.9197,
+      "marker": 0.9243,
+      "end": 0.9352,
+      "direction": 1,
+      "scale": 4
+    }
+  ],
+  "pitentry": 0.5124,
+  "pitexit": 0.6537
+}

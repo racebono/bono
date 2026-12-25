@@ -1,0 +1,74 @@
+{
+  "name": "Autodromo Nazionale Monza - Combined without chicanes",
+  "country": "Italy",
+  "length": 9984,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.070112,
+      "end": 0.134215,
+      "marker": 0.102163
+    },
+    {
+      "number": 2,
+      "start": 0.134315,
+      "end": 0.194311,
+      "marker": 0.164313
+    },
+    {
+      "number": 3,
+      "start": 0.280449,
+      "end": 0.346554,
+      "marker": 0.313502
+    },
+    {
+      "number": 4,
+      "start": 0.346655,
+      "end": 0.405649,
+      "marker": 0.376152
+    },
+    {
+      "number": 5,
+      "name": "Curva Grande",
+      "start": 0.535857,
+      "end": 0.600962,
+      "marker": 0.568409
+    },
+    {
+      "number": 6,
+      "name": "Variante della Roggia",
+      "start": 0.632011,
+      "end": 0.650942,
+      "marker": 0.641476
+    },
+    {
+      "number": 7,
+      "name": "Lesmo 1",
+      "start": 0.668369,
+      "end": 0.695212,
+      "marker": 0.681791
+    },
+    {
+      "number": 8,
+      "name": "Lesmo 2",
+      "start": 0.704828,
+      "end": 0.722656,
+      "marker": 0.713742
+    },
+    {
+      "number": 9,
+      "name": "Ascari",
+      "start": 0.813702,
+      "end": 0.846655,
+      "marker": 0.830178
+    },
+    {
+      "number": 10,
+      "name": "Curva Parabolica",
+      "start": 0.929487,
+      "end": 0.982873,
+      "marker": 0.95618
+    }
+  ]
+}

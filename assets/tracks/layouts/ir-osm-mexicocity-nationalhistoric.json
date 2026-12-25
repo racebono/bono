@@ -1,0 +1,97 @@
+{
+  "name": "Autódromo Hermanos Rodríguez - National Historic",
+  "length": 3785.1,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.3098,
+      "marker": 0.3176,
+      "end": 0.3241,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.3345,
+      "marker": 0.3398,
+      "end": 0.345,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 3,
+      "start": 0.3476,
+      "marker": 0.3541,
+      "end": 0.3619,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 4,
+      "start": 0.5142,
+      "marker": 0.5233,
+      "end": 0.5532,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.5715,
+      "marker": 0.578,
+      "end": 0.5871,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.5962,
+      "marker": 0.6027,
+      "end": 0.6131,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.617,
+      "marker": 0.6326,
+      "end": 0.6431,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 8,
+      "start": 0.6691,
+      "marker": 0.6782,
+      "end": 0.6873,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.6938,
+      "marker": 0.7016,
+      "end": 0.7107,
+      "direction": 0,
+      "scale": 3
+    },
+    {
+      "number": 10,
+      "start": 0.7394,
+      "marker": 0.7511,
+      "end": 0.7589,
+      "direction": 0,
+      "scale": 5
+    },
+    {
+      "number": 11,
+      "start": 0.8683,
+      "marker": 0.9607,
+      "end": 0.9828,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.9388,
+  "pitexit": 0.0938
+}

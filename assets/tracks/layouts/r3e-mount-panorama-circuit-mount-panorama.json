@@ -1,0 +1,84 @@
+{
+  "name": "Mount Panorama Circuit - Mount Panorama",
+  "length": 6213.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0338,
+      "end": 0.0499,
+      "marker": 0.0418,
+      "number": 1,
+      "name": "Hell Corner"
+    },
+    {
+      "start": 0.2092,
+      "end": 0.2398,
+      "marker": 0.2245,
+      "number": 2,
+      "name": "Griffin's Bend"
+    },
+    {
+      "start": 0.2752,
+      "end": 0.3074,
+      "marker": 0.2913,
+      "number": 3,
+      "name": "The Cutting"
+    },
+    {
+      "start": 0.3396,
+      "end": 0.3589,
+      "marker": 0.3493,
+      "number": 4,
+      "name": "Quarry"
+    },
+    {
+      "start": 0.4426,
+      "end": 0.4748,
+      "marker": 0.4587,
+      "number": 5,
+      "name": "McPhillamy Park"
+    },
+    {
+      "start": 0.499,
+      "end": 0.5086,
+      "marker": 0.5038,
+      "number": 6,
+      "name": "Skyline"
+    },
+    {
+      "start": 0.5199,
+      "end": 0.5328,
+      "marker": 0.5264,
+      "number": 7,
+      "name": "The Esses"
+    },
+    {
+      "start": 0.5408,
+      "end": 0.5553,
+      "marker": 0.548,
+      "number": 8,
+      "name": "The Dipper"
+    },
+    {
+      "start": 0.5939,
+      "end": 0.6116,
+      "marker": 0.6028,
+      "number": 9,
+      "name": "Forrest's Elbow"
+    },
+    {
+      "start": 0.8096,
+      "end": 0.8869,
+      "marker": 0.8482,
+      "number": 10,
+      "name": "The Chase"
+    },
+    {
+      "start": 0.9464,
+      "end": 0.9609,
+      "marker": 0.9536,
+      "number": 11,
+      "name": "Murray's Corner"
+    }
+  ]
+}

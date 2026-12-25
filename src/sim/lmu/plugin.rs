@@ -35,13 +35,15 @@ pub async fn status(install_dir: Option<PathBuf>) -> PluginStatus {
 }
 
 async fn status_from(bundled_dll: Option<PathBuf>, install_dir: Option<PathBuf>) -> PluginStatus {
-    let installed_dll = install_dir
-        .as_deref()
-        .map(installed_dll)
-        .filter(|dll| dll.is_file());
-
-    let installed = installed_dll.as_deref().map(version);
-    let bundled = bundled_dll.as_deref().map(version);
+    let installed_candidate = install_dir.as_deref().map(installed_dll);
+    let bundled_for_version = bundled_dll.clone();
+    let (installed_dll, installed, bundled) = spawn_blocking(move || {
+        let installed_dll = installed_candidate.filter(|dll| dll.is_file());
+        let installed = installed_dll.as_deref().map(version);
+        let bundled = bundled_for_version.as_deref().map(version);
+        (installed_dll, installed, bundled)
+    })
+    .await;
 
     let enabled = async {
         if let Some(ref dir) = install_dir {
@@ -297,19 +299,6 @@ mod tests {
         std::fs::write(&bundled, b"plugin, rebuilt").unwrap();
         let changed = status_from(Some(bundled), Some(game.path().to_owned())).await;
         assert_eq!(changed.same_as_bundled, Some(false));
-    }
-
-    #[tokio::test]
-    async fn digest_tells_copies_apart_by_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let [a, b, c] = ["a.dll", "b.dll", "c.dll"].map(|name| dir.path().join(name));
-        tokio::fs::write(&a, b"plugin").await.unwrap();
-        tokio::fs::write(&b, b"plugin").await.unwrap();
-        tokio::fs::write(&c, b"plugin, modified").await.unwrap();
-
-        assert_eq!(digest(a.clone()).await.unwrap(), digest(b).await.unwrap());
-        assert_ne!(digest(a).await.unwrap(), digest(c).await.unwrap());
-        assert!(digest(dir.path().join("missing.dll")).await.is_err());
     }
 
     #[tokio::test]

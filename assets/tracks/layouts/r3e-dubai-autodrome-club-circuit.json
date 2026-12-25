@@ -1,0 +1,97 @@
+{
+  "name": "Dubai Autodrome - Club Circuit",
+  "length": 2460.0,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.2543,
+      "marker": 0.2876,
+      "end": 0.2954,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.3072,
+      "marker": 0.3228,
+      "end": 0.3306,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 3,
+      "start": 0.3385,
+      "marker": 0.3561,
+      "end": 0.3717,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.4246,
+      "marker": 0.4402,
+      "end": 0.4539,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.4774,
+      "marker": 0.4832,
+      "end": 0.4989,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.5635,
+      "marker": 0.5732,
+      "end": 0.5869,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 7,
+      "start": 0.5909,
+      "marker": 0.5967,
+      "end": 0.6006,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 8,
+      "start": 0.6026,
+      "marker": 0.6085,
+      "end": 0.6319,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6339,
+      "marker": 0.6672,
+      "end": 0.6867,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.7082,
+      "marker": 0.7278,
+      "end": 0.7552,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 11,
+      "start": 0.8491,
+      "marker": 0.8608,
+      "end": 0.9058,
+      "direction": 1,
+      "scale": 2
+    }
+  ],
+  "pitentry": 0.7613,
+  "pitexit": 0.2407
+}

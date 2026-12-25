@@ -1,0 +1,80 @@
+{
+  "name": "Misano World Circuit Marco Simoncelli - Truck",
+  "country": "Italy",
+  "length": 3995,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.050063,
+      "end": 0.081352,
+      "marker": 0.065707
+    },
+    {
+      "number": 2,
+      "start": 0.081602,
+      "end": 0.111139,
+      "marker": 0.09637
+    },
+    {
+      "number": 3,
+      "name": "Variante del Parco",
+      "start": 0.111389,
+      "end": 0.155194,
+      "marker": 0.133292
+    },
+    {
+      "number": 4,
+      "name": "Curva del Rio",
+      "start": 0.190238,
+      "end": 0.233792,
+      "marker": 0.212015
+    },
+    {
+      "number": 5,
+      "start": 0.237797,
+      "end": 0.265332,
+      "marker": 0.251564
+    },
+    {
+      "number": 6,
+      "name": "Curva Quercia",
+      "start": 0.397997,
+      "end": 0.435544,
+      "marker": 0.416771
+    },
+    {
+      "number": 7,
+      "name": "Curva Tramonto",
+      "start": 0.510638,
+      "end": 0.56771,
+      "marker": 0.539174
+    },
+    {
+      "number": 8,
+      "name": "Curvone",
+      "start": 0.680601,
+      "end": 0.723154,
+      "marker": 0.701877
+    },
+    {
+      "number": 9,
+      "start": 0.790989,
+      "end": 0.806008,
+      "marker": 0.798498
+    },
+    {
+      "number": 10,
+      "start": 0.807259,
+      "end": 0.868335,
+      "marker": 0.837797
+    },
+    {
+      "number": 11,
+      "name": "Curva Misano",
+      "start": 0.909136,
+      "end": 0.945432,
+      "marker": 0.927284
+    }
+  ]
+}

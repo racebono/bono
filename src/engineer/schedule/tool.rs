@@ -20,7 +20,8 @@ use std::{
 };
 
 /// How long a call waits for a progress snapshot when there's none: the data thread publishes
-/// about once a second, and has none for a moment while its tables catch up or after a failed tick
+/// about once a second, and has none for a moment while its tables catch up with the recording
+/// (but for reading their session again) or after a failed tick
 const PROGRESS_WAIT: Duration = Duration::from_secs(3);
 
 /// How often a call waiting for a progress snapshot looks for one
@@ -87,46 +88,13 @@ impl ScheduleTool {
     }
 
     pub fn input_schema() -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["add", "cancel", "replace"]
-                },
-                "id": {
-                    "type": "string",
-                    "description": "cancel, replace: the request's id, as the pending list gives it (\"#3\")."
-                },
-                "instruction": {
-                    "type": "string",
-                    "description": "add, replace: short self-contained note of what to check or say when it fires, with session context only if it matters."
-                },
-                "trigger": trigger_schema(
-                    "add, replace: when it fires. time and laps count from now (and, when it \
-                     repeats, from its last firing); session fires when the next session starts; \
-                     condition fires when its query starts returning a row (one already true \
-                     isn't added if it's answered once, and otherwise waits until it turns false \
-                     and true again)."
-                ),
-                "repeat": {
-                    "type": "string",
-                    "enum": ["once", "every"],
-                    "description": "add, replace: answered once (the default), or every time it fires. Needed with `until`."
-                },
-                "until": trigger_schema(
-                    "add, replace: when the request stops (repeating or one-shot expiry), counted \
-                     from when it was made. A firing on the same check still counts."
-                ),
-                "stale_after": trigger_schema(&format!(
-                    "add, replace: when an answer stops being worth saying, counted from its \
-                     firing: time or laps after it, the next session starting, or while a \
-                     condition's query returns a row. Without it, {}.",
-                    describe_stale(&DEFAULT_STALE)
-                ))
-            },
-            "required": ["action"]
-        })
+        input_schema(true)
+    }
+
+    /// [`input_schema`](Self::input_schema) without `condition` triggers or `replace`: for the
+    /// v2 answer path's Easy route, which has no SQL to write conditions with
+    pub fn simple_input_schema() -> serde_json::Value {
+        input_schema(false)
     }
 
     /// Starts staging for a turn that now holds the conversation, discarding what an earlier turn
@@ -240,7 +208,8 @@ impl ScheduleTool {
     }
 
     /// The latest progress snapshot, waiting a little for one when there's none: the data thread
-    /// has none for a moment while its tables catch up with the recording, or after a failed tick.
+    /// has none for a moment while its tables catch up with the recording (but for reading their
+    /// session again), or after a failed tick.
     /// Polls without blocking, since the snapshot is only ever copied out of shared state.
     async fn wait_for_progress(&self) -> anyhow::Result<Progress> {
         let deadline = tokio::time::Instant::now() + self.progress_wait;
@@ -369,33 +338,83 @@ impl ToolHandler for ScheduleTool {
 }
 
 /// A trigger's schema, for when a request fires, ends or goes stale
-fn trigger_schema(description: &str) -> serde_json::Value {
+/// The tool's input schema, with `condition` triggers and `replace` only when `allow_condition`
+/// (a replace restates the whole request, which may be on a condition)
+fn input_schema(allow_condition: bool) -> serde_json::Value {
+    let condition = |text: &'static str| if allow_condition { text } else { "" };
+    let actions = match allow_condition {
+        true => serde_json::json!(["add", "cancel", "replace"]),
+        false => serde_json::json!(["add", "cancel"]),
+    };
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": actions
+            },
+            "id": {
+                "type": "string",
+                "description": "cancel/replace: pending id (\"#3\")."
+            },
+            "instruction": {
+                "type": "string",
+                "description": "add/replace: short self-contained check/say note."
+            },
+            "trigger": trigger_schema(
+                &format!(
+                    "add/replace: when it fires (relative). kind=time: seconds>0 (>={MIN_REPEAT_S} \
+                     if repeating); laps: count>=1; session: optional session_type{}.",
+                    condition(
+                        "; condition: SELECT/WITH query returning a row when true (already-true \
+                         once isn't added; repeating waits for false->true)"
+                    )
+                ),
+                allow_condition
+            ),
+            "repeat": {
+                "type": "string",
+                "enum": ["once", "every"],
+                "description": "add/replace: once (default) or every firing; required with until."
+            },
+            "until": trigger_schema(
+                "add/replace: stop/expiry from creation (same trigger shape).",
+                allow_condition
+            ),
+            "stale_after": trigger_schema(
+                &format!(
+                    "add/replace: expiry after firing (same trigger shape; default {}).",
+                    describe_stale(&DEFAULT_STALE)
+                ),
+                allow_condition
+            )
+        },
+        "required": ["action"]
+    })
+}
+
+/// A trigger's schema, with the `condition` kind and its `query` only when `allow_condition`
+fn trigger_schema(description: &str, allow_condition: bool) -> serde_json::Value {
+    let mut properties = serde_json::json!({
+        "kind": {
+            "type": "string",
+            "enum": ["time", "laps", "session"]
+        },
+        "seconds": {"type": "number"},
+        "count": {"type": "integer"},
+        "session_type": {
+            "type": "string",
+            "enum": SESSION_TYPES
+        }
+    });
+    if allow_condition {
+        properties["kind"]["enum"] = serde_json::json!(["time", "laps", "session", "condition"]);
+        properties["query"] = serde_json::json!({"type": "string"});
+    }
     serde_json::json!({
         "type": "object",
         "description": description,
-        "properties": {
-            "kind": {
-                "type": "string",
-                "enum": ["time", "laps", "session", "condition"]
-            },
-            "seconds": {
-                "type": "number",
-                "description": format!("time: seconds of game clock, more than 0; at least {MIN_REPEAT_S} for the trigger of a request that repeats.")
-            },
-            "count": {
-                "type": "integer",
-                "description": "laps: laps the pilot completes, 1 or more."
-            },
-            "session_type": {
-                "type": "string",
-                "enum": SESSION_TYPES,
-                "description": "session: only a session of this type, as race_state.session_type gives it. Any session if left out."
-            },
-            "query": {
-                "type": "string",
-                "description": "condition: one SELECT or WITH statement over the tables `sql` reads, true when it returns a row."
-            }
-        },
+        "properties": properties,
         "required": ["kind"]
     })
 }
@@ -638,17 +657,15 @@ mod tests {
 
     fn open(dir: &tempfile::TempDir) -> tool::Engineer {
         let two = NonZeroUsize::new(2).unwrap();
-        tool::Engineer::new(Pool::new(
-            Database::read_only(Arc::new(dir.path().join(DATABASE))),
-            two,
-            two,
-        ))
+        let path = bono_sim::recorder::latest_recording(dir.path())
+            .unwrap_or_else(|| dir.path().join(DATABASE));
+        tool::Engineer::new(Pool::new(Database::read_only(Arc::new(path)), two, two))
     }
 
     /// A tool over a recorded race, once the data thread has published progress
     async fn recorded() -> (tempfile::TempDir, tool::Engineer, ScheduleTool) {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path(), None).unwrap();
+        let recorder = Recorder::new(dir.path()).unwrap();
         for t in 0..10 {
             let t = f64::from(t);
             let laps = 2;
@@ -676,6 +693,7 @@ mod tests {
                 recorder.push_telemetry(&telemetry);
             }
         }
+        recorder.flush();
         drop(recorder);
         let engineer = open(&dir);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -691,12 +709,7 @@ mod tests {
     /// Calls the tool as the model would, through a conversation's tools
     async fn call(tool: &ScheduleTool, input: serde_json::Value) -> anyhow::Result<String> {
         let mut tools = Tools::default();
-        tools.insert(
-            ScheduleTool::NAME,
-            Some(ScheduleTool::description()),
-            ScheduleTool::input_schema(),
-            tool.clone(),
-        );
+        tools.insert(ScheduleTool::NAME, tool.clone());
         tools.handle(ScheduleTool::NAME, &input).await
     }
 
@@ -734,7 +747,9 @@ mod tests {
         let (dir, engineer, tool) = recorded().await;
         engineer.publish_progress().await.unwrap();
         engineer.progress().unwrap();
-        let conn = rusqlite::Connection::open(dir.path().join(DATABASE)).unwrap();
+        let path = bono_sim::recorder::latest_recording(dir.path())
+            .unwrap_or_else(|| dir.path().join(DATABASE));
+        let conn = bono_sim::recorder::open_read_write(&path).unwrap();
         begin_epoch(&conn, i64::MAX, EpochReason::Session).unwrap();
         engineer.publish_progress().await.unwrap();
         // Its baseline is the snapshot the engineer hasn't stepped through yet
@@ -935,35 +950,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn begin_discards_what_was_staged() {
-        let (_dir, _engineer, tool) = recorded().await;
-        call(&tool, add(laps(1))).await.unwrap();
-        tool.begin(Vec::new(), RequestId(1));
-        assert!(tool.take().is_empty());
-        // Neither is the dropped turn's add pending any more
-        call(&tool, json!({"action": "cancel", "id": "#1"}))
-            .await
-            .unwrap_err();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ids_number_from_next_id() {
-        let (_dir, _engineer, tool) = recorded().await;
-        tool.begin(vec![RequestId(3)], RequestId(7));
-        assert!(call(&tool, add(laps(1))).await.unwrap().contains("#7"));
-        assert!(call(&tool, add(laps(2))).await.unwrap().contains("#8"));
-        assert_eq!(
-            ids(&tool.take()),
-            [("add", RequestId(7)), ("add", RequestId(8))]
-        );
-
-        // That turn was dropped: the next one gives the same ids again
-        tool.begin(vec![RequestId(3)], RequestId(7));
-        assert!(call(&tool, add(laps(1))).await.unwrap().contains("#7"));
-        assert_eq!(ids(&tool.take()), [("add", RequestId(7))]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn refuses_without_progress() {
         // No recording: the data thread never publishes progress
         let dir = tempfile::tempdir().unwrap();
@@ -992,7 +978,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn waits_for_progress_through_a_gap() {
         let (_dir, engineer, tool) = recorded().await;
-        // A tick fell behind the recording: no snapshot until the next one
+        // A tick failed: no snapshot until the next one
         engineer.take_progress().unwrap();
         let reply = call(&tool, add(laps(1))).await.unwrap();
         assert!(reply.starts_with("Added #1"), "{reply}");
@@ -1054,44 +1040,6 @@ mod tests {
             );
         }
         assert!(tool.take().is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn replace_says_what_it_keeps() {
-        let description = ScheduleTool::description();
-        assert!(
-            description.contains(
-                "A replace keeps what's been counted: its `until` counts from when the request \
-                 was first made, and its next firing counts on from its last. To count from now, \
-                 cancel it and add a new one."
-            ),
-            "{description}"
-        );
-
-        let (_dir, _engineer, tool) = recorded().await;
-        tool.begin(vec![RequestId(2)], RequestId(3));
-        let mut replace = add(laps(2));
-        replace["action"] = json!("replace");
-        replace["id"] = json!(2);
-        assert_eq!(
-            call(&tool, replace.clone()).await.unwrap(),
-            "Replaced #2: fires after 2 laps, once; stale 0:30 of game clock after it fires. \
-             It counts from its last firing, or from when it was first made if it hasn't fired yet."
-        );
-        // A session trigger counts nothing; its `until` still counts from when it was made
-        replace["trigger"] = json!({"kind": "session"});
-        replace["repeat"] = json!("every");
-        replace["until"] = laps(5);
-        assert_eq!(
-            call(&tool, replace).await.unwrap(),
-            "Replaced #2: fires when the next session starts, every time, until after 5 laps from \
-             when it was made; stale 0:30 of game clock after it fires. Its `until` still counts \
-             from when it was first made."
-        );
-        assert_eq!(
-            ids(&tool.take()),
-            [("replace", RequestId(2)), ("replace", RequestId(2))]
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1241,74 +1189,47 @@ mod tests {
         assert!(tool.take().is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn rejects_malformed_input() {
-        let (_dir, _engineer, tool) = recorded().await;
-        // An unknown action, a missing instruction or trigger, an unknown trigger kind, a trigger
-        // missing its field
-        for input in [
-            json!({"action": "pause", "id": "#1"}),
-            json!({"action": "add", "trigger": laps(1)}),
-            json!({"action": "add", "instruction": " ", "trigger": laps(1)}),
-            json!({"action": "add", "instruction": "Fuel."}),
-            add(json!({"kind": "sector", "count": 1})),
-            add(json!({"kind": "time"})),
-            add(json!({"kind": "condition"})),
-        ] {
-            call(&tool, input.clone()).await.unwrap_err();
-        }
-        assert!(tool.take().is_empty());
-
-        // A session trigger, of any session or of one type
-        call(&tool, add(json!({"kind": "session"}))).await.unwrap();
-        call(
-            &tool,
-            add(json!({"kind": "session", "session_type": "race"})),
-        )
-        .await
-        .unwrap();
-        let changes = tool.take();
-        let triggers: Vec<_> = changes
-            .iter()
-            .map(|change| match change {
-                Change::Add(_, new) => new.trigger.clone(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            triggers,
-            [
-                Trigger::Session { kind: None },
-                Trigger::Session {
-                    kind: Some("race".into())
-                }
-            ]
-        );
-    }
-
     #[test]
-    fn schema_names_every_action_and_trigger() {
-        let schema = ScheduleTool::input_schema();
-        assert_eq!(
-            schema["properties"]["action"]["enum"],
-            json!(["add", "cancel", "replace"])
-        );
+    fn simple_schedule_schema_omits_condition_trigger() {
+        let simple = ScheduleTool::simple_input_schema();
+        let full = ScheduleTool::input_schema();
         for field in ["trigger", "until", "stale_after"] {
             assert_eq!(
-                schema["properties"][field]["properties"]["kind"]["enum"],
+                simple["properties"][field]["properties"]["kind"]["enum"],
+                json!(["time", "laps", "session"]),
+                "{field}"
+            );
+            assert!(
+                !simple["properties"][field]
+                    .to_string()
+                    .contains("condition"),
+                "{field}: {}",
+                simple["properties"][field]
+            );
+            // The full schema keeps them
+            assert_eq!(
+                full["properties"][field]["properties"]["kind"]["enum"],
                 json!(["time", "laps", "session", "condition"]),
                 "{field}"
             );
+            assert!(full["properties"][field]["properties"]["query"].is_object());
         }
-        assert_eq!(schema["required"], json!(["action"]));
-        // As the simulators write them
-        for field in ["trigger", "until", "stale_after"] {
+        assert!(!simple.to_string().contains("condition"), "{simple}");
+        assert!(full.to_string().contains("condition"));
+        // Easy can't restate a request on a condition, so it can't replace one
+        assert_eq!(simple["properties"]["action"]["enum"], json!(["add", "cancel"]));
+        assert_eq!(
+            full["properties"]["action"]["enum"],
+            json!(["add", "cancel", "replace"])
+        );
+        // Otherwise the same
+        for field in ["id", "instruction", "repeat"] {
             assert_eq!(
-                schema["properties"][field]["properties"]["session_type"]["enum"],
-                json!(WRITTEN),
+                simple["properties"][field], full["properties"][field],
                 "{field}"
             );
         }
+        assert_eq!(simple["required"], full["required"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

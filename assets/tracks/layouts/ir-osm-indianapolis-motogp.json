@@ -1,0 +1,137 @@
+{
+  "name": "Indianapolis Motor Speedway - Bike - 2009",
+  "length": 4168,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1798,
+      "marker": 0.187,
+      "end": 0.1942,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 2,
+      "start": 0.199,
+      "marker": 0.2134,
+      "end": 0.2218,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2278,
+      "marker": 0.2338,
+      "end": 0.265,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.2745,
+      "marker": 0.2817,
+      "end": 0.3057,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.3273,
+      "marker": 0.3369,
+      "end": 0.3453,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 6,
+      "start": 0.3741,
+      "marker": 0.386,
+      "end": 0.422,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 7,
+      "start": 0.428,
+      "marker": 0.4352,
+      "end": 0.458,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.5863,
+      "marker": 0.5935,
+      "end": 0.6006,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 9,
+      "start": 0.6186,
+      "marker": 0.6318,
+      "end": 0.6366,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.639,
+      "marker": 0.6438,
+      "end": 0.6582,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 11,
+      "start": 0.6702,
+      "marker": 0.6762,
+      "end": 0.7026,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.7313,
+      "marker": 0.7469,
+      "end": 0.7925,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 13,
+      "start": 0.8248,
+      "marker": 0.8332,
+      "end": 0.8404,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 14,
+      "start": 0.8572,
+      "marker": 0.8716,
+      "end": 0.8788,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 15,
+      "start": 0.8956,
+      "marker": 0.9052,
+      "end": 0.9399,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 16,
+      "start": 0.9459,
+      "marker": 0.9555,
+      "end": 0.9603,
+      "direction": 1,
+      "scale": 5
+    }
+  ],
+  "pitentry": 0.964,
+  "pitexit": 0.036
+}

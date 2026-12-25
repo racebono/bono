@@ -2,7 +2,7 @@
 
 use crate::{
     account::{Account, Status},
-    app::topbar::{pick, setup_label, size_text},
+    app::topbar::{combo, setup_label, size_text},
     config::{
         ClaudeConfig, Config, ModelConfig, ModelProvider, OllamaConfig, OpenAiConfig, Setting,
     },
@@ -129,7 +129,8 @@ impl ProviderTopbar {
         }
     }
 
-    pub fn update(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut Config) {
+    /// Renders the `Settings → Provider` tab using `egui::ComboBox` pickers.
+    pub fn update_modal(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut Config) {
         let model = config.get().model.clone();
         let provider = *model.provider();
         self.refetch(&model);
@@ -137,7 +138,7 @@ impl ProviderTopbar {
 
         config.maybe_update(|raw| {
             let mut changed = raw.model.edit_provider(provider, |provider| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(t!("provider.label"));
                     let mut cloud_option = ui
                         .selectable_value(
@@ -320,6 +321,7 @@ impl ProviderTopbar {
         if check {
             self.models = None;
             self.cloud = None;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -337,26 +339,36 @@ impl ProviderTopbar {
             config.workspace_id.set(workspace_id);
             changed = true;
         }
-        changed |= self.model(rt, ui, config.model().clone(), &mut config.model);
-        changed |= pick(
+        changed |= self.model_combo(
+            rt,
             ui,
+            "claude_model",
+            config.model().clone(),
+            &mut config.model,
+        );
+        let ttl_options = [
+            crate::config::ClaudeCacheTtl::FiveMinutes,
+            crate::config::ClaudeCacheTtl::OneHour,
+        ]
+        .map(|ttl| (ttl, ttl.as_str().to_owned()));
+        changed |= combo(
+            ui,
+            "claude_cache_ttl",
             t!("provider.cache_ttl"),
             *config.cache_ttl(),
             &mut config.cache_ttl,
-            [
-                crate::config::ClaudeCacheTtl::FiveMinutes,
-                crate::config::ClaudeCacheTtl::OneHour,
-            ]
-            .map(|ttl| (ttl, ttl.as_str().to_owned())),
+            ttl_options,
             |ttl| ttl.as_str().to_owned(),
         )
         .changed();
-        changed |= pick(
+        let effort_options = CLAUDE_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort)));
+        changed |= combo(
             ui,
+            "claude_effort",
             t!("provider.effort"),
             config.effort().clone(),
             &mut config.effort,
-            CLAUDE_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort))),
+            effort_options,
             |effort| effort_name(effort),
         )
         .on_hover_text(t!("provider.claude_effort_hover"))
@@ -370,18 +382,19 @@ impl ProviderTopbar {
         )
         .on_hover_text(t!("provider.max_tokens_hover"))
         .changed();
-        changed |= config.compaction.edit(*config.compaction(), |compaction| {
-            ui.checkbox(compaction, t!("provider.compaction"))
-                .on_hover_text(t!("provider.compaction_hover"))
-                .changed()
-        });
         changed
     }
 
     fn openai(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut OpenAiConfig) -> bool {
         let mut changed = self.base_url(ui, config);
         changed |= self.openai_api_key(ui, config);
-        changed |= self.model(rt, ui, config.model().clone(), &mut config.model);
+        changed |= self.model_combo(
+            rt,
+            ui,
+            "openai_model",
+            config.model().clone(),
+            &mut config.model,
+        );
         // The model's own levels, when the server lists them: any, otherwise. One picked before
         // that the model doesn't list stays picked (the list may be wrong), but is pointed out
         let listed = self.listed_efforts(rt, config.model());
@@ -391,19 +404,22 @@ impl ProviderTopbar {
                 .collect(),
             None => OPENAI_EFFORTS.map(str::to_owned).to_vec(),
         };
-        changed |= pick(
+        let options = efforts.into_iter().map(|effort| {
+            let name = effort_name(&effort);
+            (effort, name)
+        });
+        let other = |effort: &String| match listed {
+            Some(_) => t!("provider.effort_unlisted", effort = effort_name(effort)),
+            None => effort_name(effort),
+        };
+        changed |= combo(
             ui,
+            "openai_effort",
             t!("provider.effort"),
             config.effort().clone(),
             &mut config.effort,
-            efforts.into_iter().map(|effort| {
-                let name = effort_name(&effort);
-                (effort, name)
-            }),
-            |effort| match listed {
-                Some(_) => t!("provider.effort_unlisted", effort = effort_name(effort)),
-                None => effort_name(effort),
-            },
+            options,
+            other,
         )
         .on_hover_text(t!("provider.openai_effort_hover"))
         .changed();
@@ -421,13 +437,21 @@ impl ProviderTopbar {
 
     fn ollama(&mut self, rt: &Handle, ui: &mut egui::Ui, config: &mut OllamaConfig) -> bool {
         let mut changed = self.host(ui, config);
-        changed |= self.model(rt, ui, config.model().clone(), &mut config.model);
-        changed |= pick(
+        changed |= self.model_combo(
+            rt,
             ui,
+            "ollama_model",
+            config.model().clone(),
+            &mut config.model,
+        );
+        let effort_options = OLLAMA_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort)));
+        changed |= combo(
+            ui,
+            "ollama_effort",
             t!("provider.effort"),
             config.effort().clone(),
             &mut config.effort,
-            OLLAMA_EFFORTS.map(|effort| (effort.to_owned(), effort_name(effort))),
+            effort_options,
             |effort| effort_name(effort),
         )
         .on_hover_text(t!("provider.ollama_effort_hover"))
@@ -450,17 +474,19 @@ impl ProviderTopbar {
         )
         .on_hover_text(t!("provider.max_tokens_hover"))
         .changed();
-        changed |= pick(
+        let other = |keep_alive: &Option<f64>| match keep_alive {
+            Some(seconds) if *seconds < 0.0 => t!("provider.keep_forever").into(),
+            Some(seconds) => t!("provider.keep_seconds", seconds = seconds),
+            None => t!("provider.keep_default").into(),
+        };
+        changed |= combo(
             ui,
+            "ollama_keep_loaded",
             t!("provider.keep_loaded"),
             *config.keep_alive(),
             &mut config.keep_alive,
             keep_alive_options(),
-            |keep_alive| match keep_alive {
-                Some(seconds) if *seconds < 0.0 => t!("provider.keep_forever").into(),
-                Some(seconds) => t!("provider.keep_seconds", seconds = seconds),
-                None => t!("provider.keep_default").into(),
-            },
+            other,
         )
         .on_hover_text(t!("provider.keep_loaded_hover"))
         .changed();
@@ -535,6 +561,69 @@ impl ProviderTopbar {
         true
     }
 
+    /// The model, picked via `egui::ComboBox` with a sibling Refresh button (for Settings modal).
+    fn model_combo(
+        &mut self,
+        rt: &Handle,
+        ui: &mut egui::Ui,
+        id: &str,
+        current: String,
+        setting: &mut Setting<String>,
+    ) -> bool {
+        let mut refresh = false;
+        let changed = setting.edit(current, |model| {
+            let before = model.clone();
+            ui.horizontal(|ui| {
+                ui.label(format!("{}:", t!("provider.model_label")));
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text(model.as_str())
+                    .show_ui(ui, |ui| {
+                        match self
+                            .models
+                            .as_mut()
+                            .and_then(|models| models.list.update(rt))
+                        {
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(t!("provider.looking_for_models"));
+                                });
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, format!("{e:#}"));
+                            }
+                            Some(Ok(models)) if models.is_empty() => {
+                                ui.label(t!("provider.no_models"));
+                            }
+                            Some(Ok(models)) => {
+                                for option in models.iter() {
+                                    let text = match option.size {
+                                        Some(size) => {
+                                            format!("{} ({})", option.name, size_text(size))
+                                        }
+                                        None => option.name.clone(),
+                                    };
+                                    ui.selectable_value(model, option.name.clone(), text);
+                                }
+                            }
+                        }
+                    });
+                if ui.button(t!("provider.refresh")).clicked() {
+                    refresh = true;
+                }
+            });
+            *model != before
+        });
+
+        // Asked again next frame
+        if refresh {
+            self.models = None;
+            self.cloud = None;
+            ui.ctx().request_repaint();
+        }
+        changed
+    }
+
     /// The model, picked from the provider's.
     fn model(
         &mut self,
@@ -587,6 +676,7 @@ impl ProviderTopbar {
         if refresh {
             self.models = None;
             self.cloud = None;
+            ui.ctx().request_repaint();
         }
         changed
     }
@@ -729,11 +819,12 @@ impl ProviderTopbar {
         if check {
             self.cloud = None;
             self.models = None;
+            ui.ctx().request_repaint();
         }
     }
 
     /// What's left of the account's allowance (this week's, or the trial's), warning when it
-    /// runs low.
+    /// runs low; and, only once it runs low, of the week's deep analysis.
     fn show_allowance(&mut self, rt: &Handle, ui: &mut egui::Ui) {
         let Some(entitlement) = self.allowance(rt) else {
             return;
@@ -751,14 +842,14 @@ impl ProviderTopbar {
             self.allowance = None;
             return;
         }
-        let Some((text, warning)) = allowance_text(entitlement) else {
-            return;
-        };
-        if warning {
-            let warn = ui.visuals().warn_fg_color;
-            ui.colored_label(warn, format!("{} {text}", egui_phosphor::bold::WARNING));
-        } else {
-            ui.weak(text);
+        let lines = [allowance_text(entitlement), hard_text(entitlement)];
+        for (text, warning) in lines.into_iter().flatten() {
+            if warning {
+                let warn = ui.visuals().warn_fg_color;
+                ui.colored_label(warn, format!("{} {text}", egui_phosphor::bold::WARNING));
+            } else {
+                ui.weak(text);
+            }
         }
     }
 
@@ -812,6 +903,37 @@ impl ProviderTopbar {
         allowance.last.as_ref()
     }
 
+    /// Advances any in-flight provider lookups (cloud access, allowance, model list) without
+    /// starting new network requests.
+    pub fn poll(&mut self, rt: &Handle) {
+        if let Some(cloud) = &mut self.cloud {
+            let _ = cloud.authorized.update(rt);
+        }
+        if let Some(allowance) = &mut self.allowance
+            && let Some(Ok(entitlement)) = allowance.entitlement.update(rt)
+        {
+            allowance.last = Some(entitlement.clone());
+        }
+        if let Some(models) = &mut self.models {
+            let _ = models.list.update(rt);
+        }
+    }
+
+    /// Whether a cloud-access, allowance, or model-list lookup is currently in flight.
+    pub fn has_pending_work(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|c| matches!(c.authorized, MaybeDone::Task(_)))
+            || self
+                .allowance
+                .as_ref()
+                .is_some_and(|a| matches!(a.entitlement, MaybeDone::Task(_)))
+            || self
+                .models
+                .as_ref()
+                .is_some_and(|m| matches!(m.list, MaybeDone::Task(_)))
+    }
+
     /// Whether the provider picked can't be used yet: Claude, without credentials, or Bono Cloud,
     /// without an account that may use it.
     pub fn needs_setup(&mut self, rt: &Handle, config: &Config) -> bool {
@@ -852,6 +974,17 @@ fn allowance_text(entitlement: &Entitlement) -> Option<(String, bool)> {
         )
     };
     Some((text, low))
+}
+
+/// What's said of the week's deep analysis, and whether it's a warning: nothing until 80% of it
+/// is used, a warning once it's used up.
+fn hard_text(entitlement: &Entitlement) -> Option<(String, bool)> {
+    let hard = entitlement.week.as_ref()?.hard.as_ref()?;
+    if hard.is_exhausted() {
+        return Some((t!("provider.bono_cloud_hard_exhausted").into(), true));
+    }
+    hard.is_low()
+        .then(|| (t!("provider.bono_cloud_hard_low").into(), false))
 }
 
 /// How long until `at` (RFC 3339), roughly, as the pilot reads it.
@@ -1087,33 +1220,43 @@ mod tests {
         assert!(topbar.cloud.is_none());
     }
 
-    /// The line shown for what the website answers.
-    fn text(answer: serde_json::Value) -> Option<(String, bool)> {
-        allowance_text(&serde_json::from_value(answer).unwrap())
-    }
-
     #[test]
-    fn allowance_warns_only_when_it_runs_low() {
-        for status in ["active", "grace"] {
-            let week = |hours: f64| text(json!({"status": status, "estimatedHoursLeft": hours}));
-            let left = t!(
-                "provider.bono_cloud_hours_left",
-                hours = "8.0",
-                resets = "?"
-            );
-            assert_eq!(week(8.0), Some((left, false)));
-            let low = t!(
-                "provider.bono_cloud_allowance_low",
-                hours = "0.0",
-                resets = "?"
-            );
-            assert_eq!(week(0.0), Some((low, true)));
-            assert_eq!(text(json!({"status": status})), None);
-        }
-
-        let trial = |hours: f64| text(json!({"status": "trial", "estimatedHoursLeft": hours}));
-        let left = |hours| t!("provider.bono_cloud_trial_hours_left", hours = hours);
-        assert_eq!(trial(2.0), Some((left("2.0"), false)));
-        assert_eq!(trial(0.0), Some((left("0.0"), true)));
+    fn deep_analysis_is_shown_only_from_80_percent_used() {
+        let week = |hard: serde_json::Value| {
+            json!({"used": 200, "budget": 1000, "reserved": 0,
+                "startedAt": "2026-11-30T00:00:00.000Z", "resetsAt": "2026-12-07T00:00:00.000Z",
+                "hard": hard})
+        };
+        let hard = |hard: serde_json::Value| {
+            let entitlement = json!({"status": "active", "week": week(hard)});
+            hard_text(&serde_json::from_value(entitlement).unwrap())
+        };
+        let low = Some((t!("provider.bono_cloud_hard_low").to_owned(), false));
+        let used_up = Some((t!("provider.bono_cloud_hard_exhausted").to_owned(), true));
+        // From older websites, or uncapped
+        let older: Entitlement = serde_json::from_value(json!({"status": "active"})).unwrap();
+        assert_eq!(hard_text(&older), None);
+        let mut no_hard = week(json!(null));
+        no_hard.as_object_mut().unwrap().remove("hard");
+        let older = json!({"status": "active", "week": no_hard});
+        assert_eq!(hard_text(&serde_json::from_value(older).unwrap()), None);
+        // Uncapped / absent
+        assert_eq!(hard(json!(null)), None);
+        // At the top level, where no website sends it
+        let top = json!({"status": "active", "week": week(json!(null)),
+            "hard": {"used": 100, "budget": 100, "exhausted": true}});
+        assert_eq!(hard_text(&serde_json::from_value(top).unwrap()), None);
+        assert_eq!(
+            hard(json!({"budget": 600, "used": 100, "remaining": 500, "exhausted": false})),
+            None
+        );
+        assert_eq!(
+            hard(json!({"budget": 600, "used": 600, "remaining": 0, "exhausted": true})),
+            Some((t!("provider.bono_cloud_hard_exhausted").to_owned(), true))
+        );
+        assert_eq!(hard(json!({"used": 79, "budget": 100})), None);
+        assert_eq!(hard(json!({"used": 80, "budget": 100})), low);
+        assert_eq!(hard(json!({"used": 100, "budget": 100})), used_up);
+        assert_eq!(hard(json!({"used": 10, "budget": 100, "exhausted": true})), used_up);
     }
 }

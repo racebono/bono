@@ -1,0 +1,84 @@
+{
+  "name": "Circuit Zolder - Grand Prix",
+  "length": 3954.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0632,
+      "end": 0.1037,
+      "marker": 0.0834,
+      "number": 1,
+      "name": "Eerste Linkse"
+    },
+    {
+      "start": 0.1265,
+      "end": 0.172,
+      "marker": 0.1492,
+      "number": 2,
+      "name": "Sterrenwachtbocht"
+    },
+    {
+      "start": 0.1722,
+      "end": 0.2276,
+      "marker": 0.1999,
+      "number": 3,
+      "name": "Kanaalbocht"
+    },
+    {
+      "start": 0.2656,
+      "end": 0.3035,
+      "marker": 0.2845,
+      "number": 4,
+      "name": "Lucien Bianchibocht"
+    },
+    {
+      "start": 0.435,
+      "end": 0.4679,
+      "marker": 0.4515,
+      "number": 5,
+      "name": "Kleine Chicane"
+    },
+    {
+      "start": 0.5109,
+      "end": 0.5463,
+      "marker": 0.5286,
+      "number": 6,
+      "name": "Butte"
+    },
+    {
+      "start": 0.5716,
+      "end": 0.6196,
+      "marker": 0.5956,
+      "number": 7,
+      "name": "Villeneuve"
+    },
+    {
+      "start": 0.631,
+      "end": 0.6626,
+      "marker": 0.6468,
+      "number": 8,
+      "name": "Terlamenbocht"
+    },
+    {
+      "start": 0.7461,
+      "end": 0.7714,
+      "marker": 0.7588,
+      "number": 9,
+      "name": "Bolderbergbocht"
+    },
+    {
+      "start": 0.7716,
+      "end": 0.7967,
+      "marker": 0.7841,
+      "number": 10,
+      "name": "Jochen Rindtbocht"
+    },
+    {
+      "start": 0.8928,
+      "end": 0.9358,
+      "marker": 0.9143,
+      "number": 11,
+      "name": "Ickxbocht"
+    }
+  ]
+}

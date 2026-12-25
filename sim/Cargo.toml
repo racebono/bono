@@ -1,14 +1,24 @@
 [package]
 name = "bono-sim"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 publish = false
 
 # The simulator data shared by the app and the simulator plugins: the C structs in `include/bono`,
 # the database schema they're stored in, and the recorder the plugins write it with.
 [dependencies]
+bono-vfs = { git = "https://github.com/racebono/bono-vfs", rev = "2f5e480984b1a0b4a8b8b7de4779d4acb91b42ce", default-features = false }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 bindgen = "0.72.1"

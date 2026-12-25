@@ -1,0 +1,90 @@
+{
+  "source": [
+    "Universal physics-anchored priors for Bono's strategy engine across all sims, classes, and compounds. Class-specific duplicates were removed in favour of universal `generic` curves plus live online calibration (pure-litre load scaled by live L/VE% on energy cars, kind-shared `our_age`, field-shared saturating track evolution, live per-corner cold-tyre warmup, and weekend/local history digests).",
+    "Curves are at strategy::priors::KNOTS [0, 0.05, 0.09, 0.125, 0.4, 0.6, 1.0], linear between them. pace: log lap-time offset from a dry slick on a dry track. age_slope: log lap time per lap of effective tyre age (flat 0.0003 dry_slick mean >= 1e-4 with 0.00045 sd at knot 0 so +-2 SD covers 0..0.0012 while regularizing against mid-stint damp/traffic confounds). wear: log of % per lap of the most-worn tyre at tyre-wear multiplier 1.",
+    "Load: universal pure-litre prior 0.000255 ± 0.000064 per L (25% spread around measured LMP2 0.000255 ± 0.000013 on 2279 laps). Energy cars convert to per-%VE using our own live L/VE% ratio, falling back to per_energy_pct 0.0003 ± 0.0003 only before clean green laps measure that ratio.",
+    "Pit costs: lane_loss_s 27.5 ± 10.0 s is hand-seeded net of typical cold-tyre out-lap warmup (~5.4 s below the prior 32.9 s Imola median, pending re-generation via writes_shipped_priors); stationary service shapes keep measured fuel (1.90 L/s, 18.5 s tyres) and energy (2.38 %/s, 14.0 s tyres) priors.",
+    "Warmup: universal thermal cold-tyre prior (rho 0.70 per-lap deficit retention, g_log_per_c 0.0020 ± 0.0010 per °C below the 25%-of-t_ss operating-window deadband, blanket 80 °C, fallback steady-state 90 °C dry / 52 °C wet), calibrated live per session from carcass/optimal temperatures or cold post-stop lap residuals.",
+    "Passing and rival stop_model keep the offline-fitted priors from D:\\LMUData (excluding held-out scenarios)."
+  ],
+  "generic": {
+    "pace": {
+      "dry_slick": {
+        "mean": [0.0, 0.00288, 0.035, 0.14, 0.22, 0.32, 0.45],
+        "sd": [0.015, 0.02, 0.03, 0.04, 0.032, 0.06, 0.09]
+      },
+      "wet": {
+        "mean": [0.06, 0.07, 0.083, 0.0919, 0.107, 0.157, 0.163],
+        "sd": [0.025, 0.04, 0.038, 0.038, 0.026, 0.035, 0.06]
+      }
+    },
+    "age_slope": {
+      "dry_slick": {
+        "mean": [0.0003, 0.0003, 0.0003, 0.0003, 0.0003, 0.0003, 0.0003],
+        "sd": [0.00045, 0.0006, 0.0012, 0.0015, 0.0015, 0.0015, 0.0015]
+      },
+      "wet": {
+        "mean": [0.003, 0.0015, 0.001, 0.0006, 0.0006, 0.00153, 0.0006],
+        "sd": [0.004, 0.003, 0.002, 0.0015, 0.0012, 0.0015, 0.0015]
+      }
+    },
+    "wear": {
+      "dry_slick": {
+        "mean": [-0.388, -0.511, -0.608, -0.693, -0.916, -1.05, -1.204],
+        "sd": [0.5, 0.6, 0.65, 0.7, 0.8, 0.8, 0.8]
+      },
+      "wet": {
+        "mean": [0.693, -0.916, -0.746, -0.598, -1.19, -1.386, -1.609],
+        "sd": [0.9, 0.6, 0.55, 0.5, 0.4, 0.6, 0.7]
+      }
+    }
+  },
+  "classes": {},
+  "load": {
+    "per_litre": 0.000255,
+    "per_litre_sd": 0.000064,
+    "per_energy_pct": 0.0003,
+    "per_energy_pct_sd": 0.0003
+  },
+  "pit": {
+    "lane_loss_s": 27.5,
+    "lane_loss_sd_s": 10.0,
+    "refuel_rate_l_per_s": 1.9,
+    "refuel_rate_sd_l_per_s": 0.068,
+    "energy_rate_pct_per_s": 2.38,
+    "tyre_change_s": 18.5,
+    "tyre_change_sd_s": 1.3,
+    "tyres_after_fuel": true,
+    "energy_tyre_change_s": 14.0,
+    "energy_tyre_change_sd_s": 1.0,
+    "energy_tyres_after_fill": true,
+    "repair_s_per_severity": 5.0
+  },
+  "warmup": {
+    "rho": 0.7,
+    "g_log_per_c": 0.002,
+    "g_log_per_c_sd": 0.001,
+    "blanket_c": 80.0,
+    "default_t_ss_dry_c": 90.0,
+    "default_t_ss_wet_c": 52.0
+  },
+  "passing": {
+    "intercept": -3.97,
+    "intercept_sd": 0.75,
+    "per_pace_delta_s": 2.04,
+    "per_pace_delta_sd": 1.6,
+    "duel_loss_s": 0.75,
+    "min_blocked_gap_s": 0.4
+  },
+  "stop_model": {
+    "mean": {
+      "lambda": 0.5,
+      "phi": -0.988,
+      "kappa": 1.0,
+      "delta": 1.35,
+      "bias": -1.43,
+      "use_fuel_only_timing": true
+    },
+    "sd": [0.25, 0.25, 0.5, 0.52, 0.63]
+  }
+}

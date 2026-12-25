@@ -1,0 +1,77 @@
+{
+  "name": "Brands Hatch Circuit - Grand Prix - Grand Prix",
+  "length": 3916.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0511,
+      "end": 0.097,
+      "marker": 0.0741,
+      "number": 1,
+      "name": "Paddock Hill Bend"
+    },
+    {
+      "start": 0.1404,
+      "end": 0.1711,
+      "marker": 0.1557,
+      "number": 2,
+      "name": "Druids"
+    },
+    {
+      "start": 0.2094,
+      "end": 0.2324,
+      "marker": 0.2209,
+      "number": 3,
+      "name": "Graham Hill Bend"
+    },
+    {
+      "start": 0.2937,
+      "end": 0.3371,
+      "marker": 0.3154,
+      "number": 4,
+      "name": "Surtees"
+    },
+    {
+      "start": 0.498,
+      "end": 0.5414,
+      "marker": 0.5197,
+      "number": 5,
+      "name": "Hawthorns"
+    },
+    {
+      "start": 0.5873,
+      "end": 0.6129,
+      "marker": 0.6001,
+      "number": 6,
+      "name": "Westfield"
+    },
+    {
+      "start": 0.6384,
+      "end": 0.6767,
+      "marker": 0.6575,
+      "number": 7,
+      "name": "Dingle Dell"
+    },
+    {
+      "start": 0.692,
+      "end": 0.7048,
+      "marker": 0.6984,
+      "number": 8,
+      "name": "Sheene"
+    },
+    {
+      "start": 0.7508,
+      "end": 0.7789,
+      "marker": 0.7649,
+      "number": 9,
+      "name": "Stirlings"
+    },
+    {
+      "start": 0.8248,
+      "end": 0.8759,
+      "marker": 0.8503,
+      "number": 10,
+      "name": "Clearways"
+    }
+  ]
+}

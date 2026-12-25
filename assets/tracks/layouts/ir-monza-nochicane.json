@@ -1,0 +1,50 @@
+{
+  "name": "Autodromo Nazionale Monza - GP without chicanes",
+  "country": "Italy",
+  "length": 5720,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Curva Grande",
+      "start": 0.192308,
+      "end": 0.297203,
+      "marker": 0.244755
+    },
+    {
+      "number": 2,
+      "name": "Variante della Roggia",
+      "start": 0.358392,
+      "end": 0.392715,
+      "marker": 0.375553
+    },
+    {
+      "number": 3,
+      "name": "Lesmo 1",
+      "start": 0.423077,
+      "end": 0.454545,
+      "marker": 0.438811
+    },
+    {
+      "number": 4,
+      "name": "Lesmo 2",
+      "start": 0.477273,
+      "end": 0.515734,
+      "marker": 0.496503
+    },
+    {
+      "number": 5,
+      "name": "Ascari",
+      "start": 0.676834,
+      "end": 0.734194,
+      "marker": 0.705514
+    },
+    {
+      "number": 6,
+      "name": "Curva Parabolica",
+      "start": 0.878869,
+      "end": 0.971953,
+      "marker": 0.925411
+    }
+  ]
+}

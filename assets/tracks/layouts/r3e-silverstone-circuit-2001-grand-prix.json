@@ -1,0 +1,98 @@
+{
+  "name": "Silverstone Circuit - 2001 - Grand Prix",
+  "length": 5141.0,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "start": 0.0537,
+      "end": 0.1089,
+      "marker": 0.0813,
+      "number": 1,
+      "name": "Copse"
+    },
+    {
+      "start": 0.1614,
+      "end": 0.2161,
+      "marker": 0.1887,
+      "number": 2,
+      "name": "Maggotts"
+    },
+    {
+      "start": 0.2163,
+      "end": 0.2696,
+      "marker": 0.2429,
+      "number": 3,
+      "name": "Becketts"
+    },
+    {
+      "start": 0.2782,
+      "end": 0.3015,
+      "marker": 0.2898,
+      "number": 4,
+      "name": "Chapel"
+    },
+    {
+      "start": 0.4264,
+      "end": 0.4799,
+      "marker": 0.4531,
+      "number": 5,
+      "name": "Stowe"
+    },
+    {
+      "start": 0.5295,
+      "end": 0.5487,
+      "marker": 0.5391,
+      "number": 6,
+      "name": "Vale"
+    },
+    {
+      "start": 0.5489,
+      "end": 0.6088,
+      "marker": 0.5789,
+      "number": 7,
+      "name": "Club"
+    },
+    {
+      "start": 0.6649,
+      "end": 0.7051,
+      "marker": 0.685,
+      "number": 8,
+      "name": "Abbey"
+    },
+    {
+      "start": 0.7281,
+      "end": 0.7586,
+      "marker": 0.7433,
+      "number": 9,
+      "name": "Bridge"
+    },
+    {
+      "start": 0.7757,
+      "end": 0.8063,
+      "marker": 0.791,
+      "number": 10,
+      "name": "Priory"
+    },
+    {
+      "start": 0.8267,
+      "end": 0.8485,
+      "marker": 0.8376,
+      "number": 11,
+      "name": "Brooklands"
+    },
+    {
+      "start": 0.8487,
+      "end": 0.9006,
+      "marker": 0.8746,
+      "number": 12,
+      "name": "Luffield"
+    },
+    {
+      "start": 0.9383,
+      "end": 0.9613,
+      "marker": 0.9498,
+      "number": 13,
+      "name": "Woodcote"
+    }
+  ]
+}

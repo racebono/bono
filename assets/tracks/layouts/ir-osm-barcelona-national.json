@@ -1,0 +1,105 @@
+{
+  "name": "Circuit de Barcelona Catalunya - National",
+  "length": 2911.7,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.1662,
+      "marker": 0.1834,
+      "end": 0.2211,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 2,
+      "start": 0.2417,
+      "marker": 0.2537,
+      "end": 0.2691,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 3,
+      "start": 0.2742,
+      "marker": 0.2879,
+      "end": 0.2965,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.3531,
+      "marker": 0.3788,
+      "end": 0.4045,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 5,
+      "start": 0.5639,
+      "marker": 0.5759,
+      "end": 0.6273,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 6,
+      "start": 0.6307,
+      "marker": 0.6341,
+      "end": 0.6376,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.6496,
+      "marker": 0.6684,
+      "end": 0.6958,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 8,
+      "start": 0.6993,
+      "marker": 0.7027,
+      "end": 0.7095,
+      "direction": 0,
+      "scale": 2
+    },
+    {
+      "number": 9,
+      "start": 0.7164,
+      "marker": 0.7507,
+      "end": 0.7575,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 10,
+      "start": 0.7695,
+      "marker": 0.7781,
+      "end": 0.7901,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.7918,
+      "marker": 0.7952,
+      "end": 0.8004,
+      "direction": 1,
+      "scale": 1
+    },
+    {
+      "number": 12,
+      "start": 0.8261,
+      "marker": 0.8364,
+      "end": 0.8792,
+      "direction": 1,
+      "scale": 3
+    }
+  ],
+  "pitentry": 0.9194,
+  "pitexit": 0.0583
+}

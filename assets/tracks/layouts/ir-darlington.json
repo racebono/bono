@@ -1,0 +1,32 @@
+{
+  "name": "Darlington Raceway",
+  "country": "USA",
+  "length": 2106,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.10019,
+      "end": 0.250237,
+      "marker": 0.175214
+    },
+    {
+      "number": 2,
+      "start": 0.250712,
+      "end": 0.40076,
+      "marker": 0.325736
+    },
+    {
+      "number": 3,
+      "start": 0.60114,
+      "end": 0.751187,
+      "marker": 0.676163
+    },
+    {
+      "number": 4,
+      "start": 0.751662,
+      "end": 0.901709,
+      "marker": 0.826686
+    }
+  ]
+}

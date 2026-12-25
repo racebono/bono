@@ -1,0 +1,32 @@
+{
+  "name": "Lernerville Speedway",
+  "country": "USA",
+  "length": 588,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.164966,
+      "end": 0.304422,
+      "marker": 0.234694
+    },
+    {
+      "number": 2,
+      "start": 0.306122,
+      "end": 0.477891,
+      "marker": 0.392007
+    },
+    {
+      "number": 3,
+      "start": 0.664966,
+      "end": 0.819728,
+      "marker": 0.742347
+    },
+    {
+      "number": 4,
+      "start": 0.821429,
+      "end": 0.97619,
+      "marker": 0.89881
+    }
+  ]
+}

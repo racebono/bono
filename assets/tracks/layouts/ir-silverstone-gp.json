@@ -1,0 +1,99 @@
+{
+  "name": "[Legacy] Silverstone Circuit - 2008 - Grand Prix",
+  "country": "England",
+  "length": 5050,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "name": "Copse",
+      "start": 0.054653,
+      "end": 0.110891,
+      "marker": 0.082772
+    },
+    {
+      "number": 2,
+      "name": "Maggotts",
+      "start": 0.164356,
+      "end": 0.22,
+      "marker": 0.192178
+    },
+    {
+      "number": 3,
+      "name": "Becketts",
+      "start": 0.220198,
+      "end": 0.274455,
+      "marker": 0.247327
+    },
+    {
+      "number": 4,
+      "name": "Chapel",
+      "start": 0.283168,
+      "end": 0.306931,
+      "marker": 0.29505
+    },
+    {
+      "number": 5,
+      "name": "Stowe",
+      "start": 0.434059,
+      "end": 0.488515,
+      "marker": 0.461287
+    },
+    {
+      "number": 6,
+      "name": "Vale",
+      "start": 0.53901,
+      "end": 0.558614,
+      "marker": 0.548812
+    },
+    {
+      "number": 7,
+      "name": "Club",
+      "start": 0.558812,
+      "end": 0.619802,
+      "marker": 0.589307
+    },
+    {
+      "number": 8,
+      "name": "Abbey",
+      "start": 0.696634,
+      "end": 0.737624,
+      "marker": 0.717129
+    },
+    {
+      "number": 9,
+      "name": "Bridge",
+      "start": 0.76099,
+      "end": 0.792079,
+      "marker": 0.776535
+    },
+    {
+      "number": 10,
+      "name": "Priory",
+      "start": 0.809505,
+      "end": 0.840594,
+      "marker": 0.82505
+    },
+    {
+      "number": 11,
+      "name": "Brooklands",
+      "start": 0.851485,
+      "end": 0.873663,
+      "marker": 0.862574
+    },
+    {
+      "number": 12,
+      "name": "Luffield",
+      "start": 0.873861,
+      "end": 0.924752,
+      "marker": 0.899307
+    },
+    {
+      "number": 13,
+      "name": "Woodcote",
+      "start": 0.965149,
+      "end": 0.988515,
+      "marker": 0.976832
+    }
+  ]
+}

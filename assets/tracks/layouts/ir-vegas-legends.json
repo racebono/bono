@@ -1,0 +1,32 @@
+{
+  "name": "Las Vegas Motor Speedway - Legends Oval",
+  "country": "USA",
+  "length": 428,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.100467,
+      "end": 0.25,
+      "marker": 0.175234
+    },
+    {
+      "number": 2,
+      "start": 0.252336,
+      "end": 0.401869,
+      "marker": 0.327103
+    },
+    {
+      "number": 3,
+      "start": 0.602804,
+      "end": 0.752336,
+      "marker": 0.67757
+    },
+    {
+      "number": 4,
+      "start": 0.754673,
+      "end": 0.904206,
+      "marker": 0.829439
+    }
+  ]
+}

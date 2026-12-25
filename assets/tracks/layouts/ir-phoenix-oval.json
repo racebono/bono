@@ -1,0 +1,32 @@
+{
+  "name": "[Legacy] Phoenix Raceway - 2008 - Oval",
+  "country": "USA",
+  "length": 1623,
+  "source": "CrewChiefV4 (MIT)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.099815,
+      "end": 0.249538,
+      "marker": 0.174677
+    },
+    {
+      "number": 2,
+      "start": 0.250154,
+      "end": 0.399261,
+      "marker": 0.324707
+    },
+    {
+      "number": 3,
+      "start": 0.598891,
+      "end": 0.748614,
+      "marker": 0.673752
+    },
+    {
+      "number": 4,
+      "start": 0.74923,
+      "end": 0.898336,
+      "marker": 0.823783
+    }
+  ]
+}

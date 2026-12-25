@@ -1,0 +1,114 @@
+{
+  "name": "Road Atlanta - Short",
+  "length": 2832.4,
+  "source": "Bono track catalog (MIT); geometry © OpenStreetMap contributors (ODbL 1.0)",
+  "turn": [
+    {
+      "number": 1,
+      "start": 0.0823,
+      "marker": 0.1103,
+      "end": 0.1366,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 2,
+      "start": 0.1559,
+      "marker": 0.1611,
+      "end": 0.1734,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 3,
+      "start": 0.1926,
+      "marker": 0.2242,
+      "end": 0.2294,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 4,
+      "start": 0.2347,
+      "marker": 0.2434,
+      "end": 0.2522,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 5,
+      "start": 0.2644,
+      "marker": 0.2925,
+      "end": 0.3012,
+      "direction": 0,
+      "scale": 4
+    },
+    {
+      "number": 6,
+      "start": 0.338,
+      "marker": 0.3625,
+      "end": 0.3713,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 7,
+      "start": 0.3783,
+      "marker": 0.3853,
+      "end": 0.4063,
+      "direction": 0,
+      "scale": 4,
+      "name": "The Esses"
+    },
+    {
+      "number": 8,
+      "start": 0.4115,
+      "marker": 0.4343,
+      "end": 0.4483,
+      "direction": 1,
+      "scale": 3
+    },
+    {
+      "number": 9,
+      "start": 0.4571,
+      "marker": 0.4711,
+      "end": 0.5411,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 10,
+      "start": 0.746,
+      "marker": 0.7548,
+      "end": 0.7618,
+      "direction": 0,
+      "scale": 1
+    },
+    {
+      "number": 11,
+      "start": 0.767,
+      "marker": 0.7758,
+      "end": 0.7916,
+      "direction": 1,
+      "scale": 2
+    },
+    {
+      "number": 12,
+      "start": 0.8248,
+      "marker": 0.8318,
+      "end": 0.8529,
+      "direction": 1,
+      "scale": 4
+    },
+    {
+      "number": 13,
+      "start": 0.8861,
+      "marker": 0.9264,
+      "end": 0.9334,
+      "direction": 1,
+      "scale": 4
+    }
+  ],
+  "pitentry": 0.8214,
+  "pitexit": 0.1786
+}
