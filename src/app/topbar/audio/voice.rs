@@ -1162,7 +1162,7 @@ mod tests {
             );
             assert!(ArrayStr::<2>::from_str(entry.code).is_some());
         }
-        assert_eq!(recommended("en-US").unwrap().1, "en_US-mike-medium");
+        assert_eq!(recommended("en-US").unwrap().1, "en_US-libritts_r-medium");
         assert_eq!(recommended("es").unwrap().1, "es_ES-davefx-medium");
         assert_eq!(recommended("ja-JP").unwrap().1, "ja_JP-hi_fi_captain-medium");
         assert_eq!(recommended("ca-ES"), None);
