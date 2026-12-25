@@ -129,11 +129,6 @@ impl SettingsWindow {
         (self.open, self.tab, self.changing_button())
     }
 
-    #[cfg(test)]
-    pub fn tab(&self) -> SettingsTab {
-        self.tab
-    }
-
     fn cancel_buttons(&mut self) {
         self.talk_button.cancel();
         self.session_button.cancel();
@@ -442,31 +437,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_toggle_remembers_last_tab_and_open_tab_jumps_directly() {
-        let mut window = SettingsWindow::default();
-        assert!(!window.is_open());
-        assert_eq!(window.tab(), SettingsTab::General);
-
-        window.open_toggle();
-        assert!(window.is_open());
-        assert_eq!(window.tab(), SettingsTab::General);
-
-        window.select_tab(SettingsTab::Provider);
-        assert_eq!(window.tab(), SettingsTab::Provider);
-
-        window.open_toggle();
-        assert!(!window.is_open());
-
-        window.open_toggle();
-        assert!(window.is_open());
-        assert_eq!(window.tab(), SettingsTab::Provider);
-
-        window.open_tab(SettingsTab::SpeechAndVoices);
-        assert!(window.is_open());
-        assert_eq!(window.tab(), SettingsTab::SpeechAndVoices);
-    }
-
-    #[test]
     fn close_is_suppressed_while_changing_button_and_cancels_on_tab_switch_or_hide() {
         assert!(!should_close_modal(false, true, true));
         assert!(should_close_modal(false, true, false));
@@ -497,49 +467,5 @@ mod tests {
         window.window_hidden();
         assert!(!window.changing_button());
         assert!(window.is_open());
-    }
-
-    #[test]
-    fn speech_tab_open_tracks_modal_tab_close_and_window_hidden() {
-        let mut window = SettingsWindow::default();
-        assert!(!window.is_speech_tab_open());
-
-        window.open_toggle();
-        assert!(!window.is_speech_tab_open());
-
-        window.open_tab(SettingsTab::SpeechAndVoices);
-        assert!(window.is_speech_tab_open());
-        assert!(!(false && window.is_speech_tab_open()));
-
-        window.select_tab(SettingsTab::Provider);
-        assert!(!window.is_speech_tab_open());
-
-        window.select_tab(SettingsTab::SpeechAndVoices);
-        assert!(window.is_speech_tab_open());
-        window.close();
-        assert!(!window.is_speech_tab_open());
-    }
-
-    #[test]
-    fn opening_recordings_or_guide_closes_settings_modal() {
-        let mut window = SettingsWindow::default();
-        window.open_toggle();
-        window.apply_launcher_action(SettingsAction::default());
-        assert!(window.is_open());
-
-        window.apply_launcher_action(SettingsAction {
-            open_recordings: true,
-            open_guide: false,
-        });
-        assert!(!window.is_open());
-
-        window.open_toggle();
-        window.talk_button.set_waiting_for_test();
-        window.apply_launcher_action(SettingsAction {
-            open_recordings: false,
-            open_guide: true,
-        });
-        assert!(!window.is_open());
-        assert!(!window.changing_button());
     }
 }

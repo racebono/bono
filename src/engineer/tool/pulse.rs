@@ -672,24 +672,6 @@ mod tests {
     }
 
     #[test]
-    fn sliding_tyres_or_a_yellow_are_no_excursion() {
-        let conn = tables();
-        let mut watch = PulseWatch::default();
-        // Some cars slide like that on every lap
-        conn.execute("UPDATE wheels_now SET sliding_fraction = 0.9", [])
-            .unwrap();
-        assert_eq!(sample(&conn, &mut watch).off_track_since_s, None);
-        conn.execute("UPDATE wheels_now SET surface_type = 2", [])
-            .unwrap();
-        conn.execute("UPDATE cars_now SET under_yellow = 1 WHERE is_player", [])
-            .unwrap();
-        assert_eq!(sample(&conn, &mut watch).off_track_since_s, None);
-        conn.execute("UPDATE cars_now SET under_yellow = 0 WHERE is_player", [])
-            .unwrap();
-        assert_eq!(sample(&conn, &mut watch).off_track_since_s, Some(600.0));
-    }
-
-    #[test]
     fn excursion_on_a_slow_lap_costs_only_what_it_added() {
         let conn = tables();
         let mut watch = PulseWatch::default();

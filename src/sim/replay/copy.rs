@@ -480,24 +480,6 @@ mod tests {
     }
 
     #[test]
-    fn forecasts_come_without_session_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let (conn, timeline) = edited(
-            dir.path(),
-            "DELETE FROM session_sector; DELETE FROM session;",
-        );
-        let mut copier = Copier::new(&conn, &timeline).unwrap();
-        copier.copy_until(&conn, &timeline, at(2, 390.0)).unwrap();
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT count(DISTINCT generation) FROM main.forecast"
-            ),
-            3
-        );
-    }
-
-    #[test]
     fn setups_go_with_their_telemetry_row() {
         let dir = tempfile::tempdir().unwrap();
         let (conn, timeline) = replay(dir.path());

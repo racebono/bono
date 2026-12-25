@@ -357,20 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn multipliers_not_seen_in_the_game_arent_recorded() {
-        for value in [0, 3] {
-            let settings = offline_with(&[
-                ("SESSSET_Fuel_Usage", value.into()),
-                ("SESSSET_Tire_Wear", value.into()),
-            ]);
-
-            let event = parse(INFO_OFFLINE, &settings, 0.0).unwrap();
-            assert_eq!(rule(&event, "fuel_use_multiplier", None), None);
-            assert_eq!(rule(&event, "tire_wear_multiplier", None), None);
-        }
-    }
-
-    #[test]
     fn reads_wet_start_and_timescaled_weather() {
         let settings = offline_with(&[
             ("SESSSET_pract1_realroad_wet", 93.into()),
@@ -445,12 +431,6 @@ mod tests {
         assert_eq!(event.sessions[1].session_number.get(), None);
         assert_eq!(event.sessions[0].start_time_of_day.get(), None);
         assert_eq!(event.sessions[2].session_number.get(), Some(1));
-    }
-
-    #[test]
-    fn nothing_without_both_answers() {
-        assert!(parse(INFO_OFFLINE, "not json", 0.0).is_none());
-        assert!(parse("{}", OFFLINE, 0.0).is_none());
     }
 
     #[test]

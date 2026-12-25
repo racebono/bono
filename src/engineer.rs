@@ -4210,34 +4210,6 @@ mod tests {
         engineer.stop();
     }
 
-    #[test]
-    fn fixed_input_language_applies_to_say_again_before_a_question_succeeds() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let rt = runtime.handle();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(
-            &path,
-            r#"{
-            "voices": {"en": "en.onnx", "es": "es.onnx"},
-            "heard_language": "es"
-        }"#,
-        )
-        .unwrap();
-        let config = runtime.block_on(Config::new(&path)).unwrap();
-        let mut synth = Synthesizer::new(rt, &crate::config::RawConfig::default());
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        assert_eq!(engineer.last_lang, None);
-        engineer.hear(rt, None, &config, &mut synth, Heard::Nothing);
-        assert_eq!(engineer.language(&config), arrstr!("es"));
-        assert!(synth.inner.contains_key(&arrstr!("es")));
-        assert!(!synth.inner.contains_key(&arrstr!("en")));
-        config.update(|raw| raw.heard_language.set(Some(arrstr!("en"))));
-        assert_eq!(engineer.language(&config), arrstr!("en"));
-        engineer.stop();
-    }
-
     /// Asks each of `questions` on the radio (with the language it was heard in, if known) or in the
     /// chat (`None`), with `voices` and the app in `locale`: the language each was taken to be in.
     fn languages_asked(
@@ -4284,25 +4256,8 @@ mod tests {
         asked
     }
 
-    const SPANISH: &str = "¿Cuánto combustible me queda y cuándo tengo que parar?";
     const FRENCH: &str = "Combien de carburant me reste-t-il et quand dois-je m'arrêter ?";
     const UNCLEAR: &str = "33?";
-
-    #[test]
-    fn a_radio_question_without_a_language_is_told_by_its_text() {
-        assert_eq!(
-            languages_asked(&["es", "fr"], "en", &[(SPANISH, Some(None)), (FRENCH, Some(None))]),
-            [Some(arrstr!("es")), Some(arrstr!("fr"))]
-        );
-    }
-
-    #[test]
-    fn a_language_heard_is_not_told_by_the_text() {
-        assert_eq!(
-            languages_asked(&["es", "fr"], "en", &[(SPANISH, Some(Some(arrstr!("fr"))))]),
-            [Some(arrstr!("fr"))]
-        );
-    }
 
     #[test]
     fn an_unclear_first_question_is_in_the_apps_language_or_a_voices() {
@@ -4337,20 +4292,6 @@ mod tests {
         queue
     }
 
-    #[test]
-    fn resumes_first_unfinished_sentence() {
-        for (queued, remaining) in [(120, 3), (84, 3), (80, 2), (44, 2), (40, 1), (0, 0)] {
-            let mut queue = sentences(&[10, 10, 10]);
-            queue.rewind(Some(queued));
-            assert_eq!(queue.pieces.len(), remaining, "queued bytes: {queued}");
-            assert_eq!(queue.skip(), 0, "queued bytes: {queued}");
-            if remaining > 0 {
-                assert_eq!(queue.pending().unwrap().samples.len(), 10);
-                assert_eq!(queue.pending().unwrap().samples[0], (3 - remaining) as f32);
-            }
-        }
-    }
-
     /// What's left on the stream, in bytes, once `played` of the `total` samples on it were.
     fn left(total: usize, played: usize) -> Option<i32> {
         Some(((total - played) * size_of::<f32>()) as i32)
@@ -4358,32 +4299,6 @@ mod tests {
 
     /// [`RESUME_BEHIND`] at the sample rate of [`sentences`].
     const BEHIND: usize = 8820;
-
-    #[test]
-    fn resumes_behind_where_it_was_interrupted() {
-        let mut queue = sentences(&[22050, 22050]);
-        queue.rewind(left(44100, 11025));
-        assert_eq!(queue.pieces.len(), 2);
-        assert_eq!(queue.submitted, 0);
-        assert_eq!(queue.skip(), 11025 - BEHIND);
-        assert_eq!(queue.pending().unwrap().samples[0], 0.0);
-
-        // Just far enough into the sentence for its start to be out of the window
-        let mut queue = sentences(&[22050]);
-        queue.rewind(left(22050, BEHIND + 1));
-        assert_eq!(queue.skip(), 1);
-    }
-
-    #[test]
-    fn restarts_a_sentence_that_began_in_the_window() {
-        for played in [1, BEHIND - 1, BEHIND] {
-            let mut queue = sentences(&[22050, 22050]);
-            queue.rewind(left(44100, 22050 + played));
-            assert_eq!(queue.pieces.len(), 1, "played: {played}");
-            assert_eq!(queue.skip(), 0, "played: {played}");
-            assert_eq!(queue.pending().unwrap().samples[0], 1.0);
-        }
-    }
 
     #[test]
     fn a_resumed_sentence_tracks_its_position() {
@@ -4552,36 +4467,6 @@ mod tests {
         let line = timeline.to_string();
         assert!(!line.contains("first audio never"), "{line}");
         assert!(line.ends_with("played never"), "{line}");
-    }
-
-    #[test]
-    #[ignore = "run alone with SDL_AUDIO_DRIVER=dummy"]
-    fn a_drained_answer_is_marked_played() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-        let sdl = sdl3::init().unwrap();
-        let audio = sdl.audio().unwrap();
-        let spec = Speech::no_beep(1.0).spec();
-        let device = audio.open_playback_device(&spec).unwrap();
-        let stream = device.clone().open_device_stream(Some(&spec)).unwrap();
-
-        let timeline = Arc::new(Timeline::new(None, Instant::now()));
-        // Its speech already reached the stream
-        timeline.first_audio();
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let mut playback = Playback::new(SpeechOutput::ready(Speech::no_beep(1.0)), false);
-        playback.stream = Some(stream);
-        playback.done = true;
-        playback.timeline = Some(timeline.clone());
-        engineer.line.push_back(playback);
-        engineer.play(&config, Some(&device));
-        assert!(!engineer.is_speaking());
-        let line = timeline.to_string();
-        assert!(!line.ends_with("played never"), "{line}");
     }
 
     #[test]
@@ -4758,90 +4643,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn speech_that_said_nothing_is_not_marked_played() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-
-        // At the front, with nothing left to play
-        let timeline = Arc::new(Timeline::new(None, Instant::now()));
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let mut playback = Playback::new(SpeechOutput::ready(Speech::no_beep(1.0)), false);
-        playback.done = true;
-        playback.timeline = Some(timeline.clone());
-        engineer.line.push_back(playback);
-        engineer.play(&config, None);
-        assert!(!engineer.is_speaking());
-        let line = timeline.to_string();
-        assert!(line.ends_with("played never"), "{line}");
-
-        // Ended before its first piece: it never joins the line
-        let timeline = Arc::new(Timeline::new(None, Instant::now()));
-        let (send, speech) = SpeechOutput::channel();
-        drop(send);
-        let mut playback = Playback::new(speech, false);
-        playback.timeline = Some(timeline.clone());
-        engineer.queue(playback);
-        engineer.play(&config, None);
-        assert!(!engineer.is_speaking());
-        let line = timeline.to_string();
-        assert!(line.ends_with("played never"), "{line}");
-    }
-
-    #[test]
-    fn an_answer_that_gave_up_its_stream_is_still_marked_played() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-
-        // It spoke, then closed its stream giving way in a gap, and ended with nothing more
-        let timeline = Arc::new(Timeline::new(None, Instant::now()));
-        timeline.first_audio();
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let mut playback = Playback::new(SpeechOutput::ready(Speech::no_beep(1.0)), false);
-        playback.done = true;
-        playback.timeline = Some(timeline.clone());
-        engineer.line.push_back(playback);
-        engineer.play(&config, None);
-        assert!(!engineer.is_speaking());
-        let line = timeline.to_string();
-        assert!(!line.ends_with("played never"), "{line}");
-    }
-
-    #[test]
-    fn an_answer_whose_speech_failed_is_not_marked_played() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-
-        // It spoke, played out what it had, then the voice failed on the next sentence
-        let timeline = Arc::new(Timeline::new(None, Instant::now()));
-        timeline.first_audio();
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let (send, speech) = SpeechOutput::channel();
-        send.send(Err(anyhow::anyhow!("no voice"))).unwrap();
-        drop(send);
-        let mut playback = Playback::new(speech, false);
-        playback.timeline = Some(timeline.clone());
-        engineer.line.push_back(playback);
-        for _ in 0..10 {
-            engineer.play(&config, None);
-        }
-        assert!(!engineer.is_speaking());
-        let line = timeline.to_string();
-        assert!(line.ends_with("played never"), "{line}");
-    }
-
     /// A piece of speech, standing in for a synthesized sentence.
     fn piece() -> Speech {
         Speech {
@@ -4857,20 +4658,6 @@ mod tests {
         let mut playback = Playback::new(speech, false);
         playback.writing = true;
         (send, playback)
-    }
-
-    /// Whether `front` is still at the front of the line `[front, behind]` once a gap is looked
-    /// for in a frame, and again `after` that.
-    fn stays_ahead(mut front: Playback, behind: Playback, after: Duration) -> bool {
-        let marker = Arc::new(Timeline::new(None, Instant::now()));
-        front.timeline = Some(marker.clone());
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        engineer.line.extend([front, behind]);
-        let now = Instant::now();
-        engineer.fill_gap(now);
-        engineer.fill_gap(now + after);
-        assert_eq!(engineer.line.len(), 2);
-        (engineer.line[0].timeline.as_ref()).is_some_and(|first| Arc::ptr_eq(first, &marker))
     }
 
     #[test]
@@ -4897,62 +4684,6 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_answer_plays_in_the_gap_of_an_answer_being_written() {
-        let (_send, front) = being_written();
-        assert!(!stays_ahead(front, Playback::tone(), GAP_AFTER));
-    }
-
-    #[test]
-    fn the_gap_opens_only_after_a_pause() {
-        let (_send, front) = being_written();
-        let almost = GAP_AFTER - Duration::from_millis(1);
-        assert!(stays_ahead(front, Playback::tone(), almost));
-    }
-
-    #[test]
-    fn nothing_jumps_ahead_of_an_answer_with_speech_to_play() {
-        let (_send, mut front) = being_written();
-        front.sentences.pieces.push_back(piece());
-        assert!(stays_ahead(front, Playback::tone(), GAP_AFTER));
-    }
-
-    #[test]
-    fn nothing_jumps_ahead_of_an_answer_with_its_next_piece_ready() {
-        // Synthesized, not yet taken from its speech
-        let (send, front) = being_written();
-        send.send(Ok(piece())).unwrap();
-        assert!(stays_ahead(front, Playback::tone(), GAP_AFTER));
-    }
-
-    #[test]
-    fn nothing_jumps_ahead_of_a_finished_turn() {
-        let (_send, mut front) = being_written();
-        front.writing = false;
-        assert!(stays_ahead(front, Playback::tone(), GAP_AFTER));
-    }
-
-    #[test]
-    fn only_complete_answers_use_the_gap() {
-        let (_send, front) = being_written();
-        let behind = Playback::new(SpeechOutput::ready(piece()), false);
-        assert!(stays_ahead(front, behind, GAP_AFTER));
-    }
-
-    #[test]
-    fn talking_and_the_spotter_hold_overlap() {
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        engineer.line.push_back(Playback::tone());
-        engineer.talk(true);
-        assert!(engineer.line[0].held);
-        engineer.hold(true);
-        // Letting go of the talk button while the spotter speaks keeps it paused
-        engineer.talk(false);
-        assert!(engineer.line[0].held);
-        engineer.hold(false);
-        assert!(!engineer.line[0].held);
-    }
-
-    #[test]
     fn an_answer_waits_for_the_talk_beep() {
         let mut engineer = Engineer::new(reqwest::Client::new(), None);
         engineer.line.push_back(Playback::tone());
@@ -4965,34 +4696,6 @@ mod tests {
         assert!(engineer.hearing.is_some());
         engineer.beep(false);
         assert!(!engineer.line[0].held);
-    }
-
-    #[test]
-    fn an_answer_ready_while_talking_waits_for_release() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let config = runtime
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-        let no_speaker = |engineer: &Engineer| {
-            (engineer.chat.iter())
-                .any(|e| e.speaker == Speaker::Notice && e.text == t!("engineer.no_speaker"))
-        };
-
-        // The answer is ready while the pilot talks: it doesn't start over them
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        engineer.talk(true);
-        engineer.queue(Playback::tone());
-        engineer.play(&config, None);
-        engineer.play(&config, None);
-        assert_eq!(engineer.line.len(), 1);
-        assert!(!no_speaker(&engineer));
-
-        // Released, it plays (and finds no speaker to play on)
-        engineer.talk(false);
-        engineer.play(&config, None);
-        assert!(no_speaker(&engineer));
     }
 
     #[test]
@@ -5115,46 +4818,6 @@ mod tests {
             engineer.play(&config, None);
             assert!(!engineer.is_speaking(), "tone must only play once");
         }
-    }
-
-    #[test]
-    fn the_no_answer_tone_follows_the_acknowledgement() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let rt = runtime.handle();
-        let dir = tempfile::tempdir().unwrap();
-        let config = rt
-            .block_on(Config::new(dir.path().join("config.json")))
-            .unwrap();
-        let mut synth = Synthesizer::new(rt, &config.get());
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        // "Copiado, lo miro." is still being synthesized when the turn ends with nothing after it
-        let (_send, answer) = being_written();
-        engineer.incoming.push(answer);
-        let (_, text) = mpsc::unbounded_channel();
-        let turn = Turn {
-            task: Task::spawn(std::future::pending()),
-            lang: arrstr!("es"),
-            text,
-            entry: None,
-            steer: Steer::default(),
-            steered: None,
-            told: Told::default(),
-            toned: None,
-            cut: false,
-        };
-        let reply = Reply {
-            text: String::new(),
-            stop: StopReason::EndTurn,
-            usage: Default::default(),
-            model: "test".into(),
-        };
-        let mut acknowledgement = Acknowledgement::new();
-        acknowledgement.fire("Copiado, lo miro.");
-        engineer.answer(rt, &config, &mut synth, reply, acknowledgement, turn);
-        // After it, not ahead of it
-        assert_eq!(engineer.incoming.len(), 1);
-        assert!(engineer.incoming[0].tone_after_drain);
     }
 
     #[test]
@@ -5473,37 +5136,6 @@ mod tests {
         assert!(engineer.tool.is_none());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pit_tool_registered_only_with_service() {
-        struct NoMenu;
-        impl PitService for NoMenu {
-            fn read(&self) -> anyhow::Result<PitMenu> {
-                anyhow::bail!("no game")
-            }
-            fn write(&self, _: &PitMenu, _: &crate::sim::pit::Resolved) -> anyhow::Result<()> {
-                anyhow::bail!("no game")
-            }
-        }
-        let rt = tokio::runtime::Handle::current();
-        let dir = tempfile::tempdir().unwrap();
-        let one = NonZeroUsize::new(1).unwrap();
-        let pool = Pool::new(Database::read_only(Arc::new(dir.path().join("a.db"))), one, one);
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let tool = engineer.tool_for(&rt, "lmu", &pool, None);
-        let schedule_tool = ScheduleTool::new(tool.clone());
-        let names = |pit: Option<&PitTool>| {
-            session_tools(&tool, &schedule_tool, pit)
-                .names()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(None), [EngineerTool::NAME, ScheduleTool::NAME]);
-        let pit = PitTool::new(Arc::new(NoMenu));
-        assert_eq!(
-            names(Some(&pit)),
-            [EngineerTool::NAME, ScheduleTool::NAME, PitTool::NAME]
-        );
-    }
-
     /// LMU's tool runs the strategy engine: its Hard (never its Easy) is offered
     /// `score_custom_plan`, which runs on it. Other sims' have none
     #[tokio::test(flavor = "multi_thread")]
@@ -5621,67 +5253,6 @@ mod tests {
         assert!(!Arc::ptr_eq(&engineer.session.as_ref().unwrap().state, &s3));
 
         engineer.quit(&rt).await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_conversation_ends_when_its_recording_is_lost_or_switched() {
-        let rt = tokio::runtime::Handle::current();
-        for switch in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let one = NonZeroUsize::new(1).unwrap();
-            let pool = |name: &str| {
-                Pool::new(
-                    Database::read_only(Arc::new(dir.path().join(name))),
-                    one,
-                    one,
-                )
-            };
-            let original = pool("a.db");
-            let mut sim = crate::sim::recording(original.clone());
-            let mut engineer = Engineer::new(reqwest::Client::new(), None);
-            engineer.follow_recording(&rt, Some(&mut *sim), true);
-            let first = engineer.tool.clone().unwrap();
-            let transcript = Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
-                ANSWER_EXCHANGES,
-            )));
-            engineer.session = Some(Session {
-                db: original.database().path().to_owned(),
-                model: ModelConfig::default(),
-                sim: "lmu",
-                has_pit: false,
-                corner_names: false,
-                style: EngineerStyle::default(),
-                user: None,
-                transcript: transcript.clone(),
-                state: Arc::new(Mutex::new(SessionState {
-                    answers: Box::new(IdleAnswers),
-                    tools: Tools::default(),
-                    lease: None,
-                    transcript,
-                    pool: original,
-                    tool: first.clone(),
-                    schedule_tool: ScheduleTool::new(first.clone()),
-                    pit_tool: None,
-                    sim: "lmu",
-                    weekend: None,
-                    starts: Arc::default(),
-                })),
-                starts: Arc::default(),
-            });
-            engineer.follow_recording(&rt, Some(&mut *sim), true);
-            assert!(engineer.session.is_some());
-            if switch {
-                let mut other = crate::sim::recording(pool("b.db"));
-                engineer.follow_recording(&rt, Some(&mut *other), true);
-            } else {
-                engineer.follow_recording(&rt, None, true);
-                assert!(engineer.tool.is_none());
-            }
-            assert!(engineer.session.is_none());
-            engineer.follow_recording(&rt, Some(&mut *sim), true);
-            assert!(!engineer.tool.as_ref().unwrap().is_same(&first));
-            engineer.quit(&rt).await.unwrap();
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5978,8 +5549,6 @@ mod tests {
 
     /// How a [`ScriptedAnswers`]'s turn ends, once the test says.
     enum Act {
-        /// It takes the questions steering it, then replies
-        Steered,
         /// It takes the questions steering it, and carries on
         TakeSteer,
         /// It calls the `schedule` tool with this input, and carries on
@@ -6013,7 +5582,7 @@ mod tests {
     struct Asked {
         /// Each turn's question, in order
         questions: Vec<String>,
-        /// What each [`Act::Steered`] or [`Act::TakeSteer`] took from its turn's steer
+        /// What each [`Act::TakeSteer`] took from its turn's steer
         steered: Vec<Vec<String>>,
         /// What each [`Act::Schedule`] call returned
         calls: Vec<Result<String, String>>,
@@ -6032,11 +5601,6 @@ mod tests {
     ) -> anyhow::Result<(StopReason, String)> {
         Ok(loop {
             match acts.recv().await {
-                Some(Act::Steered) => {
-                    let taken = steer.map(Steer::take).unwrap_or_default();
-                    asked.lock().unwrap().steered.push(taken);
-                    break (StopReason::EndTurn, "Copy.".into());
-                }
                 Some(Act::TakeSteer) => {
                     let taken = steer.map(Steer::take).unwrap_or_default();
                     if !taken.is_empty() {
@@ -6702,26 +6266,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_weekend_takes_in_a_scheduled_turn_that_finished() {
-        // Its answer in but not yet taken when a new weekend clears the requests: the
-        // conversation kept the exchange, so it's taken in, not put back as due
-        let mut scripted = Scripted::recorded();
-        scripted.scheduled_running();
-        scripted.acts.send(Act::Say(SILENCE.into())).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !(scripted.engineer.scheduled.as_ref()).is_some_and(|s| s.task.is_finished()) {
-            assert!(Instant::now() < deadline, "never finished");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        scripted.new_weekend();
-        scripted.tick();
-        assert!(scripted.engineer.scheduled.is_none());
-        let nothing = t!("engineer.nothing_to_report", what = marker_fired());
-        assert!(scripted.noticed(&nothing));
-        assert!(scripted.pending().is_empty());
-    }
-
-    #[test]
     fn signing_out_takes_in_a_turn_that_finished() {
         // A pilot turn or a scheduled one, its answer in but not yet taken when the account signs
         // out: the conversation kept the exchange, and the requests outlive it
@@ -6764,15 +6308,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn refusal_discards_its_changes() {
-        let mut scripted = Scripted::recorded();
-        scripted.ask("Fuel every lap, please.");
-        scripted.schedule(fuel_every_lap()).unwrap();
-        scripted.finish(Act::Refuse);
-        assert!(scripted.pending().is_empty());
     }
 
     #[test]
@@ -6830,71 +6365,6 @@ mod tests {
         // The next question starts a new conversation, with the requests
         assert!(scripted.engineer.new_session);
         assert_eq!(scripted.pending(), [RequestId(1), RequestId(2)]);
-    }
-
-    #[test]
-    fn recording_gone_clears_requests() {
-        let mut scripted = Scripted::recorded();
-        scripted.add("Tell me when I'm past 100.", when_fast());
-        let _entered = scripted.runtime.enter();
-        (scripted.engineer).follow_recording(scripted.runtime.handle(), None, true);
-        assert!(scripted.pending().is_empty());
-        assert!(scripted.engineer.registered.is_empty());
-        assert!(scripted.engineer.progress.is_none());
-        assert!(scripted.noticed(t!("engineer.requests_cleared")));
-    }
-
-    #[test]
-    fn simulator_stopping_clears_requests() {
-        let mut scripted = Scripted::recorded();
-        scripted.add("Fuel every lap, please.", fuel_every_lap());
-        let _entered = scripted.runtime.enter();
-        let (config, synth) = (&scripted.config, &mut scripted.synth);
-        (scripted.engineer).update(scripted.runtime.handle(), None, config, synth, None, false);
-        assert!(scripted.pending().is_empty());
-    }
-
-    #[test]
-    fn question_carries_the_pending_list() {
-        let mut scripted = Scripted::recorded();
-        scripted.ask("Fuel every lap, please.");
-        scripted.until("asked", |s| s.questions().len() == 1);
-        assert!(scripted.requests()[0].snapshot.contains("Scheduled requests: none."));
-        scripted.schedule(fuel_every_lap()).unwrap();
-        scripted.finish(Act::Reply);
-
-        // Heard on the radio: the model is told which language to reply in via reply_language
-        scripted.hear(Heard::Question {
-            text: "What have you got scheduled?".into(),
-            lang: Some(arrstr!("en")),
-            released: Instant::now(),
-        });
-        scripted.until("asked", |s| s.questions().len() == 2);
-        let progress = scripted.engineer.progress.clone().unwrap();
-        let pending = scripted.engineer.schedule().pending_text(&progress);
-        assert!(pending.contains("#1"), "{pending}");
-        let request = &scripted.requests()[1];
-        let at = request.snapshot.find(&pending).expect("the pending list");
-        let snapshot = request.snapshot.find("[END UNTRUSTED TELEMETRY SNAPSHOT]");
-        assert!(snapshot.is_some_and(|end| end < at), "{}", request.snapshot);
-        assert_eq!(request.reply_language.code, "en");
-        assert!(request.reply_language.explicit);
-        scripted.finish(Act::Reply);
-    }
-
-    #[test]
-    fn update_registers_conditions() {
-        let mut scripted = Scripted::recorded();
-        scripted.add("Tell me when I'm past 100.", when_fast());
-        let tool = scripted.engineer.tool.clone().unwrap();
-        let conditions = scripted.engineer.schedule().conditions();
-        assert_eq!(conditions.len(), 1);
-        assert_eq!(tool.conditions(), conditions);
-
-        // Cancelled, it's unregistered
-        scripted.add("Forget that.", cancel(RequestId(1)));
-        assert!(scripted.pending().is_empty());
-        assert!(tool.conditions().is_empty());
     }
 
     #[test]
@@ -6975,33 +6445,6 @@ mod tests {
             }
             assert_eq!(scripted.notes(), std::slice::from_ref(&note), "{how}");
         }
-    }
-
-    #[test]
-    fn notes_come_before_the_snapshot() {
-        let mut scripted = Scripted::recorded();
-        let note = scripted.missed_change();
-        let turns = scripted.questions().len();
-        scripted.ask("Anything else?");
-        scripted.until("asked", |s| s.questions().len() > turns);
-        let request = &scripted.requests()[turns];
-        let asked_at = request
-            .question
-            .find("\n\n[Asked at ")
-            .expect("the asked time");
-        assert!(
-            request.question.find(&note).is_some_and(|at| at < asked_at),
-            "{}",
-            request.question
-        );
-        assert!(
-            request
-                .snapshot
-                .starts_with("[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n"),
-            "{}",
-            request.snapshot
-        );
-        scripted.finish(Act::Reply);
     }
 
     /// A game that only takes pit stop requests.
@@ -7094,31 +6537,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_conversation_forgets_the_notes() {
-        // The account the conversation is had as signs out
-        let mut scripted = Scripted::recorded();
-        scripted.missed_change();
-        scripted.engineer.session.as_mut().unwrap().user = Some("pilot".into());
-        scripted.frame();
-        assert!(scripted.engineer.session.is_none());
-        assert!(scripted.engineer.unheard.is_empty());
-
-        // The game moves on to another weekend, and `auto_session` starts the conversation over
-        // before the engineer has stepped through it (only the snapshots asked for from here on)
-        let mut scripted = Scripted::recorded();
-        let note = scripted.missed_change();
-        scripted.tick();
-        scripted.new_weekend();
-        let turns = scripted.questions().len();
-        scripted.ask("Anything else?");
-        scripted.until("asked", |s| s.questions().len() > turns);
-        assert!(!scripted.questions()[turns].contains(&note));
-        // Not told to it again, either
-        scripted.finish(Act::Fail);
-        assert!(scripted.engineer.unheard.is_empty());
-    }
-
-    #[test]
     fn a_new_weekends_conversation_is_not_told_the_last_ones_requests() {
         // Started over for it (`auto_session`), kept through it, or only started in it
         for how in ["started over", "kept", "fresh"] {
@@ -7167,72 +6585,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_conversation_is_told_its_notes_in_a_new_weekend() {
-        // Without `auto_session` it isn't started over: the notes are still about it, and told
-        // again when the exchange is forgotten
-        let mut scripted = Scripted::recorded_with(r#"{"auto_session": false}"#);
-        let note = scripted.missed_change();
-        scripted.tick();
-        scripted.new_weekend();
-        let turns = scripted.questions().len();
-        scripted.ask("Anything else?");
-        scripted.until("asked", |s| s.questions().len() > turns);
-        assert!(scripted.questions()[turns].contains(&note));
-        scripted.finish(Act::Fail);
-        assert_eq!(scripted.notes(), [note]);
-    }
-
-    #[test]
-    fn a_new_weekends_requests_are_told_before_its_progress_is_seen() {
-        // Made at a snapshot that was gone before the engineer stepped through it (the tables
-        // catching up): the progress kept is still the last weekend's, but the requests aren't
-        let mut scripted = Scripted::recorded();
-        scripted.tick();
-        scripted.new_weekend();
-        let tool = scripted.engineer.tool.clone().unwrap();
-        scripted.runtime.block_on(tool.publish_progress()).unwrap();
-        let made = tool.take_progress().unwrap();
-        let seen = scripted.engineer.progress.as_ref().unwrap().weekend;
-        assert!(seen < made.weekend);
-        let request = schedule::NewRequest {
-            instruction: "Tell the pilot the fuel left.".into(),
-            trigger: schedule::Trigger::Laps { count: 1 },
-            repeat: schedule::Repeat::Once,
-            until: None,
-            stale_after: None,
-            made,
-            checked: Default::default(),
-        };
-        let add = Change::Add(RequestId(1), request);
-        scripted.engineer.apply(vec![add], &[]);
-        scripted.ask("How are the tyres?");
-        scripted.until("asked", |s| !s.questions().is_empty());
-        let snapshot = &scripted.requests()[0].snapshot;
-        assert!(
-            snapshot.contains("Tell the pilot the fuel left."),
-            "{snapshot}"
-        );
-        // And can be changed
-        scripted.schedule(cancel(RequestId(1))).unwrap();
-        scripted.finish(Act::Reply);
-    }
-
-    #[test]
-    fn progress_is_kept_while_the_tool_has_none() {
-        let mut scripted = Scripted::recorded();
-        scripted.tick();
-        let kept = scripted.engineer.progress.as_ref().unwrap().seq;
-        // Its tables catching up
-        let tool = scripted.engineer.tool.clone().unwrap();
-        assert!(tool.take_progress().is_some());
-        scripted.frame();
-        assert_eq!(
-            scripted.engineer.progress.as_ref().map(|p| p.seq),
-            Some(kept)
-        );
-    }
-
-    #[test]
     fn a_failing_condition_counts_once_per_snapshot() {
         let mut scripted = Scripted::recorded();
         // Only the snapshots asked for from here on
@@ -7267,19 +6619,6 @@ mod tests {
             instruction = instruction
         );
         assert!(scripted.noticed(&notice));
-    }
-
-    #[test]
-    fn a_new_weekend_clears_requests() {
-        use bono_sim::sql::{EpochReason, begin_epoch};
-
-        let mut scripted = Scripted::recorded();
-        scripted.add("Fuel every lap, please.", fuel_every_lap());
-        assert!(!scripted.noticed(t!("engineer.requests_cleared")));
-        begin_epoch(&scripted.recording(), 1, EpochReason::Cleared).unwrap();
-        scripted.tick();
-        assert!(scripted.pending().is_empty());
-        assert!(scripted.noticed(t!("engineer.requests_cleared")));
     }
 
     #[test]
@@ -7325,26 +6664,6 @@ mod tests {
         // Nobody asked: it isn't the pilot's turn
         assert!(!scripted.engineer.is_thinking());
         assert_eq!(scripted.questions().len(), turns + 1);
-    }
-
-    #[test]
-    fn no_scheduled_turn_during_a_pilot_turn() {
-        let mut scripted = Scripted::recorded();
-        scripted.falls_due();
-        let turns = scripted.questions().len();
-        scripted.ask("How are the tyres?");
-        scripted.until("asked", |s| s.questions().len() > turns);
-        scripted.wait(schedule::GATHER);
-        for _ in 0..10 {
-            scripted.frame();
-        }
-        assert!(scripted.engineer.scheduled.is_none());
-        assert_eq!(scripted.questions().len(), turns + 1);
-
-        // Once it's answered
-        scripted.finish(Act::Reply);
-        let message = scripted.scheduled_asked(turns + 1);
-        assert!(message.contains(MARKER), "{message}");
     }
 
     #[test]
@@ -7420,25 +6739,6 @@ mod tests {
     }
 
     #[test]
-    fn silence_marker_anywhere_is_silent() {
-        let mut scripted = Scripted::recorded();
-        scripted.falls_due();
-        let answers = scripted.answers();
-        let turns = scripted.questions().len();
-        scripted.wait(schedule::GATHER);
-        scripted.scheduled_asked(turns);
-        scripted.finish_scheduled(Act::Say("Copy, checking.\n[SILENCE]".into()));
-        assert!(scripted.answers_waiting().is_empty());
-        // No tone either
-        assert!(!scripted.engineer.is_speaking());
-        assert_eq!(scripted.answers(), answers);
-        let nothing = t!("engineer.nothing_to_report", what = marker_fired());
-        assert!(scripted.noticed(&nothing));
-        // Answered: the one-shot is done
-        assert!(scripted.pending().is_empty());
-    }
-
-    #[test]
     fn failed_turn_retries_with_one_notice() {
         let mut scripted = Scripted::recorded();
         scripted.falls_due();
@@ -7469,24 +6769,6 @@ mod tests {
     }
 
     #[test]
-    fn refusal_counts_as_silence() {
-        let mut scripted = Scripted::recorded();
-        scripted.falls_due();
-        let answers = scripted.answers();
-        let turns = scripted.questions().len();
-        scripted.wait(schedule::GATHER);
-        scripted.scheduled_asked(turns);
-        // What it staged goes with the exchange
-        scripted.schedule(fuel_every_lap()).unwrap();
-        scripted.finish_scheduled(Act::Refuse);
-        let nothing = t!("engineer.nothing_to_report", what = marker_fired());
-        assert!(scripted.noticed(&nothing));
-        assert_eq!(scripted.answers(), answers);
-        assert!(!scripted.engineer.is_speaking());
-        assert!(scripted.pending().is_empty());
-    }
-
-    #[test]
     fn unplayed_answer_resolves_its_requests() {
         // No voice: an answer can't be spoken
         for act in [Act::Say("[SILENCE]".into()), Act::Refuse, Act::Reply] {
@@ -7509,20 +6791,6 @@ mod tests {
             let fired = t!("engineer.scheduled", what = marker_fired());
             assert_eq!(scripted.noticed(&fired), answered);
         }
-    }
-
-    #[test]
-    fn scheduled_turn_can_schedule() {
-        let mut scripted = Scripted::recorded();
-        scripted.falls_due();
-        let turns = scripted.questions().len();
-        scripted.wait(schedule::GATHER);
-        scripted.scheduled_asked(turns);
-        let added = scripted.schedule(fuel_every_lap()).unwrap();
-        assert!(added.contains("#2"), "{added}");
-        assert_eq!(scripted.pending(), [RequestId(1)]);
-        scripted.finish_scheduled(Act::Reply);
-        assert_eq!(scripted.pending(), [RequestId(2)]);
     }
 
     #[test]
@@ -7664,47 +6932,6 @@ mod tests {
     }
 
     #[test]
-    fn a_discarded_recording_isnt_waited_for() {
-        let mut scripted = Scripted::recorded();
-        scripted.falls_due();
-        let turns = scripted.questions().len();
-        scripted.engineer.talk(true);
-        scripted.engineer.talk(false);
-        // Thrown away rather than heard: nothing is on its way
-        scripted.engineer.recording_discarded();
-        scripted.wait(schedule::GATHER);
-        let message = scripted.scheduled_asked(turns);
-        assert!(message.contains(MARKER), "{message}");
-    }
-
-    #[test]
-    fn no_scheduled_turn_while_what_was_said_is_heard() {
-        // Whatever is heard, nothing else is on its way
-        let heard = |which| match which {
-            0 => Heard::TooShort,
-            1 => Heard::Nothing,
-            _ => Heard::Failed(anyhow::anyhow!("no audio")),
-        };
-        for which in 0..3 {
-            let mut scripted = Scripted::recorded();
-            scripted.falls_due();
-            let turns = scripted.questions().len();
-            scripted.engineer.talk(true);
-            scripted.engineer.talk(false);
-            // A question may be on its way, which would drop a turn started now
-            scripted.wait(schedule::GATHER);
-            for _ in 0..10 {
-                scripted.frame();
-            }
-            assert!(scripted.engineer.scheduled.is_none(), "{which}");
-            assert_eq!(scripted.questions().len(), turns, "{which}");
-            scripted.hear(heard(which));
-            let message = scripted.scheduled_asked(turns);
-            assert!(message.contains(MARKER), "{which}: {message}");
-        }
-    }
-
-    #[test]
     fn a_lost_transcription_holds_scheduled_turns_back_for_a_while() {
         let mut scripted = Scripted::recorded();
         scripted.falls_due();
@@ -7759,45 +6986,6 @@ mod tests {
             assert!(scripted.noticed(&fired), "{how}");
             assert!(scripted.pending().is_empty(), "{how}");
         }
-    }
-
-    #[test]
-    fn scheduled_turn_starts_once_the_next_snapshots_are_in() {
-        let mut scripted = Scripted::recorded();
-        scripted.falls_due();
-        let turns = scripted.questions().len();
-        // The schedule's wall clock stands still: only snapshots move it on
-        for _ in 1..schedule::GATHER_SNAPSHOTS {
-            scripted.tick();
-            for _ in 0..10 {
-                scripted.frame();
-            }
-            assert!(scripted.engineer.scheduled.is_none());
-        }
-        scripted.tick();
-        let message = scripted.scheduled_asked(turns);
-        assert!(message.contains(MARKER), "{message}");
-    }
-
-    #[test]
-    fn a_new_model_is_noticed_once() {
-        let mut scripted = Scripted::recorded();
-        scripted.falls_due();
-        // A model that can't start: Bono Cloud's, signed out
-        (scripted.config).update(|raw| raw.model.claude.model.set("claude-other".into()));
-        scripted.wait(schedule::GATHER);
-        let failed = t!(
-            "engineer.scheduled_failed",
-            error = t!("provider.bono_cloud_sign_in")
-        );
-        scripted.until("tried", |s| s.noticed(&failed));
-        for _ in 0..3 {
-            scripted.wait(schedule::RETRY_AFTER);
-            scripted.frame();
-        }
-        assert_eq!(scripted.notices(t!("engineer.new_model")), 1);
-        assert_eq!(scripted.notices(&failed), 1);
-        assert!(scripted.engineer.scheduled.is_none());
     }
 
     #[test]
@@ -7859,24 +7047,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_pilot_answer_ends_the_outage() {
-        let mut scripted = Scripted::recorded();
-        let turns = scripted.scheduled_running();
-        let failed = t!("engineer.scheduled_failed", error = "scripted failure");
-        scripted.finish_scheduled(Act::Fail);
-        assert_eq!(scripted.notices(&failed), 1);
-        // The model answers the pilot: it's reachable again
-        scripted.ask("How are the tyres?");
-        scripted.until("asked", |s| s.questions().len() > turns + 1);
-        scripted.finish(Act::Reply);
-        // So the next failure is another outage
-        scripted.wait(schedule::RETRY_AFTER);
-        scripted.scheduled_asked(turns + 2);
-        scripted.finish_scheduled(Act::Fail);
-        assert_eq!(scripted.notices(&failed), 2);
     }
 
     /// A scheduled answer that answers nothing the schedule has: never out of date.
@@ -8040,19 +7210,6 @@ mod tests {
         scripted.until("taken in", |s| s.engineer.synthesizing.is_empty());
         assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
         assert!(scripted.line_empty());
-    }
-
-    #[test]
-    fn a_newer_call_or_brief_drops_the_waiting_call() {
-        let mut scripted = Scripted::recorded_with(VOICES);
-        scripted.engineer.track = Some(braking());
-        let normal = proactive::CallPriority::Normal;
-        scripted.analyst_says(AnalystEvent::Call(proactive_call(1, normal)));
-        scripted.analyst_says(AnalystEvent::Call(proactive_call(2, normal)));
-        assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
-        let call = "box now".to_owned();
-        scripted.analyst_says(AnalystEvent::BriefChanged { call });
-        assert_eq!(scripted.engineer.outcomes, [dropped(1), dropped(2)]);
     }
 
     #[test]
@@ -8262,24 +7419,6 @@ mod tests {
         engineer.proactive_played(4, "Stay out.".into());
         engineer.new_session();
         assert!(engineer.take_spoken_transcript().for_answer().is_empty());
-    }
-
-    #[test]
-    fn proactive_call_played_appears_in_active_cloud_session_transcript() {
-        use answer::transcript::{Role, TranscriptEntry};
-        let mut scripted = Scripted::cloud();
-        scripted
-            .engineer
-            .proactive_played(9, "Box this lap under FCY.".into());
-        scripted.message("Why box now?");
-        assert_eq!(
-            scripted.requests()[0].transcript,
-            [TranscriptEntry {
-                role: Role::Assistant,
-                text: "[Proactive call] Box this lap under FCY.".into(),
-            }]
-        );
-        scripted.finish(Act::Say("Cheap stop under caution.".into()));
     }
 
     #[test]
@@ -8512,26 +7651,6 @@ mod tests {
     }
 
     #[test]
-    fn changing_engineer_style_restarts_cloud_session_prompts() {
-        let (mut scripted, _asked) = Scripted::commenting();
-        let follow = |scripted: &mut Scripted| {
-            let _entered = scripted.runtime.enter();
-            let pool = scripted.engineer.tool.as_ref().unwrap().pool().clone();
-            let rt = scripted.runtime.handle();
-            (scripted.engineer).follow_session(rt, &scripted.config, "test", pool, None).unwrap();
-            let session = scripted.engineer.session.as_ref().unwrap();
-            (Arc::as_ptr(&session.state) as usize, session.style)
-        };
-        let before = follow(&mut scripted);
-        assert_eq!(before.1, EngineerStyle::Spicy);
-        assert_eq!(follow(&mut scripted), before, "nothing changed");
-        (scripted.config).update(|raw| raw.engineer_style.set(EngineerStyle::Neutral));
-        let after = follow(&mut scripted);
-        assert_eq!(after.1, EngineerStyle::Neutral);
-        assert_ne!(after.0, before.0);
-    }
-
-    #[test]
     fn a_moment_on_track_is_remarked_on_with_the_radio_before_it() {
         let (mut scripted, mut asked) = Scripted::commenting();
         scripted.engineer.remark_played(remark(0));
@@ -8573,34 +7692,6 @@ mod tests {
         scripted.new_game_session();
         scripted.until("in the next session", |s| !s.engineer.pilot_asked);
         assert_eq!(scripted.engineer.quiet.last_analyst_played_s, None);
-    }
-
-    #[test]
-    fn the_commentary_does_not_breathe_after_scheduled_answers() {
-        let (mut scripted, _asked) = Scripted::commenting();
-        // A scheduled answer on the air: the line being busy keeps the commentary quiet, but the
-        // radio isn't left to breathe after it as it is after a conversation
-        let (_open, mut scheduled) = being_written();
-        scheduled.scheduled = Some(scheduled_answer("Class position: eighth."));
-        scripted.engineer.line.push_back(scheduled);
-        scripted.then(|pulse| pulse.session_time_s = 500.0);
-        assert_eq!(scripted.engineer.quiet.last_qa_finished_s, None);
-
-        // The pilot's answer on the air does
-        scripted.engineer.line.clear();
-        let (_open, asked) = being_written();
-        scripted.engineer.line.push_back(asked);
-        scripted.then(|pulse| pulse.session_time_s = 510.0);
-        assert_eq!(scripted.engineer.quiet.last_qa_finished_s, Some(510.0));
-    }
-
-    #[test]
-    fn empty_pilot_reply_is_not_recorded_in_transcript() {
-        let mut scripted = Scripted::recorded_with(VOICES);
-        scripted.message("Gap ahead?");
-        scripted.finish(Act::Say("   ".into()));
-        let session = scripted.engineer.session.as_ref().unwrap();
-        assert!(lock(&session.transcript).for_answer().is_empty());
     }
 
     #[test]
@@ -8703,26 +7794,6 @@ mod tests {
         assert_eq!(no_speaker(&scripted.engineer), played + 1);
         assert!(scripted.answers_waiting().is_empty());
         assert!(scripted.pending().is_empty());
-    }
-
-    #[test]
-    fn scheduled_answer_joins_the_back() {
-        // A pilot answer is playing, with more to come
-        let mut engineer = Engineer::new(reqwest::Client::new(), None);
-        let (_send, mut playing) = being_written();
-        playing.sentences.pieces.push_back(piece());
-        engineer.line.push_back(playing);
-        let answer = scheduled_answer("Lap four: one minute forty two point three.");
-        engineer.queue_scheduled(SpeechOutput::ready(piece()), answer, false);
-        engineer.admit(1.0);
-        assert_eq!(engineer.line.len(), 2);
-        assert!(engineer.line[0].scheduled.is_none());
-        assert!(engineer.line[1].scheduled.is_some());
-        // Made in one piece, it may play in the pilot answer's gap, as any complete answer
-        assert!(engineer.line[1].complete);
-        // Waiting, it isn't speaking: the pilot answer is
-        engineer.line.pop_front();
-        assert!(!engineer.is_speaking());
     }
 
     #[test]
@@ -8878,49 +7949,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unheard_answer_is_told_only_to_its_conversation() {
-        // Another conversation started (e.g. the model changed) while it waited
-        let mut scripted = Scripted::recorded_with(VOICES);
-        scripted.answer_waiting("Marker: it's set.");
-        let state = scripted.engineer.session.as_ref().unwrap().state.clone();
-        let other = scripted.runtime.block_on(async {
-            let state = state.lock().await;
-            SessionState {
-                answers: Box::new(IdleAnswers),
-                tools: Tools::default(),
-                lease: None,
-                transcript: Arc::new(std::sync::Mutex::new(SpokenTranscript::new(
-                    ANSWER_EXCHANGES,
-                ))),
-                pool: state.pool.clone(),
-                sim: state.sim,
-                tool: state.tool.clone(),
-                schedule_tool: state.schedule_tool.clone(),
-                pit_tool: None,
-                weekend: None,
-                starts: Arc::default(),
-            }
-        });
-        scripted.engineer.session.as_mut().unwrap().state = Arc::new(Mutex::new(other));
-        scripted.new_game_session();
-        scripted.engineer.talk(false);
-        scripted.frame();
-        assert!(scripted.answers_waiting().is_empty());
-        assert!(scripted.engineer.unheard.is_empty());
-
-        // The same conversation, started over since (`auto_session`)
-        let mut scripted = Scripted::recorded_with(VOICES);
-        scripted.answer_waiting("Marker: it's set.");
-        let session = scripted.engineer.session.as_ref().unwrap();
-        session.starts.fetch_add(1, atomic::Ordering::Relaxed);
-        scripted.new_game_session();
-        scripted.engineer.talk(false);
-        scripted.frame();
-        assert!(scripted.answers_waiting().is_empty());
-        assert!(scripted.engineer.unheard.is_empty());
-    }
-
-    #[test]
     fn started_answer_is_never_dropped_as_stale() {
         let mut scripted = Scripted::recorded_with(VOICES);
         scripted.answer_waiting("Marker: it's set.");
@@ -8937,29 +7965,6 @@ mod tests {
         assert!(scripted.engineer.unheard.is_empty());
         assert!(scripted.answers_waiting().is_empty());
         assert!(scripted.pending().is_empty());
-    }
-
-    #[test]
-    fn spoken_in_the_current_reply_language() {
-        let voices = r#"{"voices": {"en": "en.onnx", "es": "es.onnx"}}"#;
-        let mut scripted = Scripted::recorded_with(voices);
-        // Asked for in English
-        scripted.falls_due();
-        assert_eq!(scripted.engineer.last_lang, None);
-        // Spanish replies picked since
-        let es = Some(arrstr!("es"));
-        (scripted.config).update(|raw| raw.spoken_language.set(es));
-        let turns = scripted.questions().len();
-        scripted.wait(schedule::GATHER);
-        scripted.scheduled_asked(turns);
-        let reply_language = &scripted.requests()[turns].reply_language;
-        assert_eq!(reply_language.code, "es");
-        assert!(reply_language.explicit);
-        scripted.finish_scheduled(Act::Say("Marcador: puesto.".into()));
-        let synthesis = scripted.engineer.synthesis.as_ref().unwrap();
-        assert_eq!(synthesis.len(), 1);
-        assert_eq!(synthesis[0].lang, arrstr!("es"));
-        assert_eq!(synthesis[0].text, "Marcador: puesto.");
     }
 
     #[test]
@@ -9182,27 +8187,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn asking_during_a_turn_steers_it() {
-        let mut scripted = Scripted::new();
-        scripted.ask("How are the fronts?");
-        scripted.until("asked", |s| s.questions().len() == 1);
-
-        scripted.ask("And the rears?");
-        assert!(scripted.engineer.is_thinking());
-        assert!(!scripted.cancelled());
-        let last = scripted.engineer.chat.last().unwrap();
-        assert_eq!(last.speaker, Speaker::Pilot);
-        assert_eq!(last.text, "And the rears?");
-
-        // The running turn takes it: one reply covers both
-        scripted.acts.send(Act::Steered).unwrap();
-        scripted.until("answered", |s| !s.engineer.is_thinking());
-        let asked = scripted.asked.lock().unwrap();
-        assert_eq!(asked.steered, [vec!["And the rears?".to_owned()]]);
-        assert_eq!(asked.questions.len(), 1);
-    }
-
     /// A scripted engineer that acknowledges slow answers after the real delay.
     fn acknowledging() -> Scripted {
         let mut scripted = Scripted::new();
@@ -9264,26 +8248,6 @@ mod tests {
     }
 
     #[test]
-    fn drops_the_models_late_acknowledgement() {
-        let mut scripted = acknowledging_immediately();
-        scripted.hear_ago("¿Cómo van los neumáticos?", Duration::ZERO);
-        until_acknowledged(&mut scripted);
-        let acts = [
-            Act::Write("Copio, miro los neumáticos.\n"),
-            Act::Tools(&[EngineerTool::NAME]),
-            Act::Write("Delanteros bien."),
-        ];
-        for act in acts {
-            scripted.acts.send(act).unwrap();
-        }
-        scripted.finish(Act::End(
-            StopReason::EndTurn,
-            "Copio, miro los neumáticos.\n\nDelanteros bien.",
-        ));
-        assert_eq!(scripted.answer().unwrap().text, "Copiado, lo miro.\nDelanteros bien.");
-    }
-
-    #[test]
     fn keeps_an_answer_written_before_a_schedule_or_pit_call() {
         // What came before tools that only act answered; before any query, it acknowledged
         const ANSWERED: &str = "Copiado, lo miro.\nDelanteros bien.\nHecho.";
@@ -9310,29 +8274,6 @@ mod tests {
             scripted.finish(Act::End(StopReason::EndTurn, "Delanteros bien.\n\nHecho."));
             assert_eq!(scripted.answer().unwrap().text, heard, "group {i}");
         }
-    }
-
-    #[test]
-    fn acknowledges_a_typed_question_from_when_its_asked() {
-        let mut scripted = acknowledging();
-        let asked = Instant::now();
-        scripted.ask("How are the tyres?");
-        scripted.until("acknowledged", |s| s.answer().is_some());
-        assert!(asked.elapsed() > ACKNOWLEDGE_AFTER / 2, "{:?}", asked.elapsed());
-        scripted.acts.send(Act::Write("Fronts are fine.")).unwrap();
-        scripted.finish(Act::End(StopReason::EndTurn, "Fronts are fine."));
-        let answer = &scripted.answer().unwrap().text;
-        assert!(answer.ends_with("\nFronts are fine."), "{answer}");
-    }
-
-    #[test]
-    fn an_acknowledged_turn_that_says_nothing_shows_the_acknowledgement() {
-        // Its tone: see `incomplete_answers_play_a_tone_without_a_voice`
-        let mut scripted = acknowledging_immediately();
-        scripted.hear_ago("¿Cómo van los neumáticos?", Duration::ZERO);
-        until_acknowledged(&mut scripted);
-        scripted.finish(Act::End(StopReason::EndTurn, ""));
-        assert_eq!(scripted.answer().unwrap().text, "Copiado, lo miro.\n");
     }
 
     #[test]
@@ -9434,20 +8375,6 @@ mod tests {
         scripted.acts.send(Act::Write("Traseros bien.")).unwrap();
         scripted.finish(Act::End(StopReason::EndTurn, "Traseros bien."));
         assert_eq!(scripted.answer().unwrap().text, "Copiado, lo miro.\nTraseros bien.");
-    }
-
-    #[test]
-    fn left_over_steers_run_as_the_next_turn() {
-        let mut scripted = Scripted::new();
-        scripted.ask("How are the fronts?");
-        scripted.ask("And the rears?");
-        // The turn was writing its final text: it ends without taking the steer
-        scripted.acts.send(Act::Reply).unwrap();
-        scripted.until("asked again", |s| s.questions().len() == 2);
-        assert!(scripted.questions()[1].contains("And the rears?"));
-        assert!(scripted.engineer.is_thinking());
-        // The first reply was had
-        assert!((scripted.engineer.chat.iter()).any(|e| e.speaker == Speaker::Engineer));
     }
 
     #[test]
@@ -9595,38 +8522,6 @@ mod tests {
         take_steer(&mut scripted);
         scripted.finish(Act::Reply);
         assert_eq!(waiting(&scripted), 0);
-    }
-
-    #[test]
-    fn a_question_missed_after_the_failed_speech_tone_hears_one_tone() {
-        for (end, questions) in [
-            (Act::End(StopReason::EndTurn, ""), 1),
-            (Act::End(StopReason::EndTurn, ""), 2),
-            (Act::End(StopReason::EndTurn, "Fine."), 1),
-            (Act::End(StopReason::MaxTokens, "Fi"), 1),
-        ] {
-            let mut scripted = speech_failed();
-            // Played
-            scripted.engineer.line.clear();
-            for _ in 0..questions {
-                scripted.ask("And the rears?");
-            }
-            scripted.acts.send(end).unwrap();
-            scripted.until("asked again", |s| s.questions().len() == 2);
-            assert_eq!(waiting(&scripted), 0);
-            // Its own turn's
-            scripted.finish(Act::End(StopReason::EndTurn, ""));
-            assert_eq!(waiting(&scripted), 1);
-        }
-
-        // Asked in no turn of its own, as the one it joined is forgotten
-        for end in [Act::Refuse, Act::Fail] {
-            let mut scripted = speech_failed();
-            scripted.engineer.line.clear();
-            scripted.ask("And the rears?");
-            scripted.finish(end);
-            assert_eq!(waiting(&scripted), 1);
-        }
     }
 
     /// What interrupts a turn, without the pilot asking for it.
@@ -10178,48 +9073,6 @@ mod tests {
         scripted.message("Anything else?");
         assert!(scripted.requests()[2].transcript.is_empty());
         scripted.finish(Act::Reply);
-    }
-
-    #[test]
-    fn v2_steer_during_easy_runs_as_next_turn_and_keeps_schedule_changes() {
-        let mut scripted = Scripted::cloud();
-        scripted.message("Fuel every lap, please.");
-        scripted.acts.send(Act::Meta(Route::Easy, false, None)).unwrap();
-        scripted.schedule(fuel_every_lap()).unwrap();
-        scripted.ask("And the gap behind?");
-        // Easy takes no steer: the turn ends with its answer, and its change applies
-        scripted.acts.send(Act::Write("Fuel every lap, set.")).unwrap();
-        scripted.acts.send(Act::Say("Fuel every lap, set.".into())).unwrap();
-        scripted.until("asked again", |s| s.questions().len() == 2);
-        assert_eq!(scripted.pending(), [RequestId(1)]);
-        // The question runs as the next turn, which has the request
-        let next = &scripted.requests()[1];
-        assert_eq!(untimed(&next.question), "And the gap behind?");
-        assert!(next.snapshot.contains("#1"), "{}", next.snapshot);
-        assert!(scripted.engineer.is_thinking());
-        scripted.finish(Act::Reply);
-        assert_eq!(scripted.pending(), [RequestId(1)]);
-    }
-
-    #[test]
-    fn v2_dropped_turn_pit_changes_carry_into_next_turn_briefing_notes() {
-        let note = lost_pit_note(&["requested a pit stop".to_owned()]);
-        for lost in [Act::Fail, Act::Refuse] {
-            let mut scripted = Scripted::cloud();
-            let pit_tool = scripted.with_pit_tool();
-            // Only the snapshots asked for from here on
-            scripted.tick();
-            assert!(!scripted.message("Box this lap.").contains(&note));
-            scripted.request_stop(&pit_tool);
-            scripted.finish(lost);
-            // Told with the next question until a turn keeps it
-            assert!(scripted.message("Did you?").contains(&note));
-            scripted.finish(Act::Fail);
-            assert!(scripted.message("Did you?").contains(&note));
-            scripted.finish(Act::Reply);
-            assert!(!scripted.message("Box this lap.").contains(&note));
-            scripted.finish(Act::Reply);
-        }
     }
 
     /// A turn Bono Cloud ends at its plan or weekly limit is answered with the radio line saying

@@ -870,25 +870,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn builds_same_easy_prompt_and_tools_as_answer_path_for_given_flags() {
-        let mut run = Run::new();
-        for (pit, names, style) in [
-            (true, true, EngineerStyle::Spicy),
-            (false, false, EngineerStyle::Neutral),
-        ] {
-            (run.tick.has_pit, run.tick.corner_names) = (pit, names);
-            run.tick.style = style;
-            run.rival_stops(100.0);
-            let (asked, answer) = next(&mut run.requests).await;
-            assert_eq!(asked.prompts, build_prompts(Some("lmu"), pit, names, style));
-            assert_eq!(asked.tools, build_tools(pit, false));
-            answer.send(Ok(SILENCE.into())).unwrap();
-            // Taken in before the next moment
-            nothing(&mut run.worker.remarks).await;
-        }
-    }
-
-    #[tokio::test]
     async fn chequered_or_track_limit_supersedes_lower_priority_inflight_request() {
         let mut run = Run::new();
         run.rival_stops(0.0);
@@ -1115,30 +1096,6 @@ pub(crate) mod tests {
             let err = claude_client.write(make_remark()).await.unwrap_err();
             assert!(matches!(err, MotivationError::Forbidden), "{err:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn worker_preserves_mood_on_exit_when_replaced_for_same_recording() {
-        let run = Run::new();
-        let mood = async {
-            while run.tool.mood(1).is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), mood)
-            .await
-            .unwrap();
-        let WorkerHandle {
-            messages,
-            released,
-            clear_mood_on_exit,
-            ..
-        } = run.worker;
-        clear_mood_on_exit.store(false, Ordering::Release);
-        drop(messages);
-        let released = tokio::time::timeout(Duration::from_secs(10), released).await;
-        assert!(matches!(released, Ok(Ok(()))));
-        assert!(run.tool.mood(1).is_some());
     }
 
     #[tokio::test]

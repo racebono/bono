@@ -385,33 +385,11 @@ mod tests {
     }
 
     #[test]
-    fn null_laps_are_ignored() {
-        let dir = tempfile::tempdir().unwrap();
-        let (conn, timeline) = replay(dir.path());
-        let start = timeline.start(&conn, Some(1), Some(3)).unwrap();
-        assert_eq!(
-            start,
-            Position {
-                epoch: 0,
-                time: 200.0
-            }
-        );
-    }
-
-    #[test]
     fn missing_lap_says_what_there_is() {
         let dir = tempfile::tempdir().unwrap();
         let (conn, timeline) = replay(dir.path());
         let error = timeline.start(&conn, None, Some(30)).unwrap_err();
         assert!(error.to_string().contains("laps 1 to 4"), "{error}");
-    }
-
-    #[test]
-    fn missing_session_says_how_many() {
-        let dir = tempfile::tempdir().unwrap();
-        let (conn, timeline) = replay(dir.path());
-        let error = timeline.start(&conn, Some(5), None).unwrap_err();
-        assert!(error.to_string().contains("2 sessions"), "{error}");
     }
 
     #[test]

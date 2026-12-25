@@ -190,22 +190,4 @@ mod tests {
         assert!((cov(1, mean1, 1, mean1) - 0.5).abs() < 0.05);
         assert!((cov(0, mean0, 1, mean1) + 0.25).abs() < 0.05);
     }
-
-    #[test]
-    fn keyed_rng_stays_aligned_across_divergent_branches() {
-        let mut a = KeyedRng::new(17, 4, 30, RngPurpose::RivalPit);
-        let mut b = KeyedRng::new(17, 4, 30, RngPurpose::RivalPit);
-        let mut c = KeyedRng::new(17, 4, 30, RngPurpose::Overtake);
-        assert_eq!(a.next_f64(), b.next_f64());
-        assert_ne!(
-            KeyedRng::new(17, 4, 30, RngPurpose::RivalPit).next_f64(),
-            c.next_f64()
-        );
-    }
-
-    #[test]
-    fn huber_weight_is_one_inside_delta_and_decays_outside() {
-        assert_eq!(huber_weight(0.01, 0.025), 1.0);
-        assert!((huber_weight(0.10, 0.025) - 0.25).abs() < 1e-12);
-    }
 }

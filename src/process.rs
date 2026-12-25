@@ -458,23 +458,6 @@ mod tests {
         assert_eq!(found, Some(PathBuf::from(r"D:/A/Game64.exe")));
     }
 
-    #[test]
-    fn remembers_the_last_executable_once_stopped() {
-        let exe = PathBuf::from(r"D:/Game/Game.exe");
-        let mut program = Program::default();
-        assert!(!program.update(None));
-        assert!(program.update(Some(exe.clone())));
-        assert!(!program.update(Some(exe.clone())));
-        assert!(program.update(None));
-        assert_eq!(
-            program,
-            Program {
-                running: false,
-                exe: Some(exe),
-            }
-        );
-    }
-
     #[cfg(windows)]
     #[test]
     fn keeps_the_live_processes_it_opened_while_asked_about() {

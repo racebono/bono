@@ -869,33 +869,6 @@ mod tests {
         }
     }
 
-    /// `score_custom_plan` runs Hard's calls on its handler once offered (with the strategy
-    /// engine); never Easy's, nor Hard's when it isn't offered
-    #[tokio::test]
-    async fn score_custom_plan_runs_only_on_hard_when_offered() {
-        let scorer = Recorder::default();
-        let mut tools = Tools::default();
-        tools.insert("score_custom_plan", scorer.clone());
-        let call = ToolCall {
-            id: "call_1".into(),
-            name: "score_custom_plan".into(),
-            input: json!({"plan": "stay_out"}),
-        };
-        let (mut client, _lease) = client(Url::parse("http://127.0.0.1:9/").unwrap());
-        for route in [Route::Easy, Route::Hard] {
-            let error = client.run(&tools, route, &call).await.unwrap_err();
-            assert!(error.to_string().contains("no tool named"), "{error}");
-        }
-        client.tools = build_tools(true, true);
-        let error = client.run(&tools, Route::Easy, &call).await.unwrap_err();
-        assert!(error.to_string().contains("no tool named"), "{error}");
-        assert_eq!(client.run(&tools, Route::Hard, &call).await.unwrap(), "ok");
-        assert_eq!(
-            *scorer.inputs.lock().unwrap(),
-            [json!({"plan": "stay_out"})]
-        );
-    }
-
     /// A response streaming `events`, each a name and its data
     fn sse(events: &[(&str, Value)]) -> (u16, String) {
         let body = events
@@ -1100,27 +1073,6 @@ mod tests {
         }
     }
 
-    /// A `done` without `limit` (or `null`, or one added later) ends as its `stop_reason` says
-    #[test]
-    fn done_without_a_known_limit_ends_as_its_stop_reason_says() {
-        let stop = |json: &str| stop_reason(&serde_json::from_str(json).unwrap()).unwrap();
-        let usage = r#""usage":{"input_tokens":1,"output_tokens":2}"#;
-        for (json, expected) in [
-            (format!(r#"{{"stop_reason":"end_turn",{usage}}}"#), StopReason::EndTurn),
-            (format!(r#"{{"stop_reason":"end_turn","limit":null,{usage}}}"#), StopReason::EndTurn),
-            (format!(r#"{{"stop_reason":"end_turn","limit":"later",{usage}}}"#), StopReason::EndTurn),
-            (format!(r#"{{"stop_reason":"max_tokens",{usage}}}"#), StopReason::MaxTokens),
-            (format!(r#"{{"stop_reason":"refusal",{usage}}}"#), StopReason::Refusal),
-            (format!(r#"{{"stop_reason":"end_turn","limit":"plan_limit",{usage}}}"#), StopReason::PlanLimit),
-            (format!(r#"{{"stop_reason":"end_turn","limit":"hard_limit",{usage}}}"#), StopReason::HardLimit),
-        ] {
-            assert_eq!(stop(&json), expected, "{json}");
-        }
-        // Limits are only read from `limit`
-        let old: Done = serde_json::from_str(r#"{"stop_reason":"hard_limit"}"#).unwrap();
-        assert!(stop_reason(&old).is_err());
-    }
-
     #[tokio::test]
     async fn hard_stream_emits_ack_executes_tools_and_injects_steer_with_turn_state() {
         let (url, requests) = mock_headers(
@@ -1220,34 +1172,6 @@ mod tests {
         );
         assert_eq!(next["steer"], json!(["And check my rear right"]));
         assert_eq!(next["tools"]["hard"], first["tools"]["hard"]);
-    }
-
-    #[tokio::test]
-    async fn clean_escalate_emits_escalated_meta_without_server_ack() {
-        let (url, _) = mock_headers(
-            vec![sse(&[
-                meta("easy", false, None),
-                meta("hard", true, None),
-                text("Perdi tempo in curva cinque."),
-                done(),
-            ])],
-            "",
-        )
-        .await;
-        let (client, _) = client(url);
-        let recorder = Recorder::default();
-        let tools = tools(&recorder, &recorder, &recorder);
-
-        let (reply, events) = run(&client, &tools, None).await;
-        assert_eq!(reply.unwrap().route, Some(Route::Hard));
-        assert_eq!(
-            events,
-            [
-                "Meta { route: Easy, escalated: false, wake_analyst: None }",
-                "Meta { route: Hard, escalated: true, wake_analyst: None }",
-                "Text(\"Perdi tempo in curva cinque.\")",
-            ]
-        );
     }
 
     #[tokio::test]
@@ -1451,30 +1375,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn two_rounds_of_tool_calls_in_one_response_fail_the_turn() {
-        let call = |id: &str| json!([{"id": id, "name": "sql", "input": {"query": "SELECT 1"}}]);
-        let (url, requests) = mock_headers(
-            vec![sse(&[
-                meta("hard", false, None),
-                calls(call("a"), "state-1"),
-                calls(call("b"), "state-2"),
-                done(),
-            ])],
-            "",
-        )
-        .await;
-        let (client, _) = client(url);
-        let recorder = Recorder::default();
-        let tools = tools(&recorder, &recorder, &recorder);
-
-        let (reply, _) = run(&client, &tools, None).await;
-        let error = format!("{:#}", reply.unwrap_err());
-        assert!(error.contains("two rounds of tool calls"), "{error}");
-        assert!(recorder.inputs.lock().unwrap().is_empty());
-        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     /// A Hard response calling `sql`

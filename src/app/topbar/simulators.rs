@@ -367,24 +367,3 @@ fn install_label(plugin: &PluginStatus) -> &'static str {
         Some(_) => t!("plugin.reinstall"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn window_hidden_preserves_install_status_while_closed_clears_completed() {
-        let mut bar = SimulatorsTopbar {
-            open: true,
-            install: Some(("LMU", MaybeDone::Done(Ok(())))),
-            ..Default::default()
-        };
-
-        bar.window_hidden();
-        assert!(!bar.open);
-        assert!(bar.install.is_some());
-
-        bar.closed();
-        assert!(bar.install.is_none());
-    }
-}

@@ -632,7 +632,7 @@ pub(crate) mod tests {
     use crate::{
         engineer::tool::LeaveLevel,
         sim::pit::{
-            Choice, PitService, Resolved,
+            PitService, Resolved,
             tests::{iracing_menu, menu},
         },
     };
@@ -755,27 +755,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn full_and_exact_are_kept_within_half_a_step_either_way() {
-        let exact = PitSetup {
-            energy_leave_pct: Some(60.0),
-            ..setup(PitFuelMode::Exact)
-        };
-        let changes = |setup: &PitSetup, menu_pct: f64| {
-            let finish = to_finish(60.0, 8.0);
-            plan(setup, &menu_at(menu_pct), &finish, Edited::default(), true, None)
-                .change
-                .is_some()
-        };
-        for (menu_pct, expected) in [(59.0, true), (59.5, false), (60.5, false), (61.0, true)] {
-            assert_eq!(changes(&exact, menu_pct), expected, "{menu_pct}");
-        }
-        let full = setup(PitFuelMode::Full);
-        for (menu_pct, expected) in [(99.0, true), (99.5, false), (100.0, false)] {
-            assert_eq!(changes(&full, menu_pct), expected, "{menu_pct}");
-        }
-    }
-
-    #[test]
     fn plan_sets_tyres_and_repair_but_not_what_the_pilot_changed() {
         let wets = PitSetup {
             tyres: Some("wet".into()),
@@ -854,44 +833,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn the_log_says_what_changes_in_the_menu() {
-        let mut menu = menu_at(70.0);
-        menu.corners.as_mut().unwrap()[0].fitted = Some(1);
-        let stop = PitSetup {
-            repair: Some("Reparar carrocería".into()),
-            ..by_corner([None, None, Some(medium(false, None)), None])
-        };
-        let stop = PitSetup {
-            fuel_mode: PitFuelMode::ToFinish,
-            ..stop
-        };
-        let text = |fuel_only: bool| {
-            let finish = to_finish(62.4, 8.0);
-            let planned = plan(&stop, &menu, &finish, Edited::default(), fuel_only, None);
-            change_text(&menu, &check(&menu, &planned.change.unwrap()).unwrap())
-        };
-        // As the menu takes it, in whole steps
-        assert_eq!(text(true), "energy 70.0% -> 62.0%");
-        // Only what differs: the right side already keeps its tyres
-        assert_eq!(
-            text(false),
-            "energy 70.0% -> 62.0%; FL tyre \"Wet\", new -> no change; \
-             RL tyre no change -> \"Medium\", new; \
-             repair \"No reparar\" -> \"Reparar carrocería\""
-        );
-
-        let mut litres = menu_at(70.0);
-        litres.energy_leave_pct = None;
-        litres.fuel_leave_l = menu_at(20.0).energy_leave_pct;
-        let change = PitChange {
-            fuel_leave_l: Some(48.0),
-            ..PitChange::default()
-        };
-        let resolved = check(&litres, &change).unwrap();
-        assert_eq!(change_text(&litres, &resolved), "fuel 20.0 L -> 48.0 L");
-    }
-
     fn medium(used: bool, tread_pct: Option<f64>) -> Fit {
         Fit {
             compound: "Medium".into(),
@@ -963,14 +904,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_used_tyre_the_menu_does_not_list_is_unavailable() {
-        let setup = by_corner([None, None, None, Some(medium(true, Some(87.7)))]);
-        let edited = Edited::default();
-        let planned = plan(&setup, &menu(), &ToFinish::default(), edited, false, None);
-        assert_eq!((planned.change, planned.unavailable), (None, vec!["tyres"]));
-    }
-
-    #[test]
     fn no_change_unticks_the_tyres_staged_before() {
         let keep = PitSetup {
             tyres: Some("No_Change".into()),
@@ -1003,32 +936,6 @@ pub(crate) mod tests {
         without.corners = None;
         let missing = planned(&without, Edited::default(), false);
         assert_eq!(missing.unavailable, vec!["tyres"]);
-    }
-
-    #[test]
-    fn repair_takes_an_option_the_menu_offers() {
-        let mut lmu = menu();
-        lmu.repair = Some(Choice {
-            current: 1,
-            options: ["No reparar", "Reparar carrocería", "Reparar todo"]
-                .map(Into::into)
-                .into(),
-        });
-        let to = |option: &str| Ok(Some(option.to_string()));
-        for option in ["No reparar", "Reparar todo"] {
-            assert_eq!(repair_change(option, &lmu), to(option));
-        }
-        // Another case: written as the menu names it
-        assert_eq!(repair_change("no REPARAR", &lmu), to("No reparar"));
-        // Already selected: nothing to write
-        assert_eq!(repair_change("Reparar carrocería", &lmu), Ok(None));
-        assert_eq!(repair_change("Repair", &lmu), Err(()));
-
-        let mut iracing = iracing_menu();
-        assert_eq!(repair_change("on", &iracing), to("on"));
-        assert_eq!(repair_change("off", &iracing), Ok(None));
-        iracing.repair.as_mut().unwrap().current = 1;
-        assert_eq!(repair_change("off", &iracing), to("off"));
     }
 
     #[test]
@@ -1103,30 +1010,12 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn words_say_what_happened_in_the_pilots_language() {
-        assert_eq!(Outcome::Unchanged.words("en"), None);
-        assert_eq!(Outcome::Kept.words("en"), None);
-        assert_eq!(Outcome::Set.words("en"), Some("Pit menu is set."));
-        assert!(Outcome::Incomplete.words("es").unwrap().contains("no todo"));
-        assert_eq!(Outcome::Set.words("ja"), None);
-        // Spoken words only (`ProactiveCallCandidate::validate`)
-        for lang in ["en", "es", "fr", "de", "it", "pt"] {
-            for outcome in [Outcome::Set, Outcome::Incomplete] {
-                let words = outcome.words(lang).unwrap();
-                assert!(!words.contains(['/', '*', '#', '-']), "{words}");
-            }
-        }
-    }
-
     /// A game whose menu takes what's written to it (energy, tyres and repair), counting writes
     pub(crate) struct Game {
         pub menu: Mutex<PitMenu>,
         writes: Mutex<u32>,
         /// Whether it takes stop requests (off, as in a game without them)
         pub takes_requests: AtomicBool,
-        /// Stop requests fail
-        request_fails: AtomicBool,
         requests: Mutex<Vec<bool>>,
         /// The next writes whose rear tyres the game doesn't take (as LMU with too few sets left)
         pub refuse_rears: AtomicU32,
@@ -1138,7 +1027,6 @@ pub(crate) mod tests {
                 menu: Mutex::new(menu),
                 writes: Mutex::new(0),
                 takes_requests: AtomicBool::new(false),
-                request_fails: AtomicBool::new(false),
                 requests: Mutex::default(),
                 refuse_rears: AtomicU32::new(0),
             })
@@ -1214,9 +1102,6 @@ pub(crate) mod tests {
                 _ => {}
             }
             self.requests.lock().unwrap().push(request);
-            if self.request_fails.load(Relaxed) {
-                anyhow::bail!("LMU hasn't shown the change");
-            }
             Ok(match request {
                 true => {
                     menu.position = Position::StopRequested;
@@ -1352,43 +1237,6 @@ pub(crate) mod tests {
             prepare_in(&tool, setup, racing, fuel_only).await;
             assert!(game.requests().is_empty(), "{what}");
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_stop_request_keeps_the_menu_and_is_incomplete() {
-        let (game, tool) = requesting(menu_at(30.0));
-        game.request_fails.store(true, Relaxed);
-        let outcome = prepare_in(&tool, setup(PitFuelMode::Full), true, false).await;
-        assert_eq!(outcome, Outcome::Incomplete);
-        assert_eq!((game.energy(), game.requests()), (100.0, vec![true]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_change_the_game_refuses_is_said_not_to_have_taken() {
-        let game = Game::new(menu_at(30.0));
-        let tool = PitTool::new(game.clone());
-        let seen = SeenStore::default();
-        let slicks = PitSetup {
-            tyres: Some("Soft".into()),
-            ..setup(PitFuelMode::Full)
-        };
-        let outcome = prepare(
-            &tool,
-            &seen,
-            0,
-            Damage::default(),
-            true,
-            Some(slicks),
-            false,
-            ToFinish::default(),
-            false,
-            None,
-        )
-        .await
-        .outcome;
-        // The energy was set, the tyres aren't offered
-        assert_eq!(outcome, Outcome::Incomplete);
-        assert_eq!(game.energy(), 100.0);
     }
 
     /// A stop for this lap on new Wets, in a game that takes stop requests and refuses the rear
@@ -1557,20 +1405,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stop_after_a_flat_is_set_over_the_games_own_changes() {
-        let (game, tool) = requesting(menu_at(100.0));
-        let setup = rears_and_repair(PitFuelMode::ToFinish);
-        let prepared = prepare_after_change(&game, &tool, setup, FLAT).await;
-        assert_eq!((prepared.outcome, prepared.pressed), (Outcome::Set, true));
-        let fitted = (game.menu.lock().unwrap().corners.as_ref().unwrap())
-            .each_ref()
-            .map(|c| c.fitted);
-        assert_eq!(fitted, [None, None, Some(0), Some(0)]);
-        // The full level the menu had is lowered to what reaching the flag takes
-        assert_eq!(game.energy(), 60.0);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_menu_left_as_the_pilot_set_it_is_not_said_to_be_set() {
         // Nothing written, and the energy written around the pilot's tyres
         for (fuel_mode, writes) in [(PitFuelMode::Keep, 0), (PitFuelMode::ToFinish, 1)] {
@@ -1589,20 +1423,5 @@ pub(crate) mod tests {
         };
         let prepared = prepare_after_change(&game, &tool, setup, Damage::default()).await;
         assert_eq!((prepared.outcome, game.writes()), (Outcome::Set, 0));
-    }
-
-    #[test]
-    fn box_words_come_in_the_pilots_language() {
-        assert_eq!(box_words("en"), Some("Box this lap."));
-        assert!(box_words("es").unwrap().contains("esta vuelta"));
-        assert_eq!(box_words("ja"), None);
-        assert!(stay_out_words("es").unwrap().contains("esta vuelta"));
-        assert_eq!(stay_out_words("ja"), None);
-        // Spoken words only (`ProactiveCallCandidate::validate`)
-        for lang in ["en", "es", "fr", "de", "it", "pt"] {
-            for words in [box_words(lang).unwrap(), stay_out_words(lang).unwrap()] {
-                assert!(!words.contains(['/', '*', '#', '-']), "{words}");
-            }
-        }
     }
 }

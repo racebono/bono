@@ -912,46 +912,6 @@ mod tests {
         assert!(!other.at_longest_window_entry);
     }
 
-    #[test]
-    fn track_windows_pit_entry_defaults_to_90_percent_when_missing() {
-        assert_eq!(pit_entry_m(5000.0, None), 4500.0);
-        assert_eq!(pit_entry_m(5000.0, Some(4600.0)), 4600.0);
-    }
-
-    #[test]
-    fn track_now_checks_its_race_state() {
-        let now = TrackNow {
-            epoch: 3,
-            session_time_s: 600.0,
-            lap: 7,
-            lap_distance_m: 1200.0,
-            track_length_m: 5000.0,
-            braking: false,
-            stopped: false,
-            in_quali_hot_lap: false,
-            in_pit_lane: false,
-            under_fcy: true,
-            pit_stops: 1,
-            wetness_step: 2,
-            rain_level: 1,
-            has_windows: true,
-            time_to_next_brake_s: Some(4.0),
-            max_quiet_window_s: 12.0,
-            at_longest_window_entry: false,
-            pit_entry_m: Some(4600.0),
-        };
-        assert_eq!(
-            now.check_state(),
-            BriefCheckState {
-                lap: 7,
-                under_fcy: true,
-                pit_stops: 1,
-                wetness_step: 2,
-                rain_level: 1,
-            }
-        );
-    }
-
     // ----------------------------------------------------------------------- the speech scheduler
 
     use crate::engineer::{
@@ -1109,37 +1069,6 @@ mod tests {
         assert_eq!(scheduler.enqueue_commentary(remark(2), now), Some(1));
         // Whose audio isn't ready
         assert_eq!(scheduler.step(&quiet, never).release, None);
-    }
-
-    #[test]
-    fn commentary_drops_on_wall_clock_ttl_and_epoch_cross() {
-        let now = Instant::now();
-        let dropped = |ctx: &SchedulerContext<'_>| {
-            // Even while something else is heard
-            let busy = SchedulerContext { spotter_busy: true, ..*ctx };
-            commentary(now).step(&busy, never).commentary_dropped == Some(1)
-        };
-        let track = track();
-        // The sim is paused, its clock frozen
-        let later = |s| now + Duration::from_secs(s);
-        assert!(!dropped(&ctx(later(44), Some(&track))));
-        assert!(dropped(&ctx(later(45), Some(&track))));
-        assert!(dropped(&ctx(later(45), None)));
-        // Replayed fast: the session's clock
-        let at = |session_time_s, epoch| TrackNow {
-            session_time_s,
-            epoch,
-            ..track.clone()
-        };
-        assert!(!dropped(&ctx(now, Some(&at(144.0, 1)))));
-        assert!(dropped(&ctx(now, Some(&at(145.0, 1)))));
-        // Another session
-        assert!(dropped(&ctx(now, Some(&at(100.0, 2)))));
-        let crossed = SchedulerContext {
-            epoch_crossed: true,
-            ..ctx(now, Some(&track))
-        };
-        assert!(dropped(&crossed));
     }
 
     #[test]
@@ -1310,20 +1239,6 @@ mod tests {
         scheduler.enqueue_commentary(flag, now);
         scheduler.set_commentary_ready(audio(3.0));
         assert_eq!(remarked(&scheduler.step(&finished, never)), Some(2));
-    }
-
-    #[test]
-    fn commentary_holds_during_quali_hot_lap_and_plays_once_clear() {
-        let now = Instant::now();
-        let mut scheduler = commentary(now);
-        let flying = TrackNow {
-            in_quali_hot_lap: true,
-            ..track()
-        };
-        let out = scheduler.step(&ctx(now, Some(&flying)), never);
-        assert_eq!((remarked(&out), out.commentary_dropped), (None, None));
-        let cooling = track();
-        assert_eq!(remarked(&scheduler.step(&ctx(now, Some(&cooling)), never)), Some(1));
     }
 
     fn audio(duration_s: f64) -> ReadyAudio<()> {

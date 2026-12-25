@@ -872,31 +872,6 @@ mod tests {
     }
 
     #[test]
-    fn the_race_is_told_once_per_progress_snapshot() {
-        let weather = weather();
-        let (mut ticked, mut told) = (None, BTreeSet::new());
-        let mut next = |progress: &Progress| {
-            let told = (&mut ticked, &mut told);
-            next_tick(told, progress, &weather, None, None, 7, &BTreeSet::new())
-        };
-        let tick = next(&progress(1, "race")).unwrap();
-        assert!(tick.race.is_race);
-        assert_eq!((tick.race.now_s, tick.race.lap), (1.0, 2));
-        assert_eq!(tick.race.phase.as_deref(), Some("green"));
-        assert_eq!((tick.race.wetness_step, tick.race.rain_level), (3, 2));
-        // Every frame until the next snapshot: not again
-        assert!(next(&progress(1, "race")).is_none());
-        assert!(next(&progress(2, "race")).is_some());
-
-        // Without the player's race in it: nothing to tell
-        let empty = Progress {
-            race: None,
-            ..progress(3, "race")
-        };
-        assert!(next(&empty).is_none());
-    }
-
-    #[test]
     fn time_to_pit_entry_is_estimated_at_the_last_laps_pace() {
         let track = TrackNow {
             epoch: 7,

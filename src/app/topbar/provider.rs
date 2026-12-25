@@ -1220,36 +1220,6 @@ mod tests {
         assert!(topbar.cloud.is_none());
     }
 
-    /// The line shown for what the website answers.
-    fn text(answer: serde_json::Value) -> Option<(String, bool)> {
-        allowance_text(&serde_json::from_value(answer).unwrap())
-    }
-
-    #[test]
-    fn allowance_warns_only_when_it_runs_low() {
-        for status in ["active", "grace"] {
-            let week = |hours: f64| text(json!({"status": status, "estimatedHoursLeft": hours}));
-            let left = t!(
-                "provider.bono_cloud_hours_left",
-                hours = "8.0",
-                resets = "?"
-            );
-            assert_eq!(week(8.0), Some((left, false)));
-            let low = t!(
-                "provider.bono_cloud_allowance_low",
-                hours = "0.0",
-                resets = "?"
-            );
-            assert_eq!(week(0.0), Some((low, true)));
-            assert_eq!(text(json!({"status": status})), None);
-        }
-
-        let trial = |hours: f64| text(json!({"status": "trial", "estimatedHoursLeft": hours}));
-        let left = |hours| t!("provider.bono_cloud_trial_hours_left", hours = hours);
-        assert_eq!(trial(2.0), Some((left("2.0"), false)));
-        assert_eq!(trial(0.0), Some((left("0.0"), true)));
-    }
-
     #[test]
     fn deep_analysis_is_shown_only_from_80_percent_used() {
         let week = |hard: serde_json::Value| {

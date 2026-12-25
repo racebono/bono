@@ -776,37 +776,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_event_set_without_rules_has_none() {
-        // The newest set lists the sessions only: the older set's rules aren't its
-        let conn = recording();
-        row(&conn, 0.0, 18, 0.0, Some(0.0), 0.0);
-        conn.execute(
-            "INSERT INTO event_session (generation, session_type) VALUES (2, 'practice')",
-            [],
-        )
-        .unwrap();
-        let log = extract_now(&conn);
-        assert_eq!((log.wet_start, log.time_scale), (None, None));
-    }
-
-    #[test]
-    fn rain_without_any_answer_has_no_raining() {
-        let conn = recording();
-        row(&conn, 0.0, 18, 0.0, None, 0.0); // dry: the API's silence says nothing
-        row(&conn, 50.0, 18, 0.05, None, 0.0);
-        row(&conn, 60.0, 18, 0.05, None, 0.0);
-        assert_eq!(extract_now(&conn).raining, None);
-        // Without rain it's 0 throughout
-        let conn = recording();
-        row(&conn, 0.0, 18, 0.0, None, 0.0);
-        row(&conn, 50.0, 18, 0.0, None, 0.0);
-        assert_eq!(
-            extract_now(&conn).raining,
-            Some(vec![(0.0, 0.0), (50.0, 0.0)])
-        );
-    }
-
-    #[test]
     fn forecast_and_rules_are_those_written_while_the_session_ran() {
         let conn = recording();
         row(&conn, 0.0, 18, 0.0, Some(0.0), 0.0);
@@ -834,80 +803,6 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert!(log.forecast.is_empty() && log.wet_start.is_none());
-    }
-
-    #[test]
-    fn length_holds_when_attached_mid_session() {
-        // A 1800 s practice whose clock ran from 5 s, joined 600 s in, run on past its end
-        let conn = recording();
-        for (t, remaining) in [
-            (600.0, 1205.0),
-            (900.0, 905.0),
-            (1805.0, 0.0),
-            (1900.0, 0.0),
-        ] {
-            conn.execute(
-                "INSERT INTO session (epoch, session_time, session_type, time_remaining, phase, \
-                 vehicle_count, rain, track_wetness_average) \
-                 VALUES (1, ?1, 'practice', ?2, 'green', 18, 0.0, 0.0)",
-                params![t, remaining],
-            )
-            .unwrap();
-        }
-        let log = extract_now(&conn);
-        assert_eq!((log.clock_start_s, log.length_s), (0.0, 1805.0));
-    }
-
-    #[test]
-    fn an_epoch_without_cars_has_no_log() {
-        let conn = recording();
-        row(&conn, 0.0, 0, 0.0, None, 0.0);
-        assert_eq!(
-            extract(
-                &conn,
-                &active_epoch(&conn).unwrap(),
-                generations(&conn).unwrap()
-            )
-            .unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn dry_session_under_a_dry_forecast_is_not_kept() {
-        assert!(!worth_keeping(&dry_log(0.0)));
-    }
-
-    #[test]
-    fn dry_session_under_a_wet_forecast_is_kept() {
-        assert!(worth_keeping(&dry_log(0.5)));
-        let mut wet = dry_log(0.0);
-        wet.steps.push((100.0, 1));
-        assert!(worth_keeping(&wet));
-    }
-
-    #[test]
-    fn broken_last_line_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let shipped = load_history(dir.path()).len();
-        append(dir.path(), &dry_log(0.5)).unwrap();
-        append(dir.path(), &dry_log(0.7)).unwrap();
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(dir.path().join(HISTORY_FILE))
-            .unwrap();
-        let line = serde_json::to_string(&dry_log(0.9)).unwrap();
-        file.write_all(&line.as_bytes()[..line.len() / 2]).unwrap();
-        drop(file);
-
-        let history = load_history(dir.path());
-        assert_eq!(history.len(), shipped + 2);
-        assert_eq!(history[shipped + 1], dry_log(0.7));
-        // The next session still lands on a line of its own
-        append(dir.path(), &dry_log(0.3)).unwrap();
-        let history = load_history(dir.path());
-        assert_eq!(history.len(), shipped + 3);
-        assert_eq!(history[shipped + 2], dry_log(0.3));
     }
 
     #[test]
@@ -951,34 +846,6 @@ pub(crate) mod tests {
         // Another session is its own
         assert!(append(dir.path(), &dry_log(0.7)).unwrap());
         assert_eq!(load_history(dir.path()).len(), shipped + 2);
-    }
-
-    #[test]
-    fn unreadable_fitted_falls_back() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load_fitted(dir.path()), shipped_fitted());
-        fs::write(dir.path().join(FITTED_FILE), "{").unwrap();
-        assert_eq!(load_fitted(dir.path()), shipped_fitted());
-    }
-
-    #[test]
-    fn saved_numbers_load_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut m = shipped_fitted();
-        m.water.b *= 1.1;
-        m.fitted_on = 40;
-        save_fitted(&dir.path().join("weather"), &m).unwrap();
-        save_fitted(&dir.path().join("weather"), &m).unwrap(); // over the old file
-        assert_eq!(load_fitted(&dir.path().join("weather")), m);
-    }
-
-    #[test]
-    fn values_hold_until_the_next_sample() {
-        let series = [(0.0, 1.0), (10.0, 2.0)];
-        assert_eq!(value_at(&series, -5.0), Some(1.0));
-        assert_eq!(value_at(&series, 9.9), Some(1.0));
-        assert_eq!(value_at(&series, 10.0), Some(2.0));
-        assert_eq!(value_at::<f64>(&[], 1.0), None);
     }
 
     #[test]

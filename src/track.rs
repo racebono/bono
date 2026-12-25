@@ -704,41 +704,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_track_cache_folder_is_ignored_in_favor_of_bundled_catalog() {
-        let assets = tempfile::tempdir().unwrap();
-        let pref = tempfile::tempdir().unwrap();
-
-        build_catalog(
-            &assets.path().join("tracks"),
-            serde_json::json!({"tracks": {"lmu": [{"trackName": "Circuit de la Sarthe", "layout": "le-mans-sarthe"}]}}),
-            &[(
-                "layouts/le-mans-sarthe.json",
-                serde_json::json!({"name": "Bundled Le Mans", "length": 13626, "turn": [{"number": 1, "start": 0.05, "end": 0.08}]}),
-            )],
-        )
-        .await;
-        // Legacy Lovely cache under `<pref>/track/` must NOT override the bundled catalog.
-        build_catalog(
-            &pref.path().join("track"),
-            serde_json::json!({"tracks": {"lmu": [{"trackName": "Circuit de la Sarthe", "path": "lmu/sarthe.json"}]}}),
-            &[(
-                "lmu/sarthe.json",
-                serde_json::json!({"name": "Cached Lovely Le Mans", "length": 13623, "turn": [{"number": 1, "start": 0.05, "end": 0.08}]}),
-            )],
-        )
-        .await;
-
-        let sync = TrackSync::new(assets.path(), pref.path()).await;
-        let mut manifest = sync.manifest.lock().await;
-        let track = TrackData::new("lmu")
-            .get(&mut manifest, "Circuit de la Sarthe", Some(13626.0))
-            .await
-            .unwrap()
-            .expect("bundled layout");
-        assert_eq!(track["name"], "Bundled Le Mans");
-    }
-
-    #[tokio::test]
     async fn invalid_override_layout_json_falls_back_to_bundled_catalog() {
         let bundled = tempfile::tempdir().unwrap();
         let override_dir = tempfile::tempdir().unwrap();

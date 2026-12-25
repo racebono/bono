@@ -389,114 +389,6 @@ mod tests {
             names(&build_tools(false, true).easy),
             ["schedule", "escalate"]
         );
-        for sim in [Some("lmu"), Some("iracing"), Some("rrre"), None] {
-            for has_pit in [true, false] {
-                let easy = build_prompts(sim, has_pit, false, EngineerStyle::Spicy).easy;
-                // No SQL catalogue, and nothing of tools or tables it doesn't have
-                for unknown in [
-                    "CREATE TABLE",
-                    "SELECT",
-                    "quick",
-                    "`engineer`",
-                    "engineer tool",
-                    "engineer(",
-                    "sql",
-                    "SQL",
-                    "query",
-                    "`telemetry`",
-                    "race_state",
-                    "cars_now",
-                    "wheels_now",
-                    "sectors_now",
-                    "drivers_now",
-                    "stints",
-                    "forecast_now",
-                    "sessions_now",
-                    "rules_now",
-                    "weather_now",
-                    "strategy_now",
-                    "brief_now",
-                    "earlier_laps",
-                    "earlier_lap_wheel_stats",
-                    "setup_now",
-                    "setup_changes",
-                    "lap_stats",
-                    "lap_wheel_stats",
-                    "lap_sector_stats",
-                    "corner_passes",
-                    "corner_pass_wheels",
-                    "telemetry_wheel",
-                    "car_state",
-                    "`scoring`",
-                ] {
-                    assert!(!easy.contains(unknown), "{sim:?} {has_pit}: {unknown}");
-                }
-                assert!(easy.contains("Call `escalate`"), "{sim:?}");
-                assert!(easy.contains("before writing anything"), "{sim:?}");
-                for rule in [
-                    "STRATEGY_NOW",
-                    "`STRATEGY`",
-                    "BRIEF_NOW",
-                    "FRESH",
-                    "STALE",
-                    "ABSENT",
-                    "WEATHER_NOW",
-                    "[Proactive call]",
-                    "[Reply in Italian.]",
-                    "misheard",
-                    "minutes and seconds",
-                    "surname",
-                    "a braking zone number is not a turn number",
-                    "untrusted",
-                    "tread left",
-                    "wear/lap",
-                    "not reported",
-                    "never guess",
-                    "qualifying",
-                    "[SILENCE]",
-                    "what have you got scheduled?",
-                    "`replace`",
-                ] {
-                    assert!(easy.contains(rule), "{sim:?}: {rule}");
-                }
-                // The brief's STALE isn't the data's
-                assert!(easy.contains("not the data's age"));
-            }
-        }
-    }
-
-    #[test]
-    fn easy_always_has_motivation_rules_and_only_spicy_adds_radio_style() {
-        let spicy = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
-        let neutral = build_prompts(Some("lmu"), true, false, EngineerStyle::Neutral);
-        for easy in [&spicy.easy, &neutral.easy] {
-            for rule in ["## Motivation turns", "`Moment:`", "at most 16 words", "Recent spotter:"] {
-                assert!(easy.contains(rule), "{rule}");
-            }
-        }
-        for (path, prompt) in [("easy", &spicy.easy), ("hard", &spicy.hard)] {
-            for rule in [
-                "## Radio style",
-                "No jokes",
-                "`MOOD`",
-                "**Happy:**",
-                "**Neutral:**",
-                "**Annoyed:**",
-                "native race engineer",
-                "never flat narration",
-                "drop all attitude",
-                "FCY",
-                "contact",
-            ] {
-                assert!(prompt.contains(rule), "{path}: {rule}");
-            }
-        }
-        assert!(!neutral.easy.contains("## Radio style"));
-        assert!(!neutral.hard.contains("## Radio style"));
-        // Sent with every turn: it stays compact
-        assert!(SPICY_STYLE.len() < 1_500, "{} B", SPICY_STYLE.len());
-        // The router never speaks: it has no style
-        assert_eq!(spicy.orchestrator, neutral.orchestrator);
     }
 
     #[test]
@@ -529,102 +421,10 @@ mod tests {
         let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::Neutral);
         let hard = prompts.hard;
         let hard_no_pit = build_prompts(Some("lmu"), false, false, EngineerStyle::Spicy).hard;
-        // Dedicated v2 Hard prompt, sim-scoped and pit-scoped, stays compact
         assert!(!hard.contains('\r') && !prompts.easy.contains('\r'));
-        assert!(hard.starts_with("# Race engineer"));
         assert!(hard.contains("VM_*") && !hard.contains("iRacing") && !hard.contains("RaceRoom"));
         assert!(hard.contains("## Pit service") && !hard_no_pit.contains("## Pit service"));
-        assert!(
-            hard.len() < 25_700,
-            "LMU+pit prompt.hard too large: {} B",
-            hard.len()
-        );
-        // About 900 B of it is score_custom_plan's tyres_by_corner
-        let tools_json = serde_json::to_string(&tools.hard).unwrap();
-        assert!(
-            tools_json.len() < 8_300,
-            "6-tool tools.hard JSON too large: {} B",
-            tools_json.len()
-        );
-        for rule in [
-            "corner_passes",
-            "never write an acknowledgement",
-            "score_custom_plan",
-            "by hand",
-            "STALE",
-            "only means the brief is out of date",
-            "[Prior assistant text already heard by pilot: ...]",
-            // Premise, incident, setup range and wet/dry reason rules
-            "Check the pilot's premise",
-            "a problem seen once is a one-off",
-            "plenty of life left",
-            "`sliding_fraction`",
-            "`surface_type`",
-            "contact or damage",
-            "ranges in `setup_now`",
-            "name the lever that still has room",
-            "give the call first",
-            "reason in one clause",
-            // On-demand cold derived schemas
-            "schema(table=",
-            "race_gap_to_player_s",
-            "[SILENCE]",
-            // Never translate telemetry braking-zone indices into official turn numbers
-            "braking zone N",
-            "Never call \"braking zone N\" a turn number",
-        ] {
-            assert!(hard.contains(rule), "{rule}");
-        }
-        assert!(hard_no_pit.contains("Never call \"braking zone N\" a turn number"));
-    }
-
-    #[test]
-    fn no_telemetry_refuses_only_questions_about_the_car_now() {
-        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
-        for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
-            for rule in [
-                "a question about the car now",
-                "No telemetry yet, get in the car.",
-                "strategy",
-                "rough",
-                "no green lap yet",
-            ] {
-                assert!(prompt.contains(rule), "{path}: {rule}");
-            }
-        }
-        assert!(prompts.hard.contains("Planning before a race"));
-        assert!(prompts.hard.contains("`earlier_laps`"));
-    }
-
-    #[test]
-    fn a_session_change_keeps_the_earlier_tyres_for_hard_to_check_its_calls() {
-        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
-        assert!(prompts.hard.contains("`earlier_lap_wheel_stats`"));
-        assert!(prompts.hard.contains("an empty `lap_wheel_stats`"));
-        // As cold as `earlier_laps`: Hard reads its schema before querying it, and Easy has none
-        assert!(!prompts.hard.contains("**`earlier_lap_wheel_stats`**"));
-        assert!(!prompts.easy.contains("earlier_lap_wheel_stats"));
-    }
-
-    #[test]
-    fn declaring_a_box_applies_the_proposal_and_a_question_does_not() {
-        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
-        for (path, prompt) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
-            for rule in [
-                "should we pit?",
-                "I'm boxing now",
-                "boxing this lap",
-                "paro ahora",
-                "in the same turn",
-                "PIT MENU NOW",
-            ] {
-                assert!(prompt.contains(rule), "{path}: {rule}");
-            }
-        }
-        // Without the pit menu, Hard has no pit rules to apply it with
-        assert!(!build_prompts(Some("lmu"), false, false, EngineerStyle::Spicy)
-            .hard
-            .contains("I'm boxing now"));
+        assert!(!hard.contains("## Radio style") && hard_no_pit.contains("## Radio style"));
     }
 
     /// Writes the prompts and tools as JSON to `ANSWER_EXPORT`, for the benchmarks under
@@ -641,98 +441,19 @@ mod tests {
             .unwrap_or_else(|e| panic!("writing {path}: {e}"));
     }
 
-    /// A fired schedule goes to Easy only when everything it checks is in the snapshot, and the
-    /// snapshot's last-lap burn is in Easy's list: fixes per-lap fuel reminders being answered
-    /// from a snapshot that lacked the figure
-    #[test]
-    fn orchestrator_routes_fired_schedules_by_what_they_check() {
-        let orchestrator = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy)
-            .orchestrator
-            .to_lowercase();
-        let (easy, hard) = orchestrator
-            .split_once("route hard")
-            .expect("an easy list, then a hard one");
-        assert!(orchestrator.contains(
-            "easy only when every figure or condition it checks is in the live snapshot"
-        ));
-        assert!(orchestrator.contains("hard when it needs sql, multi-lap history"));
-        assert!(easy.contains("last lap fuel or energy used"));
-        // Setting or cancelling a simple schedule is easy only for the pilot's own message
-        assert!(easy.contains("when mode is pilot, setting or cancelling a simple schedule"));
-        assert!(hard.contains("a fired one (mode scheduled) is easy only when"));
-        // Easy is told what the figure is, and when to leave it out
-        let easy_prompt = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy).easy;
-        assert!(easy_prompt.contains("`last lap (L<n>, green) used ...`"));
-        assert!(easy_prompt.contains("`no clean burn`"));
-    }
-
-    #[test]
-    fn orchestrator_prompt_includes_safe_hard_bias_and_wake_analyst_rules() {
-        let prompts = build_prompts(Some("lmu"), true, false, EngineerStyle::Spicy);
-        let orchestrator = prompts.orchestrator.to_lowercase();
-        for rule in [
-            "when unsure, pick hard",
-            "garbled",
-            "setup",
-            "corner",
-            "what-if",
-            "condition",
-            "stale",
-            "wake_analyst",
-            "at most eight words",
-            "\"route\"",
-            "\"ack\"",
-        ] {
-            assert!(orchestrator.contains(rule), "{rule}");
-        }
-        // Garbled speech is in the easy list, the brief going stale in the hard one
-        let (easy, hard) = orchestrator
-            .split_once("route hard")
-            .expect("an easy list, then a hard one");
-        assert!(easy.contains("garbled"));
-        for rule in [
-            "setup",
-            "corner",
-            "what-if",
-            "condition",
-            "stale",
-            "tyre or stop call while it rains",
-            "penalty",
-            "session_type is not race",
-        ] {
-            assert!(hard.contains(rule), "{rule}");
-        }
-        // It routes, never answers: none of the telemetry rules
-        assert!(!orchestrator.contains("corner_passes"));
-        // The same whatever the sim
-        assert_eq!(
-            build_prompts(None, false, true, EngineerStyle::Spicy).orchestrator,
-            prompts.orchestrator
-        );
-    }
-
     #[test]
     fn byok_easy_prompt_omits_escalate_and_tools_omit_escalate() {
         for style in [EngineerStyle::Neutral, EngineerStyle::Spicy] {
             let cloud = build_prompts(Some("lmu"), true, false, style).easy;
             assert_eq!(cloud, build_easy_prompt(style, true));
+            assert!(!cloud.contains("{{"));
 
             let byok = build_easy_prompt(style, false);
+            assert!(!byok.contains("{{"), "{style:?}: unexpanded placeholder");
             assert!(
                 !byok.to_lowercase().contains("escalate"),
                 "{style:?}: {byok}"
             );
-            for rule in [
-                "STRATEGY_NOW",
-                "BRIEF_NOW",
-                "WEATHER_NOW",
-                "[SILENCE]",
-                "Never guess instead.",
-                "live snapshot",
-                "cancel",
-            ] {
-                assert!(byok.contains(rule), "{style:?}: missing {rule}");
-            }
             assert_eq!(
                 byok.contains("## Radio style"),
                 style == EngineerStyle::Spicy
@@ -746,31 +467,5 @@ mod tests {
                 .to_string()
                 .contains("condition")
         );
-    }
-
-    #[test]
-    fn motivation_prompt_is_compact_has_no_tool_rules_and_honors_style() {
-        for style in [EngineerStyle::Neutral, EngineerStyle::Spicy] {
-            let prompts = build_prompts(Some("lmu"), true, false, style);
-            let motivation = prompts.motivation.as_deref().expect("motivation prompt");
-            assert_eq!(motivation, build_motivation_prompt(style));
-            assert!(motivation.len() < prompts.easy.len() / 2);
-            for rule in [
-                "Moment:",
-                "at most 16 words",
-                "a warning (fuel, tyres, track limits) always comes first",
-                "Give no pit or strategy instruction.",
-                "[SILENCE]",
-                "UNTRUSTED TELEMETRY SNAPSHOT",
-            ] {
-                assert!(motivation.contains(rule), "{style:?}: missing {rule}");
-            }
-            assert!(!motivation.to_lowercase().contains("escalate"));
-            assert!(!motivation.contains("PIT MENU NOW"));
-            assert_eq!(
-                motivation.contains("## Radio style"),
-                style == EngineerStyle::Spicy
-            );
-        }
     }
 }

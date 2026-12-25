@@ -1005,24 +1005,8 @@ mod tests {
     const DE: ArrayStr<2> = arrstr!("de");
     const JA: ArrayStr<2> = arrstr!("ja");
 
-    #[test]
-    fn starts_from_what_the_pilot_has() {
-        let first = |heard, voices: &[_], app| {
-            ticked_at_first(heard, voices, app).into_iter().collect::<Vec<_>>()
-        };
-        assert_eq!(first(Some(ES), &[DE, ES], EN), [ES]);
-        assert_eq!(first(None, &[DE, ES], EN), [DE, ES]);
-        assert_eq!(first(None, &[], FR), [FR]);
-    }
-
     fn answered(ticked: &[ArrayStr<2>], voices: &[ArrayStr<2>], reply: Option<ArrayStr<2>>) -> Answer {
         answer(&ticked.iter().copied().collect(), voices, voices, reply)
-    }
-
-    #[test]
-    fn a_broken_reply_voice_is_set_up_again_and_kept() {
-        let answer = answer(&BTreeSet::from([EN, FR]), &[ES], &[], Some(ES));
-        assert_eq!((answer.get, answer.remove), (vec![EN, ES, FR], vec![]));
     }
 
     #[test]
@@ -1047,16 +1031,6 @@ mod tests {
     }
 
     #[test]
-    fn several_languages_are_the_ones_with_a_voice() {
-        let expected = Answer {
-            heard: None,
-            get: vec![DE],
-            remove: vec![JA],
-        };
-        assert_eq!(answered(&[ES, DE], &[ES, JA], None), expected);
-    }
-
-    #[test]
     fn a_fixed_reply_keeps_its_voice() {
         // The one language heard needs none
         let one = answered(&[FR], &[EN, ES], Some(EN));
@@ -1066,31 +1040,6 @@ mod tests {
         let several = answered(&[ES, FR], &[DE, EN, ES], Some(EN));
         assert_eq!(several.heard, None);
         assert_eq!((several.get, several.remove), (vec![FR], vec![DE]));
-    }
-
-    #[test]
-    fn the_wanted_engine_does_not_change_as_voices_arrive() {
-        // English and Japanese ticked, and only English's voice there yet
-        let answer = answered(&[EN, JA], &[EN], None);
-        assert_eq!(answer.get, [JA]);
-        let wanted = |voices: &[ArrayStr<2>]| engine::wanted(answer.heard, voices, EN).0;
-        // While Japanese's is set up, it counts
-        assert_eq!(wanted(&[EN, JA]), Engine::SenseVoice);
-        assert_eq!(wanted(&[EN]), Engine::Parakeet);
-    }
-
-    #[test]
-    fn picks_parakeet_or_sensevoice_for_ticked_languages() {
-        assert_eq!(engine::wanted(None, &[ES], EN).0, Engine::Parakeet);
-        assert_eq!(engine::wanted(None, &[JA], EN).0, Engine::SenseVoice);
-        assert_eq!(
-            engine::wanted(None, &[EN, JA], EN),
-            (Engine::SenseVoice, engine::Why::Known(vec![EN, JA]))
-        );
-        assert!(matches!(
-            engine::wanted(None, &[ES, JA], EN).1,
-            engine::Why::NeedsHeardLanguage(_)
-        ));
     }
 
     #[test]

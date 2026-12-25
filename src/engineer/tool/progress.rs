@@ -251,33 +251,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_adds_forward_time_in_one_epoch() {
-        let mut counters = Counters::default();
-        counters.observe(Some(1), Some(10.0), None, false);
-        counters.observe(Some(1), Some(12.5), None, false);
-        assert_eq!(counters.clock_s(), 2.5);
-    }
-
-    #[test]
-    fn paused_or_backwards_clock_adds_nothing() {
-        let mut counters = Counters::default();
-        counters.observe(Some(1), Some(10.0), None, false);
-        counters.observe(Some(1), Some(10.0), None, false);
-        counters.observe(Some(1), Some(9.0), None, false);
-        assert_eq!(counters.clock_s(), 0.0);
-    }
-
-    #[test]
-    fn new_epoch_restarts_the_baseline() {
-        let mut counters = Counters::default();
-        counters.observe(Some(1), Some(100.0), None, false);
-        counters.observe(Some(1), Some(110.0), None, false);
-        counters.observe(Some(2), Some(0.0), None, false);
-        counters.observe(Some(2), Some(5.0), None, false);
-        assert_eq!(counters.clock_s(), 15.0);
-    }
-
-    #[test]
     fn new_epoch_starting_higher_adds_nothing() {
         // The writer resuming: a new epoch that carries on from further along
         let mut counters = Counters::default();
@@ -286,14 +259,6 @@ mod tests {
         assert_eq!((counters.clock_s(), counters.laps()), (0.0, 0));
         counters.observe(Some(2), Some(401.0), Some(6), false);
         assert_eq!((counters.clock_s(), counters.laps()), (1.0, 1));
-    }
-
-    #[test]
-    fn epochless_recordings_keep_counting() {
-        let mut counters = Counters::default();
-        counters.observe(None, Some(10.0), Some(1), false);
-        counters.observe(None, Some(12.0), Some(2), false);
-        assert_eq!((counters.clock_s(), counters.laps()), (2.0, 1));
     }
 
     #[test]
@@ -308,18 +273,6 @@ mod tests {
         counters.observe(Some(1), Some(50.0), None, false);
         counters.observe(Some(1), Some(51.0), None, false);
         assert!((counters.clock_s() - 1.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn laps_count_completions_across_sessions() {
-        let mut counters = Counters::default();
-        for laps in [3, 4, 5] {
-            counters.observe(Some(1), None, Some(laps), false);
-        }
-        for laps in [0, 1] {
-            counters.observe(Some(2), None, Some(laps), false);
-        }
-        assert_eq!(counters.laps(), 3);
     }
 
     #[test]

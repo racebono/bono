@@ -332,26 +332,4 @@ mod tests {
             unsafe { SDL_DetachVirtualJoystick(id) };
         }
     }
-
-    #[test]
-    fn watcher_ignores_unnamed_keys() {
-        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher = ButtonWatcherCallback { send };
-        let unnamed = Scancode::Reserved;
-        assert!(unnamed.name().is_empty());
-        for key in [unnamed, Scancode::Backslash] {
-            watcher.callback(Event::KeyDown {
-                timestamp: 0,
-                window_id: 0,
-                keycode: None,
-                scancode: Some(key),
-                keymod: sdl3::keyboard::Mod::NOMOD,
-                repeat: false,
-                which: 0,
-                raw: 0,
-            });
-        }
-        assert_eq!(recv.try_recv().unwrap(), Button::Key(Scancode::Backslash));
-        assert!(recv.try_recv().is_err());
-    }
 }

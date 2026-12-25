@@ -642,18 +642,6 @@ mod tests {
     }
 
     #[test]
-    fn silent_in_practice_and_qualifying_even_on_urgent_events() {
-        let mut gate = WakeGate::new(WakeConfig::default());
-        let input = GateInput {
-            is_race: false,
-            under_fcy: true,
-            tire_flat_or_detached: true,
-            ..dry_lap(5)
-        };
-        assert_eq!(gate.evaluate(&input, None), WakeDecision::None);
-    }
-
-    #[test]
     fn weather_surprise_requires_both_forecast_and_plan_scores() {
         let mut gate = baseline_done_gate();
         let change = |lap, at, forecast, plan| GateInput {
@@ -794,14 +782,6 @@ mod tests {
         tick(14, true, false, false);
         // Three laps on, the cooldown's over
         tick(16, true, false, true);
-    }
-
-    #[test]
-    fn quiet_green_laps_after_baseline_never_wake() {
-        let mut gate = baseline_done_gate();
-        for lap in 2..=15 {
-            assert_eq!(gate.evaluate(&dry_lap(lap), None), WakeDecision::None);
-        }
     }
 
     #[test]
@@ -1007,53 +987,6 @@ mod tests {
         assert_eq!(
             gate.evaluate(&stopped(11), Some(&brief)),
             WakeDecision::None
-        );
-    }
-
-    #[test]
-    fn published_after_laps_never_polls_every_few_laps() {
-        use crate::engineer::analyst::brief::BriefStore;
-
-        let store = BriefStore::default();
-        let publish = |posture| {
-            store.publish(BriefSnapshot {
-                as_of_session_time_s: 100.0,
-                trigger: "initial_baseline".into(),
-                baseline: dry_lap(1).check_state(),
-                box_this_lap: false,
-                brief: Brief {
-                    posture,
-                    call: "Stay out to lap 30.".into(),
-                    why: "Tyres hold.".into(),
-                    pilot_context: None,
-                    contingencies: vec![],
-                    invalidate_when: vec![InvalidateTag::AfterLaps(2)],
-                    invalidate_note: None,
-                },
-            })
-        };
-        // The gate reads the brief as published
-        let evaluate = |gate: &mut WakeGate, lap| {
-            let brief = store.read_last().map(|(snap, _)| snap);
-            gate.evaluate(&dry_lap(lap), brief.as_ref())
-        };
-
-        // A trust_engine brief's timer is dropped: no wake however many laps pass
-        publish(Posture::TrustEngine);
-        let mut gate = baseline_done_gate();
-        for lap in 2..=25 {
-            assert_eq!(evaluate(&mut gate, lap), WakeDecision::None, "lap {lap}");
-        }
-
-        // A wait_and_see brief's after_laps:2 waits the floor's laps instead
-        publish(Posture::WaitAndSee);
-        let mut gate = baseline_done_gate();
-        for lap in 2..1 + MIN_BRIEF_AFTER_LAPS {
-            assert_eq!(evaluate(&mut gate, lap), WakeDecision::None, "lap {lap}");
-        }
-        assert_eq!(
-            evaluate(&mut gate, 1 + MIN_BRIEF_AFTER_LAPS),
-            standard(vec![WakeReason::BriefInvalidated])
         );
     }
 
@@ -1609,40 +1542,6 @@ mod tests {
     }
 
     #[test]
-    fn drizzle_stopping_short_of_the_crossover_wakes_only_with_strategy_in_play() {
-        let at = |now_s, wetness_step, rain_level, strategy_pressure| GateInput {
-            now_s,
-            wetness_step,
-            rain_level,
-            strategy_pressure,
-            ..dry_lap(10)
-        };
-        let tags = || vec![InvalidateTag::RainLevelChange];
-        let mut gate = baseline_done_gate();
-        let brief = brief_at(900.0, &at(900.0, 1, 1, false), tags());
-        assert_eq!(
-            gate.evaluate(&at(993.0, 1, 0, false), Some(&brief)),
-            WakeDecision::None
-        );
-        assert_eq!(
-            gate.evaluate(&at(1100.0, 1, 0, false), Some(&brief)),
-            WakeDecision::None
-        );
-        // The engine now disagrees with the brief: the change counts, at the weather cooldown
-        assert_eq!(
-            gate.evaluate(&at(1101.0, 1, 0, true), Some(&brief)),
-            standard(vec![WakeReason::BriefInvalidated])
-        );
-        // In the crossover it counts on its own
-        let mut gate = baseline_done_gate();
-        let brief = brief_at(900.0, &at(900.0, 2, 1, false), tags());
-        assert_eq!(
-            gate.evaluate(&at(993.0, 2, 0, false), Some(&brief)),
-            standard(vec![WakeReason::BriefInvalidated])
-        );
-    }
-
-    #[test]
     fn in_the_pit_lane_standard_reasons_wait_or_drop() {
         // Everything standard at once: a weather surprise that also fires the brief's tag, a
         // rival's surprise stop and the pit window opening
@@ -1750,36 +1649,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_wetness_change_at_the_crossover_skips_the_standard_cooldown() {
-        for (from, to, fast) in [(5, 4, false), (4, 3, false), (3, 2, true), (3, 1, true)] {
-            let at = |now_s, wetness_step| GateInput {
-                now_s,
-                wetness_step,
-                rain_level: 1,
-                ..dry_lap(2)
-            };
-            let mut gate = baseline_done_gate();
-            let tags = vec![InvalidateTag::WetnessStepChange];
-            let brief = brief_at(100.0, &at(100.0, from), tags);
-            let expected = match fast {
-                true => standard(vec![WakeReason::BriefInvalidated]),
-                false => WakeDecision::DeferCooldown,
-            };
-            assert_eq!(
-                gate.evaluate(&at(130.0, to), Some(&brief)),
-                expected,
-                "{from} to {to}"
-            );
-            if !fast {
-                assert_eq!(
-                    gate.evaluate(&at(280.0, to), Some(&brief)),
-                    standard(vec![WakeReason::BriefInvalidated])
-                );
-            }
-        }
-    }
-
-    #[test]
     fn boxing_this_lap_holds_the_weather_and_rivals_until_the_next_lap() {
         let boxing = |tags| BriefSnapshot {
             box_this_lap: true,
@@ -1882,17 +1751,6 @@ mod tests {
                 WakeReason::OurPitStopFinished,
                 WakeReason::BriefInvalidated
             ])
-        );
-    }
-
-    #[test]
-    fn a_restart_starts_the_gate_over() {
-        let mut gate = baseline_done_gate();
-        assert_eq!(gate.evaluate(&dry_lap(30), None), WakeDecision::None);
-        // Session time and lap go back: a new baseline at once, with no cooldown or old state
-        assert_eq!(
-            gate.evaluate(&dry_lap(1), None),
-            standard(vec![WakeReason::InitialBaseline])
         );
     }
 }

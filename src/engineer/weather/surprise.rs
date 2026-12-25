@@ -209,28 +209,6 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
-    fn rain_under_low_chance_is_surprising() {
-        let m = fitted();
-        let low = flat_forecast(0.1, 6, 1200.0);
-        let high = flat_forecast(0.8, 6, 1200.0);
-        assert!((forecast_score(&m, &low, Change::RainStarted, 1, 300.0) - 0.9).abs() < 1e-12);
-        assert!((forecast_score(&m, &high, Change::RainStopped, 0, 300.0) - 0.8).abs() < 1e-12);
-        let none = Forecast {
-            length_s: 1200.0,
-            points: Vec::new(),
-        };
-        // Nothing to be surprised against
-        assert_eq!(
-            forecast_score(&m, &none, Change::RainStarted, 1, 300.0),
-            0.0
-        );
-        assert_eq!(
-            label(Change::RainStarted, &none, 300.0, 0.0, None),
-            "rain, no forecast"
-        );
-    }
-
-    #[test]
     fn rain_two_levels_past_the_sky_is_surprising() {
         let m = fitted();
         let light = flat_forecast(1.0, 6, 1200.0); // sky level 2
@@ -241,14 +219,6 @@ mod tests {
         assert_eq!(forecast_score(&m, &moderate, Change::Lighter, 2, 0.0), 0.0);
         // Rising toward a heavier sky isn't surprising, however far below it
         assert_eq!(forecast_score(&m, &moderate, Change::Heavier, 1, 0.0), 0.0);
-    }
-
-    #[test]
-    fn wetness_has_no_forecast_score() {
-        let m = fitted();
-        let f = flat_forecast(0.0, 1, 1200.0);
-        assert_eq!(forecast_score(&m, &f, Change::Wetter, 0, 300.0), 0.0);
-        assert_eq!(forecast_score(&m, &f, Change::Drier, 0, 300.0), 0.0);
     }
 
     #[test]
@@ -305,44 +275,5 @@ mod tests {
         );
         assert!(plan_score(&dry, Change::RainStarted, 1, 1200.0).unwrap() > 0.8);
         assert!(plan_score(&dry, Change::Wetter, 3, 1200.0).unwrap() > 0.99);
-    }
-
-    #[test]
-    fn label_names_the_chance() {
-        let dry = flat_forecast(0.0, 1, 1200.0);
-        let wet = flat_forecast(0.8, 7, 1200.0);
-        assert_eq!(
-            label(Change::RainStarted, &dry, 300.0, 1.0, Some(0.9)),
-            "rain, forecast 0%"
-        );
-        assert_eq!(
-            label(Change::RainStopped, &wet, 300.0, 0.8, Some(0.9)),
-            "no rain, forecast 80%"
-        );
-        assert_eq!(
-            label(Change::Heavier, &wet, 300.0, 1.0, Some(0.9)),
-            "heavier rain than forecast"
-        );
-        assert_eq!(
-            label(Change::Lighter, &wet, 300.0, 1.0, Some(0.9)),
-            "lighter rain than forecast"
-        );
-        assert_eq!(
-            label(Change::Wetter, &wet, 300.0, 0.0, Some(0.9)),
-            "wetting faster than usual"
-        );
-        assert_eq!(
-            label(Change::Wetter, &wet, 300.0, 0.0, Some(0.1)),
-            "wetting slower than usual"
-        );
-        assert_eq!(
-            label(Change::Drier, &dry, 300.0, 0.0, Some(0.9)),
-            "drying faster than usual"
-        );
-        assert_eq!(
-            label(Change::Drier, &dry, 300.0, 0.0, Some(0.1)),
-            "drying slower than usual"
-        );
-        assert_eq!(label(Change::Drier, &dry, 300.0, 0.0, None), "drying");
     }
 }

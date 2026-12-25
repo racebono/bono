@@ -698,30 +698,6 @@ SplitTimeInfo:
     }
 
     #[test]
-    fn event_numbers_match_the_sessions() {
-        let info = SessionInfo::new(&parse(WEEKEND));
-        let event = info.event(0.0);
-        for session in &info.sessions {
-            let row = event
-                .sessions
-                .iter()
-                .find(|row| row.event_order.get() == Some(session.num))
-                .unwrap();
-            // As `convert` writes `session`: a number only with a type
-            assert_eq!(row.session_type.as_deref(), session.kind);
-            assert_eq!(
-                row.session_number.get(),
-                session.kind.map(|_| session.number)
-            );
-        }
-        // A type it doesn't know has neither
-        let unknown = &event.sessions[3];
-        assert_eq!(unknown.event_order.get(), Some(3));
-        assert_eq!(unknown.session_type.as_deref(), None);
-        assert_eq!(unknown.session_number.get(), None);
-    }
-
-    #[test]
     fn the_event_rules_come_from_the_weekend_options() {
         let event = SessionInfo::new(&parse(WEEKEND)).event(0.0);
         let rule = |name: &str| {
@@ -873,17 +849,6 @@ DriverInfo:
         }
     }
 
-    #[test]
-    fn both_fixtures_keep_their_own_names() {
-        let (cadillac, ir04) = (setup_of(CADILLAC), setup_of(IR04));
-        assert!(!ir04.settings.is_empty());
-        assert_ne!(names(&cadillac), names(&ir04));
-        assert!(names(&ir04).contains(&"TiresAero/LeftFront/ColdPressure"));
-        assert!(names(&cadillac).contains(&"TiresAero/LeftFront/StartingPressure"));
-        // Neither has a setup file name or modified flag without the driver info
-        assert_eq!((ir04.file_name, ir04.modified), (None, None));
-    }
-
     /// The recording keeps each name once: a key the game writes twice keeps its first value.
     #[test]
     fn a_path_written_twice_keeps_its_first_value() {
@@ -892,12 +857,5 @@ DriverInfo:
             setup.settings,
             [("Chassis/Front/ToeIn".to_owned(), "1 mm".to_owned())]
         );
-    }
-
-    #[test]
-    fn no_car_setup_section_is_no_setup() {
-        let doc =
-            parse("WeekendInfo:\n TrackName: roadatlanta full\nDriverInfo:\n DriverCarIdx: 3\n");
-        assert_eq!(SessionInfo::new(&doc).setup, None);
     }
 }

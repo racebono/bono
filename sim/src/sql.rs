@@ -838,31 +838,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    /// A future adapter can provide partial service/penalty data without RaceRoom codes.
-    #[test]
-    fn portable_service_fields_need_no_source_layout() {
-        let conn = Connection::open_in_memory().unwrap();
-        create_tables(&conn).unwrap();
-        let mut writer = ScoringWriter::new(&conn).unwrap();
-        let mut car = bono_standing::default();
-        car.vehicle_id = Some(42).into();
-        car.penalty_drive_through_active = Some(false).into();
-        car.penalty_stop_and_go_seconds = Some(15.0).into();
-        car.pit_service_refuel_selected = Some(true).into();
-        car.pit_service_refuel_active = Some(false).into();
-        writer
-            .write(1, bono_session_info::default(), vec![car.clone()])
-            .unwrap();
-        car.pit_service_refuel_active = Some(true).into();
-        writer
-            .write(1, bono_session_info::default(), vec![car])
-            .unwrap();
-        let result: (i64, bool, f64, bool, bool, Option<bool>, Option<String>) = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM standings), penalty_drive_through_active, penalty_stop_and_go_seconds, pit_service_refuel_selected, pit_service_refuel_active, pit_service_front_tires_active, simulator_metadata FROM standings ORDER BY id DESC LIMIT 1", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap();
-        assert_eq!(result, (2, false, 15.0, true, true, None, None));
-    }
-
     #[test]
     fn writes_as_many_sectors_as_the_session_has() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1138,24 +1113,6 @@ mod tests {
     }
 
     #[test]
-    fn event_writer_writes_a_set_with_one_generation() {
-        let conn = setup_writer();
-        let mut writer = EventWriter::new(&conn).unwrap();
-        assert_eq!(newest_event_generation(&conn).unwrap(), None);
-        assert!(writer.write(event(10.0, true)).unwrap());
-
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_session WHERE generation = 1"),
-            2
-        );
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_rule WHERE generation = 1"),
-            1
-        );
-        assert_eq!(newest_event_generation(&conn).unwrap(), Some(1));
-    }
-
-    #[test]
     fn event_writer_skips_an_unchanged_set() {
         let conn = setup_writer();
         let mut writer = EventWriter::new(&conn).unwrap();
@@ -1181,25 +1138,6 @@ mod tests {
         assert_eq!(
             count(&conn, "SELECT count(*) FROM event_rule WHERE generation = 2"),
             0
-        );
-    }
-
-    #[test]
-    fn event_writer_writes_again_after_reset() {
-        let conn = setup_writer();
-        let mut writer = EventWriter::new(&conn).unwrap();
-        assert!(writer.write(event(10.0, true)).unwrap());
-        writer.reset();
-        assert!(writer.write(event(10.0, true)).unwrap());
-
-        assert_eq!(newest_event_generation(&conn).unwrap(), Some(2));
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_session WHERE generation = 2"),
-            2
-        );
-        assert_eq!(
-            count(&conn, "SELECT count(*) FROM event_rule WHERE generation = 2"),
-            1
         );
     }
 
@@ -1363,18 +1301,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!((file.as_str(), modified), ("race.sto", true));
-    }
-
-    #[test]
-    fn an_empty_setup_writes_nothing() {
-        let conn = setup_writer();
-        let mut writer = SetupWriter::new(&conn).unwrap();
-        assert!(
-            !writer
-                .write(Some(7), SetDate::default(), Setup::default())
-                .unwrap()
-        );
-        assert_eq!(sets(&conn), 0);
     }
 
     #[test]

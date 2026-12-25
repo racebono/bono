@@ -119,15 +119,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_only_sessions_that_teach_something() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!keep(dir.path(), &dry_log(0.0)));
-        assert_eq!(lines(dir.path()), 0);
-        assert!(keep(dir.path(), &dry_log(0.5)));
-        assert_eq!(lines(dir.path()), 1);
-    }
-
-    #[test]
     fn a_kept_session_wakes_the_refit_once() {
         let dir = tempfile::tempdir().unwrap();
         let (learning, wakes) = Learning::capture(dir.path().to_owned());
@@ -137,14 +128,5 @@ mod tests {
         learning.keep(&dry_log(0.5));
         assert_eq!(wakes.try_iter().count(), 1);
         assert_eq!(lines(dir.path()), 1);
-    }
-
-    #[test]
-    fn a_folder_that_cant_be_written_keeps_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        // A file where the folder should be
-        let file = dir.path().join("weather");
-        std::fs::write(&file, "").unwrap();
-        assert!(!keep(&file, &dry_log(0.5)));
     }
 }

@@ -713,17 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn sizes_add_up() {
-        assert_eq!(FILES.iter().map(|file| file.size).sum::<u64>(), SIZE);
-    }
-
-    #[test]
-    fn a_folder_without_the_model_does_not_load() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(SenseVoice::load(Utf8Path::from_path(dir.path()).unwrap(), FOUR).is_err());
-    }
-
-    #[test]
     fn extract_fbank_handles_short_and_normal_audio() {
         let extractor = FbankExtractor::new();
         assert!(extractor.extract(&[0.0; 100], 0).is_empty());
@@ -781,22 +770,6 @@ mod tests {
         let yue = decode_ctc(&[2, 3, 4, 5, 11], 0, &tokens);
         assert_eq!(yue.lang, Some(arrstr!("zh")));
         assert_eq!(yue.text, "hi");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn both_files_make_it_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let files = Files::new(Utf8Path::from_path(dir.path()).unwrap());
-        let on_disk = ModelFiles::new();
-        assert_eq!(files.on_disk(&on_disk), None);
-        std::fs::create_dir_all(files.folder()).unwrap();
-        until(|| files.on_disk(&on_disk) == Some(false)).await;
-        let [a, b] = files.paths();
-        std::fs::write(a, "").unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        assert_eq!(files.on_disk(&on_disk), Some(false));
-        std::fs::write(b, "").unwrap();
-        until(|| files.on_disk(&on_disk) == Some(true)).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

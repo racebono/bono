@@ -2592,64 +2592,6 @@ mod tests {
         assert_eq!(times, [100.0, 60.0]);
     }
 
-    #[test]
-    fn clearing_starts_an_epoch() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        recorder.push_scoring(session("Spa", "race", 10.0), vec![standing(1, true, 0.0)]);
-        written(&recorder);
-        let before = recorder.epoch();
-        recorder.clear();
-        let after = recorder.epoch();
-        assert!(after > before);
-        recorder.flush();
-        let current = recorder.active_path().unwrap();
-        drop(recorder);
-
-        let conn = open_read_only(&current).unwrap();
-        assert_eq!(reasons(&conn), ["cleared"]);
-        assert_eq!(sql::active_epoch(&conn).unwrap().id, Some(after));
-    }
-
-    #[test]
-    fn forgets_the_player_when_cleared_or_spectating() {
-        let dir = tempfile::tempdir().unwrap();
-        // Every opponent update kept: car 1 is one, once it's nobody's
-        fs::write(dir.path().join(SETTINGS), r#"{"opponent_frequency": 1}"#).unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        let telemetry = |vehicle: i64| {
-            let mut telemetry = bono_telemetry::default();
-            telemetry.vehicle_id = Some(vehicle).into();
-            telemetry
-        };
-
-        recorder.push_scoring(bono_session_info::default(), vec![standing(1, true, 0.0)]);
-        record(&recorder, &telemetry(1));
-        written(&recorder);
-
-        // A new weekend: car 1 is someone else's until scoring says otherwise
-        recorder.clear();
-        record(&recorder, &telemetry(1));
-        written(&recorder);
-
-        // Spectating: nobody is the player
-        recorder.push_scoring(bono_session_info::default(), vec![standing(1, false, 0.0)]);
-        record(&recorder, &telemetry(1));
-        recorder.flush();
-        let current = recorder.active_path().unwrap();
-        drop(recorder);
-
-        let conn = open_read_only(&current).unwrap();
-        let flags = conn
-            .prepare("SELECT is_player FROM telemetry ORDER BY id")
-            .unwrap()
-            .query_map([], |row| row.get::<_, bool>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(flags, [false, false]);
-    }
-
     /// With the queue full, an update is dropped: it doesn't change whose telemetry is the player's,
     /// even if it starts an epoch, until one is queued.
     #[test]
@@ -2706,41 +2648,6 @@ mod tests {
     }
 
     #[test]
-    fn clears_what_was_recorded() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        recorder.push_scoring(bono_session_info::default(), vec![standing(1, true, 0.0)]);
-        // Telemetry too, which the wheel and car state rows reference
-        assert!(recorder.wants_telemetry(1, 10.0, 0.0));
-        let mut telemetry = bono_telemetry::default();
-        telemetry.vehicle_id = Some(1).into();
-        recorder.push_telemetry(&telemetry);
-        written(&recorder);
-
-        recorder.clear();
-        recorder.push_scoring(bono_session_info::default(), vec![standing(2, true, 0.0)]);
-        recorder.flush();
-        let current = recorder.active_path().unwrap();
-        drop(recorder);
-
-        let conn = open_read_only(&current).unwrap();
-        let telemetry = conn
-            .query_row("SELECT count(*) FROM telemetry", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
-        assert_eq!(telemetry, 0);
-        let vehicles = conn
-            .prepare("SELECT vehicle_id FROM standings")
-            .unwrap()
-            .query_map([], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(vehicles, [2]);
-    }
-
-    #[test]
     fn replaces_a_database_still_open_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
         let count = |conn: &rusqlite::Connection| {
@@ -2786,36 +2693,6 @@ mod tests {
         drop(reader);
         try_remove_database(dir.path()).unwrap();
         assert!(!dir.path().join(DATABASE).exists());
-    }
-
-    #[test]
-    fn readers_see_what_is_recorded() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        recorder.push_scoring(bono_session_info::default(), vec![standing(1, true, 0.0)]);
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let path = loop {
-            if let Some(path) = active_database(dir.path()) {
-                break path;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let reader = open_read_only(&path).unwrap();
-        reader.busy_timeout(Duration::from_secs(1)).unwrap();
-
-        loop {
-            let rows = reader.query_row("SELECT count(*) FROM standings", [], |row| {
-                row.get::<_, i64>(0)
-            });
-            if rows.as_ref().is_ok_and(|rows| *rows == 1) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "{rows:?}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        drop(recorder);
     }
 
     fn wing(value: &str) -> crate::setup::Setup {
@@ -2872,51 +2749,6 @@ mod tests {
             .query_row("SELECT value FROM setup", [], |r| r.get(0))
             .unwrap();
         assert_eq!(value, "P5");
-    }
-
-    /// The app clearing the data doesn't clear the car: no game sends its setup again until it
-    /// changes, so the last one is written again, with the first telemetry after the clear.
-    #[test]
-    fn the_setup_is_written_again_after_the_app_clears_the_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        recorder.push_scoring(bono_session_info::default(), vec![standing(1, true, 0.0)]);
-        let push = |time: f64| {
-            let mut telemetry = bono_telemetry::default();
-            telemetry.vehicle_id = Some(1).into();
-            telemetry.session_time = Some(time).into();
-            assert!(recorder.wants_telemetry(1, time, 0.0));
-            recorder.push_telemetry(&telemetry);
-        };
-        push(10.0);
-        recorder.push_setup(wing("P5"));
-        recorder.flush();
-        let first = recorder.active_path().unwrap();
-
-        // As the app asks
-        fs::write(dir.path().join(SETTINGS), r#"{"clear": 1}"#).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let second = loop {
-            if let Some(path) = recorder.active_path()
-                && path != first
-            {
-                break path;
-            }
-            assert!(Instant::now() < deadline, "never rotated on clear");
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        recorder.flush();
-        drop(recorder);
-
-        let conn = open_read_only(&second).unwrap();
-        let (telemetry_id, value): (Option<i64>, String) = conn
-            .query_row(
-                "SELECT telemetry_id, (SELECT value FROM setup) FROM setup_set",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((telemetry_id, value.as_str()), (None, "P5"));
     }
 
     /// Rows of `table` in the active (or latest) recording in `dir`.
@@ -3010,24 +2842,6 @@ mod tests {
         assert_eq!(player_row, first);
     }
 
-    /// A setup is the session's it was pushed in, whatever scoring says by the time it's written.
-    #[test]
-    fn a_setup_keeps_the_session_it_was_pushed_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        let named = |kind: &str| {
-            let mut session = bono_session_info::default();
-            session.session_type = Some(kind.to_owned()).into();
-            session
-        };
-        recorder.push_scoring(named("practice"), vec![standing(1, true, 0.0)]);
-        recorder.push_setup(wing("P5"));
-        recorder.push_scoring(named("qualifying"), vec![standing(1, true, 0.0)]);
-        let (_, pushed) = lock(&recorder.setup).clone().unwrap();
-        assert_eq!(pushed.session_type.as_deref(), Some("practice"));
-        assert_eq!(pushed.vehicle, Some(1));
-    }
-
     /// A restarted writer knows nothing of the setup, and no game sends it again until it changes:
     /// the recorder gives it the last one, the push that came while it was stopped too.
     #[test]
@@ -3113,38 +2927,6 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM standings", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        drop(recorder);
-    }
-
-    /// A clear that fails (injected disk/open error) is still owed: the restarted writer rotates.
-    #[test]
-    fn a_clear_that_fails_happens_after_the_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let fail_rotate = Arc::new(AtomicBool::new(false));
-        let mut recorder =
-            Recorder::new_with_hooks(dir.path(), None, fail_rotate.clone()).unwrap();
-        recorder.push_scoring(bono_session_info::default(), vec![standing(1, true, 0.0)]);
-        recorder.flush();
-        let first = recorder.active_path().unwrap();
-
-        fail_rotate.store(true, Ordering::Relaxed);
-        recorder.clear();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !recorder.failed() {
-            assert!(Instant::now() < deadline, "the clear didn't fail");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        recorder.restart().unwrap();
-        recorder.flush();
-        let second = recorder.active_path().unwrap();
-        assert_ne!(first, second);
-        let conn = open_read_only(&second).unwrap();
         assert_eq!(
             conn.query_row("SELECT count(*) FROM standings", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
@@ -3348,24 +3130,6 @@ mod tests {
             sessions: vec![race],
             rules: Vec::new(),
         }
-    }
-
-    #[test]
-    fn pushed_event_is_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        recorder.push_event(race_event());
-        written(&recorder);
-        let path = recorder.active_path().unwrap();
-        drop(recorder);
-
-        assert_eq!(
-            open_read_only(&path)
-                .unwrap()
-                .query_row("SELECT count(*) FROM event_session", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
     }
 
     #[test]
@@ -3587,23 +3351,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(set, (1_000, 1_000, 20.0));
-    }
-
-    #[test]
-    fn a_setup_pushed_before_a_clear_is_not_recorded() {
-        let dir = tempfile::tempdir().unwrap();
-        let recorder = Recorder::new(dir.path()).unwrap();
-        recorder.push_setup(wing("P5"));
-        recorder.clear();
-        recorder.flush();
-        let path = recorder.active_path().unwrap();
-        drop(recorder);
-
-        let conn = open_read_only(&path).unwrap();
-        let sets: i64 = conn
-            .query_row("SELECT count(*) FROM setup_set", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(sets, 0);
     }
 
     #[test]

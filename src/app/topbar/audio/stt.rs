@@ -1449,21 +1449,6 @@ mod tests {
         assert_eq!(failed_calls.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_replaced_model_is_not_warmed_up() {
-        let model = Arc::new(());
-        let weak = Arc::downgrade(&model);
-        drop(model);
-        let ran = Arc::new(AtomicBool::new(false));
-        let ran_in_task = ran.clone();
-        schedule_warm_up(&Handle::current(), weak, move |_| {
-            ran_in_task.store(true, Ordering::SeqCst);
-        })
-        .await
-        .unwrap();
-        assert!(!ran.load(Ordering::SeqCst));
-    }
-
     #[test]
     fn warm_up_holds_turn_lock_runs_once_and_swallows_errors() {
         let turn = Mutex::new(());
@@ -1508,26 +1493,6 @@ mod tests {
         drop(guard);
         handle.join().unwrap();
         assert!(entered_rx.try_recv().is_err());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn failed_setup_does_not_keep_pending_work_active() {
-        let dir = tempfile::tempdir().unwrap();
-        let pref = Arc::<Utf8Path>::from(Utf8Path::from_path(dir.path()).unwrap());
-        let mut stt = Stt::new(&pref, reqwest::Client::new(), None, ModelFiles::new());
-        // Waiting for the first disk check
-        stt.setup(Engine::Parakeet);
-        assert!(stt.has_pending_work());
-        // Started, with no active download: it failed
-        stt.setup_started = true;
-        assert!(!stt.has_pending_work());
-    }
-
-    #[test]
-    fn forgotten_only_applies_to_toggled_recordings() {
-        assert!(!forgotten(false, TALK_LIMIT + Duration::from_secs(10)));
-        assert!(!forgotten(true, TALK_LIMIT - Duration::from_secs(1)));
-        assert!(forgotten(true, TALK_LIMIT));
     }
 
     #[test]

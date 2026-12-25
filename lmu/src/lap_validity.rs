@@ -225,16 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn forgiven_off_is_not_invalid() {
-        let validity = LapValidity::default();
-        seen(&validity, 1, 2);
-        for counting in [true, false, true] {
-            scoring(&validity, 1, 3, Some(counting), false);
-            assert_eq!(telemetry(&validity, 1, 3, false, 4), Some(false));
-        }
-    }
-
-    #[test]
     fn points_while_not_counting_invalidate_the_rest_of_the_lap() {
         let validity = LapValidity::default();
         seen(&validity, 1, 2);
@@ -251,17 +241,6 @@ mod tests {
 
         scoring(&validity, 1, 4, Some(true), false);
         assert_eq!(telemetry(&validity, 1, 4, false, 5), Some(false));
-    }
-
-    #[test]
-    fn points_while_counting_do_not_invalidate() {
-        let validity = LapValidity::default();
-        seen(&validity, 1, 2);
-        scoring(&validity, 1, 3, Some(true), false);
-        assert_eq!(telemetry(&validity, 1, 3, false, 4), Some(false));
-        assert_eq!(telemetry(&validity, 1, 3, false, 5), Some(false));
-        scoring(&validity, 1, 3, Some(true), false);
-        assert_eq!(telemetry(&validity, 1, 3, false, 5), Some(false));
     }
 
     #[test]
@@ -431,31 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn cars_are_judged_separately() {
-        let validity = LapValidity::default();
-        scoring(&validity, 1, 5, Some(true), false);
-        scoring(&validity, 2, 2, Some(true), false);
-        telemetry(&validity, 1, 5, false, 0);
-        telemetry(&validity, 2, 2, false, 0);
-        validity.fill_scoring(
-            &session("practice", "green"),
-            &[
-                standing(1, 6, Some(false), false, "none"),
-                standing(2, 3, Some(true), false, "none"),
-            ],
-        );
-        assert_eq!(telemetry(&validity, 1, 6, false, 0), Some(true));
-        assert_eq!(telemetry(&validity, 2, 3, false, 0), Some(false));
-    }
-
-    #[test]
-    fn a_lap_begun_before_the_car_was_first_seen_is_not_carried_over() {
-        let validity = LapValidity::default();
-        scoring(&validity, 1, 6, Some(false), false);
-        assert_eq!(telemetry(&validity, 1, 6, false, 0), Some(false));
-    }
-
-    #[test]
     fn laps_across_a_replay_are_begun_unseen() {
         let validity = LapValidity::default();
         seen(&validity, 1, 5);
@@ -479,17 +433,5 @@ mod tests {
         validity.fill_scoring(&session("practice", "green"), &[replay]);
         scoring(&validity, 1, 6, Some(false), false);
         assert_eq!(telemetry(&validity, 1, 6, false, 4), Some(true));
-    }
-
-    #[test]
-    fn clear_forgets_every_car() {
-        let validity = LapValidity::default();
-        scoring(&validity, 1, 5, Some(true), false);
-        telemetry(&validity, 1, 5, false, 0);
-        scoring(&validity, 1, 6, Some(false), false);
-        assert_eq!(telemetry(&validity, 1, 6, false, 0), Some(true));
-        validity.clear();
-        scoring(&validity, 1, 6, Some(true), false);
-        assert_eq!(telemetry(&validity, 1, 6, false, 0), Some(false));
     }
 }

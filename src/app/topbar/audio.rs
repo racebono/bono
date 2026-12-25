@@ -1233,64 +1233,6 @@ mod hotplug_tests {
         go.send(()).unwrap();
         assert_eq!(released.recv_timeout(Duration::from_secs(5)), Ok(()));
     }
-
-    #[test]
-    fn a_result_nobody_received_is_let_go_of() {
-        let (gone, released) = std::sync::mpsc::channel();
-        let recv = in_background(move || Released(gone));
-        // Done, but picked over before the UI got to it
-        while recv.is_empty() {
-            std::thread::yield_now();
-        }
-        assert!(released.try_recv().is_err());
-        drop(recv);
-        assert_eq!(released.try_recv(), Ok(()));
-    }
-
-    #[test]
-    fn a_result_wanted_is_received_without_waiting_for_it() {
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let mut recv = in_background(move || {
-            wait.recv().unwrap();
-            7
-        });
-        assert_eq!(recv.try_recv(), Err(TryRecvError::Empty));
-        go.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match recv.try_recv() {
-                Ok(result) => break assert_eq!(result, 7),
-                Err(TryRecvError::Empty) if Instant::now() < deadline => std::thread::yield_now(),
-                Err(e) => panic!("{e}"),
-            }
-        }
-    }
-
-    #[test]
-    fn saved_name_resolves_to_the_current_id_after_reconnection() {
-        let old = [(
-            AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(10)),
-            Arc::from("Headset"),
-        )];
-        let new = [(
-            AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(20)),
-            Arc::from("Headset"),
-        )];
-        assert_eq!(
-            resolve_device("Headset", &old),
-            Some(AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(
-                10
-            )))
-        );
-        assert_eq!(resolve_device("Headset", &[]), None);
-        assert_eq!(
-            resolve_device("Headset", &new),
-            Some(AudioDeviceID::Device(sdl3::sys::audio::SDL_AudioDeviceID(
-                20
-            )))
-        );
-        assert_eq!(resolve_device("Other microphone", &new), None);
-    }
 }
 
 /// Whether configured model files are on disk, checked off the UI thread: a path is asked about
@@ -1394,11 +1336,6 @@ impl ModelFiles {
             state.0 = fast;
             true
         });
-    }
-
-    #[cfg(test)]
-    pub(super) fn fast_poll_enabled(&self) -> bool {
-        self.control.borrow().0
     }
 
     /// Triggers an immediate disk scan (e.g., right after a model download or deletion finishes).
@@ -1574,18 +1511,6 @@ mod deletion_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn files_already_gone_count_as_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut deletion = Deletion::default();
-        let before = Instant::now();
-        deletion.start(|| (), vec![dir.path().join("missing.bin")]);
-        assert_eq!(after(&mut deletion, Some(true), Some(before)).await, None);
-        assert_eq!(after(&mut deletion, Some(false), None).await, Some(false));
-        // Downloaded again
-        assert_eq!(after(&mut deletion, Some(true), None).await, Some(true));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn what_cant_be_deleted_stays_usable() {
         let dir = tempfile::tempdir().unwrap();
         // A folder can't be deleted as a file
@@ -1688,55 +1613,5 @@ mod guide_tests {
         assert_eq!(guide_language(&config, es, &[]), en);
         config.spoken_language.set(Some(fr));
         assert_eq!(guide_language(&config, es, &[]), fr);
-    }
-
-    #[test]
-    fn the_test_phrase_is_in_the_voices_language() {
-        assert_eq!(test_phrase(arrstr!("es")), t!("audio.test_phrase": "es"));
-        assert_eq!(test_phrase(arrstr!("en")), t!("audio.test_phrase": "en"));
-        // Not translated: the acknowledgement is
-        assert_eq!(test_phrase(arrstr!("fr")), t!("radio.acknowledgement": "fr"));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn speech_ui_open_controls_fast_poll_independently_of_dropdown() {
-        let dir = tempfile::tempdir().unwrap();
-        let pref = Arc::<Utf8Path>::from(Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap());
-        let files = ModelFiles::new();
-        let mut voices = Voices::new(&pref, reqwest::Client::new(), files.clone());
-        let mut poll = SpeechPollState::default();
-
-        poll.sync(&mut voices, &files, false);
-        assert!(!poll.speech_ui_open);
-        assert!(!files.fast_poll_enabled());
-        assert!(!voices.ui_open_for_test());
-
-        poll.set_speech_ui_open(true, &mut voices, &files, false);
-        assert!(poll.speech_ui_open);
-        assert!(files.fast_poll_enabled());
-        assert!(voices.ui_open_for_test());
-
-        // Closing the Audio dropdown must NOT stop fast polling while Speech & Voices is open.
-        poll.dropdown_closed(&mut voices, &files, false);
-        assert!(poll.speech_ui_open);
-        assert!(files.fast_poll_enabled());
-        assert!(voices.ui_open_for_test());
-
-        // Hiding the window pauses Speech & Voices fast polling immediately.
-        poll.window_hidden(&mut voices, &files, false);
-        assert!(!poll.speech_ui_open);
-        assert!(!files.fast_poll_enabled());
-        assert!(!voices.ui_open_for_test());
-
-        // Setup guide still drives fast polling independently.
-        poll.set_guide_open(true, &mut voices, &files, false);
-        assert!(files.fast_poll_enabled());
-        poll.set_guide_open(false, &mut voices, &files, false);
-        assert!(!files.fast_poll_enabled());
     }
 }

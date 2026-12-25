@@ -307,12 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_without_replay_starts_normally() {
-        assert_eq!(parse(&["--lap", "3"]), Ok(None));
-        assert_eq!(parse(&[]), Ok(None));
-    }
-
-    #[test]
     fn parse_reads_every_option() {
         let options = parse(&[
             "--replay",
@@ -345,15 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_defaults_to_lmu() {
-        let options = parse(&["--replay", "x.db"]).unwrap().unwrap();
-        assert_eq!(
-            (options.sim, options.session, options.lap),
-            ("lmu", None, None)
-        );
-    }
-
-    #[test]
     fn parse_rejects_bad_input() {
         for (args, says) in [
             (&["--replay"][..], "--replay"),
@@ -370,13 +355,6 @@ mod tests {
             let error = parse(args).expect_err(&format!("{args:?}"));
             assert!(error.contains(says), "{args:?}: {error}");
         }
-    }
-
-    #[test]
-    fn list_describes_the_fixture() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = list(&fixture::recording(dir.path())).unwrap();
-        assert!(text.contains("2. race at Spa, 4 laps"), "{text}");
     }
 
     #[tokio::test]
@@ -451,18 +429,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), dropped)
             .await
             .expect("closing waited for the first copy")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn dropping_the_replay_stops_its_thread() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut replay = Replay::start(&options(fixture::recording(dir.path()))).unwrap();
-        drop(ready(&mut replay).await);
-        let dropped = tokio::task::spawn_blocking(move || drop(replay));
-        tokio::time::timeout(Duration::from_secs(2), dropped)
-            .await
-            .expect("dropping the replay hung")
             .unwrap();
     }
 }

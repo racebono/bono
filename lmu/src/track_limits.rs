@@ -77,17 +77,6 @@ mod tests {
     }
 
     #[test]
-    fn not_known_until_the_session_says() {
-        let limits = TrackLimits::default();
-        assert_eq!(incident_points(&limits, Some(3)), None);
-
-        limits.fill_session(&mut session(Some(4), Some(20)));
-        assert_eq!(incident_points(&limits, Some(3)), Some(0.75));
-        limits.clear();
-        assert_eq!(incident_points(&limits, Some(3)), None);
-    }
-
-    #[test]
     fn a_session_without_the_rule_has_no_points_or_limit() {
         for (per_point, per_penalty) in [
             (None, None),

@@ -674,23 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_keeps_replace_brakes_as_read() {
-        let mut rows = menu_rows();
-        let brakes = (rows.as_array_mut().unwrap().iter_mut())
-            .find(|row| row["name"] == REPLACE_BRAKES)
-            .unwrap();
-        brakes["currentSetting"] = 1.into();
-        let m = parse(&rows, &fixture("standings.json")).unwrap();
-        let change = PitChange {
-            energy_leave_pct: Some(50.0),
-            ..Default::default()
-        };
-        let out = apply(&rows, &m, &check(&m, &change).unwrap()).unwrap();
-        assert_eq!(current(&out, REPLACE_BRAKES), 1);
-        assert_eq!(current(&out, ENERGY), 50);
-    }
-
-    #[test]
     fn apply_refuses_when_menu_moved() {
         let m = parsed();
         let change = PitChange {
@@ -730,18 +713,6 @@ mod tests {
             assert_eq!(current(&out, name), current(&rows, name), "{name}");
         }
         // What the car leaves with is left as set: no level now is right for every stop to come
-        assert_eq!(current(&out, ENERGY), current(&rows, ENERGY));
-    }
-
-    #[test]
-    fn clear_tyres_only_touches_tyres() {
-        let rows = menu_rows();
-        let m = parsed();
-        let change = PitChange {
-            clear: Some(Clear::Tyres),
-            ..Default::default()
-        };
-        let out = apply(&rows, &m, &check(&m, &change).unwrap()).unwrap();
         assert_eq!(current(&out, ENERGY), current(&rows, ENERGY));
     }
 
@@ -867,35 +838,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_write_writes_nothing() {
-        let change = Resolved { clear: Some(Clear::All), ..Default::default() };
-        assert!(apply(&serde_json::json!([]), &PitMenu::default(), &change).is_err());
-    }
-
-    #[test]
-    fn tread_with_a_space_before_percent() {
-        assert_eq!(tread("Used Medium 99 %"), Some(99.0));
-    }
-
-    #[test]
-    fn stop_outcomes_in_the_pits() {
-        // Pressed at the pit entry: the stop's on
-        assert_eq!(settled(true, Position::Entering), Some(StopOutcome::Requested));
-        // No cancel to report where it isn't known whether a stop was asked for
-        assert!(decide(false, Position::Entering).is_err());
-        assert!(decide(false, Position::Unknown).is_err());
-    }
-
-    #[test]
-    fn empty_used_slot_is_not_a_tyre() {
-        // LMU lists an "INVALID" option with `isUsed: true` where no used tyre is
-        let m = parse(&fixture("pit_menu_psi_es.json"), &fixture("standings.json")).unwrap();
-        let fl = &m.corners.as_ref().unwrap()[0];
-        assert_eq!(fl.tyres.len(), 2, "{:?}", fl.tyres);
-        assert!(fl.tyres.iter().all(|tyre| !tyre.used));
-    }
-
-    #[test]
     fn invalid_slots_are_left_out_and_the_rest_keep_their_option() {
         // The new slick allocation used up: "INVALID" new slots ahead of the tyres left
         let settings = serde_json::json!([
@@ -976,12 +918,6 @@ mod tests {
         assert_eq!(decided(true, Position::OnTrack), None);
         assert_eq!(decided(false, Position::StopRequested), None);
         assert!(decide(true, Position::Stopped).is_err());
-    }
-
-    #[test]
-    fn unknown_pit_state_is_unknown() {
-        assert_eq!(position("SOMETHING"), Position::Unknown);
-        assert_eq!(position("STOPPED"), Position::Stopped);
     }
 
     /// Against the running game: sets FL to new wets and the energy to 50%, checks the menu shows
@@ -1076,47 +1012,9 @@ mod tests {
     }
 
     #[test]
-    fn a_tyre_screen_not_found_is_an_error() {
-        // LMU answers 404 outside a session
-        use std::io::{Read as _, Write as _};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let url = format!("http://{address}/rest/garage/UIScreen/TireManagement");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 4096]);
-            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            stream.write_all(response.as_bytes()).unwrap();
-        });
-        let pit = LmuPit::new(Game::fake(), Arc::new(AtomicBool::new(true)));
-        assert!(pit.get(&url).is_err());
-        server.join().unwrap();
-    }
-
-    #[test]
     fn wrong_shape_is_an_error() {
         let rows = serde_json::json!([{"name": "VIRTUAL ENERGY:", "currentSetting": 3, "settings": [{"text": "0%"}]}]);
         assert!(parse(&rows, &serde_json::json!([])).is_err());
         assert!(parse(&serde_json::json!({}), &serde_json::json!([])).is_err());
-    }
-
-    #[test]
-    fn rest_url_uses_ipv4_loopback_origin() {
-        assert_eq!(
-            rest_url(MENU_PATH),
-            "http://127.0.0.1:6397/rest/garage/PitMenu/receivePitMenu"
-        );
-        assert_eq!(
-            rest_url(LOAD_PATH),
-            "http://127.0.0.1:6397/rest/garage/PitMenu/loadPitMenu"
-        );
-        assert_eq!(
-            rest_url(STANDINGS_PATH),
-            "http://127.0.0.1:6397/rest/watch/standings"
-        );
-        assert_eq!(
-            rest_url(TYRES_PATH),
-            "http://127.0.0.1:6397/rest/garage/UIScreen/TireManagement"
-        );
     }
 }

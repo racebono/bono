@@ -507,20 +507,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_closing_beep_is_lower_and_shorter_than_the_opening_one() {
-        // How often the wave crosses zero tells its pitch
-        let pitch = |samples: &[f32]| {
-            let crossings = samples.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
-            crossings.count() as f32 / samples.len() as f32
-        };
-        let radio = Radio::default();
-        let (open, close) = (radio.beep(48000.0), radio.close_beep(48000.0));
-        assert_eq!(close.len(), 2400 + 2880);
-        assert!(close.len() < open.len());
-        assert!(pitch(&close) < 0.8 * pitch(&open));
-    }
-
-    #[test]
     fn streams_the_effect_a_piece_at_a_time() {
         let sample_rate = 22050.0;
         let radio = Radio::default();

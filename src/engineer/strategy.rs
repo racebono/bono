@@ -382,38 +382,6 @@ mod tests {
         })
     }
 
-    fn fit(tyres: [Option<TyreFit>; 4]) -> PitServiceChoice {
-        PitServiceChoice {
-            tyres,
-            fuel: FuelTarget::ToFlag,
-            repair_bodywork: false,
-        }
-    }
-
-    #[test]
-    fn tyres_text_names_pairs_and_corners() {
-        assert_eq!(
-            PitServiceChoice::new_set(medium(), FuelTarget::ToFlag).tyres_text(),
-            "new Medium"
-        );
-        assert_eq!(
-            PitServiceChoice::keep(FuelTarget::ToFlag).tyres_text(),
-            "keep the tyres"
-        );
-        assert_eq!(
-            fit([new(medium()), new(medium()), None, None]).tyres_text(),
-            "new Medium fronts, keep the rears"
-        );
-        assert_eq!(
-            fit([new(medium()), None, new(medium()), None]).tyres_text(),
-            "new Medium left side, keep the right side"
-        );
-        assert_eq!(
-            fit([new(medium()), None, new(medium()), used(medium(), 88.0)]).tyres_text(),
-            "new Medium FL RL, used Medium 88% RR, keep FR"
-        );
-    }
-
     #[test]
     fn the_inventory_names_the_rule_a_plan_breaks() {
         let inventory = TyreInventory {

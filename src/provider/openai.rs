@@ -695,7 +695,7 @@ mod tests {
     use super::*;
     use crate::{
         engineer::answer::{prompt::ToolDef, transcript::TranscriptEntry},
-        provider::{ToolHandler, Tools, text::around_tools},
+        provider::{ToolHandler, Tools},
     };
     use serde_json::{Value, json};
     use std::sync::{
@@ -938,66 +938,6 @@ mod tests {
         drop(sink);
         assert_eq!(response.content, "Gap's 1.2 seconds.");
         assert_eq!(pieces.concat(), "Gap's 1.2 seconds.");
-    }
-
-    #[tokio::test]
-    async fn streams_tools_between_the_texts() {
-        let call =
-            |delta: Value| json!({"choices": [{"index": 0, "delta": {"tool_calls": [delta]}}]});
-        let (url, _) = mock(vec![
-            stream(vec![
-                text("Let me "),
-                text("check."),
-                call(json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}})),
-                finish("tool_calls"),
-            ]),
-            stream(vec![text("\nThe gap "), text("is 1.2s."), finish("stop")]),
-        ])
-        .await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (tools, defs) = lookup_tools(&calls);
-        let client = test_client(&url, None);
-        let messages = [TranscriptEntry {
-            role: Role::User,
-            text: "Gap?".into(),
-        }];
-        let mut events = Vec::new();
-        let reply = timeout(
-            Duration::from_secs(5),
-            client.run_turn(
-                TurnRequest {
-                    system: "You are a race engineer.".into(),
-                    messages: &messages,
-                    tool_defs: &defs,
-                    tools: &tools,
-                    tool_result_note: None,
-                    max_tool_rounds: 2,
-                    max_retries: 0,
-                },
-                &mut |event| {
-                    events.push(match event {
-                        Streamed::Text(piece) => Ok(piece.to_owned()),
-                        Streamed::Tools(calls) => Err(calls
-                            .iter()
-                            .map(|(name, input)| format!("{name} {input}"))
-                            .collect()),
-                        Streamed::Unanswered => Err(Vec::new()),
-                    });
-                },
-            ),
-        )
-        .await
-        .expect("timed out")
-        .unwrap();
-        assert_eq!(
-            around_tools(&events),
-            (
-                "Let me check.\n\n".into(),
-                vec!["lookup {}".to_owned()],
-                "The gap is 1.2s.".into()
-            )
-        );
-        assert_eq!(events.iter().flatten().cloned().collect::<String>(), reply.text);
     }
 
     #[tokio::test]

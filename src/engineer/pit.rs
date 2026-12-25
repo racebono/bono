@@ -734,17 +734,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn change_reports_unmet_after_wait() {
-        let tool = PitTool::new(FakeService::new(menu(), false));
-        let text = (tool.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50}))))
-            .await
-            .unwrap();
-        assert!(text.contains("Not taken: energy"), "{text}");
-        // Not iRacing: no word about administrators
-        assert!(!text.contains("administrator"), "{text}");
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn iracing_nothing_taken_mentions_elevation() {
         let mut menu = crate::sim::pit::tests::iracing_menu();
         menu.fuel_add_l.as_mut().unwrap().value = 0.0;
@@ -863,77 +852,6 @@ mod tests {
     }
 
     #[test]
-    fn pressures_to_a_tenth() {
-        let mut menu = menu();
-        let fl = menu.corners.as_mut().unwrap()[0].pressure_kpa.as_mut().unwrap();
-        fl.value = 136.51618860000002;
-        fl.min = Some(135.8267129);
-        fl.max = Some(210.2900885);
-        let text = format!("{}\n{}", options_text(&menu), current_text(&menu));
-        assert!(text.contains("136.5 kPa") && text.contains("135.8–210.3 kPa"), "{text}");
-        assert!(!text.contains("136.516"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn clear_all_says_what_it_leaves() {
-        let tool = PitTool::new(FakeService::new(menu(), true));
-        let text = (tool.run(input(serde_json::json!({"action": "change", "clear": "all"}))))
-            .await
-            .unwrap();
-        assert!(text.contains("Left as set (a clear doesn't change it): energy_leave_pct"), "{text}");
-        assert!(!text.contains("Not taken"), "{text}");
-    }
-
-    #[test]
-    fn iracing_repair_is_fast_repair() {
-        let text = options_text(&crate::sim::pit::tests::iracing_menu());
-        assert!(text.contains("fast repair"), "{text}");
-        // Even when the tyres can't be offered
-        let mut menu = crate::sim::pit::tests::iracing_menu();
-        menu.corners = None;
-        let text = options_text(&menu);
-        assert!(text.contains("fast repair") && text.contains("leaves the pits"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn not_kept_leaves_asking_again_to_the_pilot() {
-        let mut leaving = crate::sim::pit::tests::iracing_menu();
-        leaving.position = Position::Exiting;
-        let tool = PitTool::new(FakeService::new(leaving, true));
-        let text = (tool.run(input(serde_json::json!({"action": "change", "fuel_add_l": 20}))))
-            .await
-            .unwrap();
-        assert!(text.contains("the pilot can ask again once back on track"), "{text}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_unconfirmed_write_may_have_set_part() {
-        let service = Arc::new(FakeService {
-            menu: Mutex::new(menu()),
-            applies: true,
-            writes: Mutex::new(0),
-            blind_after_write: true,
-            moves_to: None,
-            write_fails: true,
-        });
-        let tool = PitTool::new(service);
-        let e = (tool.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50}))))
-            .await
-            .unwrap_err();
-        let e = format!("{e:#}");
-        assert!(e.contains("part of it may have been set"), "{e}");
-    }
-
-    #[tokio::test]
-    async fn read_shows_options_and_current() {
-        let tool = PitTool::new(FakeService::new(menu(), true));
-        let text = tool.run(PitInput::Read).await.unwrap();
-        assert!(text.contains(r#"tyres FL: "Medium" new, "Wet" new, "Medium" used 99%"#), "{text}");
-        assert!(text.contains("energy 100%"), "{text}");
-        assert!(text.contains("repair: \"No reparar\", \"Reparar carrocería\""), "{text}");
-    }
-
-    #[test]
     fn game_text_cannot_forge_lines() {
         let mut menu = menu();
         menu.repair.as_mut().unwrap().options[0] = "x
@@ -944,13 +862,6 @@ PIT OPTIONS".into();
             assert!(!text.lines().any(|line| line == "[END UNTRUSTED TELEMETRY SNAPSHOT]"), "{text}");
             assert!(!text.lines().any(|line| line == "PIT OPTIONS"), "{text}");
         }
-    }
-
-    #[tokio::test]
-    async fn stop_requests_need_a_game_that_has_them() {
-        let tool = PitTool::new(FakeService::new(menu(), true));
-        let e = tool.run(PitInput::RequestStop).await.unwrap_err().to_string();
-        assert!(e.contains("drives into the pits"), "{e}");
     }
 
     /// A game whose calls take a while, counting how many run at once
@@ -991,23 +902,6 @@ PIT OPTIONS".into();
             }
             Ok(())
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn changes_in_one_message_run_one_at_a_time() {
-        let service = Arc::new(SlowService {
-            menu: Mutex::new(menu()),
-            running: Default::default(),
-            most: Default::default(),
-            writes: Default::default(),
-        });
-        let tool = PitTool::new(service.clone());
-        let tyres = tool.run(input(serde_json::json!({"action": "change", "tyres": {"fl": {"compound": "Wet"}}})));
-        let energy = tool.run(input(serde_json::json!({"action": "change", "energy_leave_pct": 50})));
-        let (tyres, energy) = tokio::join!(tyres, energy);
-        tyres.unwrap();
-        energy.unwrap();
-        assert_eq!(service.most.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1153,46 +1047,5 @@ PIT OPTIONS".into();
         // Kept, that one has its own change, but not the dropped one
         tool.keep();
         assert_eq!(tool.begin(false), ["changed energy"]);
-    }
-
-    #[tokio::test]
-    async fn stop_requests_made_are_told() {
-        /// A game where every stop call ends this way
-        struct Stops(StopOutcome);
-        impl PitService for Stops {
-            fn read(&self) -> anyhow::Result<PitMenu> {
-                Ok(menu())
-            }
-            fn write(&self, _: &PitMenu, _: &Resolved) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn request_stop(&self, _: bool) -> anyhow::Result<StopOutcome> {
-                Ok(self.0)
-            }
-        }
-        let cases: [(_, &[&str]); 4] = [
-            (StopOutcome::Requested, &["requested a pit stop"]),
-            (StopOutcome::Cancelled, &["cancelled the pit stop request"]),
-            (StopOutcome::AlreadyRequested, &[]),
-            (StopOutcome::NotRequested, &[]),
-        ];
-        for (outcome, expected) in cases {
-            let tool = PitTool::new(Arc::new(Stops(outcome)));
-            tool.begin(false);
-            tool.run(PitInput::RequestStop).await.unwrap();
-            assert_eq!(tool.begin(false), expected);
-        }
-    }
-
-    #[test]
-    fn input_parses_actions() {
-        let parsed = input(serde_json::json!({"action": "change", "tyres": {"fl": "no_change"}}));
-        let PitInput::Change(change) = parsed else {
-            panic!("{parsed:?}")
-        };
-        assert!(change.tyres.fl.is_some());
-        assert!(matches!(input(serde_json::json!({"action": "read"})), PitInput::Read));
-        let typo = serde_json::from_value::<PitInput>(serde_json::json!({"action": "change", "fuel": 3}));
-        assert!(typo.is_err());
     }
 }

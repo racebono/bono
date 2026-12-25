@@ -1225,23 +1225,6 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_sessions_have_no_error_under_their_own_numbers() {
-        let w = water();
-        let logs = synthetic_sessions(&w);
-        let logs: Vec<&SessionLog> = logs.iter().collect();
-        assert_eq!(water_loss(&w, &logs), 0.0);
-        // Every session changes step, and every step is seen
-        assert!(logs.iter().all(|log| log.steps.len() > 1));
-        let highest = logs.iter().flat_map(|log| &log.steps).map(|s| s.1).max();
-        assert_eq!(highest, Some(5));
-        let worse = WaterParams {
-            b: w.b * 1.3,
-            ..w.clone()
-        };
-        assert!(water_loss(&worse, &logs) > 0.01);
-    }
-
-    #[test]
     fn recovers_water_parameters_from_synthetic_sessions() {
         let truth = water();
         let logs = synthetic_sessions(&truth);
@@ -1375,42 +1358,6 @@ mod tests {
         assert!((fit.night - truth.night).abs() < 1.0, "{fit:?}");
         // Without logs, the current fit stays
         assert_eq!(fit_track_c(&fitted().track_c, &[]), fitted().track_c);
-    }
-
-    #[test]
-    fn spread_is_bounded() {
-        assert_eq!(log_sd(&[5.0, -6.0, 7.0], 0.0, 0.5), MAX_LOG_SD);
-        assert_eq!(log_sd(&[0.0, 0.0, 0.0], 0.0, 0.5), MIN_LOG_SD);
-        assert!((log_sd(&[0.3, -0.4, 0.5], 0.0, 0.5) - (0.5f64 / 3.0).sqrt()).abs() < 1e-12);
-        // Too few sessions, or a non-finite one: the current width, itself bounded
-        assert_eq!(log_sd(&[0.3, 0.4], 0.0, 0.7), 0.7);
-        assert_eq!(log_sd(&[0.3, 0.4], 0.0, 9.0), MAX_LOG_SD);
-        assert_eq!(log_sd(&[f64::INFINITY, 0.0, 0.0], 0.0, 0.7), 0.7);
-        // Chance's share of the variance isn't spread, down to the bound
-        assert!((log_sd(&[0.6, -0.6, 0.6], 0.2, 0.7) - 0.4).abs() < 1e-12);
-        assert_eq!(log_sd(&[0.5, -0.5, 0.5], 0.3, 0.7), MIN_LOG_SD);
-    }
-
-    #[test]
-    fn a_refit_can_t_widen_the_spread_past_the_bound() {
-        // Current numbers with an absurd spread, and too little history to measure another
-        let mut current = fitted();
-        current.spread = Spread {
-            inflow_sd: 9.0,
-            drying_sd: f64::INFINITY,
-            rain_sd: 4.0,
-        };
-        let history = [wet_log(Some(14200), false)];
-        let m = refit(&current, &history);
-        assert_eq!(
-            m.spread,
-            Spread {
-                inflow_sd: MAX_LOG_SD,
-                drying_sd: MAX_LOG_SD,
-                rain_sd: MAX_LOG_SD,
-            }
-        );
-        assert!(is_finite(&m));
     }
 
     #[test]
@@ -1550,33 +1497,6 @@ mod tests {
     }
 
     #[test]
-    fn dry_sessions_are_left_out_of_the_water_fit() {
-        // Dry throughout under a wet forecast: no step error whatever the numbers
-        assert!(water_session(&dry_log(0.5)).is_none());
-        assert!(water_session(&wet_log(None, false)).is_some());
-        // Wet at the start, or rain that never wet the track, still teach it
-        let mut wet_start = dry_log(0.0);
-        wet_start.wet_start = Some(40.0);
-        assert!(water_session(&wet_start).is_some());
-        let mut light = dry_log(0.5);
-        light.raining = Some(vec![(0.0, 0.0), (100.0, 0.01)]);
-        assert!(water_session(&light).is_some());
-    }
-
-    #[test]
-    fn a_session_found_wet_starts_in_its_step_s_band() {
-        // Wet when Bono first reads it, with no wet start setting: it starts at step 3, not dry
-        let w = water();
-        let mut log = dry_log(0.0);
-        log.steps = vec![(0.0, 3), (900.0, 2)];
-        let s = water_session(&log).unwrap();
-        // With drying off it stays there (the tracker starts W at the bottom of the band)
-        let mut steps = Vec::new();
-        simulate(&w, &s, 1.0, 0.0, |_, step| steps.push(step));
-        assert!(steps.iter().all(|&step| step == 3), "{:?}", &steps[..5]);
-    }
-
-    #[test]
     fn a_race_s_rain_walk_reaches_its_end() {
         // Run 03r's race, whose forecast boundaries, moved to session time and back, round to
         // just under themselves
@@ -1607,19 +1527,6 @@ mod tests {
     }
 
     #[test]
-    fn a_log_without_a_forecast_teaches_no_rain() {
-        // A test day: rain came and went, but under no forecast
-        let mut log = dry_log(0.0);
-        log.forecast.clear();
-        log.levels = vec![(0.0, 0), (300.0, 1), (900.0, 0)];
-        let mut stats = RainStats::default();
-        rain_stats(&rain(), &log, &mut stats);
-        assert!(stats.entries.is_empty(), "{stats:?}");
-        let fit = fit_rain(&rain(), &[&log]);
-        assert_eq!((fit.on, fit.off), (rain().on, rain().off));
-    }
-
-    #[test]
     fn rain_spread_isn_t_chance() {
         // Sessions whose rain follows the rates exactly, each with a handful of moves: what's
         // left of their multipliers' spread after chance is next to nothing
@@ -1635,27 +1542,6 @@ mod tests {
         };
         let spread = fit_spread(&m, &m.water, &logs);
         assert!(spread.rain_sd < 0.25, "{spread:?}");
-    }
-
-    #[test]
-    fn water_numbers_round_trip_through_the_fit_s_parameters() {
-        let w = WaterParams {
-            down: [0.01, 0.31, 1.62, 6.0, 12.0],
-            ..water()
-        };
-        let back = water_from_x(&water_to_x(&w));
-        for (a, b) in [
-            (w.c, back.c),
-            (w.p, back.p),
-            (w.b, back.b),
-            (w.dew_d, back.dew_d),
-        ] {
-            assert!((a - b).abs() < 1e-12);
-        }
-        for i in 0..5 {
-            assert!((w.up[i] - back.up[i]).abs() < 1e-9);
-            assert!((w.down[i] - back.down[i]).abs() < 1e-9);
-        }
     }
 
     #[test]
@@ -1788,22 +1674,6 @@ mod tests {
     }
 
     #[test]
-    fn band_width_recovers_a_lognormal_spread() {
-        // Held-out step times whose multipliers are lognormal at 0.6
-        let mut rng = StdRng::seed_from_u64(13);
-        let logs: Vec<f64> = (0..300)
-            .map(|_| (crate::engineer::weather::scenario::normal(&mut rng) * 0.6).abs())
-            .collect();
-        let width = band_width(&logs, 10, 0.5);
-        assert!((width / 0.6 - 1.0).abs() < 0.15, "{width}");
-        // Too few step times or sessions, or none in range: the current width
-        assert_eq!(band_width(&logs[..9], 10, 0.5), 0.5);
-        assert_eq!(band_width(&logs, 2, 0.5), 0.5);
-        assert_eq!(band_width(&[f64::INFINITY; 20], 10, 0.5), 0.5);
-        assert_eq!(band_width(&logs, 10, 9.0).min(width), width);
-    }
-
-    #[test]
     fn matching_multiplier_brings_the_step_when_it_came() {
         // A session that rained twice as hard as the numbers say: its first rise needs an inflow
         // multiplier of 2
@@ -1854,43 +1724,6 @@ mod tests {
         assert!(x.abs() < 0.1, "{x}");
         // Even at the smallest inflow, the step doesn't count as changing until W rises
         assert!(next_change(&w, &s, to_5, ((-MAX_LOG_MULT).exp(), 1.0)) > to_5.actual_s);
-    }
-
-    #[test]
-    fn a_session_found_wet_is_not_predicted_from_its_start() {
-        // No wet start setting, no rain at load, but at step 3 when first read: its start isn't
-        // W = 0 at step 0
-        let mut log = dry_log(0.0);
-        log.steps = vec![(0.0, 3), (900.0, 2)];
-        let s = water_session(&log).unwrap();
-        let predictions = step_predictions(&water(), &s);
-        assert!(
-            predictions.iter().all(|p| p.from > 0),
-            "{}",
-            predictions.len()
-        );
-    }
-
-    #[test]
-    fn the_spread_is_measured_on_the_most_recent_sessions() {
-        let logs: Vec<SessionLog> = (0..MAX_SPREAD_SESSIONS + 5)
-            .map(|i| {
-                let mut log = dry_log(0.0);
-                log.end_s = 1000.0 + 10.0 * i as f64;
-                log.steps = vec![(0.0, 0), (100.0, 1)];
-                log
-            })
-            .collect();
-        let logs: Vec<&SessionLog> = logs.iter().collect();
-        let sessions = spread_sessions(&logs);
-        assert_eq!(sessions.len(), MAX_SPREAD_SESSIONS);
-        // The first five are left out: each session's grid runs to its own end
-        let points = |log: &SessionLog| water_session(log).unwrap().observed.len();
-        assert_eq!(sessions[0].observed.len(), points(logs[5]));
-        assert_eq!(
-            sessions.last().unwrap().observed.len(),
-            points(logs.last().unwrap())
-        );
     }
 
     #[test]

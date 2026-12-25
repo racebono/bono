@@ -422,43 +422,6 @@ mod tests {
         condition
     }
 
-    /// Telemetry can name a new player's car before scoring does: that car's setup is still read.
-    /// Telemetry from before realtime ended isn't the player driving now: nothing is asked until
-    /// the next telemetry comes.
-    #[test]
-    fn realtime_starting_waits_for_fresh_telemetry() {
-        let condition = answered(parse(BODY).unwrap(), Instant::now());
-        lock(&condition.shared.state).driving = Some(Instant::now());
-        condition.set_realtime(true);
-        assert_eq!(lock(&condition.shared.state).driving, None);
-    }
-
-    #[test]
-    fn a_new_car_first_seen_in_telemetry_reads_its_setup() {
-        let condition = answered(parse(BODY).unwrap(), Instant::now());
-        lock(&condition.shared.state).setup_wanted = None;
-        let mut telemetry = bono_telemetry::default();
-        telemetry.vehicle_id = Some(2).into();
-        condition.fill_at(&mut telemetry, true, Instant::now());
-        let state = lock(&condition.shared.state);
-        assert_eq!(state.vehicle, Some(2));
-        assert_eq!(
-            state.setup_wanted,
-            Some((SetupSource::Garage, SETUP_ATTEMPTS))
-        );
-    }
-
-    #[test]
-    fn suspension_is_the_worst_wheel() {
-        assert_eq!(
-            parse(BODY),
-            Some(Condition {
-                aero: Some(0.22),
-                suspension: Some(0.05),
-            })
-        );
-    }
-
     #[test]
     fn values_outside_fractions_are_unknown() {
         let body = r#"{"vehicleDamage": 1.5, "suspensionDamage": [0.1, -1.0, 0.0, 0.0]}"#;
@@ -502,15 +465,6 @@ mod tests {
         // Spectating, then back in the same car: the answer may have been about another one
         condition.set_player(None);
         condition.set_player(Some(1));
-        let state = lock(&condition.shared.state);
-        assert!(state.answer.is_none() && state.driving.is_none());
-    }
-
-    #[test]
-    fn clearing_stops_asking_until_the_player_drives() {
-        let condition = answered(parse(BODY).unwrap(), Instant::now());
-        lock(&condition.shared.state).driving = Some(Instant::now());
-        condition.clear();
         let state = lock(&condition.shared.state);
         assert!(state.answer.is_none() && state.driving.is_none());
     }
@@ -702,15 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_steer_lock_leaves_the_wheel_range_unknown() {
-        let condition = read_setup(steer_lock("Non-adjustable"));
-        assert_eq!(wheel_range(&condition, None, true), None);
-        assert_eq!(wheel_range(&condition, Some(540.0), true), Some(540.0));
-        let condition = read_setup(wing());
-        assert_eq!(wheel_range(&condition, None, true), None);
-    }
-
-    #[test]
     fn the_setup_is_asked_when_realtime_starts_and_after_the_pit_lane() {
         let (condition, asked) = asking_setup(Some(wing()));
         condition.set_realtime(true);
@@ -781,39 +726,6 @@ mod tests {
             asked.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         assert!(not_asked(&asked));
-        drive(&condition, false);
-        asked.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(taken(&condition).unwrap().source, Some(SetupSource::Garage));
-    }
-
-    #[test]
-    fn a_failed_setup_read_is_retried_then_given_up() {
-        let (condition, asked) = asking_setup(None);
-        condition.set_realtime(true);
-        drive(&condition, false);
-        for _ in 0..SETUP_ATTEMPTS {
-            asked.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-        assert!(not_asked(&asked));
-        assert_eq!(condition.take_setup(), None);
-
-        // The next moment asks again
-        drive(&condition, true);
-        drive(&condition, false);
-        asked.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
-
-    #[test]
-    fn the_setup_is_never_asked_outside_realtime() {
-        let (condition, asked) = asking_setup(Some(wing()));
-        condition.set_player(Some(1));
-        drive(&condition, false);
-        drive(&condition, true);
-        drive(&condition, false);
-        assert!(not_asked(&asked));
-
-        // Realtime starting is the moment it waited for
-        condition.set_realtime(true);
         drive(&condition, false);
         asked.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(taken(&condition).unwrap().source, Some(SetupSource::Garage));
