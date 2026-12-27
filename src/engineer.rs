@@ -1528,7 +1528,8 @@ impl Engineer {
     /// the race at each new progress snapshot. Nothing here waits: what it reads is in memory,
     /// and what it asks of the website or the recording runs on the runtime.
     fn follow_race(&mut self, rt: &Handle, sim: Option<&Sim>, config: &Config) -> Vec<AnalystEvent> {
-        let lang = self.language(config);
+        // Without any voice its calls aren't said, but its brief is still read
+        let lang = (self.active_voice(config)).unwrap_or_else(|| self.language(config));
         let lease = self.cloud_lease(rt);
         let config_now = config.get();
         let race = Race {
@@ -1702,10 +1703,12 @@ impl Engineer {
                 if call.candidate.priority == CallPriority::Urgent {
                     self.drop_answers(|playback| playback.remark.is_some());
                 }
-                let asked = (ArrayStr::from_str(&call.candidate.lang))
-                    .unwrap_or_else(|| self.language(config));
+                let lang = match ArrayStr::from_str(&call.candidate.lang) {
+                    Some(lang) => self.voice(config, lang),
+                    None => self.active_voice(config),
+                };
                 // It can't be said aloud
-                let Some(lang) = self.voice(config, asked) else {
+                let Some(lang) = lang else {
                     self.report(CallOutcome {
                         id: call.id,
                         status: CallStatus::Dropped,

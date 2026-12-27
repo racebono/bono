@@ -116,7 +116,7 @@ pub struct Race<'a> {
     pub auto_prepare: bool,
     /// The signed-in account's lease, which the conversation shares: the engineer ends it
     pub lease: Option<&'a Lease>,
-    /// The language the pilot speaks
+    /// The language the engineer speaks to the pilot in
     pub lang: ArrayStr<2>,
     /// The setting (`engineer_style`): how the engineer sounds
     pub style: EngineerStyle,
@@ -527,7 +527,7 @@ struct ToolDeps {
     /// Taken only as it's dropped (see the `Drop` impl)
     tool: Option<EngineerTool>,
     pit: Option<Arc<dyn PitService>>,
-    /// The language the pilot speaks now
+    /// The language the engineer speaks to the pilot in now
     lang: Mutex<ArrayStr<2>>,
     /// The class rivals near us as the last digest read them (see `nearby_rivals`): at most as old
     /// as the last wake, so recent whenever a rival's stop is being held back after one
@@ -686,7 +686,9 @@ mod tests {
     use super::*;
     use crate::{
         arrstr,
+        config::Config,
         engineer::{
+            Engineer,
             analyst::digest::{PilotRemark, RivalDigestLine},
             strategy::{
                 Compound, FuelTarget, LeadDelta, PitServiceChoice, WakeEvent,
@@ -854,6 +856,38 @@ mod tests {
             analyst.access.as_ref().unwrap().key,
             ("user-1".into(), Some(8))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_analyst_writes_in_the_language_the_engineer_speaks() {
+        let rt = Handle::current();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.account = Some(account());
+        engineer.tool = Some(lmu_tool(&dir));
+        engineer.progress = Some(progress(1, "race"));
+        engineer.analyst = asked(true, "user-1", Some(7));
+        // The pilot speaks Spanish, with replies in English
+        let json = serde_json::json!({
+            "locale": "en",
+            "race_analyst": true,
+            "voices": {"en": "en.onnx", "es": "es.onnx"},
+            "heard_language": "es",
+            "spoken_language": "en",
+        });
+        let config = Config::from_raw(serde_json::from_value(json).unwrap());
+        let mut written_in = |config: &Config| {
+            engineer.follow_race(&rt, None, config);
+            *lock(&engineer.analyst.running.as_ref().unwrap().deps.lang)
+        };
+        assert_eq!(written_in(&config), arrstr!("en"));
+
+        // Changed mid-race: the worker running follows it
+        config.update(|raw| raw.spoken_language.set(None));
+        assert_eq!(written_in(&config), arrstr!("es"));
+        // No voice for the language they speak: the one whose voice will say it
+        config.update(|raw| raw.heard_language.set(Some(arrstr!("fr"))));
+        assert_eq!(written_in(&config), arrstr!("en"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -94,7 +94,8 @@ pub struct DigestInput {
     pub our_class_pos: u32,
     /// e.g. `1h12m left` or `14 laps left`
     pub time_or_laps_left: String,
-    /// The language the pilot speaks (e.g. `en`), for the proactive call
+    /// The language the engineer speaks to the pilot in (e.g. `en`), for the brief and the
+    /// proactive call
     pub pilot_lang: String,
     pub strategy_now_text: String,
     pub weather_now_text: String,

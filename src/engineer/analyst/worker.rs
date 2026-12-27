@@ -187,7 +187,7 @@ pub struct AnalystTick {
     pub time_to_pit_entry_s: Option<f64>,
     /// Our car is past pit entry this lap, or in the pit lane: too late to call a stop this lap
     pub past_pit_entry: bool,
-    /// The language the pilot speaks (e.g. `en`)
+    /// The language the engineer speaks to the pilot in (e.g. `en`)
     pub pilot_lang: String,
     /// The setting (`auto_prepare_pit_stops`): the analyst's stops are prepared in the pit menu
     pub auto_prepare_pit_stops: bool,
