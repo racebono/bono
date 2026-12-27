@@ -39,6 +39,7 @@ use crate::engineer::{
     tool::{BriefRow, ToFinish, call_boxes_now, call_text},
     weather::surprise::Surprise,
 };
+use bono_i18n::t;
 use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
 use serde_json::json;
@@ -345,6 +346,7 @@ pub fn spawn_analyst_worker(
         approach_call: None,
         halted: halted.clone(),
         notice_due: false,
+        notice_sent: None,
         to_self: tx.downgrade(),
         auto_prepare: false,
         pit_setup: None,
@@ -468,6 +470,8 @@ struct Worker {
     halted: Arc<AtomicBool>,
     /// No allowance is left, and the pilot hasn't heard so yet
     notice_due: bool,
+    /// The latest call that said so, and the lap it was sent on
+    notice_sent: Option<(u64, u32)>,
     /// For the pit menu's tasks to answer: weak, so the worker still ends with its handles
     to_self: mpsc::WeakUnboundedSender<Msg>,
     /// The latest tick's setting, in a game whose pit menu the engineer can change
@@ -647,6 +651,7 @@ impl Worker {
 
         // Halted, the analyst won't wake again, so the gate isn't asked
         if self.halted.load(Ordering::Relaxed) {
+            self.say_allowance_exhausted(&input);
             return;
         }
         match (self.gate).evaluate(&input, current.as_ref().map(|(snap, _)| snap)) {
@@ -817,6 +822,11 @@ impl Worker {
         {
             call.status = outcome.status.as_str();
         }
+        if outcome.status == CallStatus::Played
+            && self.notice_sent.is_some_and(|(id, _)| id == outcome.id)
+        {
+            self.notice_due = false;
+        }
         if self.approach_call == Some(outcome.id) && outcome.status != CallStatus::Pending {
             self.approach_call = None;
             if outcome.status == CallStatus::Dropped {
@@ -950,6 +960,33 @@ impl Worker {
         self.held_call = held;
     }
 
+    /// Tells the pilot no allowance is left for the analyst, once a race: sent again on another lap
+    /// for as long as it's dropped unheard. It waits for a stop for this lap to be over and for any
+    /// other call to be said, which it would replace.
+    fn say_allowance_exhausted(&mut self, race: &GateInput) {
+        let pending = (self.last_call.as_ref())
+            .is_some_and(|(_, call)| call.status == CallStatus::Pending.as_str());
+        if !self.notice_due
+            || !race.is_race
+            || self.pit_setup.is_some()
+            || self.held_call.is_some()
+            || pending
+            || self.notice_sent.is_some_and(|(_, lap)| lap == race.lap)
+        {
+            return;
+        }
+        let candidate = ProactiveCallCandidate {
+            text: t!("radio.analyst_exhausted": &self.pilot_lang).into(),
+            lang: self.pilot_lang.clone(),
+            priority: CallPriority::Normal,
+            deadline: CallDeadline::AfterLaps(2),
+            invalidate_when: vec![],
+        };
+        let (baseline, epoch) = (race.check_state(), self.epoch);
+        let id = self.send_call(candidate, baseline, race.now_s, None, epoch, false);
+        self.notice_sent = Some((id, race.lap));
+    }
+
     /// The session ended, or restarted: its wake, its brief and what was said in it go
     fn end_session(&mut self) {
         if self.wake.take().is_some() {
@@ -969,6 +1006,7 @@ impl Worker {
         self.spotter_calls.clear();
         self.last_call = None;
         self.approach_call = None;
+        self.notice_sent = None;
         self.pit_setup = None;
         self.pit_entry_stops = None;
         self.held_call = None;
@@ -3157,16 +3195,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_later_stop_is_let_go_once_the_allowance_runs_out() {
-        let exhausted = AnalystError::AllowanceExhausted {
-            retry_after_s: None,
-        };
         // Refused for another reason, the stop is still topped up at the lap's end
-        for (error, energy) in [(exhausted, 60.0), (AnalystError::NotEntitled, 70.0)] {
+        for (refusal, energy) in [(exhausted(), 60.0), (not_entitled(), 70.0)] {
             let (fakes, game) = with_game(
                 vec![
                     final_reply("Stay out."),
                     prepared("Box in three laps.", None, staged()),
-                    Reply::Answer(Err(error)),
+                    refusal,
                 ],
                 100.0,
                 autopit::tests::to_finish(60.0, 8.0),
@@ -3181,6 +3216,197 @@ mod tests {
             settle().await;
             assert_eq!(game.energy(), energy);
         }
+    }
+
+    /// Bono Cloud has no allowance left for the analyst
+    fn exhausted() -> Reply {
+        Reply::Answer(Err(AnalystError::AllowanceExhausted {
+            retry_after_s: None,
+        }))
+    }
+
+    fn not_entitled() -> Reply {
+        Reply::Answer(Err(AnalystError::NotEntitled))
+    }
+
+    /// A worker whose second wake, on lap 2 under a yellow, was answered with `refusal`, with no
+    /// tick since
+    async fn refused(refusal: Reply) -> (AnalystWorkerHandle, UnboundedReceiver<AnalystEvent>) {
+        let fakes = Fakes::new(vec![final_reply("Stay out."), refusal]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        worker.push_state(tick(fcy(2, 200.0)));
+        settle().await;
+        assert!(worker.halted());
+        assert_eq!(next_call(&mut calls), None);
+        (worker, calls)
+    }
+
+    /// The call the worker sends at `tick`, if any
+    async fn call_at(
+        worker: &AnalystWorkerHandle,
+        calls: &mut UnboundedReceiver<AnalystEvent>,
+        tick: AnalystTick,
+    ) -> Option<QueuedCall> {
+        worker.push_state(tick);
+        step().await;
+        next_call(calls)
+    }
+
+    /// Every language the app's other radio lines have, in words the scheduler takes
+    #[test]
+    fn the_notice_can_be_spoken_in_every_language() {
+        let strings: Value = serde_json::from_str(include_str!("../../../i18n/intl.json")).unwrap();
+        let texts = strings["radio.analyst_exhausted"].as_object().unwrap();
+        let wanted = strings["radio.hard_limit"].as_object().unwrap();
+        assert_eq!(
+            texts.keys().collect::<HashSet<_>>(),
+            wanted.keys().collect::<HashSet<_>>()
+        );
+        for (lang, text) in texts {
+            let candidate = ProactiveCallCandidate {
+                text: text.as_str().unwrap().into(),
+                lang: lang.clone(),
+                priority: CallPriority::Normal,
+                deadline: CallDeadline::AfterLaps(2),
+                invalidate_when: vec![],
+            };
+            assert_eq!(candidate.validate(), Ok(()), "{lang}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pilot_is_told_once_that_the_allowance_ran_out() {
+        let (worker, mut calls) = refused(exhausted()).await;
+        let spanish = AnalystTick {
+            pilot_lang: "es".into(),
+            ..tick(fcy(2, 205.0))
+        };
+        let call = call_at(&worker, &mut calls, spanish).await.unwrap();
+        assert_eq!(
+            call.candidate,
+            ProactiveCallCandidate {
+                text: t!("radio.analyst_exhausted": "es").into(),
+                lang: "es".into(),
+                priority: CallPriority::Normal,
+                deadline: CallDeadline::AfterLaps(2),
+                invalidate_when: vec![],
+            }
+        );
+        assert_eq!((call.strategy_move_id, call.epoch), (None, 7));
+        assert_eq!(
+            (call.baseline.lap, call.baseline_session_time_s),
+            (2, 205.0)
+        );
+        // Not again while it waits, nor once it played
+        let waiting = call_at(&worker, &mut calls, tick(fcy(3, 300.0))).await;
+        assert_eq!(waiting, None);
+        report(&worker, call.id, CallStatus::Played).await;
+        let played = call_at(&worker, &mut calls, tick(fcy(4, 400.0))).await;
+        assert_eq!(played, None);
+
+        // Refused for another reason: not a word
+        let (worker, mut calls) = refused(not_entitled()).await;
+        for now in [fcy(2, 205.0), fcy(3, 300.0)] {
+            assert_eq!(call_at(&worker, &mut calls, tick(now)).await, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_race_begun_with_no_allowance_says_so_on_lap_1() {
+        let fakes = Fakes::new(vec![exhausted()]);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(tick(race(1, 100.0)));
+        settle().await;
+        assert!(worker.halted());
+        let call = call_at(&worker, &mut calls, tick(race(1, 105.0))).await;
+        assert_eq!(call.unwrap().baseline.lap, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_dropped_unheard_is_sent_again_on_the_next_lap() {
+        let (worker, mut calls) = refused(exhausted()).await;
+        let first = call_at(&worker, &mut calls, tick(fcy(2, 205.0))).await;
+        let first = first.unwrap();
+        report(&worker, first.id, CallStatus::Dropped).await;
+        let same_lap = call_at(&worker, &mut calls, tick(fcy(2, 210.0))).await;
+        assert_eq!(same_lap, None);
+        let second = call_at(&worker, &mut calls, tick(fcy(3, 300.0))).await;
+        let second = second.unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.candidate, first.candidate);
+        assert_eq!(second.baseline.lap, 3);
+        // An older call's outcome isn't this one's
+        report(&worker, first.id, CallStatus::Played).await;
+        report(&worker, second.id, CallStatus::Dropped).await;
+        let third = call_at(&worker, &mut calls, tick(fcy(4, 400.0))).await;
+        report(&worker, third.unwrap().id, CallStatus::Played).await;
+        let played = call_at(&worker, &mut calls, tick(fcy(5, 500.0))).await;
+        assert_eq!(played, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_notice_waits_for_the_box_call_and_its_stop() {
+        let missed = AnalystTick {
+            past_pit_entry: true,
+            ..auto(fcy(2, 230.0))
+        };
+        // The stop made, and its pit entry missed
+        for over in [lane(2, 230.0, true, 1), missed] {
+            let replies = vec![boxing("Box.", Some("Box this lap.")), exhausted()];
+            let (fakes, game) = taking_requests(replies);
+            let (worker, mut calls) = fakes.spawn();
+            second_wake(&worker).await;
+            let boxing = next_call(&mut calls).unwrap();
+            pilot_speaks(&worker, 210.0).await;
+            assert!(worker.halted());
+            let unsaid = call_at(&worker, &mut calls, auto(fcy(2, 215.0))).await;
+            assert_eq!(unsaid, None);
+            report(&worker, boxing.id, CallStatus::Played).await;
+            let to_make = call_at(&worker, &mut calls, auto(fcy(2, 220.0))).await;
+            assert_eq!(to_make, None);
+            let notice = call_at(&worker, &mut calls, over).await.unwrap();
+            assert_eq!(notice.candidate.text, t!("radio.analyst_exhausted": "en"));
+            assert_eq!(game.requests(), [true]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_notice_waits_for_a_pending_call_without_a_prepared_stop() {
+        for status in [CallStatus::Played, CallStatus::Dropped] {
+            let fakes = Fakes::new(vec![
+                final_reply("Stay out."),
+                final_with("Box under the yellow.", Some("Box this lap for mediums.")),
+                exhausted(),
+            ]);
+            let (worker, mut calls) = fakes.spawn();
+            worker.push_state(tick(race(1, 100.0)));
+            settle().await;
+            worker.push_state(tick(fcy(2, 200.0)));
+            settle().await;
+            let boxing = next_call(&mut calls).unwrap();
+            worker.remark_sender().send(remark(2, "What's the plan?"));
+            worker.push_state(tick(fcy(2, 210.0)));
+            step().await;
+            assert!(worker.halted());
+            let pending = call_at(&worker, &mut calls, tick(fcy(2, 215.0))).await;
+            assert_eq!(pending, None);
+            report(&worker, boxing.id, status).await;
+            let notice = call_at(&worker, &mut calls, tick(fcy(2, 220.0))).await;
+            let text = notice.unwrap().candidate.text;
+            assert_eq!(text, t!("radio.analyst_exhausted": "en"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_notice_is_sent_outside_the_race() {
+        let (worker, mut calls) = refused(exhausted()).await;
+        let over = tick(GateInput {
+            is_race: false,
+            ..race(2, 205.0)
+        });
+        assert_eq!(call_at(&worker, &mut calls, over).await, None);
     }
 
     /// A stop to the flag, not for this lap
