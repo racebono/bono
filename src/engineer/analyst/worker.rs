@@ -852,6 +852,8 @@ impl Worker {
         }
         match held {
             Some(mut held) => {
+                // "Box this lap" may have been said while it was held
+                self.set_last_call(&held);
                 if let Some(words) = prepared.outcome.words(&held.candidate.lang) {
                     held.candidate.text = format!("{} {words}", held.candidate.text);
                 }
@@ -1126,15 +1128,6 @@ impl Worker {
         self.held_call = None;
         self.approach_call = None;
         let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
-        self.last_call = Some((
-            id,
-            LastProactiveCall {
-                lap: baseline.lap,
-                // Handed over: the speech scheduler reports whether it played
-                status: CallStatus::Pending.as_str(),
-                text: candidate.text.clone(),
-            },
-        ));
         let call = QueuedCall {
             id,
             candidate,
@@ -1143,11 +1136,25 @@ impl Worker {
             strategy_move_id,
             epoch,
         };
+        self.set_last_call(&call);
         match hold {
             true => self.held_call = Some(call),
             false => drop(self.call_tx.send(AnalystEvent::Call(call))),
         }
         id
+    }
+
+    /// Keeps `call`, waiting to play, as the last call sent
+    fn set_last_call(&mut self, call: &QueuedCall) {
+        self.last_call = Some((
+            call.id,
+            LastProactiveCall {
+                lap: call.baseline.lap,
+                // The speech scheduler reports whether it played
+                status: CallStatus::Pending.as_str(),
+                text: call.candidate.text.clone(),
+            },
+        ));
     }
 
     /// The spotter's calls of the last `SPOTTER_WINDOW`, aged to now
@@ -3050,6 +3057,47 @@ mod tests {
         tried().await;
         assert_eq!(game.requests(), [true, false]);
         assert!(next_call(&mut calls).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_call_sent_after_box_this_lap_is_the_last_call() {
+        let wets = PitSetup {
+            tyres: Some("Wet".into()),
+            ..autopit::tests::setup(PitFuelMode::Full)
+        };
+        let (fakes, game) = taking_requests(vec![
+            prepared("Box.", None, wets.clone()),
+            prepared("Box now.", Some("Box now for wets."), wets),
+            final_reply("Box now."),
+        ]);
+        // The menu takes the first brief's stop on its retry, after the newer brief's call is held
+        game.refuse_rears.store(1, Ordering::Relaxed);
+        let (worker, mut calls) = fakes.spawn();
+        worker.push_state(auto(race(1, 100.0)));
+        settle().await;
+        worker.push_state(auto(fcy(2, 200.0)));
+        // The menu shows half the stop until the tool's wait for it ends
+        tokio::time::sleep(SETTLE_WAIT + Duration::from_millis(100)).await;
+        assert_eq!(game.writes(), 1);
+        pilot_speaks(&worker, 205.0).await;
+        assert!(next_call(&mut calls).is_none());
+        tried().await;
+        let boxing = next_call(&mut calls).unwrap();
+        assert_eq!(boxing.candidate.text, "Box this lap. Pit menu is set.");
+        let held = next_call(&mut calls).unwrap();
+        assert_eq!(held.candidate.text, "Box now for wets.");
+
+        // The held call replaces "box this lap", then plays
+        report(&worker, boxing.id, CallStatus::Dropped).await;
+        report(&worker, held.id, CallStatus::Played).await;
+        pilot_speaks(&worker, 230.0).await;
+        let requests = fakes.client.requests();
+        assert_eq!(requests.len(), 4);
+        let digest = digest_of(&requests[3]);
+        assert!(
+            digest.contains("LAST_PROACTIVE_CALL: L2 played: Box now for wets."),
+            "{digest}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
