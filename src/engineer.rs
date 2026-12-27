@@ -1703,10 +1703,10 @@ impl Engineer {
                 if call.candidate.priority == CallPriority::Urgent {
                     self.drop_answers(|playback| playback.remark.is_some());
                 }
-                let lang = match ArrayStr::from_str(&call.candidate.lang) {
-                    Some(lang) => self.voice(config, lang),
-                    None => self.active_voice(config),
-                };
+                // The language the analyst says it wrote in, or else the one it was told to
+                let lang = (ArrayStr::from_str(&call.candidate.lang))
+                    .filter(|lang| config.get().voices().contains_key(lang))
+                    .or_else(|| self.active_voice(config));
                 // It can't be said aloud
                 let Some(lang) = lang else {
                     self.report(CallOutcome {
@@ -7422,6 +7422,23 @@ mod tests {
         engineer.proactive_played(4, "Stay out.".into());
         engineer.new_session();
         assert!(engineer.take_spoken_transcript().for_answer().is_empty());
+    }
+
+    #[test]
+    fn a_proactive_call_in_an_unknown_language_is_said_in_the_reply_language() {
+        let mut scripted = Scripted::recorded_with(
+            r#"{"voices": {"en": "en.onnx", "es": "es.onnx"}}"#,
+        );
+        (scripted.config).update(|raw| raw.spoken_language.set(Some(arrstr!("es"))));
+        // Not the voice for the language they last asked in
+        scripted.engineer.last_lang = Some(arrstr!("en"));
+        for (lang, said_in) in [("ES", "es"), ("es-ES", "es"), ("en", "en")] {
+            let mut call = proactive_call(1, proactive::CallPriority::Normal);
+            call.candidate.lang = lang.into();
+            scripted.analyst_says(AnalystEvent::Call(call));
+            let last = scripted.engineer.synthesis.as_ref().unwrap().last().unwrap();
+            assert_eq!(Some(last.lang), ArrayStr::from_str(said_in), "{lang}");
+        }
     }
 
     #[test]
