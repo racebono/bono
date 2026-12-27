@@ -7432,7 +7432,7 @@ mod tests {
         (scripted.config).update(|raw| raw.spoken_language.set(Some(arrstr!("es"))));
         // Not the voice for the language they last asked in
         scripted.engineer.last_lang = Some(arrstr!("en"));
-        for (lang, said_in) in [("ES", "es"), ("es-ES", "es"), ("en", "en")] {
+        for (lang, said_in) in [("ES", "es"), ("en", "en"), ("es-ES", "es")] {
             let mut call = proactive_call(1, proactive::CallPriority::Normal);
             call.candidate.lang = lang.into();
             scripted.analyst_says(AnalystEvent::Call(call));
