@@ -20,6 +20,7 @@ use crate::{
         StopOutcome, Tyre, TyreRequest, check,
     },
 };
+use bono_i18n::t;
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Our car's damage, as the latest tick has it
@@ -413,21 +414,13 @@ impl Outcome {
 }
 
 /// "Box this lap" in the pilot's language `lang`, for a stop Bono requested without a call of its
-/// own that says so: none in a language without them, as [`Outcome::words`]
-pub fn box_words(lang: &str) -> Option<&'static str> {
-    Some(match lang {
-        "en" => "Box this lap.",
-        "es" => "Entra en boxes esta vuelta.",
-        "fr" => "Rentre aux stands ce tour.",
-        "de" => "Komm diese Runde an die Box.",
-        "it" => "Rientra ai box questo giro.",
-        "pt" => "Entra nos boxes nesta volta.",
-        _ => return None,
-    })
+/// own that says so: in every language with a voice, so no stop goes unannounced
+pub fn box_words(lang: &str) -> &'static str {
+    t!("radio.box_this_lap": lang)
 }
 
 /// "Stay out, don't box this lap" in the pilot's language `lang`: none in a language without it, as
-/// [`box_words`]
+/// [`Outcome::words`]
 pub fn stay_out_words(lang: &str) -> Option<&'static str> {
     Some(match lang {
         "en" => "Stay out, stay out. Don't box this lap.",

@@ -920,12 +920,13 @@ impl Worker {
     }
 
     /// Says "box this lap" for the stop Bono just requested, with what `prepared` set, in the
-    /// pilot's language (none in one without the words). A call held for another stop stays held.
+    /// pilot's language. A call held for another stop stays held.
     fn say_box_this_lap(&mut self, prepared: &Prepared) {
         let lang = self.pilot_lang.clone();
-        let (Some(words), Some(race)) = (autopit::box_words(&lang), self.latest.clone()) else {
+        let Some(race) = self.latest.clone() else {
             return;
         };
+        let words = autopit::box_words(&lang);
         let text = match prepared.outcome.words(&lang) {
             Some(more) => format!("{words} {more}"),
             None => words.into(),
@@ -1325,11 +1326,13 @@ async fn progress(wake: &mut Option<Wake>) -> Event {
 
 /// The engine's call this lap in a few fixed words of the pilot's language `lang`, for when pit
 /// entry leaves no time to write one: none for a move that hinges on a rival, which needs the
-/// analyst's words, or in a language without the words. Only English names the tyres and repair.
+/// analyst's words, or in a language without the words to stay out. Only English names the tyres
+/// and repair.
 fn fixed_call_text(m: &Move, lang: &str) -> Option<String> {
+    let stay_out = autopit::stay_out_words(lang)?;
     match m {
-        Move::StayOut => autopit::stay_out_words(lang).map(Into::into),
-        Move::BoxNow(_) if lang != "en" => autopit::box_words(lang).map(Into::into),
+        Move::StayOut => Some(stay_out.into()),
+        Move::BoxNow(_) if lang != "en" => Some(autopit::box_words(lang).into()),
         Move::BoxNow(service) => {
             let tyres = service.tyres_text();
             let repair = if service.repair_bodywork {
@@ -2895,6 +2898,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stop_requested_without_a_call_is_announced_in_every_language() {
+        for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
+            let (fakes, game) = taking_requests(vec![boxing("Box.", None)]);
+            let (worker, mut calls) = fakes.spawn();
+            for race in [race(1, 100.0), fcy(2, 200.0)] {
+                worker.push_state(AnalystTick {
+                    pilot_lang: lang.into(),
+                    ..auto(race)
+                });
+                settle().await;
+            }
+            assert_eq!(game.requests(), [true], "{lang}");
+            let call = next_call(&mut calls).unwrap_or_else(|| panic!("nothing said in {lang}"));
+            assert_eq!(call.candidate.lang, lang);
+            assert_eq!(call.candidate.validate(), Ok(()), "{lang}");
+            // Not the English fallback
+            let english = call.candidate.text.starts_with("Box this lap.");
+            assert_eq!(english, lang == "en", "{lang}: {}", call.candidate.text);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stop_whose_call_is_dropped_unsaid_has_its_request_cancelled() {
         // With the brief's call, and with Bono's own "box this lap"
         for proactive in [Some("Box this lap."), None] {
@@ -3770,7 +3795,7 @@ mod tests {
         // No English tyre names or repair in another language
         assert_eq!(
             fixed_call_text(&boxing, "es").as_deref(),
-            autopit::box_words("es")
+            Some(autopit::box_words("es"))
         );
         for m in [&Move::StayOut, &boxing] {
             assert_eq!(fixed_call_text(m, "ja"), None);
