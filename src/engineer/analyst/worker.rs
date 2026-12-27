@@ -344,6 +344,7 @@ pub fn spawn_analyst_worker(
         last_call: None,
         approach_call: None,
         halted: halted.clone(),
+        notice_due: false,
         to_self: tx.downgrade(),
         auto_prepare: false,
         pit_setup: None,
@@ -465,6 +466,8 @@ struct Worker {
     /// Bono Cloud refused the analyst (not entitled, or no allowance left): no more wakes. Shared
     /// with the handle.
     halted: Arc<AtomicBool>,
+    /// No allowance is left, and the pilot hasn't heard so yet
+    notice_due: bool,
     /// For the pit menu's tasks to answer: weak, so the worker still ends with its handles
     to_self: mpsc::WeakUnboundedSender<Msg>,
     /// The latest tick's setting, in a game whose pit menu the engineer can change
@@ -701,7 +704,8 @@ impl Worker {
     /// and our car's next stop, at the latest as it leaves the pit lane: LMU may count the stop
     /// only well after. A drive-through looks the same there, so it ends it too, until the next
     /// brief. At each lap's end (`prev`: the lap and stops at the last tick), and as a stop ends, the
-    /// menu is looked at, and a stop to the flag topped up to the use now.
+    /// menu is looked at, and a stop to the flag topped up to the use now. With no allowance left to
+    /// re-plan it, only a stop for this lap is kept.
     fn follow_pit_setup(
         &mut self,
         enabled: bool,
@@ -727,6 +731,9 @@ impl Worker {
             prev.is_some_and(|(lap, stops)| race.lap > lap || race.our_pit_stops != stops);
         if let Some((setup, _)) = &mut self.pit_setup {
             setup.for_this_lap &= !lap_ended && !self.past_pit_entry;
+        }
+        if self.notice_due {
+            self.pit_setup.take_if(|(setup, _)| !setup.for_this_lap);
         }
         let damage = Damage::of(race);
         let damage_worsened = prev.is_some() && damage.worse_than(&self.last_damage);
@@ -1174,6 +1181,7 @@ impl Worker {
                 // Logged once: no wake follows. No brief is left to go stale either.
                 log::warn!("The race analyst stops for this session: {e}");
                 self.halted.store(true, Ordering::Relaxed);
+                self.notice_due = matches!(e, AnalystError::AllowanceExhausted { .. });
                 self.store.clear();
                 self.mirror(None);
                 false
@@ -3145,6 +3153,34 @@ mod tests {
         assert_eq!(game.energy(), 40.0);
         // Never a word on the radio
         assert!(next_call(&mut calls).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_stop_is_let_go_once_the_allowance_runs_out() {
+        let exhausted = AnalystError::AllowanceExhausted {
+            retry_after_s: None,
+        };
+        // Refused for another reason, the stop is still topped up at the lap's end
+        for (error, energy) in [(exhausted, 60.0), (AnalystError::NotEntitled, 70.0)] {
+            let (fakes, game) = with_game(
+                vec![
+                    final_reply("Stay out."),
+                    prepared("Box in three laps.", None, staged()),
+                    Reply::Answer(Err(error)),
+                ],
+                100.0,
+                autopit::tests::to_finish(60.0, 8.0),
+            );
+            let (worker, _calls) = fakes.spawn();
+            second_wake(&worker).await;
+            assert_eq!(game.energy(), 60.0);
+            pilot_speaks(&worker, 210.0).await;
+            assert!(worker.halted());
+            *fakes.digest.to_finish.lock().unwrap() = autopit::tests::to_finish(70.0, 8.0);
+            worker.push_state(auto(fcy(3, 300.0)));
+            settle().await;
+            assert_eq!(game.energy(), energy);
+        }
     }
 
     /// A stop to the flag, not for this lap
