@@ -20,6 +20,7 @@ use crate::{
         StopOutcome, Tyre, TyreRequest, check,
     },
 };
+use bono_i18n::t;
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Our car's damage, as the latest tick has it
@@ -391,53 +392,14 @@ pub enum Outcome {
 
 impl Outcome {
     /// A few words to add to the call, in the pilot's language `lang`: none when nothing changed or
-    /// the pilot's own settings were left, or in a language without them
+    /// the pilot's own settings were left
     pub fn words(self, lang: &str) -> Option<&'static str> {
-        Some(match (self, lang) {
-            (Self::Unchanged | Self::Kept, _) => return None,
-            (Self::Set, "en") => "Pit menu is set.",
-            (Self::Set, "es") => "Menú de boxes preparado.",
-            (Self::Set, "fr") => "Menu des stands prêt.",
-            (Self::Set, "de") => "Boxenmenü ist eingestellt.",
-            (Self::Set, "it") => "Menu box pronto.",
-            (Self::Set, "pt") => "Menu dos boxes pronto.",
-            (Self::Incomplete, "en") => "Check the pit menu, not everything took.",
-            (Self::Incomplete, "es") => "Revisa el menú de boxes, no todo se aplicó.",
-            (Self::Incomplete, "fr") => "Vérifie le menu des stands, tout n'a pas été pris.",
-            (Self::Incomplete, "de") => "Prüf das Boxenmenü, nicht alles wurde übernommen.",
-            (Self::Incomplete, "it") => "Controlla il menu box, non tutto è stato applicato.",
-            (Self::Incomplete, "pt") => "Confere o menu dos boxes, nem tudo foi aplicado.",
-            _ => return None,
-        })
+        match self {
+            Self::Unchanged | Self::Kept => None,
+            Self::Set => Some(t!("radio.pit_menu_set": lang)),
+            Self::Incomplete => Some(t!("radio.pit_menu_incomplete": lang)),
+        }
     }
-}
-
-/// "Box this lap" in the pilot's language `lang`, for a stop Bono requested without a call of its
-/// own that says so: none in a language without them, as [`Outcome::words`]
-pub fn box_words(lang: &str) -> Option<&'static str> {
-    Some(match lang {
-        "en" => "Box this lap.",
-        "es" => "Entra en boxes esta vuelta.",
-        "fr" => "Rentre aux stands ce tour.",
-        "de" => "Komm diese Runde an die Box.",
-        "it" => "Rientra ai box questo giro.",
-        "pt" => "Entra nos boxes nesta volta.",
-        _ => return None,
-    })
-}
-
-/// "Stay out, don't box this lap" in the pilot's language `lang`: none in a language without it, as
-/// [`box_words`]
-pub fn stay_out_words(lang: &str) -> Option<&'static str> {
-    Some(match lang {
-        "en" => "Stay out, stay out. Don't box this lap.",
-        "es" => "Quédate en pista, no entres en boxes esta vuelta.",
-        "fr" => "Reste en piste, ne rentre pas aux stands ce tour.",
-        "de" => "Bleib draußen, komm diese Runde nicht an die Box.",
-        "it" => "Resta in pista, non rientrare ai box questo giro.",
-        "pt" => "Fica na pista, não entra nos boxes nesta volta.",
-        _ => return None,
-    })
 }
 
 /// The menu as seen by the prepares and syncs of one race session, one at a time
@@ -1112,6 +1074,18 @@ pub(crate) mod tests {
                     StopOutcome::Cancelled
                 }
             })
+        }
+    }
+
+    #[test]
+    fn the_pit_menu_words_come_in_every_language() {
+        for outcome in [Outcome::Set, Outcome::Incomplete] {
+            let english = outcome.words("en").unwrap();
+            for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
+                let words = outcome.words(lang).unwrap();
+                // Not the English fallback
+                assert_eq!(words == english, lang == "en", "{lang}: {words}");
+            }
         }
     }
 

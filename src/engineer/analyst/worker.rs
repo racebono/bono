@@ -39,6 +39,7 @@ use crate::engineer::{
     tool::{BriefRow, ToFinish, call_boxes_now, call_text},
     weather::surprise::Surprise,
 };
+use bono_i18n::t;
 use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
 use serde_json::json;
@@ -852,7 +853,14 @@ impl Worker {
         }
         match held {
             Some(mut held) => {
-                if let Some(words) = prepared.outcome.words(&held.candidate.lang) {
+                // The analyst may not name its language by its code (`es-ES`): it was told to write
+                // in the pilot's
+                let mut codes = crate::language::SUPPORTED.iter().map(|lang| lang.code);
+                let lang = match codes.any(|code| code == held.candidate.lang) {
+                    true => &held.candidate.lang,
+                    false => &self.pilot_lang,
+                };
+                if let Some(words) = prepared.outcome.words(lang) {
                     held.candidate.text = format!("{} {words}", held.candidate.text);
                 }
                 // Pressed for an older call's stop, it's this one that tells the pilot now
@@ -920,12 +928,13 @@ impl Worker {
     }
 
     /// Says "box this lap" for the stop Bono just requested, with what `prepared` set, in the
-    /// pilot's language (none in one without the words). A call held for another stop stays held.
+    /// pilot's language. A call held for another stop stays held.
     fn say_box_this_lap(&mut self, prepared: &Prepared) {
         let lang = self.pilot_lang.clone();
-        let (Some(words), Some(race)) = (autopit::box_words(&lang), self.latest.clone()) else {
+        let Some(race) = self.latest.clone() else {
             return;
         };
+        let words = t!("radio.box_this_lap": &lang);
         let text = match prepared.outcome.words(&lang) {
             Some(more) => format!("{words} {more}"),
             None => words.into(),
@@ -1057,8 +1066,7 @@ impl Worker {
 
     /// The engine's different call this lap, held with a clear lead (`StrategyFlipTracker`), said at
     /// once in fixed words when pit entry is too near for the analyst's wake: the wake that follows
-    /// refreshes the brief without proposing a call of its own. In a language without the words, the
-    /// wake's call is the one.
+    /// refreshes the brief without proposing a call of its own.
     fn call_before_pit_entry(&mut self, race: &GateInput, pilot_lang: &str) {
         if !(self.time_to_pit_entry_s).is_some_and(|s| s < FIXED_CALL_PIT_ENTRY_S) {
             return;
@@ -1325,11 +1333,11 @@ async fn progress(wake: &mut Option<Wake>) -> Event {
 
 /// The engine's call this lap in a few fixed words of the pilot's language `lang`, for when pit
 /// entry leaves no time to write one: none for a move that hinges on a rival, which needs the
-/// analyst's words, or in a language without the words. Only English names the tyres and repair.
+/// analyst's words. Only English names the tyres and repair.
 fn fixed_call_text(m: &Move, lang: &str) -> Option<String> {
     match m {
-        Move::StayOut => autopit::stay_out_words(lang).map(Into::into),
-        Move::BoxNow(_) if lang != "en" => autopit::box_words(lang).map(Into::into),
+        Move::StayOut => Some(t!("radio.stay_out": lang).into()),
+        Move::BoxNow(_) if lang != "en" => Some(t!("radio.box_this_lap": lang).into()),
         Move::BoxNow(service) => {
             let tyres = service.tyres_text();
             let repair = if service.repair_bodywork {
@@ -2690,6 +2698,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_pit_menu_words_follow_the_calls_language_or_else_the_pilots() {
+        for (lang, words) in [
+            ("fr", t!("radio.pit_menu_set": "fr")),
+            ("es-ES", t!("radio.pit_menu_set": "es")),
+        ] {
+            let mut reply = prepared(
+                "Box.",
+                Some("Box."),
+                autopit::tests::setup(PitFuelMode::ToFinish),
+            );
+            if let Reply::Answer(Ok(AnalystTurnResponse::Final { output, .. })) = &mut reply {
+                output.proactive_call.as_mut().unwrap().lang = lang.into();
+            }
+            let (fakes, _game) = with_game(
+                vec![final_reply("Stay out."), reply],
+                30.0,
+                autopit::tests::to_finish(60.0, 8.0),
+            );
+            let (worker, mut calls) = fakes.spawn();
+            for race in [race(1, 100.0), fcy(2, 200.0)] {
+                worker.push_state(AnalystTick {
+                    pilot_lang: "es".into(),
+                    ..auto(race)
+                });
+                settle().await;
+            }
+            let call = next_call(&mut calls).unwrap();
+            assert_eq!(call.candidate.text, format!("Box. {words}"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_call_waits_for_its_stop_to_be_prepared_and_says_it_was() {
         let wets = PitSetup {
             tyres: Some("Wet".into()),
@@ -2892,6 +2932,28 @@ mod tests {
     async fn report(worker: &AnalystWorkerHandle, id: u64, status: CallStatus) {
         worker.report_call_outcome(CallOutcome { id, status });
         step().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_requested_without_a_call_is_announced_in_every_language() {
+        for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
+            let (fakes, game) = taking_requests(vec![boxing("Box.", None)]);
+            let (worker, mut calls) = fakes.spawn();
+            for race in [race(1, 100.0), fcy(2, 200.0)] {
+                worker.push_state(AnalystTick {
+                    pilot_lang: lang.into(),
+                    ..auto(race)
+                });
+                settle().await;
+            }
+            assert_eq!(game.requests(), [true], "{lang}");
+            let call = next_call(&mut calls).unwrap_or_else(|| panic!("nothing said in {lang}"));
+            assert_eq!(call.candidate.lang, lang);
+            assert_eq!(call.candidate.validate(), Ok(()), "{lang}");
+            // Not the English fallback
+            let english = call.candidate.text.starts_with("Box this lap.");
+            assert_eq!(english, lang == "en", "{lang}: {}", call.candidate.text);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3507,16 +3569,6 @@ mod tests {
         assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
         assert!(digest_of(&fakes.client.requests()[1]).contains("PROACTIVE_CALL_ALLOWED: no"));
 
-        // In a language without them, still one turn without tools, and the analyst's call is said
-        let box_call = final_with("Box for wets.", Some("この周ピットイン。"));
-        let (fakes, _worker, mut events) = flip_near_pit_entry(Some(12.0), "ja", box_call).await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].tools, json!([]));
-        assert!(digest_of(&requests[1]).contains("PROACTIVE_CALL_ALLOWED: yes"));
-        let call = next_call(&mut events).unwrap();
-        assert_eq!(call.candidate.text, "この周ピットイン。");
-
         // In another language, if the brief already boxes, a tyre switch near pit entry lets the
         // analyst name the new tyres instead of repeating "box this lap"
         let fakes = Fakes::new(vec![
@@ -3770,11 +3822,11 @@ mod tests {
         // No English tyre names or repair in another language
         assert_eq!(
             fixed_call_text(&boxing, "es").as_deref(),
-            autopit::box_words("es")
+            Some(t!("radio.box_this_lap": "es"))
         );
         for m in [&Move::StayOut, &boxing] {
-            assert_eq!(fixed_call_text(m, "ja"), None);
-            for lang in ["en", "es", "fr", "de", "it", "pt"] {
+            let english = fixed_call_text(m, "en").unwrap();
+            for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
                 let call = ProactiveCallCandidate {
                     text: fixed_call_text(m, lang).unwrap(),
                     lang: lang.into(),
@@ -3783,6 +3835,8 @@ mod tests {
                     invalidate_when: vec![],
                 };
                 assert_eq!(call.validate(), Ok(()), "{}", call.text);
+                // Not the English fallback
+                assert_eq!(call.text == english, lang == "en", "{lang}: {}", call.text);
             }
         }
     }
