@@ -20,6 +20,7 @@ use crate::{
         StopOutcome, Tyre, TyreRequest, check,
     },
 };
+use bono_i18n::t;
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// Our car's damage, as the latest tick has it
@@ -391,24 +392,13 @@ pub enum Outcome {
 
 impl Outcome {
     /// A few words to add to the call, in the pilot's language `lang`: none when nothing changed or
-    /// the pilot's own settings were left, or in a language without them
+    /// the pilot's own settings were left
     pub fn words(self, lang: &str) -> Option<&'static str> {
-        Some(match (self, lang) {
-            (Self::Unchanged | Self::Kept, _) => return None,
-            (Self::Set, "en") => "Pit menu is set.",
-            (Self::Set, "es") => "Menú de boxes preparado.",
-            (Self::Set, "fr") => "Menu des stands prêt.",
-            (Self::Set, "de") => "Boxenmenü ist eingestellt.",
-            (Self::Set, "it") => "Menu box pronto.",
-            (Self::Set, "pt") => "Menu dos boxes pronto.",
-            (Self::Incomplete, "en") => "Check the pit menu, not everything took.",
-            (Self::Incomplete, "es") => "Revisa el menú de boxes, no todo se aplicó.",
-            (Self::Incomplete, "fr") => "Vérifie le menu des stands, tout n'a pas été pris.",
-            (Self::Incomplete, "de") => "Prüf das Boxenmenü, nicht alles wurde übernommen.",
-            (Self::Incomplete, "it") => "Controlla il menu box, non tutto è stato applicato.",
-            (Self::Incomplete, "pt") => "Confere o menu dos boxes, nem tudo foi aplicado.",
-            _ => return None,
-        })
+        match self {
+            Self::Unchanged | Self::Kept => None,
+            Self::Set => Some(t!("radio.pit_menu_set": lang)),
+            Self::Incomplete => Some(t!("radio.pit_menu_incomplete": lang)),
+        }
     }
 }
 
@@ -1084,6 +1074,18 @@ pub(crate) mod tests {
                     StopOutcome::Cancelled
                 }
             })
+        }
+    }
+
+    #[test]
+    fn the_pit_menu_words_come_in_every_language() {
+        for outcome in [Outcome::Set, Outcome::Incomplete] {
+            let english = outcome.words("en").unwrap();
+            for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
+                let words = outcome.words(lang).unwrap();
+                // Not the English fallback
+                assert_eq!(words == english, lang == "en", "{lang}: {words}");
+            }
         }
     }
 

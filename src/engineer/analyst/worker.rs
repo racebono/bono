@@ -39,6 +39,7 @@ use crate::engineer::{
     tool::{BriefRow, ToFinish, call_boxes_now, call_text},
     weather::surprise::Surprise,
 };
+use crate::language::SUPPORTED;
 use bono_i18n::t;
 use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
@@ -853,7 +854,13 @@ impl Worker {
         }
         match held {
             Some(mut held) => {
-                if let Some(words) = prepared.outcome.words(&held.candidate.lang) {
+                // The analyst may not name its language by its code (`es-ES`): it was told to write
+                // in the pilot's
+                let lang = match SUPPORTED.iter().any(|l| l.code == held.candidate.lang) {
+                    true => &held.candidate.lang,
+                    false => &self.pilot_lang,
+                };
+                if let Some(words) = prepared.outcome.words(lang) {
                     held.candidate.text = format!("{} {words}", held.candidate.text);
                 }
                 // Pressed for an older call's stop, it's this one that tells the pilot now
@@ -2691,6 +2698,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_pit_menu_words_follow_the_calls_language_or_else_the_pilots() {
+        for (lang, words) in [
+            ("fr", t!("radio.pit_menu_set": "fr")),
+            ("es-ES", t!("radio.pit_menu_set": "es")),
+        ] {
+            let mut reply = prepared(
+                "Box.",
+                Some("Box."),
+                autopit::tests::setup(PitFuelMode::ToFinish),
+            );
+            if let Reply::Answer(Ok(AnalystTurnResponse::Final { output, .. })) = &mut reply {
+                output.proactive_call.as_mut().unwrap().lang = lang.into();
+            }
+            let (fakes, _game) = with_game(
+                vec![final_reply("Stay out."), reply],
+                30.0,
+                autopit::tests::to_finish(60.0, 8.0),
+            );
+            let (worker, mut calls) = fakes.spawn();
+            for race in [race(1, 100.0), fcy(2, 200.0)] {
+                worker.push_state(AnalystTick {
+                    pilot_lang: "es".into(),
+                    ..auto(race)
+                });
+                settle().await;
+            }
+            let call = next_call(&mut calls).unwrap();
+            assert_eq!(call.candidate.text, format!("Box. {words}"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_call_waits_for_its_stop_to_be_prepared_and_says_it_was() {
         let wets = PitSetup {
             tyres: Some("Wet".into()),
@@ -2897,7 +2936,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stop_requested_without_a_call_is_announced_in_every_language() {
-        for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
+        for lang in SUPPORTED.map(|lang| lang.code) {
             let (fakes, game) = taking_requests(vec![boxing("Box.", None)]);
             let (worker, mut calls) = fakes.spawn();
             for race in [race(1, 100.0), fcy(2, 200.0)] {
@@ -3787,7 +3826,7 @@ mod tests {
         );
         for m in [&Move::StayOut, &boxing] {
             let english = fixed_call_text(m, "en").unwrap();
-            for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
+            for lang in SUPPORTED.map(|lang| lang.code) {
                 let call = ProactiveCallCandidate {
                     text: fixed_call_text(m, lang).unwrap(),
                     lang: lang.into(),
