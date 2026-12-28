@@ -39,7 +39,6 @@ use crate::engineer::{
     tool::{BriefRow, ToFinish, call_boxes_now, call_text},
     weather::surprise::Surprise,
 };
-use crate::language::SUPPORTED;
 use bono_i18n::t;
 use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
@@ -856,7 +855,8 @@ impl Worker {
             Some(mut held) => {
                 // The analyst may not name its language by its code (`es-ES`): it was told to write
                 // in the pilot's
-                let lang = match SUPPORTED.iter().any(|l| l.code == held.candidate.lang) {
+                let mut codes = crate::language::SUPPORTED.iter().map(|lang| lang.code);
+                let lang = match codes.any(|code| code == held.candidate.lang) {
                     true => &held.candidate.lang,
                     false => &self.pilot_lang,
                 };
@@ -2936,7 +2936,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stop_requested_without_a_call_is_announced_in_every_language() {
-        for lang in SUPPORTED.map(|lang| lang.code) {
+        for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
             let (fakes, game) = taking_requests(vec![boxing("Box.", None)]);
             let (worker, mut calls) = fakes.spawn();
             for race in [race(1, 100.0), fcy(2, 200.0)] {
@@ -3826,7 +3826,7 @@ mod tests {
         );
         for m in [&Move::StayOut, &boxing] {
             let english = fixed_call_text(m, "en").unwrap();
-            for lang in SUPPORTED.map(|lang| lang.code) {
+            for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
                 let call = ProactiveCallCandidate {
                     text: fixed_call_text(m, lang).unwrap(),
                     lang: lang.into(),
