@@ -412,20 +412,6 @@ impl Outcome {
     }
 }
 
-/// "Stay out, don't box this lap" in the pilot's language `lang`: none in a language without it, as
-/// [`Outcome::words`]
-pub fn stay_out_words(lang: &str) -> Option<&'static str> {
-    Some(match lang {
-        "en" => "Stay out, stay out. Don't box this lap.",
-        "es" => "Quédate en pista, no entres en boxes esta vuelta.",
-        "fr" => "Reste en piste, ne rentre pas aux stands ce tour.",
-        "de" => "Bleib draußen, komm diese Runde nicht an die Box.",
-        "it" => "Resta in pista, non rientrare ai box questo giro.",
-        "pt" => "Fica na pista, não entra nos boxes nesta volta.",
-        _ => return None,
-    })
-}
-
 /// The menu as seen by the prepares and syncs of one race session, one at a time
 pub type SeenStore = Arc<tokio::sync::Mutex<Option<Seen>>>;
 

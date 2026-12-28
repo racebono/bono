@@ -1059,8 +1059,7 @@ impl Worker {
 
     /// The engine's different call this lap, held with a clear lead (`StrategyFlipTracker`), said at
     /// once in fixed words when pit entry is too near for the analyst's wake: the wake that follows
-    /// refreshes the brief without proposing a call of its own. In a language without the words, the
-    /// wake's call is the one.
+    /// refreshes the brief without proposing a call of its own.
     fn call_before_pit_entry(&mut self, race: &GateInput, pilot_lang: &str) {
         if !(self.time_to_pit_entry_s).is_some_and(|s| s < FIXED_CALL_PIT_ENTRY_S) {
             return;
@@ -1327,12 +1326,10 @@ async fn progress(wake: &mut Option<Wake>) -> Event {
 
 /// The engine's call this lap in a few fixed words of the pilot's language `lang`, for when pit
 /// entry leaves no time to write one: none for a move that hinges on a rival, which needs the
-/// analyst's words, or in a language without the words to stay out. Only English names the tyres
-/// and repair.
+/// analyst's words. Only English names the tyres and repair.
 fn fixed_call_text(m: &Move, lang: &str) -> Option<String> {
-    let stay_out = autopit::stay_out_words(lang)?;
     match m {
-        Move::StayOut => Some(stay_out.into()),
+        Move::StayOut => Some(t!("radio.stay_out": lang).into()),
         Move::BoxNow(_) if lang != "en" => Some(t!("radio.box_this_lap": lang).into()),
         Move::BoxNow(service) => {
             let tyres = service.tyres_text();
@@ -3533,16 +3530,6 @@ mod tests {
         assert_eq!(call.candidate.deadline, CallDeadline::PitEntryThisLap);
         assert!(digest_of(&fakes.client.requests()[1]).contains("PROACTIVE_CALL_ALLOWED: no"));
 
-        // In a language without them, still one turn without tools, and the analyst's call is said
-        let box_call = final_with("Box for wets.", Some("この周ピットイン。"));
-        let (fakes, _worker, mut events) = flip_near_pit_entry(Some(12.0), "ja", box_call).await;
-        let requests = fakes.client.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].tools, json!([]));
-        assert!(digest_of(&requests[1]).contains("PROACTIVE_CALL_ALLOWED: yes"));
-        let call = next_call(&mut events).unwrap();
-        assert_eq!(call.candidate.text, "この周ピットイン。");
-
         // In another language, if the brief already boxes, a tyre switch near pit entry lets the
         // analyst name the new tyres instead of repeating "box this lap"
         let fakes = Fakes::new(vec![
@@ -3799,8 +3786,8 @@ mod tests {
             Some(t!("radio.box_this_lap": "es"))
         );
         for m in [&Move::StayOut, &boxing] {
-            assert_eq!(fixed_call_text(m, "ja"), None);
-            for lang in ["en", "es", "fr", "de", "it", "pt"] {
+            let english = fixed_call_text(m, "en").unwrap();
+            for lang in crate::language::SUPPORTED.map(|lang| lang.code) {
                 let call = ProactiveCallCandidate {
                     text: fixed_call_text(m, lang).unwrap(),
                     lang: lang.into(),
@@ -3809,6 +3796,8 @@ mod tests {
                     invalidate_when: vec![],
                 };
                 assert_eq!(call.validate(), Ok(()), "{}", call.text);
+                // Not the English fallback
+                assert_eq!(call.text == english, lang == "en", "{lang}: {}", call.text);
             }
         }
     }
