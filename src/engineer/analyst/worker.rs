@@ -39,6 +39,7 @@ use crate::engineer::{
     tool::{BriefRow, ToFinish, call_boxes_now, call_text},
     weather::surprise::Surprise,
 };
+use bono_i18n::t;
 use futures::{FutureExt, future::BoxFuture};
 use serde::Deserialize;
 use serde_json::json;
@@ -926,7 +927,7 @@ impl Worker {
         let Some(race) = self.latest.clone() else {
             return;
         };
-        let words = autopit::box_words(&lang);
+        let words = t!("radio.box_this_lap": &lang);
         let text = match prepared.outcome.words(&lang) {
             Some(more) => format!("{words} {more}"),
             None => words.into(),
@@ -1332,7 +1333,7 @@ fn fixed_call_text(m: &Move, lang: &str) -> Option<String> {
     let stay_out = autopit::stay_out_words(lang)?;
     match m {
         Move::StayOut => Some(stay_out.into()),
-        Move::BoxNow(_) if lang != "en" => Some(autopit::box_words(lang).into()),
+        Move::BoxNow(_) if lang != "en" => Some(t!("radio.box_this_lap": lang).into()),
         Move::BoxNow(service) => {
             let tyres = service.tyres_text();
             let repair = if service.repair_bodywork {
@@ -3795,7 +3796,7 @@ mod tests {
         // No English tyre names or repair in another language
         assert_eq!(
             fixed_call_text(&boxing, "es").as_deref(),
-            Some(autopit::box_words("es"))
+            Some(t!("radio.box_this_lap": "es"))
         );
         for m in [&Move::StayOut, &boxing] {
             assert_eq!(fixed_call_text(m, "ja"), None);
