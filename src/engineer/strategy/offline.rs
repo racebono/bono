@@ -4150,7 +4150,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 rival_behind_s: None,
                 time_to_pit_entry_s: Some(45.0),
                 past_pit_entry: false,
-                urgent_pending: false,
+                speech_pending: false,
                 lang: "en".into(),
             };
             for ev in controller.tick(&tick) {

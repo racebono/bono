@@ -502,28 +502,11 @@ impl FuelSaveTracker {
             return;
         }
 
-        // Check TargetBanked dual gate before Aborted so banking cleanly reports TargetBanked
-        // rather than Aborted when StayOut retakes plans[0].
-        if self.check_target_banked(tick, false) {
-            self.state = FuelSaveState::TargetBanked;
-            self.banked_this_stint = true;
-            self.active_save_pct = None;
-            self.awaiting_adopted_snapshot = false;
-            self.adopted_snap_at_s = None;
-            self.abort_snapshots = 0;
-            self.last_abort_snap_at_s = None;
-            events.push(FuelSaveEvent::TargetBanked {
-                stint: current_stint,
-                clear_adoption: true,
-            });
-            return;
-        }
-
         // On `BoxNow`, first wait if we are still seeing the stale pre-adoption snapshot right
         // after `AutoInitiate` (avoiding `AutoInitiate` <-> `SyncAdoption(false)` loops). Once a
         // post-adoption snapshot confirms `BoxNow`, keep quiet if it carries a saving
-        // `post_stop_plan`, otherwise silently end saving without emitting competing `Aborted`
-        // speech alongside urgent "Box this lap".
+        // `post_stop_plan`, otherwise silently end saving without emitting competing `Aborted` or
+        // `TargetBanked` speech alongside urgent "Box this lap".
         if let Some(Move::BoxNow(service)) = top.map(|p| &p.r#move) {
             if self.awaiting_adopted_snapshot && snap.advisory_save.is_some() {
                 return;
@@ -541,6 +524,23 @@ impl FuelSaveTracker {
             self.adopted_snap_at_s = None;
             self.reset_streaks();
             events.push(FuelSaveEvent::SyncAdoption(false));
+            return;
+        }
+
+        // Check TargetBanked dual gate before Aborted so banking cleanly reports TargetBanked
+        // rather than Aborted when StayOut retakes plans[0].
+        if self.check_target_banked(tick, false) {
+            self.state = FuelSaveState::TargetBanked;
+            self.banked_this_stint = true;
+            self.active_save_pct = None;
+            self.awaiting_adopted_snapshot = false;
+            self.adopted_snap_at_s = None;
+            self.abort_snapshots = 0;
+            self.last_abort_snap_at_s = None;
+            events.push(FuelSaveEvent::TargetBanked {
+                stint: current_stint,
+                clear_adoption: true,
+            });
             return;
         }
 
@@ -2412,6 +2412,83 @@ mod tests {
         assert!(
             margin_follows >= 0.30,
             "without stop_lap, non-final stint with BoxNow leading must measure to StayOut follows=20: got {margin_follows:.3}"
+        );
+    }
+
+    #[test]
+    fn active_auto_box_now_does_not_emit_target_banked_when_plans1_has_margin() {
+        use super::super::{FuelTarget, PitServiceChoice};
+
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let mut tracker = FuelSaveTracker::new();
+
+        // Enter ActiveAuto via qualifying advisory_save.
+        let adv_snap = snap_advisory(400.0, 1, 3.5, 14.0, 2, 0.0, 0.4);
+        let mut t1 = make_tick(
+            4,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&adv_snap),
+            &orders,
+            &profile,
+        );
+        t1.clean_green_laps_completed = 3;
+        let ev1 = tracker.tick(&t1);
+        assert!(ev1.iter().any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })));
+
+        // Snapshot 1 clears the dual-gate once (banked_snapshots = 1) while still saving.
+        let save_snap = snap_active(450.0, 1, 3.5, 0.0, None);
+        let mut t_pre = make_tick(
+            9,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&save_snap),
+            &orders,
+            &profile,
+        );
+        t_pre.clean_green_laps_completed = 8;
+        t_pre.push_margin_laps_to_target = Some(0.8);
+        let ev_pre = tracker.tick(&t_pre);
+        assert!(ev_pre.is_empty());
+
+        // Post-adoption snapshot 2: BoxNow suddenly leads (e.g. rain / worn tyres), while
+        // plans[1] StayOut still has low p_dry and surplus push margin. Must end saving silently
+        // via SyncAdoption(false), NOT emit TargetBanked!
+        let box_snap = StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![
+                plan_summary(
+                    Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag)),
+                    0.0,
+                    12.0,
+                    2,
+                    None,
+                ),
+                plan_summary(Move::StayOut, 0.0, 0.0, 0, None),
+            ],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut t2 = make_tick(
+            10,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&box_snap),
+            &orders,
+            &profile,
+        );
+        t2.clean_green_laps_completed = 9;
+        t2.push_margin_laps_to_target = Some(0.8);
+        let ev2 = tracker.tick(&t2);
+        assert_eq!(tracker.state(), FuelSaveState::Idle);
+        assert_eq!(
+            ev2,
+            vec![FuelSaveEvent::SyncAdoption(false)],
+            "BoxNow leading must emit silent SyncAdoption(false), not TargetBanked: {ev2:?}"
         );
     }
 }

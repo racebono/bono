@@ -469,6 +469,34 @@ impl Drop for StrategyToolGuard {
     }
 }
 
+/// Builds closed-loop [`LapFeedback`] from the latest completed lap in [`Progress`], waiting until
+/// the sim's lap-validity verdict settles (`invalid: Some(_)`), matching `PulseTracker`.
+fn last_lap_feedback_from_progress(
+    progress: &Progress,
+    uses_energy: bool,
+) -> Option<crate::engineer::strategy::fuel_tracker::LapFeedback> {
+    let ll = progress.last_lap?;
+    let invalid = ll.invalid?;
+    let lap = u32::try_from(ll.lap).ok()?;
+    let clean_green = ll.green && !invalid;
+    let actual_burn = if uses_energy {
+        ll.energy_used_pct
+    } else {
+        ll.fuel_used_l
+    };
+    let obs = progress
+        .last_lap_saving_obs
+        .filter(|&(vid, l, _)| vid == ll.vehicle && l == ll.lap)
+        .map(|(_, _, obs)| obs)
+        .unwrap_or_default();
+    Some(crate::engineer::strategy::fuel_tracker::LapFeedback {
+        lap,
+        clean_green,
+        actual_burn,
+        obs,
+    })
+}
+
 /// Runs the deterministic local [`StrategyController`] on each LMU race progress snapshot while
 /// keeping pit-menu I/O and optional Motivation rendering off the UI thread.
 struct StrategyRunner {
@@ -481,7 +509,9 @@ struct StrategyRunner {
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
     ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
-    /// In-flight strategy tasks paired with whether the task carries an `Urgent` speech call.
+    /// In-flight strategy tasks paired with whether the task carries spoken output (`Some(speech)`
+    /// / `Speak`). Pruned only in [`Self::drain_ready`] so a task that pushes a call into
+    /// `ready_rx` and exits before the next `drain_ready` keeps `speech_pending` true.
     tasks: Vec<(tokio::task::JoinHandle<()>, bool)>,
 }
 
@@ -529,9 +559,11 @@ impl StrategyRunner {
         id
     }
 
-    fn has_urgent_task(&mut self) -> bool {
-        self.tasks.retain(|(task, _)| !task.is_finished());
-        self.tasks.iter().any(|(_, urgent)| *urgent)
+    /// Whether any tracked strategy speech task has not yet been pruned by [`Self::drain_ready`].
+    /// Intentionally read-only: pruning happens solely in `drain_ready()` before draining
+    /// `ready_rx`, closing the window where a finished task's call is still unread in `ready_rx`.
+    fn has_speech_task(&self) -> bool {
+        self.tasks.iter().any(|(_, has_speech)| *has_speech)
     }
 
     /// Drains completed strategy calls, discarding any older call that arrived out of order
@@ -1771,26 +1803,7 @@ impl Engineer {
             .map(|c| c.use_per_lap.mean)
             .filter(|b| b.is_finite() && *b > 0.0)
             .or_else(|| progress.fuel_profile.as_ref().map(|p| p.lap_burn));
-        let last_lap_feedback = progress.last_lap.and_then(|ll| {
-            let lap = u32::try_from(ll.lap).ok()?;
-            let clean_green = ll.green && ll.invalid != Some(true);
-            let actual_burn = if uses_energy {
-                ll.energy_used_pct
-            } else {
-                ll.fuel_used_l
-            };
-            let obs = progress
-                .last_lap_saving_obs
-                .filter(|&(vid, l, _)| vid == ll.vehicle && l == ll.lap)
-                .map(|(_, _, obs)| obs)
-                .unwrap_or_default();
-            Some(crate::engineer::strategy::fuel_tracker::LapFeedback {
-                lap,
-                clean_green,
-                actual_burn,
-                obs,
-            })
-        });
+        let last_lap_feedback = last_lap_feedback_from_progress(progress, uses_energy);
         let fuel_left = if uses_energy {
             race.energy_left_pct
         } else {
@@ -1840,15 +1853,13 @@ impl Engineer {
             )
         };
 
-        let urgent_pending = self.strategy.has_urgent_task()
-            || self.scheduler.has_urgent_proactive()
-            || self.incoming.iter().chain(&self.line).any(|playback| {
-                !playback.started
-                    && playback
-                        .proactive
-                        .as_ref()
-                        .is_some_and(|(queued, _)| queued.candidate.priority == CallPriority::Urgent)
-            });
+        let speech_pending = self.strategy.has_speech_task()
+            || self.scheduler.has_proactive()
+            || self
+                .incoming
+                .iter()
+                .chain(&self.line)
+                .any(|playback| !playback.started && playback.proactive.is_some());
 
         let tick = ControllerTick {
             epoch: progress.epoch.unwrap_or(0),
@@ -1870,7 +1881,7 @@ impl Engineer {
             rival_behind_s,
             time_to_pit_entry_s,
             past_pit_entry,
-            urgent_pending,
+            speech_pending,
             lang: lang_code,
         };
         let events = self.strategy.controller.tick(&tick);
@@ -1906,14 +1917,14 @@ impl Engineer {
                 }
                 _ => {}
             }
-            let is_urgent_event = match &event {
+            let has_speech = matches!(
+                &event,
                 ControllerEvent::PrepareAndSpeak {
-                    speech: Some(s), ..
-                }
-                | ControllerEvent::CancelStop { speech: Some(s) }
-                | ControllerEvent::Speak(s) => s.priority == CallPriority::Urgent,
-                _ => false,
-            };
+                    speech: Some(_),
+                    ..
+                } | ControllerEvent::CancelStop { speech: Some(_) }
+                    | ControllerEvent::Speak(_)
+            );
             let call_id = self.strategy.next_id();
             let followup_id = self.strategy.next_id();
             let tx = self.strategy.ready_tx.clone();
@@ -2088,7 +2099,7 @@ impl Engineer {
                     | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             });
-            self.strategy.tasks.push((handle, is_urgent_event));
+            self.strategy.tasks.push((handle, has_speech));
         }
     }
 
@@ -10966,5 +10977,107 @@ mod tests {
             "slower Urgent call (id={box_id}) must NOT be dropped just because Normal call (id={normal_id}) finished first"
         );
         assert_eq!(batch2[0].id, box_id);
+    }
+
+    #[test]
+    fn last_lap_feedback_waits_for_invalid_verdict_before_emitting() {
+        use crate::engineer::tool::LastLap;
+
+        let mut progress = Progress::default();
+        progress.last_lap = Some(LastLap {
+            vehicle: 1,
+            lap: 5,
+            time_s: Some(95.0),
+            invalid: None,
+            green: true,
+            fuel_used_l: Some(3.4),
+            energy_used_pct: None,
+            min_gap_ahead_s: None,
+            close_ahead_share: None,
+            slower_cars_lapped: 0,
+            faster_cars_passed_by: 0,
+            same_class_close: false,
+        });
+        assert!(
+            last_lap_feedback_from_progress(&progress, false).is_none(),
+            "must wait while invalid verdict is pending (None) instead of consuming lap as clean green"
+        );
+
+        progress.last_lap.as_mut().unwrap().invalid = Some(true);
+        let fb_inv = last_lap_feedback_from_progress(&progress, false)
+            .expect("settled invalid=Some(true) emits feedback");
+        assert_eq!(fb_inv.lap, 5);
+        assert!(!fb_inv.clean_green);
+
+        progress.last_lap.as_mut().unwrap().invalid = Some(false);
+        let fb_ok = last_lap_feedback_from_progress(&progress, false)
+            .expect("settled invalid=Some(false) emits feedback");
+        assert_eq!(fb_ok.lap, 5);
+        assert!(fb_ok.clean_green);
+    }
+
+    #[test]
+    fn strategy_runner_keeps_finished_task_pending_until_drain_ready_prunes_it() {
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut runner = StrategyRunner::new();
+            // A silent pit-prep task (`has_speech = false`) does not set `has_speech_task`.
+            let silent = tokio::spawn(async {});
+            runner.tasks.push((silent, false));
+            assert!(!runner.has_speech_task());
+
+            let call_id = runner.next_id();
+            let tx = runner.ready_tx.clone();
+            let handle = tokio::spawn(async move {
+                let _ = tx.send(QueuedCall {
+                    id: call_id,
+                    candidate: ProactiveCallCandidate {
+                        text: "Box this lap.".into(),
+                        lang: "en".into(),
+                        priority: CallPriority::Urgent,
+                        deadline: CallDeadline::PitEntryThisLap,
+                        invalidate_when: Vec::new(),
+                    },
+                    baseline: CallCheckState {
+                        lap: 10,
+                        under_fcy: false,
+                        pit_stops: 0,
+                        wetness_step: 0,
+                        rain_level: 0,
+                    },
+                    baseline_session_time_s: 100.0,
+                    strategy_move_id: None,
+                    epoch: 1,
+                });
+            });
+            runner.tasks.push((handle, true));
+            // Let the task push its call into ready_rx and exit BEFORE drain_ready() runs.
+            for _ in 0..10 {
+                if runner.tasks.last().unwrap().0.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(runner.tasks.last().unwrap().0.is_finished());
+
+            // Before drain_ready(), the task's call is still sitting unread in ready_rx, so the
+            // pending check MUST still report true (must NOT prune finished tasks prematurely).
+            assert!(
+                runner.has_speech_task(),
+                "task that exited after drain_ready must stay visible until next drain_ready moves its call into the scheduler"
+            );
+
+            let drained = runner.drain_ready();
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].id, call_id);
+            assert!(!runner.has_speech_task());
+        });
     }
 }
