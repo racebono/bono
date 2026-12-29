@@ -191,6 +191,16 @@ pub enum Trigger {
     RivalAheadStops { vehicle_id: i64 },
 }
 
+/// Whether a projected stop fits a full tyre set, keeps all four tyres (fuel-only), or changes
+/// only a subset of corners (e.g. under limited weekend tyre allocation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopTyreAction {
+    #[default]
+    FullSet,
+    Keep,
+    Partial,
+}
+
 /// When a car's next stop comes, over the simulated races that reached the flag
 #[derive(Clone, Debug, PartialEq)]
 pub struct StopForecast {
@@ -203,6 +213,8 @@ pub struct StopForecast {
     /// The compound it most often runs from there, and the share of its stops that fit it
     pub compound: Compound,
     pub compound_share: f64,
+    /// Dominant tyre action across simulated stops (`FullSet`, `Keep`, or `Partial`).
+    pub tyre_action: StopTyreAction,
 }
 
 /// A class rival's next stop under our leading move
@@ -269,6 +281,10 @@ struct StopTally {
     /// Its stops in those races by lap since the root (0: its root lap)
     by_lap: Vec<u32>,
     by_compound: Vec<(Compound, u32)>,
+    /// Stops in races reaching the flag that kept all four tyres (fuel-only)
+    kept_tyres: u32,
+    /// Stops in races reaching the flag that changed 1–3 corners (partial set)
+    partial_tyres: u32,
     /// Its stops in every race, at the flag or not, by lap since the root
     all_by_lap: Vec<u32>,
 }
@@ -1265,22 +1281,35 @@ impl MoveRecord {
         self.outlap_blocked_sum += u64::from(outcome.outlap_blocked_laps);
         let reached = outcome.reached_flag;
         let ours = outcome.our_later_stops.first();
-        self.next_stop
-            .add(reached, ours.map(|stop| (stop.lap_idx, &stop.compound)));
+        self.next_stop.add(
+            reached,
+            ours.map(|stop| {
+                let changed = stop.service.tyres.iter().flatten().count();
+                let action = match changed {
+                    0 => StopTyreAction::Keep,
+                    4 => StopTyreAction::FullSet,
+                    _ => StopTyreAction::Partial,
+                };
+                (stop.lap_idx, &stop.compound, action)
+            }),
+        );
         for (tally, &(id, _)) in self.rivals.iter_mut().zip(rivals) {
             let stop = outcome
                 .rival_first_stops
                 .iter()
                 .find(|stop| stop.vehicle_id == id);
-            tally.add(reached, stop.map(|stop| (stop.lap_idx, &stop.compound)));
+            tally.add(
+                reached,
+                stop.map(|stop| (stop.lap_idx, &stop.compound, StopTyreAction::FullSet)),
+            );
         }
     }
 }
 
 impl StopTally {
-    /// Counts one race's first stop (lap since the root, compound), if any
-    fn add(&mut self, reached_flag: bool, stop: Option<(usize, &Compound)>) {
-        if let Some((lap_idx, _)) = stop {
+    /// Counts one race's first stop (lap since the root, compound, tyre action), if any
+    fn add(&mut self, reached_flag: bool, stop: Option<(usize, &Compound, StopTyreAction)>) {
+        if let Some((lap_idx, _, _)) = stop {
             if self.all_by_lap.len() <= lap_idx {
                 self.all_by_lap.resize(lap_idx + 1, 0);
             }
@@ -1290,13 +1319,18 @@ impl StopTally {
             return;
         }
         self.races += 1;
-        let Some((lap_idx, compound)) = stop else {
+        let Some((lap_idx, compound, action)) = stop else {
             return;
         };
         if self.by_lap.len() <= lap_idx {
             self.by_lap.resize(lap_idx + 1, 0);
         }
         self.by_lap[lap_idx] += 1;
+        match action {
+            StopTyreAction::Keep => self.kept_tyres += 1,
+            StopTyreAction::Partial => self.partial_tyres += 1,
+            StopTyreAction::FullSet => {}
+        }
         match self
             .by_compound
             .iter_mut()
@@ -1341,6 +1375,14 @@ impl StopTally {
                 _ => Some(entry),
             },
         )?;
+        let full_set = stopped.saturating_sub(self.kept_tyres + self.partial_tyres);
+        let tyre_action = if self.kept_tyres >= full_set && self.kept_tyres >= self.partial_tyres {
+            StopTyreAction::Keep
+        } else if self.partial_tyres > full_set {
+            StopTyreAction::Partial
+        } else {
+            StopTyreAction::FullSet
+        };
         Some(StopForecast {
             share: f64::from(stopped) / f64::from(self.races.max(1)),
             lap_p10: lap_at(0.1),
@@ -1348,6 +1390,7 @@ impl StopTally {
             lap_p90: lap_at(0.9),
             compound: compound.clone(),
             compound_share: f64::from(*count) / f64::from(stopped),
+            tyre_action,
         })
     }
 }
@@ -3343,5 +3386,77 @@ mod tests {
             "measured safety_fuel_laps == 0 under fuel saving must retain BoxNow(keep) fuel stop: {:?}",
             sess.moves()
         );
+    }
+
+    #[test]
+    fn fuel_only_approaching_stop_stages_no_change_instead_of_four_new_tyres() {
+        use super::super::controller::{ControllerEvent, ControllerTick, StrategyController};
+        use crate::engineer::{proactive::ProactiveThresholds, tool::RaceNow};
+
+        // Reproduce Monza L28: car is on healthy Mediums with only 1 new dry tyre left in weekend
+        // allocation and ~3 laps of fuel left -> DefaultPolicy simulates a fuel-only `Keep` stop,
+        // so ApproachingStop must stage `tyres = Some("no_change")` (NOT `Some("Medium")`) and
+        // speak a fuel-only phrase!
+        let mut car = us(medium());
+        car.laps = 28;
+        car.fuel = fuel_for_laps(3, 2.5);
+        car.burn_per_lap = 2.5;
+        let mut root = race(RaceLength::Laps { total: 40 }, dry(), vec![car]);
+        root.inventory.new_dry_left = Some(1);
+        root.inventory.per_corner = true;
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(calibration(0.0)),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        );
+        sess.run_batch(64);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 2800.0);
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let tick = ControllerTick {
+            epoch: 1,
+            race: RaceNow {
+                session_time_s: 2805.0,
+                lap: 28,
+                phase: Some("green".into()),
+                front_compound: Some("Medium".into()),
+                rear_compound: Some("Medium".into()),
+                ..RaceNow::default()
+            },
+            wetness_step: 0,
+            rain_level: 0,
+            strategy: Some(snap),
+            auto_prepare: true,
+            strategy_calls: true,
+            time_to_pit_entry_s: Some(45.0),
+            past_pit_entry: false,
+            lang: "en".into(),
+        };
+        let ev = ctrl.tick(&tick);
+        assert_eq!(ev.len(), 1, "expected single approaching-stop stage event: {ev:?}");
+        match &ev[0] {
+            ControllerEvent::PrepareAndSpeak {
+                setup,
+                speech: Some(speech),
+                ..
+            } => {
+                assert_eq!(
+                    setup.tyres.as_deref(),
+                    Some("no_change"),
+                    "fuel-only projected stop must stage no_change instead of 4 new tyres: {setup:?}"
+                );
+                assert!(
+                    !speech.kind.fallback_text("en").contains("Medium"),
+                    "fuel-only approaching-stop call must not announce fitting Medium tyres: {}",
+                    speech.kind.fallback_text("en")
+                );
+            }
+            other => panic!("expected PrepareAndSpeak, got {other:?}"),
+        }
     }
 }

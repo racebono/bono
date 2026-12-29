@@ -8,7 +8,7 @@ use super::{
     autopit::{
         self, Damage, Outcome, PitFuelMode, PitSetup, Prepared, SeenStore, setup_from_service,
     },
-    search::{PlanSummary, StrategySnapshot},
+    search::{PlanSummary, StopForecast, StopTyreAction, StrategySnapshot},
 };
 use crate::{
     config::EngineerStyle,
@@ -68,12 +68,14 @@ pub enum StrategySpeechKind {
     StayOut,
     ApproachingStop {
         laps_until: u32,
-        compound: String,
+        /// `None` when the projected stop is fuel-only (`Keep` tyres).
+        compound: Option<String>,
         staged: bool,
     },
     StopShifted {
         lap_median: u32,
-        compound: String,
+        /// `None` when the projected stop is fuel-only (`Keep` tyres).
+        compound: Option<String>,
     },
     SuspensionDamage {
         pct: u32,
@@ -110,7 +112,7 @@ impl StrategySpeechKind {
             Self::StayOut => t!("radio.stay_out": lang).to_owned(),
             Self::ApproachingStop {
                 laps_until,
-                compound,
+                compound: Some(compound),
                 staged,
             } => {
                 let compound = localize_compound_for_tts(compound, lang);
@@ -128,9 +130,23 @@ impl StrategySpeechKind {
                     )
                 }
             }
+            Self::ApproachingStop {
+                laps_until,
+                compound: None,
+                staged,
+            } => {
+                if *staged {
+                    t!("radio.strategy_approaching_stop_fuel_only": lang, laps = laps_until)
+                } else {
+                    t!(
+                        "radio.strategy_approaching_stop_fuel_only_unstaged": lang,
+                        laps = laps_until
+                    )
+                }
+            }
             Self::StopShifted {
                 lap_median,
-                compound,
+                compound: Some(compound),
             } => {
                 let compound = localize_compound_for_tts(compound, lang);
                 t!(
@@ -139,6 +155,10 @@ impl StrategySpeechKind {
                     compound = compound
                 )
             }
+            Self::StopShifted {
+                lap_median,
+                compound: None,
+            } => t!("radio.strategy_stop_shifted_fuel_only": lang, lap = lap_median),
             Self::SuspensionDamage { pct } => {
                 t!("radio.strategy_suspension_damage": lang, pct = pct)
             }
@@ -206,23 +226,43 @@ impl StrategySpeechKind {
             Self::StayOut => "Strategy call: stay out, do not box this lap.".into(),
             Self::ApproachingStop {
                 laps_until,
-                compound,
+                compound: Some(compound),
                 staged: true,
             } => format!(
                 "Approaching pit stop in about {laps_until} laps for {compound} tyres, pit menu staged."
             ),
             Self::ApproachingStop {
                 laps_until,
-                compound,
+                compound: Some(compound),
                 staged: false,
             } => format!(
                 "Approaching pit stop in about {laps_until} laps for {compound} tyres."
             ),
+            Self::ApproachingStop {
+                laps_until,
+                compound: None,
+                staged: true,
+            } => format!(
+                "Approaching pit stop in about {laps_until} laps, fuel only (keep tyres), pit menu staged."
+            ),
+            Self::ApproachingStop {
+                laps_until,
+                compound: None,
+                staged: false,
+            } => format!(
+                "Approaching pit stop in about {laps_until} laps, fuel only (keep tyres)."
+            ),
             Self::StopShifted {
                 lap_median,
-                compound,
+                compound: Some(compound),
             } => format!(
                 "Strategy update: projected next stop shifted to lap {lap_median} for {compound} tyres."
+            ),
+            Self::StopShifted {
+                lap_median,
+                compound: None,
+            } => format!(
+                "Strategy update: projected next stop shifted to lap {lap_median}, fuel only (keep tyres)."
             ),
             Self::SuspensionDamage { pct } => format!(
                 "Suspension damage reported at {pct} percent. Advise staying out if the car tracks straight and asking to box if it needs repair."
@@ -715,16 +755,8 @@ impl StrategyController {
                                 });
                             if self.staged_stop_lap.is_some() {
                                 if let Some(follows) = follows_in_window {
-                                    // Refresh the staged pit menu to match the shifted compound/lap.
-                                    let setup = PitSetup {
-                                        fuel_mode: PitFuelMode::ToFinish,
-                                        fuel_leave_l: None,
-                                        energy_leave_pct: None,
-                                        tyres: Some(follows.compound.name.clone()),
-                                        tyres_by_corner: None,
-                                        repair: None,
-                                        for_this_lap: false,
-                                    };
+                                    // Refresh the staged pit menu to match the shifted stop/tyre action.
+                                    let setup = approaching_setup(follows);
                                     self.staged_setup = Some(setup.clone());
                                     self.staged_stop_lap = Some(follows.lap_median);
                                     let speech = tick.strategy_calls.then(|| {
@@ -732,7 +764,7 @@ impl StrategyController {
                                             tick,
                                             StrategySpeechKind::StopShifted {
                                                 lap_median,
-                                                compound: follows.compound.name.clone(),
+                                                compound: follows_speech_compound(follows),
                                             },
                                             CallPriority::Normal,
                                             CallDeadline::AfterLaps(2),
@@ -758,10 +790,10 @@ impl StrategyController {
                                     self.staged_stop_lap = None;
                                     self.staged_setup = None;
                                     if tick.strategy_calls {
-                                        let display_compound = top
-                                            .follows
-                                            .as_ref()
-                                            .map_or(compound, |f| f.compound.name.clone());
+                                        let display_compound = top.follows.as_ref().map_or_else(
+                                            || (!compound.eq_ignore_ascii_case("keep")).then_some(compound),
+                                            follows_speech_compound,
+                                        );
                                         events.push(ControllerEvent::Speak(self.speech(
                                             tick,
                                             StrategySpeechKind::StopShifted {
@@ -776,10 +808,10 @@ impl StrategyController {
                                     }
                                 }
                             } else if tick.strategy_calls && follows_in_window.is_none() {
-                                let display_compound = top
-                                    .follows
-                                    .as_ref()
-                                    .map_or(compound, |f| f.compound.name.clone());
+                                let display_compound = top.follows.as_ref().map_or_else(
+                                    || (!compound.eq_ignore_ascii_case("keep")).then_some(compound),
+                                    follows_speech_compound,
+                                );
                                 events.push(ControllerEvent::Speak(self.speech(
                                     tick,
                                     StrategySpeechKind::StopShifted {
@@ -810,15 +842,7 @@ impl StrategyController {
                 let in_window = (1..=APPROACHING_WINDOW_MAX_LAPS).contains(&laps_until)
                     && follows.share >= self.thresholds.follows_min_share;
                 if in_window && self.staged_stop_lap.is_none() {
-                    let setup = PitSetup {
-                        fuel_mode: PitFuelMode::ToFinish,
-                        fuel_leave_l: None,
-                        energy_leave_pct: None,
-                        tyres: Some(follows.compound.name.clone()),
-                        tyres_by_corner: None,
-                        repair: None,
-                        for_this_lap: false,
-                    };
+                    let setup = approaching_setup(follows);
                     self.staged_setup = Some(setup.clone());
                     self.staged_stop_lap = Some(follows.lap_median);
                     self.flip_tracker.commit(
@@ -831,7 +855,7 @@ impl StrategyController {
                             tick,
                             StrategySpeechKind::ApproachingStop {
                                 laps_until,
-                                compound: follows.compound.name.clone(),
+                                compound: follows_speech_compound(follows),
                                 staged: tick.auto_prepare,
                             },
                             CallPriority::Normal,
@@ -973,6 +997,37 @@ fn service_compound_name(service: &PitServiceChoice) -> Option<String> {
         .flatten()
         .next()
         .map(|fit| fit.compound.name.clone())
+}
+
+/// Builds the approaching-stop `PitSetup` from `follows`:
+/// - `Keep`: sets `tyres: Some("no_change")` so stale tyre selections (e.g. from an earlier flat)
+///   are cleared and we never request 4 new tyres on a fuel-only stop.
+/// - `FullSet`: stages all four tyres on `follows.compound`.
+/// - `Partial`: leaves `tyres: None` (staging fuel only until the pit lap's exact per-corner
+///   `BoxNow` plan) so limited weekend allocation (`new_tyres_left < 4`) does not trigger a false
+///   4-tyre prep failure 3 laps early.
+fn approaching_setup(follows: &StopForecast) -> PitSetup {
+    let tyres = match follows.tyre_action {
+        StopTyreAction::Keep => Some("no_change".to_owned()),
+        StopTyreAction::FullSet => Some(follows.compound.name.clone()),
+        StopTyreAction::Partial => None,
+    };
+    PitSetup {
+        fuel_mode: PitFuelMode::ToFinish,
+        fuel_leave_l: None,
+        energy_leave_pct: None,
+        tyres,
+        tyres_by_corner: None,
+        repair: None,
+        for_this_lap: false,
+    }
+}
+
+fn follows_speech_compound(follows: &StopForecast) -> Option<String> {
+    match follows.tyre_action {
+        StopTyreAction::Keep => None,
+        StopTyreAction::FullSet | StopTyreAction::Partial => Some(follows.compound.name.clone()),
+    }
 }
 
 /// Returns the compound name staged by `setup` (checking `tyres` first, then `tyres_by_corner`
@@ -1244,7 +1299,7 @@ pub fn apply_prepare_outcome(speech: &mut StrategySpeech, result: &PrepareResult
             }
             StrategySpeechKind::ApproachingStop { compound, .. } => {
                 if let Some(name) = applied {
-                    *compound = name.clone();
+                    *compound = Some(name.clone());
                 }
             }
             _ => {}
@@ -1497,6 +1552,7 @@ mod tests {
                 lap_p90: 31,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         });
@@ -1902,17 +1958,31 @@ mod tests {
             StrategySpeechKind::StayOut,
             StrategySpeechKind::ApproachingStop {
                 laps_until: 2,
-                compound: "Medium".into(),
+                compound: Some("Medium".into()),
                 staged: true,
             },
             StrategySpeechKind::ApproachingStop {
                 laps_until: 2,
-                compound: "Medium".into(),
+                compound: Some("Medium".into()),
+                staged: false,
+            },
+            StrategySpeechKind::ApproachingStop {
+                laps_until: 2,
+                compound: None,
+                staged: true,
+            },
+            StrategySpeechKind::ApproachingStop {
+                laps_until: 2,
+                compound: None,
                 staged: false,
             },
             StrategySpeechKind::StopShifted {
                 lap_median: 31,
-                compound: "Hard".into(),
+                compound: Some("Hard".into()),
+            },
+            StrategySpeechKind::StopShifted {
+                lap_median: 31,
+                compound: None,
             },
             StrategySpeechKind::SuspensionDamage { pct: 18 },
             StrategySpeechKind::MixedCompounds {
@@ -1988,6 +2058,7 @@ mod tests {
                 lap_p90: 61,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         });
@@ -2009,6 +2080,7 @@ mod tests {
                 lap_p90: stop_lap + 1,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         };
@@ -2081,6 +2153,7 @@ mod tests {
                 lap_p90: stop_lap + 1,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         };
@@ -2151,17 +2224,31 @@ mod tests {
             StrategySpeechKind::StayOut,
             StrategySpeechKind::ApproachingStop {
                 laps_until: 3,
-                compound: "Soft".into(),
+                compound: Some("Soft".into()),
                 staged: true,
             },
             StrategySpeechKind::ApproachingStop {
                 laps_until: 3,
-                compound: "Soft".into(),
+                compound: Some("Soft".into()),
+                staged: false,
+            },
+            StrategySpeechKind::ApproachingStop {
+                laps_until: 3,
+                compound: None,
+                staged: true,
+            },
+            StrategySpeechKind::ApproachingStop {
+                laps_until: 3,
+                compound: None,
                 staged: false,
             },
             StrategySpeechKind::StopShifted {
                 lap_median: 28,
-                compound: "Intermediate".into(),
+                compound: Some("Intermediate".into()),
+            },
+            StrategySpeechKind::StopShifted {
+                lap_median: 28,
+                compound: None,
             },
             StrategySpeechKind::SuspensionDamage { pct: 18 },
             StrategySpeechKind::MixedCompounds {
@@ -2461,7 +2548,7 @@ mod tests {
         let mut approach = urgent_speech("en", Some(45.0));
         approach.kind = StrategySpeechKind::ApproachingStop {
             laps_until: 2,
-            compound: "Medium".into(),
+            compound: Some("Medium".into()),
             staged: true,
         };
         let empty_fail = PrepareResult {
@@ -2599,6 +2686,7 @@ mod tests {
                 lap_p90: lap_median + 1,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         };
@@ -2670,6 +2758,7 @@ mod tests {
                 lap_p90: lap_median + 1,
                 compound,
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         };
@@ -2916,6 +3005,7 @@ mod tests {
                 lap_p90: 32,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         });
@@ -2971,6 +3061,7 @@ mod tests {
                 lap_p90: 13,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         });
@@ -3005,6 +3096,7 @@ mod tests {
                 lap_p90: 21,
                 compound: medium(),
                 compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
             }))],
             rivals: Vec::new(),
         });
@@ -3218,5 +3310,73 @@ mod tests {
             None,
             "Flat fallback text omits compound and must not emit duplicate speech"
         );
+    }
+
+    #[test]
+    fn approaching_stop_respects_keep_and_partial_tyre_actions() {
+        let make_tick = |lap: u32, action: StopTyreAction| {
+            let mut t = base_tick(lap);
+            t.strategy = Some(StrategySnapshot {
+                at_s: f64::from(lap) * 100.0,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 2,
+                plans: vec![stay_plan(Some(StopForecast {
+                    share: 0.95,
+                    lap_p10: lap + 2,
+                    lap_median: lap + 3,
+                    lap_p90: lap + 4,
+                    compound: medium(),
+                    compound_share: 1.0,
+                    tyre_action: action,
+                }))],
+                rivals: Vec::new(),
+            });
+            t
+        };
+
+        // Keep -> stages `no_change` and speaks fuel-only
+        let mut ctrl_keep = StrategyController::new(ProactiveThresholds::default());
+        let ev_keep = ctrl_keep.tick(&make_tick(28, StopTyreAction::Keep));
+        match &ev_keep[0] {
+            ControllerEvent::PrepareAndSpeak {
+                setup,
+                speech: Some(speech),
+                ..
+            } => {
+                assert_eq!(setup.tyres.as_deref(), Some("no_change"));
+                assert_eq!(
+                    speech.kind,
+                    StrategySpeechKind::ApproachingStop {
+                        laps_until: 3,
+                        compound: None,
+                        staged: true,
+                    }
+                );
+            }
+            other => panic!("expected PrepareAndSpeak, got {other:?}"),
+        }
+
+        // Partial -> leaves `tyres: None` (fuel-only stage, no 4-tyre failure under low stock)
+        let mut ctrl_partial = StrategyController::new(ProactiveThresholds::default());
+        let ev_partial = ctrl_partial.tick(&make_tick(28, StopTyreAction::Partial));
+        match &ev_partial[0] {
+            ControllerEvent::PrepareAndSpeak {
+                setup,
+                speech: Some(speech),
+                ..
+            } => {
+                assert_eq!(setup.tyres, None);
+                assert_eq!(
+                    speech.kind,
+                    StrategySpeechKind::ApproachingStop {
+                        laps_until: 3,
+                        compound: Some("Medium".into()),
+                        staged: true,
+                    }
+                );
+            }
+            other => panic!("expected PrepareAndSpeak, got {other:?}"),
+        }
     }
 }

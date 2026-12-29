@@ -6,7 +6,7 @@
 use super::{
     strategy::{
         LeadDelta, Move,
-        search::{StopForecast, StrategySnapshot},
+        search::{StopForecast, StopTyreAction, StrategySnapshot},
         worker::SETTLE_RACES,
     },
     tool::{call_boxes_now, call_text},
@@ -424,6 +424,15 @@ struct Shift {
     restarts: u32,
 }
 
+/// Stable comparison key for a projected next stop's tyre plan: `"keep"` for fuel-only stops,
+/// or the lowercase compound name when changing tyres.
+fn follows_key(stop: &StopForecast) -> String {
+    match stop.tyre_action {
+        StopTyreAction::Keep => "keep".into(),
+        StopTyreAction::FullSet | StopTyreAction::Partial => stop.compound.name.to_lowercase(),
+    }
+}
+
 impl StrategyFlipTracker {
     pub fn new(thresholds: ProactiveThresholds) -> Self {
         Self {
@@ -453,8 +462,7 @@ impl StrategyFlipTracker {
     ) {
         self.committed_move = move_id;
         self.committed_wets = leaves_on_wets;
-        self.committed_follows =
-            follows.map(|stop| (stop.compound.name.to_lowercase(), stop.lap_median));
+        self.committed_follows = follows.map(|stop| (follows_key(stop), stop.lap_median));
         self.shift = None;
         self.fired = None;
         self.fired_wets = None;
@@ -469,8 +477,7 @@ impl StrategyFlipTracker {
             && let Some(stop) = follows
             && stop.share >= self.thresholds.follows_min_share
         {
-            self.committed_follows =
-                Some((stop.compound.name.to_lowercase(), stop.lap_median));
+            self.committed_follows = Some((follows_key(stop), stop.lap_median));
         }
     }
 
@@ -599,7 +606,7 @@ impl StrategyFlipTracker {
             self.shift = None;
             return None;
         };
-        let compound = stop.compound.name.to_lowercase();
+        let compound = follows_key(stop);
         let moved = |c: &str, lap: u32| {
             c != compound || stop.lap_median.abs_diff(lap) >= t.follows_min_lap_shift
         };
@@ -780,6 +787,7 @@ mod tests {
             lap_p90: lap_median + 1,
             compound: Compound::from_name(compound),
             compound_share: 1.0,
+            tyre_action: StopTyreAction::FullSet,
         }
     }
 

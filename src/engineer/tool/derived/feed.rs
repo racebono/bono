@@ -29,7 +29,7 @@ use crate::engineer::{
         priors::ShippedPriors,
         search::{
             CustomPlan, CustomPlanResult, DEFAULT_STAY_OUT_MIN_TIME_S, Expected, MIN_POS_DIFF,
-            PlanSummary, RivalStopSummary, StopForecast, StrategySnapshot, Trigger,
+            PlanSummary, RivalStopSummary, StopForecast, StopTyreAction, StrategySnapshot, Trigger,
         },
         simulator::{CarSimState, RaceLength, RaceState},
         worker::{Handle, LiveState, OtherClassRoot, WorkerMsg},
@@ -2526,17 +2526,28 @@ fn custom_plan_label(plan: &CustomPlan) -> String {
     }
 }
 
-/// "stops ~L31 (L29–L33) in 80% of races, Wet 70%"
+/// "stops ~L31 (L29–L33) in 80% of races, Wet 70%" (or "keep tyres (Medium 100%)" when fuel-only)
 fn stop_text(who: &str, stop: &StopForecast) -> String {
-    format!(
-        "{who} ~L{} (L{}–L{}) in {:.0}% of races, {} {:.0}%",
-        stop.lap_median,
-        stop.lap_p10,
-        stop.lap_p90,
-        stop.share * 100.0,
-        stop.compound.name,
-        stop.compound_share * 100.0,
-    )
+    match stop.tyre_action {
+        StopTyreAction::Keep => format!(
+            "{who} ~L{} (L{}–L{}) in {:.0}% of races, keep tyres ({} {:.0}%)",
+            stop.lap_median,
+            stop.lap_p10,
+            stop.lap_p90,
+            stop.share * 100.0,
+            stop.compound.name,
+            stop.compound_share * 100.0,
+        ),
+        StopTyreAction::FullSet | StopTyreAction::Partial => format!(
+            "{who} ~L{} (L{}–L{}) in {:.0}% of races, {} {:.0}%",
+            stop.lap_median,
+            stop.lap_p10,
+            stop.lap_p90,
+            stop.share * 100.0,
+            stop.compound.name,
+            stop.compound_share * 100.0,
+        ),
+    }
 }
 
 /// A move in words: "stay out", "box now: new Medium, fuel to the flag", "box opposite vehicle 4
@@ -3354,6 +3365,7 @@ mod tests {
             lap_p90: lap_median + 2,
             compound: medium.clone(),
             compound_share: 0.7,
+            tyre_action: StopTyreAction::FullSet,
         };
         let rival = |vehicle_id: i64, next_stop: Option<StopForecast>| RivalStopSummary {
             vehicle_id,

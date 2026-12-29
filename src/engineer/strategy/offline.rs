@@ -3213,8 +3213,9 @@ fn benchmark_pr1_controller_recordings() {
                                     ..
                                 } => {
                                     summary.pr1_approach_laps.push(current_lap);
+                                    let c = compound.as_deref().unwrap_or("keep");
                                     summary.events_log.push(format!(
-                                        "L{current_lap}: STAGE(+{laps_until}L, {compound})"
+                                        "L{current_lap}: STAGE(+{laps_until}L, {c})"
                                     ));
                                 }
                                 other => {
