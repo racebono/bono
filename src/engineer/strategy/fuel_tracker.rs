@@ -98,6 +98,9 @@ pub struct FuelTrackerTick<'a> {
     pub uses_energy: bool,
     pub push_margin_laps_to_target: Option<f64>,
     pub last_lap: Option<LapFeedback>,
+    /// Most recent completed lap number even while its validity verdict (`LastLap.invalid`) is
+    /// still pending, so newly activated saving never scores that pre-saving lap once it settles.
+    pub last_completed_lap: Option<u32>,
     /// Logged/context only — intentionally never gates initiation.
     pub rival_behind_s: Option<f64>,
 }
@@ -381,7 +384,10 @@ impl FuelSaveTracker {
                     self.announced_save_pct = Some(req_save_pct);
                     self.announced_zone_count =
                         tick.profile.map(|p| p.zones_for_target(req_save_pct).len());
-                    self.last_feedback_lap = tick.last_lap.map(|fb| fb.lap);
+                    self.last_feedback_lap = tick
+                        .last_lap
+                        .map(|fb| fb.lap)
+                        .or(tick.last_completed_lap);
                 }
                 let goal = active_goal_from_strategy(tick.strategy).unwrap_or(if is_final_stint {
                     SaveGoal::SkipFinalSplash
@@ -705,7 +711,10 @@ impl FuelSaveTracker {
             self.announced_save_pct = Some(req_save_pct);
             self.announced_zone_count = Some(cue.zones.len());
             self.last_coach_lap = Some(tick.lap);
-            self.last_feedback_lap = tick.last_lap.map(|fb| fb.lap);
+            self.last_feedback_lap = tick
+                .last_lap
+                .map(|fb| fb.lap)
+                .or(tick.last_completed_lap);
             self.awaiting_adopted_snapshot = true;
             self.adopted_snap_at_s = Some(snap.at_s);
             events.push(FuelSaveEvent::AutoInitiate { cue });
@@ -778,7 +787,7 @@ impl FuelSaveTracker {
         let Some(fb) = tick.last_lap else {
             return;
         };
-        if self.last_feedback_lap == Some(fb.lap) {
+        if self.last_feedback_lap.is_some_and(|last| fb.lap <= last) {
             return;
         }
         self.last_feedback_lap = Some(fb.lap);
@@ -1177,6 +1186,7 @@ mod tests {
             uses_energy: true,
             push_margin_laps_to_target: Some(-0.5),
             last_lap: None,
+            last_completed_lap: None,
             rival_behind_s: None,
         }
     }
@@ -2489,6 +2499,178 @@ mod tests {
             ev2,
             vec![FuelSaveEvent::SyncAdoption(false)],
             "BoxNow leading must emit silent SyncAdoption(false), not TargetBanked: {ev2:?}"
+        );
+    }
+
+    #[test]
+    fn initiating_while_completed_lap_verdict_pending_does_not_score_pre_saving_lap() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+
+        // 1. AutoInitiate while lap 4 just finished and its validity verdict is still pending
+        //    (`last_lap: None`, `last_completed_lap: Some(4)`).
+        let mut auto_tracker = FuelSaveTracker::new();
+        let adv_snap = snap_advisory(400.0, 1, 3.5, 14.0, 2, 0.0, 0.4);
+        let mut t_init = make_tick(
+            5,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&adv_snap),
+            &orders,
+            &profile,
+        );
+        t_init.clean_green_laps_completed = 3;
+        t_init.last_lap = None;
+        t_init.last_completed_lap = Some(4);
+        let ev_init = auto_tracker.tick(&t_init);
+        assert!(
+            ev_init
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. }))
+        );
+
+        let active_snap = snap_active(405.0, 1, 3.5, 0.4, None);
+        // Lap 4's verdict settles right after initiation with 0% coasting (it was a push lap!).
+        let mut t_l4 = make_tick(
+            5,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&active_snap),
+            &orders,
+            &profile,
+        );
+        t_l4.last_completed_lap = Some(4);
+        t_l4.last_lap = Some(LapFeedback {
+            lap: 4,
+            clean_green: true,
+            actual_burn: Some(3.5),
+            obs: LapSavingObs {
+                observed_coast_save_pct: Some(0.0),
+                observed_short_shift: false,
+            },
+        });
+        assert!(auto_tracker.tick(&t_l4).is_empty());
+
+        // Two real zero-coast laps (laps 5 and 6) must NOT trigger SilentIgnoreNudge early (needs
+        // 3 real saving laps: laps 5, 6, 7).
+        for lap in 5..=6_u32 {
+            let mut t = make_tick(
+                lap + 1,
+                0,
+                AutoFuelSaving::Auto,
+                Some(&active_snap),
+                &orders,
+                &profile,
+            );
+            t.last_completed_lap = Some(lap);
+            t.last_lap = Some(LapFeedback {
+                lap,
+                clean_green: true,
+                actual_burn: Some(3.5),
+                obs: LapSavingObs {
+                    observed_coast_save_pct: Some(0.0),
+                    observed_short_shift: false,
+                },
+            });
+            let ev = auto_tracker.tick(&t);
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e, FuelSaveEvent::SilentIgnoreNudge { .. })),
+                "pre-saving lap 4 must not count toward SilentIgnoreNudge streak (fired early on lap {lap}): {ev:?}"
+            );
+        }
+        // Third real zero-coast lap (lap 7) fires SilentIgnoreNudge as expected.
+        let mut t_l7 = make_tick(
+            8,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&active_snap),
+            &orders,
+            &profile,
+        );
+        t_l7.last_completed_lap = Some(7);
+        t_l7.last_lap = Some(LapFeedback {
+            lap: 7,
+            clean_green: true,
+            actual_burn: Some(3.5),
+            obs: LapSavingObs {
+                observed_coast_save_pct: Some(0.0),
+                observed_short_shift: false,
+            },
+        });
+        assert!(
+            auto_tracker
+                .tick(&t_l7)
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::SilentIgnoreNudge { .. })),
+            "SilentIgnoreNudge must still fire after 3 real saving laps (laps 5-7)"
+        );
+
+        // 2. ActiveDriverOrder entry while lap 4's validity verdict is pending.
+        let mut order_tracker = FuelSaveTracker::new();
+        let mut driver_orders = DriverStrategyOrders::default();
+        driver_orders
+            .stint_fuel
+            .insert(1, StintFuelTarget::SavePct(4.0));
+        let mut to_init = make_tick(
+            5,
+            0,
+            AutoFuelSaving::Off,
+            Some(&active_snap),
+            &driver_orders,
+            &profile,
+        );
+        to_init.last_lap = None;
+        to_init.last_completed_lap = Some(4);
+        assert!(order_tracker.tick(&to_init).is_empty());
+        assert_eq!(order_tracker.state(), FuelSaveState::ActiveDriverOrder);
+
+        // Lap 4 settles (push burn, trying=true) -> must be ignored as pre-saving!
+        let mut to_l4 = make_tick(
+            5,
+            0,
+            AutoFuelSaving::Off,
+            Some(&active_snap),
+            &driver_orders,
+            &profile,
+        );
+        to_l4.last_completed_lap = Some(4);
+        to_l4.last_lap = Some(LapFeedback {
+            lap: 4,
+            clean_green: true,
+            actual_burn: Some(3.5),
+            obs: LapSavingObs {
+                observed_coast_save_pct: Some(1.5),
+                observed_short_shift: false,
+            },
+        });
+        assert!(order_tracker.tick(&to_l4).is_empty());
+
+        // Single real under-saving lap (lap 5) must NOT trigger UnderSavingTrying (requires 2).
+        let mut to_l5 = make_tick(
+            6,
+            0,
+            AutoFuelSaving::Off,
+            Some(&active_snap),
+            &driver_orders,
+            &profile,
+        );
+        to_l5.last_completed_lap = Some(5);
+        to_l5.last_lap = Some(LapFeedback {
+            lap: 5,
+            clean_green: true,
+            actual_burn: Some(3.48),
+            obs: LapSavingObs {
+                observed_coast_save_pct: Some(1.5),
+                observed_short_shift: false,
+            },
+        });
+        let ev_l5 = order_tracker.tick(&to_l5);
+        assert!(
+            !ev_l5
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::UnderSavingTrying { .. })),
+            "pre-saving lap 4 must not count toward UnderSavingTrying streak: {ev_l5:?}"
         );
     }
 }

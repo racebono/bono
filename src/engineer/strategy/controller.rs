@@ -388,6 +388,8 @@ pub struct ControllerTick {
     pub uses_energy: bool,
     pub push_margin_laps_to_target: Option<f64>,
     pub last_lap_feedback: Option<LapFeedback>,
+    /// Most recent completed lap number even while its validity verdict is still pending.
+    pub last_completed_lap: Option<u32>,
     pub rival_behind_s: Option<f64>,
     /// Estimated seconds until pit entry on this lap (`None` if unknown).
     pub time_to_pit_entry_s: Option<f64>,
@@ -1053,6 +1055,7 @@ impl StrategyController {
             uses_energy: tick.uses_energy,
             push_margin_laps_to_target: tick.push_margin_laps_to_target,
             last_lap: tick.last_lap_feedback,
+            last_completed_lap: tick.last_completed_lap,
             rival_behind_s: tick.rival_behind_s,
         };
         for event in self.fuel_tracker.tick(&ft_tick) {
@@ -2019,6 +2022,7 @@ mod tests {
             uses_energy: false,
             push_margin_laps_to_target: None,
             last_lap_feedback: None,
+            last_completed_lap: None,
             rival_behind_s: None,
             time_to_pit_entry_s: Some(45.0),
             past_pit_entry: false,

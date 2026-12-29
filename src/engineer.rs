@@ -1803,6 +1803,9 @@ impl Engineer {
             .map(|c| c.use_per_lap.mean)
             .filter(|b| b.is_finite() && *b > 0.0)
             .or_else(|| progress.fuel_profile.as_ref().map(|p| p.lap_burn));
+        let last_completed_lap = progress
+            .last_lap
+            .and_then(|ll| u32::try_from(ll.lap).ok());
         let last_lap_feedback = last_lap_feedback_from_progress(progress, uses_energy);
         let fuel_left = if uses_energy {
             race.energy_left_pct
@@ -1878,6 +1881,7 @@ impl Engineer {
             uses_energy,
             push_margin_laps_to_target,
             last_lap_feedback,
+            last_completed_lap,
             rival_behind_s,
             time_to_pit_entry_s,
             past_pit_entry,

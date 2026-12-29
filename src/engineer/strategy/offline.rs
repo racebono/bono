@@ -4147,6 +4147,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                     actual_burn,
                     obs,
                 }),
+                last_completed_lap: Some(lap as u32),
                 rival_behind_s: None,
                 time_to_pit_entry_s: Some(45.0),
                 past_pit_entry: false,
@@ -4439,6 +4440,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
             uses_energy: real_profile.uses_energy,
             push_margin_laps_to_target: Some(-0.5),
             last_lap: None,
+            last_completed_lap: None,
             rival_behind_s: Some(0.8),
         });
         assert!(
@@ -4491,6 +4493,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                         observed_short_shift: false,
                     },
                 }),
+                last_completed_lap: Some(lap - 1),
                 rival_behind_s: None,
             });
             assert!(
@@ -4521,6 +4524,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 uses_energy: real_profile.uses_energy,
                 push_margin_laps_to_target: Some(-0.5),
                 last_lap: None,
+                last_completed_lap: None,
                 rival_behind_s: None,
             });
             let mut backoff_lap = None;
@@ -4550,6 +4554,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                             observed_short_shift: false,
                         },
                     }),
+                    last_completed_lap: Some(lap - 1),
                     rival_behind_s: None,
                 });
                 if ev
