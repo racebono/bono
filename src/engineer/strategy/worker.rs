@@ -622,6 +622,13 @@ impl Worker {
                 let had_ignore = self.orders.ignore_damage_pace_loss.is_some();
                 self.our_stint = next_stint;
                 self.orders.on_pit_stop_finished(next_stint);
+                // Clear stale pre-stop strategy snapshot (e.g. an in-lap `BoxNow` call) until
+                // the post-stop root finishes its first published batch.
+                self.search = None;
+                self.prev_best = None;
+                if lock(&self.published.strategy).take().is_some() {
+                    self.published.version.fetch_add(1, Ordering::Release);
+                }
                 orders_mutated = true;
                 orders_refit |= had_ignore;
                 orders_reroot = true;
@@ -2173,5 +2180,47 @@ mod tests {
         assert_eq!(published_orders.orders.stop_lap, None);
         assert_eq!(published_orders.orders.compound_preference, None);
         assert_eq!(published_orders.orders.fuel_margin_laps, Some(0.5));
+    }
+
+    #[test]
+    fn pit_stop_completion_clears_stale_strategy_snapshot() {
+        let published = Arc::new(Published::default());
+        // `PUBLISH_RACES = 64`, while `batch_size = 16` and `max_races = 128`: one `step()`
+        // re-roots on the post-stop state and runs 16 races without publishing yet.
+        let mut cfg = config(128);
+        cfg.batch_size = 16;
+        let mut worker = Worker::new(None, cfg, published.clone());
+        let mut state = live("race", 100.0, false);
+        state.our_pit_stops = 0;
+
+        // Seed a published pre-stop strategy snapshot.
+        *lock(&published.strategy) = Some(StrategySnapshot {
+            at_s: 100.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: Vec::new(),
+            rivals: Vec::new(),
+        });
+        assert!(lock(&published.strategy).is_some());
+
+        // Pit stop completes (our_pit_stops 0 -> 1) with a live post-stop root whose first
+        // batch hasn't hit `min_publish_races` yet: stale `at_s = 100.0` snapshot must be gone.
+        let mut post_stop = live("race", 150.0, true);
+        post_stop.our_pit_stops = 1;
+        let mut inbox = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(post_stop),
+                wakes: vec![WakeEvent::OurStopFinished],
+            },
+            &mut inbox,
+        );
+        worker.step(inbox);
+
+        assert!(
+            lock(&published.strategy).is_none(),
+            "pit stop completion must clear stale pre-stop StrategySnapshot before first post-stop batch publishes"
+        );
     }
 }

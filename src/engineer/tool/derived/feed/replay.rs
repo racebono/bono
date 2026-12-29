@@ -71,6 +71,9 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         strategy: None,
     };
     let conn = open(path)?;
+    // Offline replay scans every completed lap across all cars; a 128 MiB cache keeps active
+    // 8 MiB BONOVFS1 zstd chunks hot in memory during chronological lap/stop scans.
+    let _ = conn.pragma_update(Some("recording"), "cache_size", -(128 * 1024));
     let mut stream = Stream::default();
     loop {
         stream.tick(&conn, &shared)?;
@@ -91,9 +94,12 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
     let fit = followed.live_state(&conn, &now, &shared, repair)?.fit;
 
     let mut laps = Vec::new();
+    // Walk laps in chronological (`first_id`) order so `lap_row`'s `telemetry`/`telemetry_wheel`
+    // range scans make one forward pass over `BONOVFS1` chunks instead of N_cars full passes,
+    // then sort back to `(vehicle_id, lap)` in memory.
     let keys = rows(
         &conn,
-        "SELECT vehicle_id, lap FROM lap_stats WHERE complete = 1 ORDER BY vehicle_id, lap",
+        "SELECT vehicle_id, lap FROM lap_stats WHERE complete = 1 ORDER BY first_id, vehicle_id, lap",
         [],
     )?;
     for key in keys {
@@ -103,7 +109,9 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
             laps.push(row);
         }
     }
-    let stops = followed.new_stops(&conn, &now, Some(&stream))?;
+    laps.sort_by_key(|r| (r.vehicle_id, r.lap));
+    let mut stops = followed.new_stops(&conn, &now, Some(&stream))?;
+    stops.sort_by_key(|s| (s.lap, s.vehicle_id));
     let mut stop_fuel_l = BTreeMap::new();
     for stop in &stops {
         let ids = row(

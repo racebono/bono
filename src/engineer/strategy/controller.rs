@@ -294,6 +294,10 @@ pub struct StrategyController {
     staged_stop_lap: Option<u32>,
     stop_requested: bool,
     urgent_box_lap: Option<(u32, u32)>,
+    /// Ignore any `StrategySnapshot` with `at_s <= min_strategy_at_s` after a pit visit so a
+    /// stale pre-stop `BoxNow` snapshot cannot trigger on pit exit before the post-stop search
+    /// publishes.
+    min_strategy_at_s: Option<f64>,
     reported_suspension_pct: Option<u32>,
     warned_mixed_pit_stops: Option<u32>,
 }
@@ -311,6 +315,7 @@ impl StrategyController {
             staged_stop_lap: None,
             stop_requested: false,
             urgent_box_lap: None,
+            min_strategy_at_s: None,
             reported_suspension_pct: None,
             warned_mixed_pit_stops: None,
         }
@@ -359,6 +364,7 @@ impl StrategyController {
             self.staged_stop_lap = None;
             self.stop_requested = false;
             self.urgent_box_lap = None;
+            self.min_strategy_at_s = Some(tick.race.session_time_s);
             self.reported_suspension_pct = None;
             self.flip_tracker.reset();
 
@@ -391,6 +397,7 @@ impl StrategyController {
 
         // Do not stage menus or issue new strategy box calls while already inside pit lane.
         if tick.race.in_pit_lane {
+            self.min_strategy_at_s = Some(tick.race.session_time_s);
             return events;
         }
 
@@ -503,7 +510,11 @@ impl StrategyController {
         }
 
         // 5. StrategySnapshot evaluation: forced must-box, StrategyFlipTracker, approaching staging.
-        if let Some(snap) = &tick.strategy
+        let fresh_strategy = tick
+            .strategy
+            .as_ref()
+            .filter(|snap| self.min_strategy_at_s.is_none_or(|min_t| snap.at_s > min_t));
+        if let Some(snap) = fresh_strategy
             && let Some(top) = snap.plans.first()
         {
             let must_box = matches!(top.r#move, Move::BoxNow(_))
@@ -616,7 +627,14 @@ impl StrategyController {
                         lap_median,
                         compound,
                     } => {
-                        if tick.strategy_calls {
+                        let will_stage_now = matches!(top.r#move, Move::StayOut)
+                            && self.staged_stop_lap.is_none()
+                            && top.follows.as_ref().is_some_and(|follows| {
+                                let laps_until = follows.lap_median.saturating_sub(tick.race.lap);
+                                (1..=APPROACHING_WINDOW_MAX_LAPS).contains(&laps_until)
+                                    && follows.share >= self.thresholds.follows_min_share
+                            });
+                        if tick.strategy_calls && !will_stage_now {
                             let display_compound = top
                                 .follows
                                 .as_ref()
@@ -657,6 +675,11 @@ impl StrategyController {
                     };
                     self.staged_setup = Some(setup.clone());
                     self.staged_stop_lap = Some(follows.lap_median);
+                    self.flip_tracker.commit(
+                        Some(call_text(&top.r#move)),
+                        top.leaves_on_wets,
+                        Some(follows),
+                    );
                     let speech = tick.strategy_calls.then(|| {
                         self.speech(
                             tick,
@@ -1536,5 +1559,199 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stale_pre_pit_snapshot_on_outlap_never_triggers_box_now() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let inlap_snap = StrategySnapshot {
+            at_s: 3100.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_plan(1, medium(), true)],
+            rivals: Vec::new(),
+        };
+
+        // L31 in-lap: MustBox fires once.
+        let mut t1 = base_tick(31);
+        t1.race.session_time_s = 3100.0;
+        t1.strategy = Some(inlap_snap.clone());
+        let ev1 = ctrl.tick(&t1);
+        assert_eq!(ev1.len(), 1);
+
+        // Car enters pit lane on L31, then exits on L32 with pit_stops = 1 while the worker
+        // has not yet published a post-stop snapshot (still carrying `inlap_snap` at 3100.0).
+        let mut pit_tick = base_tick(31);
+        pit_tick.race.session_time_s = 3120.0;
+        pit_tick.race.in_pit_lane = true;
+        pit_tick.strategy = Some(inlap_snap.clone());
+        assert!(ctrl.tick(&pit_tick).is_empty());
+
+        let mut outlap_stale = base_tick(32);
+        outlap_stale.race.session_time_s = 3155.0;
+        outlap_stale.race.pit_stops = 1;
+        outlap_stale.strategy = Some(inlap_snap);
+        let ev_outlap = ctrl.tick(&outlap_stale);
+        assert!(
+            ev_outlap.is_empty(),
+            "stale pre-pit snapshot on out-lap must not emit box_now: {ev_outlap:?}"
+        );
+
+        // Once a fresh post-stop snapshot arrives (`at_s > 3155.0`), evaluation resumes normally.
+        let mut outlap_fresh = base_tick(32);
+        outlap_fresh.race.session_time_s = 3165.0;
+        outlap_fresh.race.pit_stops = 1;
+        outlap_fresh.strategy = Some(StrategySnapshot {
+            at_s: 3160.0,
+            wake_event: WakeEvent::OurStopFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                share: 0.9,
+                lap_p10: 59,
+                lap_median: 60,
+                lap_p90: 61,
+                compound: medium(),
+                compound_share: 1.0,
+            }))],
+            rivals: Vec::new(),
+        });
+        assert!(ctrl.tick(&outlap_fresh).is_empty());
+    }
+
+    #[test]
+    fn follows_shift_inside_approaching_window_emits_single_staging_call() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let make_stay = |at_s: f64, stop_lap: u32| StrategySnapshot {
+            at_s,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                share: 0.9,
+                lap_p10: stop_lap - 1,
+                lap_median: stop_lap,
+                lap_p90: stop_lap + 1,
+                compound: medium(),
+                compound_share: 1.0,
+            }))],
+            rivals: Vec::new(),
+        };
+
+        // Baseline committed at L25 with projected stop at L34.
+        let mut t0 = base_tick(25);
+        t0.strategy = Some(make_stay(2500.0, 34));
+        assert!(ctrl.tick(&t0).is_empty());
+
+        // Projected stop shifts 3 laps earlier to L31 across 3 roots (L26, L27, L28).
+        // On L28 (3 laps out, inside approaching window), FollowsShift AND approaching-stop
+        // staging both trigger: must emit ONE single PrepareAndSpeak(ApproachingStop), never a
+        // duplicate Speak(StopShifted) on the same tick.
+        for (lap, at_s) in [(26, 2600.0), (27, 2700.0)] {
+            let mut t = base_tick(lap);
+            t.strategy = Some(make_stay(at_s, 31));
+            assert!(ctrl.tick(&t).is_empty());
+        }
+        let mut t28 = base_tick(28);
+        t28.strategy = Some(make_stay(2800.0, 31));
+        let ev28 = ctrl.tick(&t28);
+        assert_eq!(
+            ev28.len(),
+            1,
+            "must not emit duplicate StopShifted + ApproachingStop on same tick: {ev28:?}"
+        );
+        assert!(matches!(
+            &ev28[0],
+            ControllerEvent::PrepareAndSpeak {
+                speech: Some(StrategySpeech {
+                    kind: StrategySpeechKind::ApproachingStop {
+                        laps_until: 3,
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        // On the very next lap (L29), projected stop is STILL L31 Medium (unchanged from what
+        // L28 staged & announced): must NOT emit a redundant StopShifted for L31 Medium.
+        let mut t29 = base_tick(29);
+        t29.strategy = Some(make_stay(2900.0, 31));
+        let ev29 = ctrl.tick(&t29);
+        assert!(
+            !ev29.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::StopShifted { .. },
+                    ..
+                })
+            )),
+            "must not repeat StopShifted for the same stop already staged on L28: {ev29:?}"
+        );
+    }
+
+    #[test]
+    fn approaching_stop_staging_commits_follows_so_next_lap_does_not_repeat_stop_shifted() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let make_stay = |at_s: f64, stop_lap: u32| StrategySnapshot {
+            at_s,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                share: 0.9,
+                lap_p10: stop_lap - 1,
+                lap_median: stop_lap,
+                lap_p90: stop_lap + 1,
+                compound: medium(),
+                compound_share: 1.0,
+            }))],
+            rivals: Vec::new(),
+        };
+
+        // Baseline at L26 projects L35; L27 & L28 shift to L31 (only 2 restarts by L28, so
+        // L28 stages ApproachingStop without FollowsShift having fired yet).
+        let mut t26 = base_tick(26);
+        t26.strategy = Some(make_stay(2600.0, 35));
+        assert!(ctrl.tick(&t26).is_empty());
+
+        let mut t27 = base_tick(27);
+        t27.strategy = Some(make_stay(2700.0, 31));
+        assert!(ctrl.tick(&t27).is_empty());
+
+        let mut t28 = base_tick(28);
+        t28.strategy = Some(make_stay(2800.0, 31));
+        let ev28 = ctrl.tick(&t28);
+        assert!(ev28.iter().any(|e| matches!(
+            e,
+            ControllerEvent::PrepareAndSpeak {
+                speech: Some(StrategySpeech {
+                    kind: StrategySpeechKind::ApproachingStop {
+                        laps_until: 3,
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            }
+        )));
+
+        // L29 is the 3rd root at L31 Medium: because L28 already staged & announced L31 Medium,
+        // L29 must NOT emit a redundant StopShifted { lap_median: 31, compound: "Medium" }.
+        let mut t29 = base_tick(29);
+        t29.strategy = Some(make_stay(2900.0, 31));
+        let ev29 = ctrl.tick(&t29);
+        assert!(
+            !ev29.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::StopShifted { .. },
+                    ..
+                })
+            )),
+            "L29 must not emit redundant StopShifted for already-staged L31 Medium: {ev29:?}"
+        );
     }
 }
