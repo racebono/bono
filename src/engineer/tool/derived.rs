@@ -32,6 +32,7 @@ use std::{
 };
 
 mod feed;
+pub(crate) mod fuel_save;
 #[cfg(test)]
 pub(crate) use feed::replay;
 
@@ -119,6 +120,7 @@ CREATE TABLE lap_stats (
     min_gap_ahead_s REAL, close_ahead_share REAL,
     slower_cars_lapped INTEGER, faster_cars_passed_by INTEGER, same_class_close INTEGER,
     wetness_avg_pct REAL, rain_avg_pct REAL, front_compound TEXT, rear_compound TEXT,
+    observed_coast_save_pct REAL, observed_short_shift INTEGER,
     PRIMARY KEY (vehicle_id, lap)
 ) WITHOUT ROWID;
 CREATE TABLE lap_wheel_stats (
@@ -279,6 +281,12 @@ CREATE TABLE strategy_now (
     stop_lap INTEGER, stop_lap_p10 INTEGER, stop_lap_p90 INTEGER, stop_pct REAL,
     stop_compound TEXT, surprise_pct REAL
 );
+CREATE TABLE fuel_save_now (
+    kind TEXT, rank INTEGER, turn_index INTEGER, turn_name TEXT,
+    brake_start_m REAL, max_lift_m REAL, max_save_pct REAL, cost_s_per_pct REAL,
+    coast_c0 REAL, coast_c2 REAL, motor_map_advice TEXT, short_shift_knee_rpm INTEGER,
+    last_coast_save_pct REAL, last_short_shift INTEGER, summary TEXT
+);
 ";
 
 const STREAM_TABLES: [&str; 5] = [
@@ -306,7 +314,7 @@ const WHEEL_STATS_COLUMNS: [&str; 15] = [
     "brake_peak_c",
     "grip_force_avg_n",
 ];
-const NOW_TABLES: [&str; 15] = [
+const NOW_TABLES: [&str; 16] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -322,9 +330,10 @@ const NOW_TABLES: [&str; 15] = [
     "setup_now",
     "setup_changes",
     "strategy_now",
+    "fuel_save_now",
 ];
 /// Rewritten on every refresh; the remaining four (`setup_*`, `earlier_*`) are dirty-gated.
-const VOLATILE_NOW_TABLES: [&str; 11] = [
+const VOLATILE_NOW_TABLES: [&str; 12] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -336,6 +345,7 @@ const VOLATILE_NOW_TABLES: [&str; 11] = [
     "rules_now",
     "weather_now",
     "strategy_now",
+    "fuel_save_now",
 ];
 
 type Columns = Vec<(&'static str, Value)>;
@@ -1232,6 +1242,8 @@ impl Data {
                 .counters
                 .observe(epoch, session_time_s, laps_completed, in_garage);
         }
+        let (fuel_save, fuel_profile, fuel_capabilities, short_shift, last_lap_saving_obs) =
+            stream.player_fuel_save_progress(conn, shared);
         watch.last_epoch = epoch;
         watch.seq += 1;
         Ok(Some(Progress {
@@ -1243,6 +1255,11 @@ impl Data {
             session,
             strategy,
             strategy_now,
+            fuel_save,
+            fuel_profile,
+            fuel_capabilities,
+            short_shift,
+            last_lap_saving_obs,
             last_lap,
             leader_gaps,
             tyre_wear,
@@ -1645,7 +1662,9 @@ pub(super) struct Sample {
     pub speed: Option<f64>,
     pub brake: Option<f64>,
     pub throttle: Option<f64>,
+    pub steering: Option<f64>,
     pub gear: Option<i64>,
+    pub engine_rpm: Option<f64>,
     pub fuel: Option<f64>,
     pub energy: Option<f64>,
     pub gap_ahead: Option<f64>,
@@ -1665,7 +1684,8 @@ pub(super) struct Sample {
 pub(super) const SAMPLE_COLUMNS: &str = "id, vehicle_id, is_player, session_time, lap, \
      lap_start_time, lap_distance, in_pit_lane, lap_invalidated, speed, brake, throttle, gear, \
      fuel, virtual_energy, gap_to_place_ahead, gap_to_place_behind, \
-     gap_to_car_ahead, gap_to_car_behind, car_ahead_id, car_behind_id, sector";
+     gap_to_car_ahead, gap_to_car_behind, car_ahead_id, car_behind_id, sector, \
+     steering, engine_rpm";
 
 pub(super) fn sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
     let on = |value: Option<f64>| value.is_some_and(|value| value != 0.0);
@@ -1687,7 +1707,9 @@ pub(super) fn sample(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
         speed: row.get(9)?,
         brake: row.get(10)?,
         throttle: row.get(11)?,
+        steering: row.get(22)?,
         gear: row.get(12)?,
+        engine_rpm: row.get(23)?,
         fuel: row.get(13)?,
         energy: row.get(14)?,
         gap_ahead: gap(row.get(15)?),
@@ -1753,6 +1775,8 @@ pub(super) struct Lap {
     pub wear_start: [Option<f64>; 4],
     pub wear_end: [Option<f64>; 4],
     pub pit_span: Option<PitSpan>,
+    pub observed_coast_save_pct: Option<f64>,
+    pub observed_short_shift: bool,
 }
 
 impl Lap {
@@ -2599,6 +2623,8 @@ impl LapBuild {
             wear_start,
             wear_end,
             pit_span: self.pit_span,
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
         })
     }
 }
@@ -2640,6 +2666,8 @@ struct Car {
     /// Quiet windows of this car's latest complete lap (`(lap_number, length, windows)`), for
     /// `refresh_windows` without re-reading `telemetry`
     latest_windows: Option<(i64, f64, TrackWindows)>,
+    /// Per-lap lift-and-coast & short-shift physics state (populated for the player's car only)
+    fuel_save: Option<Box<fuel_save::PlayerFuelSave>>,
 }
 
 /// One point on a car's trail: session time, lap distance, and whether it was in the pit lane.
@@ -4397,21 +4425,23 @@ impl Writer<'_> {
         // the in-memory samples while `build` is still alive, avoiding later `Trace::read` scans.
         let mut cached_zones: Option<(f64, Vec<(f64, f64)>)> = None;
         let mut cached_windows: Option<(f64, TrackWindows)> = None;
+        let mut player_braking_zones: Vec<(f64, f64)> = Vec::new();
         let whole_lap = lap.complete && !lap.pit && !lap.refuelled && lap.time.is_some();
+        let is_player = self.player == Some(vehicle);
+        let is_clean = !lap.invalid && lap.green;
         let cache_length = self
             .layout
             .map(|l| l.length)
             .or(self.track_length)
             .filter(|l| *l > 0.0);
         if whole_lap && let Some(length) = cache_length {
-            let is_player = self.player == Some(vehicle);
-            let is_clean = !lap.invalid && lap.green;
             if is_player || is_clean {
                 let trace = Trace::build(&build.samples, build.start, lap.time, length);
                 if trace.ok {
                     let zones = trace.braking_zones();
-                    if is_player
-                        && let Some(windows) = TrackWindows::from_trace(
+                    if is_player {
+                        player_braking_zones = zones.clone();
+                        if let Some(windows) = TrackWindows::from_trace(
                             length,
                             &trace.d,
                             &trace.t,
@@ -4419,15 +4449,91 @@ impl Writer<'_> {
                             &trace.throttle,
                             &trace.v,
                             &zones,
-                        )
-                    {
-                        cached_windows = Some((length, windows));
+                        ) {
+                            cached_windows = Some((length, windows));
+                        }
                     }
                     if is_clean {
                         cached_zones = Some((length, zones));
                     }
                 }
             }
+        }
+
+        // Update player fuel-saving physics (`CoastModel`, `ShortShiftProfile`, `FuelSaveProfile`)
+        // directly from the in-memory lap samples (< 1 ms/lap, zero extra SQLite reads).
+        if whole_lap && is_player {
+            let corner_spans: Vec<(f64, f64)> = match self.layout {
+                Some(layout) if !layout.corners.is_empty() => layout
+                    .corners
+                    .iter()
+                    .map(|c| (c.start, c.end))
+                    .collect(),
+                _ => player_braking_zones.clone(),
+            };
+            let braking_zones: Vec<fuel_save::BrakingZone> = player_braking_zones
+                .iter()
+                .enumerate()
+                .map(|(k, &(start_m, apex_m))| {
+                    let matched = self.layout.and_then(|layout| {
+                        layout
+                            .corners
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| (c.apex - apex_m).abs() < 120.0)
+                            .min_by(|(_, a), (_, b)| {
+                                (a.apex - apex_m)
+                                    .abs()
+                                    .total_cmp(&(b.apex - apex_m).abs())
+                            })
+                            .map(|(idx, c)| (idx + 1, c.name.clone()))
+                    });
+                    let (turn_index, name) =
+                        matched.unwrap_or_else(|| (k + 1, format!("braking zone {}", k + 1)));
+                    fuel_save::BrakingZone {
+                        turn_index,
+                        name,
+                        start_m,
+                        apex_m,
+                    }
+                })
+                .collect();
+            let uses_energy = lap.energy_start.is_some_and(|e| e > 0.0 && e <= 1.0);
+            let lap_burn = if uses_energy {
+                lap.energy_used_pct()
+            } else {
+                lap.fuel_used
+            };
+            let car = cars.get_mut(&vehicle).expect("car present");
+            let fs = car.fuel_save.get_or_insert_with(Default::default);
+            fs.coast.update_straight_samples(&build.samples, &corner_spans);
+            let observed_short_shift =
+                fs.short_shift
+                    .update_lap(&build.samples, uses_energy, is_clean);
+            if is_clean
+                && !braking_zones.is_empty()
+                && let Some(profile) = fuel_save::FuelSaveProfile::from_lap(
+                    &build.samples,
+                    &braking_zones,
+                    &fs.coast,
+                    uses_energy,
+                )
+            {
+                fs.profile = Some(profile);
+            }
+            let wot_rate = fs.profile.as_ref().map(|p| p.wot_burn_rate);
+            let obs_coast = wot_rate.zip(lap_burn).and_then(|(rate, burn)| {
+                fuel_save::observed_coast_save_pct(&build.samples, &corner_spans, rate, burn)
+            });
+            lap.observed_coast_save_pct = obs_coast;
+            lap.observed_short_shift = observed_short_shift;
+            fs.last_obs = Some((
+                lap.lap,
+                fuel_save::LapSavingObs {
+                    observed_coast_save_pct: obs_coast,
+                    observed_short_shift,
+                },
+            ));
         }
 
         // Record the lap on `car`, then compute class-aware S/F crossings and write `lap_stats`.
@@ -4563,6 +4669,8 @@ impl Writer<'_> {
                 ("rain_avg_pct", real(over_the_lap(self.rain))),
                 ("front_compound", text_or_null(front_compound)),
                 ("rear_compound", text_or_null(rear_compound)),
+                ("observed_coast_save_pct", real(lap.observed_coast_save_pct)),
+                ("observed_short_shift", flag(lap.observed_short_shift)),
             ],
         )?;
         let sectors = official.map_or(&[][..], |o| &o.sectors[..]);
@@ -6947,6 +7055,9 @@ impl Stream {
         {
             problems.push(format!("strategy_now: {e}"));
         }
+        if let Err(e) = self.write_fuel_save(conn, shared) {
+            problems.push(format!("fuel_save_now: {e}"));
+        }
         if let Err(e) = tx.commit() {
             self.forget_stints();
             return Err(e.into());
@@ -7062,6 +7173,120 @@ impl Stream {
         }
         self.earlier_cache = Some(key);
         Ok(())
+    }
+
+    fn read_fuel_capabilities(
+        &self,
+        conn: &Connection,
+        shared: &Shared,
+    ) -> rusqlite::Result<Option<(i64, fuel_save::CarFuelCapabilities)>> {
+        let Some(car) = row(
+            conn,
+            "SELECT vehicle_id, vehicle_class, battery_pct, current_stint_id \
+             FROM cars_now WHERE is_player = 1 LIMIT 1",
+            [],
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(vehicle_id) = car.i("vehicle_id") else {
+            return Ok(None);
+        };
+        let limited_by_fuel = match car.i("current_stint_id") {
+            Some(stint_id) => row(
+                conn,
+                "SELECT limited_by FROM stints WHERE stint_id = ? LIMIT 1",
+                [stint_id],
+            )?
+            .and_then(|r| r.text("limited_by").map(str::to_owned))
+            .is_some_and(|l| l.eq_ignore_ascii_case("fuel")),
+            None => false,
+        };
+        let map_row = row(
+            conn,
+            "SELECT name, step, max_step FROM setup_now \
+             WHERE name IN ('VM_ELECTRIC_MOTOR_MAP', 'VM_ENGINE_MIXTURE') \
+             ORDER BY CASE name WHEN 'VM_ELECTRIC_MOTOR_MAP' THEN 0 ELSE 1 END LIMIT 1",
+            [],
+        )?;
+        let sim = shared
+            .sim
+            .get()
+            .copied()
+            .unwrap_or(if shared.follows_weather { "lmu" } else { "" });
+        Ok(Some((
+            vehicle_id,
+            fuel_save::CarFuelCapabilities {
+                sim: sim.to_owned(),
+                vehicle_class: car.text("vehicle_class").unwrap_or("").to_owned(),
+                motor_map_name: map_row
+                    .as_ref()
+                    .and_then(|r| r.text("name").map(str::to_owned)),
+                motor_map_step: map_row.as_ref().and_then(|r| r.i("step")),
+                motor_map_max_step: map_row.as_ref().and_then(|r| r.i("max_step")),
+                limited_by_fuel,
+                battery_soc: car
+                    .f("battery_pct")
+                    .filter(|b| b.is_finite())
+                    .map(|b| (b / 100.0).clamp(0.0, 1.0)),
+            },
+        )))
+    }
+
+    fn player_fuel_save_state(&self, vehicle: Option<i64>) -> Option<&fuel_save::PlayerFuelSave> {
+        let vid = vehicle.or(self.player)?;
+        self.cars.get(&vid)?.fuel_save.as_deref()
+    }
+
+    fn write_fuel_save(&self, conn: &Connection, shared: &Shared) -> rusqlite::Result<()> {
+        let caps = self.read_fuel_capabilities(conn, shared)?;
+        let vid = caps.as_ref().map(|(v, _)| *v).or(self.player);
+        let fs = self.player_fuel_save_state(vid);
+        fuel_save::write_fuel_save_now(
+            conn,
+            fs.and_then(|f| f.profile.as_ref()),
+            caps.as_ref().map(|(_, c)| c),
+            fs.map(|f| &f.short_shift),
+            fs.map(|f| &f.coast),
+            fs.and_then(|f| f.last_obs.as_ref().map(|(_, o)| o)),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn player_fuel_save_progress(
+        &self,
+        conn: &Connection,
+        shared: &Shared,
+    ) -> (
+        Option<(i64, String)>,
+        Option<fuel_save::FuelSaveProfile>,
+        Option<fuel_save::CarFuelCapabilities>,
+        Option<fuel_save::ShortShiftProfile>,
+        Option<(i64, i64, fuel_save::LapSavingObs)>,
+    ) {
+        if !self.now_written {
+            return (None, None, None, None, None);
+        }
+        let caps = self.read_fuel_capabilities(conn, shared).ok().flatten();
+        let vid = caps.as_ref().map(|(v, _)| *v).or(self.player);
+        let fs = self.player_fuel_save_state(vid);
+        let line = vid.and_then(|v| {
+            fuel_save::format_snapshot_line(
+                fs.and_then(|f| f.profile.as_ref()),
+                caps.as_ref().map(|(_, c)| c),
+                fs.map(|f| &f.short_shift),
+                fs.and_then(|f| f.last_obs.as_ref().map(|(_, o)| o)),
+            )
+            .map(|text| (v, text))
+        });
+        let last_obs = vid.and_then(|v| fs?.last_obs.map(|(lap, obs)| (v, lap, obs)));
+        (
+            line,
+            fs.and_then(|f| f.profile.clone()),
+            caps.map(|(_, c)| c),
+            fs.map(|f| f.short_shift.clone()),
+            last_obs,
+        )
     }
 
     /// `weather_now`: no row until the water is followed. Its times are session times.
@@ -12905,6 +13130,8 @@ mod tests {
             wear_start: [Some(wear.0); 4],
             wear_end: [Some(wear.1); 4],
             pit_span: None,
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
         }
     }
 
@@ -16332,6 +16559,7 @@ mod tests {
             mood: Mutex::new(None),
             follows_weather: false,
             learning: None,
+            sim: std::sync::OnceLock::new(),
             strategy: None,
         }
     }
@@ -18762,6 +18990,8 @@ mod tests {
             wear_start: [None; 4],
             wear_end: [None; 4],
             pit_span: None,
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
         };
         let mut lmp2 = Car::default();
         lmp2.finished.push(make_lap(1, 0.0, 90.0));

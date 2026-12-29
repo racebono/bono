@@ -109,6 +109,11 @@ pub struct Progress {
     /// text it ends with), with the car it's of; none outside races and until the search has
     /// published one (see `feed::strategy_now_line`)
     pub strategy_now: Option<(i64, String)>,
+    pub fuel_save: Option<(i64, String)>,
+    pub fuel_profile: Option<super::derived::fuel_save::FuelSaveProfile>,
+    pub fuel_capabilities: Option<super::derived::fuel_save::CarFuelCapabilities>,
+    pub short_shift: Option<super::derived::fuel_save::ShortShiftProfile>,
+    pub last_lap_saving_obs: Option<(i64, i64, super::derived::fuel_save::LapSavingObs)>,
     /// The player's last complete lap, for `quick`'s `LAPS`
     pub last_lap: Option<LastLap>,
     /// The race gaps to the player of the cars leading the race or a class, for `quick`'s `LAPS`,

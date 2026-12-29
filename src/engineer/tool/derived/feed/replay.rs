@@ -68,6 +68,7 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         // The weather is followed below, row by row, for its state at every lap
         follows_weather: false,
         learning: None,
+        sim: std::sync::OnceLock::new(),
         strategy: None,
     };
     let conn = open(path)?;

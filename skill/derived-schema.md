@@ -40,3 +40,7 @@
 
 ## lap_sector_stats
 `lap_sector_stats` (complete laps with official sector time; join `lap_stats` on `vehicle_id, lap`): `vehicle_id` `lap` `sector`(from 1) `time_s`.
+
+## fuel_save_now
+`fuel_save_now` (per-lap lift-and-coast profile, capability gate, and empirical short-shift model; empty until a clean player lap completes):
+- `kind`(`summary`/`zone`) `rank`(0 for summary, 1+ cheapest zone first) `turn_index` `turn_name` `brake_start_m` `max_lift_m` `max_save_pct` `cost_s_per_pct` `coast_c0` `coast_c2` `motor_map_advice` `short_shift_knee_rpm` `last_coast_save_pct` `last_short_shift` `summary`.
