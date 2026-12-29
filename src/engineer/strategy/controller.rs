@@ -4,14 +4,16 @@
 //! `i18n/intl.json` fallbacks.
 
 use super::{
-    Move, PitServiceChoice,
+    Move, PitServiceChoice, SaveGoal,
     autopit::{
         self, Damage, Outcome, PitFuelMode, PitSetup, Prepared, SeenStore, setup_from_service,
     },
+    fuel_tracker::{FuelSaveCue, FuelSaveEvent, FuelSaveTracker, FuelTrackerTick, LapFeedback},
+    orders::DriverStrategyOrders,
     search::{PlanSummary, StopForecast, StopTyreAction, StrategySnapshot},
 };
 use crate::{
-    config::EngineerStyle,
+    config::{AutoFuelSaving, EngineerStyle},
     engineer::{
         answer::{
             client::{AnswerMode, AnswerRequest, ReplyLanguage},
@@ -27,7 +29,12 @@ use crate::{
             CallCheckState, CallDeadline, CallPriority, FlipKind, InvalidateTag,
             ProactiveCallCandidate, ProactiveThresholds, QueuedCall, StrategyFlipTracker,
         },
-        tool::{RaceNow, SituationHeader, ToFinish, call_text},
+        tool::{
+            RaceNow, SituationHeader, ToFinish, call_text,
+            derived::fuel_save::{
+                CarFuelCapabilities, FuelSaveProfile, ShortShiftProfile, ZoneCue,
+            },
+        },
     },
     language,
     provider::bono_cloud::GameSession,
@@ -60,6 +67,20 @@ pub enum BoxReason {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum FuelSaveSpeechKind {
+    Initiate(FuelSaveCue),
+    Propose(FuelSaveCue),
+    OnTarget(FuelSaveCue),
+    OverSavingEaseOff(FuelSaveCue),
+    OverSavingDropZone(FuelSaveCue),
+    UnderSavingTrying(FuelSaveCue),
+    SilentIgnoreNudge(FuelSaveCue),
+    SilentIgnoreBackoff,
+    TargetBanked,
+    Aborted,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum StrategySpeechKind {
     BoxNow {
         compound: Option<String>,
@@ -87,6 +108,7 @@ pub enum StrategySpeechKind {
     PitPrepFailed {
         fields: Vec<String>,
     },
+    FuelSave(FuelSaveSpeechKind),
 }
 
 impl StrategySpeechKind {
@@ -176,6 +198,7 @@ impl StrategySpeechKind {
                     t!("radio.pit_menu_incomplete": lang).to_owned()
                 }
             }
+            Self::FuelSave(kind) => fuel_save_fallback_text(kind, lang),
         }
     }
 
@@ -280,6 +303,7 @@ impl StrategySpeechKind {
                     )
                 }
             }
+            Self::FuelSave(kind) => fuel_save_moment_text(kind),
         }
     }
 }
@@ -334,11 +358,17 @@ pub enum ControllerEvent {
     /// optionally speak.
     CancelStop { speech: Option<StrategySpeech> },
     /// Emit a radio call without touching the pit menu (e.g. moderate suspension report,
-    /// mixed-compound out-lap warning, shifted projected stop).
+    /// mixed-compound out-lap warning, shifted projected stop, fuel-saving coaching).
     Speak(StrategySpeech),
+    /// Syncs whether engine-initiated (`Auto`) fuel saving is adopted into `SearchSession`'s
+    /// active `plans[0]`.
+    SetAutoSaveAdopted(bool),
+    /// Auto-backs off an unheeded engine-initiated (`Auto`) save stint to `StintFuelTarget::Push`
+    /// and clears auto-save adoption.
+    BackoffStintToPush { stint: u32 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ControllerTick {
     pub epoch: i64,
     pub race: RaceNow,
@@ -347,6 +377,16 @@ pub struct ControllerTick {
     pub strategy: Option<StrategySnapshot>,
     pub auto_prepare: bool,
     pub strategy_calls: bool,
+    pub auto_fuel_saving: AutoFuelSaving,
+    pub orders: DriverStrategyOrders,
+    pub fuel_profile: Option<FuelSaveProfile>,
+    pub fuel_capabilities: Option<CarFuelCapabilities>,
+    pub short_shift: Option<ShortShiftProfile>,
+    pub base_push_burn: Option<f64>,
+    pub uses_energy: bool,
+    pub push_margin_laps_to_target: Option<f64>,
+    pub last_lap_feedback: Option<LapFeedback>,
+    pub rival_behind_s: Option<f64>,
     /// Estimated seconds until pit entry on this lap (`None` if unknown).
     pub time_to_pit_entry_s: Option<f64>,
     pub past_pit_entry: bool,
@@ -357,9 +397,12 @@ pub struct ControllerTick {
 pub struct StrategyController {
     thresholds: ProactiveThresholds,
     flip_tracker: StrategyFlipTracker,
+    fuel_tracker: FuelSaveTracker,
     epoch: Option<i64>,
     last_lap: Option<u32>,
     last_pit_stops: u32,
+    clean_green_laps_completed: u32,
+    last_counted_feedback_lap: Option<u32>,
     in_pit_lane_stops: Option<u32>,
     staged_setup: Option<PitSetup>,
     staged_stop_lap: Option<u32>,
@@ -383,10 +426,13 @@ impl StrategyController {
         flip_tracker.commit(Some("stay out".into()), None, None);
         Self {
             flip_tracker,
+            fuel_tracker: FuelSaveTracker::new(),
             thresholds,
             epoch: None,
             last_lap: None,
             last_pit_stops: 0,
+            clean_green_laps_completed: 0,
+            last_counted_feedback_lap: None,
             in_pit_lane_stops: None,
             staged_setup: None,
             staged_stop_lap: None,
@@ -402,6 +448,11 @@ impl StrategyController {
 
     pub fn reset(&mut self) {
         *self = Self::new(self.thresholds.clone());
+    }
+
+    /// True while `FuelSaveTracker` owns fuel radio, suppressing `MomentKind::FuelMarginTight`.
+    pub fn fuel_save_active(&self) -> bool {
+        self.fuel_tracker.is_active()
     }
 
     /// Evaluates one live race tick and returns deterministic pit-prep / speech actions.
@@ -422,7 +473,17 @@ impl StrategyController {
                 self.staged_stop_lap = None;
                 events.push(ControllerEvent::CancelStop { speech: None });
             }
+            self.run_fuel_tracker(tick, None, &mut events);
             return events;
+        }
+
+        if let Some(fb) = tick.last_lap_feedback
+            && self.last_counted_feedback_lap != Some(fb.lap)
+        {
+            self.last_counted_feedback_lap = Some(fb.lap);
+            if fb.clean_green {
+                self.clean_green_laps_completed = self.clean_green_laps_completed.saturating_add(1);
+            }
         }
 
         let lap_ended = self
@@ -715,27 +776,25 @@ impl StrategyController {
                                 }
                             }
                             Move::StayOut => {
-                                self.urgent_box_lap = None;
-                                self.staged_setup = None;
-                                self.staged_stop_lap = None;
-                                self.cancelled_stop_lap =
-                                    Some((tick.race.lap, tick.race.pit_stops));
-                                prepared_this_tick = true;
-                                let speech = tick.strategy_calls.then(|| {
-                                    self.speech(
-                                        tick,
-                                        StrategySpeechKind::StayOut,
-                                        CallPriority::Urgent,
-                                        CallDeadline::PitEntryThisLap,
-                                        vec![InvalidateTag::OurPitStop],
-                                        Some(move_id),
-                                    )
-                                });
                                 if self.stop_requested {
+                                    self.urgent_box_lap = None;
+                                    self.staged_setup = None;
+                                    self.staged_stop_lap = None;
+                                    self.cancelled_stop_lap =
+                                        Some((tick.race.lap, tick.race.pit_stops));
                                     self.stop_requested = false;
+                                    prepared_this_tick = true;
+                                    let speech = tick.strategy_calls.then(|| {
+                                        self.speech(
+                                            tick,
+                                            StrategySpeechKind::StayOut,
+                                            CallPriority::Urgent,
+                                            CallDeadline::PitEntryThisLap,
+                                            vec![InvalidateTag::OurPitStop],
+                                            Some(move_id),
+                                        )
+                                    });
                                     events.push(ControllerEvent::CancelStop { speech });
-                                } else if let Some(speech) = speech {
-                                    events.push(ControllerEvent::Speak(speech));
                                 }
                             }
                             Move::StayOutSave { .. } => {
@@ -924,7 +983,186 @@ impl StrategyController {
             });
         }
 
+        // 7. Closed-loop fuel/VE saving tracker (runs alongside PulseTracker; suppresses
+        // FuelMarginTight while active).
+        self.run_fuel_tracker(tick, fresh_strategy, &mut events);
+
         events
+    }
+
+    fn run_fuel_tracker(
+        &mut self,
+        tick: &ControllerTick,
+        fresh_strategy: Option<&StrategySnapshot>,
+        events: &mut Vec<ControllerEvent>,
+    ) {
+        let mode = if tick.strategy_calls {
+            tick.auto_fuel_saving
+        } else {
+            AutoFuelSaving::Off
+        };
+        let ft_tick = FuelTrackerTick {
+            epoch: tick.epoch,
+            lap: tick.race.lap,
+            pit_stops: tick.race.pit_stops,
+            in_pit_lane: tick.race.in_pit_lane,
+            finished_or_retired: tick.race.finished_or_retired,
+            clean_green_laps_completed: self.clean_green_laps_completed,
+            mode,
+            strategy: fresh_strategy,
+            orders: &tick.orders,
+            profile: tick.fuel_profile.as_ref(),
+            capabilities: tick.fuel_capabilities.as_ref(),
+            short_shift: tick.short_shift.as_ref(),
+            base_push_burn: tick.base_push_burn,
+            uses_energy: tick.uses_energy,
+            push_margin_laps_to_target: tick.push_margin_laps_to_target,
+            last_lap: tick.last_lap_feedback,
+            rival_behind_s: tick.rival_behind_s,
+        };
+        for event in self.fuel_tracker.tick(&ft_tick) {
+            match event {
+                FuelSaveEvent::AutoInitiate { cue } => {
+                    events.push(ControllerEvent::SetAutoSaveAdopted(true));
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(cue)),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::Proposed { cue } => {
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Propose(cue)),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::OnTarget { cue } => {
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OnTarget(cue)),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(1),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::OverSavingEaseOff { cue } => {
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingEaseOff(
+                                cue,
+                            )),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::OverSavingDropZone { cue } => {
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingDropZone(
+                                cue,
+                            )),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::UnderSavingTrying { cue } => {
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::UnderSavingTrying(
+                                cue,
+                            )),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::SilentIgnoreNudge { cue } => {
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreNudge(
+                                cue,
+                            )),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::AutoBackoff { stint } => {
+                    events.push(ControllerEvent::BackoffStintToPush { stint });
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreBackoff),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::TargetBanked { clear_adoption, .. } => {
+                    if clear_adoption {
+                        events.push(ControllerEvent::SetAutoSaveAdopted(false));
+                    }
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::TargetBanked),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::Aborted { clear_adoption, .. } => {
+                    if clear_adoption {
+                        events.push(ControllerEvent::SetAutoSaveAdopted(false));
+                    }
+                    if tick.strategy_calls {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Aborted),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
+                FuelSaveEvent::SyncAdoption(adopted) => {
+                    events.push(ControllerEvent::SetAutoSaveAdopted(adopted));
+                }
+            }
+        }
     }
 
     fn speech(
@@ -1003,6 +1241,215 @@ fn localize_pit_fields_for_tts(fields: &[String], lang: &str) -> Option<String> 
         mapped.push(ja);
     }
     Some(mapped.join("、"))
+}
+
+fn fmt_pct_for_tts(pct: f64) -> String {
+    let rounded = (pct * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{:.0}", rounded.round())
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
+fn localize_zones_for_tts(zones: &[ZoneCue], lang: &str) -> Option<String> {
+    if zones.is_empty() {
+        return None;
+    }
+    if is_japanese(lang) {
+        let parts: Vec<String> = zones
+            .iter()
+            .take(3)
+            .map(|z| {
+                let label = if !z.name.contains(|c: char| c.is_ascii_alphabetic())
+                    && !z.name.trim().is_empty()
+                {
+                    z.name.clone()
+                } else {
+                    format!("ターン{}", z.turn_index)
+                };
+                format!("{label}で{:.0}メートル", z.lift_m)
+            })
+            .collect();
+        return Some(parts.join("、"));
+    }
+    let parts: Vec<String> = zones
+        .iter()
+        .take(3)
+        .map(|z| format!("{} {:.0} m", z.name, z.lift_m))
+        .collect();
+    Some(parts.join(", "))
+}
+
+fn append_fuel_cue_suffixes(base: String, cue: &FuelSaveCue, lang: &str) -> String {
+    let mut out = base;
+    if cue.motor_map_step_up {
+        out.push(' ');
+        out.push_str(t!("radio.fuel_save_motor_map_suffix": lang));
+    }
+    if let Some(rpm) = cue.short_shift_rpm {
+        out.push(' ');
+        out.push_str(&t!("radio.fuel_save_short_shift_suffix": lang, rpm = rpm));
+    }
+    out
+}
+
+fn fuel_save_fallback_text(kind: &FuelSaveSpeechKind, lang: &str) -> String {
+    match kind {
+        FuelSaveSpeechKind::Initiate(cue) => {
+            let pct = fmt_pct_for_tts(cue.save_pct);
+            let base = match localize_zones_for_tts(&cue.zones, lang) {
+                Some(zones) => t!("radio.fuel_save_initiate": lang, pct = pct, zones = zones),
+                None => t!("radio.fuel_save_initiate_no_zones": lang, pct = pct),
+            };
+            append_fuel_cue_suffixes(base, cue, lang)
+        }
+        FuelSaveSpeechKind::Propose(cue) => {
+            let pct = fmt_pct_for_tts(cue.save_pct);
+            t!("radio.fuel_save_propose": lang, pct = pct)
+        }
+        FuelSaveSpeechKind::OnTarget(_) => t!("radio.fuel_save_on_target": lang).to_owned(),
+        FuelSaveSpeechKind::OverSavingEaseOff(cue) => {
+            let pct = fmt_pct_for_tts(cue.save_pct);
+            t!("radio.fuel_save_over_saving": lang, pct = pct)
+        }
+        FuelSaveSpeechKind::OverSavingDropZone(cue) => {
+            let pct = fmt_pct_for_tts(cue.save_pct);
+            match localize_zones_for_tts(&cue.zones, lang) {
+                Some(zones) => t!("radio.fuel_save_drop_zone": lang, pct = pct, zones = zones),
+                None => t!("radio.fuel_save_drop_zone_no_zones": lang, pct = pct),
+            }
+        }
+        FuelSaveSpeechKind::UnderSavingTrying(cue) => {
+            let pct = fmt_pct_for_tts(cue.save_pct);
+            let base = match localize_zones_for_tts(&cue.zones, lang) {
+                Some(zones) => t!("radio.fuel_save_under_saving": lang, pct = pct, zones = zones),
+                None => t!("radio.fuel_save_under_saving_no_zones": lang, pct = pct),
+            };
+            append_fuel_cue_suffixes(base, cue, lang)
+        }
+        FuelSaveSpeechKind::SilentIgnoreNudge(cue) => {
+            let pct = fmt_pct_for_tts(cue.save_pct);
+            t!("radio.fuel_save_silent_nudge": lang, pct = pct)
+        }
+        FuelSaveSpeechKind::SilentIgnoreBackoff => {
+            t!("radio.fuel_save_silent_backoff": lang).to_owned()
+        }
+        FuelSaveSpeechKind::TargetBanked => t!("radio.fuel_save_target_banked": lang).to_owned(),
+        FuelSaveSpeechKind::Aborted => t!("radio.fuel_save_aborted": lang).to_owned(),
+    }
+}
+
+fn fuel_save_moment_text(kind: &FuelSaveSpeechKind) -> String {
+    let fmt_zones = |zones: &[ZoneCue]| {
+        zones
+            .iter()
+            .take(3)
+            .map(|z| format!("{} ({:.0} m early)", z.name, z.lift_m))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let extras = |cue: &FuelSaveCue| {
+        let mut s = String::new();
+        if cue.motor_map_step_up {
+            s.push_str(" Also raise VM_ELECTRIC_MOTOR_MAP by one click.");
+        }
+        if let Some(rpm) = cue.short_shift_rpm {
+            s.push_str(&format!(" Also short-shift around {rpm} RPM."));
+        }
+        s
+    };
+    match kind {
+        FuelSaveSpeechKind::Initiate(cue) => {
+            let unit = if cue.uses_energy { "% VE/lap" } else { "L/lap" };
+            let goal = match cue.goal {
+                SaveGoal::SkipFinalSplash => "skip the final splash stop",
+                SaveGoal::CutStopAcrossRace => "cut a pit stop",
+                SaveGoal::BridgeToEvent => "bridge to the target stop",
+                SaveGoal::DriverOrder => "hit the driver fuel target",
+            };
+            let zones = fmt_zones(&cue.zones);
+            let zone_clause = if zones.is_empty() {
+                String::new()
+            } else {
+                format!(" Lift at {zones}.")
+            };
+            format!(
+                "Fuel saving initiated for stint {} to {goal}: save {:.1}% (target {:.2} {unit}).{zone_clause}{}",
+                cue.stint,
+                cue.save_pct,
+                cue.target_burn,
+                extras(cue),
+            )
+        }
+        FuelSaveSpeechKind::Propose(cue) => {
+            let gain = cue
+                .gain_s
+                .map(|g| format!(" (~{g:.0} s gain)"))
+                .unwrap_or_default();
+            format!(
+                "Fuel-saving offer for stint {}: saving {:.1}% cuts a stop{gain}. Ask if the pilot wants to save fuel; push plan stays active until confirmed.",
+                cue.stint, cue.save_pct
+            )
+        }
+        FuelSaveSpeechKind::OnTarget(cue) => format!(
+            "Fuel saving confirmation: pilot is right on the {:.1}% target for stint {}. Keep that lift.",
+            cue.save_pct, cue.stint
+        ),
+        FuelSaveSpeechKind::OverSavingEaseOff(cue) => format!(
+            "Pilot is over-lifting and losing pace: ease off slightly to hit {:.1}% saving.",
+            cue.save_pct
+        ),
+        FuelSaveSpeechKind::OverSavingDropZone(cue) => {
+            let zones = fmt_zones(&cue.zones);
+            if zones.is_empty() {
+                format!(
+                    "Fuel margin improved: ease back to {:.1}% saving.",
+                    cue.save_pct
+                )
+            } else {
+                format!(
+                    "Fuel margin improved: only need {:.1}% saving now, drop extra lifts and keep {zones}.",
+                    cue.save_pct
+                )
+            }
+        }
+        FuelSaveSpeechKind::UnderSavingTrying(cue) => {
+            let zones = fmt_zones(&cue.zones);
+            let zone_clause = if zones.is_empty() {
+                String::new()
+            } else {
+                format!(" Lift earlier at {zones}.")
+            };
+            format!(
+                "Pilot is coasting but still short of the {:.1}% saving target.{zone_clause}{}",
+                cue.save_pct,
+                extras(cue)
+            )
+        }
+        FuelSaveSpeechKind::SilentIgnoreNudge(cue) => {
+            let zones = fmt_zones(&cue.zones);
+            let zone_clause = if zones.is_empty() {
+                String::new()
+            } else {
+                format!(" at {zones}")
+            };
+            format!(
+                "Still on push burn: lift{zone_clause} to save {:.1}%, or we will plan the extra stop.",
+                cue.save_pct
+            )
+        }
+        FuelSaveSpeechKind::SilentIgnoreBackoff => {
+            "Fuel saving backed off: staying on push pace this stint and planning the regular stops."
+                .into()
+        }
+        FuelSaveSpeechKind::TargetBanked => {
+            "Fuel target banked: pilot is free to push flat out.".into()
+        }
+        FuelSaveSpeechKind::Aborted => {
+            "Fuel saving aborted due to strategy shift: back to normal push pace.".into()
+        }
+    }
 }
 
 fn box_now_plans(snap: &StrategySnapshot) -> Vec<PlanSummary> {
@@ -1521,6 +1968,16 @@ mod tests {
             strategy: None,
             auto_prepare: true,
             strategy_calls: true,
+            auto_fuel_saving: AutoFuelSaving::Auto,
+            orders: DriverStrategyOrders::default(),
+            fuel_profile: None,
+            fuel_capabilities: None,
+            short_shift: None,
+            base_push_burn: None,
+            uses_energy: false,
+            push_margin_laps_to_target: None,
+            last_lap_feedback: None,
+            rival_behind_s: None,
             time_to_pit_entry_s: Some(45.0),
             past_pit_entry: false,
             lang: "en".into(),
@@ -2019,6 +2476,112 @@ mod tests {
             StrategySpeechKind::PitPrepFailed {
                 fields: vec!["tyres".into()],
             },
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: vec![ZoneCue {
+                    turn_index: 1,
+                    name: "Turn 1".into(),
+                    lift_m: 150.0,
+                    save_pct: 3.0,
+                }],
+                motor_map_step_up: true,
+                short_shift_rpm: Some(6800),
+                gain_s: Some(15.0),
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: Some(15.0),
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Propose(FuelSaveCue {
+                goal: SaveGoal::CutStopAcrossRace,
+                stint: 1,
+                save_pct: 3.5,
+                target_burn: 3.38,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: Some(14.0),
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OnTarget(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingEaseOff(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingDropZone(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 2.0,
+                target_burn: 3.43,
+                uses_energy: true,
+                zones: vec![ZoneCue {
+                    turn_index: 4,
+                    name: "Roggia".into(),
+                    lift_m: 100.0,
+                    save_pct: 2.0,
+                }],
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::UnderSavingTrying(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 5.0,
+                target_burn: 3.32,
+                uses_energy: true,
+                zones: vec![ZoneCue {
+                    turn_index: 1,
+                    name: "Turn 1".into(),
+                    lift_m: 150.0,
+                    save_pct: 3.0,
+                }],
+                motor_map_step_up: false,
+                short_shift_rpm: Some(6800),
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreNudge(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreBackoff),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::TargetBanked),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Aborted),
         ];
         for lang in LANGS {
             for kind in &kinds {
@@ -2292,6 +2855,109 @@ mod tests {
             StrategySpeechKind::PitPrepFailed {
                 fields: vec!["unknown_custom_field".into()],
             },
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: vec![
+                    ZoneCue {
+                        turn_index: 1,
+                        name: "Turn 1".into(),
+                        lift_m: 150.0,
+                        save_pct: 3.0,
+                    },
+                    ZoneCue {
+                        turn_index: 4,
+                        name: "Roggia".into(),
+                        lift_m: 75.0,
+                        save_pct: 1.5,
+                    },
+                ],
+                motor_map_step_up: true,
+                short_shift_rpm: Some(6800),
+                gain_s: Some(15.0),
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Propose(FuelSaveCue {
+                goal: SaveGoal::CutStopAcrossRace,
+                stint: 1,
+                save_pct: 3.5,
+                target_burn: 3.38,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: Some(12.0),
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OnTarget(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingEaseOff(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OverSavingDropZone(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 2.0,
+                target_burn: 3.43,
+                uses_energy: true,
+                zones: vec![ZoneCue {
+                    turn_index: 1,
+                    name: "Turn 1".into(),
+                    lift_m: 100.0,
+                    save_pct: 2.0,
+                }],
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::UnderSavingTrying(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 5.0,
+                target_burn: 3.32,
+                uses_energy: true,
+                zones: vec![ZoneCue {
+                    turn_index: 8,
+                    name: "Ascari".into(),
+                    lift_m: 100.0,
+                    save_pct: 2.5,
+                }],
+                motor_map_step_up: false,
+                short_shift_rpm: Some(6800),
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreNudge(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 1,
+                save_pct: 4.0,
+                target_burn: 3.36,
+                uses_energy: true,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            })),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::SilentIgnoreBackoff),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::TargetBanked),
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Aborted),
         ];
         for kind in &cases {
             let text = kind.fallback_text("ja");
@@ -3158,6 +3824,130 @@ mod tests {
             )),
             "cancelled BoxNow must clear staged_setup so lap-end top-up does not run: {ev11:?}"
         );
+    }
+
+    #[test]
+    fn stay_out_save_returning_to_stay_out_on_target_banked_never_speaks_urgent_stay_out() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let save_move = Move::StayOutSave {
+            goal: SaveGoal::SkipFinalSplash,
+            plan: super::super::StintFuelPlan::single_stint(1, 3.5),
+        };
+        let mut adv = PlanSummary {
+            r#move: save_move.clone(),
+            rank: 1,
+            expected: Expected {
+                races: 512,
+                pos_mean: 2.0,
+                pos_p10: 1.0,
+                pos_p90: 3.0,
+                laps_mean: 30.0,
+                time_s_mean: 2985.0,
+                time_s_p10: 2980.0,
+                time_s_p90: 2990.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: Some(LeadDelta {
+                pos_mean: 0.5,
+                pos_se: 0.1,
+                time_s_mean: 15.0,
+                time_s_se: 1.0,
+            }),
+            lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 2,
+            hinges_on: Vec::new(),
+            follows: None,
+            outlap_traffic: None,
+        };
+        // Feed 3 clean green laps so certainty gate passes.
+        for lap in 1..=3_u32 {
+            let mut t = base_tick(lap + 1);
+            t.last_lap_feedback = Some(LapFeedback {
+                lap,
+                clean_green: true,
+                actual_burn: Some(3.5),
+                obs: Default::default(),
+            });
+            t.strategy = Some(StrategySnapshot {
+                at_s: f64::from(lap) * 100.0,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 3,
+                plans: vec![stay_plan(None)],
+                advisory_save: Some(adv.clone()),
+                rivals: Vec::new(),
+            });
+            let ev = ctrl.tick(&t);
+            if lap == 3 {
+                assert!(
+                    ev.iter()
+                        .any(|e| matches!(e, ControllerEvent::SetAutoSaveAdopted(true))),
+                    "expected AutoInitiate on 3rd clean green lap: {ev:?}"
+                );
+            }
+        }
+        assert!(ctrl.fuel_save_active());
+
+        // Worker adopts StayOutSave into plans[0], committing it in flip_tracker.
+        adv.held_for = 3;
+        let mut t5 = base_tick(5);
+        t5.push_margin_laps_to_target = Some(-0.4);
+        t5.strategy = Some(StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![adv.clone(), stay_plan(None)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(ctrl.tick(&t5).is_empty());
+
+        // Target banked across 2 snapshots while plans[0] returns to StayOut: must emit
+        // SetAutoSaveAdopted(false) + TargetBanked and NEVER an urgent StrategySpeechKind::StayOut.
+        for (lap, at_s) in [(6_u32, 600.0), (7, 700.0)] {
+            let mut t = base_tick(lap);
+            t.push_margin_laps_to_target = Some(0.4);
+            t.strategy = Some(StrategySnapshot {
+                at_s,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 3,
+                plans: vec![stay_plan(None)],
+                advisory_save: None,
+                rivals: Vec::new(),
+            });
+            let ev = ctrl.tick(&t);
+            assert!(
+                !ev.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::Speak(StrategySpeech {
+                        kind: StrategySpeechKind::StayOut,
+                        ..
+                    }) | ControllerEvent::CancelStop { .. }
+                )),
+                "returning from StayOutSave to StayOut must never speak urgent StayOut: {ev:?}"
+            );
+            if lap == 7 {
+                assert!(ev.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::SetAutoSaveAdopted(false)
+                )));
+                assert!(ev.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::Speak(StrategySpeech {
+                        kind: StrategySpeechKind::FuelSave(FuelSaveSpeechKind::TargetBanked),
+                        ..
+                    })
+                )));
+            }
+        }
+        assert!(!ctrl.fuel_save_active());
     }
 
     #[tokio::test]

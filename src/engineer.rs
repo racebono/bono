@@ -1741,8 +1741,58 @@ impl Engineer {
             .as_ref()
             .map_or((0, 0), |w| (w.state.step, w.state.level));
         let strategy_snap = tool.strategy();
+        let cal_snap = tool.calibration();
+        let orders = tool.orders();
+        let uses_energy = progress
+            .fuel_profile
+            .as_ref()
+            .map(|p| p.uses_energy)
+            .or_else(|| cal_snap.as_ref().map(|c| c.uses_energy))
+            .unwrap_or(false);
+        let base_push_burn = cal_snap
+            .as_ref()
+            .map(|c| c.use_per_lap.mean)
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .or_else(|| progress.fuel_profile.as_ref().map(|p| p.lap_burn));
+        let last_lap_feedback = progress.last_lap.and_then(|ll| {
+            let lap = u32::try_from(ll.lap).ok()?;
+            let clean_green = ll.green && ll.invalid != Some(true);
+            let actual_burn = if uses_energy {
+                ll.energy_used_pct
+            } else {
+                ll.fuel_used_l
+            };
+            let obs = progress
+                .last_lap_saving_obs
+                .filter(|&(vid, l, _)| vid == ll.vehicle && l == ll.lap)
+                .map(|(_, _, obs)| obs)
+                .unwrap_or_default();
+            Some(crate::engineer::strategy::fuel_tracker::LapFeedback {
+                lap,
+                clean_green,
+                actual_burn,
+                obs,
+            })
+        });
+        let push_margin_laps_to_target = progress
+            .pulse
+            .as_ref()
+            .and_then(|pulse| pulse.fuel_margin_laps);
+        let rival_behind_s = progress
+            .pulse
+            .as_ref()
+            .and_then(|pulse| pulse.rival_behind.as_ref())
+            .and_then(|rival| rival.gap_s);
         let pit_service = sim.and_then(|s| s.pit());
-        let (auto_prepare, strategy_calls, style, corner_names, auto_session, lang_code) = {
+        let (
+            auto_prepare,
+            strategy_calls,
+            auto_fuel_saving,
+            style,
+            corner_names,
+            auto_session,
+            lang_code,
+        ) = {
             let config_now = config.get();
             let strategy_calls = *config_now.strategy_calls();
             let auto_prepare =
@@ -1754,6 +1804,7 @@ impl Engineer {
             (
                 auto_prepare,
                 strategy_calls,
+                *config_now.auto_fuel_saving(),
                 *config_now.engineer_style(),
                 *config_now.corner_names(),
                 *config_now.auto_session(),
@@ -1769,6 +1820,16 @@ impl Engineer {
             strategy: strategy_snap,
             auto_prepare,
             strategy_calls,
+            auto_fuel_saving,
+            orders,
+            fuel_profile: progress.fuel_profile.clone(),
+            fuel_capabilities: progress.fuel_capabilities.clone(),
+            short_shift: progress.short_shift.clone(),
+            base_push_burn,
+            uses_energy,
+            push_margin_laps_to_target,
+            last_lap_feedback,
+            rival_behind_s,
             time_to_pit_entry_s,
             past_pit_entry,
             lang: lang_code,
@@ -1788,14 +1849,24 @@ impl Engineer {
             race.phase.as_deref(),
             None | Some("green" | "full_course_yellow")
         );
-        let new_tyres_left = tool.calibration().and_then(|cal| cal.new_tyres_left);
-        let fuel_margin_laps = tool
-            .strategy_orders_margin_laps();
+        let new_tyres_left = cal_snap.and_then(|cal| cal.new_tyres_left);
+        let fuel_margin_laps = tool.strategy_orders_margin_laps();
         let transcript = self.background_transcript(auto_session, sim_id);
         let pilot_asked = self.pilot_asked;
         let has_pit = pit_tool.is_some();
 
         for event in events {
+            match event {
+                ControllerEvent::SetAutoSaveAdopted(adopted) => {
+                    tool.set_auto_save_adopted(adopted);
+                    continue;
+                }
+                ControllerEvent::BackoffStintToPush { stint } => {
+                    tool.backoff_stint_to_push(stint);
+                    continue;
+                }
+                _ => {}
+            }
             let call_id = self.strategy.next_id();
             let followup_id = self.strategy.next_id();
             let tx = self.strategy.ready_tx.clone();
@@ -1966,6 +2037,8 @@ impl Engineer {
                     ControllerEvent::Speak(speech) => {
                         render(speech, None, call_id).await;
                     }
+                    ControllerEvent::SetAutoSaveAdopted(_)
+                    | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             });
             self.strategy.tasks.push(handle);
@@ -2010,6 +2083,7 @@ impl Engineer {
             analyst_call_active: calling,
             turn_active: self.turn.is_some() || self.scheduled.is_some() || self.talking || hearing,
             recent_analyst_rival_stop_s: None,
+            fuel_save_active: self.strategy.controller.fuel_save_active(),
             ..self.quiet
         };
         let lease = self.cloud_lease(rt);

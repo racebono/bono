@@ -3182,6 +3182,7 @@ fn benchmark_pr1_controller_recordings() {
                     time_to_pit_entry_s: Some(45.0),
                     past_pit_entry: false,
                     lang: "en".into(),
+                    ..ControllerTick::default()
                 };
                 events.extend(controller.tick(&tick));
             }
@@ -3238,6 +3239,8 @@ fn benchmark_pr1_controller_recordings() {
                         }
                         summary.events_log.push(format!("L{current_lap}: CANCEL"));
                     }
+                    ControllerEvent::SetAutoSaveAdopted(_)
+                    | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             }
             prev_stops = stops_done;
@@ -3263,6 +3266,7 @@ fn benchmark_pr1_controller_recordings() {
                 time_to_pit_entry_s: Some(45.0),
                 past_pit_entry: false,
                 lang: "en".into(),
+                ..ControllerTick::default()
             };
             // Pre-PR-1 had no finished_or_retired check (would keep ticking).
             summary.base_dnf_calls += 1;

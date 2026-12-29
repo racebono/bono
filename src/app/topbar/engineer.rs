@@ -2,7 +2,7 @@
 
 use crate::{
     app::topbar::{SETUP_COLOR, combo, section_header},
-    config::{ArrayStr, Config, EngineerStyle, ModelProvider},
+    config::{ArrayStr, AutoFuelSaving, Config, EngineerStyle, ModelProvider},
     language,
 };
 use bono_i18n::t;
@@ -144,6 +144,31 @@ fn behavior_toggles(ui: &mut egui::Ui, config: &mut Config) {
                 .on_hover_text(t!("engineer.auto_prepare_pit_stops_hover"))
                 .changed()
             })
+    });
+    ui.add_enabled_ui(strategy_on, |ui| {
+        config.maybe_update(|raw| {
+            let name = |mode: &AutoFuelSaving| match mode {
+                AutoFuelSaving::Auto => t!("engineer.auto_fuel_saving_auto"),
+                AutoFuelSaving::Propose => t!("engineer.auto_fuel_saving_propose"),
+                AutoFuelSaving::Off => t!("engineer.auto_fuel_saving_off"),
+            };
+            combo(
+                ui,
+                "engineer_auto_fuel_saving",
+                t!("engineer.auto_fuel_saving"),
+                *raw.auto_fuel_saving(),
+                &mut raw.auto_fuel_saving,
+                [
+                    AutoFuelSaving::Auto,
+                    AutoFuelSaving::Propose,
+                    AutoFuelSaving::Off,
+                ]
+                .map(|m| (m, name(&m).to_owned())),
+                |mode| name(mode).into(),
+            )
+            .on_hover_text(t!("engineer.auto_fuel_saving_hover"))
+            .changed()
+        });
     });
 }
 

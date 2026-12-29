@@ -353,13 +353,36 @@ impl Engineer {
             .and_then(|s| s.orders().fuel_margin_laps)
     }
 
-    #[cfg(test)]
     pub fn orders(&self) -> DriverStrategyOrders {
         self.inner
             .shared
             .strategy
             .as_ref()
             .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
+    }
+
+    /// Adopts (`true`) or clears (`false`) engine-initiated (`Auto`) fuel saving in `SearchSession`.
+    /// Non-blocking channel send + atomic store.
+    pub fn set_auto_save_adopted(&self, adopted: bool) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            strategy.send(worker::WorkerMsg::SetAutoSaveAdopted(adopted));
+        }
+    }
+
+    /// Auto-backs off an unheeded engine-initiated (`Auto`) saving stint to `StintFuelTarget::Push`
+    /// and clears auto-save adoption. Brief mutex lock + non-blocking channel send.
+    pub fn backoff_stint_to_push(&self, stint: u32) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            let _ = strategy.modify_orders(|orders, current_stint, _| {
+                if current_stint == stint {
+                    orders
+                        .stint_fuel
+                        .insert(stint, super::strategy::orders::StintFuelTarget::Push);
+                }
+                Ok(())
+            });
+            strategy.send(worker::WorkerMsg::SetAutoSaveAdopted(false));
+        }
     }
 
     /// Scopes on-demand raw-table schema output to `sim` (e.g. `"lmu"`, `"iracing"`, `"rrre"`).

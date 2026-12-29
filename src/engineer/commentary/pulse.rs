@@ -199,6 +199,8 @@ pub struct QuietState {
     pub last_qa_finished_s: Option<f64>,
     /// The analyst last looked at a rival's stop
     pub recent_analyst_rival_stop_s: Option<f64>,
+    /// `FuelSaveTracker` currently owns fuel radio, suppressing `MomentKind::FuelMarginTight`.
+    pub fuel_save_active: bool,
 }
 
 /// The starting values, to be tuned on recordings
@@ -1012,7 +1014,7 @@ impl Session {
         }
         if s.is_race() {
             self.follow_gaps(s, lap.green, t);
-            if clean && !quiet.analyst_running {
+            if clean && !quiet.analyst_running && !quiet.fuel_save_active {
                 self.follow_margin(s, t);
             }
             if lap.lap == 2 && !self.settle_called {
@@ -1273,7 +1275,9 @@ impl Session {
                 false => t.keep_s,
             };
             let finished = s.player_finished && raised.kind != MomentKind::ChequeredFlag;
-            now - raised.at_s <= keep && !finished && told(raised, s, t).is_some()
+            let suppressed_fuel =
+                quiet.fuel_save_active && raised.kind == MomentKind::FuelMarginTight;
+            now - raised.at_s <= keep && !finished && !suppressed_fuel && told(raised, s, t).is_some()
         });
         let first = self.waiting.first()?.at_s;
         let urgent = self.waiting.iter().any(|raised| raised.bypasses);
@@ -2401,5 +2405,35 @@ mod tests {
         );
         run.played(&moment);
         assert_eq!(run.wait(200), None);
+    }
+
+    #[test]
+    fn fuel_margin_tight_suppressed_while_fuel_save_tracker_active() {
+        let mut run = Run::new("lmu", "race");
+        run.s.fuel_margin_laps = Some(0.8);
+        let _ = run.end_lap(100.0, false);
+
+        // While FuelSaveTracker owns fuel radio, dropping margin below tight threshold must NOT
+        // raise MomentKind::FuelMarginTight.
+        run.quiet.fuel_save_active = true;
+        run.s.fuel_margin_laps = Some(0.05);
+        assert_eq!(run.end_lap(101.0, false), None);
+        assert_eq!(
+            run.wait(5),
+            None,
+            "FuelMarginTight must stay suppressed while fuel_save_active is true"
+        );
+
+        // Once FuelSaveTracker is no longer active, tight margin resumes normally.
+        run.quiet.fuel_save_active = false;
+        let moment = run
+            .end_lap(101.5, false)
+            .or_else(|| run.wait(5))
+            .expect("FuelMarginTight must fire once fuel_save_active becomes false");
+        assert!(
+            moment.kinds.contains(&MomentKind::FuelMarginTight),
+            "expected FuelMarginTight, got {:?}",
+            moment.kinds
+        );
     }
 }

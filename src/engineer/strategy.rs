@@ -7,6 +7,7 @@ pub mod autopit;
 pub mod calibration;
 pub mod controller;
 pub mod digest;
+pub mod fuel_tracker;
 pub mod math;
 #[cfg(test)]
 mod offline;
@@ -407,15 +408,6 @@ impl Move {
     /// `StayOutSave`).
     pub fn stays_out(&self) -> bool {
         matches!(self, Self::StayOut | Self::StayOutSave { .. })
-    }
-
-    /// The per-stint fuel saving plan carried by this move, if any.
-    pub fn save_plan(&self) -> Option<&StintFuelPlan> {
-        match self {
-            Self::StayOutSave { plan, .. } => Some(plan),
-            Self::BoxNow(service) => service.post_stop_plan.as_ref(),
-            _ => None,
-        }
     }
 }
 

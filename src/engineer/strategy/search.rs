@@ -3918,6 +3918,7 @@ mod tests {
             time_to_pit_entry_s: Some(45.0),
             past_pit_entry: false,
             lang: "en".into(),
+            ..ControllerTick::default()
         };
         let ev = ctrl.tick(&tick);
         assert_eq!(ev.len(), 1, "expected single approaching-stop stage event: {ev:?}");
