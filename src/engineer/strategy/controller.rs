@@ -326,6 +326,7 @@ pub struct StrategyController {
     stop_requested: bool,
     urgent_box_lap: Option<(u32, u32)>,
     terminal_box_lap: Option<(u32, u32)>,
+    cancelled_stop_lap: Option<(u32, u32)>,
     /// Ignore any `StrategySnapshot` with `at_s <= min_strategy_at_s` after a pit visit (except a
     /// `WakeEvent::OurStopFinished` snapshot at `at_s >= min_strategy_at_s`) so a stale pre-stop
     /// `BoxNow` snapshot cannot trigger on pit exit before the post-stop search publishes.
@@ -352,6 +353,7 @@ impl StrategyController {
             stop_requested: false,
             urgent_box_lap: None,
             terminal_box_lap: None,
+            cancelled_stop_lap: None,
             min_strategy_at_s: None,
             reported_suspension_pct: None,
             warned_mixed_pit_stops: None,
@@ -400,6 +402,7 @@ impl StrategyController {
             self.stop_requested = false;
             self.urgent_box_lap = None;
             self.terminal_box_lap = None;
+            self.cancelled_stop_lap = None;
             if !was_in_pit_lane {
                 self.min_strategy_at_s = Some(tick.race.session_time_s);
             }
@@ -509,10 +512,9 @@ impl StrategyController {
                         )
                     };
                 // On a puncture, never overwrite LMU's automatic flat-tyre replacement with
-                // `no_change` (which could come from a pre-flat `KeepTyres` fuel-splash snapshot).
-                if reason == BoxReason::Flat && setup.tyres.as_deref() == Some("no_change") {
-                    setup.tyres = None;
-                    compound = None;
+                // `no_change` (whole-set or partial `tyres_by_corner` with `None` corners).
+                if reason == BoxReason::Flat {
+                    strip_no_change_for_flat(&mut setup, &mut compound);
                 }
                 self.terminal_box_lap = Some((tick.race.lap, tick.race.pit_stops));
                 self.urgent_box_lap = Some((tick.race.lap, tick.race.pit_stops));
@@ -674,6 +676,11 @@ impl StrategyController {
                             }
                             Move::StayOut => {
                                 self.urgent_box_lap = None;
+                                self.staged_setup = None;
+                                self.staged_stop_lap = None;
+                                self.cancelled_stop_lap =
+                                    Some((tick.race.lap, tick.race.pit_stops));
+                                prepared_this_tick = true;
                                 let speech = tick.strategy_calls.then(|| {
                                     self.speech(
                                         tick,
@@ -791,7 +798,11 @@ impl StrategyController {
             }
 
             // Approaching-stop staging while staying out (1..=3 laps out, high share).
+            // Skip on the same lap a `BoxNow` was just cancelled to `StayOut` so a `Normal`
+            // approaching call neither races `CancelStop` on `pit_lock` nor supersedes the
+            // urgent `"Stay out"` radio call.
             if !prepared_this_tick
+                && self.cancelled_stop_lap != Some((tick.race.lap, tick.race.pit_stops))
                 && matches!(top.r#move, Move::StayOut)
                 && let Some(follows) = &top.follows
             {
@@ -964,6 +975,44 @@ fn service_compound_name(service: &PitServiceChoice) -> Option<String> {
         .map(|fit| fit.compound.name.clone())
 }
 
+/// Returns the compound name staged by `setup` (checking `tyres` first, then `tyres_by_corner`
+/// for scrubbed/used or partial sets), or `None` for `KeepTyres` / `no_change`.
+fn setup_compound_name(setup: &PitSetup) -> Option<String> {
+    if let Some(tyres) = setup.tyres.as_deref() {
+        return (!tyres.eq_ignore_ascii_case("no_change")).then(|| tyres.to_owned());
+    }
+    setup.tyres_by_corner.as_ref().and_then(|corners| {
+        corners
+            .by_corner()
+            .into_iter()
+            .flatten()
+            .next()
+            .map(|fit| fit.compound.clone())
+    })
+}
+
+/// On a puncture (`BoxReason::Flat` / `forbid_no_change`), clears whole-set `no_change` and any
+/// partial `tyres_by_corner` containing `None` corners (which `autopit::corner_change` sends as
+/// `TyreRequest::NoChange`) so LMU's automatic flat-tyre replacement is never overwritten.
+fn strip_no_change_for_flat(setup: &mut PitSetup, compound: &mut Option<String>) {
+    let whole_no_change = setup
+        .tyres
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("no_change"));
+    let partial_no_change = setup
+        .tyres_by_corner
+        .as_ref()
+        .is_some_and(|corners| corners.by_corner().iter().any(Option::is_none));
+    if whole_no_change {
+        setup.tyres = None;
+        *compound = None;
+    }
+    if partial_no_change {
+        setup.tyres_by_corner = None;
+        *compound = None;
+    }
+}
+
 /// Async pit preparation abstraction for [`execute_prepare_with_fallback`] so unit tests can mock
 /// `autopit::prepare` cleanly without a running game.
 pub trait PitPreparer: Send + Sync {
@@ -1055,10 +1104,11 @@ fn resolve_short_fill_setup(
 
 /// Executes `primary` preparation, and on `Outcome::Incomplete` with non-empty failed menu
 /// fields walks the remaining `#2`/`#3` `BoxNow` plans in `fallback_plans` once each until one
-/// succeeds; if all fail (or `primary` failed only on `request_stop` / HTTP with `failed` empty),
-/// preserves `primary`'s menu and returns its failed field names so the pilot can be warned on
-/// radio. When `forbid_no_change` is true (e.g. a flat tyre), `#2`/`#3` fallback plans never
-/// overwrite LMU's automatic flat replacement with `no_change`.
+/// succeeds. If `primary` failed only on `request_stop` / HTTP with `failed` empty, skips
+/// `#2`/`#3` so a valid `#1` menu is not overwritten; if all candidates fail, returns `primary`'s
+/// failed field names so the pilot can be warned on radio. When `forbid_no_change` is true (e.g.
+/// a flat tyre), `#2`/`#3` fallback plans never overwrite LMU's automatic flat replacement with
+/// `no_change` (whole-set or partial `tyres_by_corner` with `None` corners).
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_prepare_with_fallback(
     preparer: &dyn PitPreparer,
@@ -1075,11 +1125,7 @@ pub async fn execute_prepare_with_fallback(
     {
         primary = resolve_short_fill_setup(primary, service, to_finish, fuel_margin_laps);
     }
-    let primary_compound = primary
-        .tyres
-        .as_deref()
-        .filter(|t| !t.eq_ignore_ascii_case("no_change"))
-        .map(str::to_owned);
+    let primary_compound = setup_compound_name(&primary);
     let for_this_lap = primary.for_this_lap;
     let first = preparer.prepare(primary, fuel_only, press_anyway).await;
     if first.outcome != Outcome::Incomplete || fuel_only || first.failed.is_empty() {
@@ -1112,9 +1158,8 @@ pub async fn execute_prepare_with_fallback(
             fuel_margin_laps,
         );
         let mut alt_compound = service_compound_name(service);
-        if forbid_no_change && alt_setup.tyres.as_deref() == Some("no_change") {
-            alt_setup.tyres = None;
-            alt_compound = None;
+        if forbid_no_change {
+            strip_no_change_for_flat(&mut alt_setup, &mut alt_compound);
         }
         let attempt = preparer.prepare(alt_setup, false, press_anyway).await;
         if attempt.outcome != Outcome::Incomplete {
@@ -1147,6 +1192,27 @@ pub fn format_urgent_prep_failed_followup(
     }
     .fallback_text(lang);
     format!("{box_text} {failed_text}")
+}
+
+/// Formats a corrected localized box call when an urgent `< 18 s` `BoxNow` call was queued ahead
+/// of pit preparation and `#2`/`#3` fallback succeeded with a different spoken compound. Returns
+/// `None` when preparation failed or the spoken fallback text is unchanged (e.g. same compound,
+/// or `Flat`/`Damage` calls whose localized phrase omits compound).
+pub fn format_urgent_compound_correction(
+    sent: &StrategySpeech,
+    result: &PrepareResult,
+) -> Option<String> {
+    if result.prepared.outcome == Outcome::Incomplete {
+        return None;
+    }
+    let mut updated = sent.clone();
+    let _ = apply_prepare_outcome(&mut updated, result);
+    if updated.kind == sent.kind {
+        return None;
+    }
+    let prev = sent.kind.fallback_text(&sent.lang);
+    let next = updated.kind.fallback_text(&updated.lang);
+    (next != prev).then_some(next)
 }
 
 /// Applies the pit-preparation outcome to `speech`, returning an optional spoken warning suffix.
@@ -2870,5 +2936,287 @@ mod tests {
             }
             other => panic!("expected Speak, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stay_out_flip_clears_staging_and_does_not_race_same_tick_approaching_stop() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // L10: BoxNow(Wet) fires and requests stop
+        let mut t10_box = base_tick(10);
+        t10_box.strategy = Some(StrategySnapshot {
+            at_s: 1000.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_plan(1, wet(), true)],
+            rivals: Vec::new(),
+        });
+        assert_eq!(ctrl.tick(&t10_box).len(), 1);
+
+        // Later on L10: flips back to StayOut with approaching stop L12 Medium (2 laps out).
+        // Must emit ONLY CancelStop(StayOut) on this tick (no same-tick ApproachingStop racing
+        // pit_lock or superseding urgent StayOut!), and must clear stale Wet staged_setup.
+        let mut t10_stay = base_tick(10);
+        t10_stay.race.session_time_s = 1015.0;
+        t10_stay.strategy = Some(StrategySnapshot {
+            at_s: 1015.0,
+            wake_event: WakeEvent::WeatherChanged,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                share: 0.95,
+                lap_p10: 11,
+                lap_median: 12,
+                lap_p90: 13,
+                compound: medium(),
+                compound_share: 1.0,
+            }))],
+            rivals: Vec::new(),
+        });
+        let ev_stay = ctrl.tick(&t10_stay);
+        assert_eq!(
+            ev_stay.len(),
+            1,
+            "StayOut flip must not race same-tick ApproachingStop: {ev_stay:?}"
+        );
+        assert!(matches!(
+            &ev_stay[0],
+            ControllerEvent::CancelStop {
+                speech: Some(StrategySpeech {
+                    kind: StrategySpeechKind::StayOut,
+                    ..
+                })
+            }
+        ));
+
+        // On L11 with no approaching stop (follows shifted far away), Section 6 must NOT send a
+        // stale fuel_only top-up for the cancelled Wet BoxNow!
+        let mut t11 = base_tick(11);
+        t11.strategy = Some(StrategySnapshot {
+            at_s: 1100.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                share: 0.95,
+                lap_p10: 19,
+                lap_median: 20,
+                lap_p90: 21,
+                compound: medium(),
+                compound_share: 1.0,
+            }))],
+            rivals: Vec::new(),
+        });
+        let ev11 = ctrl.tick(&t11);
+        assert!(
+            !ev11.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    fuel_only: true,
+                    ..
+                }
+            )),
+            "cancelled BoxNow must clear staged_setup so lap-end top-up does not run: {ev11:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn used_tyre_primary_preserves_spoken_compound_and_flat_clears_partial_tyres_by_corner() {
+        use super::super::TyreFit;
+
+        struct CapturePreparer {
+            seen: std::sync::Mutex<Vec<PitSetup>>,
+            outcomes: std::sync::Mutex<std::collections::VecDeque<Prepared>>,
+        }
+        impl PitPreparer for CapturePreparer {
+            fn prepare(
+                &self,
+                setup: PitSetup,
+                _fuel_only: bool,
+                _press_anyway: bool,
+            ) -> BoxFuture<'_, Prepared> {
+                self.seen.lock().unwrap().push(setup);
+                let next = self.outcomes.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { next })
+            }
+        }
+
+        // Part A: scrubbed/used #1 set populates `tyres_by_corner` (tyres == None). Succeeding on
+        // #1 must preserve `Some("Wet")` on `BoxNow.compound` instead of wiping it to `None`.
+        let used_wet = TyreFit {
+            compound: wet(),
+            used_tread_pct: Some(82.0),
+        };
+        let used_service = PitServiceChoice {
+            tyres: [
+                Some(used_wet.clone()),
+                Some(used_wet.clone()),
+                Some(used_wet.clone()),
+                Some(used_wet),
+            ],
+            fuel: FuelTarget::ToFlag,
+            repair_bodywork: false,
+        };
+        let used_primary = setup_from_service(&used_service, true, None, None, None, None, None);
+        assert!(used_primary.tyres.is_none());
+        assert!(used_primary.tyres_by_corner.is_some());
+        let ok_prep = CapturePreparer {
+            seen: std::sync::Mutex::new(Vec::new()),
+            outcomes: std::sync::Mutex::new(std::collections::VecDeque::from([Prepared {
+                outcome: Outcome::Set,
+                failed: Vec::new(),
+                held_back: false,
+                pressed: true,
+            }])),
+        };
+        let res = execute_prepare_with_fallback(
+            &ok_prep,
+            used_primary,
+            &[],
+            &ToFinish::default(),
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+        let mut speech = urgent_speech("en", Some(45.0));
+        let suffix = apply_prepare_outcome(&mut speech, &res);
+        assert!(suffix.is_none());
+        assert_eq!(
+            speech.kind,
+            StrategySpeechKind::BoxNow {
+                compound: Some("Wet".into()),
+                reason: BoxReason::Strategy,
+            },
+            "used-tyre #1 set must preserve spoken compound name: {res:?}"
+        );
+
+        // Part B: BoxReason::Flat with a partial fronts-only BoxNow must clear `tyres_by_corner`
+        // so `corner_change` never sends `NoChange` to a punctured rear corner (both #1 and #2).
+        let partial_service = PitServiceChoice {
+            tyres: [
+                Some(TyreFit {
+                    compound: medium(),
+                    used_tread_pct: None,
+                }),
+                Some(TyreFit {
+                    compound: medium(),
+                    used_tread_pct: None,
+                }),
+                None,
+                None,
+            ],
+            fuel: FuelTarget::ToFlag,
+            repair_bodywork: false,
+        };
+        let partial_plan = PlanSummary {
+            r#move: Move::BoxNow(partial_service.clone()),
+            ..box_plan(1, medium(), false)
+        };
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let mut flat_tick = base_tick(14);
+        flat_tick.race.tire_flat_or_detached = true;
+        flat_tick.strategy = Some(StrategySnapshot {
+            at_s: 1400.0,
+            wake_event: WakeEvent::Damage,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![partial_plan.clone()],
+            rivals: Vec::new(),
+        });
+        let ev_flat = ctrl.tick(&flat_tick);
+        match &ev_flat[0] {
+            ControllerEvent::PrepareAndSpeak { setup, .. } => {
+                assert!(
+                    setup.tyres_by_corner.is_none() && setup.tyres.is_none(),
+                    "flat tyre must clear partial tyres_by_corner containing None corners: {setup:?}"
+                );
+            }
+            other => panic!("expected PrepareAndSpeak, got {other:?}"),
+        }
+
+        // Also check #2 fallback with forbid_no_change == true strips partial tyres_by_corner.
+        let flat_prep = CapturePreparer {
+            seen: std::sync::Mutex::new(Vec::new()),
+            outcomes: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Prepared {
+                    outcome: Outcome::Incomplete,
+                    failed: vec!["tyres".into()],
+                    held_back: true,
+                    pressed: false,
+                },
+                Prepared {
+                    outcome: Outcome::Set,
+                    failed: Vec::new(),
+                    held_back: false,
+                    pressed: true,
+                },
+            ])),
+        };
+        let _ = execute_prepare_with_fallback(
+            &flat_prep,
+            PitSetup {
+                fuel_mode: PitFuelMode::ToFinish,
+                fuel_leave_l: None,
+                energy_leave_pct: None,
+                tyres: Some("Wet".into()),
+                tyres_by_corner: None,
+                repair: None,
+                for_this_lap: true,
+            },
+            &[box_plan(1, wet(), true), partial_plan],
+            &ToFinish::default(),
+            None,
+            false,
+            true,
+            true,
+        )
+        .await;
+        let seen = flat_prep.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[1].tyres_by_corner.is_none() && seen[1].tyres.is_none(),
+            "flat-tyre #2 fallback must clear partial tyres_by_corner: {:?}",
+            seen[1]
+        );
+
+        // Part C: Urgent <18s compound correction emits updated phrase only when #2/#3 changed
+        // the spoken compound (and stays silent when compound matched or on Flat where text is
+        // identical).
+        let sent_wet = urgent_speech("en", Some(10.0));
+        let same_ok = PrepareResult {
+            prepared: Prepared {
+                outcome: Outcome::Set,
+                failed: Vec::new(),
+                held_back: false,
+                pressed: true,
+            },
+            applied_compound: Some(Some("Wet".into())),
+            failed_fields: Vec::new(),
+        };
+        assert_eq!(format_urgent_compound_correction(&sent_wet, &same_ok), None);
+
+        let fallback_hard = PrepareResult {
+            applied_compound: Some(Some("Hard".into())),
+            ..same_ok.clone()
+        };
+        let corrected = format_urgent_compound_correction(&sent_wet, &fallback_hard);
+        assert!(
+            corrected.as_deref().is_some_and(|s| s.contains("Hard")),
+            "expected Hard compound correction follow-up, got: {corrected:?}"
+        );
+
+        let mut sent_flat = sent_wet;
+        sent_flat.kind = StrategySpeechKind::BoxNow {
+            compound: Some("Wet".into()),
+            reason: BoxReason::Flat,
+        };
+        assert_eq!(
+            format_urgent_compound_correction(&sent_flat, &fallback_hard),
+            None,
+            "Flat fallback text omits compound and must not emit duplicate speech"
+        );
     }
 }

@@ -552,7 +552,8 @@ impl SearchSession {
             for fuel in &fuels {
                 for &repair_bodywork in repairs {
                     // A stop that keeps the set must still be wanted for fuel or a repair
-                    if set.is_none() && !repair_bodywork && stops_left == 0 {
+                    if set.is_none() && !repair_bodywork && stops_left == 0 && safety_fuel_laps > 0
+                    {
                         continue;
                     }
                     let service = match set {
@@ -3313,6 +3314,33 @@ mod tests {
                 .iter()
                 .all(|m| matches!(m, Move::BoxNow(s) if s.repair_bodywork)),
             "parts_detached root moves must require bodywork repair: {:?}",
+            sess.moves()
+        );
+    }
+
+    #[test]
+    fn safety_empty_tank_under_fuel_saving_keeps_fuel_only_stop_even_when_stops_left_is_zero() {
+        // Penultimate lap (laps_left = 1): measured burn = 4.0, fuel = 3.8 -> safety_fuel_laps = 0
+        // (must box for fuel), while SavePct(25) lowers target burn to 3.0 -> fuel_laps = 1 ->
+        // stops_left = 0. With 0 new dry tyres left, BoxNow(keep, ToFlag) must remain legal!
+        let mut car = us(medium());
+        car.laps = 25;
+        car.fuel = 3.8;
+        car.burn_per_lap = 4.0;
+        let mut root = race(RaceLength::Laps { total: 26 }, dry(), vec![car]);
+        root.inventory.new_dry_left = Some(0);
+        let sess = session(root, calibration(1.0), dry_forecast()).with_orders(
+            DriverStrategyOrders {
+                default_fuel: StintFuelTarget::SavePct(25.0),
+                ..DriverStrategyOrders::default()
+            },
+            1,
+        );
+        assert!(
+            sess.moves()
+                .iter()
+                .any(|m| matches!(m, Move::BoxNow(s) if s.tyres.iter().all(Option::is_none))),
+            "measured safety_fuel_laps == 0 under fuel saving must retain BoxNow(keep) fuel stop: {:?}",
             sess.moves()
         );
     }

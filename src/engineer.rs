@@ -61,7 +61,8 @@ use strategy::{
         ControllerEvent, ControllerTick, LivePitPreparer, NORMAL_MOTIVATION_TIMEOUT,
         SpeechContext, StrategyController, StrategySpeech,
         URGENT_MOTIVATION_TIMEOUT, URGENT_PIT_DEADLINE_S, apply_prepare_outcome,
-        execute_prepare_with_fallback, format_urgent_prep_failed_followup, render_strategy_speech,
+        execute_prepare_with_fallback, format_urgent_compound_correction,
+        format_urgent_prep_failed_followup, render_strategy_speech,
     },
 };
 use timeline::Timeline;
@@ -1938,6 +1939,10 @@ impl Engineer {
                                         &sent.lang,
                                     );
                                     let _ = tx.send(sent.to_queued_call(followup_id, combined));
+                                } else if let Some(corrected) =
+                                    format_urgent_compound_correction(&sent, &result)
+                                {
+                                    let _ = tx.send(sent.to_queued_call(followup_id, corrected));
                                 }
                             } else if let Some(s) = &mut speech {
                                 if let Some(secs) = &mut s.time_to_pit_entry_s {
