@@ -264,7 +264,7 @@ impl Handle {
         }
         let is_final = lock(&self.published.strategy)
             .as_ref()
-            .and_then(|s| s.plans.first())
+            .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
             .is_some_and(|p| p.follows.is_none());
         let state = lock(&self.published.orders);
         matches!(
@@ -732,13 +732,14 @@ impl Worker {
                 orders_reroot = true;
             }
             if stint_advanced || inbox.our_stop_finished {
-                // Clear stale pre-stop strategy snapshot (e.g. an in-lap `BoxNow` call),
-                // advisory hold counts, and stint-1 auto-save adoption until the post-stop root
-                // finishes its first published batch.
+                // Clear stale pre-stop strategy snapshot (e.g. an in-lap `BoxNow` call) and
+                // advisory hold counts until the post-stop root finishes its first published
+                // batch. Clear `auto_save_adopted` only when `stint_advanced` (a real pit stop,
+                // NOT a drive-through penalty where `pit_stops` is unchanged).
                 self.search = None;
                 self.prev_best = None;
                 self.prev_advisory = None;
-                if self.auto_save_adopted {
+                if stint_advanced && self.auto_save_adopted {
                     self.auto_save_adopted = false;
                     self.published
                         .auto_save_adopted
@@ -2690,6 +2691,145 @@ mod tests {
         assert!(
             worker.fuel_profile.is_none(),
             "stale FuelProfile from prior session before new-session Live must not leak"
+        );
+    }
+
+    #[test]
+    fn drive_through_preserves_auto_save_adopted_and_box_now_does_not_mark_stint1_final() {
+        use super::super::orders::{DriverStrategyOrders, StintFuelTarget};
+        use super::super::search::{Expected, PlanSummary, StopForecast, StopTyreAction, StrategySnapshot};
+        use super::super::{FuelTarget, Move, PitServiceChoice};
+
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, config(16), published.clone());
+        let mut s1 = live("race", 100.0, false);
+        s1.our_pit_stops = 0;
+        let mut inbox1 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(s1.clone()),
+                wakes: Vec::new(),
+            },
+            &mut inbox1,
+        );
+        worker.step(inbox1);
+
+        // Adopt saving on stint 1.
+        let mut inbox_adopt = Inbox::default();
+        worker.take(WorkerMsg::SetAutoSaveAdopted(true), &mut inbox_adopt);
+        worker.step(inbox_adopt);
+        assert!(worker.auto_save_adopted);
+
+        // Serve a drive-through penalty (`OurStopFinished` arrives, `our_pit_stops` stays 0):
+        // must NOT clear `auto_save_adopted` because stint 1 did not end!
+        let mut s_dt = s1;
+        s_dt.at_s = 160.0;
+        s_dt.our_pit_stops = 0;
+        let mut inbox_dt = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(s_dt),
+                wakes: vec![WakeEvent::OurStopFinished],
+            },
+            &mut inbox_dt,
+        );
+        worker.step(inbox_dt);
+        assert!(
+            worker.auto_save_adopted && published.auto_save_adopted.load(Ordering::Acquire),
+            "drive-through penalty (OurStopFinished with unchanged pit_stops) must NOT clear auto_save_adopted"
+        );
+
+        // Handle::fuel_saving_active() must not misclassify stint 1 as final when BoxNow(follows: None)
+        // leads plans[0] while StayOut still has `follows: Some(lap 20)`.
+        published.auto_save_adopted.store(false, Ordering::Release);
+        {
+            let mut st = lock(&published.orders);
+            st.orders = DriverStrategyOrders {
+                default_fuel: StintFuelTarget::Push,
+                final_stint_fuel: Some(StintFuelTarget::SavePct(3.0)),
+                ..DriverStrategyOrders::default()
+            };
+            st.current_stint = 1;
+        }
+        *lock(&published.strategy) = Some(StrategySnapshot {
+            at_s: 200.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 64,
+            moves_evaluated: 2,
+            plans: vec![
+                PlanSummary {
+                    r#move: Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag)),
+                    rank: 1,
+                    expected: Expected {
+                        races: 64,
+                        pos_mean: 1.0,
+                        pos_p10: 1.0,
+                        pos_p90: 1.0,
+                        laps_mean: 20.0,
+                        time_s_mean: 1000.0,
+                        time_s_p10: 995.0,
+                        time_s_p90: 1005.0,
+                        p_dry: 0.0,
+                        p_out_of_tyres: 0.0,
+                    },
+                    lead_over_next: None,
+                    lead_over_distinct_call: None,
+                    leaves_on_wets: None,
+                    lead_over_stay_out: None,
+                    stay_out_over_dry_cap: false,
+                    lead_over_other_kind: None,
+                    held_for: 2,
+                    hinges_on: Vec::new(),
+                    follows: None,
+                    outlap_traffic: None,
+                },
+                PlanSummary {
+                    r#move: Move::StayOut,
+                    rank: 2,
+                    expected: Expected {
+                        races: 64,
+                        pos_mean: 2.0,
+                        pos_p10: 1.0,
+                        pos_p90: 3.0,
+                        laps_mean: 20.0,
+                        time_s_mean: 1005.0,
+                        time_s_p10: 1000.0,
+                        time_s_p90: 1010.0,
+                        p_dry: 0.0,
+                        p_out_of_tyres: 0.0,
+                    },
+                    lead_over_next: None,
+                    lead_over_distinct_call: None,
+                    leaves_on_wets: None,
+                    lead_over_stay_out: None,
+                    stay_out_over_dry_cap: false,
+                    lead_over_other_kind: None,
+                    held_for: 0,
+                    hinges_on: Vec::new(),
+                    follows: Some(StopForecast {
+                        share: 0.9,
+                        lap_p10: 19,
+                        lap_median: 20,
+                        lap_p90: 21,
+                        compound: super::super::Compound::from_name("Medium"),
+                        compound_share: 0.9,
+                        tyre_action: StopTyreAction::FullSet,
+                    }),
+                    outlap_traffic: None,
+                },
+            ],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let (send, _recv) = mpsc::channel();
+        let handle = Handle {
+            send,
+            published,
+            thread: None,
+        };
+        assert!(
+            !handle.fuel_saving_active(),
+            "BoxNow(follows: None) on stint 1 must not trigger final_stint_fuel in Handle::fuel_saving_active()"
         );
     }
 }

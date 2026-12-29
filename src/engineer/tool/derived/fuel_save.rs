@@ -862,12 +862,14 @@ impl FuelSaveProfile {
             .ranked_zones
             .iter()
             .enumerate()
-            .filter(|(zi, _)| save_alloc[*zi] > 0.05)
-            .map(|(zi, z)| ZoneCue {
-                turn_index: z.turn_index,
-                name: z.name.clone(),
-                lift_m: (lift_alloc[zi] / 5.0).round() * 5.0,
-                save_pct: save_alloc[zi],
+            .filter_map(|(zi, z)| {
+                let lift_m = (lift_alloc[zi] / 5.0).round() * 5.0;
+                (save_alloc[zi] > 0.05 && lift_m >= 5.0).then(|| ZoneCue {
+                    turn_index: z.turn_index,
+                    name: z.name.clone(),
+                    lift_m,
+                    save_pct: save_alloc[zi],
+                })
             })
             .collect();
         cues.sort_by(|a, b| b.save_pct.total_cmp(&a.save_pct));
@@ -2138,5 +2140,67 @@ mod tests {
             (pct - 10.0).abs() < 0.05,
             "expected push-equivalent 10.0% save (saved / (lap_burn + saved)), got {pct:.4}%"
         );
+    }
+
+    #[test]
+    fn zones_for_target_never_emits_zero_meter_lift_cue() {
+        let profile = FuelSaveProfile {
+            curve: vec![
+                CurvePoint {
+                    save_pct: 0.0,
+                    dt_ideal_s: 0.0,
+                    dt_fixed_s: 0.0,
+                },
+                CurvePoint {
+                    save_pct: 1.7,
+                    dt_ideal_s: 0.08,
+                    dt_fixed_s: 0.16,
+                },
+            ],
+            s_max: 1.7,
+            ranked_zones: vec![
+                RankedZone {
+                    turn_index: 1,
+                    name: "Turn 1".into(),
+                    brake_start_m: 900.0,
+                    max_lift_m: 100.0,
+                    max_save_pct: 1.0,
+                    best_cost_s_per_pct: 0.03,
+                    steps: vec![LiftStep {
+                        lift_m: 100.0,
+                        save_pct: 1.0,
+                        dt_ideal_s: 0.03,
+                        dt_fixed_s: 0.06,
+                    }],
+                },
+                RankedZone {
+                    turn_index: 2,
+                    name: "Turn 2".into(),
+                    brake_start_m: 2000.0,
+                    max_lift_m: 25.0,
+                    max_save_pct: 0.70,
+                    best_cost_s_per_pct: 0.05,
+                    steps: vec![LiftStep {
+                        lift_m: 25.0,
+                        save_pct: 0.70,
+                        dt_ideal_s: 0.035,
+                        dt_fixed_s: 0.07,
+                    }],
+                },
+            ],
+            uses_energy: false,
+            lap_burn: 3.5,
+            wot_burn_rate: 0.05,
+        };
+        // Remainder on Turn 2 is 0.06% (> 0.05% threshold) -> frac = 0.06 / 0.70 -> lift = 2.14 m,
+        // which rounds to 0 m. `zones_for_target` must filter out any cue rounding to < 5 m.
+        let cues = profile.zones_for_target(1.06);
+        assert!(!cues.is_empty());
+        for cue in &cues {
+            assert!(
+                cue.lift_m >= 5.0,
+                "zones_for_target must never emit a 0 m lift cue: {cues:?}"
+            );
+        }
     }
 }

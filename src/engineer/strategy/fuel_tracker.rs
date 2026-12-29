@@ -129,8 +129,9 @@ pub fn compute_push_margin_laps_to_target(
         .filter(|f| f.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
-    let top = strategy.and_then(|s| s.plans.first());
-    let is_final_stint = top.is_some_and(|p| p.follows.is_none());
+    let stay_plan = strategy.and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()));
+    let top = stay_plan.or_else(|| strategy.and_then(|s| s.plans.first()));
+    let is_final_stint = stay_plan.is_some_and(|p| p.follows.is_none());
     let flag_laps = laps_to_flag.filter(|n| n.is_finite() && *n > 0.0);
 
     let target_laps = if is_final_stint {
@@ -311,7 +312,7 @@ impl FuelSaveTracker {
 
         let is_final_stint = tick
             .strategy
-            .and_then(|s| s.plans.first())
+            .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
             .is_some_and(|p| p.follows.is_none());
         let driver_target = tick
             .orders
@@ -489,6 +490,16 @@ impl FuelSaveTracker {
                     .is_none_or(|prev| snap.at_s > prev + 1e-6))
         {
             self.awaiting_adopted_snapshot = false;
+        }
+
+        // Defensive re-sync: if we are already past initial adoption confirmation (`!awaiting`)
+        // yet the worker published an unadopted snapshot (`advisory_save.is_some()`), re-sync
+        // adoption immediately so tracker and worker never stay desynchronized.
+        if !self.awaiting_adopted_snapshot && !top_is_save && snap.advisory_save.is_some() {
+            self.awaiting_adopted_snapshot = true;
+            self.adopted_snap_at_s = Some(snap.at_s);
+            events.push(FuelSaveEvent::SyncAdoption(true));
+            return;
         }
 
         // Check TargetBanked dual gate before Aborted so banking cleanly reports TargetBanked
@@ -2267,6 +2278,140 @@ mod tests {
         assert!(
             margin.abs() < 0.05,
             "MinLap(10) with follows.lap_median=20 at lap 8 must measure against 13 laps (margin ~0.0), not lap 10 (margin +10.0): got {margin:.3}"
+        );
+    }
+
+    #[test]
+    fn active_auto_resyncs_adoption_if_worker_publishes_unadopted_advisory_snapshot() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let mut tracker = FuelSaveTracker::new();
+        // Adopt saving and confirm adoption (`awaiting_adopted_snapshot == false`).
+        let s0 = snap_advisory(400.0, 1, 3.5, 14.0, 2, 0.0, 0.05);
+        assert!(matches!(
+            tracker
+                .tick(&make_tick(4, 0, AutoFuelSaving::Auto, Some(&s0), &orders, &profile))
+                .as_slice(),
+            [FuelSaveEvent::AutoInitiate { .. }]
+        ));
+        let s_adopted = snap_active(450.0, 1, 3.5, 0.0, None);
+        assert!(tracker
+            .tick(&make_tick(
+                4,
+                0,
+                AutoFuelSaving::Auto,
+                Some(&s_adopted),
+                &orders,
+                &profile,
+            ))
+            .is_empty());
+
+        // Suppose worker lost adoption (e.g. after a drive-through) and now publishes an unadopted
+        // snapshot (`plans[0] = StayOut`, `advisory_save = Some(StayOutSave)`). Tracker must
+        // immediately re-emit `SyncAdoption(true)` instead of staying desynchronized!
+        let s_desync = snap_advisory(550.0, 1, 3.5, 14.0, 2, 0.0, 0.05);
+        let ev = tracker.tick(&make_tick(
+            5,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&s_desync),
+            &orders,
+            &profile,
+        ));
+        assert_eq!(
+            ev,
+            vec![FuelSaveEvent::SyncAdoption(true)],
+            "ActiveAuto seeing unadopted advisory_save snapshot must re-emit SyncAdoption(true)"
+        );
+    }
+
+    #[test]
+    fn box_now_leading_on_one_stop_stint1_does_not_trigger_final_stint_order_or_bypass_stop_lap() {
+        use super::super::{FuelTarget, PitServiceChoice};
+        use super::super::orders::StopLapOrder;
+
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders {
+            default_fuel: StintFuelTarget::Push,
+            final_stint_fuel: Some(StintFuelTarget::SavePct(3.0)),
+            stop_lap: Some(StopLapOrder::ExactLap(20)),
+            ..DriverStrategyOrders::default()
+        };
+        let follows_20 = Some(StopForecast {
+            share: 0.9,
+            lap_p10: 19,
+            lap_median: 20,
+            lap_p90: 21,
+            compound: Compound::from_name("Medium"),
+            compound_share: 0.9,
+            tyre_action: StopTyreAction::FullSet,
+        });
+        // 1-stop race on stint 1: BoxNow takes the only stop (`follows: None`), while StayOut
+        // still has a planned stop at lap 20 (`follows: Some(20)`). Stint 1 is NOT final!
+        let snap = StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![
+                plan_summary(
+                    Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag)),
+                    0.0,
+                    2.0,
+                    2,
+                    None,
+                ),
+                plan_summary(Move::StayOut, 0.0, 0.0, 0, follows_20),
+            ],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+
+        let mut tracker = FuelSaveTracker::new();
+        let _ = tracker.tick(&make_tick(
+            12,
+            0,
+            AutoFuelSaving::Off,
+            Some(&snap),
+            &orders,
+            &profile,
+        ));
+        assert_eq!(
+            tracker.state(),
+            FuelSaveState::Idle,
+            "BoxNow(follows: None) leading on 1-stop stint 1 must NOT activate final_stint_fuel on stint 1"
+        );
+
+        // And compute_push_margin_laps_to_target must use ExactLap(20) (9 laps from lap 12), NOT
+        // 45 laps_to_flag!
+        let margin = compute_push_margin_laps_to_target(
+            Some(32.6),
+            Some(3.50),
+            12,
+            Some(0.0),
+            Some(45.0),
+            &orders,
+            Some(&snap),
+        )
+        .expect("margin to ExactLap(20)");
+        assert!(
+            margin >= 0.30,
+            "BoxNow(follows: None) on stint 1 must not misclassify as final stint and bypass ExactLap(20): got {margin:.3}"
+        );
+        orders.stop_lap = None;
+        let margin_follows = compute_push_margin_laps_to_target(
+            Some(32.6),
+            Some(3.50),
+            12,
+            Some(0.0),
+            Some(45.0),
+            &orders,
+            Some(&snap),
+        )
+        .expect("margin to StayOut follows=20");
+        assert!(
+            margin_follows >= 0.30,
+            "without stop_lap, non-final stint with BoxNow leading must measure to StayOut follows=20: got {margin_follows:.3}"
         );
     }
 }

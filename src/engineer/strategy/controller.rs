@@ -392,6 +392,9 @@ pub struct ControllerTick {
     /// Estimated seconds until pit entry on this lap (`None` if unknown).
     pub time_to_pit_entry_s: Option<f64>,
     pub past_pit_entry: bool,
+    /// True while an earlier Urgent strategy call is still in flight or parked unstarted in the
+    /// scheduler/line, so normal `FuelSaveTracker` transitions are deferred rather than dropped.
+    pub urgent_pending: bool,
     pub lang: String,
 }
 
@@ -990,13 +993,14 @@ impl StrategyController {
         }
 
         // 7. Closed-loop fuel/VE saving tracker (runs alongside PulseTracker; suppresses
-        // FuelMarginTight while active). When an Urgent radio call was already emitted on this
-        // tick:
-        // - If `BoxNow` leads, run the tracker only so it can perform its silent `SyncAdoption`
-        //   cleanup without emitting competing Normal speech.
-        // - Otherwise (e.g., `CancelStop` / `MixedCompounds`), defer the tracker to the next tick
-        //   so one-shot transitions (`AutoInitiate`, `Proposed`, `TargetBanked`, `Aborted`) are
-        //   never committed with their radio call permanently swallowed.
+        // FuelMarginTight while active). When an Urgent radio call was emitted on this tick or is
+        // still in flight / waiting unstarted (`tick.urgent_pending`):
+        // - If `BoxNow` leads AND the tracker is already `ActiveAuto`, run the tracker solely so
+        //   it can perform silent `SyncAdoption` cleanup without competing Normal speech.
+        // - Otherwise (e.g., `Idle` / `Proposed` / `ActiveDriverOrder` on `BoxNow`, or `CancelStop`
+        //   / `MixedCompounds` / pending urgent), defer the tracker so one-shot transitions
+        //   (`AutoInitiate`, `Proposed`, `TargetBanked`, `Aborted`) are never committed with their
+        //   radio call dropped or swallowed.
         let has_urgent_event = events.iter().any(|e| match e {
             ControllerEvent::PrepareAndSpeak {
                 speech: Some(s), ..
@@ -1005,11 +1009,13 @@ impl StrategyController {
             | ControllerEvent::Speak(s) => s.priority == CallPriority::Urgent,
             _ => false,
         });
+        let urgent_busy = has_urgent_event || tick.urgent_pending;
         let box_now_leads = fresh_strategy
             .and_then(|s| s.plans.first())
             .is_some_and(|p| matches!(p.r#move, Move::BoxNow(_)));
-        if !has_urgent_event || box_now_leads {
-            self.run_fuel_tracker(tick, fresh_strategy, has_urgent_event, &mut events);
+        if !urgent_busy || (box_now_leads && self.fuel_tracker.state() == FuelSaveState::ActiveAuto)
+        {
+            self.run_fuel_tracker(tick, fresh_strategy, urgent_busy, &mut events);
         }
 
         events
@@ -2014,6 +2020,7 @@ mod tests {
             rival_behind_s: None,
             time_to_pit_entry_s: Some(45.0),
             past_pit_entry: false,
+            urgent_pending: false,
             lang: "en".into(),
         }
     }
@@ -4530,6 +4537,146 @@ mod tests {
                     if matches!(s.kind, StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(_)))
             )),
             "deferred tick must speak FuelSave(Initiate) without losing the call: {ev_next:?}"
+        );
+    }
+
+    #[test]
+    fn urgent_box_now_tick_does_not_silently_adopt_idle_fuel_tracker() {
+        use super::super::{FuelTarget, Move, PitServiceChoice, SaveGoal, StintFuelPlan};
+        use crate::config::AutoFuelSaving;
+        use crate::engineer::tool::derived::fuel_save::{CurvePoint, FuelSaveProfile};
+
+        let profile = FuelSaveProfile {
+            curve: vec![
+                CurvePoint {
+                    save_pct: 0.0,
+                    dt_ideal_s: 0.0,
+                    dt_fixed_s: 0.0,
+                },
+                CurvePoint {
+                    save_pct: 6.0,
+                    dt_ideal_s: 0.2,
+                    dt_fixed_s: 0.5,
+                },
+            ],
+            s_max: 6.0,
+            ranked_zones: Vec::new(),
+            uses_energy: false,
+            lap_burn: 3.5,
+            wot_burn_rate: 0.05,
+        };
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        for lap in 1..=3_u32 {
+            let mut t = base_tick(lap);
+            t.auto_fuel_saving = AutoFuelSaving::Auto;
+            t.fuel_profile = Some(profile.clone());
+            t.base_push_burn = Some(3.5);
+            t.last_lap_feedback = Some(super::super::fuel_tracker::LapFeedback {
+                lap,
+                clean_green: true,
+                actual_burn: Some(3.5),
+                obs: Default::default(),
+            });
+            let _ = ctrl.tick(&t);
+        }
+
+        // Urgent BoxNow at plans[0] alongside qualifying StayOutSave in advisory_save while
+        // tracker is Idle -> must NOT silently adopt saving with swallowed Initiate speech!
+        let mut t4 = base_tick(4);
+        t4.auto_fuel_saving = AutoFuelSaving::Auto;
+        t4.fuel_profile = Some(profile);
+        t4.base_push_burn = Some(3.5);
+        t4.strategy = Some(StrategySnapshot {
+            at_s: 400.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![PlanSummary {
+                r#move: Move::BoxNow(PitServiceChoice::new_set(medium(), FuelTarget::ToFlag)),
+                rank: 1,
+                expected: expected(),
+                lead_over_next: None,
+                lead_over_distinct_call: Some(LeadDelta {
+                    time_s_mean: 12.0,
+                    time_s_se: 0.5,
+                    pos_mean: 1.0,
+                    pos_se: 0.1,
+                }),
+                leaves_on_wets: Some(false),
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: true,
+                lead_over_other_kind: None,
+                held_for: 2,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: Some(PlanSummary {
+                r#move: Move::StayOutSave {
+                    goal: SaveGoal::SkipFinalSplash,
+                    plan: StintFuelPlan::single_stint(1, 3.5),
+                },
+                rank: 1,
+                expected: expected(),
+                lead_over_next: Some(LeadDelta {
+                    time_s_mean: 14.0,
+                    time_s_se: 0.5,
+                    pos_mean: 1.0,
+                    pos_se: 0.1,
+                }),
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 2,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }),
+            rivals: Vec::new(),
+        });
+        let ev4 = ctrl.tick(&t4);
+        assert!(
+            !ev4.contains(&ControllerEvent::SetAutoSaveAdopted(true)) && !ctrl.fuel_save_active(),
+            "urgent BoxNow tick while tracker is Idle must NOT silently adopt saving without speaking Initiate: {ev4:?}"
+        );
+
+        // Next tick: even after switching to StayOut, while `urgent_pending` is true (urgent call
+        // still in flight / waiting unstarted), tracker must still defer; once `urgent_pending`
+        // clears, it adopts AND speaks Initiate!
+        let mut t5 = base_tick(4);
+        t5.race.session_time_s = 405.0;
+        t5.auto_fuel_saving = AutoFuelSaving::Auto;
+        t5.fuel_profile = t4.fuel_profile.clone();
+        t5.base_push_burn = Some(3.5);
+        t5.urgent_pending = true;
+        t5.strategy = Some(StrategySnapshot {
+            at_s: 404.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![stay_plan(None)],
+            advisory_save: t4.strategy.as_ref().and_then(|s| s.advisory_save.clone()),
+            rivals: Vec::new(),
+        });
+        let ev5 = ctrl.tick(&t5);
+        assert!(
+            !ev5.contains(&ControllerEvent::SetAutoSaveAdopted(true)) && !ctrl.fuel_save_active(),
+            "urgent_pending must keep deferring Idle fuel tracker: {ev5:?}"
+        );
+
+        t5.race.session_time_s = 408.0;
+        t5.urgent_pending = false;
+        let ev6 = ctrl.tick(&t5);
+        assert!(
+            ev6.contains(&ControllerEvent::SetAutoSaveAdopted(true))
+                && ev6.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::Speak(s)
+                        if matches!(s.kind, StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(_)))
+                )),
+            "once urgent_pending clears, tracker must adopt and speak Initiate: {ev6:?}"
         );
     }
 }

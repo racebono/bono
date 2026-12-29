@@ -486,9 +486,9 @@ impl SearchSession {
         self.races_done = 0;
     }
 
-    /// True when the driver has an explicit saving order (`TargetBurn`/`SavePct`) active on the
-    /// current stint.
-    fn has_explicit_saving_order_now(&self) -> bool {
+    /// True when the current root stint can reach the chequered flag (allowing up to +15% stretch
+    /// via saving), matching the simulator's root-stint `is_final` check.
+    fn current_stint_is_final(&self) -> bool {
         let Some(us) = self.root.cars.iter().find(|car| car.is_us) else {
             return false;
         };
@@ -498,8 +498,13 @@ impl SearchSession {
             self.root_base_burn,
         );
         let laps_left = self.root.laps_left(us, self.ref_lap_s);
-        let is_final =
-            laps_left <= laps_of_with_margin(us.fuel * 1.15, self.root_base_burn, push_margin);
+        laps_left <= laps_of_with_margin(us.fuel * 1.15, self.root_base_burn, push_margin)
+    }
+
+    /// True when the driver has an explicit saving order (`TargetBurn`/`SavePct`) active on the
+    /// current stint.
+    fn has_explicit_saving_order_now(&self) -> bool {
+        let is_final = self.current_stint_is_final();
         matches!(
             self.orders.resolve_stint_target(self.current_stint, is_final),
             StintFuelTarget::TargetBurn(_) | StintFuelTarget::SavePct(_)
@@ -1092,9 +1097,10 @@ impl SearchSession {
         if stay_legal && self.has_explicit_saving_order_now() {
             let mut plan = StintFuelPlan::new();
             let total_stints = push_stops + 1;
+            let root_is_final = self.current_stint_is_final();
             for k in 0..total_stints {
                 let stint_no = s0 + k as u32;
-                let is_final = k + 1 == total_stints;
+                let is_final = k + 1 == total_stints || (k == 0 && root_is_final);
                 if let Some(pct) = pinned_save(stint_no, is_final) {
                     plan.by_stint.insert(stint_no, pct);
                 }
@@ -4416,6 +4422,69 @@ mod tests {
                 .as_ref()
                 .is_some_and(|p| matches!(&p.r#move, Move::BoxNow(s) if s.post_stop_plan.is_some())),
             "unadopted BoxNow(Full, post_stop_plan) must appear in advisory_save"
+        );
+    }
+
+    #[test]
+    fn final_stint_fuel_saving_order_emits_driver_order_without_duplicate_bridge() {
+        // 10 laps left (`total = 11, laps = 1`), fuel = 50 L, push burn = 5.0 L/lap -> push covers
+        // 9 laps (`push_stops = 1`), while `50 * 1.15` covers 11 laps (`current_stint_is_final()`
+        // is true) and `final_stint_fuel = SavePct(4.0)` reaches the flag at 4.8 L/lap.
+        // `generate_root_moves` must emit a single `StayOutSave(DriverOrder)`, replacing plain
+        // `StayOut` and emitting no duplicate `BridgeToEvent` even with a pit window / stop_lap.
+        let car = CarSimState {
+            laps: 1,
+            fuel: 50.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let mut root = race(RaceLength::Laps { total: 11 }, dry(), vec![car]);
+        root.pit_window = Some((10, 11));
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let orders = DriverStrategyOrders {
+            final_stint_fuel: Some(StintFuelTarget::SavePct(4.0)),
+            ..DriverStrategyOrders::default()
+        };
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(orders, 1);
+
+        assert!(
+            sess.moves().iter().any(|m| matches!(
+                m,
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    ..
+                }
+            )),
+            "final_stint_fuel saving order must emit StayOutSave(DriverOrder) even when push_stops >= 1: {:?}",
+            sess.moves()
+        );
+        assert!(
+            !sess.moves().iter().any(|m| matches!(m, Move::StayOut)),
+            "DriverOrder must replace plain StayOut: {:?}",
+            sess.moves()
+        );
+        assert!(
+            !sess.moves().iter().any(|m| matches!(
+                m,
+                Move::StayOutSave {
+                    goal: SaveGoal::BridgeToEvent,
+                    ..
+                }
+            )),
+            "final_stint_fuel saving order must not also emit duplicate BridgeToEvent: {:?}",
+            sess.moves()
         );
     }
 }

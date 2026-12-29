@@ -481,7 +481,8 @@ struct StrategyRunner {
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
     ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// In-flight strategy tasks paired with whether the task carries an `Urgent` speech call.
+    tasks: Vec<(tokio::task::JoinHandle<()>, bool)>,
 }
 
 impl StrategyRunner {
@@ -504,7 +505,7 @@ impl StrategyRunner {
     /// Aborts all in-flight strategy tasks and returns their handles so callers (`drop_tool` /
     /// `quit`) can await completion off the UI thread before releasing the recording.
     fn reset(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
-        let tasks: Vec<_> = self.tasks.drain(..).collect();
+        let tasks: Vec<_> = self.tasks.drain(..).map(|(task, _)| task).collect();
         for task in &tasks {
             task.abort();
         }
@@ -528,10 +529,15 @@ impl StrategyRunner {
         id
     }
 
+    fn has_urgent_task(&mut self) -> bool {
+        self.tasks.retain(|(task, _)| !task.is_finished());
+        self.tasks.iter().any(|(_, urgent)| *urgent)
+    }
+
     /// Drains completed strategy calls, discarding any older call that arrived out of order
     /// behind a newer call while never allowing a `Normal` call to drop a slower `Urgent` call.
     fn drain_ready(&mut self) -> Vec<QueuedCall> {
-        self.tasks.retain(|task| !task.is_finished());
+        self.tasks.retain(|(task, _)| !task.is_finished());
         let mut ready = Vec::new();
         while let Ok(call) = self.ready_rx.try_recv() {
             if call.candidate.priority == CallPriority::Urgent {
@@ -1834,6 +1840,16 @@ impl Engineer {
             )
         };
 
+        let urgent_pending = self.strategy.has_urgent_task()
+            || self.scheduler.has_urgent_proactive()
+            || self.incoming.iter().chain(&self.line).any(|playback| {
+                !playback.started
+                    && playback
+                        .proactive
+                        .as_ref()
+                        .is_some_and(|(queued, _)| queued.candidate.priority == CallPriority::Urgent)
+            });
+
         let tick = ControllerTick {
             epoch: progress.epoch.unwrap_or(0),
             race: race.clone(),
@@ -1854,6 +1870,7 @@ impl Engineer {
             rival_behind_s,
             time_to_pit_entry_s,
             past_pit_entry,
+            urgent_pending,
             lang: lang_code,
         };
         let events = self.strategy.controller.tick(&tick);
@@ -1889,6 +1906,14 @@ impl Engineer {
                 }
                 _ => {}
             }
+            let is_urgent_event = match &event {
+                ControllerEvent::PrepareAndSpeak {
+                    speech: Some(s), ..
+                }
+                | ControllerEvent::CancelStop { speech: Some(s) }
+                | ControllerEvent::Speak(s) => s.priority == CallPriority::Urgent,
+                _ => false,
+            };
             let call_id = self.strategy.next_id();
             let followup_id = self.strategy.next_id();
             let tx = self.strategy.ready_tx.clone();
@@ -2063,7 +2088,7 @@ impl Engineer {
                     | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             });
-            self.strategy.tasks.push(handle);
+            self.strategy.tasks.push((handle, is_urgent_event));
         }
     }
 
