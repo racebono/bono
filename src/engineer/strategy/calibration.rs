@@ -1618,8 +1618,12 @@ pub struct FitContext {
 pub struct LiveDamageInput {
     /// Bodywork damage a repair mends: a `car_state.body_damage_*` zone at 1 or more
     pub has_bodywork_damage: bool,
+    /// Summed bodywork damage severity across reported zones (0 when undamaged)
+    pub body_severity: u32,
     /// `car_state.parts_detached`: our damaged laps are too far from our pace to fit
     pub parts_detached: bool,
+    /// Pilot order (`DriverStrategyOrders::ignore_damage_pace_loss`) suppressing `damage_residual_s`
+    pub ignore_pace_loss: bool,
     /// The lap it began on. Later complete laps are damaged laps; this one is only partly
     pub since_lap: i64,
     /// The lap it last got worse (or was partly repaired) on, `since_lap` until then: only laps
@@ -4524,7 +4528,11 @@ fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTre
 /// slow lap reads as half its loss and two that agree read in full. Before such a lap completes,
 /// the live sectors' loss so far against our clean lap now
 fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
-    let Some(damage) = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage) else {
+    let Some(damage) = ctx
+        .live_damage
+        .as_ref()
+        .filter(|d| d.has_bodywork_damage && !d.ignore_pace_loss)
+    else {
         return 0.0;
     };
     let mut ours = facts
@@ -5486,7 +5494,9 @@ mod tests {
         // Bodywork damage on lap 32, whose first sector of three came in 1.8 s down
         let damage = LiveDamageInput {
             has_bodywork_damage: true,
+            body_severity: 1,
             parts_detached: false,
+            ignore_pace_loss: false,
             since_lap: 32,
             changed_lap: 32,
             clean_sector_s: vec![31.3, 31.4, 31.3],
@@ -5770,7 +5780,9 @@ mod tests {
         let damaged = |current_sector_s: Vec<f64>, impact_into_lap_s: Option<f64>| FitContext {
             live_damage: Some(LiveDamageInput {
                 has_bodywork_damage: true,
+                body_severity: 1,
                 parts_detached: false,
+                ignore_pace_loss: false,
                 since_lap: 32,
                 changed_lap: 32,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
@@ -5942,7 +5954,9 @@ mod tests {
         FitContext {
             live_damage: Some(LiveDamageInput {
                 has_bodywork_damage: true,
+                body_severity: 1,
                 parts_detached,
+                ignore_pace_loss: false,
                 since_lap,
                 changed_lap: since_lap,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
@@ -6377,7 +6391,9 @@ mod tests {
         let mut ctx = fit_ctx();
         ctx.live_damage = Some(LiveDamageInput {
             has_bodywork_damage: true,
+            body_severity: 1,
             parts_detached: false,
+            ignore_pace_loss: false,
             since_lap: 13,
             changed_lap: 13,
             clean_sector_s: vec![31.0, 31.0, 32.0],
@@ -6403,6 +6419,10 @@ mod tests {
             "pinned traffic must not mask real damage: {}",
             cal_noisy.damage_residual_s
         );
+        // Setting `ignore_pace_loss` zeroes `damage_residual_s` without dropping the live damage state
+        ctx.live_damage.as_mut().unwrap().ignore_pace_loss = true;
+        let cal_ignored = fit(&noisy, &ctx);
+        assert_eq!(cal_ignored.damage_residual_s, 0.0);
     }
 
     #[test]

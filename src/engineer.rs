@@ -65,7 +65,10 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use pit::PitTool;
-use tool::{ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool, live_session, row};
+use tool::{
+    AdjustStrategyTool, ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool,
+    live_session, row,
+};
 use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
@@ -3682,16 +3685,29 @@ impl Engineer {
                 (Some(user), answers, tools, Some(lease))
             }
             ModelProvider::Claude | ModelProvider::Ollama | ModelProvider::OpenAi => {
-                let tools = byok_tools(&schedule_tool, pit_tool.as_ref());
+                let tools = byok_tools(&tool, &schedule_tool, pit_tool.as_ref());
+                let has_strategy_engine = tool.has_strategy_engine();
                 let answers: Box<dyn Answers> = {
                     #[cfg(test)]
                     if let Some(make) = &self.answers_factory {
                         make()
                     } else {
-                        Box::new(ByokAnswers::new(&model, style, has_pit, self.client.clone())?)
+                        Box::new(ByokAnswers::new(
+                            &model,
+                            style,
+                            has_pit,
+                            has_strategy_engine,
+                            self.client.clone(),
+                        )?)
                     }
                     #[cfg(not(test))]
-                    Box::new(ByokAnswers::new(&model, style, has_pit, self.client.clone())?)
+                    Box::new(ByokAnswers::new(
+                        &model,
+                        style,
+                        has_pit,
+                        has_strategy_engine,
+                        self.client.clone(),
+                    )?)
                 };
                 (None, answers, tools, None)
             }
@@ -4073,23 +4089,32 @@ impl SessionState {
     }
 }
 
-/// The tools a BYOK Easy session offers: simple `schedule` (no `condition`/`replace`) and `pit`
-/// in a game the engineer can change it in.
-fn byok_tools(schedule_tool: &ScheduleTool, pit_tool: Option<&PitTool>) -> Tools {
+/// The tools a BYOK Easy session offers: simple `schedule` (no `condition`/`replace`), `pit`
+/// in a game the engineer can change it in, and `adjust_strategy` when the strategy engine runs.
+fn byok_tools(
+    tool: &EngineerTool,
+    schedule_tool: &ScheduleTool,
+    pit_tool: Option<&PitTool>,
+) -> Tools {
     let mut tools = Tools::default();
     tools.insert(ScheduleTool::NAME, SimpleScheduleTool(schedule_tool.clone()));
     if let Some(pit_tool) = pit_tool {
         tools.insert(PitTool::NAME, pit_tool.clone());
     }
+    if tool.has_strategy_engine() {
+        tools.insert(AdjustStrategyTool::NAME, AdjustStrategyTool::new(tool.clone()));
+    }
     tools
 }
 
-/// The tools Bono Cloud's Easy and Hard are offered (see [`build_tools`]): Hard's
-/// `score_custom_plan` only with `tool`'s strategy engine (LMU's), its handler added to `tools`
+/// The tools Bono Cloud's Easy and Hard are offered (see [`build_tools`]): `score_custom_plan`
+/// and `adjust_strategy` only with `tool`'s strategy engine (LMU's), their handlers added to
+/// `tools`
 fn answer_tools(tool: &EngineerTool, has_pit: bool, tools: &mut Tools) -> AnswerTools {
     let has_strategy_engine = tool.has_strategy_engine();
     if has_strategy_engine {
         tools.insert(ScorePlanTool::NAME, ScorePlanTool::new(tool.clone()));
+        tools.insert(AdjustStrategyTool::NAME, AdjustStrategyTool::new(tool.clone()));
     }
     build_tools(has_pit, has_strategy_engine)
 }

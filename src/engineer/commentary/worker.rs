@@ -167,6 +167,7 @@ impl CommentaryClient for ByokCommentaryClient {
                             &self.model,
                             remark.style,
                             remark.has_pit,
+                            false,
                             self.client.clone(),
                         )
                         .map_err(MotivationError::Other)?,

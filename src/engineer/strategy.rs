@@ -9,6 +9,7 @@ pub mod digest;
 pub mod math;
 #[cfg(test)]
 mod offline;
+pub mod orders;
 pub mod plan;
 pub mod priors;
 pub mod search;
@@ -345,6 +346,8 @@ pub enum WakeEvent {
     OurStopFinished,
     /// The pit menu didn't take a stop the analyst called: what it offers may have changed
     PitMenuChanged,
+    /// The pilot updated or cleared strategy orders (`adjust_strategy`)
+    OrdersChanged,
     /// The weather surprise crossed its threshold
     WeatherSurprise,
 }

@@ -1,0 +1,438 @@
+//! `adjust_strategy` tool: lets Easy, Hard, and BYOK apply confirmed pilot strategy orders
+//! directly to `DriverStrategyOrders` inside the strategy engine.
+
+use super::Engineer;
+use crate::{
+    engineer::strategy::{
+        Compound,
+        orders::{CompoundOrder, DriverStrategyOrders, StintFuelTarget, StopLapOrder},
+    },
+    provider::ToolHandler,
+};
+use anyhow::{anyhow, bail};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+/// Tool applying confirmed pilot strategy directives to `DriverStrategyOrders`.
+#[derive(Clone)]
+pub struct AdjustStrategyTool {
+    tool: Engineer,
+}
+
+impl AdjustStrategyTool {
+    pub const NAME: &'static str = "adjust_strategy";
+
+    pub fn new(tool: Engineer) -> Self {
+        Self { tool }
+    }
+
+    pub fn description() -> String {
+        "Apply or clear confirmed pilot strategy orders in the strategy engine (per-stint fuel \
+         targets, fuel margin in laps, ignoring bodywork damage pace loss, stop lap constraint, \
+         or compound preference). Call only on a clear pilot directive or confirmation, never on \
+         a question or what-if. Pass null for a field to clear it."
+            .into()
+    }
+
+    pub fn input_schema() -> Value {
+        let fuel_target = serde_json::json!({
+            "type": ["object", "null"],
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "push", "target_burn", "save_pct", "clear"],
+                    "description": "auto (optional value = max_save_pct), push, target_burn (value = burn/lap in % VE or L), save_pct (value = % below push 0..100), or clear."
+                },
+                "value": {
+                    "type": ["number", "null"],
+                    "description": "Required for target_burn (> 0) and save_pct (0..100); optional max_save_pct cap for auto."
+                }
+            },
+            "required": ["mode"],
+            "additionalProperties": false
+        });
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "clear_all": {
+                    "type": "boolean",
+                    "description": "Reset all driver strategy orders back to engine defaults before applying any other fields."
+                },
+                "stint_fuel": {
+                    "type": ["array", "null"],
+                    "description": "Per-stint fuel targets keyed by 1-based stint number (omit stint to target current stint). Pass null to clear all explicit per-stint targets.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "stint": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "1-based race stint number (defaults to current stint when omitted)."
+                            },
+                            "mode": {
+                                "type": "string",
+                                "enum": ["auto", "push", "target_burn", "save_pct", "clear"]
+                            },
+                            "value": {
+                                "type": ["number", "null"]
+                            }
+                        },
+                        "required": ["mode"],
+                        "additionalProperties": false
+                    }
+                },
+                "final_stint_fuel": fuel_target,
+                "default_fuel": {
+                    "type": ["object", "null"],
+                    "description": "Race-scoped fallback target for stints without an explicit entry; pass null to reset to Auto.",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["auto", "push", "target_burn", "save_pct"]
+                        },
+                        "value": {
+                            "type": ["number", "null"]
+                        }
+                    },
+                    "required": ["mode"],
+                    "additionalProperties": false
+                },
+                "fuel_margin_laps": {
+                    "type": ["number", "null"],
+                    "minimum": 0.0,
+                    "description": "Race-scoped minimum fuel/VE margin in laps (pass null to restore defaults)."
+                },
+                "ignore_damage_pace_loss": {
+                    "type": ["boolean", "null"],
+                    "description": "true to zero bodywork damage pace loss (clears on pit stop or a worse impact); false or null to clear."
+                },
+                "stop_lap": {
+                    "type": ["object", "null"],
+                    "description": "Stint-scoped stop lap constraint (min_lap or exact_lap); pass null to clear.",
+                    "properties": {
+                        "min_lap": { "type": "integer", "minimum": 1 },
+                        "exact_lap": { "type": "integer", "minimum": 1 }
+                    },
+                    "additionalProperties": false
+                },
+                "compound_preference": {
+                    "type": ["object", "null"],
+                    "description": "Stint-scoped tyre compound preference or veto (prefer, avoid, or avoid_wet: true); pass null to clear.",
+                    "properties": {
+                        "prefer": { "type": "string" },
+                        "avoid": { "type": "string" },
+                        "avoid_wet": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "additionalProperties": false
+        })
+    }
+
+    async fn run(&self, input: Value) -> anyhow::Result<String> {
+        if !self.tool.has_strategy_engine() {
+            bail!("strategy orders are only available when the strategy engine is running");
+        }
+        let args: AdjustArgs =
+            serde_json::from_value(input).map_err(|e| anyhow!("invalid strategy orders: {e}"))?;
+        let (mut orders, current_stint) = self.tool.orders_with_stint();
+        let live_damage = self.tool.live_damage();
+        apply_args(&mut orders, current_stint, live_damage, args)?;
+        self.tool.update_orders(orders.clone());
+        Ok(match orders.snapshot_line(current_stint) {
+            Some(line) => format!("Driver strategy orders updated: {line}"),
+            None => "Driver strategy orders cleared (all defaults).".into(),
+        })
+    }
+}
+
+impl ToolHandler for AdjustStrategyTool {
+    type Input = Value;
+
+    fn handle(
+        &self,
+        input: Value,
+    ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
+        let tool = self.clone();
+        async move { tool.run(input).await }
+    }
+}
+
+/// Three-state JSON merge patch field: absent (`Unchanged`), explicit `null` (`Clear`), or a
+/// concrete value (`Set`).
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Patch<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Patch<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<T>::deserialize(deserializer)? {
+            None => Ok(Self::Clear),
+            Some(val) => Ok(Self::Set(val)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdjustArgs {
+    #[serde(default)]
+    clear_all: bool,
+    #[serde(default)]
+    stint_fuel: Patch<Vec<StintFuelEntry>>,
+    #[serde(default)]
+    final_stint_fuel: Patch<FuelTargetArg>,
+    #[serde(default)]
+    default_fuel: Patch<FuelTargetArg>,
+    #[serde(default)]
+    fuel_margin_laps: Patch<f64>,
+    #[serde(default)]
+    ignore_damage_pace_loss: Patch<bool>,
+    #[serde(default)]
+    stop_lap: Patch<StopLapArg>,
+    #[serde(default)]
+    compound_preference: Patch<CompoundArg>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StintFuelEntry {
+    stint: Option<u32>,
+    mode: FuelMode,
+    value: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FuelTargetArg {
+    mode: FuelMode,
+    value: Option<f64>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FuelMode {
+    Auto,
+    Push,
+    TargetBurn,
+    SavePct,
+    Clear,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopLapArg {
+    min_lap: Option<u32>,
+    exact_lap: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompoundArg {
+    prefer: Option<String>,
+    avoid: Option<String>,
+    avoid_wet: Option<bool>,
+}
+
+fn parse_fuel_target(mode: FuelMode, value: Option<f64>) -> anyhow::Result<Option<StintFuelTarget>> {
+    match mode {
+        FuelMode::Clear => Ok(None),
+        FuelMode::Push => Ok(Some(StintFuelTarget::Push)),
+        FuelMode::Auto => {
+            if let Some(max) = value
+                && (!max.is_finite() || !(0.0..100.0).contains(&max))
+            {
+                bail!("auto max_save_pct must be between 0 and 100");
+            }
+            Ok(Some(StintFuelTarget::Auto {
+                max_save_pct: value,
+            }))
+        }
+        FuelMode::TargetBurn => {
+            let burn = value.ok_or_else(|| anyhow!("target_burn requires value > 0"))?;
+            if !burn.is_finite() || burn <= 0.0 {
+                bail!("target_burn value must be > 0");
+            }
+            Ok(Some(StintFuelTarget::TargetBurn(burn)))
+        }
+        FuelMode::SavePct => {
+            let pct = value.ok_or_else(|| anyhow!("save_pct requires value in 0..100"))?;
+            if !pct.is_finite() || !(0.0..100.0).contains(&pct) {
+                bail!("save_pct value must be between 0 and 100");
+            }
+            Ok(Some(StintFuelTarget::SavePct(pct)))
+        }
+    }
+}
+
+fn apply_args(
+    orders: &mut DriverStrategyOrders,
+    current_stint: u32,
+    live_damage: (u32, bool),
+    args: AdjustArgs,
+) -> anyhow::Result<()> {
+    if args.clear_all {
+        *orders = DriverStrategyOrders::default();
+    }
+    match args.stint_fuel {
+        Patch::Unchanged => {}
+        Patch::Clear => orders.stint_fuel.clear(),
+        Patch::Set(entries) => {
+            for entry in entries {
+                let stint = entry.stint.unwrap_or(current_stint);
+                if stint < 1 {
+                    bail!("stint must be >= 1");
+                }
+                match parse_fuel_target(entry.mode, entry.value)? {
+                    Some(target) => {
+                        orders.stint_fuel.insert(stint, target);
+                    }
+                    None => {
+                        orders.stint_fuel.remove(&stint);
+                    }
+                }
+            }
+        }
+    }
+    match args.final_stint_fuel {
+        Patch::Unchanged => {}
+        Patch::Clear => orders.final_stint_fuel = None,
+        Patch::Set(arg) => {
+            orders.final_stint_fuel = parse_fuel_target(arg.mode, arg.value)?;
+        }
+    }
+    match args.default_fuel {
+        Patch::Unchanged => {}
+        Patch::Clear => orders.default_fuel = StintFuelTarget::default(),
+        Patch::Set(arg) => {
+            orders.default_fuel =
+                parse_fuel_target(arg.mode, arg.value)?.unwrap_or_default();
+        }
+    }
+    match args.fuel_margin_laps {
+        Patch::Unchanged => {}
+        Patch::Clear => orders.fuel_margin_laps = None,
+        Patch::Set(margin) => {
+            if !margin.is_finite() || !(0.0..=20.0).contains(&margin) {
+                bail!("fuel_margin_laps must be between 0 and 20");
+            }
+            orders.fuel_margin_laps = Some(margin);
+        }
+    }
+    match args.ignore_damage_pace_loss {
+        Patch::Unchanged => {}
+        Patch::Clear | Patch::Set(false) => orders.ignore_damage_pace_loss = None,
+        Patch::Set(true) => orders.ignore_damage_pace_loss = Some(live_damage),
+    }
+    match args.stop_lap {
+        Patch::Unchanged => {}
+        Patch::Clear => orders.stop_lap = None,
+        Patch::Set(arg) => match (arg.min_lap, arg.exact_lap) {
+            (Some(lap), None) if lap >= 1 => orders.stop_lap = Some(StopLapOrder::MinLap(lap)),
+            (None, Some(lap)) if lap >= 1 => orders.stop_lap = Some(StopLapOrder::ExactLap(lap)),
+            _ => bail!("stop_lap requires exactly one of min_lap (>= 1) or exact_lap (>= 1)"),
+        },
+    }
+    match args.compound_preference {
+        Patch::Unchanged => {}
+        Patch::Clear => orders.compound_preference = None,
+        Patch::Set(arg) => {
+            let prefer = arg.prefer.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            let avoid = arg.avoid.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            let avoid_wet = arg.avoid_wet.unwrap_or(false);
+            let count = usize::from(prefer.is_some())
+                + usize::from(avoid.is_some())
+                + usize::from(avoid_wet);
+            if count != 1 {
+                bail!(
+                    "compound_preference requires exactly one of prefer, avoid, or avoid_wet: true"
+                );
+            }
+            orders.compound_preference = if let Some(name) = prefer {
+                Some(CompoundOrder::Prefer(Compound::from_name(&name)))
+            } else if let Some(name) = avoid {
+                Some(CompoundOrder::Avoid(Compound::from_name(&name)))
+            } else {
+                Some(CompoundOrder::AvoidWet)
+            };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engineer::strategy::{
+        Compound,
+        orders::{CompoundOrder, StintFuelTarget, StopLapOrder},
+        search::SearchConfig,
+    };
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adjust_strategy_tool_updates_orders_and_clears_fields() {
+        use crate::sqlite::{Database, pool::Pool};
+        use std::{num::NonZeroUsize, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("none.db"))),
+            one,
+            one,
+        );
+        let engineer = Engineer::with_search(pool, None, SearchConfig::default());
+        let tool = AdjustStrategyTool::new(engineer.clone());
+
+        let out = tool
+            .handle(json!({
+                "stint_fuel": [
+                    { "stint": 1, "mode": "target_burn", "value": 3.3 },
+                    { "stint": 2, "mode": "push" }
+                ],
+                "final_stint_fuel": { "mode": "push" },
+                "fuel_margin_laps": 0.5,
+                "ignore_damage_pace_loss": true,
+                "stop_lap": { "exact_lap": 29 },
+                "compound_preference": { "prefer": "Hard" }
+            }))
+            .await
+            .expect("first update should succeed");
+        assert!(out.contains("stint 1"), "{out}");
+
+        let orders = engineer.orders();
+        assert_eq!(
+            orders.stint_fuel.get(&1),
+            Some(&StintFuelTarget::TargetBurn(3.3))
+        );
+        assert_eq!(orders.stint_fuel.get(&2), Some(&StintFuelTarget::Push));
+        assert_eq!(orders.final_stint_fuel, Some(StintFuelTarget::Push));
+        assert_eq!(orders.fuel_margin_laps, Some(0.5));
+        assert!(orders.ignore_damage_pace_loss.is_some());
+        assert_eq!(orders.stop_lap, Some(StopLapOrder::ExactLap(29)));
+        assert_eq!(
+            orders.compound_preference,
+            Some(CompoundOrder::Prefer(Compound::from_name("Hard")))
+        );
+
+        tool.handle(json!({
+            "stop_lap": null,
+            "compound_preference": { "avoid_wet": true },
+            "ignore_damage_pace_loss": false
+        }))
+        .await
+        .expect("clearing stop_lap should succeed");
+
+        let orders = engineer.orders();
+        assert_eq!(orders.stop_lap, None);
+        assert_eq!(orders.ignore_damage_pace_loss, None);
+        assert_eq!(orders.compound_preference, Some(CompoundOrder::AvoidWet));
+        assert_eq!(orders.fuel_margin_laps, Some(0.5));
+    }
+}

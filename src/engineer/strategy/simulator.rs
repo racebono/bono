@@ -13,6 +13,7 @@ use super::{
         WEAR_FLOOR_PCT, hats,
     },
     math::{KeyedRng, RngPurpose, sigmoid},
+    orders::{self, CompoundOrder, DriverStrategyOrders, StintFuelTarget, StopLapOrder},
     priors::{KNOT_COUNT, KNOTS, StopModelParams, StopModelPrior},
 };
 use crate::engineer::weather::{
@@ -34,7 +35,7 @@ const MAX_LOOKAHEAD_LAPS: usize = 100;
 const MAX_LAPS_AHEAD: usize = 1000;
 /// Fuel or energy a car keeps in hand, in laps: it doesn't start a lap with less than the lap's
 /// burn and this, so below 1.05 laps it must stop (see [`laps_of`])
-const FUEL_MARGIN_LAPS: f64 = 0.05;
+pub(crate) const FUEL_MARGIN_LAPS: f64 = 0.05;
 /// Whole laps a [`FuelTarget::ToFlag`] stop fills for past the flag when the tank holds them, as
 /// the real stop does (`derived.rs`, `TO_FINISH_MARGIN_LAPS`). What a car needs to run on is still
 /// only [`FUEL_MARGIN_LAPS`]
@@ -660,6 +661,33 @@ pub struct LapContext<'a> {
     pub pit_window_open: bool,
     /// Our tyres left: what our stops may fit (a rival's are unlimited)
     pub inventory: &'a TyreInventory,
+    /// Pilot strategy orders (present only for our car)
+    pub our_orders: Option<&'a DriverStrategyOrders>,
+    /// Whether stint-scoped pilot orders (`stop_lap`, `compound_preference`) still apply on this lap
+    pub stint_orders_active: bool,
+}
+
+impl LapContext<'_> {
+    fn fuel_margin(&self, is_us: bool) -> f64 {
+        if is_us {
+            self.our_orders
+                .and_then(|o| o.fuel_margin_laps)
+                .filter(|m| m.is_finite() && *m >= 0.0)
+                .unwrap_or(FUEL_MARGIN_LAPS)
+        } else {
+            FUEL_MARGIN_LAPS
+        }
+    }
+
+    fn to_flag_margin(&self, is_us: bool) -> Option<f64> {
+        if is_us {
+            self.our_orders
+                .and_then(|o| o.fuel_margin_laps)
+                .filter(|m| m.is_finite() && *m >= 0.0)
+        } else {
+            None
+        }
+    }
 }
 
 /// A rival's stop at the end of this lap
@@ -817,6 +845,19 @@ impl DefaultPolicy {
         }
         if options.forced() {
             return Move::BoxNow(options.service(&options.best_now().1.unwrap_or(KEEP)));
+        }
+        if car.is_us
+            && ctx.stint_orders_active
+            && let Some(stop_lap) = ctx.our_orders.and_then(|o| o.stop_lap)
+        {
+            match stop_lap {
+                StopLapOrder::MinLap(min_lap) if car.laps < min_lap => return Move::StayOut,
+                StopLapOrder::ExactLap(target) if car.laps < target => return Move::StayOut,
+                StopLapOrder::ExactLap(target) if car.laps == target && ctx.pit_window_open => {
+                    return Move::BoxNow(options.service(&options.best_now().1.unwrap_or(KEEP)));
+                }
+                _ => {}
+            }
         }
         if !ctx.pit_window_open || options.laps <= 1 {
             return Move::StayOut;
@@ -1030,10 +1071,13 @@ impl<'a> StopOptions<'a> {
         });
         let wear_laps = set.iter().map(|c| c.floor).min().unwrap_or(usize::MAX);
         let wheel_off = set.iter().any(|c| c.off);
+        let fuel_margin = ctx.fuel_margin(car.is_us);
         let max_stay = if wheel_off {
             0
         } else {
-            laps_of(car.fuel, car.burn_per_lap).min(wear_laps).min(laps)
+            laps_of_with_margin(car.fuel, car.burn_per_lap, fuel_margin)
+                .min(wear_laps)
+                .min(laps)
         };
         // A compound owed rules out the car's own, when the look-ahead has another
         let owes = car.owes() && look.compounds.iter().any(|k| pays(car, k));
@@ -1044,7 +1088,9 @@ impl<'a> StopOptions<'a> {
         };
         let burn = non_neg(car.burn_per_lap);
         let fuel = non_neg(car.fuel);
-        let fill = (fuel_for_laps(laps, burn).min(non_neg(car.tank)) - fuel).max(0.0);
+        let fill =
+            (fuel_for_laps_with_margin(laps, burn, fuel_margin).min(non_neg(car.tank)) - fuel)
+                .max(0.0);
         let inventory = ctx.inventory;
         let fill_in = car.is_us && inventory.per_corner;
         let mut pool: [Vec<UsedTyre>; 4] = Default::default();
@@ -1078,10 +1124,10 @@ impl<'a> StopOptions<'a> {
             wear_laps,
             worn,
             wear_ratio,
-            tank_laps: laps_of(car.tank, car.burn_per_lap),
+            tank_laps: laps_of_with_margin(car.tank, car.burn_per_lap, fuel_margin),
             wheel_off,
             owes,
-            reach: laps_of(fuel + fill, burn).min(laps),
+            reach: laps_of_with_margin(fuel + fill, burn, fuel_margin).min(laps),
             fill_in,
             no_wets: car.is_us && look.skipped_weather_draws,
             pool,
@@ -1099,14 +1145,52 @@ impl<'a> StopOptions<'a> {
     /// The tyres a stop may fit: each look-ahead compound's new set, filled in where our
     /// inventory can't cover it, then keeping the set. A compound owed rules out the car's own,
     /// by name, and our wets are out on a dry track with no rain chance left
-    fn fits(&self) -> impl Iterator<Item = Plan> + '_ {
+    fn fits(&self) -> Vec<Plan> {
         let compounds = &self.ctx.lookahead.compounds;
         let keeps = !self.wheel_off && !self.owes;
-        (0..compounds.len())
-            .filter(move |&k| !(self.owes && !pays(self.car, &compounds[k])))
-            .filter(move |&k| !(self.no_wets && compounds[k].wet))
-            .filter_map(move |k| self.fill(k, &self.set, 0, self.reach, &self.stock))
+        let all: Vec<Plan> = (0..compounds.len())
+            .filter(|&k| !(self.owes && !pays(self.car, &compounds[k])))
+            .filter(|&k| !(self.no_wets && compounds[k].wet))
+            .filter_map(|k| self.fill(k, &self.set, 0, self.reach, &self.stock))
             .chain(keeps.then_some(KEEP))
+            .collect();
+        if !self.car.is_us || !self.ctx.stint_orders_active || self.forced() {
+            return all;
+        }
+        let Some(pref) = self
+            .ctx
+            .our_orders
+            .and_then(|o| o.compound_preference.as_ref())
+        else {
+            return all;
+        };
+        let plan_compound = |plan: &Plan| -> Option<&Compound> {
+            plan.iter()
+                .flatten()
+                .next()
+                .map(|fit| &compounds[fit.compound])
+        };
+        let filtered: Vec<Plan> = match pref {
+            CompoundOrder::AvoidWet => all
+                .iter()
+                .copied()
+                .filter(|plan| {
+                    let wet = plan_compound(plan).map_or(self.car.compound().wet, |c| c.wet);
+                    !wet
+                })
+                .collect(),
+            CompoundOrder::Avoid(avoid) => all
+                .iter()
+                .copied()
+                .filter(|plan| plan_compound(plan).is_none_or(|c| !same_name(c, avoid)))
+                .collect(),
+            CompoundOrder::Prefer(prefer) => all
+                .iter()
+                .copied()
+                .filter(|plan| plan_compound(plan).is_some_and(|c| same_name(c, prefer)))
+                .collect(),
+        };
+        if filtered.is_empty() { all } else { filtered }
     }
 
     /// A new set of look-ahead compound `k` on `set` at lap `from`, from `stock`: four new tyres
@@ -1212,12 +1296,13 @@ impl<'a> StopOptions<'a> {
     fn stranded(&self) -> bool {
         self.laps > 0
             && self.set.iter().any(|c| c.floor == 0 || c.off)
-            && !self.fits().any(|plan| plan != KEEP)
+            && !self.fits().into_iter().any(|plan| plan != KEEP)
     }
 
     /// Seconds to the flag of the best stop now, and the tyres it fits; `None` with nothing to fit
     fn best_now(&self) -> (f64, Option<Plan>) {
         self.fits()
+            .into_iter()
             .map(|plan| (self.time_to_flag_s(0, &plan), plan))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map_or((f64::INFINITY, None), |(time, plan)| (time, Some(plan)))
@@ -1340,7 +1425,9 @@ impl<'a> StopOptions<'a> {
 
         let after = self.laps - stay;
         let left = (fuel - burn * stay as f64).max(0.0);
-        let fill = (to_flag_fill(after, burn).min(tank) - left).max(0.0);
+        let fuel_margin = self.ctx.fuel_margin(car.is_us);
+        let to_flag_margin = self.ctx.to_flag_margin(car.is_us);
+        let fill = (to_flag_fill_with_margin(after, burn, to_flag_margin).min(tank) - left).max(0.0);
         let repair = self.repairs(after);
         let repair_s = if repair { non_neg(car.repair_s) } else { 0.0 };
         time += stop_time_s(
@@ -1378,7 +1465,7 @@ impl<'a> StopOptions<'a> {
         let (mut from, mut load, mut kept) = (stay, left + fill, *plan == KEEP);
         loop {
             // At least a lap, so the stints always move on
-            let fuel_laps = laps_of(load, burn).max(1);
+            let fuel_laps = laps_of_with_margin(load, burn, fuel_margin).max(1);
             let stint_laps = if kept {
                 fuel_laps
             } else {
@@ -1400,10 +1487,12 @@ impl<'a> StopOptions<'a> {
                 corner.deficit_c *= stint_decay;
             }
             let left = (load - burn * (to - from) as f64).max(0.0);
-            let target = to_flag_fill(self.laps - to, burn).min(tank);
+            let target = to_flag_fill_with_margin(self.laps - to, burn, to_flag_margin).min(tank);
             let fill = (target - left).max(0.0);
             load = left.max(target);
-            let reach = to.saturating_add(laps_of(load, burn)).min(self.laps);
+            let reach = to
+                .saturating_add(laps_of_with_margin(load, burn, fuel_margin))
+                .min(self.laps);
             // Nothing to fit: a fuel stop on the tyres it has, when every corner runs on
             let next = match self.fill(later, &set, to, reach, &stock) {
                 Some(next) => next,
@@ -1432,7 +1521,8 @@ impl<'a> StopOptions<'a> {
     /// The stop that fits `plan`, to the flag when the tank holds it, else full
     fn service(&self, plan: &Plan) -> PitServiceChoice {
         let car = self.car;
-        let need = fuel_for_laps(self.laps, car.burn_per_lap);
+        let need =
+            fuel_for_laps_with_margin(self.laps, car.burn_per_lap, self.ctx.fuel_margin(car.is_us));
         let compounds = &self.ctx.lookahead.compounds;
         PitServiceChoice {
             tyres: std::array::from_fn(|c| {
@@ -1578,27 +1668,41 @@ fn wear_floor_lap(worn: &[f64], ratio: f64, tread: f64, from: usize) -> usize {
 /// [`fuel_for_laps`]: a load filled for `n` laps lasts exactly `n`, whatever the rounding. Endless
 /// at a burn of 0 or one that isn't a number; none for a load that isn't finite
 pub fn laps_of(load: f64, burn: f64) -> usize {
+    laps_of_with_margin(load, burn, FUEL_MARGIN_LAPS)
+}
+
+/// Whole laps `load` lasts at `burn` a lap with `margin_laps` still in hand at the end.
+pub fn laps_of_with_margin(load: f64, burn: f64, margin_laps: f64) -> usize {
     if !load.is_finite() {
         return 0;
     }
     if !(burn > 0.0 && burn.is_finite()) {
         return usize::MAX;
     }
-    (load / burn - FUEL_MARGIN_LAPS + FUEL_ROUNDING_LAPS).max(0.0) as usize
+    (load / burn - non_neg(margin_laps) + FUEL_ROUNDING_LAPS).max(0.0) as usize
 }
 
 /// Fuel or energy to run `laps` laps at `burn` a lap with [`FUEL_MARGIN_LAPS`] in hand at the end
 pub fn fuel_for_laps(laps: usize, burn: f64) -> f64 {
-    (laps as f64 + FUEL_MARGIN_LAPS) * non_neg(burn)
+    fuel_for_laps_with_margin(laps, burn, FUEL_MARGIN_LAPS)
 }
 
-/// Fuel or energy a [`FuelTarget::ToFlag`] stop leaves with, `laps` from the flag at `burn` a lap:
-/// [`TO_FLAG_FILL_MARGIN_LAPS`] past it, before the tank's limit. None with the race over
-fn to_flag_fill(laps: usize, burn: f64) -> f64 {
+/// Fuel or energy to run `laps` laps at `burn` a lap with `margin_laps` in hand at the end.
+pub fn fuel_for_laps_with_margin(laps: usize, burn: f64, margin_laps: f64) -> f64 {
+    (laps as f64 + non_neg(margin_laps)) * non_neg(burn)
+}
+
+/// Fuel or energy a [`FuelTarget::ToFlag`] stop leaves with: when `margin_override` is `Some(m)`,
+/// uses `m` laps of margin instead of `TO_FLAG_FILL_MARGIN_LAPS + FUEL_MARGIN_LAPS`. None with
+/// the race over
+pub(crate) fn to_flag_fill_with_margin(laps: usize, burn: f64, margin_override: Option<f64>) -> f64 {
     if laps == 0 {
         return 0.0;
     }
-    fuel_for_laps(laps + TO_FLAG_FILL_MARGIN_LAPS, burn)
+    match margin_override.filter(|m| m.is_finite() && *m >= 0.0) {
+        Some(margin) => (laps as f64 + margin) * non_neg(burn),
+        None => fuel_for_laps(laps + TO_FLAG_FILL_MARGIN_LAPS, burn),
+    }
 }
 
 /// A timed race's clock has time left: false when it isn't a number
@@ -1892,6 +1996,9 @@ struct Scratch {
     /// Whether each car pitted on its own root lap (`own_lap == 0`), preserved across waves even
     /// after a deferred pit exit clears `pitted_this_lap` so `BoxOpposite`/`Mirror` still see it
     root_pitted: Vec<bool>,
+    /// Our 1-based race stint index within the simulated race (starts at `env.root_stint` and
+    /// increments on every stop we complete)
+    our_stint: u32,
 }
 
 /// What a simulator reads and never changes
@@ -1909,6 +2016,12 @@ struct Env<'a> {
     full_tank_laps: usize,
     /// Other active classes simulated once per race in [`RaceCache`]
     other_classes: &'a [OtherClassModel],
+    /// Pilot strategy orders (applied to `is_us` only)
+    orders: DriverStrategyOrders,
+    /// Our 1-based race stint number at the root
+    root_stint: u32,
+    /// Optional read-only fuel target override for `score_custom_plan` on the root stint
+    custom_fuel: Option<StintFuelTarget>,
 }
 
 /// One on-track lap of an other-class car (pit stops appear as gaps between consecutive laps)
@@ -2450,6 +2563,9 @@ impl<'a> Simulator<'a> {
                 full_tank_laps: us.map_or(0, |car| laps_of(car.tank, car.burn_per_lap)),
                 root,
                 other_classes: &[],
+                orders: DriverStrategyOrders::default(),
+                root_stint: 1,
+                custom_fuel: None,
             },
             cache: RaceCache::default(),
             scratch: Scratch::default(),
@@ -2459,6 +2575,26 @@ impl<'a> Simulator<'a> {
     /// Attaches other active racing classes to simulate once per `race_id` in [`RaceCache`]
     pub fn with_other_classes(mut self, other_classes: &'a [OtherClassModel]) -> Self {
         self.env.other_classes = other_classes;
+        self
+    }
+
+    /// Applies driver strategy orders for `root_stint` to our car (`is_us`).
+    pub fn with_orders(mut self, orders: DriverStrategyOrders, root_stint: u32) -> Self {
+        self.env.root_stint = root_stint.max(1);
+        let margin = orders
+            .fuel_margin_laps
+            .filter(|m| m.is_finite() && *m >= 0.0)
+            .unwrap_or(FUEL_MARGIN_LAPS);
+        if let Some(us) = self.env.root.our_car() {
+            self.env.full_tank_laps = laps_of_with_margin(us.tank, us.burn_per_lap, margin);
+        }
+        self.env.orders = orders;
+        self
+    }
+
+    /// Applies a read-only fuel target override for the current stint (`score_custom_plan`).
+    pub fn with_custom_fuel(mut self, target: Option<StintFuelTarget>) -> Self {
+        self.env.custom_fuel = target;
         self
     }
 
@@ -2495,6 +2631,7 @@ impl<'a> Simulator<'a> {
         let mut state = root.clone();
         self.scratch.prev_lap.clear();
         self.scratch.root_pitted.clear();
+        self.scratch.our_stint = self.env.root_stint;
         self.cache.start(&self.env, seed);
         // A lap more than the clock gives the leader: a timed race can run one longer
         let laps_left = root.leader_laps_left(self.cache.step_s) + 1;
@@ -2629,6 +2766,10 @@ impl<'a> Simulator<'a> {
         if self.cache.race_id != Some(seed.race_id) {
             self.scratch.prev_lap.clear();
             self.scratch.root_pitted.clear();
+            self.scratch.our_stint = self.env.root_stint;
+        }
+        if self.scratch.our_stint == 0 {
+            self.scratch.our_stint = self.env.root_stint;
         }
         self.cache.start(&self.env, seed);
         let grid = self.cache.grid();
@@ -2720,6 +2861,7 @@ fn step_class_lap(
         done,
         prev_lap,
         root_pitted,
+        our_stint,
     } = scratch;
     let (race_id, draw) = (seed.race_id, seed.draw_idx);
     let n = state.cars.len();
@@ -2805,12 +2947,38 @@ fn step_class_lap(
         fill_weather_grid(weather, grid, env, seed, point);
         weather[point].wetness(&env.weather_model.water)
     });
-    let our_burn = |car: &CarSimState, compound: &Compound, wetness: f64| {
-        non_neg(cal.use_per_lap(draw, car.vehicle_id, compound, wetness))
+    let our_margin = env
+        .orders
+        .fuel_margin_laps
+        .filter(|m| m.is_finite() && *m >= 0.0)
+        .unwrap_or(FUEL_MARGIN_LAPS);
+    let our_to_flag_margin = env
+        .orders
+        .fuel_margin_laps
+        .filter(|m| m.is_finite() && *m >= 0.0);
+    let our_burn = |car: &CarSimState,
+                    compound: &Compound,
+                    wetness: f64,
+                    stint: u32,
+                    remaining_laps: usize,
+                    load_hint: f64| {
+        let base = non_neg(cal.use_per_lap(draw, car.vehicle_id, compound, wetness));
+        let is_final = if stint == env.root_stint {
+            remaining_laps <= laps_of_with_margin(load_hint * 1.15, base, our_margin)
+        } else {
+            remaining_laps <= laps_of_with_margin(car.tank, base, our_margin)
+        };
+        let target = if stint == env.root_stint {
+            env.custom_fuel
+                .unwrap_or_else(|| env.orders.resolve_stint_target(stint, is_final))
+        } else {
+            env.orders.resolve_stint_target(stint, is_final)
+        };
+        orders::effective_burn(target, base)
     };
     if let (Some(i), Some(wetness)) = (us, our_wetness) {
         let car = &mut state.cars[i];
-        car.burn_per_lap = our_burn(car, car.compound(), wetness);
+        car.burn_per_lap = our_burn(car, car.compound(), wetness, *our_stint, left[i], car.fuel);
     }
     let ctx_of = |i: usize, car: &CarSimState| LapContext {
         cal,
@@ -2820,6 +2988,8 @@ fn step_class_lap(
         lap_idx: own_lap(i, car) as usize,
         pit_window_open: state.pit_window_open(car.laps),
         inventory: &state.inventory,
+        our_orders: (our_id.is_some() && car.is_us).then_some(&env.orders),
+        stint_orders_active: our_id.is_some() && car.is_us && *our_stint == env.root_stint,
     };
 
     // Stops at the line: the rivals' first, as a conditional move of ours reads them. A
@@ -2999,11 +3169,6 @@ fn step_class_lap(
             runs_track[i] = true;
         } else if decides(i) {
             if let Some(service) = &services[i] {
-                if let Some(fit) = service.tyres.iter().flatten().next()
-                    && let Some(wetness) = our_wetness.filter(|_| car.is_us)
-                {
-                    car.burn_per_lap = our_burn(car, &fit.compound, wetness);
-                }
                 let remaining = match (&service.fuel, timed_leader_lap_s) {
                     (FuelTarget::ToFlag, Some(leader_lap_s)) => {
                         let pace_s = ahead_at(car.race_time_s).ref_lap_s.min(leader_lap_s);
@@ -3011,14 +3176,47 @@ fn step_class_lap(
                     }
                     _ => left[i],
                 };
+                if car.is_us && let Some(wetness) = our_wetness {
+                    let next_compound = service
+                        .tyres
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map_or_else(|| car.compound().clone(), |fit| fit.compound.clone());
+                    car.burn_per_lap = our_burn(
+                        car,
+                        &next_compound,
+                        wetness,
+                        *our_stint + 1,
+                        remaining,
+                        car.tank,
+                    );
+                }
                 let inventory = &mut state.inventory;
-                sets_off_s += pit(car, service, remaining, &seed.pit_costs, cal, inventory);
+                let (margin, to_flag_margin) = if car.is_us {
+                    (our_margin, our_to_flag_margin)
+                } else {
+                    (FUEL_MARGIN_LAPS, None)
+                };
+                sets_off_s += pit(
+                    car,
+                    service,
+                    remaining,
+                    &seed.pit_costs,
+                    cal,
+                    inventory,
+                    margin,
+                    to_flag_margin,
+                );
+                if car.is_us {
+                    *our_stint += 1;
+                }
             }
             car.pitted_this_lap = services[i].is_some();
             if own_lap(i, car) == 0 && services[i].is_some() {
                 root_pitted[i] = true;
             }
-            ran_dry |= car.is_us && laps_of(car.fuel, car.burn_per_lap) == 0;
+            ran_dry |= car.is_us && laps_of_with_margin(car.fuel, car.burn_per_lap, our_margin) == 0;
             if services[i].is_some() && flag_s.is_none() && sets_off_s >= until {
                 car.pending_outlap_s = Some(sets_off_s);
                 sets_off_s = car.race_time_s;
@@ -3044,6 +3242,8 @@ fn step_class_lap(
             lap_idx: own_lap(i, car) as usize,
             pit_window_open: state.pit_window_open(car.laps),
             inventory: &state.inventory,
+            our_orders: Some(&env.orders),
+            stint_orders_active: *our_stint == env.root_stint,
         };
         ran_out_of_tyres = StopOptions::new(car, ctx).stranded();
         ran_dry |= ran_out_of_tyres;
@@ -3346,6 +3546,7 @@ fn to_flag_laps(
 /// Carries out `service` on `car` at the line with `remaining` laps to the flag: fuel, tyres per
 /// corner (ours taken from `inventory`, the tyres taken off joining it) and repair. Returns the
 /// time it loses at `costs`
+#[allow(clippy::too_many_arguments)]
 fn pit(
     car: &mut CarSimState,
     service: &PitServiceChoice,
@@ -3353,12 +3554,14 @@ fn pit(
     costs: &PitCosts,
     cal: &FittedCalibration,
     inventory: &mut TyreInventory,
+    fuel_margin_laps: f64,
+    to_flag_margin_override: Option<f64>,
 ) -> f64 {
     let burn = non_neg(car.burn_per_lap);
     let wanted = match service.fuel {
-        FuelTarget::ToFlag => to_flag_fill(remaining, burn),
+        FuelTarget::ToFlag => to_flag_fill_with_margin(remaining, burn, to_flag_margin_override),
         FuelTarget::Full => f64::INFINITY,
-        FuelTarget::ShortFillLaps(laps) => (non_neg(laps) + FUEL_MARGIN_LAPS) * burn,
+        FuelTarget::ShortFillLaps(laps) => (non_neg(laps) + non_neg(fuel_margin_laps)) * burn,
     };
     let fuel = non_neg(car.fuel);
     let fill = (wanted.min(non_neg(car.tank)) - fuel).max(0.0);
@@ -3616,6 +3819,8 @@ pub(super) mod tests {
             lap_idx,
             pit_window_open: true,
             inventory: &UNLIMITED,
+            our_orders: None,
+            stint_orders_active: false,
         }
     }
 
@@ -4892,6 +5097,7 @@ pub(super) mod tests {
         let medium_k = look.index(&medium());
         let plan = options
             .fits()
+            .into_iter()
             .find(|plan| plan.iter().flatten().any(|fit| fit.compound == medium_k))
             .unwrap();
         // New on the corners whose grip ages most (RL, then FL), the used Medium on RR
@@ -4911,7 +5117,16 @@ pub(super) mod tests {
             ..TyreInventory::default()
         };
         let fronts = fit([new(medium()), new(medium()), None, None]);
-        pit(&mut car, &fronts, 10, &cal.pit_costs, &cal, &mut inventory);
+        pit(
+            &mut car,
+            &fronts,
+            10,
+            &cal.pit_costs,
+            &cal,
+            &mut inventory,
+            FUEL_MARGIN_LAPS,
+            None,
+        );
         assert_eq!(inventory.new_dry_left, Some(2));
         assert!(inventory.used[0].contains(&used(medium(), 70.0).unwrap()));
         assert!(inventory.used[1].contains(&used(medium(), 85.0).unwrap()));
@@ -4923,7 +5138,16 @@ pub(super) mod tests {
         // A used tyre leaves the pool and runs from the laps its tread is worth
         let rears = fit([None, None, used(medium(), 70.0), None]);
         inventory.used[2] = vec![used(medium(), 70.0).unwrap()];
-        pit(&mut car, &rears, 10, &cal.pit_costs, &cal, &mut inventory);
+        pit(
+            &mut car,
+            &rears,
+            10,
+            &cal.pit_costs,
+            &cal,
+            &mut inventory,
+            FUEL_MARGIN_LAPS,
+            None,
+        );
         assert!(!inventory.used[2].contains(&used(medium(), 70.0).unwrap()));
         assert!(inventory.used[2].contains(&used(medium(), 60.0).unwrap()));
         assert_eq!(car.tyres[2].laps, cal.used_tyre_laps(&medium(), 70.0, 2));
@@ -5010,6 +5234,8 @@ pub(super) mod tests {
             &cal.pit_costs,
             &cal,
             &mut inventory,
+            FUEL_MARGIN_LAPS,
+            None,
         );
         assert!(!swapped.owes());
         let mut fronts = car.clone();
@@ -5021,6 +5247,8 @@ pub(super) mod tests {
             &cal.pit_costs,
             &cal,
             &mut inventory,
+            FUEL_MARGIN_LAPS,
+            None,
         );
         assert!(fronts.owes());
         assert_eq!(
@@ -5807,6 +6035,8 @@ pub(super) mod tests {
             &cal.pit_costs,
             &cal,
             &mut inv,
+            FUEL_MARGIN_LAPS,
+            None,
         );
         assert!(
             !damaged_rival.heavy_damage,
@@ -6502,6 +6732,8 @@ pub(super) mod tests {
             lap_idx: 0,
             pit_window_open: true,
             inventory: &inv,
+            our_orders: None,
+            stint_orders_active: false,
         };
         let opts = StopOptions::new(&car, lap_ctx);
         let new_four = [Some(Fit {

@@ -1603,6 +1603,10 @@ impl Followed {
             weather,
             race,
             other_races,
+            our_pit_stops: our
+                .and_then(|c| c.i("pit_stops"))
+                .unwrap_or(0)
+                .max(0) as u32,
             at_s: now.at_s,
         })
     }
@@ -1642,7 +1646,9 @@ impl Followed {
         )?;
         Ok(Some(LiveDamageInput {
             has_bodywork_damage: true,
+            body_severity: level.0.max(0) as u32,
             parts_detached,
+            ignore_pace_loss: false,
             since_lap,
             changed_lap,
             clean_sector_s: sectors.iter().map_while(|s| s.f("best_s")).collect(),
@@ -2479,12 +2485,7 @@ fn lead_text(lead: &LeadDelta) -> String {
 /// (±0.10) and -2.1 s (±0.9), over 256 races"
 pub(crate) fn custom_plan_text(result: &CustomPlanResult) -> String {
     let e = &result.expected;
-    let plan = match &result.plan {
-        CustomPlan::Move(m) => move_text(m),
-        CustomPlan::StopOnLap { lap, service } => {
-            format!("stay out to lap {lap}, then box: {}", service_text(service))
-        }
-    };
+    let plan = custom_plan_label(&result.plan);
     let mut text = format!("{plan}: {}", expected_text(e));
     if e.time_s_mean > 0.0 {
         text.push_str(&format!(
@@ -2502,6 +2503,20 @@ pub(crate) fn custom_plan_text(result: &CustomPlanResult) -> String {
     }
     text.push_str(&format!(", over {} races", e.races));
     text
+}
+
+fn custom_plan_label(plan: &CustomPlan) -> String {
+    match plan {
+        CustomPlan::Move(m) => move_text(m),
+        CustomPlan::StopOnLap { lap, service } => {
+            format!("stay out to lap {lap}, then box: {}", service_text(service))
+        }
+        CustomPlan::WithFuelTarget { plan, target } => format!(
+            "{} ({})",
+            custom_plan_label(plan),
+            crate::engineer::strategy::orders::target_text(*target)
+        ),
+    }
 }
 
 /// "stops ~L31 (L29–L33) in 80% of races, Wet 70%"
@@ -2592,6 +2607,7 @@ fn wake_text(wake: &WakeEvent) -> String {
         }
         WakeEvent::OurStopFinished => "our stop finishing".into(),
         WakeEvent::PitMenuChanged => "the pit menu not taking a stop".into(),
+        WakeEvent::OrdersChanged => "pilot strategy orders changing".into(),
         WakeEvent::WeatherSurprise => "a weather surprise".into(),
     }
 }

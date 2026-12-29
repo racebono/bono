@@ -1567,6 +1567,8 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 lap_idx: 1,
                 pit_window_open: true,
                 inventory: &unlimited,
+                our_orders: None,
+                stint_orders_active: false,
             };
             // A class car within one lane loss stopped at its previous lap's end
             let cover = race.stops.iter().any(|(&other, stops)| {

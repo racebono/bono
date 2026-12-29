@@ -612,13 +612,23 @@ const TO_FINISH_MARGIN_LAPS: f64 = 1.0;
 
 /// The level to leave the box with when boxing at the end of this lap, `done` (0-1) of it run:
 /// what reaching the flag takes from now (`need`), less the rest of this lap, and
-/// [`TO_FINISH_MARGIN_LAPS`] more when there's any left to run, at most `cap`
-fn leave_to_finish(need: f64, per_lap: f64, done: f64, cap: f64) -> f64 {
+/// `margin_laps_override` (else [`TO_FINISH_MARGIN_LAPS`]) more when there's any left to run, at
+/// most `cap`
+fn leave_to_finish(
+    need: f64,
+    per_lap: f64,
+    done: f64,
+    cap: f64,
+    margin_laps_override: Option<f64>,
+) -> f64 {
     let rest = 1.0 - done.clamp(0.0, 1.0);
     let remaining = need - rest * per_lap;
+    let margin_laps = margin_laps_override
+        .filter(|m| m.is_finite() && *m >= 0.0)
+        .unwrap_or(TO_FINISH_MARGIN_LAPS);
     // On the last lap the two cancel out but for rounding
     let margin = if remaining > 1e-6 * per_lap {
-        TO_FINISH_MARGIN_LAPS * per_lap
+        margin_laps * per_lap
     } else {
         0.0
     };
@@ -626,7 +636,7 @@ fn leave_to_finish(need: f64, per_lap: f64, done: f64, cap: f64) -> f64 {
 }
 
 /// [`ToFinish`] from the player's current stint
-fn to_finish(conn: &Connection) -> rusqlite::Result<ToFinish> {
+fn to_finish(conn: &Connection, margin_laps_override: Option<f64>) -> rusqlite::Result<ToFinish> {
     let Some(s) = row(
         conn,
         "SELECT s.* FROM stints s JOIN cars_now c ON c.current_stint_id = s.stint_id \
@@ -640,7 +650,7 @@ fn to_finish(conn: &Connection) -> rusqlite::Result<ToFinish> {
     let level = |need: &str, per_lap: &str, cap: f64| {
         let (need, per_lap) = (s.f(need)?, s.f(per_lap)?);
         (need.is_finite() && per_lap.is_finite() && per_lap > 0.0).then(|| LeaveLevel {
-            leave: leave_to_finish(need, per_lap, done, cap),
+            leave: leave_to_finish(need, per_lap, done, cap, margin_laps_override),
             per_lap,
         })
     };
@@ -655,7 +665,7 @@ fn to_finish(conn: &Connection) -> rusqlite::Result<ToFinish> {
 pub(super) const MAX_RACE_LAPS: i64 = 10_000;
 
 /// The race for the analyst's digest
-fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
+fn analyst_race(conn: &Connection, margin_laps_override: Option<f64>) -> anyhow::Result<AnalystRace> {
     let me = row(
         conn,
         "SELECT r.track, r.time_left_s, r.max_laps, r.leader_laps_completed, c.lap, c.sector, \
@@ -787,7 +797,7 @@ fn analyst_race(conn: &Connection) -> anyhow::Result<AnalystRace> {
         tyre_rules: (!tyre_rules.is_empty()).then(|| tyre_rules.join("; ")),
         strategy: (!strategy.is_empty()).then(|| strategy.join("\n")),
         rivals,
-        to_finish: to_finish(conn)?,
+        to_finish: to_finish(conn, margin_laps_override)?,
     })
 }
 
@@ -1172,7 +1182,11 @@ impl Data {
         if let Some(note) = self.stream.refresh_if_stale(&self.conn, shared)? {
             log::debug!("The analyst's race is read from incomplete tables: {note}");
         }
-        analyst_race(&self.conn)
+        let margin = shared
+            .strategy
+            .as_ref()
+            .and_then(|h| h.orders().fuel_margin_laps);
+        analyst_race(&self.conn, margin)
     }
 
     /// Runs the analyst's `query` on the derived tables alone (no raw telemetry), as `sql` runs
@@ -1357,7 +1371,11 @@ impl Data {
         )?
         .is_some_and(|garaged| garaged != 0);
         let in_race = session_type.as_deref() == Some("race");
-        let strategy = strategy_line(conn, in_race)?;
+        let margin_override = shared
+            .strategy
+            .as_ref()
+            .and_then(|h| h.orders().fuel_margin_laps);
+        let strategy = strategy_line(conn, in_race, margin_override)?;
         // The strategy search's outlook in races, once it has one, with the stint's for the levels
         // a stop leaves with. Its snapshot is copied behind the worker's short lock
         let searched = (shared.strategy.as_ref())
@@ -9031,7 +9049,11 @@ fn full_stint_laps(
 
 /// What the player's current stint is on course for, as `quick` shows it: use per lap and how long
 /// it lasts, the tank, and in a race what reaching the flag takes. `None` before any use is known.
-fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64, String)>> {
+fn strategy_line(
+    conn: &Connection,
+    race: bool,
+    margin_laps_override: Option<f64>,
+) -> rusqlite::Result<Option<(i64, String)>> {
     let Some(s) = row(
         conn,
         "SELECT s.*, c.lap FROM stints s JOIN cars_now c ON c.current_stint_id = s.stint_id \
@@ -9131,13 +9153,19 @@ fn strategy_line(conn: &Connection, race: bool) -> rusqlite::Result<Option<(i64,
                 if let (Some(need), Some(per_lap)) = (s.f("fuel_to_finish_l"), s.f("fuel_per_lap_l"))
                 {
                     let tank = s.f("tank_capacity_l").filter(|tank| *tank > 0.0);
-                    let leave = leave_to_finish(need, per_lap, done, tank.unwrap_or(f64::INFINITY));
+                    let leave = leave_to_finish(
+                        need,
+                        per_lap,
+                        done,
+                        tank.unwrap_or(f64::INFINITY),
+                        margin_laps_override,
+                    );
                     exit.push(format!("{leave:.1} L"));
                 }
                 if let (Some(need), Some(per_lap)) =
                     (s.f("energy_to_finish_pct"), s.f("energy_per_lap_pct"))
                 {
-                    let leave = leave_to_finish(need, per_lap, done, 100.0);
+                    let leave = leave_to_finish(need, per_lap, done, 100.0, margin_laps_override);
                     exit.push(format!("{leave:.1}% VE"));
                 }
                 if !exit.is_empty() {
@@ -15755,7 +15783,7 @@ mod tests {
                  ('pace', NULL, 'Medium: 100 s'), ('calibration', NULL, 'use 3 L a lap');",
         )
         .unwrap();
-        let race = analyst_race(&conn).unwrap();
+        let race = analyst_race(&conn, None).unwrap();
         assert_eq!(
             race.strategy.as_deref(),
             Some(
@@ -15774,7 +15802,7 @@ mod tests {
         conn.execute("DELETE FROM strategy_now WHERE kind <> 'calibration'", [])
             .unwrap();
         assert_eq!(
-            analyst_race(&conn).unwrap().strategy.as_deref(),
+            analyst_race(&conn, None).unwrap().strategy.as_deref(),
             Some(
                 "calibration: use 3 L a lap\n\
                  plan: none yet, the strategy engine hasn't published plans for this race"
@@ -15782,7 +15810,7 @@ mod tests {
         );
 
         conn.execute("DELETE FROM strategy_now", []).unwrap();
-        assert_eq!(analyst_race(&conn).unwrap().strategy, None);
+        assert_eq!(analyst_race(&conn, None).unwrap().strategy, None);
     }
 
     /// The analyst's `sql` reads the derived tables only: nothing of the recording attached under
@@ -18298,7 +18326,7 @@ mod tests {
              VALUES (1, 1, 1, 2.5, 20.0, 22.0, 4.0, 15.0, 17.0, 75.0, 96.0, 40.0, -25.0, 1);",
         )
         .unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         assert!(
             line.contains(
                 " | a full refill lasts 40 min at today's use (longer with slower laps) | "
@@ -18309,10 +18337,10 @@ mod tests {
         // On fuel alone: 30 laps
         conn.execute("UPDATE stints SET energy_per_lap_pct = NULL", [])
             .unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         assert!(line.contains("a full refill lasts 48 min"), "{line}");
         conn.execute("UPDATE stints SET avg_lap_s = NULL", []).unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         assert!(!line.contains("full refill"), "{line}");
     }
 
@@ -18333,7 +18361,7 @@ mod tests {
                  34.5, 55.3);",
         )
         .unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         // 34.5 - 0.84 * 2.5 + 2.5 = 34.9 L, more than the tank holds
         assert!(
             line.ends_with(", boxing at the end of this lap leave with 30.0 L, 55.9% VE"),
@@ -18346,26 +18374,26 @@ mod tests {
             [],
         )
         .unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         assert!(line.ends_with("leave with 34.9 L"), "{line}");
         // At the line: the whole lap is still to come
         conn.execute("UPDATE stints SET lap_fraction = 0.0", [])
             .unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         assert!(line.ends_with("leave with 34.5 L"), "{line}");
         // Not with more than one stop left, nor without the lap's progress
         conn.execute("UPDATE stints SET stops_needed = 2", []).unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         assert!(!line.contains("leave with"), "{line}");
         conn.execute("UPDATE stints SET stops_needed = 1, lap_fraction = NULL", [])
             .unwrap();
-        let (_, line) = strategy_line(&conn, true).unwrap().unwrap();
+        let (_, line) = strategy_line(&conn, true, None).unwrap().unwrap();
         assert!(!line.contains("leave with"), "{line}");
     }
 
     #[test]
     fn leave_to_finish_keeps_a_lap_in_hand() {
-        let leave = |need, done, cap| leave_to_finish(need, 4.0, done, cap);
+        let leave = |need, done, cap| leave_to_finish(need, 4.0, done, cap, None);
         // 10 laps to go from the line, 9 after this one: 36%, and a lap
         assert_eq!(leave(40.0, 0.0, 100.0), 40.0);
         // At the lap's end, all 10 are still to run
@@ -18382,13 +18410,15 @@ mod tests {
         assert!(leave(rounded, 0.3, 100.0) < 1e-9);
         // No tank size known
         assert_eq!(leave(40.0, 1.0, f64::INFINITY), 44.0);
+        // Custom fuel_margin_laps overrides the 1-lap default
+        assert_eq!(leave_to_finish(40.0, 4.0, 1.0, 100.0, Some(0.5)), 42.0);
     }
 
     #[test]
     fn to_finish_is_the_strategy_lines_exit_level_for_a_prepared_stop() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(TABLES).unwrap();
-        assert_eq!(to_finish(&conn).unwrap(), ToFinish::default());
+        assert_eq!(to_finish(&conn, None).unwrap(), ToFinish::default());
         // As in `strategy_line_gives_the_exit_level_for_boxing_this_lap`
         conn.execute_batch(
             "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, lap) \
@@ -18399,14 +18429,14 @@ mod tests {
              VALUES (1, 1, 1, 2.5, 4.0, 30.0, 0.16, 1, 34.5, 55.3);",
         )
         .unwrap();
-        let to = to_finish(&conn).unwrap();
+        let to = to_finish(&conn, None).unwrap();
         // Capped at the tank
         assert_eq!(to.fuel_l.map(|f| (f.leave, f.per_lap)), Some((30.0, 2.5)));
         let energy = to.energy_pct.unwrap();
         assert!((energy.leave - 55.94).abs() < 1e-9 && energy.per_lap == 4.0, "{energy:?}");
         // More than one stop left: a full refill, the most that can be taken
         conn.execute("UPDATE stints SET energy_to_finish_pct = 180.0", []).unwrap();
-        assert_eq!(to_finish(&conn).unwrap().energy_pct.unwrap().leave, 100.0);
+        assert_eq!(to_finish(&conn, None).unwrap().energy_pct.unwrap().leave, 100.0);
     }
 
     /// The derived tables `now` seconds into a session, with the recording's session rows from

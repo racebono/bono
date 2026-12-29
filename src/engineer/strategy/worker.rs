@@ -14,6 +14,7 @@ use super::{
         PitStopRecord,
     },
     math::{KeyedRng, RngPurpose},
+    orders::DriverStrategyOrders,
     priors::ShippedPriors,
     search::{CustomPlan, CustomPlanResult, SearchConfig, SearchSession, StrategySnapshot},
     simulator::{OtherClassModel, RaceState, same_name},
@@ -86,6 +87,8 @@ pub struct LiveState {
     pub race: Option<RaceState>,
     /// Every other active racing class's root in a race; empty outside races or in single-class
     pub other_races: Vec<OtherClassRoot>,
+    /// Completed pit stops of our car so far this session (1-based current stint = `our_pit_stops + 1`)
+    pub our_pit_stops: u32,
     /// Session time (s), stamped on the strategy snapshots
     pub at_s: f64,
 }
@@ -116,6 +119,9 @@ pub enum WorkerMsg {
     /// The pit menu didn't take a stop the analyst called: it's read again for the compounds we
     /// can fit, and the search re-rooted
     PitMenuChanged,
+    /// Updated driver strategy orders (`adjust_strategy`): immediately re-roots the search (and
+    /// refits calibration if `ignore_damage_pace_loss` changed)
+    UpdateOrders(DriverStrategyOrders),
     /// An analyst's query, answered on `reply` against the current search (or with the rule its
     /// stop breaks); dropped unanswered when there's no race search
     CustomPlan {
@@ -125,12 +131,29 @@ pub enum WorkerMsg {
     Shutdown,
 }
 
+struct OrdersState {
+    orders: DriverStrategyOrders,
+    current_stint: u32,
+    live_damage: (u32, bool),
+}
+
+impl Default for OrdersState {
+    fn default() -> Self {
+        Self {
+            orders: DriverStrategyOrders::default(),
+            current_stint: 1,
+            live_damage: (0, false),
+        }
+    }
+}
+
 /// The latest snapshots, each locked only to put a new one in or clone it out
 #[derive(Default)]
 struct Published {
     calibration: Mutex<Option<CalibrationSnapshot>>,
     strategy: Mutex<Option<StrategySnapshot>>,
-    /// Bumped whenever `calibration` or `strategy` is updated, so readers can tell without cloning.
+    orders: Mutex<OrdersState>,
+    /// Bumped whenever `calibration`, `strategy`, or `orders` is updated, so readers can tell without cloning.
     version: AtomicU64,
 }
 
@@ -184,9 +207,36 @@ impl Handle {
         lock(&self.published.strategy).clone()
     }
 
-    /// Monotonic counter incremented whenever `calibration` or `strategy` changes.
+    /// Monotonic counter incremented whenever `calibration`, `strategy`, or `orders` changes.
     pub fn version(&self) -> u64 {
         self.published.version.load(Ordering::Acquire)
+    }
+
+    /// Updates driver strategy orders immediately in shared state and signals the worker to re-root.
+    pub fn update_orders(&self, orders: DriverStrategyOrders) {
+        {
+            let mut state = lock(&self.published.orders);
+            state.orders = orders.clone();
+        }
+        self.published.version.fetch_add(1, Ordering::Release);
+        self.send(WorkerMsg::UpdateOrders(orders));
+    }
+
+    /// Returns the currently active driver strategy orders.
+    pub fn orders(&self) -> DriverStrategyOrders {
+        lock(&self.published.orders).orders.clone()
+    }
+
+    /// Returns the currently active driver strategy orders alongside our 1-based stint number.
+    pub fn orders_with_stint(&self) -> (DriverStrategyOrders, u32) {
+        let state = lock(&self.published.orders);
+        (state.orders.clone(), state.current_stint)
+    }
+
+    /// Returns our latest observed `(body_severity, parts_detached)` for stamping
+    /// `ignore_damage_pace_loss`.
+    pub fn live_damage(&self) -> (u32, bool) {
+        lock(&self.published.orders).live_damage
     }
 
     /// Scores `plan` against the current race search, waiting up to [`QUERY_TIMEOUT`] without
@@ -235,6 +285,10 @@ struct Inbox {
     /// Our stop finished, the session's phase changed, or the pit menu didn't take a stop, so the
     /// pit menu and the new tyres left are read again
     read_menu: bool,
+    /// Our pit stop finished on this burst (auto-clears stint-scoped orders)
+    our_stop_finished: bool,
+    /// Driver strategy orders updated by `adjust_strategy`
+    orders: Option<DriverStrategyOrders>,
     queries: Vec<(
         CustomPlan,
         oneshot::Sender<Result<CustomPlanResult, String>>,
@@ -312,6 +366,10 @@ struct Worker {
     digest_target: Option<(std::path::PathBuf, String)>,
     /// New live laps or stops arrived since the last digest save
     digest_dirty: bool,
+    /// Active pilot strategy orders
+    orders: DriverStrategyOrders,
+    /// Our 1-based race stint index (`our_pit_stops + 1`)
+    our_stint: u32,
 }
 
 impl Worker {
@@ -343,6 +401,8 @@ impl Worker {
             fitted_at: None,
             digest_target: None,
             digest_dirty: false,
+            orders: DriverStrategyOrders::default(),
+            our_stint: 1,
         }
     }
 
@@ -451,7 +511,11 @@ impl Worker {
                         WakeEvent::RivalPitStateChanged { vehicle_id, pit } => {
                             inbox.rival_pits.push((vehicle_id, pit));
                         }
-                        WakeEvent::OurStopFinished | WakeEvent::PhaseChanged => {
+                        WakeEvent::OurStopFinished => {
+                            inbox.read_menu = true;
+                            inbox.our_stop_finished = true;
+                        }
+                        WakeEvent::PhaseChanged => {
                             inbox.read_menu = true;
                         }
                         WakeEvent::LapFinished => inbox.our_lap = true,
@@ -469,6 +533,9 @@ impl Worker {
                 if (inbox.wake.as_ref()).is_none_or(|kept| priority(&wake) >= priority(kept)) {
                     inbox.wake = Some(wake);
                 }
+            }
+            WorkerMsg::UpdateOrders(orders) => {
+                inbox.orders = Some(orders);
             }
             WorkerMsg::CustomPlan { plan, reply } => inbox.queries.push((plan, reply)),
             WorkerMsg::SetDigestTarget { dir, stem } => {
@@ -509,14 +576,72 @@ impl Worker {
             self.prev_best = None;
             self.stop_probs.clear();
             self.other_fitted.clear();
+            self.orders = DriverStrategyOrders::default();
+            self.our_stint = 1;
+            {
+                let mut state = lock(&self.published.orders);
+                state.orders = self.orders.clone();
+                state.current_stint = 1;
+                state.live_damage = (0, false);
+            }
             *lock(&self.published.strategy) = None;
             self.published.version.fetch_add(1, Ordering::Release);
+        }
+        let mut orders_refit = false;
+        let mut orders_reroot = false;
+        if let Some(new_orders) = inbox.orders.take() {
+            let ignore_changed = self.orders.ignore_damage_pace_loss.is_some()
+                != new_orders.ignore_damage_pace_loss.is_some();
+            self.orders = new_orders;
+            {
+                let mut state = lock(&self.published.orders);
+                state.orders = self.orders.clone();
+            }
+            self.published.version.fetch_add(1, Ordering::Release);
+            orders_refit |= ignore_changed;
+            orders_reroot = true;
         }
         if started || inbox.new_rows {
             self.stalled = false;
         }
         let live_came = inbox.live.is_some();
         if let Some(live) = inbox.live.take() {
+            let observed_stint = live.our_pit_stops.saturating_add(1);
+            let next_stint = if inbox.our_stop_finished {
+                observed_stint.max(self.our_stint.saturating_add(1))
+            } else {
+                observed_stint
+            };
+            let damage_now = live
+                .fit
+                .live_damage
+                .as_ref()
+                .map_or((0, false), |d| (d.body_severity, d.parts_detached));
+            let mut orders_mutated = false;
+            if next_stint > self.our_stint {
+                let had_ignore = self.orders.ignore_damage_pace_loss.is_some();
+                self.our_stint = next_stint;
+                self.orders.on_pit_stop_finished(next_stint);
+                orders_mutated = true;
+                orders_refit |= had_ignore;
+                orders_reroot = true;
+            }
+            if self.orders.on_damage_observed(damage_now.0, damage_now.1) {
+                orders_mutated = true;
+                orders_refit = true;
+                orders_reroot = true;
+            }
+            {
+                let mut state = lock(&self.published.orders);
+                state.current_stint = self.our_stint;
+                state.live_damage = damage_now;
+                if orders_mutated {
+                    state.orders = self.orders.clone();
+                }
+            }
+            if orders_mutated {
+                self.published.version.fetch_add(1, Ordering::Release);
+            }
             self.live = Some(live);
         }
         if self.live.is_none() || self.stalled {
@@ -555,12 +680,13 @@ impl Worker {
                 || (self.fitted_at).is_none_or(|at| at.elapsed() >= REFIT_EVERY));
         let refit = rows_due
             || started
+            || orders_refit
             || !same_set(&compounds, &self.fitted_compounds)
             || inbox.wake == Some(WakeEvent::Damage);
         if refit {
             self.refit(compounds);
         }
-        if refit || inbox.wake.is_some() || stops_changed {
+        if refit || inbox.wake.is_some() || stops_changed || orders_reroot {
             self.publish_calibration();
         }
         for &(vehicle_id, pit) in &inbox.rival_pits {
@@ -571,6 +697,7 @@ impl Worker {
         // A read on a new lap of ours can come before its `LapFinished`: what it changed re-roots
         // by itself, so no query is answered on the old tyres
         let wake = (inbox.wake)
+            .or(orders_reroot.then_some(WakeEvent::OrdersChanged))
             .or(start.then_some(WakeEvent::PhaseChanged))
             .or(stops_changed.then_some(WakeEvent::LapFinished));
         if let Some(wake) = wake {
@@ -687,7 +814,11 @@ impl Worker {
         let Some(live) = &self.live else {
             return;
         };
-        let ctx = fit_context(live, &compounds);
+        let ctx = fit_context(
+            live,
+            &compounds,
+            self.orders.ignore_damage_pace_loss.is_some(),
+        );
         self.fitted_compounds = compounds;
         self.unfitted = false;
         self.fitted_at = Some(Instant::now());
@@ -881,7 +1012,8 @@ impl Worker {
             self.prev_best.clone(),
             self.config.clone(),
         )
-        .with_other_classes(other_models);
+        .with_other_classes(other_models)
+        .with_orders(self.orders.clone(), self.our_stint);
         // Without a car of ours there are no moves, and nothing to run
         if session.moves().is_empty() {
             return;
@@ -1016,7 +1148,7 @@ fn priority(wake: &WakeEvent) -> u8 {
         WakeEvent::RivalPitStateChanged { .. } => 2,
         WakeEvent::WeatherSurprise => 3,
         WakeEvent::PhaseChanged => 4,
-        WakeEvent::OurStopFinished | WakeEvent::PitMenuChanged => 5,
+        WakeEvent::OurStopFinished | WakeEvent::PitMenuChanged | WakeEvent::OrdersChanged => 5,
         WakeEvent::Damage => 6,
     }
 }
@@ -1049,11 +1181,15 @@ fn menu_compounds(menu: &PitMenu) -> Option<Vec<Compound>> {
 }
 
 /// What the fit is given for `live`, able to fit `compounds`
-fn fit_context(live: &LiveState, compounds: &[Compound]) -> FitContext {
-    FitContext {
+fn fit_context(live: &LiveState, compounds: &[Compound], ignore_damage: bool) -> FitContext {
+    let mut fit = FitContext {
         compounds: compounds.to_vec(),
         ..live.fit.clone()
+    };
+    if ignore_damage && let Some(damage) = &mut fit.live_damage {
+        damage.ignore_pace_loss = true;
     }
+    fit
 }
 
 /// The fit's draws: the same for every fit, so the published numbers move only with the data
@@ -1197,6 +1333,7 @@ mod tests {
             }),
             race: Some(race(RaceLength::Laps { total: 16 }, dry(), cars)),
             other_races: Vec::new(),
+            our_pit_stops: 0,
             at_s,
         }
     }
@@ -1239,7 +1376,7 @@ mod tests {
     /// run here
     fn replay(state: &LiveState, races: usize) -> SearchSession {
         let compounds = state.standings_compounds.clone();
-        let ctx = fit_context(state, &compounds);
+        let ctx = fit_context(state, &compounds, false);
         let cal = LapPool::new().fit(&ctx, ShippedPriors::shipped(), &mut fit_rng());
         let weather = state.weather.clone().unwrap();
         let mut session = SearchSession::new(
@@ -1948,5 +2085,93 @@ mod tests {
             "DNF must clear any previously published StrategySnapshot"
         );
         assert!(worker.search.is_none());
+    }
+
+    #[test]
+    fn orders_auto_clear_on_stop_and_worse_damage() {
+        use crate::engineer::strategy::{
+            calibration::LiveDamageInput,
+            orders::{CompoundOrder, StintFuelTarget, StopLapOrder},
+        };
+
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, config(16), published.clone());
+        let mut state = live("race", 100.0, false);
+        state.fit.live_damage = Some(LiveDamageInput {
+            has_bodywork_damage: true,
+            body_severity: 2,
+            parts_detached: false,
+            ignore_pace_loss: false,
+            since_lap: 5,
+            changed_lap: 5,
+            clean_sector_s: vec![31.0, 31.0, 31.0],
+            current_sector_s: vec![],
+            impact_into_lap_s: None,
+        });
+        let mut inbox = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(state.clone()),
+                wakes: vec![WakeEvent::PhaseChanged],
+            },
+            &mut inbox,
+        );
+        worker.step(inbox);
+
+        // Apply stint-scoped + race-scoped orders including ignore_damage_pace_loss at severity 2
+        let orders = DriverStrategyOrders {
+            stint_fuel: BTreeMap::from([
+                (1, StintFuelTarget::Push),
+                (2, StintFuelTarget::TargetBurn(3.3)),
+            ]),
+            fuel_margin_laps: Some(0.5),
+            ignore_damage_pace_loss: Some((2, false)),
+            stop_lap: Some(StopLapOrder::ExactLap(14)),
+            compound_preference: Some(CompoundOrder::AvoidWet),
+            ..DriverStrategyOrders::default()
+        };
+        let mut inbox2 = Inbox::default();
+        worker.take(WorkerMsg::UpdateOrders(orders), &mut inbox2);
+        worker.step(inbox2);
+        assert_eq!(lock(&published.orders).orders.ignore_damage_pace_loss, Some((2, false)));
+
+        // Worse impact (severity 3) clears ignore_damage_pace_loss automatically
+        let mut worse = state.clone();
+        worse.at_s = 120.0;
+        worse.fit.live_damage.as_mut().unwrap().body_severity = 3;
+        let mut inbox3 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(worse),
+                wakes: vec![WakeEvent::Damage],
+            },
+            &mut inbox3,
+        );
+        worker.step(inbox3);
+        assert_eq!(lock(&published.orders).orders.ignore_damage_pace_loss, None);
+
+        // Completing pit stop (our_pit_stops = 1 -> stint 2) clears stint 1, stop_lap, compound_preference
+        let mut pitted = state;
+        pitted.at_s = 160.0;
+        pitted.our_pit_stops = 1;
+        let mut inbox4 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(pitted),
+                wakes: vec![WakeEvent::OurStopFinished],
+            },
+            &mut inbox4,
+        );
+        worker.step(inbox4);
+        let published_orders = lock(&published.orders);
+        assert_eq!(published_orders.current_stint, 2);
+        assert!(!published_orders.orders.stint_fuel.contains_key(&1));
+        assert_eq!(
+            published_orders.orders.stint_fuel.get(&2),
+            Some(&StintFuelTarget::TargetBurn(3.3))
+        );
+        assert_eq!(published_orders.orders.stop_lap, None);
+        assert_eq!(published_orders.orders.compound_preference, None);
+        assert_eq!(published_orders.orders.fuel_margin_laps, Some(0.5));
     }
 }

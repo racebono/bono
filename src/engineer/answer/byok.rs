@@ -92,6 +92,7 @@ impl ByokAnswers {
         config: &ModelConfig,
         style: EngineerStyle,
         has_pit: bool,
+        has_strategy_engine: bool,
         client: reqwest::Client,
     ) -> anyhow::Result<Self> {
         let backend = match config.provider() {
@@ -103,7 +104,7 @@ impl ByokAnswers {
         Ok(Self {
             backend,
             system: build_easy_prompt(style, false).into(),
-            tool_defs: build_byok_tools(has_pit),
+            tool_defs: build_byok_tools(has_pit, has_strategy_engine),
         })
     }
 
@@ -117,7 +118,7 @@ impl ByokAnswers {
         request: AnswerRequest,
     ) -> Result<String, MotivationError> {
         let system: Arc<str> = build_easy_prompt(style, false).into();
-        let tool_defs = build_byok_tools(has_pit);
+        let tool_defs = build_byok_tools(has_pit, false);
         let (messages, _) = build_turn_messages(&request);
         let empty = Tools::default();
         let req = TurnRequest {
@@ -306,8 +307,14 @@ mod tests {
         cfg.openai.base_url.set(Some(url));
         cfg.openai.model.set("gpt-5-mini".into());
 
-        let mut answers =
-            ByokAnswers::new(&cfg, EngineerStyle::Neutral, false, reqwest::Client::new()).unwrap();
+        let mut answers = ByokAnswers::new(
+            &cfg,
+            EngineerStyle::Neutral,
+            false,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
         let steer = Steer::default();
         steer.push("And fuel?".into());
         let request = AnswerRequest {
@@ -358,8 +365,14 @@ mod tests {
             cfg.openai.base_url.set(Some(url));
             cfg.openai.model.set("gpt-5-mini".into());
 
-            let answers =
-                ByokAnswers::new(&cfg, EngineerStyle::Spicy, true, reqwest::Client::new()).unwrap();
+            let answers = ByokAnswers::new(
+                &cfg,
+                EngineerStyle::Spicy,
+                true,
+                false,
+                reqwest::Client::new(),
+            )
+            .unwrap();
             let request = AnswerRequest {
                 turn_id: "turn-m".into(),
                 mode: AnswerMode::Motivation,
@@ -420,7 +433,7 @@ mod tests {
         let answers = ByokAnswers {
             backend: ByokBackend::Claude(claude_client),
             system: build_easy_prompt(EngineerStyle::Spicy, false).into(),
-            tool_defs: build_byok_tools(true),
+            tool_defs: build_byok_tools(true, false),
         };
         let err = answers
             .send_motivation(EngineerStyle::Spicy, true, make_request())
@@ -444,8 +457,14 @@ mod tests {
         cfg.set_provider(ModelProvider::Ollama);
         cfg.ollama.host.set(Some(url.trim_end_matches("/v1").to_owned()));
         cfg.ollama.effort.set(String::new());
-        let answers =
-            ByokAnswers::new(&cfg, EngineerStyle::Spicy, false, reqwest::Client::new()).unwrap();
+        let answers = ByokAnswers::new(
+            &cfg,
+            EngineerStyle::Spicy,
+            false,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
         let err = answers
             .send_motivation(EngineerStyle::Spicy, false, make_request())
             .await

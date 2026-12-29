@@ -12,6 +12,7 @@ use crate::{
         scheduler::TrackNow,
         strategy::{
             calibration::CalibrationSnapshot,
+            orders::DriverStrategyOrders,
             search::{CustomPlan, CustomPlanResult, SearchConfig, StrategySnapshot},
             worker,
         },
@@ -347,6 +348,36 @@ impl Engineer {
         if let Some(strategy) = &self.inner.shared.strategy {
             strategy.send(worker::WorkerMsg::PitMenuChanged);
         }
+    }
+
+    pub fn update_orders(&self, orders: DriverStrategyOrders) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            strategy.update_orders(orders);
+        }
+    }
+
+    pub fn orders(&self) -> DriverStrategyOrders {
+        self.inner
+            .shared
+            .strategy
+            .as_ref()
+            .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
+    }
+
+    pub fn orders_with_stint(&self) -> (DriverStrategyOrders, u32) {
+        self.inner
+            .shared
+            .strategy
+            .as_ref()
+            .map_or_else(|| (DriverStrategyOrders::default(), 1), worker::Handle::orders_with_stint)
+    }
+
+    pub fn live_damage(&self) -> (u32, bool) {
+        self.inner
+            .shared
+            .strategy
+            .as_ref()
+            .map_or((0, false), worker::Handle::live_damage)
     }
 
     /// Scopes on-demand raw-table schema output to `sim` (e.g. `"lmu"`, `"iracing"`, `"rrre"`).
@@ -778,6 +809,7 @@ macro_rules! say {
 }
 
 mod derived;
+mod orders;
 mod plan;
 mod progress;
 mod pulse;
@@ -785,6 +817,7 @@ pub use derived::{AnalystRace, BriefRow, LeaveLevel, ToFinish};
 pub(crate) use derived::{call_boxes_now, call_text, custom_plan_text};
 #[cfg(test)]
 pub(crate) use derived::replay;
+pub use orders::AdjustStrategyTool;
 pub use plan::ScorePlanTool;
 pub use progress::*;
 
@@ -3319,6 +3352,12 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     } else if let Some(line) = player_line(progress.and_then(|p| p.strategy.as_ref())) {
         say!(out, "STRATEGY {line}");
     }
+    if let Some(strategy) = &ctx.shared.strategy {
+        let (orders, current_stint) = strategy.orders_with_stint();
+        if let Some(plan) = orders.snapshot_line(current_stint) {
+            say!(out, "DRIVER_PLAN {plan}");
+        }
+    }
     let (brief_status, brief_call) = say_brief(ctx.shared, out);
 
     let optimal = wheels
@@ -3642,6 +3681,12 @@ fn cmd_quick_off_track_in(
         say!(out, "STRATEGY_NOW {line}");
     } else if let Some(line) = player_line(progress.and_then(|p| p.strategy.as_ref())) {
         say!(out, "STRATEGY {line}");
+    }
+    if let Some(strategy) = &shared.strategy {
+        let (orders, current_stint) = strategy.orders_with_stint();
+        if let Some(plan) = orders.snapshot_line(current_stint) {
+            say!(out, "DRIVER_PLAN {plan}");
+        }
     }
     let (brief_status, brief_call) = say_brief(shared, out);
 
