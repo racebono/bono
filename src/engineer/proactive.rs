@@ -460,6 +460,20 @@ impl StrategyFlipTracker {
         self.fired_wets = None;
     }
 
+    /// Seeds `committed_follows` from the first settled `StayOut` stop forecast when the tracker
+    /// was pre-committed to `"stay out"` with no forecast yet, preventing an unchanged projected
+    /// stop from firing a spurious `FollowsShift` 4–5 laps out.
+    pub fn seed_follows_if_unset(&mut self, follows: Option<&StopForecast>) {
+        if self.committed_move.as_deref() == Some("stay out")
+            && self.committed_follows.is_none()
+            && let Some(stop) = follows
+            && stop.share >= self.thresholds.follows_min_share
+        {
+            self.committed_follows =
+                Some((stop.compound.name.to_lowercase(), stop.lap_median));
+        }
+    }
+
     /// The flip `snap` shows against the committed plan, once it has held; each is reported once
     /// until the next commit. With nothing committed yet, `snap`'s plan is committed instead.
     /// `current_lap`: our car's lap.

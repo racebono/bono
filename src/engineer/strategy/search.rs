@@ -14,7 +14,7 @@ use super::{
     orders::{self, CompoundOrder, DriverStrategyOrders, StintFuelTarget, StopLapOrder},
     priors::{ShippedPriors, StopModelPrior},
     simulator::{
-        CarSimState, DecisionHook, FUEL_MARGIN_LAPS, KeepDefault, LapContext, OtherClassModel,
+        CarSimState, DecisionHook, KeepDefault, LapContext, OtherClassModel,
         RaceOutcome, RaceSeedBundle, RaceState, SharedLookahead, Simulator, car_ahead_of_us,
         fuel_for_laps_with_margin, laps_of_with_margin, pays, plan_times_s, race_gap_s, same_name,
     },
@@ -404,11 +404,10 @@ impl SearchSession {
     /// Applies driver strategy orders for `current_stint` and rebuilds root moves.
     pub fn with_orders(mut self, orders: DriverStrategyOrders, current_stint: u32) -> Self {
         self.current_stint = current_stint.max(1);
-        let our_margin = orders
-            .fuel_margin_laps
-            .filter(|m| m.is_finite() && *m >= 0.0)
-            .unwrap_or(FUEL_MARGIN_LAPS);
         if let Some(us_idx) = self.root.cars.iter().position(|car| car.is_us) {
+            let tank = self.root.cars[us_idx].tank;
+            let our_margin =
+                LapContext::clamp_fuel_margin(orders.fuel_margin_laps, tank, self.root_base_burn);
             let laps_left = self.root.laps_left(&self.root.cars[us_idx], self.ref_lap_s);
             let fuel = self.root.cars[us_idx].fuel;
             let is_final =
@@ -542,8 +541,13 @@ impl SearchSession {
         if keep_legal {
             sets.push(None);
         }
-        let damaged = us.damage_residual_s > 0.0 || us.heavy_damage;
-        let repairs: &[bool] = if damaged { &[false, true] } else { &[false] };
+        let repairs: &[bool] = if us.parts_detached {
+            &[true]
+        } else if us.damage_residual_s > 0.0 || us.heavy_damage {
+            &[false, true]
+        } else {
+            &[false]
+        };
         for set in &sets {
             for fuel in &fuels {
                 for &repair_bodywork in repairs {
@@ -565,7 +569,8 @@ impl SearchSession {
             }
         }
         // Mixed stops: the best for each count of corners changed, the quickest first
-        let repair_bodywork = us.damage_residual_s * laps_left as f64 > us.repair_s;
+        let repair_bodywork =
+            us.parts_detached || us.damage_residual_s * laps_left as f64 > us.repair_s;
         let screened = self.screen_plans(us, &fresh, laps_left, tank_laps);
         let mut counts = Vec::new();
         for plan in &screened {
@@ -3287,6 +3292,28 @@ mod tests {
             )),
             "Prefer(Medium) when already on Medium must retain fuel-only KeepTyres stop: {:?}",
             sess_keep.moves()
+        );
+    }
+
+    #[test]
+    fn parts_detached_root_moves_always_require_bodywork_repair() {
+        let detached = CarSimState {
+            laps: 25,
+            fuel: fuel_for_laps(5, 2.5),
+            parts_detached: true,
+            heavy_damage: false,
+            damage_residual_s: 0.0,
+            ..us(medium())
+        };
+        let root = race(RaceLength::Laps { total: 27 }, dry(), vec![detached]);
+        let sess = session(root, calibration(1.0), dry_forecast());
+        assert!(!sess.moves().is_empty());
+        assert!(
+            sess.moves()
+                .iter()
+                .all(|m| matches!(m, Move::BoxNow(s) if s.repair_bodywork)),
+            "parts_detached root moves must require bodywork repair: {:?}",
+            sess.moves()
         );
     }
 }

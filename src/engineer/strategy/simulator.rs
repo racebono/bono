@@ -1163,7 +1163,7 @@ impl<'a> StopOptions<'a> {
     /// by name, and our wets are out on a dry track with no rain chance left
     fn fits(&self) -> Vec<Plan> {
         let compounds = &self.ctx.lookahead.compounds;
-        let keeps = !self.wheel_off && !self.owes;
+        let keeps = !self.wheel_off && !self.owes && self.wear_laps > 0;
         let all: Vec<Plan> = (0..compounds.len())
             .filter(|&k| !(self.owes && !pays(self.car, &compounds[k])))
             .filter(|&k| !(self.no_wets && compounds[k].wet))
@@ -2605,11 +2605,9 @@ impl<'a> Simulator<'a> {
     /// Applies driver strategy orders for `root_stint` to our car (`is_us`).
     pub fn with_orders(mut self, orders: DriverStrategyOrders, root_stint: u32) -> Self {
         self.env.root_stint = root_stint.max(1);
-        let margin = orders
-            .fuel_margin_laps
-            .filter(|m| m.is_finite() && *m >= 0.0)
-            .unwrap_or(FUEL_MARGIN_LAPS);
         if let Some(us) = self.env.root.our_car() {
+            let margin =
+                LapContext::clamp_fuel_margin(orders.fuel_margin_laps, us.tank, us.burn_per_lap);
             self.env.full_tank_laps = laps_of_with_margin(us.tank, us.burn_per_lap, margin);
         }
         self.env.orders = orders;
@@ -2971,11 +2969,6 @@ fn step_class_lap(
         fill_weather_grid(weather, grid, env, seed, point);
         weather[point].wetness(&env.weather_model.water)
     });
-    let our_margin = env
-        .orders
-        .fuel_margin_laps
-        .filter(|m| m.is_finite() && *m >= 0.0)
-        .unwrap_or(FUEL_MARGIN_LAPS);
     let our_to_flag_margin = env
         .orders
         .fuel_margin_laps
@@ -2987,10 +2980,11 @@ fn step_class_lap(
                     remaining_laps: usize,
                     load_hint: f64| {
         let base = non_neg(cal.use_per_lap(draw, car.vehicle_id, compound, wetness));
+        let margin = LapContext::clamp_fuel_margin(env.orders.fuel_margin_laps, car.tank, base);
         let is_final = if stint == env.root_stint {
-            remaining_laps <= laps_of_with_margin(load_hint * 1.15, base, our_margin)
+            remaining_laps <= laps_of_with_margin(load_hint * 1.15, base, margin)
         } else {
-            remaining_laps <= laps_of_with_margin(car.tank, base, our_margin)
+            remaining_laps <= laps_of_with_margin(car.tank, base, margin)
         };
         let target = if stint == env.root_stint {
             env.custom_fuel
@@ -3218,7 +3212,12 @@ fn step_class_lap(
                 }
                 let inventory = &mut state.inventory;
                 let (margin, to_flag_margin) = if car.is_us {
-                    (our_margin, our_to_flag_margin)
+                    let clamped = LapContext::clamp_fuel_margin(
+                        env.orders.fuel_margin_laps,
+                        car.tank,
+                        car.burn_per_lap,
+                    );
+                    (clamped, our_to_flag_margin.map(|_| clamped))
                 } else {
                     (FUEL_MARGIN_LAPS, None)
                 };
@@ -3240,7 +3239,14 @@ fn step_class_lap(
             if own_lap(i, car) == 0 && services[i].is_some() {
                 root_pitted[i] = true;
             }
-            ran_dry |= car.is_us && laps_of_with_margin(car.fuel, car.burn_per_lap, our_margin) == 0;
+            if car.is_us {
+                let car_margin = LapContext::clamp_fuel_margin(
+                    env.orders.fuel_margin_laps,
+                    car.tank,
+                    car.burn_per_lap,
+                );
+                ran_dry |= laps_of_with_margin(car.fuel, car.burn_per_lap, car_margin) == 0;
+            }
             if services[i].is_some() && flag_s.is_none() && sets_off_s >= until {
                 car.pending_outlap_s = Some(sets_off_s);
                 sets_off_s = car.race_time_s;
@@ -6783,6 +6789,93 @@ pub(super) mod tests {
         assert!(
             modeled_warmup_2 < infinite_horizon - 1.5,
             "2-lap warmup ({modeled_warmup_2:.2} s) must truncate well below infinite horizon ({infinite_horizon:.2} s)"
+        );
+    }
+
+    #[test]
+    fn prefer_order_cannot_strand_car_on_keep_at_wear_floor_when_other_tyres_exist() {
+        use super::super::orders::CompoundOrder;
+
+        let cal = calibration(1.0);
+        let look = lookahead(&cal, &dry(), &rain_forecast(), 10);
+        // Car on Medium at the wear floor (`tread_pct == WEAR_FLOOR_PCT + 0.1` -> wear_laps == 0),
+        // with 0 new dry tyres left (only Wets available). Driver set `Prefer(Medium)`.
+        let car = CarSimState {
+            laps: 15,
+            fuel: fuel_for_laps(10, 2.5),
+            burn_per_lap: 2.5,
+            ..treaded(us(medium()), Some(WEAR_FLOOR_PCT + 0.1))
+        };
+        let inv = TyreInventory {
+            new_dry_left: Some(0),
+            ..TyreInventory::default()
+        };
+        let orders = DriverStrategyOrders {
+            compound_preference: Some(CompoundOrder::Prefer(medium())),
+            ..DriverStrategyOrders::default()
+        };
+        let opts = StopOptions::new(
+            &car,
+            LapContext {
+                cal: &cal,
+                draw_idx: MEAN_DRAW,
+                lookahead: &look,
+                remaining_laps: 10,
+                lap_idx: 1,
+                pit_window_open: true,
+                inventory: &inv,
+                our_orders: Some(&orders),
+                stint_orders_active: true,
+            },
+        );
+        assert_eq!(opts.wear_laps, 0);
+        let fits = opts.fits();
+        assert!(
+            !fits.contains(&KEEP),
+            "KEEP must not be eligible at wear_laps == 0: {fits:?}"
+        );
+        assert!(
+            !opts.stranded(),
+            "car with legal Wets available must not be marked stranded by Prefer(Medium): {fits:?}"
+        );
+    }
+
+    #[test]
+    fn step_class_lap_clamps_fuel_margin_on_full_tank_avoiding_false_ran_dry() {
+        // Short-tank race (full tank = 4.2 laps) with fuel_margin_laps = 4.0 (allowed by tool up
+        // to 5.0). Staying out on a full tank must NOT immediately flag `ran_dry = true`.
+        let cal = calibration(1.0);
+        let burn = 2.5;
+        let car = CarSimState {
+            laps: 2,
+            fuel: 4.2 * burn,
+            tank: 4.2 * burn,
+            burn_per_lap: burn,
+            ..treaded(us(medium()), None)
+        };
+        let root = RaceState {
+            length: RaceLength::Laps { total: 4 },
+            pit_window: None,
+            weather: dry(),
+            cars: vec![car],
+            inventory: TyreInventory::default(),
+            our_fitted_used_pct: [None; 4],
+        };
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_orders(
+                DriverStrategyOrders {
+                    fuel_margin_laps: Some(4.0),
+                    ..DriverStrategyOrders::default()
+                },
+                1,
+            );
+        let out = sim.simulate_from_root(&Move::StayOut, &seed(1, &cal), &mut KeepDefault);
+        assert!(
+            !out.ran_dry,
+            "clamped fuel_margin_laps on a full 4.2-lap tank must not mark StayOut ran_dry"
         );
     }
 }

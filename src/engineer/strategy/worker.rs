@@ -119,9 +119,10 @@ pub enum WorkerMsg {
     /// The pit menu didn't take a stop the analyst called: it's read again for the compounds we
     /// can fit, and the search re-rooted
     PitMenuChanged,
-    /// Updated driver strategy orders (`adjust_strategy`): immediately re-roots the search (and
-    /// refits calibration if `ignore_damage_pace_loss` changed)
-    UpdateOrders(DriverStrategyOrders),
+    /// Driver strategy orders changed in `published.orders` (`adjust_strategy`): wakes the worker
+    /// to sync from `published.orders`, refit calibration if `ignore_damage_pace_loss` changed,
+    /// and re-root the search immediately.
+    OrdersChanged,
     /// An analyst's query, answered on `reply` against the current search (or with the rule its
     /// stop breaks); dropped unanswered when there's no race search
     CustomPlan {
@@ -212,23 +213,26 @@ impl Handle {
         self.published.version.load(Ordering::Acquire)
     }
 
-    /// Atomically reads, mutates, and publishes driver strategy orders alongside the current
-    /// stint number and latest `(body_severity, parts_detached)` damage baseline, preventing a
-    /// concurrent pit-stop or crash auto-clear from being overwritten by a stale snapshot.
+    /// Atomically reads, validates, mutates, and publishes driver strategy orders alongside the
+    /// current stint number and latest `(body_severity, parts_detached)` damage baseline. Edits a
+    /// clone first so any validation error leaves shared state untouched, then wakes the worker
+    /// with a unit [`WorkerMsg::OrdersChanged`] so stale snapshots can never overwrite newer
+    /// pit-stop, crash, or session-reset clears.
     pub fn modify_orders<R>(
         &self,
         f: impl FnOnce(&mut DriverStrategyOrders, u32, (u32, bool)) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
-        let (out, updated) = {
+        let out = {
             let mut state = lock(&self.published.orders);
             let stint = state.current_stint;
             let damage = state.live_damage;
-            let out = f(&mut state.orders, stint, damage)?;
-            let updated = state.orders.clone();
-            (out, updated)
+            let mut next = state.orders.clone();
+            let out = f(&mut next, stint, damage)?;
+            state.orders = next;
+            out
         };
         self.published.version.fetch_add(1, Ordering::Release);
-        self.send(WorkerMsg::UpdateOrders(updated));
+        self.send(WorkerMsg::OrdersChanged);
         Ok(out)
     }
 
@@ -291,8 +295,8 @@ struct Inbox {
     read_menu: bool,
     /// Our pit stop finished on this burst (auto-clears stint-scoped orders)
     our_stop_finished: bool,
-    /// Driver strategy orders updated by `adjust_strategy`
-    orders: Option<DriverStrategyOrders>,
+    /// Driver strategy orders updated by `adjust_strategy` in `published.orders`
+    orders_changed: bool,
     queries: Vec<(
         CustomPlan,
         oneshot::Sender<Result<CustomPlanResult, String>>,
@@ -538,8 +542,8 @@ impl Worker {
                     inbox.wake = Some(wake);
                 }
             }
-            WorkerMsg::UpdateOrders(orders) => {
-                inbox.orders = Some(orders);
+            WorkerMsg::OrdersChanged => {
+                inbox.orders_changed = true;
             }
             WorkerMsg::CustomPlan { plan, reply } => inbox.queries.push((plan, reply)),
             WorkerMsg::SetDigestTarget { dir, stem } => {
@@ -593,19 +597,15 @@ impl Worker {
         }
         let mut orders_refit = false;
         let mut orders_reroot = false;
-        if let Some(new_orders) = inbox.orders.take()
-            && !started
-        {
-            let ignore_changed = self.orders.ignore_damage_pace_loss.is_some()
-                != new_orders.ignore_damage_pace_loss.is_some();
-            self.orders = new_orders;
-            {
-                let mut state = lock(&self.published.orders);
-                state.orders = self.orders.clone();
+        if inbox.orders_changed && !started {
+            let new_orders = lock(&self.published.orders).orders.clone();
+            if new_orders != self.orders {
+                let ignore_changed = self.orders.ignore_damage_pace_loss.is_some()
+                    != new_orders.ignore_damage_pace_loss.is_some();
+                self.orders = new_orders;
+                orders_refit |= ignore_changed;
+                orders_reroot = true;
             }
-            self.published.version.fetch_add(1, Ordering::Release);
-            orders_refit |= ignore_changed;
-            orders_reroot = true;
         }
         if started || inbox.new_rows {
             self.stalled = false;
@@ -615,22 +615,42 @@ impl Worker {
             // Drive stint numbering strictly from the sim's monotonic pit-stop counter so
             // `pit_stops` rising in the pit box followed by `OurStopFinished` at pit exit never
             // double-increments `our_stint` (and a drive-through penalty never bumps stint).
+            // Mutate `published.orders` in place under its lock so concurrent `modify_orders`
+            // edits are preserved and never resurrect cleared stint/crash orders.
             let next_stint = live.our_pit_stops.saturating_add(1);
             let damage_now = live
                 .fit
                 .live_damage
                 .as_ref()
                 .map_or((0, false), |d| (d.body_severity, d.parts_detached));
-            let mut orders_mutated = false;
-            if next_stint > self.our_stint {
-                let had_ignore = self.orders.ignore_damage_pace_loss.is_some();
+            let stint_advanced = next_stint > self.our_stint;
+            let (orders_mutated, had_ignore_before_stop, damage_cleared, synced_orders) = {
+                let mut state = lock(&self.published.orders);
+                let mut mutated = false;
+                let mut had_ignore = false;
+                if stint_advanced {
+                    had_ignore = state.orders.ignore_damage_pace_loss.is_some();
+                    state.orders.on_pit_stop_finished(next_stint);
+                    mutated = true;
+                }
+                let dmg_cleared = state.orders.on_damage_observed(damage_now.0, damage_now.1);
+                if dmg_cleared {
+                    mutated = true;
+                }
+                state.current_stint = if stint_advanced {
+                    next_stint
+                } else {
+                    self.our_stint
+                };
+                state.live_damage = damage_now;
+                (mutated, had_ignore, dmg_cleared, state.orders.clone())
+            };
+            if stint_advanced {
                 self.our_stint = next_stint;
-                self.orders.on_pit_stop_finished(next_stint);
-                orders_mutated = true;
-                orders_refit |= had_ignore;
+                orders_refit |= had_ignore_before_stop;
                 orders_reroot = true;
             }
-            if next_stint > self.our_stint || orders_mutated || inbox.our_stop_finished {
+            if stint_advanced || inbox.our_stop_finished {
                 // Clear stale pre-stop strategy snapshot (e.g. an in-lap `BoxNow` call) until
                 // the post-stop root finishes its first published batch.
                 self.search = None;
@@ -639,18 +659,16 @@ impl Worker {
                     self.published.version.fetch_add(1, Ordering::Release);
                 }
             }
-            if self.orders.on_damage_observed(damage_now.0, damage_now.1) {
-                orders_mutated = true;
+            if damage_cleared {
                 orders_refit = true;
                 orders_reroot = true;
             }
-            {
-                let mut state = lock(&self.published.orders);
-                state.current_stint = self.our_stint;
-                state.live_damage = damage_now;
-                if orders_mutated {
-                    state.orders = self.orders.clone();
-                }
+            if synced_orders != self.orders {
+                let ignore_changed = self.orders.ignore_damage_pace_loss.is_some()
+                    != synced_orders.ignore_damage_pace_loss.is_some();
+                self.orders = synced_orders;
+                orders_refit |= ignore_changed;
+                orders_reroot = true;
             }
             if orders_mutated {
                 self.published.version.fetch_add(1, Ordering::Release);
@@ -2143,8 +2161,9 @@ mod tests {
             compound_preference: Some(CompoundOrder::AvoidWet),
             ..DriverStrategyOrders::default()
         };
+        lock(&published.orders).orders = orders;
         let mut inbox2 = Inbox::default();
-        worker.take(WorkerMsg::UpdateOrders(orders), &mut inbox2);
+        worker.take(WorkerMsg::OrdersChanged, &mut inbox2);
         worker.step(inbox2);
         assert_eq!(lock(&published.orders).orders.ignore_damage_pace_loss, Some((2, false)));
 
@@ -2252,8 +2271,9 @@ mod tests {
         let mut orders = DriverStrategyOrders::default();
         orders.stint_fuel.insert(1, StintFuelTarget::Push);
         orders.stint_fuel.insert(2, StintFuelTarget::TargetBurn(3.3));
+        lock(&published.orders).orders = orders;
         let mut inbox2 = Inbox::default();
-        worker.take(WorkerMsg::UpdateOrders(orders), &mut inbox2);
+        worker.take(WorkerMsg::OrdersChanged, &mut inbox2);
         worker.step(inbox2);
 
         // Tick A (in pit box): pit_stops increments 0 -> 1 BEFORE OurStopFinished wake arrives
@@ -2303,14 +2323,12 @@ mod tests {
 
         let published = Arc::new(Published::default());
         let mut worker = Worker::new(None, config(16), published.clone());
+        lock(&published.orders).orders = DriverStrategyOrders {
+            stop_lap: Some(StopLapOrder::ExactLap(22)),
+            ..DriverStrategyOrders::default()
+        };
         let mut inbox = Inbox::default();
-        worker.take(
-            WorkerMsg::UpdateOrders(DriverStrategyOrders {
-                stop_lap: Some(StopLapOrder::ExactLap(22)),
-                ..DriverStrategyOrders::default()
-            }),
-            &mut inbox,
-        );
+        worker.take(WorkerMsg::OrdersChanged, &mut inbox);
         worker.take(
             WorkerMsg::Live {
                 state: Box::new(live("race", 10.0, false)),
@@ -2322,6 +2340,91 @@ mod tests {
         assert!(
             lock(&published.orders).orders.is_default(),
             "orders queued before a new session start must not leak into the new session"
+        );
+        // A delayed OrdersChanged arriving on the next step also sees the cleared session orders.
+        let mut inbox_next = Inbox::default();
+        worker.take(WorkerMsg::OrdersChanged, &mut inbox_next);
+        worker.step(inbox_next);
+        assert!(lock(&published.orders).orders.is_default());
+    }
+
+    #[test]
+    fn orders_changed_wakeup_after_pit_stop_clear_cannot_resurrect_stint1_orders() {
+        use super::super::orders::StopLapOrder;
+
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, config(16), published.clone());
+        let mut s1 = live("race", 100.0, false);
+        s1.our_pit_stops = 0;
+        let mut inbox1 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(s1.clone()),
+                wakes: Vec::new(),
+            },
+            &mut inbox1,
+        );
+        worker.step(inbox1);
+
+        // Concurrent modify_orders sets stop_lap on stint 1 + fuel_margin_laps, and queues OrdersChanged.
+        {
+            let mut st = lock(&published.orders);
+            st.orders.stop_lap = Some(StopLapOrder::ExactLap(15));
+            st.orders.fuel_margin_laps = Some(0.5);
+        }
+        // Step 2: Live pit stop arrives before the OrdersChanged wakeup is drained.
+        let mut s2 = s1;
+        s2.at_s = 160.0;
+        s2.our_pit_stops = 1;
+        let mut inbox2 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(s2),
+                wakes: vec![WakeEvent::OurStopFinished],
+            },
+            &mut inbox2,
+        );
+        worker.step(inbox2);
+        assert_eq!(lock(&published.orders).orders.stop_lap, None);
+        assert_eq!(lock(&published.orders).orders.fuel_margin_laps, Some(0.5));
+
+        // Step 3: Delayed OrdersChanged arrives after pit stop cleared stint 1 — must NOT
+        // resurrect stop_lap and must preserve fuel_margin_laps!
+        let mut inbox3 = Inbox::default();
+        worker.take(WorkerMsg::OrdersChanged, &mut inbox3);
+        worker.step(inbox3);
+        assert_eq!(lock(&published.orders).orders.stop_lap, None);
+        assert_eq!(lock(&published.orders).orders.fuel_margin_laps, Some(0.5));
+    }
+
+    #[test]
+    fn modify_orders_rolls_back_shared_state_on_validation_error() {
+        use super::super::orders::{DriverStrategyOrders, StopLapOrder};
+
+        let published = Arc::new(Published::default());
+        let (send, _recv) = mpsc::channel();
+        let handle = Handle {
+            send,
+            published: published.clone(),
+            thread: None,
+        };
+        handle
+            .modify_orders(|o, _, _| {
+                o.stop_lap = Some(StopLapOrder::ExactLap(25));
+                Ok(())
+            })
+            .unwrap();
+
+        // A failing closure that mutates `o` partway through MUST leave `published.orders` intact.
+        let err = handle.modify_orders(|o, _, _| -> anyhow::Result<()> {
+            *o = DriverStrategyOrders::default();
+            anyhow::bail!("validation failed after clear_all")
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            handle.orders().stop_lap,
+            Some(StopLapOrder::ExactLap(25)),
+            "failed modify_orders must not leave half-applied mutations in shared state"
         );
     }
 }

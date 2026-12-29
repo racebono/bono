@@ -1429,10 +1429,12 @@ impl Followed {
             self.our_uses_energy = true;
         }
         let uses_energy = self.our_uses_energy;
-        let our_has_flat_or_detached = now
-            .wheels
-            .get(&now.us)
-            .is_some_and(|wheels| wheels.iter().any(|w| w.b("flat") || w.b("detached")));
+        let damage = self.live_damage(conn, now)?;
+        let our_has_flat_or_detached = damage.as_ref().is_some_and(|d| d.parts_detached)
+            || now
+                .wheels
+                .get(&now.us)
+                .is_some_and(|wheels| wheels.iter().any(|w| w.b("flat") || w.b("detached")));
         let post_stop_stale = if let Some(car) = our {
             let stops = car.i("pit_stops").unwrap_or(0);
             let lap = car.i("lap").unwrap_or(0);
@@ -1473,7 +1475,6 @@ impl Followed {
             true => car.f("game_energy_per_lap_pct"),
             false => car.f("game_fuel_per_lap_l"),
         });
-        let damage = self.live_damage(conn, now)?;
         let cars = (now.cars.iter())
             .filter_map(|car| {
                 Some(CarNow {
@@ -1623,7 +1624,9 @@ impl Followed {
             return Ok(None);
         };
         let telemetry_id = our.i("telemetry_id").unwrap_or(i64::MAX);
-        let Some(state) = car_state(conn, now.us, telemetry_id)?.filter(|s| severity(s) > 0) else {
+        let Some(state) =
+            car_state(conn, now.us, telemetry_id)?.filter(|s| severity(s) > 0 || s.b("parts_detached"))
+        else {
             self.body_damage = None;
             return Ok(None);
         };
@@ -1646,7 +1649,7 @@ impl Followed {
             [now.us],
         )?;
         Ok(Some(LiveDamageInput {
-            has_bodywork_damage: true,
+            has_bodywork_damage: level.0 > 0,
             body_severity: level.0.max(0) as u32,
             parts_detached,
             ignore_pace_loss: false,
@@ -4092,5 +4095,40 @@ mod tests {
             .unwrap();
         let us = live.race.unwrap().cars.into_iter().find(|c| c.is_us).unwrap();
         assert!(us.parts_detached, "CarSimState must carry parts_detached from car_state");
+    }
+
+    #[test]
+    fn parts_detached_with_zero_body_severity_propagates_live_damage_and_bypasses_post_stop_guard() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let now1 = read_now(&conn);
+        assert!(followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap()
+            .race
+            .is_some());
+
+        // Post-stop out-lap with stale 0.0 energy AND parts_detached = 1 with body_damage_front = 0
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 5, laps_completed = 4, pit_stops = 1, \
+             in_pit_lane = 0, pit_state = 'none', energy_left_pct = 0.0 WHERE vehicle_id = 1;
+             INSERT INTO car_state (vehicle_id, telemetry_id, body_damage_front, parts_detached) \
+             VALUES (1, 1000, 0, 1);",
+        )
+        .unwrap();
+        let now2 = read_now(&conn);
+        let live2 = followed
+            .live_state_with_weather(&conn, &now2, Some(weather), 5.0)
+            .unwrap();
+        assert!(
+            live2.fit.live_damage.as_ref().is_some_and(|d| d.parts_detached && !d.has_bodywork_damage),
+            "parts_detached with 0 body severity must still populate live_damage for worker auto-clear: {:?}",
+            live2.fit.live_damage
+        );
+        assert!(
+            live2.race.is_some(),
+            "parts_detached on post-stop out-lap must bypass post_stop_stale guard immediately"
+        );
     }
 }

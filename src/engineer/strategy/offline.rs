@@ -3210,6 +3210,7 @@ fn benchmark_pr1_controller_recordings() {
                                 StrategySpeechKind::ApproachingStop {
                                     laps_until,
                                     compound,
+                                    ..
                                 } => {
                                     summary.pr1_approach_laps.push(current_lap);
                                     summary.events_log.push(format!(

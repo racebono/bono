@@ -59,9 +59,9 @@ use strategy::{
     autopit::{self, Damage, Outcome, SeenStore},
     controller::{
         ControllerEvent, ControllerTick, LivePitPreparer, NORMAL_MOTIVATION_TIMEOUT,
-        SpeechContext, StrategyController, StrategySpeech, StrategySpeechKind,
+        SpeechContext, StrategyController, StrategySpeech,
         URGENT_MOTIVATION_TIMEOUT, URGENT_PIT_DEADLINE_S, apply_prepare_outcome,
-        execute_prepare_with_fallback, render_strategy_speech,
+        execute_prepare_with_fallback, format_urgent_prep_failed_followup, render_strategy_speech,
     },
 };
 use timeline::Timeline;
@@ -505,7 +505,11 @@ impl StrategyRunner {
         for task in &tasks {
             task.abort();
         }
-        while self.ready_rx.try_recv().is_ok() {}
+        // Replace the channel so any in-flight aborted task holding an old sender is immediately
+        // disconnected and can never deliver stale calls into a new weekend/session.
+        let (ready_tx, ready_rx) = mpsc::unbounded_channel();
+        self.ready_tx = ready_tx;
+        self.ready_rx = ready_rx;
         self.controller.reset();
         self.seen = SeenStore::default();
         self.last_seq = None;
@@ -1684,8 +1688,13 @@ impl Engineer {
         synth: &mut Synthesizer,
     ) {
         let strategy_calls_on = *config.get().strategy_calls();
+        let finished_or_retired = self
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.race.as_ref())
+            .is_some_and(|race| race.finished_or_retired);
         for call in self.strategy.drain_ready() {
-            if strategy_calls_on {
+            if strategy_calls_on && !finished_or_retired {
                 self.enqueue_strategy_call(rt, config, synth, call);
             } else {
                 self.report(CallOutcome {
@@ -1869,6 +1878,7 @@ impl Engineer {
                         fallback_plans,
                         fuel_only,
                         press_anyway,
+                        forbid_no_change,
                         speech,
                     } => {
                         let mut speech = speech;
@@ -1882,10 +1892,9 @@ impl Engineer {
                         });
                         let immediate_speech = if urgent_immediate {
                             let s = speech.take().unwrap();
-                            let _ = tx.send(
-                                s.to_queued_call(call_id, s.kind.fallback_text(&s.lang)),
-                            );
-                            Some(s)
+                            let box_text = s.kind.fallback_text(&s.lang);
+                            let _ = tx.send(s.to_queued_call(call_id, box_text.clone()));
+                            Some((s, box_text))
                         } else {
                             None
                         };
@@ -1911,21 +1920,24 @@ impl Engineer {
                                 fuel_margin_laps,
                                 fuel_only,
                                 press_anyway,
+                                forbid_no_change,
                             )
                             .await;
                             let prep_elapsed_s = prep_started.elapsed().as_secs_f64();
                             if result.prepared.outcome == Outcome::Incomplete {
                                 tool.get().pit_menu_changed();
                             }
-                            if let Some(mut sent) = immediate_speech {
+                            if let Some((sent, box_text)) = immediate_speech {
                                 if result.prepared.outcome == Outcome::Incomplete {
-                                    sent.kind = StrategySpeechKind::PitPrepFailed {
-                                        fields: result.failed_fields,
-                                    };
-                                    let _ = tx.send(sent.to_queued_call(
-                                        followup_id,
-                                        sent.kind.fallback_text(&sent.lang),
-                                    ));
+                                    // Keep the original box instruction in the follow-up so
+                                    // replacing an unstarted waiting call never silences "Box this
+                                    // lap".
+                                    let combined = format_urgent_prep_failed_followup(
+                                        &box_text,
+                                        &result.failed_fields,
+                                        &sent.lang,
+                                    );
+                                    let _ = tx.send(sent.to_queued_call(followup_id, combined));
                                 }
                             } else if let Some(s) = &mut speech {
                                 if let Some(secs) = &mut s.time_to_pit_entry_s {
@@ -2232,7 +2244,9 @@ impl Engineer {
         .flatten();
         let race_over = (self.progress.as_ref())
             .and_then(|progress| progress.race.as_ref())
-            .is_some_and(|race| race.phase.as_deref() == Some("over"));
+            .is_some_and(|race| {
+                race.phase.as_deref() == Some("over") || race.finished_or_retired
+            });
         let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
         if epoch_crossed {
             self.last_car_trouble = (false, false, false);
@@ -10701,5 +10715,44 @@ mod tests {
             batch2.is_empty(),
             "older out-of-order strategy call (id={id1}) must be dropped after id={id2}, got {batch2:?}"
         );
+    }
+
+    #[test]
+    fn strategy_runner_reset_disconnects_aborted_task_senders() {
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+
+        let mut runner = StrategyRunner::new();
+        let old_tx = runner.ready_tx.clone();
+        let _ = runner.reset();
+
+        // An aborted task finishing slightly after reset() attempts to send on old_tx -> must be
+        // disconnected and never leak into the new session!
+        let stale = QueuedCall {
+            id: 1,
+            candidate: ProactiveCallCandidate {
+                text: "Stale call from previous weekend.".into(),
+                lang: "en".into(),
+                priority: CallPriority::Urgent,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            baseline: CallCheckState {
+                lap: 5,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 500.0,
+            strategy_move_id: None,
+            epoch: 1,
+        };
+        assert!(
+            old_tx.send(stale).is_err(),
+            "StrategyRunner::reset() must replace the channel so aborted tasks cannot deliver stale calls"
+        );
+        assert!(runner.drain_ready().is_empty());
     }
 }
