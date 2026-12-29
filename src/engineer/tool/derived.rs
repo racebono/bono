@@ -3618,6 +3618,8 @@ struct Writer<'a> {
     rain: &'a [(f64, Option<f64>)],
     compounds: &'a HashMap<i64, Vec<Fitted>>,
     classes: &'a HashMap<i64, String>,
+    #[cfg(test)]
+    fuel_save_fallback: Option<&'a std::cell::Cell<Option<i64>>>,
 }
 
 /// Closest non-pit car ahead of `(t, d)` within `max_gap` seconds, from the cars' in-memory trails.
@@ -4454,6 +4456,9 @@ impl Writer<'_> {
                         }
                     }
                     if is_clean {
+                        if !is_player && player_braking_zones.is_empty() {
+                            player_braking_zones = zones.clone();
+                        }
                         cached_zones = Some((length, zones));
                     }
                 }
@@ -4462,7 +4467,32 @@ impl Writer<'_> {
 
         // Update player fuel-saving physics (`CoastModel`, `ShortShiftProfile`, `FuelSaveProfile`)
         // directly from the in-memory lap samples (< 1 ms/lap, zero extra SQLite reads).
-        if whole_lap && is_player {
+        // In offline AI replay tests where the player car sits in the garage, also track the first
+        // active racing car so multi-stint AI benchmarks get real per-lap profiles.
+        #[cfg(test)]
+        let run_fuel_save = whole_lap
+            && (is_player
+                || self.fuel_save_fallback.is_some_and(|cell| {
+                    if !is_clean
+                        || self
+                            .player
+                            .and_then(|p| cars.get(&p))
+                            .is_some_and(|c| !c.finished.is_empty())
+                    {
+                        return false;
+                    }
+                    let chosen = match cell.get() {
+                        Some(v) => v,
+                        None => {
+                            cell.set(Some(vehicle));
+                            vehicle
+                        }
+                    };
+                    chosen == vehicle
+                }));
+        #[cfg(not(test))]
+        let run_fuel_save = whole_lap && is_player;
+        if run_fuel_save {
             let corner_spans: Vec<(f64, f64)> = match self.layout {
                 Some(layout) if !layout.corners.is_empty() => layout
                     .corners
@@ -4506,19 +4536,25 @@ impl Writer<'_> {
             };
             let car = cars.get_mut(&vehicle).expect("car present");
             let fs = car.fuel_save.get_or_insert_with(Default::default);
+            #[cfg(test)]
+            let fs_started = std::time::Instant::now();
             fs.coast.update_straight_samples(&build.samples, &corner_spans);
             let observed_short_shift =
                 fs.short_shift
                     .update_lap(&build.samples, uses_energy, is_clean);
             if is_clean
                 && !braking_zones.is_empty()
-                && let Some(profile) = fuel_save::FuelSaveProfile::from_lap(
+                && let Some(profile) = fuel_save::FuelSaveProfile::from_lap_with_bounds(
                     &build.samples,
                     &braking_zones,
                     &fs.coast,
                     uses_energy,
+                    build.start,
+                    cache_length,
                 )
             {
+                #[cfg(test)]
+                fs.lap_profiles.insert(lap.lap, profile.clone());
                 fs.profile = Some(profile);
             }
             let wot_rate = fs.profile.as_ref().map(|p| p.wot_burn_rate);
@@ -4527,13 +4563,16 @@ impl Writer<'_> {
             });
             lap.observed_coast_save_pct = obs_coast;
             lap.observed_short_shift = observed_short_shift;
-            fs.last_obs = Some((
-                lap.lap,
-                fuel_save::LapSavingObs {
-                    observed_coast_save_pct: obs_coast,
-                    observed_short_shift,
-                },
-            ));
+            let saving_obs = fuel_save::LapSavingObs {
+                observed_coast_save_pct: obs_coast,
+                observed_short_shift,
+            };
+            #[cfg(test)]
+            {
+                fs.lap_obs.insert(lap.lap, saving_obs);
+                fs.lap_compute_us.push(fs_started.elapsed().as_micros() as u64);
+            }
+            fs.last_obs = Some((lap.lap, saving_obs));
         }
 
         // Record the lap on `car`, then compute class-aware S/F crossings and write `lap_stats`.
@@ -4825,6 +4864,10 @@ pub(super) struct Stream {
     last_row: Option<(Option<f64>, Option<i64>)>,
     player_t: Option<f64>,
     pub player: Option<i64>,
+    #[cfg(test)]
+    pub(super) fuel_save_fallback_enabled: bool,
+    #[cfg(test)]
+    pub(super) fuel_save_fallback_car: std::cell::Cell<Option<i64>>,
     cars: BTreeMap<i64, Car>,
     layout: Option<Layout>,
     checked_layout: Option<Instant>,
@@ -6386,6 +6429,10 @@ impl Stream {
             rain,
             compounds,
             classes,
+            #[cfg(test)]
+            fuel_save_fallback: self
+                .fuel_save_fallback_enabled
+                .then_some(&self.fuel_save_fallback_car),
         };
         let length = writer.layout.map(|layout| layout.length);
         for sample in samples {
@@ -7642,6 +7689,8 @@ impl Stream {
                 rain: &self.rain,
                 compounds: &self.compounds,
                 classes: &self.classes,
+                #[cfg(test)]
+                fuel_save_fallback: None,
             };
             let builds = car.waiting.iter().chain(&car.current);
             for (lap, build) in laps.iter().skip(car.finished.len()).zip(builds) {
@@ -14558,6 +14607,8 @@ mod tests {
             rain: &[],
             compounds: &compounds,
             classes: &classes,
+            #[cfg(test)]
+            fuel_save_fallback: None,
         };
         let joined = partial(2000.0)
             .into_iter()
@@ -14654,6 +14705,8 @@ mod tests {
             rain: &[],
             compounds: &compounds,
             classes: &classes,
+            #[cfg(test)]
+            fuel_save_fallback: None,
         };
         let samples = partial(1990.0);
         let mut build = LapBuild::new(&samples[0], 1, Some(&layout));

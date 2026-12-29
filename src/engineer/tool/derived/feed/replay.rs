@@ -52,10 +52,24 @@ pub(crate) struct Replay {
     pub clock_ends_s: Option<f64>,
     pub max_laps: Option<i64>,
     pub extra_lap: bool,
+    /// Per-lap `FuelSaveProfile` snapshots captured for the player during `Stream::tick`.
+    pub fuel_profiles: BTreeMap<i64, fuel_save::FuelSaveProfile>,
+    /// Per-lap observed saving telemetry captured for the player during `Stream::tick`.
+    pub saving_obs: BTreeMap<i64, fuel_save::LapSavingObs>,
+    /// Per-lap derived fuel-save compute duration in microseconds.
+    pub fuel_save_compute_us: Vec<u64>,
+    /// Final straight-line coast model parameters `(c0, c2, straight_samples)`.
+    pub coast_model: (f64, f64, usize),
+    /// Player car fuel/motor-map capabilities at the end of replay.
+    pub fuel_capabilities: Option<fuel_save::CarFuelCapabilities>,
+    /// Player car empirical WOT RPM burn / upshift profile at the end of replay.
+    pub short_shift: Option<fuel_save::ShortShiftProfile>,
 }
 
 /// The recording at `path`, replayed to its end. Its active epoch is the race
 pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
+    let sim_cell = std::sync::OnceLock::new();
+    let _ = sim_cell.set("lmu");
     let shared = Shared {
         path: path.to_owned(),
         calibration: Mutex::new(None),
@@ -68,14 +82,17 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         // The weather is followed below, row by row, for its state at every lap
         follows_weather: false,
         learning: None,
-        sim: std::sync::OnceLock::new(),
+        sim: sim_cell,
         strategy: None,
     };
     let conn = open(path)?;
     // Offline replay scans every completed lap across all cars; a 128 MiB cache keeps active
     // 8 MiB BONOVFS1 zstd chunks hot in memory during chronological lap/stop scans.
     let _ = conn.pragma_update(Some("recording"), "cache_size", -(128 * 1024));
-    let mut stream = Stream::default();
+    let mut stream = Stream {
+        fuel_save_fallback_enabled: true,
+        ..Stream::default()
+    };
     loop {
         stream.tick(&conn, &shared)?;
         if !stream.behind {
@@ -187,6 +204,28 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         .as_ref()
         .and_then(|g| Some(g.f("session_time")? + g.f("time_remaining")?))
         .filter(|t| t.is_finite() && *t > 0.0 && *t < MAX_RACE_TIME_LEFT);
+    let fuel_capabilities = stream
+        .read_fuel_capabilities(&conn, &shared)
+        .ok()
+        .flatten()
+        .map(|(_, c)| c);
+    let fs = stream
+        .player_fuel_save_state(Some(now.us))
+        .filter(|f| !f.lap_profiles.is_empty() || !f.lap_compute_us.is_empty())
+        .or_else(|| {
+            stream
+                .fuel_save_fallback_car
+                .get()
+                .and_then(|vid| stream.player_fuel_save_state(Some(vid)))
+        });
+    let fuel_profiles = fs.map(|f| f.lap_profiles.clone()).unwrap_or_default();
+    let saving_obs = fs.map(|f| f.lap_obs.clone()).unwrap_or_default();
+    let fuel_save_compute_us = fs.map(|f| f.lap_compute_us.clone()).unwrap_or_default();
+    let coast_model = fs.map_or(
+        (fuel_save::PRIOR_C0, fuel_save::PRIOR_C2, 0),
+        |f| (f.coast.c0(), f.coast.c2(), f.coast.straight_samples()),
+    );
+    let short_shift = fs.map(|f| f.short_shift.clone());
     Ok(Replay {
         fit,
         us: now.us,
@@ -199,6 +238,12 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         clock_ends_s,
         max_laps: now.max_laps,
         extra_lap: now.extra_lap,
+        fuel_profiles,
+        saving_obs,
+        fuel_save_compute_us,
+        coast_model,
+        fuel_capabilities,
+        short_shift,
     })
 }
 

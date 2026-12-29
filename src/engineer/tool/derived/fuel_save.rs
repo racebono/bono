@@ -318,19 +318,37 @@ fn convex_zone_steps(raw: Vec<LiftStep>) -> Vec<LiftStep> {
 
 impl FuelSaveProfile {
     /// Builds the per-lap lift-and-coast counterfactual profile from the in-memory lap trace.
+    #[cfg(test)]
     pub(super) fn from_lap(
         samples: &[Sample],
         zones: &[BrakingZone],
         coast: &CoastModel,
         uses_energy: bool,
     ) -> Option<Self> {
-        let mut pts = Vec::with_capacity(samples.len());
+        Self::from_lap_with_bounds(samples, zones, coast, uses_energy, None, None)
+    }
+
+    /// Builds the per-lap lift-and-coast counterfactual profile from the in-memory lap trace,
+    /// using the same S/F line crossing and monotonic distance filtering as `Trace::build` so
+    /// stale pre-line wrap-around samples never discard the rest of the lap.
+    pub(super) fn from_lap_with_bounds(
+        samples: &[Sample],
+        zones: &[BrakingZone],
+        coast: &CoastModel,
+        uses_energy: bool,
+        start: Option<f64>,
+        track_length: Option<f64>,
+    ) -> Option<Self> {
+        let length = track_length.filter(|l| l.is_finite() && *l > 100.0);
+        let crossing = length.and_then(|len| super::line_crossing_after_start(samples, start, len));
+        let mut pts: Vec<TracePoint> = Vec::with_capacity(samples.len());
+        let mut top = 0.0_f64;
         let mut last_d = -1.0_f64;
         for s in samples {
             if s.in_pit {
                 continue;
             }
-            let (Some(d), Some(t), Some(v), Some(throttle), Some(brake)) = (
+            let (Some(raw_d), Some(t), Some(v), Some(throttle), Some(brake)) = (
                 s.lap_distance.filter(|v| v.is_finite() && *v >= 0.0),
                 s.session_time.filter(|v| v.is_finite()),
                 s.speed.filter(|v| v.is_finite() && *v >= 0.0),
@@ -338,6 +356,32 @@ impl FuelSaveProfile {
                 s.brake.filter(|v| v.is_finite()),
             ) else {
                 continue;
+            };
+            if crossing.is_some_and(|c| t < c) {
+                continue;
+            }
+            let d = if let Some(len) = length {
+                let d = raw_d.min(len);
+                if !super::believable(top, d, len) {
+                    continue;
+                }
+                top = top.max(d);
+                d
+            } else {
+                // Without track length, discard short pre-line wrap tails when distance wraps back
+                // near the start/finish line.
+                if last_d >= 0.0
+                    && raw_d + 500.0 < last_d
+                    && (pts.len() < 32
+                        || pts
+                            .last()
+                            .zip(pts.first())
+                            .is_some_and(|(b, a)| b.d - a.d < 500.0))
+                {
+                    pts.clear();
+                    last_d = -1.0;
+                }
+                raw_d
             };
             if d <= last_d + 1e-3 {
                 continue;
@@ -429,27 +473,62 @@ impl FuelSaveProfile {
                 continue;
             }
 
-            // Walk backwards from braking start to measure the available WOT approach straight.
+            // Walk backwards from braking start past any brief pedal-transition / light-brake ramp
+            // (or existing straight-line LiCo coast) to locate where WOT actually ended, then trace
+            // the WOT approach straight while tolerating brief upshift throttle cuts (<= 0.20 s).
             let prev_apex = if zi > 0 {
                 sorted_zones[zi - 1].apex_m
             } else {
                 0.0
             };
             let start_idx = pts.partition_point(|p| p.d < zone.start_m);
-            let mut approach_start = zone.start_m;
             let mut k = start_idx;
+            let mut wot_end = None;
             while k > 0 {
                 k -= 1;
                 let p = pts[k];
-                if p.d < prev_apex || zone.start_m - p.d > MAX_LIFT_M + 5.0 {
+                if p.d < prev_apex || zone.start_m - p.d > 120.0 {
                     break;
                 }
-                if p.throttle < 0.85 || p.brake >= COAST_PEDAL_MAX || p.v <= MIN_COAST_SPEED_MPS {
+                if p.throttle >= 0.85 && p.brake < 0.05 && p.v > MIN_COAST_SPEED_MPS {
+                    wot_end = Some((k, p.d));
                     break;
                 }
-                approach_start = p.d;
+                if zone.start_m - p.d > 25.0 && p.brake >= 0.15 {
+                    break;
+                }
             }
-            let max_approach = (zone.start_m - approach_start).min(MAX_LIFT_M);
+            let Some((wot_idx, wot_end_m)) = wot_end else {
+                continue;
+            };
+            let Some((t_wot_end, _)) = interp_trace(&pts, wot_end_m) else {
+                continue;
+            };
+
+            let mut approach_start = wot_end_m;
+            let mut dip_start_t: Option<f64> = None;
+            let mut j = wot_idx;
+            while j > 0 {
+                j -= 1;
+                let p = pts[j];
+                if p.d < prev_apex
+                    || wot_end_m - p.d > MAX_LIFT_M + 5.0
+                    || p.v <= MIN_COAST_SPEED_MPS
+                    || p.brake >= 0.08
+                {
+                    break;
+                }
+                if p.throttle >= 0.85 {
+                    dip_start_t = None;
+                    approach_start = p.d;
+                } else {
+                    let dip_t0 = *dip_start_t.get_or_insert(p.t);
+                    if dip_t0 - p.t > 0.20 {
+                        break;
+                    }
+                }
+            }
+            let max_approach = (wot_end_m - approach_start).min(MAX_LIFT_M);
             if max_approach < LIFT_STEP_M {
                 continue;
             }
@@ -457,17 +536,18 @@ impl FuelSaveProfile {
             let mut raw_steps = Vec::new();
             let mut lift_m = LIFT_STEP_M;
             while lift_m <= max_approach + 1e-6 {
-                let x0 = zone.start_m - lift_m;
+                let x0 = wot_end_m - lift_m;
                 let Some((t0, v0)) = interp_trace(&pts, x0) else {
                     lift_m += LIFT_STEP_M;
                     continue;
                 };
+                let t_rec_wot = t_wot_end - t0;
                 let t_rec_straight = t_brake_start - t0;
-                if t_rec_straight <= 0.05 || v0 <= v_apex + 2.0 {
+                if t_rec_wot <= 0.05 || t_rec_straight <= 0.05 || v0 <= v_apex + 2.0 {
                     lift_m += LIFT_STEP_M;
                     continue;
                 }
-                let save_pct = (100.0 * wot_burn_rate * t_rec_straight / lap_burn).clamp(0.0, 15.0);
+                let save_pct = (100.0 * wot_burn_rate * t_rec_wot / lap_burn).clamp(0.0, 15.0);
 
                 // Integrate coast velocity forward from x0 to start_m (and beyond to intersection).
                 let mut x = x0;
@@ -955,24 +1035,51 @@ impl ShortShiftProfile {
         Some(median_f64(&mut sorted))
     }
 
+    fn min_populated_bin_time_s(&self) -> f64 {
+        let total_time: f64 = self.rpm_bins.values().map(|&(_, t)| t).sum();
+        MIN_BIN_TIME_S.max(total_time * 0.02)
+    }
+
     /// Highest RPM bin strictly below the top-end WOT burn plateau where burn rate drops by at
-    /// least 5% relative to the top RPM bin. Returns `None` if no meaningful drop exists.
+    /// least 5% relative to the top populated RPM band. Sparse rev-limiter bins (< 2% of total WOT
+    /// time) are ignored so quantization jitter at the limiter never creates a false knee inside a
+    /// flat BoP VE plateau. Returns `None` if no meaningful drop exists.
     pub fn plateau_knee_rpm(&self) -> Option<u32> {
-        let populated: Vec<(u32, f64)> = self
+        let min_time = self.min_populated_bin_time_s();
+        let populated: Vec<(u32, f64, f64)> = self
             .rpm_bins
             .iter()
-            .filter(|&(_, &(burn, time))| time >= MIN_BIN_TIME_S && burn > 0.0)
-            .map(|(&bin, &(burn, time))| (bin, burn / time))
+            .filter(|&(_, &(burn, time))| time >= min_time && burn > 0.0)
+            .map(|(&bin, &(burn, time))| (bin, burn / time, time))
             .collect();
         if populated.len() < 2 {
             return None;
         }
-        let (_, top_rate) = *populated.last()?;
+        let (top_bin, top_rate_last, _) = *populated.last()?;
+        // Anchor top rate to the highest populated bin (weighted with its immediate neighbor only
+        // when the top bin itself is relatively small, keeping linear curves responsive).
+        let top_rate = {
+            let mut sum_burn = 0.0;
+            let mut sum_time = 0.0;
+            for &(bin, rate, time) in populated.iter().rev() {
+                if top_bin.saturating_sub(bin) <= RPM_BIN_WIDTH && sum_time < min_time * 3.0 {
+                    sum_burn += rate * time;
+                    sum_time += time;
+                } else {
+                    break;
+                }
+            }
+            if sum_time > 0.0 {
+                sum_burn / sum_time
+            } else {
+                top_rate_last
+            }
+        };
         if top_rate <= 0.0 {
             return None;
         }
         let threshold = top_rate * (1.0 - SHORT_SHIFT_RATE_DROP_FRAC);
-        for &(bin, rate) in populated.iter().rev().skip(1) {
+        for &(bin, rate, _) in populated.iter().rev().skip(1) {
             if rate <= threshold {
                 // Round to nearest 100 RPM for clean spoken radio cues.
                 return Some(((bin + 50) / 100) * 100);
@@ -988,6 +1095,16 @@ impl ShortShiftProfile {
             return None;
         }
         self.plateau_knee_rpm()
+    }
+
+    #[cfg(test)]
+    pub fn top_populated_rpm(&self) -> Option<u32> {
+        let min_time = self.min_populated_bin_time_s();
+        self.rpm_bins
+            .iter()
+            .rev()
+            .find(|&(_, &(burn, time))| time >= min_time && burn > 0.0)
+            .map(|(&bin, _)| bin)
     }
 }
 
@@ -1055,6 +1172,12 @@ pub(crate) struct PlayerFuelSave {
     pub short_shift: ShortShiftProfile,
     pub profile: Option<FuelSaveProfile>,
     pub last_obs: Option<(i64, LapSavingObs)>,
+    #[cfg(test)]
+    pub lap_profiles: BTreeMap<i64, FuelSaveProfile>,
+    #[cfg(test)]
+    pub lap_obs: BTreeMap<i64, LapSavingObs>,
+    #[cfg(test)]
+    pub lap_compute_us: Vec<u64>,
 }
 
 /// Compact single-line `FUEL_SAVE:` snapshot summary across LMU, iRacing, and RaceRoom.
@@ -1621,5 +1744,115 @@ mod tests {
         assert!(summary.contains("Roggia"), "{summary}");
         assert!(summary.contains("VM_ELECTRIC_MOTOR_MAP"), "{summary}");
         assert!(summary.contains("coast 3.2%"), "{summary}");
+    }
+
+    #[test]
+    fn from_lap_ignores_stale_pre_line_lap_distance_wrap_samples() {
+        // Real LMU recordings commonly start a new lap's sample buffer with 1-3 stale samples
+        // carrying the previous lap's end-of-circuit `lap_distance` (e.g., 4985 m, 4995 m) right
+        // before `lap_distance` wraps past S/F to ~5 m. `from_lap` must ignore those pre-wrap
+        // samples just like `Trace::build` does.
+        let dt = 0.05;
+        let mut samples = vec![
+            sample_at(99.90, 4985.0, 75.0, 1.0, 0.0, 0.0, 6, 7600.0, 50.02, 0.8004),
+            sample_at(99.95, 4995.0, 75.0, 1.0, 0.0, 0.0, 6, 7600.0, 50.01, 0.8002),
+        ];
+        let mut t = 100.0;
+        let mut d = 5.0;
+        let mut fuel = 50.0;
+        let wot_rate = 0.04;
+        while d < 900.0 {
+            let v = (45.0_f64 + (d / 900.0) * 35.0).min(80.0);
+            samples.push(sample_at(t, d, v, 1.0, 0.0, 0.0, 6, 7500.0, fuel, 0.80));
+            d += v * dt;
+            t += dt;
+            fuel -= wot_rate * dt;
+        }
+        let mut v = 80.0;
+        while d < 1050.0 && v > 25.0 {
+            samples.push(sample_at(t, d, v, 0.0, 0.9, 0.0, 3, 6000.0, fuel, 0.80));
+            d += v * dt;
+            v = (v - 18.0 * dt).max(25.0);
+            t += dt;
+        }
+        let zones = vec![BrakingZone {
+            turn_index: 1,
+            name: "Turn 1".into(),
+            start_m: 900.0,
+            apex_m: 1030.0,
+        }];
+        let profile = FuelSaveProfile::from_lap(&samples, &zones, &CoastModel::new(), false)
+            .expect("pre-line wrap samples must not discard the rest of the lap");
+        assert!(profile.s_max > 0.5, "s_max={}", profile.s_max);
+        assert_eq!(profile.ranked_zones[0].name, "Turn 1");
+    }
+
+    #[test]
+    fn from_lap_tolerates_pedal_transition_and_upshift_cut_before_braking_zone() {
+        // Real drivers lift off throttle and lightly touch brake in the 5-15 m before
+        // `Trace::braking_zones`'s `BRAKE_ON` threshold, and gear upshifts briefly cut throttle on
+        // the straight. Neither may collapse `max_approach` to 0.
+        let dt = 0.05;
+        let mut samples = Vec::new();
+        let mut t = 100.0;
+        let mut d = 5.0;
+        let mut fuel = 50.0;
+        let wot_rate = 0.04;
+        while d < 888.0 {
+            let v = (45.0_f64 + (d / 900.0) * 35.0).min(80.0);
+            // Brief 1-sample upshift throttle cut around 780 m.
+            let thr = if (778.0..=782.0).contains(&d) { 0.0 } else { 1.0 };
+            samples.push(sample_at(t, d, v, thr, 0.0, 0.0, 6, 7500.0, fuel, 0.80));
+            d += v * dt;
+            t += dt;
+            fuel -= wot_rate * dt * thr;
+        }
+        // 12 m pedal transition before `zone.start_m = 900.0`: throttle drops, brake ramps 0.05->0.10.
+        while d < 900.0 {
+            let v = 79.5;
+            samples.push(sample_at(t, d, v, 0.0, 0.06, 0.0, 6, 7400.0, fuel, 0.80));
+            d += v * dt;
+            t += dt;
+        }
+        let mut v = 79.5;
+        while d < 1050.0 && v > 25.0 {
+            samples.push(sample_at(t, d, v, 0.0, 0.9, 0.0, 3, 6000.0, fuel, 0.80));
+            d += v * dt;
+            v = (v - 18.0 * dt).max(25.0);
+            t += dt;
+        }
+        let zones = vec![BrakingZone {
+            turn_index: 1,
+            name: "Turn 1".into(),
+            start_m: 900.0,
+            apex_m: 1030.0,
+        }];
+        let profile = FuelSaveProfile::from_lap(&samples, &zones, &CoastModel::new(), false)
+            .expect("pedal transition and upshift cut must not discard the braking zone");
+        assert!(profile.s_max > 0.5, "s_max={}", profile.s_max);
+        assert!(
+            profile.ranked_zones[0].max_lift_m >= 150.0,
+            "expected >= 150 m approach straight despite upshift cut, got {}",
+            profile.ranked_zones[0].max_lift_m
+        );
+    }
+
+    #[test]
+    fn short_shift_ignores_sparse_rev_limiter_noise_bin_on_ve_plateau() {
+        // Real Hypercar telemetry over many laps accumulates hundreds of seconds on a flat VE
+        // plateau (7000-7750 RPM at 0.050 %/s), plus a tiny (< 1 s) noisy rev-limiter bin at
+        // 8000 RPM that can read slightly higher (0.054 %/s) from quantization jitter.
+        // That sparse top bin must NOT create a false knee at 7800 RPM inside the flat plateau.
+        let mut prof = ShortShiftProfile::new();
+        for bin in [7000_u32, 7250, 7500, 7750] {
+            prof.rpm_bins.insert(bin, (0.050 * 40.0, 40.0));
+        }
+        // Sparse 0.6 s rev-limiter noise bin (+8% spike).
+        prof.rpm_bins.insert(8000, (0.054 * 0.6, 0.6));
+        assert_eq!(
+            prof.coaching_rpm(5.5),
+            None,
+            "sparse rev-limiter bin must not create false knee inside flat VE plateau"
+        );
     }
 }
