@@ -298,6 +298,8 @@ struct Followed {
     /// (so crossing the S/F line inside pit exit cannot clear it early), then `Some(Some(lap))`
     /// once on track until fuel/energy refreshes (`> 0.0`) or the next lap starts.
     post_stop_guard: Option<Option<i64>>,
+    /// Player lap numbers during which Bono fuel saving was active, used to tag `LapRow`.
+    saving_laps: BTreeSet<i64>,
 }
 
 /// Our bodywork damage, as followed from one live state to the next
@@ -437,7 +439,12 @@ impl Feed {
                 }
             }
         }
-        let laps = noted_laps(conn, &now)?;
+        if handle.fuel_saving_active()
+            && let Some(lap) = now.our_car().and_then(|c| c.i("lap"))
+        {
+            f.saving_laps.insert(lap);
+        }
+        let laps = noted_laps_with_saving(conn, &now, &f.saving_laps)?;
         let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
             handle.send(WorkerMsg::Laps(laps));
@@ -884,6 +891,14 @@ const CLASS_CAR_AHEAD_MAX_GAP_S: f64 = 3.0;
 /// it and already finished `lap` is re-emitted too so its `class_car_ahead.passed` updates once
 /// the passed car crosses the line. The notes stay until the sender clears them
 fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
+    noted_laps_with_saving(conn, now, &BTreeSet::new())
+}
+
+fn noted_laps_with_saving(
+    conn: &Connection,
+    now: &Now,
+    saving_laps: &BTreeSet<i64>,
+) -> rusqlite::Result<Vec<LapRow>> {
     let initial = conn
         .prepare_cached("SELECT vehicle_id, lap FROM temp.strategy_laps")?
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
@@ -925,7 +940,7 @@ fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
     }
     let mut laps = Vec::new();
     for (vehicle, lap) in keys {
-        if let Some(row) = lap_row(conn, now, vehicle, lap)? {
+        if let Some(row) = lap_row_with_saving(conn, now, vehicle, lap, saving_laps)? {
             laps.push(row);
         }
     }
@@ -1004,11 +1019,22 @@ fn live_class_car_ahead(
 }
 
 /// Car `vehicle`'s lap `lap` as the pool takes it, if it's complete and the car is in `cars_now`
+#[cfg(test)]
 fn lap_row(
     conn: &Connection,
     now: &Now,
     vehicle: i64,
     lap: i64,
+) -> rusqlite::Result<Option<LapRow>> {
+    lap_row_with_saving(conn, now, vehicle, lap, &BTreeSet::new())
+}
+
+fn lap_row_with_saving(
+    conn: &Connection,
+    now: &Now,
+    vehicle: i64,
+    lap: i64,
+    saving_laps: &BTreeSet<i64>,
 ) -> rusqlite::Result<Option<LapRow>> {
     let (Some(car), Some(l)) = (
         now.car(vehicle),
@@ -1166,6 +1192,11 @@ fn lap_row(
         wheel_carcass_c,
         wheel_surface_c,
         wheel_optimal_c,
+        observed_coast_save_pct: is_player
+            .then(|| l.f("observed_coast_save_pct"))
+            .flatten(),
+        observed_short_shift: is_player && l.b("observed_short_shift"),
+        fuel_saving_active: is_player && saving_laps.contains(&lap),
     }))
 }
 

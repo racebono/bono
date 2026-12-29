@@ -28,7 +28,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, TryRecvError},
     },
     thread::JoinHandle,
@@ -154,6 +154,8 @@ struct Published {
     calibration: Mutex<Option<CalibrationSnapshot>>,
     strategy: Mutex<Option<StrategySnapshot>>,
     orders: Mutex<OrdersState>,
+    /// True while engine-initiated (`Auto`) fuel saving has been adopted into `plans[0]`.
+    auto_save_adopted: AtomicBool,
     /// Bumped whenever `calibration`, `strategy`, or `orders` is updated, so readers can tell without cloning.
     version: AtomicU64,
 }
@@ -245,6 +247,26 @@ impl Handle {
     pub fn orders_with_stint(&self) -> (DriverStrategyOrders, u32) {
         let state = lock(&self.published.orders);
         (state.orders.clone(), state.current_stint)
+    }
+
+    /// True when fuel saving is currently active for our car (either via adopted auto-save or an
+    /// explicit driver `TargetBurn` / `SavePct` order on the current stint).
+    pub fn fuel_saving_active(&self) -> bool {
+        if self.published.auto_save_adopted.load(Ordering::Acquire) {
+            return true;
+        }
+        let is_final = lock(&self.published.strategy)
+            .as_ref()
+            .and_then(|s| s.plans.first())
+            .is_some_and(|p| p.follows.is_none());
+        let state = lock(&self.published.orders);
+        matches!(
+            state
+                .orders
+                .resolve_stint_target(state.current_stint, is_final),
+            super::orders::StintFuelTarget::TargetBurn(_)
+                | super::orders::StintFuelTarget::SavePct(_)
+        )
     }
 
     /// Scores `plan` against the current race search, waiting up to [`QUERY_TIMEOUT`] without
@@ -2041,6 +2063,9 @@ mod tests {
                 wheel_carcass_c: [None; 4],
                 wheel_surface_c: [None; 4],
                 wheel_optimal_c: [None; 4],
+                observed_coast_save_pct: None,
+                observed_short_shift: false,
+                fuel_saving_active: false,
             }]),
             &mut lap_inbox,
         );

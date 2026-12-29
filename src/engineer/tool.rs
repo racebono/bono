@@ -797,7 +797,7 @@ macro_rules! say {
     };
 }
 
-mod derived;
+pub(crate) mod derived;
 mod orders;
 mod plan;
 mod progress;

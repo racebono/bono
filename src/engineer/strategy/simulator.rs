@@ -4499,6 +4499,9 @@ pub(super) mod tests {
             wheel_carcass_c: [None; 4],
             wheel_surface_c: [None; 4],
             wheel_optimal_c: [None; 4],
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
+            fuel_saving_active: false,
         }
     }
 
