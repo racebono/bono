@@ -663,7 +663,7 @@ impl StrategyController {
                     events.push(ControllerEvent::Speak(speech));
                 }
             } else if !box_now_past_entry {
-                if matches!(top.r#move, Move::StayOut) {
+                if top.r#move.stays_out() {
                     self.flip_tracker.seed_follows_if_unset(top.follows.as_ref());
                 }
                 if let Some(flip) = self.flip_tracker.observe(tick.race.lap, snap) {
@@ -738,13 +738,37 @@ impl StrategyController {
                                     events.push(ControllerEvent::Speak(speech));
                                 }
                             }
+                            Move::StayOutSave { .. } => {
+                                if self.stop_requested {
+                                    self.urgent_box_lap = None;
+                                    self.staged_setup = None;
+                                    self.staged_stop_lap = None;
+                                    self.cancelled_stop_lap =
+                                        Some((tick.race.lap, tick.race.pit_stops));
+                                    self.stop_requested = false;
+                                    prepared_this_tick = true;
+                                    let speech = tick.strategy_calls.then(|| {
+                                        self.speech(
+                                            tick,
+                                            StrategySpeechKind::StayOut,
+                                            CallPriority::Urgent,
+                                            CallDeadline::PitEntryThisLap,
+                                            vec![InvalidateTag::OurPitStop],
+                                            Some(move_id),
+                                        )
+                                    });
+                                    events.push(ControllerEvent::CancelStop { speech });
+                                }
+                            }
                             _ => {}
                         },
                         FlipKind::FollowsShift {
                             lap_median,
                             compound,
                         } => {
-                            let follows_in_window = matches!(top.r#move, Move::StayOut)
+                            let follows_in_window = top
+                                .r#move
+                                .stays_out()
                                 .then_some(top.follows.as_ref())
                                 .flatten()
                                 .filter(|follows| {
@@ -835,7 +859,7 @@ impl StrategyController {
             // urgent `"Stay out"` radio call.
             if !prepared_this_tick
                 && self.cancelled_stop_lap != Some((tick.race.lap, tick.race.pit_stops))
-                && matches!(top.r#move, Move::StayOut)
+                && top.r#move.stays_out()
                 && let Some(follows) = &top.follows
             {
                 let laps_until = follows.lap_median.saturating_sub(tick.race.lap);
@@ -1514,6 +1538,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, medium(), true)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let events = ctrl.tick(&tick);
@@ -1554,6 +1579,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let events = ctrl.tick(&tick);
@@ -1641,6 +1667,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, medium(), true)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let events = ctrl2.tick(&flat_susp);
@@ -2014,6 +2041,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, medium(), true)],
+            advisory_save: None,
             rivals: Vec::new(),
         };
 
@@ -2060,6 +2088,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         assert!(ctrl.tick(&outlap_fresh).is_empty());
@@ -2082,6 +2111,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         };
 
@@ -2155,6 +2185,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         };
 
@@ -2284,6 +2315,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, wet(), false)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev1 = ctrl.tick(&t1);
@@ -2311,6 +2343,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 2,
             plans: vec![stay_plan(None)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         assert!(ctrl2.tick(&stay10).is_empty());
@@ -2323,6 +2356,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, wet(), false)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         assert!(
@@ -2338,6 +2372,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, wet(), false)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev11 = ctrl2.tick(&lap11);
@@ -2367,6 +2402,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, medium(), false)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         assert!(!ctrl3.tick(&med12).is_empty());
@@ -2380,6 +2416,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![wet_plan],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev_wet12 = ctrl3.tick(&wet12);
@@ -2417,6 +2454,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 2,
             plans: vec![keep_plan],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev = ctrl.tick(&tick);
@@ -2603,6 +2641,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![stay_plan(None), box_plan(2, medium(), false)],
+            advisory_save: None,
             rivals: Vec::new(),
         };
 
@@ -2645,6 +2684,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, medium(), false)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         assert!(!ctrl2.tick(&strat_box).is_empty());
@@ -2688,6 +2728,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         };
 
@@ -2725,6 +2766,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, wet(), true)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev = ctrl.tick(&exit_tick);
@@ -2760,6 +2802,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         };
 
@@ -3007,6 +3050,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev = ctrl.tick(&tick);
@@ -3040,6 +3084,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 4,
             plans: vec![box_plan(1, wet(), true)],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         assert_eq!(ctrl.tick(&t10_box).len(), 1);
@@ -3063,6 +3108,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev_stay = ctrl.tick(&t10_stay);
@@ -3098,6 +3144,7 @@ mod tests {
                 compound_share: 1.0,
                 tyre_action: StopTyreAction::FullSet,
             }))],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev11 = ctrl.tick(&t11);
@@ -3149,6 +3196,7 @@ mod tests {
             ],
             fuel: FuelTarget::ToFlag,
             repair_bodywork: false,
+            post_stop_plan: None,
         };
         let used_primary = setup_from_service(&used_service, true, None, None, None, None, None);
         assert!(used_primary.tyres.is_none());
@@ -3202,6 +3250,7 @@ mod tests {
             ],
             fuel: FuelTarget::ToFlag,
             repair_bodywork: false,
+            post_stop_plan: None,
         };
         let partial_plan = PlanSummary {
             r#move: Move::BoxNow(partial_service.clone()),
@@ -3216,6 +3265,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 2,
             plans: vec![partial_plan.clone()],
+            advisory_save: None,
             rivals: Vec::new(),
         });
         let ev_flat = ctrl.tick(&flat_tick);
@@ -3330,7 +3380,8 @@ mod tests {
                     compound_share: 1.0,
                     tyre_action: action,
                 }))],
-                rivals: Vec::new(),
+                advisory_save: None,
+            rivals: Vec::new(),
             });
             t
         };

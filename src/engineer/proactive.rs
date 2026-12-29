@@ -472,7 +472,10 @@ impl StrategyFlipTracker {
     /// was pre-committed to `"stay out"` with no forecast yet, preventing an unchanged projected
     /// stop from firing a spurious `FollowsShift` 4–5 laps out.
     pub fn seed_follows_if_unset(&mut self, follows: Option<&StopForecast>) {
-        if self.committed_move.as_deref() == Some("stay out")
+        if self
+            .committed_move
+            .as_deref()
+            .is_some_and(|c| c == "stay out" || c.starts_with("stay out save:"))
             && self.committed_follows.is_none()
             && let Some(stop) = follows
             && stop.share >= self.thresholds.follows_min_share
@@ -595,7 +598,7 @@ impl StrategyFlipTracker {
         }
 
         // Staying out still leads: has our next stop shifted, soon?
-        let near = (top.r#move == Move::StayOut)
+        let near = (top.r#move.stays_out())
             .then_some(top.follows.as_ref())
             .flatten()
             .filter(|stop| {
@@ -845,6 +848,7 @@ mod tests {
             races_simulated,
             moves_evaluated: 2,
             plans: vec![top],
+            advisory_save: None,
             rivals: vec![],
         }
     }
@@ -1197,5 +1201,23 @@ mod tests {
                 })
             ]
         );
+    }
+
+    #[test]
+    fn flip_tracker_ignores_small_save_pct_drift_within_same_save_goal() {
+        use crate::engineer::strategy::{SaveGoal, StintFuelPlan};
+
+        let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
+        let save_plan = |pct: f64| {
+            let m = Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, pct),
+            };
+            plan(m, 2, Some(delta(0.5, 0.1, 12.0, 1.0)), None)
+        };
+        // Commit at 3.4% save
+        assert_eq!(tracker.observe(10, &snap(1000.0, 512, save_plan(3.4))), None);
+        // Drift to 3.6% under same SaveGoal must NOT fire a flip!
+        assert_eq!(tracker.observe(11, &snap(1100.0, 512, save_plan(3.6))), None);
     }
 }

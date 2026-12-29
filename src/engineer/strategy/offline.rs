@@ -1542,6 +1542,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 race_time_s: t - race.r.green_s.unwrap_or(0.0),
                 pending_outlap_s: None,
                 laps: lap as u32,
+                active_save: None,
             };
             let remaining = (last - lap) as usize;
             let draw = (v as usize + lap as usize) % DRAWS;
@@ -2786,6 +2787,7 @@ fn root_at_with_options(
                 - green,
             pending_outlap_s: None,
             laps: done as u32 + 1,
+            active_save: None,
         });
     }
     let leader = cars

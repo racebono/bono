@@ -759,7 +759,7 @@ impl FuelSaveProfile {
 
 /// Measures the straight-line coasting saving observed on a lap (`0..=40` %), returning `Some(0.0)`
 /// on a clean zero-coast push lap so callers can distinguish measured 0% coast from missing data.
-pub(crate) fn observed_coast_save_pct(
+pub(super) fn observed_coast_save_pct(
     samples: &[Sample],
     corners: &[(f64, f64)],
     wot_burn_rate: f64,

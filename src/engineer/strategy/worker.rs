@@ -20,7 +20,10 @@ use super::{
     simulator::{OtherClassModel, RaceState, same_name},
 };
 use crate::{
-    engineer::{proactive::ProactiveThresholds, weather::live::WeatherNow},
+    engineer::{
+        proactive::ProactiveThresholds, tool::derived::fuel_save::FuelSaveProfile,
+        weather::live::WeatherNow,
+    },
     sim::pit::{CornerMenu, PitMenu, PitService},
 };
 use std::{
@@ -123,6 +126,10 @@ pub enum WorkerMsg {
     /// to sync from `published.orders`, refit calibration if `ignore_damage_pace_loss` changed,
     /// and re-root the search immediately.
     OrdersChanged,
+    /// Updated per-lap lift-and-coast physics profile from the derived thread.
+    FuelProfile(FuelSaveProfile),
+    /// Adopts (`true`) or clears (`false`) engine-initiated (`Auto`) fuel saving in `plans`.
+    SetAutoSaveAdopted(bool),
     /// An analyst's query, answered on `reply` against the current search (or with the rule its
     /// stop breaks); dropped unanswered when there's no race search
     CustomPlan {
@@ -319,6 +326,10 @@ struct Inbox {
     our_stop_finished: bool,
     /// Driver strategy orders updated by `adjust_strategy` in `published.orders`
     orders_changed: bool,
+    /// Updated LiCo physics profile from the derived thread
+    fuel_profile: Option<FuelSaveProfile>,
+    /// Engine-initiated (`Auto`) fuel-saving adoption state change
+    auto_save_adopted: Option<bool>,
     queries: Vec<(
         CustomPlan,
         oneshot::Sender<Result<CustomPlanResult, String>>,
@@ -400,6 +411,12 @@ struct Worker {
     orders: DriverStrategyOrders,
     /// Our 1-based race stint index (`our_pit_stops + 1`)
     our_stint: u32,
+    /// Latest per-lap lift-and-coast physics profile from the derived thread
+    fuel_profile: Option<FuelSaveProfile>,
+    /// True once engine-initiated (`Auto`) saving has been adopted into `plans`
+    auto_save_adopted: bool,
+    /// Last root's best unadopted advisory saving move and its `held_for` count
+    prev_advisory: Option<(Move, u32)>,
 }
 
 impl Worker {
@@ -433,6 +450,9 @@ impl Worker {
             digest_dirty: false,
             orders: DriverStrategyOrders::default(),
             our_stint: 1,
+            fuel_profile: None,
+            auto_save_adopted: false,
+            prev_advisory: None,
         }
     }
 
@@ -567,6 +587,12 @@ impl Worker {
             WorkerMsg::OrdersChanged => {
                 inbox.orders_changed = true;
             }
+            WorkerMsg::FuelProfile(profile) => {
+                inbox.fuel_profile = Some(profile);
+            }
+            WorkerMsg::SetAutoSaveAdopted(adopted) => {
+                inbox.auto_save_adopted = Some(adopted);
+            }
             WorkerMsg::CustomPlan { plan, reply } => inbox.queries.push((plan, reply)),
             WorkerMsg::SetDigestTarget { dir, stem } => {
                 self.digest_target = Some((dir, stem));
@@ -608,6 +634,12 @@ impl Worker {
             self.other_fitted.clear();
             self.orders = DriverStrategyOrders::default();
             self.our_stint = 1;
+            self.fuel_profile = None;
+            self.auto_save_adopted = false;
+            self.prev_advisory = None;
+            self.published
+                .auto_save_adopted
+                .store(false, Ordering::Release);
             {
                 let mut state = lock(&self.published.orders);
                 state.orders = self.orders.clone();
@@ -628,6 +660,26 @@ impl Worker {
                 orders_refit |= ignore_changed;
                 orders_reroot = true;
             }
+        }
+        if let Some(profile) = inbox.fuel_profile.take()
+            && !started
+        {
+            let first_profile = self.fuel_profile.is_none();
+            self.fuel_profile = Some(profile);
+            if first_profile {
+                orders_reroot = true;
+            }
+        }
+        if let Some(adopted) = inbox.auto_save_adopted.take()
+            && !started
+            && self.auto_save_adopted != adopted
+        {
+            self.auto_save_adopted = adopted;
+            self.published
+                .auto_save_adopted
+                .store(adopted, Ordering::Release);
+            self.published.version.fetch_add(1, Ordering::Release);
+            orders_reroot = true;
         }
         if started || inbox.new_rows {
             self.stalled = false;
@@ -875,9 +927,12 @@ impl Worker {
         self.fitted_compounds = compounds;
         self.unfitted = false;
         self.fitted_at = Some(Instant::now());
-        let fitted = self
-            .pool
-            .fit(&ctx, ShippedPriors::shipped(), &mut fit_rng());
+        let fitted = self.pool.fit_with_fuel_profile(
+            &ctx,
+            ShippedPriors::shipped(),
+            self.fuel_profile.as_ref(),
+            &mut fit_rng(),
+        );
         self.fitted = Some(Arc::new(fitted));
     }
 
@@ -1066,6 +1121,9 @@ impl Worker {
             self.config.clone(),
         )
         .with_other_classes(other_models)
+        .with_fuel_profile(self.fuel_profile.clone())
+        .with_auto_save_adopted(self.auto_save_adopted)
+        .with_prev_advisory(self.prev_advisory.clone())
         .with_orders(self.orders.clone(), self.our_stint);
         // Without a car of ours there are no moves, and nothing to run
         if session.moves().is_empty() {
@@ -1124,6 +1182,11 @@ impl Worker {
         }
         search.published_races = races;
         self.prev_best = (snapshot.plans.first()).map(|plan| (plan.r#move.clone(), plan.held_for));
+        self.prev_advisory = snapshot
+            .advisory_save
+            .as_ref()
+            .filter(|plan| plan.held_for > 0)
+            .map(|plan| (plan.r#move.clone(), plan.held_for));
         let settled = settled(&snapshot, &self.config);
         *lock(&self.published.strategy) = Some(snapshot);
         self.published.version.fetch_add(1, Ordering::Release);
@@ -1902,6 +1965,7 @@ mod tests {
                 follows: None,
                 outlap_traffic: None,
             }],
+            advisory_save: None,
             rivals: Vec::new(),
         };
         let lead = |time_s_mean: f64, time_s_se: f64| LeadDelta {
@@ -2250,6 +2314,7 @@ mod tests {
             races_simulated: 512,
             moves_evaluated: 2,
             plans: Vec::new(),
+            advisory_save: None,
             rivals: Vec::new(),
         });
         assert!(lock(&published.strategy).is_some());

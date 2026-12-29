@@ -8,22 +8,30 @@
 use std::sync::Arc;
 
 use super::{
-    Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, TyreFit, WakeEvent,
+    Compound, DEFAULT_SAVE_CUSHION_LAPS, FuelTarget, LeadDelta, Move, PitServiceChoice, SaveGoal,
+    StintFuelPlan, TyreFit, WakeEvent,
     calibration::{DRAWS, FittedCalibration, LapConditions, MEAN_DRAW, WEAR_FLOOR_PCT},
     math::{KeyedRng, RngPurpose},
     orders::{self, CompoundOrder, DriverStrategyOrders, StintFuelTarget, StopLapOrder},
     priors::{ShippedPriors, StopModelPrior},
     simulator::{
-        CarSimState, DecisionHook, KeepDefault, LapContext, OtherClassModel,
-        RaceOutcome, RaceSeedBundle, RaceState, SharedLookahead, Simulator, car_ahead_of_us,
-        fuel_for_laps_with_margin, laps_of_with_margin, pays, plan_times_s, race_gap_s, same_name,
+        CarSimState, DecisionHook, KeepDefault, LapContext, OtherClassModel, RaceOutcome,
+        RaceSeedBundle, RaceState, SharedLookahead, Simulator, car_ahead_of_us,
+        fuel_for_laps_with_margin, laps_of_with_margin, pays, plan_times_s, race_gap_s,
+        required_save_pct_for_laps, same_name,
     },
 };
-use crate::engineer::weather::{Fitted as WeatherFitted, Forecast, scenario::Scenario};
+use crate::engineer::{
+    tool::derived::fuel_save::FuelSaveProfile,
+    weather::{Fitted as WeatherFitted, Forecast, scenario::Scenario},
+};
 
 /// The most mixed stops (neither a matched new set nor keeping the set) at the root: the
 /// closed form's best for as many corners changed, the quickest first
 pub const MAX_MIXED_PLANS: usize = 2;
+
+/// The most targeted fuel-saving moves generated per root, keeping MC batch time bounded.
+pub const MAX_SAVING_MOVES: usize = 4;
 
 /// A race we run dry in counts this many places below last in class
 const DNF_PENALTY_PLACES: usize = 10;
@@ -102,6 +110,9 @@ pub struct StrategySnapshot {
     pub moves_evaluated: usize,
     /// The top 3 moves, staying out (when legal) and the best `box now`, best first
     pub plans: Vec<PlanSummary>,
+    /// Best unadopted fuel/VE saving candidate evaluated on the same races (`None` once adopted,
+    /// when an explicit saving order is active, or when no saving move is generated).
+    pub advisory_save: Option<PlanSummary>,
     /// Each class rival's next stop under the leading move
     pub rivals: Vec<RivalStopSummary>,
 }
@@ -329,10 +340,19 @@ pub struct SearchSession {
     our_laps: u32,
     /// Unscaled push burn per lap of our car at the root
     root_base_burn: f64,
+    /// Posterior SD of our push burn per lap across `0..DRAWS` at the root wetness, used to size
+    /// saving targets at ~84th percentile burn so MC draws actually cut the pit stop.
+    root_burn_sd: f64,
     /// Pilot strategy orders active on this root
     orders: DriverStrategyOrders,
     /// Our 1-based race stint number at this root
     current_stint: u32,
+    /// Car/track LiCo physics profile for generating & evaluating targeted saving moves
+    fuel_profile: Option<FuelSaveProfile>,
+    /// True once engine-initiated (`Auto`) saving has been adopted into `plans`
+    auto_save_adopted: bool,
+    /// Previous root's best unadopted advisory saving move and its `held_for` count
+    prev_advisory: Option<(Move, u32)>,
     moves: Vec<Move>,
     /// By move
     records: Vec<MoveRecord>,
@@ -374,12 +394,30 @@ impl SearchSession {
             .map(|car| (car.vehicle_id, car.laps))
             .collect::<Vec<_>>();
         let root_base_burn = us.map_or(0.0, |us| us.burn_per_lap);
+        let root_burn_sd = us.map_or(0.0, |us| {
+            let wetness = root.weather.wetness(&weather_model.water);
+            let burns: Vec<f64> = (0..DRAWS)
+                .map(|draw| cal.use_per_lap(draw, us.vehicle_id, us.compound(), wetness))
+                .filter(|b| b.is_finite() && *b > 0.0)
+                .collect();
+            if burns.len() < 2 {
+                0.0
+            } else {
+                let n = burns.len() as f64;
+                let mean = burns.iter().sum::<f64>() / n;
+                (burns.iter().map(|b| (b - mean).powi(2)).sum::<f64>() / n).sqrt()
+            }
+        });
         let mut session = Self {
             ahead_id: car_ahead_of_us(&root),
             our_laps: us.map_or(0, |us| us.laps),
             root_base_burn,
+            root_burn_sd,
             orders: DriverStrategyOrders::default(),
             current_stint: 1,
+            fuel_profile: None,
+            auto_save_adopted: false,
+            prev_advisory: None,
             root,
             cal,
             weather_model,
@@ -415,6 +453,75 @@ impl SearchSession {
     pub fn with_other_classes(mut self, other_classes: Vec<OtherClassModel>) -> Self {
         self.other_classes = other_classes;
         self
+    }
+
+    /// Attaches the car/track [`FuelSaveProfile`] to generate and evaluate targeted saving moves.
+    pub fn with_fuel_profile(mut self, profile: Option<FuelSaveProfile>) -> Self {
+        self.fuel_profile = profile;
+        self.rebuild_moves();
+        self
+    }
+
+    /// Sets whether engine-initiated (`Auto`) fuel saving has been adopted into `plans`.
+    pub fn with_auto_save_adopted(mut self, adopted: bool) -> Self {
+        self.auto_save_adopted = adopted;
+        self
+    }
+
+    /// Carries the previous root's best unadopted advisory saving move and its `held_for` count.
+    pub fn with_prev_advisory(mut self, prev_advisory: Option<(Move, u32)>) -> Self {
+        self.prev_advisory = prev_advisory;
+        self
+    }
+
+    fn rebuild_moves(&mut self) {
+        self.moves = self.generate_root_moves();
+        self.records = vec![
+            MoveRecord {
+                rivals: vec![StopTally::default(); self.rivals.len()],
+                ..MoveRecord::default()
+            };
+            self.moves.len()
+        ];
+        self.races_done = 0;
+    }
+
+    /// True when the driver has an explicit saving order (`TargetBurn`/`SavePct`) active on the
+    /// current stint.
+    fn has_explicit_saving_order_now(&self) -> bool {
+        let Some(us) = self.root.cars.iter().find(|car| car.is_us) else {
+            return false;
+        };
+        let push_margin = LapContext::clamp_fuel_margin(
+            self.orders.fuel_margin_laps,
+            us.tank,
+            self.root_base_burn,
+        );
+        let laps_left = self.root.laps_left(us, self.ref_lap_s);
+        let is_final =
+            laps_left <= laps_of_with_margin(us.fuel * 1.15, self.root_base_burn, push_margin);
+        matches!(
+            self.orders.resolve_stint_target(self.current_stint, is_final),
+            StintFuelTarget::TargetBurn(_) | StintFuelTarget::SavePct(_)
+        )
+    }
+
+    /// Whether `m` is an unadopted fuel-saving move that must stay in `advisory_save` rather than
+    /// competing in `plans`.
+    fn is_unadopted_save_move(&self, m: &Move) -> bool {
+        match m {
+            Move::StayOutSave {
+                goal: SaveGoal::DriverOrder,
+                ..
+            } => false,
+            Move::StayOutSave { .. } => {
+                !self.auto_save_adopted && !self.has_explicit_saving_order_now()
+            }
+            Move::BoxNow(s) if s.post_stop_plan.is_some() => {
+                !self.auto_save_adopted && !self.has_explicit_saving_order_now()
+            }
+            _ => false,
+        }
     }
 
     /// Applies driver strategy orders for `current_stint` and rebuilds root moves.
@@ -517,7 +624,20 @@ impl SearchSession {
         let mut moves = Vec::new();
         if stay_legal {
             moves.push(Move::StayOut);
-            if laps_left == 0 || !root.pit_window_open(us.laps) {
+            if laps_left == 0 {
+                return moves;
+            }
+            if !root.pit_window_open(us.laps) {
+                moves.extend(self.generate_saving_moves(
+                    us,
+                    laps_left,
+                    true,
+                    wheel_off,
+                    worn,
+                    &[],
+                    false,
+                    false,
+                ));
                 return moves;
             }
         }
@@ -598,6 +718,7 @@ impl SearchSession {
                     tyres: plan.clone(),
                     fuel: primary.clone(),
                     repair_bodywork,
+                    post_stop_plan: None,
                 }));
             }
         }
@@ -646,6 +767,7 @@ impl SearchSession {
                     tyres,
                     fuel: primary.clone(),
                     repair_bodywork,
+                    post_stop_plan: None,
                 })
             });
             let mut services = services.collect::<Vec<_>>();
@@ -673,6 +795,20 @@ impl SearchSession {
             }
         }
 
+        // Targeted physics-backed fuel/VE saving moves (at most 4 per root).
+        let repair_for_save =
+            us.parts_detached || us.damage_residual_s * laps_left as f64 > us.repair_s;
+        moves.extend(self.generate_saving_moves(
+            us,
+            laps_left,
+            stay_legal,
+            wheel_off,
+            worn,
+            &allowed,
+            primary == FuelTarget::Full || stops_left >= 2,
+            repair_for_save,
+        ));
+
         // Apply `stop_lap` unless safety overrides (flat/detached/worn/empty measured tank).
         let stop_lap_safety_override =
             !stay_legal || wheel_off || us.parts_detached || safety_fuel_laps == 0;
@@ -681,13 +817,13 @@ impl SearchSession {
         {
             match stop_lap {
                 StopLapOrder::MinLap(min_lap) if us.laps < min_lap => {
-                    if moves.contains(&Move::StayOut) {
-                        moves.retain(|m| *m == Move::StayOut);
+                    if moves.iter().any(Move::stays_out) {
+                        moves.retain(Move::stays_out);
                     }
                 }
                 StopLapOrder::ExactLap(target) if us.laps < target => {
-                    if moves.contains(&Move::StayOut) {
-                        moves.retain(|m| *m == Move::StayOut);
+                    if moves.iter().any(Move::stays_out) {
+                        moves.retain(Move::stays_out);
                     }
                 }
                 StopLapOrder::ExactLap(target) if us.laps == target => {
@@ -708,7 +844,7 @@ impl SearchSession {
         {
             fn service_of(m: &Move) -> Option<&PitServiceChoice> {
                 match m {
-                    Move::StayOut => None,
+                    Move::StayOut | Move::StayOutSave { .. } => None,
                     Move::BoxNow(s)
                     | Move::BoxOpposite { service: s, .. }
                     | Move::Mirror { service: s, .. } => Some(s),
@@ -764,6 +900,288 @@ impl SearchSession {
             }
         }
         moves
+    }
+
+    /// Generates up to [`MAX_SAVING_MOVES`] (4) targeted physics-backed fuel/VE saving moves:
+    /// 1. `SkipFinalSplash` (stretch current tank to flag)
+    /// 2. `CutStopAcrossRace` (uniform save across `Auto` stints respecting pinned stints)
+    /// 3. `BridgeToEvent` (stretch current stint to forecast rain/dry crossover, pit window, or `stop_lap`)
+    /// 4. Optional `BoxNow(Full, post_stop_plan)` (when boxing now with full tank still cuts a later stop)
+    #[allow(clippy::too_many_arguments)]
+    fn generate_saving_moves(
+        &self,
+        us: &CarSimState,
+        laps_left: usize,
+        stay_legal: bool,
+        wheel_off: bool,
+        worn: bool,
+        allowed: &[&Compound],
+        allow_box_post_save: bool,
+        repair_bodywork: bool,
+    ) -> Vec<Move> {
+        let Some(profile) = &self.fuel_profile else {
+            return Vec::new();
+        };
+        if laps_left == 0
+            || wheel_off
+            || us.parts_detached
+            || worn
+            || profile.s_max <= 0.1
+            || !(self.root_base_burn.is_finite() && self.root_base_burn > 0.0)
+            || !(us.tank.is_finite() && us.tank > 0.0)
+        {
+            return Vec::new();
+        }
+        let base_burn = self.root_base_burn;
+        // Size saving targets at `base_burn + 1 SD` (capped at +2%) so ~84% of posterior burn
+        // draws actually stretch the stint and cut the pit stop rather than splashing on 50% of
+        // draws; fall back to `base_burn` if the buffered target exceeds `cap`.
+        let buffered_burn = (base_burn + self.root_burn_sd.max(0.0)).min(base_burn * 1.02);
+        let push_margin =
+            LapContext::clamp_fuel_margin(self.orders.fuel_margin_laps, us.tank, base_burn);
+        let save_cushion = self
+            .orders
+            .fuel_margin_laps
+            .filter(|m| m.is_finite() && *m >= 0.0)
+            .unwrap_or(DEFAULT_SAVE_CUSHION_LAPS);
+        let s0 = self.current_stint;
+        let push_fuel_laps = laps_of_with_margin(us.fuel, base_burn, push_margin);
+        let push_tank_laps = laps_of_with_margin(us.tank, base_burn, push_margin).max(1);
+        let push_stops = laps_left
+            .saturating_sub(push_fuel_laps)
+            .div_ceil(push_tank_laps);
+
+        let resolve_cap = |stint: u32, is_final: bool| -> Option<f64> {
+            match self.orders.resolve_stint_target(stint, is_final) {
+                StintFuelTarget::Auto { max_save_pct } => Some(
+                    max_save_pct
+                        .filter(|c| c.is_finite() && *c > 0.0)
+                        .map_or(profile.s_max, |c| c.min(profile.s_max)),
+                ),
+                StintFuelTarget::Push => Some(0.0),
+                StintFuelTarget::SavePct(_) | StintFuelTarget::TargetBurn(_) => None,
+            }
+        };
+        let pinned_save = |stint: u32, is_final: bool| -> Option<f64> {
+            match self.orders.resolve_stint_target(stint, is_final) {
+                StintFuelTarget::Push => Some(0.0),
+                StintFuelTarget::SavePct(p) if p.is_finite() => Some(p.clamp(0.0, 95.0)),
+                StintFuelTarget::TargetBurn(b) if b.is_finite() && b > 0.0 => {
+                    Some(((1.0 - b / base_burn) * 100.0).clamp(0.0, 95.0))
+                }
+                _ => None,
+            }
+        };
+        let solve_multi_stint = |start_stint: u32,
+                                 first_fuel: f64,
+                                 total_laps: usize,
+                                 total_stints: usize,
+                                 ref_burn: f64|
+         -> Option<StintFuelPlan> {
+            if total_stints == 0 || total_laps == 0 {
+                return None;
+            }
+            let mut fixed_laps = 0usize;
+            let mut auto_slots: Vec<(u32, f64, f64)> = Vec::new();
+            let mut plan = StintFuelPlan::new();
+            for k in 0..total_stints {
+                let stint_no = start_stint + k as u32;
+                let is_final = k + 1 == total_stints;
+                let avail = if k == 0 { first_fuel } else { us.tank };
+                if let Some(pct) = pinned_save(stint_no, is_final) {
+                    let burn = ref_burn * (1.0 - pct / 100.0);
+                    let m = if pct > 1e-3 {
+                        LapContext::clamp_fuel_margin(Some(save_cushion), us.tank, burn)
+                    } else {
+                        push_margin
+                    };
+                    fixed_laps += laps_of_with_margin(avail, burn, m);
+                    plan.by_stint.insert(stint_no, pct);
+                } else {
+                    let cap = resolve_cap(stint_no, is_final).unwrap_or(0.0);
+                    if cap > 0.1 {
+                        auto_slots.push((stint_no, avail, cap));
+                    } else {
+                        fixed_laps += laps_of_with_margin(avail, ref_burn, push_margin);
+                        plan.by_stint.insert(stint_no, 0.0);
+                    }
+                }
+            }
+            let needed = total_laps.saturating_sub(fixed_laps);
+            if needed == 0 || auto_slots.is_empty() {
+                return None;
+            }
+            let max_cap = auto_slots
+                .iter()
+                .map(|(_, _, c)| *c)
+                .fold(0.0_f64, f64::max);
+            let laps_at = |s: f64| -> usize {
+                auto_slots
+                    .iter()
+                    .map(|&(_, avail, cap)| {
+                        let pct = s.min(cap);
+                        let burn = ref_burn * (1.0 - pct / 100.0);
+                        let m = if pct > 1e-3 {
+                            LapContext::clamp_fuel_margin(Some(save_cushion), us.tank, burn)
+                        } else {
+                            push_margin
+                        };
+                        laps_of_with_margin(avail, burn, m)
+                    })
+                    .sum()
+            };
+            if laps_at(max_cap) < needed {
+                return None;
+            }
+            let mut lo = 0.0;
+            let mut hi = max_cap;
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                if laps_at(mid) >= needed {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let chosen = hi;
+            if chosen <= 0.1 {
+                return None;
+            }
+            for (stint_no, _, cap) in auto_slots {
+                plan.by_stint.insert(stint_no, chosen.min(cap));
+            }
+            Some(plan)
+        };
+        let req_buffered = |avail: f64, laps: usize, cap: f64| -> Option<f64> {
+            let clamped_cushion =
+                LapContext::clamp_fuel_margin(Some(save_cushion), us.tank, base_burn);
+            required_save_pct_for_laps(avail, buffered_burn, laps, clamped_cushion)
+                .filter(|&r| r > 0.1 && r <= cap)
+                .or_else(|| {
+                    required_save_pct_for_laps(avail, base_burn, laps, clamped_cushion)
+                        .filter(|&r| r > 0.1 && r <= cap)
+                })
+        };
+
+        let mut out = Vec::new();
+        let mut seen_s0_pcts: Vec<f64> = Vec::new();
+
+        // Explicit driver saving order on the current stint takes precedence as an active move.
+        if stay_legal && self.has_explicit_saving_order_now() {
+            let mut plan = StintFuelPlan::new();
+            let total_stints = push_stops + 1;
+            for k in 0..total_stints {
+                let stint_no = s0 + k as u32;
+                let is_final = k + 1 == total_stints;
+                if let Some(pct) = pinned_save(stint_no, is_final) {
+                    plan.by_stint.insert(stint_no, pct);
+                }
+            }
+            if plan.save_pct_for(s0) > 0.1 {
+                out.push(Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    plan,
+                });
+                return out;
+            }
+        }
+
+        let cap_s0_final = resolve_cap(s0, true).unwrap_or(0.0);
+        let cap_s0_mid = resolve_cap(s0, false).unwrap_or(0.0);
+
+        // 1) SkipFinalSplash: stretch current tank to the flag on this stint.
+        if stay_legal && push_fuel_laps < laps_left && cap_s0_final > 0.1 {
+            if let Some(req) = req_buffered(us.fuel, laps_left, cap_s0_final) {
+                seen_s0_pcts.push(req);
+                out.push(Move::StayOutSave {
+                    goal: SaveGoal::SkipFinalSplash,
+                    plan: StintFuelPlan::single_stint(s0, req),
+                });
+            }
+        }
+
+        // 2) CutStopAcrossRace: cut 1 full pit stop across remaining stints (respecting pinned stints).
+        if stay_legal && out.len() < MAX_SAVING_MOVES && push_stops >= 2 && cap_s0_mid > 0.1 {
+            let target_stints = push_stops; // 1 fewer stop than `push_stops + 1` stints
+            if let Some(plan) = solve_multi_stint(s0, us.fuel, laps_left, target_stints, buffered_burn)
+                .or_else(|| solve_multi_stint(s0, us.fuel, laps_left, target_stints, base_burn))
+            {
+                let s0_pct = plan.save_pct_for(s0);
+                if s0_pct > 0.1
+                    && seen_s0_pcts.iter().all(|p| (p - s0_pct).abs() > 0.3)
+                {
+                    seen_s0_pcts.push(s0_pct);
+                    out.push(Move::StayOutSave {
+                        goal: SaveGoal::CutStopAcrossRace,
+                        plan,
+                    });
+                }
+            }
+        }
+
+        // 3) BridgeToEvent: stretch current stint to forecast weather crossover, pit window, or stop_lap.
+        if stay_legal && out.len() < MAX_SAVING_MOVES && cap_s0_mid > 0.1 {
+            let to_weather = forecast_change_s(&self.forecast, self.root.weather.t)
+                .filter(|_| self.ref_lap_s > 0.0)
+                .map(|s| (s / self.ref_lap_s).ceil() as usize);
+            let to_window = self
+                .root
+                .pit_window
+                .and_then(|(first, _)| first.checked_sub(us.laps))
+                .map(|d| d as usize);
+            let to_order = self.orders.stop_lap.and_then(|order| {
+                let lap = match order {
+                    StopLapOrder::MinLap(l) | StopLapOrder::ExactLap(l) => l,
+                };
+                lap.checked_sub(us.laps).map(|d| d as usize)
+            });
+            let bridge = [to_weather, to_window, to_order]
+                .into_iter()
+                .flatten()
+                .filter(|&d| d > push_fuel_laps && d < laps_left)
+                .min();
+            if let Some(bridge_laps) = bridge {
+                if let Some(req) = req_buffered(us.fuel, bridge_laps, cap_s0_mid)
+                    && seen_s0_pcts.iter().all(|p| (p - req).abs() > 0.3)
+                {
+                    seen_s0_pcts.push(req);
+                    out.push(Move::StayOutSave {
+                        goal: SaveGoal::BridgeToEvent,
+                        plan: StintFuelPlan::single_stint(s0, req),
+                    });
+                }
+            }
+        }
+
+        // 4) Optional BoxNow(Full, post_stop_plan): box now with full tank and save across post-stop
+        // stints to cut a later stop.
+        if allow_box_post_save && out.len() < MAX_SAVING_MOVES && !allowed.is_empty() {
+            let post_push_stops = laps_left.saturating_sub(push_tank_laps).div_ceil(push_tank_laps);
+            if post_push_stops >= 1 {
+                let target_post_stints = post_push_stops; // 1 fewer post-stop stint than `post_push_stops + 1`
+                if let Some(post_plan) =
+                    solve_multi_stint(s0 + 1, us.tank, laps_left, target_post_stints, buffered_burn)
+                        .or_else(|| {
+                            solve_multi_stint(s0 + 1, us.tank, laps_left, target_post_stints, base_burn)
+                        })
+                    && post_plan.has_any_saving()
+                {
+                    let compound = allowed
+                        .iter()
+                        .copied()
+                        .find(|c| same_name(c, us.compound()))
+                        .unwrap_or(allowed[0]);
+                    out.push(Move::BoxNow(PitServiceChoice {
+                        repair_bodywork,
+                        post_stop_plan: Some(post_plan),
+                        ..PitServiceChoice::new_set(compound.clone(), FuelTarget::Full)
+                    }));
+                }
+            }
+        }
+
+        out.truncate(MAX_SAVING_MOVES);
+        out
     }
 
     /// Our stops now other than a matched new set, with a per-corner pit menu: each corner keeps
@@ -913,7 +1331,8 @@ impl SearchSession {
             &self.mountable,
         )
         .with_other_classes(&self.other_classes)
-        .with_orders(self.orders.clone(), self.current_stint);
+        .with_orders(self.orders.clone(), self.current_stint)
+        .with_fuel_profile(self.fuel_profile.clone());
         let mut outcomes = Vec::with_capacity(self.moves.len());
         for race_id in self.races_done..end {
             let seed = RaceSeedBundle::new(
@@ -948,13 +1367,27 @@ impl SearchSession {
         self.ranking_with_demoted().0
     }
 
-    /// The moves' indices, best first, and the index where conditional moves demoted by the
-    /// simplicity guard begin (if any)
+    /// The active moves' indices, best first, and the index where conditional moves demoted by
+    /// the simplicity guard begin (if any). Unadopted saving moves are excluded from `plans` and
+    /// ranked separately for `advisory_save`.
     fn ranking_with_demoted(&self) -> (Vec<usize>, Option<usize>) {
-        let shares = (0..self.moves.len())
-            .map(|m| self.target_stop_share(m))
-            .collect::<Vec<_>>();
-        rank_with_demoted(&self.moves, &self.rows(), &shares, &self.config)
+        let active: Vec<usize> = (0..self.moves.len())
+            .filter(|&m| !self.is_unadopted_save_move(&self.moves[m]))
+            .collect();
+        if active.is_empty() {
+            return (Vec::new(), None);
+        }
+        let sub_moves: Vec<Move> = active.iter().map(|&m| self.moves[m].clone()).collect();
+        let all_rows = self.rows();
+        let sub_rows: Vec<&[RaceRow]> = active.iter().map(|&m| all_rows[m]).collect();
+        let sub_shares: Vec<Option<f64>> = active
+            .iter()
+            .map(|&m| self.target_stop_share(m))
+            .collect();
+        let (sub_order, demoted_at) =
+            rank_with_demoted(&sub_moves, &sub_rows, &sub_shares, &self.config);
+        let order = sub_order.into_iter().map(|i| active[i]).collect();
+        (order, demoted_at)
     }
 
     /// For a conditional move, the share of its races in which its target stopped at the end of
@@ -991,7 +1424,7 @@ impl SearchSession {
         };
         let rows = self.rows();
         // Places in the ranking
-        let stay = order.iter().position(|&m| self.moves[m] == Move::StayOut);
+        let stay = order.iter().position(|&m| self.moves[m].stays_out());
         let boxing = order
             .iter()
             .position(|&m| matches!(self.moves[m], Move::BoxNow(_)));
@@ -1026,7 +1459,7 @@ impl SearchSession {
                     },
                     leaves_on_wets: top_boxes_on,
                     lead_over_stay_out: top_boxes_on.and_then(|_| {
-                        lead_over_best(&order, &rows, |n| self.moves[n] == Move::StayOut)
+                        lead_over_best(&order, &rows, |n| self.moves[n].stays_out())
                     }),
                     stay_out_over_dry_cap: top_boxes_on.is_some()
                         && stay.is_some_and(|stay_at| {
@@ -1063,12 +1496,56 @@ impl SearchSession {
                 last_actual_stop_prob: None,
             })
             .collect();
+        let advisory_save = if self.races_done > 0 {
+            let advisory: Vec<usize> = (0..self.moves.len())
+                .filter(|&m| self.is_unadopted_save_move(&self.moves[m]))
+                .collect();
+            if advisory.is_empty() {
+                None
+            } else {
+                let mut best = advisory[0];
+                for &m in &advisory[1..] {
+                    if beats(rows[m], rows[best], &self.config) {
+                        best = m;
+                    }
+                }
+                let active_leader = order.first().copied();
+                let beats_leader = active_leader
+                    .is_none_or(|leader| beats(rows[best], rows[leader], &self.config));
+                let held_for = if beats_leader {
+                    match &self.prev_advisory {
+                        Some((prev, held)) if same_call(prev, &self.moves[best]) => held + 1,
+                        _ => 1,
+                    }
+                } else {
+                    0
+                };
+                Some(PlanSummary {
+                    r#move: self.moves[best].clone(),
+                    rank: 1,
+                    expected: Expected::of(rows[best]),
+                    lead_over_next: active_leader.map(|leader| lead(rows[best], rows[leader], |_| true)),
+                    lead_over_distinct_call: None,
+                    leaves_on_wets: boxes_on(best),
+                    lead_over_stay_out: None,
+                    stay_out_over_dry_cap: false,
+                    lead_over_other_kind: None,
+                    held_for,
+                    hinges_on: Vec::new(),
+                    follows: self.records[best].next_stop.forecast(self.our_laps),
+                    outlap_traffic: None,
+                })
+            }
+        } else {
+            None
+        };
         StrategySnapshot {
             at_s,
             wake_event,
             races_simulated: self.races_done,
             moves_evaluated: self.moves.len(),
             plans,
+            advisory_save,
             rivals,
         }
     }
@@ -1129,7 +1606,7 @@ impl SearchSession {
             other => (other, None),
         };
         let service = match inner {
-            CustomPlan::Move(Move::StayOut) => None,
+            CustomPlan::Move(Move::StayOut | Move::StayOutSave { .. }) => None,
             CustomPlan::Move(
                 Move::BoxNow(service)
                 | Move::BoxOpposite { service, .. }
@@ -1182,6 +1659,7 @@ impl SearchSession {
         )
         .with_other_classes(&self.other_classes)
         .with_orders(self.orders.clone(), self.current_stint)
+        .with_fuel_profile(self.fuel_profile.clone())
         .with_custom_fuel(custom_fuel);
         let mut leader_sim = (custom_fuel.is_some()).then(|| {
             Simulator::new(
@@ -1193,6 +1671,7 @@ impl SearchSession {
             )
             .with_other_classes(&self.other_classes)
             .with_orders(self.orders.clone(), self.current_stint)
+            .with_fuel_profile(self.fuel_profile.clone())
         });
         let leader = (self.races_done > 0)
             .then(|| self.ranking().first().copied())
@@ -1573,10 +2052,10 @@ fn rank_with_demoted(
         order.push(left.remove(best));
     }
 
-    // StayOut tie-break (before the conditional simplicity guard): when StayOut is legal and
-    // within the run-dry cap, promote it ahead of any BoxNow that fails `box_clears_stay_out`
-    // while preserving the relative order among BoxNow moves.
-    if let Some(stay_pos) = order.iter().position(|&m| moves[m] == Move::StayOut)
+    // StayOut tie-break (before the conditional simplicity guard): when StayOut (or StayOutSave)
+    // is legal and within the run-dry cap, promote it ahead of any BoxNow that fails
+    // `box_clears_stay_out` while preserving the relative order among BoxNow moves.
+    if let Some(stay_pos) = order.iter().position(|&m| moves[m].stays_out())
         && p_dry(rows[order[stay_pos]]) <= config.max_run_dry_prob
     {
         let stay_rows = rows[order[stay_pos]];
@@ -1598,7 +2077,7 @@ fn rank_with_demoted(
 
     let first = |f: fn(&Move) -> bool| order.iter().copied().find(|&m| f(&moves[m]));
     let anchors = [
-        first(|m| *m == Move::StayOut),
+        first(Move::stays_out),
         first(|m| matches!(m, Move::BoxNow(_))),
     ];
     let anchors = anchors.into_iter().flatten().collect::<Vec<_>>();
@@ -1668,7 +2147,7 @@ fn common_lap_times(outcomes: &[RaceOutcome]) -> Vec<f64> {
 /// different call: `None` when there's none
 fn distinct_call_lead(moves: &[Move], order: &[usize], rows: &[&[RaceRow]]) -> Option<LeadDelta> {
     let top = *order.first()?;
-    let plain = |m: &Move| matches!(m, Move::StayOut | Move::BoxNow(_));
+    let plain = |m: &Move| matches!(m, Move::StayOut | Move::StayOutSave { .. } | Move::BoxNow(_));
     lead_over_best(order, rows, |m| {
         plain(&moves[m]) && !same_call(&moves[top], &moves[m])
     })
@@ -1701,7 +2180,10 @@ fn same_call(a: &Move, b: &Move) -> bool {
     };
     match (a, b) {
         (Move::StayOut, Move::StayOut) => true,
-        (Move::BoxNow(a), Move::BoxNow(b)) => same(a, b),
+        (Move::StayOutSave { goal: x, .. }, Move::StayOutSave { goal: y, .. }) => x == y,
+        (Move::BoxNow(a), Move::BoxNow(b)) => {
+            same(a, b) && a.post_stop_plan.is_some() == b.post_stop_plan.is_some()
+        }
         (
             Move::BoxOpposite {
                 target_vehicle_id: x,
@@ -2514,7 +2996,7 @@ mod tests {
             Move::BoxNow(service)
             | Move::BoxOpposite { service, .. }
             | Move::Mirror { service, .. } => Some(service),
-            Move::StayOut => None,
+            Move::StayOut | Move::StayOutSave { .. } => None,
         });
         let services = services.collect::<Vec<_>>();
         assert!(!services.is_empty());
@@ -3458,5 +3940,219 @@ mod tests {
             }
             other => panic!("expected PrepareAndSpeak, got {other:?}"),
         }
+    }
+
+    fn search_fuel_profile() -> FuelSaveProfile {
+        use crate::engineer::tool::derived::fuel_save::{CurvePoint, FuelSaveProfile};
+        FuelSaveProfile {
+            curve: vec![
+                CurvePoint {
+                    save_pct: 0.0,
+                    dt_ideal_s: 0.0,
+                    dt_fixed_s: 0.0,
+                },
+                CurvePoint {
+                    save_pct: 5.0,
+                    dt_ideal_s: 0.20,
+                    dt_fixed_s: 0.60,
+                },
+                CurvePoint {
+                    save_pct: 10.0,
+                    dt_ideal_s: 0.65,
+                    dt_fixed_s: 1.60,
+                },
+            ],
+            s_max: 10.0,
+            ranked_zones: Vec::new(),
+            uses_energy: false,
+            lap_burn: 5.0,
+            wot_burn_rate: 0.1,
+        }
+    }
+
+    fn cal_5l_burn() -> FittedCalibration {
+        let mut pool = LapPool::new();
+        for l in 2..=6_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(120.0),
+                fuel_start_l: Some(100.0 - 5.0 * (l - 1) as f64),
+                fuel_used_l: Some(5.0),
+                ..pool_lap(US, l, 120.0, None)
+            });
+        }
+        calibration_from(&pool, 0.0, &[medium()])
+    }
+
+    #[test]
+    fn unadopted_stay_out_save_populates_advisory_save_without_displacing_plans_zero() {
+        // 20 laps remaining, 96 L fuel at 5.0 L/lap -> push needs a splash (19 laps), saving ~4.7% skips it!
+        let car = CarSimState {
+            laps: 10,
+            fuel: 96.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 30 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let cal = Arc::new(cal_5l_burn());
+        let dry_model = Arc::new(dry_model);
+
+        // Unadopted (auto_save_adopted = false): plans[0] stays push move, advisory_save holds StayOutSave.
+        let mut unadopted = SearchSession::new(
+            root.clone(),
+            cal.clone(),
+            dry_model.clone(),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_auto_save_adopted(false);
+        unadopted.run_batch(32);
+        let snap_unadopted = unadopted.snapshot(WakeEvent::LapFinished, 1200.0);
+        assert!(
+            !matches!(snap_unadopted.plans[0].r#move, Move::StayOutSave { .. }),
+            "unadopted saving move must never displace plans[0]: {:?}",
+            snap_unadopted.plans[0].r#move
+        );
+        let adv = snap_unadopted
+            .advisory_save
+            .as_ref()
+            .expect("advisory_save must hold unadopted StayOutSave");
+        assert!(
+            matches!(
+                adv.r#move,
+                Move::StayOutSave {
+                    goal: SaveGoal::SkipFinalSplash,
+                    ..
+                }
+            ),
+            "expected SkipFinalSplash in advisory_save, got {:?}",
+            adv.r#move
+        );
+        assert!(
+            adv.lead_over_next
+                .is_some_and(|lead| lead.time_s_mean > 10.0),
+            "skipping final splash should beat push by > 10 s: {:?}",
+            adv.lead_over_next
+        );
+
+        // Adopted (auto_save_adopted = true): StayOutSave enters plans[0] and advisory_save is None.
+        let mut adopted = SearchSession::new(
+            root,
+            cal,
+            dry_model,
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_auto_save_adopted(true);
+        adopted.run_batch(32);
+        let snap_adopted = adopted.snapshot(WakeEvent::LapFinished, 1200.0);
+        assert!(
+            matches!(snap_adopted.plans[0].r#move, Move::StayOutSave { .. }),
+            "adopted saving move should rank #1 in plans: {:?}",
+            snap_adopted.plans[0].r#move
+        );
+        assert!(
+            snap_adopted.advisory_save.is_none(),
+            "advisory_save must be None once saving is adopted"
+        );
+    }
+
+    #[test]
+    fn driver_pinned_final_stint_push_solves_earlier_auto_stints() {
+        // 61 laps left from lap 1, tank 100 L, push burn 5.0 L/lap (19 push laps/tank -> 3 stops).
+        // Driver pins final_stint_fuel = Some(Push) -> CutStopAcrossRace must solve stints 1 & 2
+        // at ~6% save and leave stint 3 at 0.0% (push)!
+        let car = CarSimState {
+            laps: 1,
+            fuel: 100.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 62 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let orders = DriverStrategyOrders {
+            final_stint_fuel: Some(StintFuelTarget::Push),
+            ..DriverStrategyOrders::default()
+        };
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(orders, 1);
+        let cut = sess
+            .moves()
+            .iter()
+            .find_map(|m| match m {
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan,
+                } => Some(plan),
+                _ => None,
+            })
+            .expect("CutStopAcrossRace move must be generated");
+        let s1 = cut.save_pct_for(1);
+        let s2 = cut.save_pct_for(2);
+        let s3 = cut.save_pct_for(3);
+        assert!(
+            s1 > 4.0 && s1 <= 8.0 && (s1 - s2).abs() < 0.5,
+            "stints 1 & 2 should share saving ~5.9% equally, got s1={s1:.2}, s2={s2:.2}"
+        );
+        assert_eq!(
+            s3, 0.0,
+            "pinned final stint must stay flat-out push (0.0%), got {s3:.2}"
+        );
+    }
+
+    #[test]
+    fn generate_root_moves_adds_at_most_four_saving_moves() {
+        let car = CarSimState {
+            laps: 1,
+            fuel: 100.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let mut root = race(RaceLength::Laps { total: 62 }, dry(), vec![car]);
+        root.pit_window = Some((21, 50));
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(fitted()),
+            rain_forecast(),
+            vec![medium(), wet()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()));
+        let saving_count = sess
+            .moves()
+            .iter()
+            .filter(|m| {
+                matches!(m, Move::StayOutSave { .. })
+                    || matches!(m, Move::BoxNow(s) if s.post_stop_plan.is_some())
+            })
+            .count();
+        assert!(
+            (1..=4).contains(&saving_count),
+            "expected 1..=4 targeted saving moves, got {saving_count}: {:?}",
+            sess.moves()
+        );
     }
 }
