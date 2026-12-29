@@ -1933,8 +1933,34 @@ mod tests {
             .filter(|(key, _)| key.starts_with("call.") || key.starts_with("radio."));
         for (key, text) in said {
             let ja = text["ja"].as_str().unwrap_or_else(|| panic!("no {key}"));
-            assert!(!ja.contains(|c: char| c.is_ascii_alphabetic()), "{key}: {ja}");
-            let filled = ja.replace("{}", "5");
+            // Strip `{}` and `{name}` interpolation placeholders (matching `i18n/build.rs`), then
+            // verify the Japanese template itself contains no Latin letters and phonemizes cleanly.
+            let mut stripped = String::with_capacity(ja.len());
+            let mut filled = String::with_capacity(ja.len());
+            let mut rest = ja;
+            while let Some(start) = rest.find('{') {
+                stripped.push_str(&rest[..start]);
+                filled.push_str(&rest[..start]);
+                let after = &rest[start + 1..];
+                if let Some(end) = after.find('}')
+                    && after[..end]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    filled.push('5');
+                    rest = &after[end + 1..];
+                } else {
+                    stripped.push('{');
+                    filled.push('{');
+                    rest = after;
+                }
+            }
+            stripped.push_str(rest);
+            filled.push_str(rest);
+            assert!(
+                !stripped.contains(|c: char| c.is_ascii_alphabetic()),
+                "{key}: {ja}"
+            );
             let sentences = phonemize_japanese(&filled).unwrap();
             assert!(!sentences.is_empty(), "{key}: {filled}");
             if key.starts_with("call.") {

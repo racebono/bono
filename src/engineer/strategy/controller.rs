@@ -101,37 +101,49 @@ impl StrategySpeechKind {
             Self::BoxNow {
                 compound: Some(compound),
                 ..
-            } => t!("radio.strategy_box_compound": lang, compound = compound),
+            } => {
+                let compound = localize_compound_for_tts(compound, lang);
+                t!("radio.strategy_box_compound": lang, compound = compound)
+            }
             Self::BoxNow { compound: None, .. } => t!("radio.box_this_lap": lang).to_owned(),
             Self::StayOut => t!("radio.stay_out": lang).to_owned(),
             Self::ApproachingStop {
                 laps_until,
                 compound,
-            } => t!(
-                "radio.strategy_approaching_stop": lang,
-                laps = laps_until,
-                compound = compound
-            ),
+            } => {
+                let compound = localize_compound_for_tts(compound, lang);
+                t!(
+                    "radio.strategy_approaching_stop": lang,
+                    laps = laps_until,
+                    compound = compound
+                )
+            }
             Self::StopShifted {
                 lap_median,
                 compound,
-            } => t!(
-                "radio.strategy_stop_shifted": lang,
-                lap = lap_median,
-                compound = compound
-            ),
+            } => {
+                let compound = localize_compound_for_tts(compound, lang);
+                t!(
+                    "radio.strategy_stop_shifted": lang,
+                    lap = lap_median,
+                    compound = compound
+                )
+            }
             Self::SuspensionDamage { pct } => {
                 t!("radio.strategy_suspension_damage": lang, pct = pct)
             }
             Self::MixedCompounds { front, rear } => {
+                let front = localize_compound_for_tts(front, lang);
+                let rear = localize_compound_for_tts(rear, lang);
                 t!("radio.strategy_mixed_compounds": lang, front = front, rear = rear)
             }
             Self::PitPrepFailed { fields } => {
                 if fields.is_empty() {
                     t!("radio.pit_menu_incomplete": lang).to_owned()
-                } else {
-                    let joined = fields.join(", ");
+                } else if let Some(joined) = localize_pit_fields_for_tts(fields, lang) {
                     t!("radio.strategy_pit_failed_fields": lang, fields = joined)
+                } else {
+                    t!("radio.pit_menu_incomplete": lang).to_owned()
                 }
             }
         }
@@ -758,6 +770,54 @@ impl StrategyController {
             time_to_pit_entry_s: tick.time_to_pit_entry_s,
         }
     }
+}
+
+fn is_japanese(lang: &str) -> bool {
+    lang.eq_ignore_ascii_case("ja") || lang.to_ascii_lowercase().starts_with("ja-")
+}
+
+/// Maps standard English tyre compound names to katakana for Japanese Piper TTS, which spells
+/// Latin letters out one by one.
+fn localize_compound_for_tts(compound: &str, lang: &str) -> String {
+    if !is_japanese(lang) {
+        return compound.to_owned();
+    }
+    let lower = compound.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "soft" | "softs" => "ソフト".into(),
+        "medium" | "mediums" => "ミディアム".into(),
+        "hard" | "hards" => "ハード".into(),
+        "wet" | "wets" | "rain" => "ウェット".into(),
+        "inter" | "intermediate" | "intermediates" => "インターミディエイト".into(),
+        _ if !compound.contains(|c: char| c.is_ascii_alphabetic()) => compound.to_owned(),
+        _ => "新しい".into(),
+    }
+}
+
+/// Formats failed pit-menu field names for TTS; in Japanese maps known ASCII field tokens to
+/// Japanese (or returns `None` so caller falls back to `radio.pit_menu_incomplete` rather than
+/// spelling out Latin letters).
+fn localize_pit_fields_for_tts(fields: &[String], lang: &str) -> Option<String> {
+    if !is_japanese(lang) {
+        return Some(fields.join(", "));
+    }
+    let mut mapped = Vec::with_capacity(fields.len());
+    for field in fields {
+        let lower = field.trim().to_ascii_lowercase();
+        let ja = match lower.as_str() {
+            "fuel" => "燃料",
+            "virtual_energy" | "virtual energy" | "energy" => "バーチャルエネルギー",
+            "tyres" | "tires" => "タイヤ",
+            "front_tyres" | "front tyres" | "front_tires" | "front tires" => "フロントタイヤ",
+            "rear_tyres" | "rear tyres" | "rear_tires" | "rear tires" => "リアタイヤ",
+            "repair" | "damage" => "修復",
+            "driver" => "ドライバー",
+            _ if !field.contains(|c: char| c.is_ascii_alphabetic()) => field.as_str(),
+            _ => return None,
+        };
+        mapped.push(ja);
+    }
+    Some(mapped.join("、"))
 }
 
 fn box_now_plans(snap: &StrategySnapshot) -> Vec<PlanSummary> {
@@ -1431,7 +1491,11 @@ mod tests {
             reply: Ok("Box now for wets.".into()),
             calls: calls.clone(),
         };
-        for (lang, expected_sub) in [("es", "boxes"), ("it", "box"), ("ja", "ピット")] {
+        for (lang, expected_sub, expected_compound) in [
+            ("es", "boxes", "Wet"),
+            ("it", "box", "Wet"),
+            ("ja", "ピット", "ウェット"),
+        ] {
             let text = render_strategy_speech(
                 Some(&slow),
                 &urgent_speech(lang, Some(12.0)),
@@ -1441,7 +1505,7 @@ mod tests {
             )
             .await;
             assert!(
-                text.contains(expected_sub) && text.contains("Wet"),
+                text.contains(expected_sub) && text.contains(expected_compound),
                 "{lang}: {text}"
             );
         }
@@ -1753,5 +1817,54 @@ mod tests {
             )),
             "L29 must not emit redundant StopShifted for already-staged L31 Medium: {ev29:?}"
         );
+    }
+
+    #[test]
+    fn japanese_strategy_fallbacks_have_no_ascii_letters() {
+        let cases = [
+            StrategySpeechKind::BoxNow {
+                compound: Some("Medium".into()),
+                reason: BoxReason::Strategy,
+            },
+            StrategySpeechKind::BoxNow {
+                compound: Some("Wet".into()),
+                reason: BoxReason::MustBox,
+            },
+            StrategySpeechKind::BoxNow {
+                compound: None,
+                reason: BoxReason::Flat,
+            },
+            StrategySpeechKind::BoxNow {
+                compound: Some("Hard".into()),
+                reason: BoxReason::DetachedParts,
+            },
+            StrategySpeechKind::StayOut,
+            StrategySpeechKind::ApproachingStop {
+                laps_until: 3,
+                compound: "Soft".into(),
+            },
+            StrategySpeechKind::StopShifted {
+                lap_median: 28,
+                compound: "Intermediate".into(),
+            },
+            StrategySpeechKind::SuspensionDamage { pct: 18 },
+            StrategySpeechKind::MixedCompounds {
+                front: "Wet".into(),
+                rear: "Medium".into(),
+            },
+            StrategySpeechKind::PitPrepFailed {
+                fields: vec!["fuel".into(), "tyres".into()],
+            },
+            StrategySpeechKind::PitPrepFailed {
+                fields: vec!["unknown_custom_field".into()],
+            },
+        ];
+        for kind in &cases {
+            let text = kind.fallback_text("ja");
+            assert!(
+                !text.contains(|c: char| c.is_ascii_alphabetic()),
+                "Japanese TTS fallback must not contain ASCII letters: {kind:?} -> {text}"
+            );
+        }
     }
 }

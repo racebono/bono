@@ -558,6 +558,7 @@ impl Engineer {
     }
 
     /// `quick`'s text, as the model's tool gives it
+    #[cfg(test)]
     pub async fn quick_text(&self) -> anyhow::Result<String> {
         self.run(EngineerInput::command(Command::Quick)).await
     }
@@ -776,6 +777,7 @@ fn known_table<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(table).ok())
 }
 
+#[cfg(test)]
 impl EngineerInput {
     fn command(command: Command) -> Self {
         Self {

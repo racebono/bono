@@ -9783,7 +9783,8 @@ mod tests {
         );
         let pit: Arc<dyn PitService> = Arc::new(NoMenu);
 
-        // BYOK session: only simple `schedule` + `pit` (when available), no `engineer` or `score_custom_plan`
+        // BYOK session on LMU (strategy engine enabled): simple `schedule` + `pit` +
+        // `adjust_strategy`, no `engineer` or `score_custom_plan`.
         let byok_path = dir.path().join("byok.json");
         std::fs::write(
             &byok_path,
@@ -9798,7 +9799,10 @@ mod tests {
         {
             let state = byok_engineer.session.as_ref().unwrap().state.lock().await;
             let names: Vec<_> = state.tools.names().collect();
-            assert_eq!(names, [ScheduleTool::NAME, PitTool::NAME]);
+            assert_eq!(
+                names,
+                [ScheduleTool::NAME, PitTool::NAME, AdjustStrategyTool::NAME]
+            );
 
             // SimpleScheduleTool rejects condition and replace
             let cond_err = state
@@ -9834,7 +9838,20 @@ mod tests {
         }
         byok_engineer.quit(&rt).await.unwrap();
 
-        // Bono Cloud session on LMU with pit: keeps `engineer`, full `schedule`, `pit`, `score_custom_plan`
+        // BYOK session on a sim without a strategy engine (iRacing): omits `adjust_strategy`.
+        let mut byok_iracing = Engineer::new(reqwest::Client::new(), None);
+        byok_iracing
+            .follow_session(&rt, &byok_config, "iracing", pool.clone(), Some(pit.clone()))
+            .unwrap();
+        {
+            let state = byok_iracing.session.as_ref().unwrap().state.lock().await;
+            let names: Vec<_> = state.tools.names().collect();
+            assert_eq!(names, [ScheduleTool::NAME, PitTool::NAME]);
+        }
+        byok_iracing.quit(&rt).await.unwrap();
+
+        // Bono Cloud session on LMU with pit: keeps `engineer`, full `schedule`, `pit`,
+        // `score_custom_plan`, and `adjust_strategy`.
         let cloud_path = dir.path().join("cloud.json");
         std::fs::write(&cloud_path, r#"{"model": {"provider": "bono_cloud"}}"#).unwrap();
         let cloud_config = Config::new(&cloud_path).await.unwrap();
@@ -9854,6 +9871,7 @@ mod tests {
                     ScheduleTool::NAME,
                     PitTool::NAME,
                     ScorePlanTool::NAME,
+                    AdjustStrategyTool::NAME,
                 ]
             );
         }
