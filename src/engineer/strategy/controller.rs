@@ -990,9 +990,14 @@ impl StrategyController {
         }
 
         // 7. Closed-loop fuel/VE saving tracker (runs alongside PulseTracker; suppresses
-        // FuelMarginTight while active). If an Urgent radio call was already emitted on this tick,
-        // keep tracker state/adoption syncs but suppress competing Normal fuel-save speech.
-        let suppress_normal_speech = events.iter().any(|e| match e {
+        // FuelMarginTight while active). When an Urgent radio call was already emitted on this
+        // tick:
+        // - If `BoxNow` leads, run the tracker only so it can perform its silent `SyncAdoption`
+        //   cleanup without emitting competing Normal speech.
+        // - Otherwise (e.g., `CancelStop` / `MixedCompounds`), defer the tracker to the next tick
+        //   so one-shot transitions (`AutoInitiate`, `Proposed`, `TargetBanked`, `Aborted`) are
+        //   never committed with their radio call permanently swallowed.
+        let has_urgent_event = events.iter().any(|e| match e {
             ControllerEvent::PrepareAndSpeak {
                 speech: Some(s), ..
             }
@@ -1000,7 +1005,12 @@ impl StrategyController {
             | ControllerEvent::Speak(s) => s.priority == CallPriority::Urgent,
             _ => false,
         });
-        self.run_fuel_tracker(tick, fresh_strategy, suppress_normal_speech, &mut events);
+        let box_now_leads = fresh_strategy
+            .and_then(|s| s.plans.first())
+            .is_some_and(|p| matches!(p.r#move, Move::BoxNow(_)));
+        if !has_urgent_event || box_now_leads {
+            self.run_fuel_tracker(tick, fresh_strategy, has_urgent_event, &mut events);
+        }
 
         events
     }
@@ -4360,6 +4370,166 @@ mod tests {
         assert!(
             !es.contains("braking zone"),
             "Spanish fallback must localize 'braking zone 3' instead of speaking English: {es}"
+        );
+    }
+
+    #[test]
+    fn cancel_stop_urgent_tick_defers_fuel_tracker_instead_of_swallowing_initiate() {
+        use super::super::{FuelTarget, Move, PitServiceChoice, SaveGoal, StintFuelPlan};
+        use crate::config::AutoFuelSaving;
+        use crate::engineer::tool::derived::fuel_save::{CurvePoint, FuelSaveProfile};
+
+        let profile = FuelSaveProfile {
+            curve: vec![
+                CurvePoint {
+                    save_pct: 0.0,
+                    dt_ideal_s: 0.0,
+                    dt_fixed_s: 0.0,
+                },
+                CurvePoint {
+                    save_pct: 6.0,
+                    dt_ideal_s: 0.2,
+                    dt_fixed_s: 0.5,
+                },
+            ],
+            s_max: 6.0,
+            ranked_zones: Vec::new(),
+            uses_energy: false,
+            lap_burn: 3.5,
+            wot_burn_rate: 0.05,
+        };
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        for lap in 1..=3_u32 {
+            let mut t = base_tick(lap);
+            t.auto_fuel_saving = AutoFuelSaving::Auto;
+            t.fuel_profile = Some(profile.clone());
+            t.base_push_burn = Some(3.5);
+            t.last_lap_feedback = Some(super::super::fuel_tracker::LapFeedback {
+                lap,
+                clean_green: true,
+                actual_burn: Some(3.5),
+                obs: Default::default(),
+            });
+            let _ = ctrl.tick(&t);
+        }
+
+        // Lap 4: MustBox triggers `stop_requested = true`.
+        let mut t_box = base_tick(4);
+        t_box.auto_fuel_saving = AutoFuelSaving::Auto;
+        t_box.fuel_profile = Some(profile.clone());
+        t_box.base_push_burn = Some(3.5);
+        t_box.strategy = Some(StrategySnapshot {
+            at_s: 400.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![PlanSummary {
+                r#move: Move::BoxNow(PitServiceChoice::new_set(medium(), FuelTarget::ToFlag)),
+                rank: 1,
+                expected: expected(),
+                lead_over_next: None,
+                lead_over_distinct_call: Some(LeadDelta {
+                    time_s_mean: 12.0,
+                    time_s_se: 0.5,
+                    pos_mean: 1.0,
+                    pos_se: 0.1,
+                }),
+                leaves_on_wets: Some(false),
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: true,
+                lead_over_other_kind: None,
+                held_for: 2,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let _ = ctrl.tick(&t_box);
+
+        // Lap 4 (later): Strategy flips back to `StayOut` (`CancelStop` Urgent) on the SAME tick
+        // `advisory_save` clears initiation gates! Must defer `run_fuel_tracker` so `AutoInitiate`
+        // is NOT silently adopted with swallowed speech; the next tick must emit BOTH
+        // `SetAutoSaveAdopted(true)` and `Speak(FuelSave(Initiate))`!
+        let snap_cancel_and_adv = StrategySnapshot {
+            at_s: 420.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![PlanSummary {
+                lead_over_distinct_call: Some(LeadDelta {
+                    time_s_mean: 12.0,
+                    time_s_se: 0.5,
+                    pos_mean: 1.0,
+                    pos_se: 0.1,
+                }),
+                ..stay_plan(None)
+            }],
+            advisory_save: Some(PlanSummary {
+                r#move: Move::StayOutSave {
+                    goal: SaveGoal::SkipFinalSplash,
+                    plan: StintFuelPlan::single_stint(1, 3.5),
+                },
+                rank: 1,
+                expected: expected(),
+                lead_over_next: Some(LeadDelta {
+                    time_s_mean: 14.0,
+                    time_s_se: 0.5,
+                    pos_mean: 1.0,
+                    pos_se: 0.1,
+                }),
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 2,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }),
+            rivals: Vec::new(),
+        };
+        let mut t_cancel = base_tick(4);
+        t_cancel.race.session_time_s = 425.0;
+        t_cancel.auto_fuel_saving = AutoFuelSaving::Auto;
+        t_cancel.fuel_profile = Some(profile.clone());
+        t_cancel.base_push_burn = Some(3.5);
+        t_cancel.strategy = Some(snap_cancel_and_adv.clone());
+        let ev_cancel = ctrl.tick(&t_cancel);
+        assert!(
+            ev_cancel
+                .iter()
+                .any(|e| matches!(e, ControllerEvent::CancelStop { speech: Some(_) })),
+            "expected urgent CancelStop on flip back to StayOut: {ev_cancel:?}"
+        );
+        assert!(
+            !ev_cancel.contains(&ControllerEvent::SetAutoSaveAdopted(true))
+                && !ctrl.fuel_save_active(),
+            "CancelStop urgent tick must defer FuelSaveTracker instead of adopting with swallowed speech: {ev_cancel:?}"
+        );
+
+        // Next tick (~1 s later): no urgent event -> FuelSaveTracker runs and emits BOTH adoption
+        // and the Initiate radio call!
+        let mut t_next = base_tick(4);
+        t_next.race.session_time_s = 426.0;
+        t_next.auto_fuel_saving = AutoFuelSaving::Auto;
+        t_next.fuel_profile = Some(profile);
+        t_next.base_push_burn = Some(3.5);
+        t_next.strategy = Some(snap_cancel_and_adv);
+        let ev_next = ctrl.tick(&t_next);
+        assert!(
+            ev_next.contains(&ControllerEvent::SetAutoSaveAdopted(true)),
+            "deferred tick must adopt saving: {ev_next:?}"
+        );
+        assert!(
+            ev_next.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s)
+                    if matches!(s.kind, StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(_)))
+            )),
+            "deferred tick must speak FuelSave(Initiate) without losing the call: {ev_next:?}"
         );
     }
 }

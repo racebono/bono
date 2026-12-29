@@ -358,12 +358,15 @@ pub fn is_proactive_stale(
         .saturating_duration_since(enqueued_wall)
         .as_secs_f64()
         >= MAX_CALL_AGE_S;
+    let call_stays_out = |call: &str| call == "stay out" || call.starts_with("stay out save:");
     let flipped_back = call
         .strategy_move_id
         .as_deref()
         .zip(strategy_top_move)
         .is_some_and(|(followed, top)| {
-            followed != top && !(call_boxes_now(followed) && call_boxes_now(top))
+            followed != top
+                && !(call_boxes_now(followed) && call_boxes_now(top))
+                && !(call_stays_out(followed) && call_stays_out(top))
         });
     if epoch_crossed || race_over || too_old || flipped_back {
         return true;
@@ -1651,5 +1654,44 @@ mod tests {
             vec!["picked"]
         );
         assert_eq!(scheduler.drop_scheduled_where(|_| true), vec!["long"]);
+    }
+
+    #[test]
+    fn is_proactive_stale_treats_stay_out_and_stay_out_save_as_same_stay_call() {
+        let now = Instant::now();
+        let tr = track();
+        let mut stay_call = call(1, CallPriority::Urgent, CallDeadline::PitEntryThisLap);
+        stay_call.strategy_move_id = Some("stay out".into());
+        assert!(
+            !is_proactive_stale(
+                &stay_call,
+                now,
+                Some(&tr),
+                Some("stay out save: skip final splash"),
+                now,
+                false,
+                false,
+            ),
+            "Urgent 'stay out' call must NOT be dropped as stale when top move adopts 'stay out save: ...'"
+        );
+
+        stay_call.strategy_move_id = Some("stay out save: skip final splash".into());
+        assert!(
+            !is_proactive_stale(&stay_call, now, Some(&tr), Some("stay out"), now, false, false),
+            "Call following 'stay out save: ...' must NOT be dropped as stale when top move returns to 'stay out'"
+        );
+
+        assert!(
+            is_proactive_stale(
+                &stay_call,
+                now,
+                Some(&tr),
+                Some("box now: Medium"),
+                now,
+                false,
+                false,
+            ),
+            "Stay-out call MUST still be dropped if top move flips to 'box now'"
+        );
     }
 }

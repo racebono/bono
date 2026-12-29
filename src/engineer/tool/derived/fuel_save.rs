@@ -1126,8 +1126,10 @@ impl ShortShiftProfile {
         if top_rate <= 0.0 {
             return None;
         }
+        let top_burn = top_rate * top_time;
+        let quant_err = |burn: f64| quantum.max(2.0 * (burn * quantum).sqrt());
         let top_floor = if quantum > 0.0 {
-            (top_rate - quantum / top_time).max(0.0)
+            (top_rate - quant_err(top_burn) / top_time).max(0.0)
         } else {
             top_rate
         };
@@ -1137,7 +1139,8 @@ impl ShortShiftProfile {
         let threshold = top_floor * (1.0 - SHORT_SHIFT_RATE_DROP_FRAC);
         for &(bin, rate, time) in populated.iter().rev().skip(1) {
             let rate_ceil = if quantum > 0.0 {
-                rate + quantum / time
+                let burn = rate * time;
+                rate + quant_err(burn) / time
             } else {
                 rate
             };
@@ -2078,6 +2081,44 @@ mod tests {
                 lap + 1
             );
         }
+
+        // Realistic gear-sweep test: 27 short RPM sweeps per lap through a flat 6750-7750 RPM VE
+        // plateau at 20 Hz (`q = 100/255`) across 15 independent starting phases. Because integer
+        // VE ticks land randomly across bins, quantization noise grows as `sqrt(N)` rather than ±1
+        // total quantum; a naive ±1-quantum gate triggers false knees on >50% of runs.
+        let mut false_knees = 0_u32;
+        for seed in 0..15_u32 {
+            let mut swept = ShortShiftProfile::new();
+            let mut true_ve = 99.0 - f64::from(seed) * (q / 15.0);
+            let mut t = 0.0_f64;
+            let mut d = 0.0_f64;
+            let dt = 0.05;
+            let mut state = 0x9e37_79b9_u32.wrapping_mul(seed + 1);
+            for _lap in 0..10_u32 {
+                let mut out = Vec::new();
+                for _sweep in 0..27_u32 {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let steps = 16 + ((state >> 16) % 13);
+                    for k in 0..steps {
+                        let frac = k as f64 / steps as f64;
+                        let rpm = 6750.0 + frac * 1150.0;
+                        let quant_ve = (true_ve / q).floor() * q / 100.0;
+                        out.push(sample_at(t, d, 70.0, 1.0, 0.0, 0.0, 5, rpm, 50.0, quant_ve));
+                        t += dt;
+                        d += 70.0 * dt;
+                        true_ve -= 0.051 * dt;
+                    }
+                }
+                swept.update_lap(&out, true, true);
+            }
+            if swept.plateau_knee_rpm().is_some() {
+                false_knees += 1;
+            }
+        }
+        assert_eq!(
+            false_knees, 0,
+            "swept flat quantized VE plateau emitted false knees on {false_knees}/15 runs"
+        );
     }
 
     #[test]

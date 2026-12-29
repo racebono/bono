@@ -517,9 +517,7 @@ impl SearchSession {
             Move::StayOutSave { .. } => {
                 !self.auto_save_adopted && !self.has_explicit_saving_order_now()
             }
-            Move::BoxNow(s) if s.post_stop_plan.is_some() => {
-                !self.auto_save_adopted && !self.has_explicit_saving_order_now()
-            }
+            Move::BoxNow(s) if s.post_stop_plan.is_some() => !self.auto_save_adopted,
             _ => false,
         }
     }
@@ -4363,6 +4361,61 @@ mod tests {
             matches!(adv.r#move, Move::StayOutSave { .. }),
             "advisory_save must prefer StayOutSave over BoxNow(post_stop_plan), got {:?}",
             adv.r#move
+        );
+    }
+
+    #[test]
+    fn box_now_post_stop_plan_stays_advisory_even_when_current_stint_has_explicit_order() {
+        // Explicit saving order on stint 1 ONLY (`stint_fuel[1] = SavePct(3.3)`), later stints
+        // `Auto`, `auto_save_adopted = false`. On the final lap of stint 1 (`fuel = 4.0 L`, so
+        // `!stay_legal`), `BoxNow(Full, post_stop_plan)` is generated for engine-chosen saving on
+        // stint 2+. It MUST stay in `advisory_save`, NEVER entering `snap.plans`!
+        let car = CarSimState {
+            laps: 19,
+            fuel: 4.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 80 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3));
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(orders, 1);
+
+        assert!(
+            sess.moves()
+                .iter()
+                .any(|m| matches!(m, Move::BoxNow(s) if s.post_stop_plan.is_some())),
+            "test setup must generate BoxNow(Full, post_stop_plan): {:?}",
+            sess.moves()
+        );
+        sess.run_batch(32);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 1900.0);
+        assert!(
+            !snap
+                .plans
+                .iter()
+                .any(|p| matches!(&p.r#move, Move::BoxNow(s) if s.post_stop_plan.is_some())),
+            "unadopted BoxNow(Full, post_stop_plan) must stay in advisory_save, not enter active plans: {:?}",
+            snap.plans
+        );
+        assert!(
+            snap.advisory_save
+                .as_ref()
+                .is_some_and(|p| matches!(&p.r#move, Move::BoxNow(s) if s.post_stop_plan.is_some())),
+            "unadopted BoxNow(Full, post_stop_plan) must appear in advisory_save"
         );
     }
 }

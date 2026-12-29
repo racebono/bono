@@ -254,7 +254,8 @@ CREATE TABLE weather_now (
 CREATE TABLE earlier_laps (
     session_type TEXT, session_number INTEGER, this_session INTEGER, car TEXT, lap INTEGER,
     time_s REAL, complete INTEGER, green INTEGER, invalid INTEGER, pit INTEGER, fuel_used_l REAL,
-    energy_used_pct REAL, wetness_avg_pct REAL, track_c REAL, compound TEXT
+    energy_used_pct REAL, wetness_avg_pct REAL, track_c REAL, compound TEXT,
+    observed_coast_save_pct REAL, observed_short_shift INTEGER
 );
 CREATE TABLE earlier_lap_wheel_stats (
     session_type TEXT, session_number INTEGER, this_session INTEGER, car TEXT, lap INTEGER,
@@ -7237,6 +7238,11 @@ impl Stream {
                 ("wetness_avg_pct", real(earlier.wetness_avg_pct)),
                 ("track_c", real(earlier.track_c)),
                 ("compound", text_or_null(earlier.compound.as_deref())),
+                (
+                    "observed_coast_save_pct",
+                    real(lap.observed_coast_save_pct),
+                ),
+                ("observed_short_shift", flag(lap.observed_short_shift)),
             ]);
             insert(conn, "earlier_laps", columns)?;
             for wheel in &earlier.wheels {
