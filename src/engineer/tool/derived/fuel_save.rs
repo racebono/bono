@@ -316,6 +316,141 @@ fn convex_zone_steps(raw: Vec<LiftStep>) -> Vec<LiftStep> {
     hull
 }
 
+/// Builds the cleaned monotonic lap trace used by both `FuelSaveProfile::from_lap_with_bounds`
+/// and zone-independent WOT burn rate estimation.
+fn build_trace_points(
+    samples: &[Sample],
+    uses_energy: bool,
+    start: Option<f64>,
+    track_length: Option<f64>,
+) -> Vec<TracePoint> {
+    let length = track_length.filter(|l| l.is_finite() && *l > 100.0);
+    let crossing = length.and_then(|len| super::line_crossing_after_start(samples, start, len));
+    let mut pts: Vec<TracePoint> = Vec::with_capacity(samples.len());
+    let mut top = 0.0_f64;
+    let mut last_d = -1.0_f64;
+    for s in samples {
+        if s.in_pit {
+            continue;
+        }
+        let (Some(raw_d), Some(t), Some(v), Some(throttle), Some(brake)) = (
+            s.lap_distance.filter(|v| v.is_finite() && *v >= 0.0),
+            s.session_time.filter(|v| v.is_finite()),
+            s.speed.filter(|v| v.is_finite() && *v >= 0.0),
+            s.throttle.filter(|v| v.is_finite()),
+            s.brake.filter(|v| v.is_finite()),
+        ) else {
+            continue;
+        };
+        if crossing.is_some_and(|c| t < c) {
+            continue;
+        }
+        let d = if let Some(len) = length {
+            let d = raw_d.min(len);
+            if !super::believable(top, d, len) {
+                continue;
+            }
+            top = top.max(d);
+            d
+        } else {
+            // Without track length, discard short pre-line wrap tails when distance wraps back
+            // near the start/finish line.
+            if last_d >= 0.0
+                && raw_d + 500.0 < last_d
+                && (pts.len() < 32
+                    || pts
+                        .last()
+                        .zip(pts.first())
+                        .is_some_and(|(b, a)| b.d - a.d < 500.0))
+            {
+                pts.clear();
+                last_d = -1.0;
+            }
+            raw_d
+        };
+        if d <= last_d + 1e-3 {
+            continue;
+        }
+        last_d = d;
+        pts.push(TracePoint {
+            d,
+            t,
+            v,
+            throttle,
+            brake,
+            resource: resource_of(s, uses_energy),
+        });
+    }
+    pts
+}
+
+/// Estimates WOT burn rate (resource units / s) across contiguous WOT runs in `pts`, independent
+/// of whether any braking zone had an unlifted approach straight.
+fn wot_burn_rate_from_trace(pts: &[TracePoint], lap_burn: f64) -> Option<f64> {
+    let mut wot_time = 0.0;
+    let mut wot_burn = 0.0;
+    let mut run_start: Option<(f64, f64)> = None;
+    let mut run_end: Option<(f64, f64)> = None;
+    let close_run = |start: &mut Option<(f64, f64)>,
+                     end: &mut Option<(f64, f64)>,
+                     wt: &mut f64,
+                     wb: &mut f64| {
+        if let (Some((t0, r0)), Some((t1, r1))) = (*start, *end)
+            && t1 > t0
+        {
+            *wt += t1 - t0;
+            if r0 >= r1 {
+                *wb += r0 - r1;
+            }
+        }
+        *start = None;
+        *end = None;
+    };
+    for p in pts {
+        let is_wot = p.throttle > 0.90 && p.brake < COAST_PEDAL_MAX && p.v > MIN_COAST_SPEED_MPS;
+        if is_wot && let Some(res) = p.resource {
+            if run_start.is_none() {
+                run_start = Some((p.t, res));
+            }
+            run_end = Some((p.t, res));
+        } else {
+            close_run(&mut run_start, &mut run_end, &mut wot_time, &mut wot_burn);
+        }
+    }
+    close_run(&mut run_start, &mut run_end, &mut wot_time, &mut wot_burn);
+
+    if wot_time <= 0.5 {
+        return None;
+    }
+    let wot_burn_rate = if wot_burn > 1e-6 {
+        wot_burn / wot_time
+    } else {
+        (0.90 * lap_burn) / wot_time
+    };
+    (wot_burn_rate.is_finite() && wot_burn_rate > 0.0).then_some(wot_burn_rate)
+}
+
+/// Zone-independent WOT burn rate estimation for measuring `observed_coast_save_pct` even on a
+/// Lap-1 saving lap where every braking zone was lifted > 120 m before braking.
+pub(super) fn estimate_wot_burn_rate(
+    samples: &[Sample],
+    uses_energy: bool,
+    start: Option<f64>,
+    track_length: Option<f64>,
+) -> Option<f64> {
+    let pts = build_trace_points(samples, uses_energy, start, track_length);
+    if pts.len() < 16 {
+        return None;
+    }
+    let first_res = pts.iter().find_map(|p| p.resource)?;
+    let last_res = pts.iter().rev().find_map(|p| p.resource)?;
+    let lap_burn = first_res - last_res;
+    if !lap_burn.is_finite() || lap_burn <= 1e-6 {
+        return None;
+    }
+    wot_burn_rate_from_trace(&pts, lap_burn)
+}
+
 impl FuelSaveProfile {
     /// Builds the per-lap lift-and-coast counterfactual profile from the in-memory lap trace.
     #[cfg(test)]
@@ -339,64 +474,11 @@ impl FuelSaveProfile {
         start: Option<f64>,
         track_length: Option<f64>,
     ) -> Option<Self> {
-        let length = track_length.filter(|l| l.is_finite() && *l > 100.0);
-        let crossing = length.and_then(|len| super::line_crossing_after_start(samples, start, len));
-        let mut pts: Vec<TracePoint> = Vec::with_capacity(samples.len());
-        let mut top = 0.0_f64;
-        let mut last_d = -1.0_f64;
-        for s in samples {
-            if s.in_pit {
-                continue;
-            }
-            let (Some(raw_d), Some(t), Some(v), Some(throttle), Some(brake)) = (
-                s.lap_distance.filter(|v| v.is_finite() && *v >= 0.0),
-                s.session_time.filter(|v| v.is_finite()),
-                s.speed.filter(|v| v.is_finite() && *v >= 0.0),
-                s.throttle.filter(|v| v.is_finite()),
-                s.brake.filter(|v| v.is_finite()),
-            ) else {
-                continue;
-            };
-            if crossing.is_some_and(|c| t < c) {
-                continue;
-            }
-            let d = if let Some(len) = length {
-                let d = raw_d.min(len);
-                if !super::believable(top, d, len) {
-                    continue;
-                }
-                top = top.max(d);
-                d
-            } else {
-                // Without track length, discard short pre-line wrap tails when distance wraps back
-                // near the start/finish line.
-                if last_d >= 0.0
-                    && raw_d + 500.0 < last_d
-                    && (pts.len() < 32
-                        || pts
-                            .last()
-                            .zip(pts.first())
-                            .is_some_and(|(b, a)| b.d - a.d < 500.0))
-                {
-                    pts.clear();
-                    last_d = -1.0;
-                }
-                raw_d
-            };
-            if d <= last_d + 1e-3 {
-                continue;
-            }
-            last_d = d;
-            pts.push(TracePoint {
-                d,
-                t,
-                v,
-                throttle,
-                brake,
-                resource: resource_of(s, uses_energy),
-            });
+        if zones.is_empty() {
+            return None;
         }
-        if pts.len() < 16 || zones.is_empty() {
+        let pts = build_trace_points(samples, uses_energy, start, track_length);
+        if pts.len() < 16 {
             return None;
         }
         let first_res = pts.iter().find_map(|p| p.resource)?;
@@ -405,51 +487,7 @@ impl FuelSaveProfile {
         if !lap_burn.is_finite() || lap_burn <= 1e-6 {
             return None;
         }
-
-        // Estimate WOT burn rate (resource units / s) across contiguous WOT runs.
-        let mut wot_time = 0.0;
-        let mut wot_burn = 0.0;
-        let mut run_start: Option<(f64, f64)> = None;
-        let mut run_end: Option<(f64, f64)> = None;
-        let close_run = |start: &mut Option<(f64, f64)>,
-                         end: &mut Option<(f64, f64)>,
-                         wt: &mut f64,
-                         wb: &mut f64| {
-            if let (Some((t0, r0)), Some((t1, r1))) = (*start, *end)
-                && t1 > t0
-            {
-                *wt += t1 - t0;
-                if r0 >= r1 {
-                    *wb += r0 - r1;
-                }
-            }
-            *start = None;
-            *end = None;
-        };
-        for p in &pts {
-            let is_wot = p.throttle > 0.90 && p.brake < COAST_PEDAL_MAX && p.v > MIN_COAST_SPEED_MPS;
-            if is_wot && let Some(res) = p.resource {
-                if run_start.is_none() {
-                    run_start = Some((p.t, res));
-                }
-                run_end = Some((p.t, res));
-            } else {
-                close_run(&mut run_start, &mut run_end, &mut wot_time, &mut wot_burn);
-            }
-        }
-        close_run(&mut run_start, &mut run_end, &mut wot_time, &mut wot_burn);
-
-        if wot_time <= 0.5 {
-            return None;
-        }
-        let wot_burn_rate = if wot_burn > 1e-6 {
-            wot_burn / wot_time
-        } else {
-            (0.90 * lap_burn) / wot_time
-        };
-        if !wot_burn_rate.is_finite() || wot_burn_rate <= 0.0 {
-            return None;
-        }
+        let wot_burn_rate = wot_burn_rate_from_trace(&pts, lap_burn)?;
 
         let mut sorted_zones = zones.to_vec();
         sorted_zones.sort_by(|a, b| a.start_m.total_cmp(&b.start_m));
@@ -874,7 +912,8 @@ pub(super) fn observed_coast_save_pct(
     if valid_pairs == 0 {
         return None;
     }
-    Some((100.0 * coast_time_s * wot_burn_rate / lap_burn).clamp(0.0, 40.0))
+    let saved = coast_time_s * wot_burn_rate;
+    Some((100.0 * saved / (lap_burn + saved)).clamp(0.0, 40.0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -936,6 +975,10 @@ pub(crate) struct ShortShiftProfile {
     rpm_bins: BTreeMap<u32, (f64, f64)>,
     /// Per-gear push baseline upshift RPM samples (capped to recent 32)
     baseline_upshifts: BTreeMap<i64, Vec<f64>>,
+    /// Smallest positive single-sample resource decrement seen during WOT (`~0.392%` on LMU
+    /// quantized VE vs `~0.001-0.02` on continuous fuel), used to guard `plateau_knee_rpm`
+    /// against integer VE quantization jitter.
+    min_pos_dr: Option<f64>,
 }
 
 impl ShortShiftProfile {
@@ -944,7 +987,7 @@ impl ShortShiftProfile {
     }
 
     /// Processes one lap's WOT RPM burn curve and upshift points. Returns `true` when the driver
-    /// short-shifted (`>= 400 RPM` below push baseline across `>= 3` upshifts).
+    /// short-shifted (median drop `>= 400 RPM` below push baseline across `>= 3` upshifts).
     pub(super) fn update_lap(
         &mut self,
         samples: &[Sample],
@@ -958,10 +1001,8 @@ impl ShortShiftProfile {
                 drops.push(base - rpm);
             }
         }
-        let dropped_count = drops.iter().filter(|&&d| d >= SHORT_SHIFT_DROP_RPM).count();
         let observed_short_shift = if drops.len() >= SHORT_SHIFT_MIN_COUNT {
-            dropped_count >= SHORT_SHIFT_MIN_COUNT
-                || median_f64(&mut drops) >= SHORT_SHIFT_DROP_RPM
+            median_f64(&mut drops) >= SHORT_SHIFT_DROP_RPM
         } else {
             false
         };
@@ -1015,6 +1056,9 @@ impl ShortShiftProfile {
                 };
                 let dr = ra - rb;
                 if dr.is_finite() && dr >= 0.0 {
+                    if dr > 1e-6 {
+                        self.min_pos_dr = Some(self.min_pos_dr.map_or(dr, |cur| cur.min(dr)));
+                    }
                     let bin = ((rpm / f64::from(RPM_BIN_WIDTH)).floor() as u32) * RPM_BIN_WIDTH;
                     let entry = self.rpm_bins.entry(bin).or_insert((0.0, 0.0));
                     entry.0 += dr;
@@ -1042,23 +1086,27 @@ impl ShortShiftProfile {
 
     /// Highest RPM bin strictly below the top-end WOT burn plateau where burn rate drops by at
     /// least 5% relative to the top populated RPM band. Sparse rev-limiter bins (< 2% of total WOT
-    /// time) are ignored so quantization jitter at the limiter never creates a false knee inside a
-    /// flat BoP VE plateau. Returns `None` if no meaningful drop exists.
+    /// time) and quantized VE bins whose drop does not clear integer quantization uncertainty
+    /// (`±1 quantum / time`, requiring >= 2 quanta per bin) are ignored so quantization jitter
+    /// never creates a false knee inside a flat BoP VE plateau. Returns `None` if no meaningful
+    /// drop exists.
     pub fn plateau_knee_rpm(&self) -> Option<u32> {
         let min_time = self.min_populated_bin_time_s();
+        let quantum = self.min_pos_dr.filter(|&q| q > 0.1).unwrap_or(0.0);
+        let min_burn = if quantum > 0.0 { 2.0 * quantum } else { 0.0 };
         let populated: Vec<(u32, f64, f64)> = self
             .rpm_bins
             .iter()
-            .filter(|&(_, &(burn, time))| time >= min_time && burn > 0.0)
+            .filter(|&(_, &(burn, time))| time >= min_time && burn > 0.0 && burn >= min_burn)
             .map(|(&bin, &(burn, time))| (bin, burn / time, time))
             .collect();
         if populated.len() < 2 {
             return None;
         }
-        let (top_bin, top_rate_last, _) = *populated.last()?;
+        let (top_bin, top_rate_last, top_time_last) = *populated.last()?;
         // Anchor top rate to the highest populated bin (weighted with its immediate neighbor only
         // when the top bin itself is relatively small, keeping linear curves responsive).
-        let top_rate = {
+        let (top_rate, top_time) = {
             let mut sum_burn = 0.0;
             let mut sum_time = 0.0;
             for &(bin, rate, time) in populated.iter().rev() {
@@ -1070,17 +1118,30 @@ impl ShortShiftProfile {
                 }
             }
             if sum_time > 0.0 {
-                sum_burn / sum_time
+                (sum_burn / sum_time, sum_time)
             } else {
-                top_rate_last
+                (top_rate_last, top_time_last)
             }
         };
         if top_rate <= 0.0 {
             return None;
         }
-        let threshold = top_rate * (1.0 - SHORT_SHIFT_RATE_DROP_FRAC);
-        for &(bin, rate, _) in populated.iter().rev().skip(1) {
-            if rate <= threshold {
+        let top_floor = if quantum > 0.0 {
+            (top_rate - quantum / top_time).max(0.0)
+        } else {
+            top_rate
+        };
+        if top_floor <= 0.0 {
+            return None;
+        }
+        let threshold = top_floor * (1.0 - SHORT_SHIFT_RATE_DROP_FRAC);
+        for &(bin, rate, time) in populated.iter().rev().skip(1) {
+            let rate_ceil = if quantum > 0.0 {
+                rate + quantum / time
+            } else {
+                rate
+            };
+            if rate_ceil <= threshold {
                 // Round to nearest 100 RPM for clean spoken radio cues.
                 return Some(((bin + 50) / 100) * 100);
             }
@@ -1110,41 +1171,56 @@ impl ShortShiftProfile {
 
 fn extract_upshifts(samples: &[Sample]) -> Vec<(i64, f64)> {
     let mut shifts = Vec::new();
-    for i in 1..samples.len() {
-        let (prev, cur) = (&samples[i - 1], &samples[i]);
-        if prev.in_pit || cur.in_pit {
+    let mut last_engaged: Option<(usize, i64, f64)> = None;
+    for (i, cur) in samples.iter().enumerate() {
+        if cur.in_pit {
+            last_engaged = None;
             continue;
         }
-        let (Some(g0), Some(g1), Some(t0), Some(t1)) =
-            (prev.gear, cur.gear, prev.session_time, cur.session_time)
-        else {
+        let (Some(g1), Some(t1)) = (cur.gear, cur.session_time) else {
             continue;
         };
-        if g0 < 1 || g1 != g0 + 1 || t1 <= t0 || t1 - t0 > 0.5 {
+        if !t1.is_finite() {
             continue;
         }
-        if cur.speed.is_none_or(|v| v <= MIN_COAST_SPEED_MPS) {
+        if g1 == 0 {
+            // LMU reports gear 0 (neutral) for ~0.05-0.08 s on every shift: bridge neutral gaps
+            // while keeping the last engaged gear sample as the shift origin.
             continue;
         }
-        // Scan back up to 0.35 s on gear `g0` to tolerate momentary upshift throttle cut.
-        let mut peak_rpm = prev.engine_rpm.filter(|r| r.is_finite() && *r > 1000.0);
-        let mut j = i - 1;
-        while j > 0 {
-            j -= 1;
-            let s = &samples[j];
-            if s.gear != Some(g0) {
-                break;
+        if g1 < 1 {
+            last_engaged = None;
+            continue;
+        }
+        if let Some((prev_idx, g0, t0)) = last_engaged
+            && g1 == g0 + 1
+            && t1 > t0
+            && t1 - t0 <= 0.5
+            && cur.speed.is_some_and(|v| v > MIN_COAST_SPEED_MPS)
+        {
+            // Scan back up to 0.35 s from `prev_idx` on gear `g0` to capture peak shift RPM.
+            let mut peak_rpm = samples[prev_idx]
+                .engine_rpm
+                .filter(|r| r.is_finite() && *r > 1000.0);
+            let mut j = prev_idx;
+            while j > 0 {
+                j -= 1;
+                let s = &samples[j];
+                if s.in_pit || s.gear != Some(g0) {
+                    break;
+                }
+                if s.session_time.is_some_and(|tj| t0 - tj > 0.35) {
+                    break;
+                }
+                if let Some(rpm) = s.engine_rpm.filter(|r| r.is_finite() && *r > 1000.0) {
+                    peak_rpm = Some(peak_rpm.map_or(rpm, |p| p.max(rpm)));
+                }
             }
-            if s.session_time.is_some_and(|tj| t0 - tj > 0.35) {
-                break;
-            }
-            if let Some(rpm) = s.engine_rpm.filter(|r| r.is_finite() && *r > 1000.0) {
-                peak_rpm = Some(peak_rpm.map_or(rpm, |p| p.max(rpm)));
+            if let Some(rpm) = peak_rpm {
+                shifts.push((g0, rpm));
             }
         }
-        if let Some(rpm) = peak_rpm {
-            shifts.push((g0, rpm));
-        }
+        last_engaged = Some((i, g1, t1));
     }
     shifts
 }
@@ -1171,6 +1247,8 @@ pub(crate) struct PlayerFuelSave {
     pub coast: CoastModel,
     pub short_shift: ShortShiftProfile,
     pub profile: Option<FuelSaveProfile>,
+    pub profile_is_push: bool,
+    pub profile_lap: Option<i64>,
     pub last_obs: Option<(i64, LapSavingObs)>,
     #[cfg(test)]
     pub lap_profiles: BTreeMap<i64, FuelSaveProfile>,
@@ -1853,6 +1931,171 @@ mod tests {
             prof.coaching_rpm(5.5),
             None,
             "sparse rev-limiter bin must not create false knee inside flat VE plateau"
+        );
+    }
+
+    #[test]
+    fn extract_upshifts_detects_lmu_neutral_gap_shifts() {
+        // LMU reports gear 0 (neutral) for ~0.05-0.08 s on every upshift (`g -> 0 -> 0 -> g+1`).
+        let make_lmu_shift_lap = |upshift_rpm: f64| {
+            let mut out = Vec::new();
+            let mut t = 10.0;
+            let mut d = 100.0;
+            let mut fuel = 50.0;
+            let dt = 0.02;
+            for g in 2..=5_i64 {
+                for step in 0..8 {
+                    let rpm = upshift_rpm - 400.0 + (step as f64 / 7.0) * 400.0;
+                    out.push(sample_at(t, d, 55.0, 1.0, 0.0, 0.0, g, rpm, fuel, 0.8));
+                    t += dt;
+                    d += 55.0 * dt;
+                    fuel -= 0.04 * dt;
+                }
+                // 3 samples (~0.06 s) in neutral (gear 0) during LMU shift cut.
+                for _ in 0..3 {
+                    out.push(sample_at(
+                        t,
+                        d,
+                        55.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0,
+                        upshift_rpm - 700.0,
+                        fuel,
+                        0.8,
+                    ));
+                    t += dt;
+                    d += 55.0 * dt;
+                }
+                out.push(sample_at(
+                    t,
+                    d,
+                    56.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    g + 1,
+                    upshift_rpm - 1200.0,
+                    fuel,
+                    0.8,
+                ));
+                t += dt;
+                d += 56.0 * dt;
+            }
+            out
+        };
+
+        let mut prof = ShortShiftProfile::new();
+        let push = make_lmu_shift_lap(7800.0);
+        assert!(!prof.update_lap(&push, false, true));
+        assert!(
+            !prof.baseline_upshifts.is_empty(),
+            "LMU neutral-gap upshifts (g -> 0 -> g+1) must populate baseline_upshifts"
+        );
+        let short_shifted = make_lmu_shift_lap(7200.0);
+        assert!(
+            prof.update_lap(&short_shifted, false, true),
+            "short-shifting 600 RPM early across neutral-gap LMU shifts must set observed_short_shift"
+        );
+    }
+
+    #[test]
+    fn short_shift_requires_median_drop_not_three_outlier_shifts() {
+        let mut prof = ShortShiftProfile::new();
+        let make_lap = |rpms: &[f64]| {
+            let mut out = Vec::new();
+            let mut t = 0.0;
+            let mut d = 10.0;
+            let dt = 0.05;
+            for &rpm in rpms {
+                out.push(sample_at(t, d, 55.0, 1.0, 0.0, 0.0, 3, rpm, 50.0, 0.8));
+                t += dt;
+                d += 55.0 * dt;
+                out.push(sample_at(
+                    t,
+                    d,
+                    56.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    4,
+                    rpm - 1200.0,
+                    50.0,
+                    0.8,
+                ));
+                t += dt;
+                d += 56.0 * dt;
+            }
+            out
+        };
+        let baseline_lap = make_lap(&[7800.0; 20]);
+        assert!(!prof.update_lap(&baseline_lap, false, true));
+
+        // 16 normal push shifts at 7800 RPM + 4 low traffic/kerb shifts at 7200 RPM:
+        // median drop is 0 RPM, so this normal push lap must NOT be flagged as short-shifting.
+        let mut mixed = vec![7800.0; 16];
+        mixed.extend([7200.0; 4]);
+        let mixed_lap = make_lap(&mixed);
+        assert!(
+            !prof.update_lap(&mixed_lap, false, true),
+            "normal push lap with only 4 outlier low shifts out of 20 (median drop 0 RPM) must not flag short-shifting"
+        );
+    }
+
+    #[test]
+    fn plateau_knee_ignores_quantized_ve_jitter_on_flat_plateau() {
+        // Simulate LMU 100/255 (~0.392157%) quantized virtual energy over a flat 6750-7750 RPM
+        // plateau at true 0.051 %/s: early/mid-race bins accumulate integer VE quanta where a bin
+        // with 3 ticks vs 5 ticks looks >5% lower purely from integer quantization jitter.
+        let q = 100.0 / 255.0;
+        let mut prof = ShortShiftProfile::new();
+        let make_quantized_lap = |seed_offset: f64| {
+            let mut out = Vec::new();
+            let mut t = 0.0;
+            let mut d = 0.0;
+            let mut true_ve = 95.0 - seed_offset;
+            let dt = 0.05;
+            // Spend ~2.5 s per bin across flat plateau 6750..=7750 at identical 0.051 %/s rate.
+            for &rpm in &[6800.0, 7050.0, 7300.0, 7550.0, 7800.0] {
+                for _ in 0..50 {
+                    let quant_ve = (true_ve / q).floor() * q / 100.0;
+                    out.push(sample_at(t, d, 70.0, 1.0, 0.0, 0.0, 6, rpm, 50.0, quant_ve));
+                    t += dt;
+                    d += 70.0 * dt;
+                    true_ve -= 0.051 * dt;
+                }
+            }
+            out
+        };
+        for lap in 0..6 {
+            let samples = make_quantized_lap(lap as f64 * 0.17);
+            prof.update_lap(&samples, true, true);
+            assert_eq!(
+                prof.plateau_knee_rpm(),
+                None,
+                "flat quantized VE plateau must not emit a false knee on lap {}",
+                lap + 1
+            );
+        }
+    }
+
+    #[test]
+    fn observed_coast_save_pct_uses_push_equivalent_denominator() {
+        // 2.0 s straight-line coast at wot_burn_rate = 0.05 -> saved = 0.10.
+        // Observed lap_burn = 0.90 -> push-equivalent burn = 1.00 -> true save = 10.0%
+        // (NOT 100 * 0.10 / 0.90 = 11.11%).
+        let mut samples = Vec::new();
+        for i in 0..=20 {
+            let t = i as f64 * 0.1;
+            let d = 100.0 + i as f64 * 6.0;
+            samples.push(sample_at(t, d, 60.0, 0.0, 0.0, 0.0, 5, 6500.0, 50.0, 0.8));
+        }
+        let pct = observed_coast_save_pct(&samples, &[], 0.05, 0.90)
+            .expect("coast save pct must be computed");
+        assert!(
+            (pct - 10.0).abs() < 0.05,
+            "expected push-equivalent 10.0% save (saved / (lap_burn + saved)), got {pct:.4}%"
         );
     }
 }

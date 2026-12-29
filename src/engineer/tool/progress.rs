@@ -194,6 +194,14 @@ pub struct RaceNow {
     pub in_pit_lane: bool,
     /// Whether our car has finished, DNF'd, been DQ'd, or retired to the garage
     pub finished_or_retired: bool,
+    /// Current fuel remaining in litres (`stints.fuel_l`), for true push-burn margin checks
+    pub fuel_left_l: Option<f64>,
+    /// Current virtual energy remaining in percent (`stints.energy_left_pct`)
+    pub energy_left_pct: Option<f64>,
+    /// Fractional progress through the current lap (`stints.lap_fraction`, 0..=1)
+    pub lap_fraction: Option<f64>,
+    /// Estimated fractional laps needed from now to the chequered flag (`stints.laps_needed`)
+    pub laps_needed: Option<f64>,
 }
 
 /// The furthest the session clock can step back without the recorder starting a new epoch (see

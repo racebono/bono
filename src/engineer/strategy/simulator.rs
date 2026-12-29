@@ -3064,6 +3064,16 @@ fn step_class_lap(
         let push_margin = LapContext::clamp_fuel_margin(env.orders.fuel_margin_laps, car.tank, base);
         let is_final = if stint == env.root_stint {
             remaining_laps <= laps_of_with_margin(load_hint * 1.15, base, push_margin)
+        } else if let Some(
+            final_target @ (StintFuelTarget::SavePct(_) | StintFuelTarget::TargetBurn(_)),
+        ) = env.orders.final_stint_fuel
+        {
+            let eff_burn = orders::effective_burn(final_target, base)
+                .min(base)
+                .max(base * 0.5);
+            let final_margin =
+                LapContext::clamp_fuel_margin(env.orders.fuel_margin_laps, car.tank, eff_burn);
+            remaining_laps <= laps_of_with_margin(car.tank, eff_burn, final_margin)
         } else {
             remaining_laps <= laps_of_with_margin(car.tank, base, push_margin)
         };
@@ -7229,6 +7239,58 @@ pub(super) mod tests {
         assert!(
             (req_driver - 2.4390).abs() < 0.05,
             "expected ~2.44% save with 0.50-lap driver cushion, got {req_driver:.4}"
+        );
+    }
+
+    #[test]
+    fn final_stint_fuel_save_order_applies_to_post_stop_stint_requiring_saving() {
+        // After boxing on lap 1, 20 laps remain to the flag. Full tank (96 L) covers only 19 push
+        // laps at 5.0 L/lap (96 / 5.0 - 0.05 = 19.15 -> 19), but covers 20 laps under the driver's
+        // `final_stint_fuel = Some(SavePct(5.0))` (burn = 4.75 -> 96 / 4.75 - 0.05 = 20.16 -> 20).
+        let mut pool = LapPool::new();
+        for l in 2..=6_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                time_s: Some(LAP_S),
+                fuel_start_l: Some(96.0 - 5.0 * (l - 1) as f64),
+                fuel_used_l: Some(5.0),
+                ..pool_lap(US, l, LAP_S, None)
+            });
+        }
+        let cal = calibration_from(&pool, 0.0, &[medium()]);
+        let car = CarSimState {
+            laps: 1,
+            fuel: 10.0,
+            tank: 96.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = RaceState {
+            length: RaceLength::Laps { total: 21 },
+            pit_window: None,
+            weather: dry(),
+            cars: vec![car],
+            inventory: TyreInventory::default(),
+            our_fitted_used_pct: [None; 4],
+        };
+        let orders = DriverStrategyOrders {
+            default_fuel: StintFuelTarget::Push,
+            final_stint_fuel: Some(StintFuelTarget::SavePct(5.0)),
+            ..DriverStrategyOrders::default()
+        };
+        let dry_model = never_rains();
+        let forecast = dry_forecast();
+        let mut sim = Simulator::new(&cal, &dry_model, &forecast, &root, &[medium()])
+            .with_orders(orders, 1)
+            .with_fuel_profile(Some(test_fuel_profile()));
+        let mut state = root.clone();
+        let box_full = Move::BoxNow(PitServiceChoice::keep(FuelTarget::Full));
+        sim.step_lap(&mut state, &seed(1, &cal), &box_full, &mut KeepDefault);
+        let us_after = state.our_car().unwrap();
+        assert!(
+            (us_after.burn_per_lap - 4.75).abs() < 0.15,
+            "post-stop final stint reaching the flag via SavePct(5.0) must apply final_stint_fuel (~4.75 L/lap), got {:.3}",
+            us_after.burn_per_lap
         );
     }
 }

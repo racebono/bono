@@ -110,6 +110,53 @@ pub fn effective_push_margin_laps(orders: &DriverStrategyOrders) -> f64 {
         .unwrap_or(FUEL_MARGIN_LAPS)
 }
 
+/// Computes remaining fuel/VE margin in laps at **push burn** against the active saving target
+/// (chequered flag on the final stint, `orders.stop_lap` on an anchored non-final stint, or
+/// projected `follows.lap_median` on an unanchored non-final stint). Returns `None` if remaining
+/// resource, push burn, or target laps cannot be determined.
+pub fn compute_push_margin_laps_to_target(
+    fuel_left: Option<f64>,
+    base_push_burn: Option<f64>,
+    current_lap: u32,
+    lap_fraction: Option<f64>,
+    laps_to_flag: Option<f64>,
+    orders: &DriverStrategyOrders,
+    strategy: Option<&StrategySnapshot>,
+) -> Option<f64> {
+    let remaining = fuel_left.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let push_burn = base_push_burn.filter(|b| b.is_finite() && *b > 0.0)?;
+    let frac = lap_fraction
+        .filter(|f| f.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let top = strategy.and_then(|s| s.plans.first());
+    let is_final_stint = top.is_some_and(|p| p.follows.is_none());
+    let flag_laps = laps_to_flag.filter(|n| n.is_finite() && *n > 0.0);
+
+    let target_laps = if is_final_stint {
+        flag_laps?
+    } else if let Some(order) = orders.stop_lap {
+        let stop_lap = match order {
+            super::orders::StopLapOrder::MinLap(l) | super::orders::StopLapOrder::ExactLap(l) => l,
+        };
+        if stop_lap < current_lap {
+            return None;
+        }
+        let to_stop = f64::from(stop_lap - current_lap) + (1.0 - frac);
+        flag_laps.map_or(to_stop, |flag| to_stop.min(flag))
+    } else if let Some(follows) = top.and_then(|p| p.follows.as_ref()) {
+        if follows.lap_median < current_lap {
+            return None;
+        }
+        let to_stop = f64::from(follows.lap_median - current_lap) + (1.0 - frac);
+        flag_laps.map_or(to_stop, |flag| to_stop.min(flag))
+    } else {
+        flag_laps?
+    };
+
+    Some(remaining / push_burn - target_laps)
+}
+
 /// Minimum expected time gain (s) to speak a one-time `Proposed` offer.
 pub const PROPOSE_MIN_GAIN_S: f64 = 4.0;
 
@@ -135,10 +182,16 @@ pub struct FuelSaveTracker {
     last_coach_lap: Option<u32>,
     proposed_this_stint: bool,
     banked_this_stint: bool,
-    /// True after `AutoInitiate` until a post-adoption snapshot (`advisory_save.is_none()`)
-    /// confirms the worker has adopted saving, preventing premature `Aborted` on the stale
-    /// pre-adoption snapshot.
+    /// Explicit driver target that already banked on this stint, preventing infinite
+    /// `TargetBanked` / `UnderSavingTrying` loops until the driver changes the target or the
+    /// re-entry deadband is breached.
+    banked_driver_target: Option<super::orders::StintFuelTarget>,
+    /// True after `AutoInitiate` until a post-adoption snapshot (`advisory_save.is_none()` on a
+    /// newer `at_s`, or `StayOutSave` in `plans[0]`) confirms the worker has adopted saving.
     awaiting_adopted_snapshot: bool,
+    adopted_snap_at_s: Option<f64>,
+    last_abort_snap_at_s: Option<f64>,
+    abort_snapshots: u32,
 }
 
 impl FuelSaveTracker {
@@ -180,12 +233,18 @@ impl FuelSaveTracker {
         self.last_coach_lap = None;
         self.proposed_this_stint = false;
         self.banked_this_stint = false;
+        self.banked_driver_target = None;
         self.awaiting_adopted_snapshot = false;
+        self.adopted_snap_at_s = None;
+        self.last_abort_snap_at_s = None;
+        self.abort_snapshots = 0;
     }
 
     fn reset_streaks(&mut self) {
         self.last_banked_snap_at_s = None;
         self.banked_snapshots = 0;
+        self.last_abort_snap_at_s = None;
+        self.abort_snapshots = 0;
         self.on_target_confirmed = false;
         self.over_lift_streak = 0;
         self.under_save_streak = 0;
@@ -242,6 +301,40 @@ impl FuelSaveTracker {
         match driver_target {
             super::orders::StintFuelTarget::TargetBurn(burn)
             | super::orders::StintFuelTarget::SavePct(burn) => {
+                // If this exact explicit target already banked on this stint, stay in TargetBanked
+                // unless the driver changes their order or the re-entry deadband is breached.
+                if self.state == FuelSaveState::TargetBanked
+                    && self.banked_driver_target == Some(driver_target)
+                {
+                    let stay_p_dry = tick
+                        .strategy
+                        .and_then(|s| {
+                            s.plans.iter().find(|p| {
+                                matches!(
+                                    p.r#move,
+                                    Move::StayOut
+                                        | Move::StayOutSave {
+                                            goal: SaveGoal::DriverOrder,
+                                            ..
+                                        }
+                                )
+                            })
+                        })
+                        .map_or(0.0, |p| p.expected.p_dry);
+                    let margin_breached = tick.push_margin_laps_to_target.is_some_and(|m| {
+                        m.is_finite() && m < effective_push_margin_laps(tick.orders)
+                    });
+                    if stay_p_dry <= 0.03 && !margin_breached {
+                        return events;
+                    }
+                    self.banked_driver_target = None;
+                } else if self.banked_driver_target.is_some()
+                    && self.banked_driver_target != Some(driver_target)
+                {
+                    self.banked_driver_target = None;
+                    self.banked_this_stint = false;
+                }
+
                 let (req_save_pct, target_burn) = match driver_target {
                     super::orders::StintFuelTarget::TargetBurn(b) => {
                         let pct = base_burn
@@ -278,9 +371,10 @@ impl FuelSaveTracker {
                 // early-stint burn target is never cancelled just because plain StayOut + future
                 // stops clears p_dry.
                 let allow_banked = is_final_stint || tick.orders.stop_lap.is_some();
-                if allow_banked && self.check_target_banked(tick) {
+                if allow_banked && self.check_target_banked(tick, true) {
                     self.state = FuelSaveState::TargetBanked;
                     self.banked_this_stint = true;
+                    self.banked_driver_target = Some(driver_target);
                     self.active_save_pct = None;
                     events.push(FuelSaveEvent::TargetBanked {
                         stint: current_stint,
@@ -307,12 +401,14 @@ impl FuelSaveTracker {
                     self.state = FuelSaveState::Idle;
                 }
                 self.active_save_pct = None;
+                self.banked_driver_target = None;
                 if was_auto {
                     events.push(FuelSaveEvent::SyncAdoption(false));
                 }
                 return events;
             }
             super::orders::StintFuelTarget::Auto { max_save_pct } => {
+                self.banked_driver_target = None;
                 if self.state == FuelSaveState::ActiveDriverOrder {
                     self.state = FuelSaveState::Idle;
                     self.active_save_pct = None;
@@ -322,6 +418,15 @@ impl FuelSaveTracker {
                     return events;
                 }
                 if self.state == FuelSaveState::ActiveAuto {
+                    if tick.mode != AutoFuelSaving::Auto {
+                        self.state = FuelSaveState::Idle;
+                        self.active_save_pct = None;
+                        self.awaiting_adopted_snapshot = false;
+                        self.adopted_snap_at_s = None;
+                        self.reset_streaks();
+                        events.push(FuelSaveEvent::SyncAdoption(false));
+                        return events;
+                    }
                     self.tick_active_auto(tick, current_stint, base_burn, &mut events);
                     return events;
                 }
@@ -349,17 +454,26 @@ impl FuelSaveTracker {
             return;
         };
         let top = snap.plans.first();
-        if matches!(top.map(|p| &p.r#move), Some(Move::StayOutSave { .. })) {
+        let top_is_save = matches!(top.map(|p| &p.r#move), Some(Move::StayOutSave { .. }));
+        if top_is_save
+            || (snap.advisory_save.is_none()
+                && self
+                    .adopted_snap_at_s
+                    .is_none_or(|prev| snap.at_s > prev + 1e-6))
+        {
             self.awaiting_adopted_snapshot = false;
         }
 
         // Check TargetBanked dual gate before Aborted so banking cleanly reports TargetBanked
         // rather than Aborted when StayOut retakes plans[0].
-        if self.check_target_banked(tick) {
+        if self.check_target_banked(tick, false) {
             self.state = FuelSaveState::TargetBanked;
             self.banked_this_stint = true;
             self.active_save_pct = None;
             self.awaiting_adopted_snapshot = false;
+            self.adopted_snap_at_s = None;
+            self.abort_snapshots = 0;
+            self.last_abort_snap_at_s = None;
             events.push(FuelSaveEvent::TargetBanked {
                 stint: current_stint,
                 clear_adoption: true,
@@ -367,29 +481,82 @@ impl FuelSaveTracker {
             return;
         }
 
-        // Check abort conditions: forced/tactical BoxNow, or post-adoption flip away from saving
-        // (when not already half-way through clearing TargetBanked), or required save > s_max.
-        let flipped_to_box = matches!(top.map(|p| &p.r#move), Some(Move::BoxNow(_)));
-        let post_adoption_not_saving = !self.awaiting_adopted_snapshot
-            && snap.advisory_save.is_none()
-            && !matches!(top.map(|p| &p.r#move), Some(Move::StayOutSave { .. }))
-            && self.banked_snapshots == 0;
-        if flipped_to_box || post_adoption_not_saving {
+        // On `BoxNow`, never emit a competing `Normal` `Aborted` call alongside urgent "Box this
+        // lap": keep quiet if the stop continues saving on post-stop stints, otherwise silently
+        // end saving and clear adoption.
+        if let Some(Move::BoxNow(service)) = top.map(|p| &p.r#move) {
+            if service
+                .post_stop_plan
+                .as_ref()
+                .is_some_and(super::StintFuelPlan::has_any_saving)
+            {
+                return;
+            }
             self.state = FuelSaveState::Idle;
             self.active_save_pct = None;
             self.awaiting_adopted_snapshot = false;
-            events.push(FuelSaveEvent::Aborted {
-                stint: current_stint,
-                clear_adoption: true,
-            });
+            self.adopted_snap_at_s = None;
+            self.reset_streaks();
+            events.push(FuelSaveEvent::SyncAdoption(false));
             return;
+        }
+
+        // Check post-adoption flip away from saving:
+        // - Inside the dual-gate cushion band (`Move::StayOut` leads with `p_dry <= 0.015` and
+        //   `0.0 <= push_margin < effective_margin + 0.25`), hold `ActiveAuto` so the driver
+        //   finishes banking cleanly instead of firing a bogus `Aborted`.
+        // - Outside the band, require 2 distinct post-adoption snapshots before emitting `Aborted`.
+        let post_adoption_not_saving =
+            !self.awaiting_adopted_snapshot && snap.advisory_save.is_none() && !top_is_save;
+        if post_adoption_not_saving {
+            let margin_needed = effective_push_margin_laps(tick.orders) + TARGET_BANKED_EXTRA_LAPS;
+            let in_dual_gate_band = top.is_some_and(|p| {
+                matches!(p.r#move, Move::StayOut) && p.expected.p_dry <= MAX_P_DRY_GATE
+            }) && tick
+                .push_margin_laps_to_target
+                .is_some_and(|m| m.is_finite() && m >= 0.0 && m < margin_needed);
+            if in_dual_gate_band || self.banked_snapshots > 0 {
+                self.abort_snapshots = 0;
+                self.last_abort_snap_at_s = None;
+            } else {
+                let distinct_snap = self
+                    .last_abort_snap_at_s
+                    .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
+                if distinct_snap {
+                    self.last_abort_snap_at_s = Some(snap.at_s);
+                    self.abort_snapshots = self.abort_snapshots.saturating_add(1);
+                }
+                if self.abort_snapshots >= 2 {
+                    self.state = FuelSaveState::Idle;
+                    self.active_save_pct = None;
+                    self.awaiting_adopted_snapshot = false;
+                    self.adopted_snap_at_s = None;
+                    self.reset_streaks();
+                    events.push(FuelSaveEvent::Aborted {
+                        stint: current_stint,
+                        clear_adoption: true,
+                    });
+                    return;
+                }
+            }
+        } else {
+            self.abort_snapshots = 0;
+            self.last_abort_snap_at_s = None;
         }
 
         let (goal, req_save_pct) = match top.map(|p| &p.r#move) {
             Some(Move::StayOutSave { goal, plan }) => (*goal, plan.save_pct_for(current_stint)),
-            _ => match (self.active_goal, self.active_save_pct) {
-                (Some(g), Some(pct)) => (g, pct),
-                _ => return,
+            _ => match snap
+                .plans
+                .iter()
+                .find_map(|p| match &p.r#move {
+                    Move::StayOutSave { goal, plan } => Some((*goal, plan.save_pct_for(current_stint))),
+                    _ => None,
+                })
+                .or_else(|| self.active_goal.zip(self.active_save_pct))
+            {
+                Some(pair) => pair,
+                None => return,
             },
         };
 
@@ -399,6 +566,8 @@ impl FuelSaveTracker {
             self.state = FuelSaveState::Idle;
             self.active_save_pct = None;
             self.awaiting_adopted_snapshot = false;
+            self.adopted_snap_at_s = None;
+            self.reset_streaks();
             events.push(FuelSaveEvent::Aborted {
                 stint: current_stint,
                 clear_adoption: true,
@@ -492,6 +661,7 @@ impl FuelSaveTracker {
             self.last_coach_lap = Some(tick.lap);
             self.last_feedback_lap = tick.last_lap.map(|fb| fb.lap);
             self.awaiting_adopted_snapshot = true;
+            self.adopted_snap_at_s = Some(snap.at_s);
             events.push(FuelSaveEvent::AutoInitiate { cue });
             return;
         }
@@ -506,7 +676,7 @@ impl FuelSaveTracker {
         }
     }
 
-    fn check_target_banked(&mut self, tick: &FuelTrackerTick<'_>) -> bool {
+    fn check_target_banked(&mut self, tick: &FuelTrackerTick<'_>, is_driver_order: bool) -> bool {
         let Some(snap) = tick.strategy else {
             return false;
         };
@@ -520,7 +690,17 @@ impl FuelSaveTracker {
         let stay_clears = snap
             .plans
             .iter()
-            .find(|p| matches!(p.r#move, Move::StayOut))
+            .find(|p| {
+                matches!(p.r#move, Move::StayOut)
+                    || (is_driver_order
+                        && matches!(
+                            p.r#move,
+                            Move::StayOutSave {
+                                goal: SaveGoal::DriverOrder,
+                                ..
+                            }
+                        ))
+            })
             .is_some_and(|p| p.expected.p_dry <= MAX_P_DRY_GATE);
         let margin_needed = effective_push_margin_laps(tick.orders) + TARGET_BANKED_EXTRA_LAPS;
         let margin_clears = tick
@@ -1463,5 +1643,393 @@ mod tests {
         assert_eq!(tracker.state(), FuelSaveState::Idle);
         assert!(!tracker.is_active());
         assert!(ev_s3.is_empty());
+    }
+
+    #[test]
+    fn planned_box_now_does_not_emit_competing_aborted_and_post_stop_plan_keeps_adoption() {
+        use super::super::{FuelTarget, PitServiceChoice, StintFuelPlan};
+
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let mut tracker = FuelSaveTracker::new();
+        // Enter ActiveAuto on stint 1.
+        let s0 = snap_advisory(400.0, 1, 3.5, 14.0, 2, 0.0, 0.05);
+        let ev0 = tracker.tick(&make_tick(4, 0, AutoFuelSaving::Auto, Some(&s0), &orders, &profile));
+        assert!(matches!(ev0.as_slice(), [FuelSaveEvent::AutoInitiate { .. }]));
+
+        // Case A: Scheduled BoxNow WITH saving post_stop_plan -> stay quiet, do NOT abort or drop adoption.
+        let mut post = StintFuelPlan::new();
+        post.by_stint.insert(2, 3.5);
+        let box_with_post = Move::BoxNow(PitServiceChoice {
+            post_stop_plan: Some(post),
+            ..PitServiceChoice::keep(FuelTarget::Full)
+        });
+        let snap_post = StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![plan_summary(box_with_post, 0.0, 0.0, 2, None)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let ev_post = tracker.tick(&make_tick(
+            18,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap_post),
+            &orders,
+            &profile,
+        ));
+        assert!(
+            ev_post.is_empty(),
+            "scheduled BoxNow with saving post_stop_plan must stay quiet instead of emitting Aborted: {ev_post:?}"
+        );
+        assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+
+        // Case B: Tactical/rain BoxNow WITHOUT saving post_stop_plan -> silently SyncAdoption(false),
+        // NO competing `Aborted` speech event that could race/drop urgent BoxNow!
+        let snap_box = StrategySnapshot {
+            at_s: 600.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![plan_summary(
+                Move::BoxNow(PitServiceChoice::keep(FuelTarget::ToFlag)),
+                0.0,
+                0.0,
+                2,
+                None,
+            )],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let ev_box = tracker.tick(&make_tick(
+            19,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap_box),
+            &orders,
+            &profile,
+        ));
+        assert_eq!(
+            ev_box,
+            vec![FuelSaveEvent::SyncAdoption(false)],
+            "BoxNow must clear adoption silently without emitting a competing Aborted radio call"
+        );
+        assert_eq!(tracker.state(), FuelSaveState::Idle);
+    }
+
+    #[test]
+    fn explicit_driver_order_target_banked_fires_once_and_does_not_loop() {
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3));
+        let mut tracker = FuelSaveTracker::new();
+
+        // Final stint (`follows: None`) where StayOutSave(DriverOrder) replaced plain StayOut.
+        let make_driver_snap = |at_s: f64| StrategySnapshot {
+            at_s,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    plan: super::super::StintFuelPlan::single_stint(1, 3.3),
+                },
+                0.0,
+                0.0,
+                2,
+                None,
+            )],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+
+        // 2 snapshots with push margin >= 0.30 -> banks once.
+        let s1 = make_driver_snap(500.0);
+        let mut t1 = make_tick(10, 0, AutoFuelSaving::Off, Some(&s1), &orders, &profile);
+        t1.push_margin_laps_to_target = Some(0.35);
+        assert!(tracker.tick(&t1).is_empty());
+
+        let s2 = make_driver_snap(600.0);
+        let mut t2 = make_tick(11, 0, AutoFuelSaving::Off, Some(&s2), &orders, &profile);
+        t2.push_margin_laps_to_target = Some(0.36);
+        assert_eq!(
+            tracker.tick(&t2),
+            vec![FuelSaveEvent::TargetBanked {
+                stint: 1,
+                clear_adoption: false,
+            }]
+        );
+        assert_eq!(tracker.state(), FuelSaveState::TargetBanked);
+
+        // Next 4 ticks while driver pushes flat out (`push_margin = 0.28 >= 0.05`):
+        // must stay in TargetBanked with ZERO events (no TargetBanked loop, no UnderSavingTrying)!
+        for i in 0..4_u32 {
+            let s = make_driver_snap(700.0 + f64::from(i) * 100.0);
+            let mut t = make_tick(12 + i, 0, AutoFuelSaving::Off, Some(&s), &orders, &profile);
+            t.push_margin_laps_to_target = Some(0.28);
+            t.last_lap = Some(LapFeedback {
+                lap: 11 + i,
+                clean_green: true,
+                actual_burn: Some(3.50),
+                obs: LapSavingObs {
+                    observed_coast_save_pct: Some(0.0),
+                    observed_short_shift: false,
+                },
+            });
+            let ev = tracker.tick(&t);
+            assert!(
+                ev.is_empty(),
+                "banked explicit order must not loop TargetBanked or coach UnderSavingTrying on tick {i}: {ev:?}"
+            );
+            assert_eq!(tracker.state(), FuelSaveState::TargetBanked);
+        }
+
+        // Changing the explicit order target clears the banked lock and resumes coaching.
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0));
+        let s_new = make_driver_snap(1200.0);
+        let mut t_new = make_tick(16, 0, AutoFuelSaving::Off, Some(&s_new), &orders, &profile);
+        t_new.push_margin_laps_to_target = Some(0.20);
+        let _ = tracker.tick(&t_new);
+        assert_eq!(tracker.state(), FuelSaveState::ActiveDriverOrder);
+    }
+
+    #[test]
+    fn dual_gate_cushion_band_does_not_prematurely_abort_and_stuck_awaiting_clears() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let mut tracker = FuelSaveTracker::new();
+
+        // Enter ActiveAuto on snapshot at_s = 400.0, then confirm adoption on at_s = 450.0 so
+        // `awaiting_adopted_snapshot` is false BEFORE entering the 0.05..0.30 cushion band.
+        let s0 = snap_advisory(400.0, 1, 3.5, 14.0, 2, 0.0, 0.05);
+        assert!(matches!(
+            tracker
+                .tick(&make_tick(4, 0, AutoFuelSaving::Auto, Some(&s0), &orders, &profile))
+                .as_slice(),
+            [FuelSaveEvent::AutoInitiate { .. }]
+        ));
+        let s_adopted = snap_active(450.0, 1, 3.5, 0.0, None);
+        assert!(tracker
+            .tick(&make_tick(
+                4,
+                0,
+                AutoFuelSaving::Auto,
+                Some(&s_adopted),
+                &orders,
+                &profile,
+            ))
+            .is_empty());
+
+        // Scenario A: Inside the 0.05..0.30-lap dual-gate cushion band (`push_margin = +0.12`),
+        // plain StayOut takes plans[0] with p_dry == 0.0 while StayOutSave sits at #2.
+        // Must NOT emit Aborted; once margin reaches +0.35 on 2 snapshots, emits TargetBanked!
+        let make_stay_leads = |at_s: f64| StrategySnapshot {
+            at_s,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 3,
+            plans: vec![
+                plan_summary(Move::StayOut, 0.0, 0.0, 2, None),
+                plan_summary(
+                    Move::StayOutSave {
+                        goal: SaveGoal::SkipFinalSplash,
+                        plan: super::super::StintFuelPlan::single_stint(1, 1.2),
+                    },
+                    -0.5,
+                    0.0,
+                    0,
+                    None,
+                ),
+            ],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        for i in 0..3_u32 {
+            let s = make_stay_leads(500.0 + f64::from(i) * 50.0);
+            let mut t = make_tick(5 + i, 0, AutoFuelSaving::Auto, Some(&s), &orders, &profile);
+            t.push_margin_laps_to_target = Some(0.12);
+            let ev = tracker.tick(&t);
+            assert!(
+                ev.is_empty(),
+                "0.05..0.30 dual-gate cushion band must NOT fire premature Aborted: {ev:?}"
+            );
+            assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+        }
+
+        // Scenario B: Fresh tracker where first post-adoption snapshot (`at_s = 500.0`,
+        // `advisory_save = None`) immediately flips away from saving (`StayOut` leads with
+        // negative push margin = -0.8, meaning saving is no longer viable). `awaiting_adopted_snapshot`
+        // must clear (not stay stuck forever!), and after 2 distinct snapshots `Aborted` fires.
+        let mut tracker_b = FuelSaveTracker::new();
+        let _ = tracker_b.tick(&make_tick(
+            4,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&s0),
+            &orders,
+            &profile,
+        ));
+        let s_abort1 = StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(Move::StayOut, 0.0, 0.0, 2, None)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut ta1 = make_tick(5, 0, AutoFuelSaving::Auto, Some(&s_abort1), &orders, &profile);
+        ta1.push_margin_laps_to_target = Some(-0.8);
+        assert!(
+            tracker_b.tick(&ta1).is_empty(),
+            "first post-adoption StayOut snapshot must require 2-snapshot confirmation before Aborted"
+        );
+        let mut s_abort2 = s_abort1;
+        s_abort2.at_s = 600.0;
+        let mut ta2 = make_tick(6, 0, AutoFuelSaving::Auto, Some(&s_abort2), &orders, &profile);
+        ta2.push_margin_laps_to_target = Some(-0.8);
+        assert_eq!(
+            tracker_b.tick(&ta2),
+            vec![FuelSaveEvent::Aborted {
+                stint: 1,
+                clear_adoption: true,
+            }],
+            "second post-adoption StayOut snapshot outside dual-gate band must clear awaiting_adopted_snapshot and emit Aborted"
+        );
+    }
+
+    #[test]
+    fn switching_mode_off_or_propose_mid_stint_stops_active_auto_saving() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        for new_mode in [AutoFuelSaving::Off, AutoFuelSaving::Propose] {
+            let mut tracker = FuelSaveTracker::new();
+            let s0 = snap_advisory(400.0, 1, 3.5, 14.0, 2, 0.0, 0.05);
+            assert!(matches!(
+                tracker
+                    .tick(&make_tick(4, 0, AutoFuelSaving::Auto, Some(&s0), &orders, &profile))
+                    .as_slice(),
+                [FuelSaveEvent::AutoInitiate { .. }]
+            ));
+            assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+
+            let s1 = snap_active(500.0, 1, 3.5, 0.0, None);
+            let ev = tracker.tick(&make_tick(5, 0, new_mode, Some(&s1), &orders, &profile));
+            assert_eq!(
+                ev,
+                vec![FuelSaveEvent::SyncAdoption(false)],
+                "switching auto_fuel_saving to {new_mode:?} mid-stint must emit SyncAdoption(false)"
+            );
+            assert_eq!(tracker.state(), FuelSaveState::Idle);
+            assert!(!tracker.is_active());
+        }
+    }
+
+    #[test]
+    fn push_margin_to_target_uses_push_burn_not_saving_burn_and_handles_stop_lap() {
+        use super::super::orders::StopLapOrder;
+
+        let orders = DriverStrategyOrders::default();
+        let final_snap = StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(Move::StayOut, 0.0, 0.0, 2, None)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        // Final stint: 10 laps left, 34.6% VE, push burn 3.50%/lap (saving burn 3.325 would look
+        // like +0.41 laps, but true push-burn margin is 34.6/3.50 - 10 = -0.114 < 0.30).
+        let m_short = compute_push_margin_laps_to_target(
+            Some(34.6),
+            Some(3.50),
+            20,
+            Some(0.0),
+            Some(10.0),
+            &orders,
+            Some(&final_snap),
+        )
+        .expect("push margin");
+        assert!(
+            m_short < 0.0,
+            "34.6% VE at 3.50%/lap push burn over 10 laps must be negative (-0.114), got {m_short:.3}"
+        );
+
+        // Once saved to 36.2% VE: 36.2 / 3.50 - 10.0 = +0.343 >= 0.30 -> clears Gate 2.
+        let m_banked = compute_push_margin_laps_to_target(
+            Some(36.2),
+            Some(3.50),
+            20,
+            Some(0.0),
+            Some(10.0),
+            &orders,
+            Some(&final_snap),
+        )
+        .expect("push margin");
+        assert!(
+            m_banked >= 0.30,
+            "36.2% VE at 3.50%/lap push burn over 10 laps must clear 0.30, got {m_banked:.3}"
+        );
+
+        // Non-final stint anchored on stop_lap = ExactLap(20) at lap 12 (frac 0.0 -> 9 laps to
+        // pit entry), even though 45 laps remain to the chequered flag!
+        let mut anchored = DriverStrategyOrders::default();
+        anchored.stop_lap = Some(StopLapOrder::ExactLap(20));
+        let non_final_snap = StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(
+                Move::StayOut,
+                0.0,
+                0.0,
+                2,
+                Some(StopForecast {
+                    share: 0.9,
+                    lap_p10: 19,
+                    lap_median: 20,
+                    lap_p90: 21,
+                    compound: Compound::from_name("Medium"),
+                    compound_share: 0.9,
+                    tyre_action: StopTyreAction::FullSet,
+                }),
+            )],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let m_stop = compute_push_margin_laps_to_target(
+            Some(32.6),
+            Some(3.50),
+            12,
+            Some(0.0),
+            Some(45.0),
+            &anchored,
+            Some(&non_final_snap),
+        )
+        .expect("stop_lap push margin");
+        assert!(
+            (m_stop - (32.6 / 3.50 - 9.0)).abs() < 1e-6 && m_stop >= 0.30,
+            "non-final stop_lap=20 margin at lap 12 must measure to lap 20 (9 laps), not 45 laps to flag: got {m_stop:.3}"
+        );
+
+        // Missing base_push_burn returns None (never banks on unknown push burn).
+        assert_eq!(
+            compute_push_margin_laps_to_target(
+                Some(36.2),
+                None,
+                20,
+                Some(0.0),
+                Some(10.0),
+                &orders,
+                Some(&final_snap),
+            ),
+            None
+        );
     }
 }

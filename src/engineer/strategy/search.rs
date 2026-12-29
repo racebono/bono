@@ -628,7 +628,7 @@ impl SearchSession {
                 return moves;
             }
             if !root.pit_window_open(us.laps) {
-                moves.extend(self.generate_saving_moves(
+                let saving = self.generate_saving_moves(
                     us,
                     laps_left,
                     true,
@@ -637,7 +637,19 @@ impl SearchSession {
                     &[],
                     false,
                     false,
-                ));
+                );
+                if saving.iter().any(|m| {
+                    matches!(
+                        m,
+                        Move::StayOutSave {
+                            goal: SaveGoal::DriverOrder,
+                            ..
+                        }
+                    )
+                }) {
+                    moves.retain(|m| !matches!(m, Move::StayOut));
+                }
+                moves.extend(saving);
                 return moves;
             }
         }
@@ -798,7 +810,7 @@ impl SearchSession {
         // Targeted physics-backed fuel/VE saving moves (at most 4 per root).
         let repair_for_save =
             us.parts_detached || us.damage_residual_s * laps_left as f64 > us.repair_s;
-        moves.extend(self.generate_saving_moves(
+        let saving = self.generate_saving_moves(
             us,
             laps_left,
             stay_legal,
@@ -807,7 +819,19 @@ impl SearchSession {
             &allowed,
             primary == FuelTarget::Full || stops_left >= 2,
             repair_for_save,
-        ));
+        );
+        if saving.iter().any(|m| {
+            matches!(
+                m,
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    ..
+                }
+            )
+        }) {
+            moves.retain(|m| !matches!(m, Move::StayOut));
+        }
+        moves.extend(saving);
 
         // Apply `stop_lap` unless safety overrides (flat/detached/worn/empty measured tank).
         let stop_lap_safety_override =
@@ -1425,11 +1449,15 @@ impl SearchSession {
         let rows = self.rows();
         // Places in the ranking
         let stay = order.iter().position(|&m| self.moves[m].stays_out());
+        let plain_stay = order
+            .iter()
+            .position(|&m| matches!(self.moves[m], Move::StayOut));
         let boxing = order
             .iter()
             .position(|&m| matches!(self.moves[m], Move::BoxNow(_)));
-        let picked =
-            (0..order.len()).filter(|&at| at < 3 || Some(at) == stay || Some(at) == boxing);
+        let picked = (0..order.len()).filter(|&at| {
+            at < 3 || Some(at) == stay || Some(at) == plain_stay || Some(at) == boxing
+        });
         let held_for = |m: usize| match &self.prev_best {
             Some((best, held)) if same_call(best, &self.moves[m]) => held + 1,
             _ => 1,
@@ -1497,9 +1525,19 @@ impl SearchSession {
             })
             .collect();
         let advisory_save = if self.races_done > 0 {
-            let advisory: Vec<usize> = (0..self.moves.len())
-                .filter(|&m| self.is_unadopted_save_move(&self.moves[m]))
+            let stay_save_advisory: Vec<usize> = (0..self.moves.len())
+                .filter(|&m| {
+                    self.is_unadopted_save_move(&self.moves[m])
+                        && matches!(self.moves[m], Move::StayOutSave { .. })
+                })
                 .collect();
+            let advisory: Vec<usize> = if !stay_save_advisory.is_empty() {
+                stay_save_advisory
+            } else {
+                (0..self.moves.len())
+                    .filter(|&m| self.is_unadopted_save_move(&self.moves[m]))
+                    .collect()
+            };
             if advisory.is_empty() {
                 None
             } else {
@@ -4154,6 +4192,177 @@ mod tests {
             (1..=4).contains(&saving_count),
             "expected 1..=4 targeted saving moves, got {saving_count}: {:?}",
             sess.moves()
+        );
+    }
+
+    #[test]
+    fn explicit_driver_saving_order_replaces_plain_stay_out_without_duplicate() {
+        let car = CarSimState {
+            laps: 1,
+            fuel: 100.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 40 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let mut orders = DriverStrategyOrders::default();
+        orders.stint_fuel.insert(1, StintFuelTarget::SavePct(3.3));
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(orders, 1);
+
+        assert!(
+            sess.moves().iter().any(|m| matches!(
+                m,
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    ..
+                }
+            )),
+            "explicit saving order must emit StayOutSave(DriverOrder)"
+        );
+        assert!(
+            !sess.moves().iter().any(|m| matches!(m, Move::StayOut)),
+            "explicit saving order must replace plain Move::StayOut instead of emitting an identical twin: {:?}",
+            sess.moves()
+        );
+        sess.run_batch(32);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 100.0);
+        let top = snap.plans.first().expect("top plan");
+        assert!(
+            matches!(
+                top.r#move,
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    ..
+                }
+            ),
+            "top plan should be StayOutSave(DriverOrder), got {:?}",
+            top.r#move
+        );
+        let lead = top
+            .lead_over_distinct_call
+            .expect("lead_over_distinct_call against BoxNow");
+        assert!(
+            lead.time_s_mean.abs() > 1.0,
+            "distinct_call_lead must compare against BoxNow (not an identical StayOut twin), got {:?}",
+            lead
+        );
+    }
+
+    #[test]
+    fn snapshot_retains_plain_stay_out_even_when_ranked_below_top_three() {
+        // Car is on wet tyres on a dry track with 19 laps left and 90 L fuel (18 push laps), with
+        // three equally fast dry compounds (`Medium`, `Hard`, `Soft`) calibrated in the pool:
+        // BoxNow for Medium/Hard/Soft slicks take ranks #1..#3, adopted StayOutSave takes #4
+        // (matching `stay`), and plain Move::StayOut falls to #5. Without `plain_stay` in `picked`,
+        // exact `Move::StayOut` is dropped from `snap.plans`.
+        let soft = Compound {
+            name: "Soft".into(),
+            wet: false,
+        };
+        let mut pool = LapPool::new();
+        for (idx, comp) in [medium(), hard(), soft.clone()].into_iter().enumerate() {
+            for k in 0..5_i64 {
+                let l = idx as i64 * 5 + k + 2;
+                pool.push_lap(LapRow {
+                    is_player: true,
+                    time_s: Some(120.0),
+                    fuel_start_l: Some(100.0 - 5.0 * (k + 1) as f64),
+                    fuel_used_l: Some(5.0),
+                    front_compound: Some(comp.clone()),
+                    rear_compound: Some(comp.clone()),
+                    ..pool_lap(US, l, 120.0, None)
+                });
+            }
+        }
+        let cal = calibration_from(&pool, 0.0, &[medium(), hard(), soft.clone()]);
+        let car = CarSimState {
+            laps: 1,
+            fuel: 90.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(wet()), None)
+        };
+        let root = race(RaceLength::Laps { total: 20 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(cal),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium(), hard(), soft],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_auto_save_adopted(true);
+        sess.run_batch(32);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 100.0);
+        let stay_plan = snap
+            .plans
+            .iter()
+            .find(|p| matches!(p.r#move, Move::StayOut))
+            .expect("snapshot must always retain exact Move::StayOut even when ranked below #3");
+        assert!(
+            stay_plan.rank > 3,
+            "test setup must push plain Move::StayOut below rank 3 (got rank {})",
+            stay_plan.rank
+        );
+    }
+
+    #[test]
+    fn advisory_save_prefers_stay_out_save_over_box_now_post_stop_plan() {
+        // Car is on wet tyres on a dry track: `BoxNow(Medium, Full, post_stop_plan)` switches to
+        // slicks and massively beats `StayOutSave` (which stays on wets for another lap), yet
+        // `StayOutSave` is still legal and unadopted. `advisory_save` must prefer `StayOutSave`.
+        let car = CarSimState {
+            laps: 1,
+            fuel: 100.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(wet()), None)
+        };
+        let root = race(RaceLength::Laps { total: 62 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()));
+        assert!(
+            sess.moves().iter().any(|m| matches!(m, Move::StayOutSave { .. }))
+                && sess
+                    .moves()
+                    .iter()
+                    .any(|m| matches!(m, Move::BoxNow(s) if s.post_stop_plan.is_some())),
+            "test setup needs both StayOutSave and BoxNow(post_stop_plan): {:?}",
+            sess.moves()
+        );
+        sess.run_batch(32);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 100.0);
+        let adv = snap.advisory_save.expect("advisory_save present");
+        assert!(
+            matches!(adv.r#move, Move::StayOutSave { .. }),
+            "advisory_save must prefer StayOutSave over BoxNow(post_stop_plan), got {:?}",
+            adv.r#move
         );
     }
 }

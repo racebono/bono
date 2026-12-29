@@ -477,6 +477,7 @@ struct StrategyRunner {
     last_seq: Option<u64>,
     next_call_id: u64,
     last_enqueued_id: u64,
+    last_urgent_id: u64,
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
     ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
@@ -492,6 +493,7 @@ impl StrategyRunner {
             last_seq: None,
             next_call_id: 1,
             last_enqueued_id: 0,
+            last_urgent_id: 0,
             cached_byok_client: None,
             ready_tx,
             ready_rx,
@@ -515,6 +517,7 @@ impl StrategyRunner {
         self.seen = SeenStore::default();
         self.last_seq = None;
         self.last_enqueued_id = 0;
+        self.last_urgent_id = 0;
         self.cached_byok_client = None;
         tasks
     }
@@ -526,15 +529,23 @@ impl StrategyRunner {
     }
 
     /// Drains completed strategy calls, discarding any older call that arrived out of order
-    /// behind a newer call (`call.id < last_enqueued_id`).
+    /// behind a newer call while never allowing a `Normal` call to drop a slower `Urgent` call.
     fn drain_ready(&mut self) -> Vec<QueuedCall> {
         self.tasks.retain(|task| !task.is_finished());
         let mut ready = Vec::new();
         while let Ok(call) = self.ready_rx.try_recv() {
-            if call.id < self.last_enqueued_id {
-                continue;
+            if call.candidate.priority == CallPriority::Urgent {
+                if call.id < self.last_urgent_id {
+                    continue;
+                }
+                self.last_urgent_id = call.id;
+                self.last_enqueued_id = self.last_enqueued_id.max(call.id);
+            } else {
+                if call.id < self.last_enqueued_id || call.id < self.last_urgent_id {
+                    continue;
+                }
+                self.last_enqueued_id = call.id;
             }
-            self.last_enqueued_id = call.id;
             ready.push(call);
         }
         ready
@@ -1774,10 +1785,21 @@ impl Engineer {
                 obs,
             })
         });
-        let push_margin_laps_to_target = progress
-            .pulse
-            .as_ref()
-            .and_then(|pulse| pulse.fuel_margin_laps);
+        let fuel_left = if uses_energy {
+            race.energy_left_pct
+        } else {
+            race.fuel_left_l
+        };
+        let push_margin_laps_to_target =
+            crate::engineer::strategy::fuel_tracker::compute_push_margin_laps_to_target(
+                fuel_left,
+                base_push_burn,
+                race.lap,
+                race.lap_fraction,
+                race.laps_needed,
+                &orders,
+                strategy_snap.as_ref(),
+            );
         let rival_behind_s = progress
             .pulse
             .as_ref()
@@ -2072,18 +2094,19 @@ impl Engineer {
         }
         let hearing = (self.hearing)
             .is_some_and(|released| self.now().saturating_duration_since(released) < HEARING_WAIT);
+        let strategy_calls = *config.get().strategy_calls();
         let strategy_running = self
             .tool
             .as_ref()
             .is_some_and(EngineerTool::has_strategy_engine)
             && self.progress.as_ref().is_some_and(|p| p.race.is_some())
-            && *config.get().strategy_calls();
+            && strategy_calls;
         let quiet = QuietState {
             analyst_running: strategy_running,
             analyst_call_active: calling,
             turn_active: self.turn.is_some() || self.scheduled.is_some() || self.talking || hearing,
             recent_analyst_rival_stop_s: None,
-            fuel_save_active: self.strategy.controller.fuel_save_active(),
+            fuel_save_active: strategy_calls && self.strategy.controller.fuel_save_active(),
             ..self.quiet
         };
         let lease = self.cloud_lease(rt);
@@ -2194,6 +2217,23 @@ impl Engineer {
         synth: &mut Synthesizer,
         call: QueuedCall,
     ) {
+        // Never let a Normal strategy call drop or replace an unstarted Urgent call (e.g.,
+        // "Box this lap" or "Stay out") waiting in the scheduler or synthesis queue.
+        let has_waiting_urgent = self.scheduler.has_urgent_proactive()
+            || self.incoming.iter().chain(&self.line).any(|playback| {
+                !playback.started
+                    && playback
+                        .proactive
+                        .as_ref()
+                        .is_some_and(|(queued, _)| queued.candidate.priority == CallPriority::Urgent)
+            });
+        if call.candidate.priority != CallPriority::Urgent && has_waiting_urgent {
+            self.report(CallOutcome {
+                id: call.id,
+                status: CallStatus::Dropped,
+            });
+            return;
+        }
         // One call waits at a time: the newer one replaces any not yet started
         self.drop_waiting_calls(|_, _| true);
         // The commentary makes way for it, at once for an urgent one
@@ -7799,14 +7839,14 @@ mod tests {
         assert_eq!(engineer.line.len(), 2);
         assert!(engineer.outcomes.is_empty());
 
-        // A newer call or the game stopping: only one call is ever waiting
+        // A newer equal/higher-priority call or the game stopping: only one call is ever waiting
         for how in ["call", "game stopped"] {
             let mut scripted = Scripted::recorded_with(VOICES);
             scripted.engineer.track = Some(straight());
             call_behind_an_answer(&mut scripted.engineer);
             match how {
                 "call" => {
-                    let call = proactive_call(2, proactive::CallPriority::Normal);
+                    let call = proactive_call(2, proactive::CallPriority::Urgent);
                     scripted.strategy_says(call);
                 }
                 _ => {
@@ -7820,6 +7860,19 @@ mod tests {
             assert!(!waiting, "{how}");
             assert_eq!(scripted.engineer.outcomes, [dropped(1)], "{how}");
         }
+
+        // A Normal advisory call must NOT replace an unstarted Urgent call waiting in the line
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(straight());
+        call_behind_an_answer(&mut scripted.engineer);
+        scripted.strategy_says(proactive_call(2, proactive::CallPriority::Normal));
+        let waiting = (scripted.engineer.line.iter()).any(|p| {
+            p.proactive
+                .as_ref()
+                .is_some_and(|(q, _)| q.id == 1 && q.candidate.priority == proactive::CallPriority::Urgent)
+        });
+        assert!(waiting, "Normal call must not drop waiting Urgent call 1");
+        assert_eq!(scripted.engineer.outcomes, [dropped(2)]);
     }
 
     #[test]
@@ -10833,5 +10886,60 @@ mod tests {
             "StrategyRunner::reset() must replace the channel so aborted tasks cannot deliver stale calls"
         );
         assert!(runner.drain_ready().is_empty());
+    }
+
+    #[test]
+    fn normal_strategy_call_finishing_first_cannot_drop_slower_urgent_call() {
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+
+        let mut runner = StrategyRunner::new();
+        let box_id = runner.next_id();
+        let _followup_id = runner.next_id();
+        let normal_id = runner.next_id();
+        let make_call = |id, priority, text: &str| QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: text.into(),
+                lang: "en".into(),
+                priority,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            baseline: CallCheckState {
+                lap: 10,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 100.0,
+            strategy_move_id: None,
+            epoch: 1,
+        };
+
+        // Fast Normal call (`id = 3`) finishes while Urgent BoxNow (`id = 1`) is still preparing
+        // the pit menu.
+        runner
+            .ready_tx
+            .send(make_call(normal_id, CallPriority::Normal, "Fuel saving update."))
+            .unwrap();
+        let batch1 = runner.drain_ready();
+        assert_eq!(batch1.len(), 1);
+        assert_eq!(batch1[0].id, normal_id);
+
+        // Urgent BoxNow (`id = 1`) finishes shortly after -> MUST NOT be dropped by Normal id = 3!
+        runner
+            .ready_tx
+            .send(make_call(box_id, CallPriority::Urgent, "Box this lap."))
+            .unwrap();
+        let batch2 = runner.drain_ready();
+        assert_eq!(
+            batch2.len(),
+            1,
+            "slower Urgent call (id={box_id}) must NOT be dropped just because Normal call (id={normal_id}) finished first"
+        );
+        assert_eq!(batch2[0].id, box_id);
     }
 }

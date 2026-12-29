@@ -555,6 +555,15 @@ impl Worker {
                 inbox.new_stops = true;
             }
             WorkerMsg::Live { state, wakes } => {
+                let session_changed = inbox
+                    .live
+                    .as_ref()
+                    .or(self.live.as_ref())
+                    .is_some_and(|prev| prev.fit.session != state.fit.session);
+                if session_changed {
+                    inbox.fuel_profile = None;
+                    inbox.auto_save_adopted = None;
+                }
                 inbox.live = Some(*state);
                 for wake in wakes {
                     match wake {
@@ -661,9 +670,7 @@ impl Worker {
                 orders_reroot = true;
             }
         }
-        if let Some(profile) = inbox.fuel_profile.take()
-            && !started
-        {
+        if let Some(profile) = inbox.fuel_profile.take() {
             let first_profile = self.fuel_profile.is_none();
             self.fuel_profile = Some(profile);
             if first_profile {
@@ -725,10 +732,19 @@ impl Worker {
                 orders_reroot = true;
             }
             if stint_advanced || inbox.our_stop_finished {
-                // Clear stale pre-stop strategy snapshot (e.g. an in-lap `BoxNow` call) until
-                // the post-stop root finishes its first published batch.
+                // Clear stale pre-stop strategy snapshot (e.g. an in-lap `BoxNow` call),
+                // advisory hold counts, and stint-1 auto-save adoption until the post-stop root
+                // finishes its first published batch.
                 self.search = None;
                 self.prev_best = None;
+                self.prev_advisory = None;
+                if self.auto_save_adopted {
+                    self.auto_save_adopted = false;
+                    self.published
+                        .auto_save_adopted
+                        .store(false, Ordering::Release);
+                    self.published.version.fetch_add(1, Ordering::Release);
+                }
                 if lock(&self.published.strategy).take().is_some() {
                     self.published.version.fetch_add(1, Ordering::Release);
                 }
@@ -770,6 +786,14 @@ impl Worker {
         if retired_or_finished {
             self.search = None;
             self.prev_best = None;
+            self.prev_advisory = None;
+            if self.auto_save_adopted {
+                self.auto_save_adopted = false;
+                self.published
+                    .auto_save_adopted
+                    .store(false, Ordering::Release);
+                self.published.version.fetch_add(1, Ordering::Release);
+            }
             if lock(&self.published.strategy).take().is_some() {
                 self.published.version.fetch_add(1, Ordering::Release);
             }
@@ -2515,6 +2539,157 @@ mod tests {
             handle.orders().stop_lap,
             Some(StopLapOrder::ExactLap(25)),
             "failed modify_orders must not leave half-applied mutations in shared state"
+        );
+    }
+
+    #[test]
+    fn pit_stop_and_retirement_clear_auto_save_adopted_and_prev_advisory() {
+        use super::super::{Move, SaveGoal, StintFuelPlan};
+
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, config(16), published.clone());
+        let mut s1 = live("race", 100.0, false);
+        s1.our_pit_stops = 0;
+        let mut inbox1 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(s1.clone()),
+                wakes: Vec::new(),
+            },
+            &mut inbox1,
+        );
+        worker.step(inbox1);
+
+        // Adopt saving and build advisory hold count on stint 1.
+        let mut inbox_adopt = Inbox::default();
+        worker.take(WorkerMsg::SetAutoSaveAdopted(true), &mut inbox_adopt);
+        worker.step(inbox_adopt);
+        worker.prev_advisory = Some((
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 3.0),
+            },
+            3,
+        ));
+        assert!(worker.auto_save_adopted);
+        assert!(published.auto_save_adopted.load(Ordering::Acquire));
+
+        // Pit stop finishes -> must clear both `auto_save_adopted` and `prev_advisory`.
+        let mut s2 = s1.clone();
+        s2.at_s = 160.0;
+        s2.our_pit_stops = 1;
+        let mut inbox2 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(s2.clone()),
+                wakes: vec![WakeEvent::OurStopFinished],
+            },
+            &mut inbox2,
+        );
+        worker.step(inbox2);
+        assert!(
+            !worker.auto_save_adopted && !published.auto_save_adopted.load(Ordering::Acquire),
+            "pit stop must clear auto_save_adopted in worker and published state"
+        );
+        assert!(
+            worker.prev_advisory.is_none(),
+            "pit stop must clear prev_advisory so stint 2 starts at held_for = 1"
+        );
+
+        // Re-adopt on stint 2, then retire to garage -> must also clear both.
+        let mut inbox_adopt2 = Inbox::default();
+        worker.take(WorkerMsg::SetAutoSaveAdopted(true), &mut inbox_adopt2);
+        worker.step(inbox_adopt2);
+        worker.prev_advisory = Some((
+            Move::StayOutSave {
+                goal: SaveGoal::SkipFinalSplash,
+                plan: StintFuelPlan::single_stint(2, 2.5),
+            },
+            2,
+        ));
+        let mut s_dnf = s2;
+        s_dnf.at_s = 240.0;
+        s_dnf.race = None;
+        if let Some(us) = s_dnf.fit.cars.iter_mut().find(|c| c.is_player) {
+            us.in_garage = true;
+        }
+        let mut inbox_dnf = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(s_dnf),
+                wakes: Vec::new(),
+            },
+            &mut inbox_dnf,
+        );
+        worker.step(inbox_dnf);
+        assert!(
+            !worker.auto_save_adopted && !published.auto_save_adopted.load(Ordering::Acquire),
+            "retirement must clear auto_save_adopted"
+        );
+        assert!(
+            worker.prev_advisory.is_none(),
+            "retirement must clear prev_advisory"
+        );
+    }
+
+    #[test]
+    fn first_fuel_profile_coalesced_after_initial_live_is_not_dropped() {
+        use crate::engineer::tool::derived::fuel_save::{CurvePoint, FuelSaveProfile};
+
+        let sample_profile = |s_max: f64| FuelSaveProfile {
+            curve: vec![
+                CurvePoint {
+                    save_pct: 0.0,
+                    dt_ideal_s: 0.0,
+                    dt_fixed_s: 0.0,
+                },
+                CurvePoint {
+                    save_pct: s_max,
+                    dt_ideal_s: 0.2,
+                    dt_fixed_s: 0.4,
+                },
+            ],
+            s_max,
+            ranked_zones: Vec::new(),
+            uses_energy: false,
+            lap_burn: 5.0,
+            wot_burn_rate: 0.05,
+        };
+
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, config(16), published);
+
+        // Session 1 starts with Live followed by FuelProfile in the same drained batch.
+        let mut inbox1 = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(live("race-1", 100.0, false)),
+                wakes: Vec::new(),
+            },
+            &mut inbox1,
+        );
+        worker.take(WorkerMsg::FuelProfile(sample_profile(5.0)), &mut inbox1);
+        worker.step(inbox1);
+        assert_eq!(
+            worker.fuel_profile.as_ref().map(|p| p.s_max),
+            Some(5.0),
+            "first FuelProfile arriving after initial Live in the same batch must not be dropped"
+        );
+
+        // Old session FuelProfile followed by new session Live (no new profile yet) must NOT leak.
+        let mut inbox2 = Inbox::default();
+        worker.take(WorkerMsg::FuelProfile(sample_profile(7.0)), &mut inbox2);
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(live("race-2", 10.0, false)),
+                wakes: Vec::new(),
+            },
+            &mut inbox2,
+        );
+        worker.step(inbox2);
+        assert!(
+            worker.fuel_profile.is_none(),
+            "stale FuelProfile from prior session before new-session Live must not leak"
         );
     }
 }

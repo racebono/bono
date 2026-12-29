@@ -618,6 +618,13 @@ impl<S, P> SpeechScheduler<S, P> {
         self.proactive.is_some()
     }
 
+    /// Whether an urgent proactive call is currently parked waiting to speak.
+    pub fn has_urgent_proactive(&self) -> bool {
+        self.proactive
+            .as_ref()
+            .is_some_and(|parked| parked.call.candidate.priority == CallPriority::Urgent)
+    }
+
     /// Parks the commentary `remark` until its audio is ready and nothing else is to be said.
     /// The moment of the one it replaces, which is dropped.
     pub fn enqueue_commentary(

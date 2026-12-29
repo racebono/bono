@@ -433,7 +433,7 @@ impl Engineer {
                     "type": "string",
                     "enum": [
                         "telemetry", "telemetry_wheel", "car_state", "scoring",
-                        "stints", "strategy_now", "weather_now", "forecast_now",
+                        "stints", "strategy_now", "fuel_save_now", "weather_now", "forecast_now",
                         "sessions_now", "rules_now", "earlier_laps", "earlier_lap_wheel_stats",
                         "sectors_now", "lap_sector_stats"
                     ],
@@ -6905,5 +6905,17 @@ Not taken: {fields}"),
             }
             freshen.abort();
         });
+    }
+
+    #[test]
+    fn input_schema_includes_fuel_save_now_table() {
+        let schema = Engineer::input_schema();
+        let tables = schema["properties"]["table"]["enum"]
+            .as_array()
+            .expect("table enum array");
+        assert!(
+            tables.iter().any(|v| v.as_str() == Some("fuel_save_now")),
+            "Engineer::input_schema() must include 'fuel_save_now' in table enum: {tables:?}"
+        );
     }
 }

@@ -446,14 +446,6 @@ impl Feed {
         {
             f.saving_laps.insert(lap);
         }
-        if let Some(fs) = stream.cars.get(&us).and_then(|c| c.fuel_save.as_deref())
-            && let Some(profile) = fs.profile.as_ref()
-            && let Some((lap, _)) = fs.last_obs
-            && f.last_fuel_profile_lap != Some(lap)
-        {
-            f.last_fuel_profile_lap = Some(lap);
-            handle.send(WorkerMsg::FuelProfile(profile.clone()));
-        }
         let laps = noted_laps_with_saving(conn, &now, &f.saving_laps)?;
         let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
@@ -470,6 +462,16 @@ impl Feed {
             state: Box::new(state),
             wakes,
         });
+        // Send FuelProfile AFTER Live so a profile built on session start / catch-up arrives
+        // after the session-start Live message and is never discarded by the session-change reset.
+        if let Some(fs) = stream.cars.get(&us).and_then(|c| c.fuel_save.as_deref())
+            && let Some(profile) = fs.profile.as_ref()
+            && let Some(lap) = fs.profile_lap.or_else(|| fs.last_obs.map(|(l, _)| l))
+            && f.last_fuel_profile_lap != Some(lap)
+        {
+            f.last_fuel_profile_lap = Some(lap);
+            handle.send(WorkerMsg::FuelProfile(profile.clone()));
+        }
         Ok(())
     }
 }
