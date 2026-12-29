@@ -332,10 +332,22 @@ impl Engineer {
         }
     }
 
-    pub fn update_orders(&self, orders: DriverStrategyOrders) {
-        if let Some(strategy) = &self.inner.shared.strategy {
-            strategy.update_orders(orders);
-        }
+    pub fn modify_orders<R>(
+        &self,
+        f: impl FnOnce(&mut DriverStrategyOrders, u32, (u32, bool)) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        let Some(strategy) = &self.inner.shared.strategy else {
+            anyhow::bail!("strategy orders are only available when the strategy engine is running");
+        };
+        strategy.modify_orders(f)
+    }
+
+    pub fn strategy_orders_margin_laps(&self) -> Option<f64> {
+        self.inner
+            .shared
+            .strategy
+            .as_ref()
+            .and_then(|s| s.orders().fuel_margin_laps)
     }
 
     #[cfg(test)]
@@ -345,22 +357,6 @@ impl Engineer {
             .strategy
             .as_ref()
             .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
-    }
-
-    pub fn orders_with_stint(&self) -> (DriverStrategyOrders, u32) {
-        self.inner
-            .shared
-            .strategy
-            .as_ref()
-            .map_or_else(|| (DriverStrategyOrders::default(), 1), worker::Handle::orders_with_stint)
-    }
-
-    pub fn live_damage(&self) -> (u32, bool) {
-        self.inner
-            .shared
-            .strategy
-            .as_ref()
-            .map_or((0, false), worker::Handle::live_damage)
     }
 
     /// Scopes on-demand raw-table schema output to `sim` (e.g. `"lmu"`, `"iracing"`, `"rrre"`).

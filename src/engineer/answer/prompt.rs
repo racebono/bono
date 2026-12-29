@@ -293,7 +293,7 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
     AnswerTools { easy, hard }
 }
 
-/// A stop's `tyres_by_corner`, matching [`crate::engineer::analyst::brief::PitSetup`]: each of
+/// A stop's `tyres_by_corner`, matching [`crate::engineer::strategy::autopit::PitSetup`]: each of
 /// `fl`, `fr`, `rl`, `rr` a tyre to fit (`compound`, `used`, `tread_pct`) or null to keep that
 /// corner's.
 pub fn tyres_by_corner_schema(description: &str) -> serde_json::Value {
@@ -318,11 +318,8 @@ pub fn tyres_by_corner_schema(description: &str) -> serde_json::Value {
 
 /// Hard's tool for scoring a stop plan `STRATEGY_NOW` doesn't list against the strategy search's
 /// current races: the strategy engine's `CustomPlan`, read by
-/// [`crate::engineer::tool::ScorePlanTool`].
-///
-/// The analyst's `score_custom_plan` takes the same input but for naming the rival: the analyst's
-/// digest gives car numbers, while Hard's snapshot and `strategy_now` give vehicle ids
-/// (`vehicle N`), and LMU's recordings have no car numbers.
+/// [`crate::engineer::tool::ScorePlanTool`]. Rivals are named by vehicle id (`vehicle N`),
+/// matching `STRATEGY_NOW` and `strategy_now`.
 pub fn score_custom_plan_tool_def() -> ToolDef {
     ToolDef {
         name: "score_custom_plan".into(),

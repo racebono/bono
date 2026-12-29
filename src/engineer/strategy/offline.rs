@@ -1533,6 +1533,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 // its flag says nothing of when a person stops to repair
                 heavy_damage: race.src.online
                     && race.laps[&v].get(&lap).and_then(|r| r.heavy_damage) == Some(true),
+                parts_detached: false,
                 damage_residual_s: 0.0,
                 repair_s: 0.0,
                 pit_requested: false,
@@ -2772,6 +2773,7 @@ fn root_at_with_options(
             burn_per_lap: our_burn,
             tank,
             heavy_damage: false,
+            parts_detached: false,
             damage_residual_s: 0.0,
             repair_s: 0.0,
             pit_requested: false,

@@ -136,11 +136,13 @@ impl AdjustStrategyTool {
         }
         let args: AdjustArgs =
             serde_json::from_value(input).map_err(|e| anyhow!("invalid strategy orders: {e}"))?;
-        let (mut orders, current_stint) = self.tool.orders_with_stint();
-        let live_damage = self.tool.live_damage();
-        apply_args(&mut orders, current_stint, live_damage, args)?;
-        self.tool.update_orders(orders.clone());
-        Ok(match orders.snapshot_line(current_stint) {
+        let line = self
+            .tool
+            .modify_orders(|orders, current_stint, live_damage| {
+                apply_args(orders, current_stint, live_damage, args)?;
+                Ok(orders.snapshot_line(current_stint))
+            })?;
+        Ok(match line {
             Some(line) => format!("Driver strategy orders updated: {line}"),
             None => "Driver strategy orders cleared (all defaults).".into(),
         })
@@ -318,8 +320,8 @@ fn apply_args(
         Patch::Unchanged => {}
         Patch::Clear => orders.fuel_margin_laps = None,
         Patch::Set(margin) => {
-            if !margin.is_finite() || !(0.0..=20.0).contains(&margin) {
-                bail!("fuel_margin_laps must be between 0 and 20");
+            if !margin.is_finite() || !(0.0..=5.0).contains(&margin) {
+                bail!("fuel_margin_laps must be between 0 and 5");
             }
             orders.fuel_margin_laps = Some(margin);
         }
@@ -434,5 +436,14 @@ mod tests {
         assert_eq!(orders.ignore_damage_pace_loss, None);
         assert_eq!(orders.compound_preference, Some(CompoundOrder::AvoidWet));
         assert_eq!(orders.fuel_margin_laps, Some(0.5));
+
+        let err = tool
+            .handle(json!({ "fuel_margin_laps": 6.0 }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("fuel_margin_laps"),
+            "oversized margin > 5.0 should be rejected: {err:#}"
+        );
     }
 }

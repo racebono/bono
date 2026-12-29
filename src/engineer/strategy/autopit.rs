@@ -243,7 +243,11 @@ pub fn fuel_target(
 
 /// The tyres to fit for `compound`: new ones of it on all four corners, or none for `no_change`.
 /// `None` if the menu already has that, `Err` if a corner doesn't offer it new
-fn tyre_change(compound: &str, menu: &PitMenu) -> Result<Option<CornerMap<TyreRequest>>, ()> {
+fn tyre_change(
+    compound: &str,
+    menu: &PitMenu,
+    new_tyres_left: Option<u32>,
+) -> Result<Option<CornerMap<TyreRequest>>, ()> {
     let corners = menu.corners.as_ref().ok_or(())?;
     let all = |request: TyreRequest| CornerMap {
         fl: Some(request.clone()),
@@ -268,6 +272,9 @@ fn tyre_change(compound: &str, menu: &PitMenu) -> Result<Option<CornerMap<TyreRe
         .map(|t| t.compound.clone())
         .ok_or(())?;
     if !corners.iter().all(|c| new(c, &name)) {
+        return Err(());
+    }
+    if !Compound::from_name(&name).wet && new_tyres_left.is_some_and(|left| left < 4) {
         return Err(());
     }
     let fitted = |c: &crate::sim::pit::CornerMenu| {
@@ -369,7 +376,7 @@ pub fn plan(
     if !fuel_only {
         let tyres = match (&setup.tyres_by_corner, setup.tyres.as_deref()) {
             (Some(corners), _) => corner_change(corners, menu, new_tyres_left),
-            (None, Some(compound)) => tyre_change(compound, menu),
+            (None, Some(compound)) => tyre_change(compound, menu, new_tyres_left),
             (None, None) => Ok(None),
         };
         match tyres {
@@ -470,17 +477,31 @@ pub fn setup_from_service(
     fuel_per_lap: Option<f64>,
     current_energy_pct: Option<f64>,
     current_fuel_l: Option<f64>,
+    fuel_margin_laps: Option<f64>,
 ) -> PitSetup {
     let (fuel_mode, fuel_leave_l, energy_leave_pct) = match service.fuel {
         FuelTarget::ToFlag => (PitFuelMode::ToFinish, None, None),
         FuelTarget::Full => (PitFuelMode::Full, None, None),
         FuelTarget::ShortFillLaps(laps) => {
-            if let Some(per_lap) = energy_per_lap {
-                let target = (laps * per_lap).max(current_energy_pct.unwrap_or(0.0));
-                (PitFuelMode::Exact, None, Some(target.clamp(0.0, 100.0)))
-            } else if let Some(per_lap) = fuel_per_lap {
-                let target = (laps * per_lap).max(current_fuel_l.unwrap_or(0.0));
-                (PitFuelMode::Exact, Some(target.max(0.0)), None)
+            let margin = fuel_margin_laps
+                .filter(|m| m.is_finite() && *m >= 0.0)
+                .unwrap_or(super::simulator::FUEL_MARGIN_LAPS);
+            if laps.is_finite() && laps > 0.0 {
+                if let Some(per_lap) = energy_per_lap.filter(|p| p.is_finite() && *p > 0.0) {
+                    let cur = current_energy_pct
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    let target = ((laps + margin) * per_lap).max(cur);
+                    (PitFuelMode::Exact, None, Some(target.clamp(0.0, 100.0)))
+                } else if let Some(per_lap) = fuel_per_lap.filter(|p| p.is_finite() && *p > 0.0) {
+                    let cur = current_fuel_l
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    let target = ((laps + margin) * per_lap).max(cur);
+                    (PitFuelMode::Exact, Some(target.max(0.0)), None)
+                } else {
+                    (PitFuelMode::Full, None, None)
+                }
             } else {
                 (PitFuelMode::Full, None, None)
             }
@@ -555,6 +576,7 @@ pub fn select_compatible_box_plan<'a>(
             for_this_lap,
             to_finish.energy_pct.map(|l| l.per_lap),
             to_finish.fuel_l.map(|l| l.per_lap),
+            None,
             None,
             None,
         );
@@ -1618,5 +1640,46 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert_eq!(err, vec!["tyres"]);
+    }
+
+    #[test]
+    fn matched_new_dry_set_respects_new_tyres_left() {
+        let menu = menu_at(100.0);
+        let to_finish = to_finish(60.0, 8.0);
+        let setup = PitSetup {
+            fuel_mode: PitFuelMode::ToFinish,
+            fuel_leave_l: None,
+            energy_leave_pct: None,
+            tyres: Some("Medium".into()),
+            tyres_by_corner: None,
+            repair: None,
+            for_this_lap: true,
+        };
+        let planned = plan(&setup, &menu, &to_finish, Edited::default(), false, Some(2));
+        assert!(
+            planned.unavailable.contains(&"tyres"),
+            "4 new drys must be marked unavailable when only 2 new drys remain: {planned:?}"
+        );
+    }
+
+    #[test]
+    fn short_fill_laps_adds_fuel_margin_and_guards_nan() {
+        let short = PitServiceChoice::keep(FuelTarget::ShortFillLaps(10.0));
+        let setup = setup_from_service(&short, true, Some(3.0), None, Some(10.0), None, Some(0.5));
+        // Must include fuel_margin_laps (0.5 -> 10.5 * 3.0 = 31.5%)
+        assert_eq!(setup.fuel_mode, PitFuelMode::Exact);
+        assert!(
+            setup.energy_leave_pct.is_some_and(|e| (e - 31.5).abs() < 1e-6),
+            "ShortFillLaps should include fuel margin: {setup:?}"
+        );
+
+        let nan_short = PitServiceChoice::keep(FuelTarget::ShortFillLaps(f64::NAN));
+        let setup_nan =
+            setup_from_service(&nan_short, true, Some(3.0), None, Some(10.0), None, None);
+        assert_eq!(
+            setup_nan.fuel_mode,
+            PitFuelMode::Full,
+            "NaN ShortFillLaps must fall back to Full rather than Exact(NaN): {setup_nan:?}"
+        );
     }
 }

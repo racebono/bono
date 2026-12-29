@@ -294,7 +294,10 @@ struct Followed {
     /// Our car's last observed completed pit stop count
     our_pit_stops: Option<i64>,
     /// Lap on which our pit stop count last rose, held until post-refuel load refreshes
-    post_stop_guard_lap: Option<i64>,
+    /// Guard active after `our_pit_stops` rises: `Some(None)` while still inside the pit lane
+    /// (so crossing the S/F line inside pit exit cannot clear it early), then `Some(Some(lap))`
+    /// once on track until fuel/energy refreshes (`> 0.0`) or the next lap starts.
+    post_stop_guard: Option<Option<i64>>,
 }
 
 /// Our bodywork damage, as followed from one live state to the next
@@ -1434,30 +1437,26 @@ impl Followed {
             let stops = car.i("pit_stops").unwrap_or(0);
             let lap = car.i("lap").unwrap_or(0);
             if self.our_pit_stops.is_some_and(|prev| stops > prev) {
-                self.post_stop_guard_lap = Some(lap);
+                self.post_stop_guard = Some(None);
             }
             self.our_pit_stops = Some(stops);
-            if let Some(guard_lap) = self.post_stop_guard_lap {
-                let load = match uses_energy {
-                    true => car.f("energy_left_pct").unwrap_or(0.0),
-                    false => car.f("fuel_l").unwrap_or(0.0),
-                };
-                let burn = match uses_energy {
-                    true => car
-                        .f("energy_per_lap_pct")
-                        .or(car.f("game_energy_per_lap_pct"))
-                        .unwrap_or(0.0),
-                    false => car
-                        .f("fuel_per_lap_l")
-                        .or(car.f("game_fuel_per_lap_l"))
-                        .unwrap_or(0.0),
-                };
-                let refreshed = !car.b("in_pit_lane") && load > burn.max(0.0);
-                if lap > guard_lap || refreshed {
-                    self.post_stop_guard_lap = None;
-                    false
-                } else {
+            if let Some(exit_lap_opt) = self.post_stop_guard {
+                if car.b("in_pit_lane") {
                     !our_has_flat_or_detached
+                } else {
+                    let exit_lap = exit_lap_opt.unwrap_or(lap);
+                    self.post_stop_guard = Some(Some(exit_lap));
+                    let load = match uses_energy {
+                        true => car.f("energy_left_pct").unwrap_or(0.0),
+                        false => car.f("fuel_l").unwrap_or(0.0),
+                    };
+                    let refreshed = load.is_finite() && load > 0.0;
+                    if lap > exit_lap || refreshed {
+                        self.post_stop_guard = None;
+                        false
+                    } else {
+                        !our_has_flat_or_detached
+                    }
                 }
             } else {
                 false
@@ -1517,6 +1516,7 @@ impl Followed {
                     now,
                     &class,
                     true,
+                    uses_energy,
                     &axle_compounds,
                     weather.state.clone(),
                     estimated,
@@ -1540,6 +1540,7 @@ impl Followed {
                             conn,
                             now,
                             &other_class,
+                            false,
                             false,
                             &axle_compounds,
                             weather.state.clone(),
@@ -1781,6 +1782,7 @@ fn race_root(
         now,
         class,
         true,
+        false,
         &axle_compounds,
         weather,
         estimated,
@@ -1799,6 +1801,7 @@ fn race_root_for_class(
     now: &Now,
     class: &str,
     is_our_class: bool,
+    our_uses_energy: bool,
     axle_compounds: &HashMap<i64, [i64; 2]>,
     weather: WeatherState,
     estimated: Option<f64>,
@@ -1821,7 +1824,7 @@ fn race_root_for_class(
         None
     };
     let uses_energy = match our {
-        Some(car) => car.f("energy_left_pct").is_some_and(|e| e > 0.0),
+        Some(car) => our_uses_energy || car.f("energy_left_pct").is_some_and(|e| e > 0.0),
         None => class_cars
             .iter()
             .any(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0)),
@@ -2044,6 +2047,7 @@ fn race_root_for_class(
             burn_per_lap: burn,
             tank,
             heavy_damage: state.as_ref().is_some_and(heavy),
+            parts_detached: state.as_ref().is_some_and(|s| s.b("parts_detached")),
             // The worker sets ours from the calibration it fits
             damage_residual_s: 0.0,
             repair_s: severity as f64 * repair_s_per_severity,
@@ -3982,5 +3986,111 @@ mod tests {
             .live_state_with_weather(&conn, &now, Some(weather), 5.0)
             .unwrap();
         assert!(live.race.is_none());
+    }
+
+    #[test]
+    fn latched_energy_class_stays_energy_when_ve_hits_zero() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        // Tick 1: energy car with 15% VE left and 12 L fuel
+        conn.execute_batch(
+            "UPDATE cars_now SET energy_left_pct = 15.0, fuel_l = 12.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now1 = read_now(&conn);
+        let live1 = followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap();
+        let us1 = live1.race.unwrap().cars.into_iter().find(|c| c.is_us).unwrap();
+        assert_eq!(us1.tank, 100.0);
+
+        // Tick 2: VE drops to 0.0% while ICE fuel still has 12 L — must remain an energy car!
+        conn.execute_batch("UPDATE cars_now SET energy_left_pct = 0.0 WHERE vehicle_id = 1;")
+            .unwrap();
+        let now2 = read_now(&conn);
+        let live2 = followed
+            .live_state_with_weather(&conn, &now2, Some(weather), 5.0)
+            .unwrap();
+        let us2 = live2.race.unwrap().cars.into_iter().find(|c| c.is_us).unwrap();
+        assert_eq!(us2.tank, 100.0, "VE-empty car must not flip back to litres");
+        assert_eq!(us2.fuel, 0.0, "VE-empty car must report 0.0% VE, not spare ICE litres");
+    }
+
+    #[test]
+    fn post_stop_guard_holds_across_pit_box_before_sf_line_and_releases_on_low_keep_fuel() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let now1 = read_now(&conn);
+        assert!(followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap()
+            .race
+            .is_some());
+
+        // Pit box BEFORE S/F line (Imola/Spa): pit_stops increments on lap 4 while still in pit lane
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 4, laps_completed = 3, pit_stops = 1, \
+             in_pit_lane = 1, pit_state = 'exiting', energy_left_pct = 0.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now2 = read_now(&conn);
+        assert!(followed
+            .live_state_with_weather(&conn, &now2, Some(weather.clone()), 5.0)
+            .unwrap()
+            .race
+            .is_none());
+
+        // Crosses S/F line while STILL in pit lane (lap increments 4 -> 5, energy still 0.0)
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 5, laps_completed = 4, in_pit_lane = 1, \
+             energy_left_pct = 0.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now3 = read_now(&conn);
+        assert!(
+            followed
+                .live_state_with_weather(&conn, &now3, Some(weather.clone()), 5.0)
+                .unwrap()
+                .race
+                .is_none(),
+            "crossing S/F inside pit lane must not drop post_stop guard while still in_pit_lane"
+        );
+
+        // Exits pit lane on lap 5 with genuine low non-zero fuel (2.0% < 10.0% burn, e.g. Keep fuel
+        // flat-tyre stop): must publish immediately so fuel must-box is not delayed a full lap.
+        conn.execute_batch(
+            "UPDATE cars_now SET in_pit_lane = 0, pit_state = 'none', \
+             energy_left_pct = 2.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now4 = read_now(&conn);
+        assert!(
+            followed
+                .live_state_with_weather(&conn, &now4, Some(weather), 5.0)
+                .unwrap()
+                .race
+                .is_some(),
+            "genuine non-zero low fuel after pit exit must resume publishing immediately"
+        );
+    }
+
+    #[test]
+    fn race_root_sets_parts_detached_on_car_sim_state() {
+        let conn = tables();
+        conn.execute_batch(
+            "INSERT INTO car_state (vehicle_id, telemetry_id, body_damage_front, parts_detached) \
+             VALUES (1, 1000, 1, 1);",
+        )
+        .unwrap();
+        let now = read_now(&conn);
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let live = followed
+            .live_state_with_weather(&conn, &now, Some(weather), 5.0)
+            .unwrap();
+        let us = live.race.unwrap().cars.into_iter().find(|c| c.is_us).unwrap();
+        assert!(us.parts_detached, "CarSimState must carry parts_detached from car_state");
     }
 }

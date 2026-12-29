@@ -131,6 +131,8 @@ pub struct CarSimState {
     pub tank: f64,
     /// Unrepaired heavy damage: the stop model's `damage`
     pub heavy_damage: bool,
+    /// Detached body/aero parts (`car_state.parts_detached`): safety-critical stop override
+    pub parts_detached: bool,
     /// Pace lost per lap to bodywork damage (s) until a repair: ours from the calibration, a
     /// rival's 0 (LMU doesn't show it)
     pub damage_residual_s: f64,
@@ -668,12 +670,26 @@ pub struct LapContext<'a> {
 }
 
 impl LapContext<'_> {
-    fn fuel_margin(&self, is_us: bool) -> f64 {
-        if is_us {
-            self.our_orders
-                .and_then(|o| o.fuel_margin_laps)
-                .filter(|m| m.is_finite() && *m >= 0.0)
-                .unwrap_or(FUEL_MARGIN_LAPS)
+    /// Effective fuel margin clamped below `(tank / burn - 1.0)` so an oversized margin can never
+    /// force a pit stop on a full tank.
+    pub(crate) fn clamp_fuel_margin(raw: Option<f64>, tank: f64, burn: f64) -> f64 {
+        let base = raw
+            .filter(|m| m.is_finite() && *m >= 0.0)
+            .unwrap_or(FUEL_MARGIN_LAPS);
+        if tank.is_finite() && tank > 0.0 && burn.is_finite() && burn > 0.0 {
+            base.min((tank / burn - 1.0).max(0.0))
+        } else {
+            base
+        }
+    }
+
+    fn fuel_margin(&self, car: &CarSimState) -> f64 {
+        if car.is_us {
+            Self::clamp_fuel_margin(
+                self.our_orders.and_then(|o| o.fuel_margin_laps),
+                car.tank,
+                car.burn_per_lap,
+            )
         } else {
             FUEL_MARGIN_LAPS
         }
@@ -1071,8 +1087,8 @@ impl<'a> StopOptions<'a> {
         });
         let wear_laps = set.iter().map(|c| c.floor).min().unwrap_or(usize::MAX);
         let wheel_off = set.iter().any(|c| c.off);
-        let fuel_margin = ctx.fuel_margin(car.is_us);
-        let max_stay = if wheel_off {
+        let fuel_margin = ctx.fuel_margin(car);
+        let max_stay = if wheel_off || car.parts_detached {
             0
         } else {
             laps_of_with_margin(car.fuel, car.burn_per_lap, fuel_margin)
@@ -1154,7 +1170,11 @@ impl<'a> StopOptions<'a> {
             .filter_map(|k| self.fill(k, &self.set, 0, self.reach, &self.stock))
             .chain(keeps.then_some(KEEP))
             .collect();
-        if !self.car.is_us || !self.ctx.stint_orders_active || self.forced() {
+        if !self.car.is_us
+            || !self.ctx.stint_orders_active
+            || self.wheel_off
+            || self.car.parts_detached
+        {
             return all;
         }
         let Some(pref) = self
@@ -1187,7 +1207,10 @@ impl<'a> StopOptions<'a> {
             CompoundOrder::Prefer(prefer) => all
                 .iter()
                 .copied()
-                .filter(|plan| plan_compound(plan).is_some_and(|c| same_name(c, prefer)))
+                .filter(|plan| {
+                    let c = plan_compound(plan).unwrap_or_else(|| self.car.compound());
+                    same_name(c, prefer)
+                })
                 .collect(),
         };
         if filtered.is_empty() { all } else { filtered }
@@ -1425,7 +1448,7 @@ impl<'a> StopOptions<'a> {
 
         let after = self.laps - stay;
         let left = (fuel - burn * stay as f64).max(0.0);
-        let fuel_margin = self.ctx.fuel_margin(car.is_us);
+        let fuel_margin = self.ctx.fuel_margin(car);
         let to_flag_margin = self.ctx.to_flag_margin(car.is_us);
         let fill = (to_flag_fill_with_margin(after, burn, to_flag_margin).min(tank) - left).max(0.0);
         let repair = self.repairs(after);
@@ -1522,7 +1545,7 @@ impl<'a> StopOptions<'a> {
     fn service(&self, plan: &Plan) -> PitServiceChoice {
         let car = self.car;
         let need =
-            fuel_for_laps_with_margin(self.laps, car.burn_per_lap, self.ctx.fuel_margin(car.is_us));
+            fuel_for_laps_with_margin(self.laps, car.burn_per_lap, self.ctx.fuel_margin(car));
         let compounds = &self.ctx.lookahead.compounds;
         PitServiceChoice {
             tyres: std::array::from_fn(|c| {
@@ -1536,7 +1559,7 @@ impl<'a> StopOptions<'a> {
             } else {
                 FuelTarget::Full
             },
-            repair_bodywork: self.repairs(self.laps),
+            repair_bodywork: self.car.parts_detached || self.repairs(self.laps),
         }
     }
 
@@ -2408,6 +2431,7 @@ impl RaceCache {
                         .min(fuel_for_laps(laps_left.max(1), car.burn_per_lap));
                     car.fuel = car.fuel.max(target);
                     car.heavy_damage = false;
+                    car.parts_detached = false;
                     car.damage_residual_s = 0.0;
                     car.must_change_off = [None, None, None, None];
                     for tyre in &mut car.tyres {
@@ -3594,6 +3618,7 @@ fn pit(
         let repair_s = non_neg(car.repair_s);
         car.damage_residual_s = 0.0;
         car.heavy_damage = false;
+        car.parts_detached = false;
         repair_s
     } else {
         // Rivals have `damage_residual_s == 0.0` (sims hide their pace loss), so
@@ -3602,6 +3627,7 @@ fn pit(
         // pit stops on every subsequent stint.
         if !car.is_us {
             car.heavy_damage = false;
+            car.parts_detached = false;
         }
         0.0
     };
@@ -3882,6 +3908,7 @@ pub(super) mod tests {
             burn_per_lap: 2.5,
             tank: 75.0,
             heavy_damage: false,
+            parts_detached: false,
             damage_residual_s: 0.0,
             repair_s: 0.0,
             pit_requested: false,
