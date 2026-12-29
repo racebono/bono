@@ -5,7 +5,7 @@
 use crate::engineer::{
     commentary::QueuedCommentary,
     proactive::{
-        BriefCheckState, CallDeadline, CallOutcome, CallPriority, CallStatus, MAX_CALL_AGE_S,
+        CallCheckState, CallDeadline, CallOutcome, CallPriority, CallStatus, MAX_CALL_AGE_S,
         QueuedCall,
     },
     tool::call_boxes_now,
@@ -252,8 +252,8 @@ impl TrackNow {
     }
 
     /// The parts of the race a call's invalidation tags are checked against
-    pub fn check_state(&self) -> BriefCheckState {
-        BriefCheckState {
+    pub fn check_state(&self) -> CallCheckState {
+        CallCheckState {
             lap: self.lap,
             under_fcy: self.under_fcy,
             pit_stops: self.pit_stops,
@@ -922,8 +922,8 @@ mod tests {
     use std::time::Duration;
 
     /// Lap 5, 100 s into session 1, green and dry
-    fn baseline() -> BriefCheckState {
-        BriefCheckState {
+    fn baseline() -> CallCheckState {
+        CallCheckState {
             lap: 5,
             under_fcy: false,
             pit_stops: 0,

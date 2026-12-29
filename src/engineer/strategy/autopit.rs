@@ -1,6 +1,5 @@
-//! Prepared pit stops: the race analyst's `pit_setup` set in the game's pit menu (and the stop
-//! requested when it's for this lap), and a stop to the flag kept topped up lap by lap without the
-//! model (`AnalystOutput::pit_setup`).
+//! Prepared pit stops: the strategy controller's `pit_setup` set in the game's pit menu (and the
+//! stop requested when it's for this lap), and a stop to the flag kept topped up lap by lap.
 //!
 //! Bono never touches the menu with the car in the pit lane or stopped in its box, outside green
 //! or full course yellow running, or in a field the pilot changed since our last stop (on the
@@ -11,9 +10,8 @@
 
 use crate::{
     engineer::{
-        analyst::gate::GateInput,
         pit::PitTool,
-        strategy::{Compound, FuelTarget, Move, PitServiceChoice, search::PlanSummary},
+        strategy::{Compound, FuelTarget, PitServiceChoice},
         tool::ToFinish,
     },
     sim::pit::{
@@ -83,15 +81,6 @@ impl Damage {
             parts_detached,
             tire_flat_or_detached,
         }
-    }
-
-    pub fn of(race: &GateInput) -> Self {
-        Self::new(
-            race.max_damage,
-            race.body_damage,
-            race.parts_detached,
-            race.tire_flat_or_detached,
-        )
     }
 
     pub fn of_race(race: &crate::engineer::tool::RaceNow) -> Self {
@@ -542,14 +531,16 @@ pub fn setup_from_service(
 /// Walks the top ranked `BoxNow` plans (`#1..=#3`) and picks the highest-ranked one whose tyres
 /// and fuel fit `menu` cleanly (`unavailable.is_empty()`), or returns the failed fields from the
 /// top `BoxNow` plan when none fit.
+#[cfg(test)]
 pub fn select_compatible_box_plan<'a>(
-    plans: &'a [PlanSummary],
+    plans: &'a [crate::engineer::strategy::search::PlanSummary],
     menu: &PitMenu,
     to_finish: &ToFinish,
     edited: Edited,
     new_tyres_left: Option<u32>,
     for_this_lap: bool,
-) -> Result<(&'a PlanSummary, PitSetup), Vec<&'static str>> {
+) -> Result<(&'a crate::engineer::strategy::search::PlanSummary, PitSetup), Vec<&'static str>> {
+    use crate::engineer::strategy::Move;
     let mut first_failed: Option<Vec<&'static str>> = None;
     for candidate in plans
         .iter()
@@ -757,6 +748,7 @@ async fn write_once(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::engineer::strategy::{Move, search::PlanSummary};
     use crate::{
         engineer::tool::LeaveLevel,
         sim::pit::{

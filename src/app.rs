@@ -171,7 +171,6 @@ struct UiSnapshot {
     chat_len: usize,
     chat_total_bytes: usize,
     engineer_thinking: bool,
-    analyst_entitled: bool,
     settings_setup: bool,
     audio_devices_setup: bool,
     speech_setup: bool,
@@ -846,7 +845,6 @@ impl AppState {
             chat_len: chat.len(),
             chat_total_bytes,
             engineer_thinking: self.engineer.is_thinking(),
-            analyst_entitled: self.engineer.analyst_entitled(),
             settings_setup: badges.settings_setup,
             audio_devices_setup,
             speech_setup,
@@ -1008,7 +1006,6 @@ impl Gui {
             config,
             &mut self.topbar,
             synth,
-            engineer,
             account,
             recordings,
         );

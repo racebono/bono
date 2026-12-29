@@ -4,11 +4,10 @@
 //! `i18n/intl.json` fallbacks.
 
 use super::{
-    Compound, Move, PitServiceChoice,
+    Move, PitServiceChoice,
     autopit::{
         self, Damage, Outcome, PitFuelMode, PitSetup, Prepared, SeenStore, setup_from_service,
     },
-    orders::DriverStrategyOrders,
     search::{PlanSummary, StrategySnapshot},
 };
 use crate::{
@@ -275,7 +274,6 @@ pub struct ControllerTick {
     pub wetness_step: u8,
     pub rain_level: u8,
     pub strategy: Option<StrategySnapshot>,
-    pub orders: DriverStrategyOrders,
     pub auto_prepare: bool,
     pub strategy_calls: bool,
     /// Estimated seconds until pit entry on this lap (`None` if unknown).
@@ -961,6 +959,7 @@ pub async fn render_strategy_speech(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engineer::strategy::Compound;
     use crate::{
         engineer::{
             answer::client::MotivationError,
@@ -1063,7 +1062,6 @@ mod tests {
             wetness_step: 0,
             rain_level: 0,
             strategy: None,
-            orders: DriverStrategyOrders::default(),
             auto_prepare: true,
             strategy_calls: true,
             time_to_pit_entry_s: Some(45.0),

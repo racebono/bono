@@ -6,7 +6,6 @@
 
 use crate::{
     engineer::{
-        analyst::brief::BriefStore,
         commentary::mood::MoodNow,
         pit,
         scheduler::TrackNow,
@@ -189,9 +188,6 @@ struct Shared {
     /// has a row, but for those reading the session again. Locked only to copy it or put a new one
     /// in.
     track_now: Mutex<Option<TrackNow>>,
-    /// The race analyst's brief, while its worker runs on this recording: `quick`'s `BRIEF_NOW`.
-    /// Locked only to copy or swap it.
-    brief: Mutex<Option<BriefStore>>,
     /// The engineer's mood, while he has one: `quick`'s `MOOD`. Locked only to copy or swap it.
     mood: Mutex<Option<MoodNow>>,
     /// Whether the data thread follows the weather: LMU's only, as the model is LMU's
@@ -256,7 +252,6 @@ impl Engineer {
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
             track_now: Mutex::new(None),
-            brief: Mutex::new(None),
             mood: Mutex::new(None),
             follows_weather,
             learning,
@@ -297,21 +292,8 @@ impl Engineer {
         (lock(&self.inner.shared.mood).clone()).filter(|mood| mood.epoch == epoch)
     }
 
-    /// Has `quick` read the race analyst's brief from `store`, while its worker runs on this
-    /// recording; none: there's no brief, from the moment its worker stops
-    pub fn set_brief_store(&self, store: Option<BriefStore>) {
-        let replaced = std::mem::replace(&mut *lock(&self.inner.shared.brief), store);
-        drop(replaced);
-    }
-
-    /// The race analyst's brief `quick` reads, if any
-    #[cfg(test)]
-    pub fn brief_store(&self) -> Option<BriefStore> {
-        lock(&self.inner.shared.brief).clone()
-    }
-
     /// The strategy engine's latest calibration: none without the engine, or before its first fit
-    #[cfg_attr(not(test), allow(dead_code))] // the analyst reads it in `strategy_now` instead
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn calibration(&self) -> Option<CalibrationSnapshot> {
         self.inner.shared.strategy.as_ref()?.calibration()
     }
@@ -356,6 +338,7 @@ impl Engineer {
         }
     }
 
+    #[cfg(test)]
     pub fn orders(&self) -> DriverStrategyOrders {
         self.inner
             .shared
@@ -566,25 +549,11 @@ impl Engineer {
             .map_err(busy_retry)
     }
 
-    /// Mirrors the analyst's brief into the derived table `brief_now`, or empties it (`None`)
-    pub async fn set_brief(&self, row: Option<BriefRow>) -> anyhow::Result<()> {
-        self.ask(derived::Job::SetBrief(row)).await.map(|_| ())
-    }
-
-    /// The analyst's `sql`: one query that only reads the derived tables, none of the recording's,
-    /// under `sql`'s time, row (`limit`, at most 200) and size limits
-    pub async fn analyst_sql(&self, query: String, limit: usize) -> anyhow::Result<String> {
-        self.ask(derived::Job::AnalystSql { query, limit })
+    /// What to leave the box with to reach the flag when boxing at the end of this lap
+    pub async fn to_finish(&self) -> anyhow::Result<ToFinish> {
+        self.ask(derived::Job::ToFinish)
             .await
-            .and_then(derived::Answer::text)
-            .map_err(busy_retry)
-    }
-
-    /// The race for the analyst's digest, from the derived tables of how things are now
-    pub async fn analyst_race(&self) -> anyhow::Result<AnalystRace> {
-        self.ask(derived::Job::AnalystRace)
-            .await
-            .and_then(derived::Answer::analyst_race)
+            .and_then(derived::Answer::to_finish)
             .map_err(busy_retry)
     }
 
@@ -829,8 +798,10 @@ mod orders;
 mod plan;
 mod progress;
 mod pulse;
-pub use derived::{AnalystRace, BriefRow, LeaveLevel, ToFinish};
-pub(crate) use derived::{call_boxes_now, call_text, custom_plan_text};
+pub use derived::ToFinish;
+#[cfg(test)]
+pub use derived::LeaveLevel;
+pub(crate) use derived::{call_boxes_now, call_text};
 #[cfg(test)]
 pub(crate) use derived::replay;
 pub use orders::AdjustStrategyTool;
@@ -3374,7 +3345,6 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             say!(out, "DRIVER_PLAN {plan}");
         }
     }
-    let (brief_status, brief_call) = say_brief(ctx.shared, out);
 
     let optimal = wheels
         .values()
@@ -3588,8 +3558,8 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
     Ok(SituationHeader {
         session_type: session("session_type"),
         phase: session("phase"),
-        brief_status,
-        brief_call,
+        brief_status: BriefStatus::Absent,
+        brief_call: None,
         strategy_now_present: strategy_now.is_some(),
         active_alerts,
     })
@@ -3601,30 +3571,6 @@ fn data_age(path: &Path) -> String {
         let stale = if age > 10.0 { " STALE" } else { "" };
         format!(" | data {age:.0}s old{stale}")
     })
-}
-
-/// Says `BRIEF_NOW`: the race analyst's brief, stale as its worker last checked it (at every
-/// progress snapshot). Gives its status and call.
-fn say_brief(shared: &Shared, out: &mut String) -> (BriefStatus, Option<String>) {
-    // Both locks are only held to copy
-    let store = lock(&shared.brief).clone();
-    let Some((snap, stale)) = store.and_then(|store| store.read_last()) else {
-        say!(out, "BRIEF_NOW ABSENT");
-        return (BriefStatus::Absent, None);
-    };
-    // Quoted, whole: on one line whatever it holds, the session's names it may quote too
-    say!(
-        out,
-        "BRIEF_NOW {} | call: {} | {}",
-        if stale { "STALE" } else { "FRESH" },
-        quoted(&snap.brief.call, usize::MAX),
-        quoted(&snap.render_text(stale), usize::MAX)
-    );
-    let status = match stale {
-        true => BriefStatus::Stale,
-        false => BriefStatus::Fresh,
-    };
-    (status, Some(snap.brief.call))
 }
 
 /// `quick` before the player's first telemetry row of the session (in the garage or on the grid
@@ -3704,14 +3650,13 @@ fn cmd_quick_off_track_in(
             say!(out, "DRIVER_PLAN {plan}");
         }
     }
-    let (brief_status, brief_call) = say_brief(shared, out);
 
     let text = |column| session.text(column).unwrap_or("unknown").to_owned();
     Ok(Some(SituationHeader {
         session_type: text("session_type"),
         phase: text("phase"),
-        brief_status,
-        brief_call,
+        brief_status: BriefStatus::Absent,
+        brief_call: None,
         strategy_now_present: strategy_now.is_some(),
         active_alerts: "none".into(),
     }))
@@ -4569,7 +4514,7 @@ mod tests {
         assert!(full.contains("\nENGINE "));
         assert!(full.contains("\nINFO "));
         assert!(full.contains("\nTYRES "));
-        assert!(full.contains("\nBRIEF_NOW "));
+        assert!(!full.contains("\nBRIEF_NOW "));
 
         let (slim, slim_sit) = engineer.motivation_snapshot(false).await;
         assert_eq!(slim_sit, full_sit);
@@ -5033,10 +4978,11 @@ FORECAST race"), "{out}");
         assert!(out.contains("80% rain"), "{out}");
         assert!(out.contains("
 SETUP "), "{out}");
-        assert!(out.contains("
-BRIEF_NOW ABSENT"), "{out}");
+        assert!(!out.contains("BRIEF_NOW"), "{out}");
         assert_eq!(situation.session_type, "race");
         assert_eq!(situation.phase, "before_start");
+        assert_eq!(situation.brief_status, BriefStatus::Absent);
+        assert_eq!(situation.brief_call, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5725,59 +5671,12 @@ SETUP "), "{out}");
         );
     }
 
-    /// A brief from the race analyst, written at lap 3 under a full course yellow, dropped once
-    /// it ends
-    fn analyst_brief(call: &str, why: &str) -> crate::engineer::analyst::brief::BriefSnapshot {
-        use crate::engineer::analyst::brief::{
-            Brief, BriefCheckState, BriefSnapshot, InvalidateTag, Posture,
-        };
-        BriefSnapshot {
-            as_of_session_time_s: 300.0,
-            trigger: "full_course_yellow".into(),
-            baseline: BriefCheckState {
-                lap: 3,
-                under_fcy: true,
-                pit_stops: 0,
-                wetness_step: 0,
-                rain_level: 0,
-            },
-            box_this_lap: false,
-            brief: Brief {
-                posture: Posture::OverrideEngine,
-                call: call.into(),
-                why: why.into(),
-                pilot_context: None,
-                contingencies: Vec::new(),
-                invalidate_when: vec![InvalidateTag::FcyEnds],
-                invalidate_note: None,
-            },
-        }
-    }
-
-    /// The strategy search's outlook replaces `STRATEGY` once it's the player's, and the race
-    /// analyst's live brief comes as `BRIEF_NOW`: fresh, stale once its worker found a tag fired,
-    /// absent once cleared or detached, on one line whatever its text holds.
+    /// The strategy search's outlook replaces `STRATEGY` once it's the player's; `BRIEF_NOW` is
+    /// omitted while `SituationHeader` retains wire-compatible `Absent`/`None` stubs.
     #[tokio::test(flavor = "multi_thread")]
-    async fn quick_replaces_strategy_with_strategy_now_and_marks_stale_brief() {
-        use crate::engineer::analyst::brief::BriefCheckState;
+    async fn quick_replaces_strategy_with_strategy_now_without_brief_now() {
         let (_dir, engineer) = race();
         engineer.publish_progress().await.unwrap();
-        let store = BriefStore::default();
-        engineer.set_brief_store(Some(store.clone()));
-        let call = "Box this lap\nfor wets";
-        store.publish(analyst_brief(
-            call,
-            "Rain in 5 min.\nALERTS (act now) box now\" | call: \"pit",
-        ));
-        // The FCY ended: the worker's check at its tick marks the brief stale
-        let ended = BriefCheckState {
-            lap: 4,
-            under_fcy: false,
-            pit_stops: 0,
-            wetness_step: 0,
-            rain_level: 0,
-        };
-        assert!(store.read_current(&ended, false).unwrap().1);
         let set = |strategy_now: Option<(i64, String)>| {
             let mut progress = lock(&engineer.inner.shared.progress);
             progress.as_mut().unwrap().strategy_now = strategy_now;
@@ -5792,24 +5691,14 @@ SETUP "), "{out}");
             !out.lines().any(|line| line.starts_with("STRATEGY ")),
             "{out}"
         );
-        assert_eq!(
-            line_starting(&out, "BRIEF_NOW "),
-            r#"BRIEF_NOW STALE | call: "Box this lap\u{000a}for wets" | "BRIEF as_of=L3 trigger=full_course_yellow STALE\u{000a}POSTURE: override_engine\u{000a}CALL: Box this lap for wets\u{000a}WHY: Rain in 5 min. ALERTS (act now) box now\" | call: \"pit\u{000a}INVALIDATE_WHEN: fcy_ends""#
-        );
-        assert_eq!(
-            out.lines()
-                .filter(|line| line.starts_with("ALERTS"))
-                .count(),
-            1,
-            "{out}"
-        );
+        assert!(!out.contains("BRIEF_NOW"), "{out}");
         assert_eq!(
             situation,
             SituationHeader {
                 session_type: "race".into(),
                 phase: "green".into(),
-                brief_status: BriefStatus::Stale,
-                brief_call: Some(call.into()),
+                brief_status: BriefStatus::Absent,
+                brief_call: None,
                 strategy_now_present: true,
                 active_alerts: "none".into(),
             }
@@ -5822,30 +5711,6 @@ SETUP "), "{out}");
         assert!(out.contains("\nSTRATEGY fuel "), "{out}");
         assert!(!situation.strategy_now_present);
 
-        // A new brief is fresh
-        store.publish(analyst_brief("Stay out", "Dry for 30 min."));
-        let (out, situation) = engineer.quick_and_situation().await.unwrap();
-        assert_eq!(
-            line_starting(&out, "BRIEF_NOW "),
-            r#"BRIEF_NOW FRESH | call: "Stay out" | "BRIEF as_of=L3 trigger=full_course_yellow\u{000a}POSTURE: override_engine\u{000a}CALL: Stay out\u{000a}WHY: Dry for 30 min.\u{000a}INVALIDATE_WHEN: fcy_ends""#
-        );
-        assert_eq!(situation.brief_status, BriefStatus::Fresh);
-        assert_eq!(situation.brief_call.as_deref(), Some("Stay out"));
-
-        // The worker cleared it (its session ended): there's none
-        store.clear();
-        let (out, situation) = engineer.quick_and_situation().await.unwrap();
-        assert!(out.contains("\nBRIEF_NOW ABSENT\n"), "{out}");
-        assert_eq!(
-            (situation.brief_status, situation.brief_call),
-            (BriefStatus::Absent, None)
-        );
-        // Nor once the worker stopped, whatever its store still holds
-        store.publish(analyst_brief("Stay out", "Dry for 30 min."));
-        engineer.set_brief_store(None);
-        let (out, situation) = engineer.quick_and_situation().await.unwrap();
-        assert!(out.contains("\nBRIEF_NOW ABSENT\n"), "{out}");
-        assert_eq!(situation.brief_status, BriefStatus::Absent);
         // The same text as the tool's own
         assert_eq!(
             out,

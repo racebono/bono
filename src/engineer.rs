@@ -35,29 +35,34 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use acknowledgement::Acknowledgement;
-use analyst::{
-    digest::PilotRemark,
-    session::{AnalystEvent, Race, RaceAnalyst},
-    worker::RemarkSender,
-};
 use answer::{
     byok::{ByokAnswers, SimpleScheduleTool},
     client::{
         AnswerClient, AnswerEvent, AnswerMode, AnswerRequest, Answers, ReplyLanguage, Route,
     },
     prompt::{AnswerTools, build_prompts, build_tools},
-    transcript::{ANSWER_EXCHANGES, SpokenTranscript},
+    transcript::{ANSWER_EXCHANGES, SpokenTranscript, TranscriptEntry},
 };
 use commentary::{
     CommentaryOutcome, QueuedCommentary,
     pulse::QuietState,
     session::{CommentaryBackend, CommentaryInput, CommentarySession},
+    worker::{BonoCloudCommentaryClient, ByokCommentaryClient, CommentaryClient},
 };
 use futures::future::join_all;
-use proactive::{CallOutcome, CallPriority, CallStatus, QueuedCall};
+use proactive::{CallOutcome, CallPriority, CallStatus, ProactiveThresholds, QueuedCall};
 use scheduler::{
     CommentaryCheck, Release, SchedulerContext, SpeechScheduler, TrackNow, asked_since,
     is_commentary_stale, is_proactive_stale,
+};
+use strategy::{
+    autopit::{self, Damage, Outcome, SeenStore},
+    controller::{
+        ControllerEvent, ControllerTick, LivePitPreparer, NORMAL_MOTIVATION_TIMEOUT,
+        SpeechContext, StrategyController, StrategySpeech, StrategySpeechKind,
+        URGENT_MOTIVATION_TIMEOUT, URGENT_PIT_DEADLINE_S, execute_prepare_with_fallback,
+        render_strategy_speech,
+    },
 };
 use timeline::Timeline;
 use tokio::{
@@ -67,12 +72,11 @@ use tokio::{
 use pit::PitTool;
 use tool::{
     AdjustStrategyTool, ConditionId, Engineer as EngineerTool, Progress, ScorePlanTool,
-    live_session, row,
+    SituationHeader, live_session, row,
 };
 use weather::learning::Learning;
 
 pub(crate) mod acknowledgement;
-pub(crate) mod analyst;
 pub(crate) mod answer;
 pub(crate) mod commentary;
 mod pit;
@@ -214,21 +218,21 @@ pub struct Engineer {
     announced_model: Option<ModelConfig>,
     /// Where the weather model learns from LMU's finished sessions; none: it doesn't
     learning: Option<Learning>,
-    /// The race analyst, for LMU races
-    analyst: RaceAnalyst,
+    /// The deterministic local strategy controller and its async pit-prep/speech runner (LMU races)
+    strategy: StrategyRunner,
     /// The unasked remarks about the session, and its mood
     commentary: CommentarySession,
     /// What the commentary is told of the radio: its times are the current session's
     quiet: QuietState,
     /// The pilot asked Bono Cloud something in the current session
     pilot_asked: bool,
-    /// Taken by every change to the game's pit menu, the conversation's and the race analyst's
-    /// prepared stops: one at a time
+    /// Taken by every change to the game's pit menu, the conversation's and `autopit`'s prepared
+    /// stops: one at a time
     pit_lock: pit::PitLock,
     /// The engineer's unprompted speech, synthesized in one piece and waiting for the radio: the
-    /// race analyst's proactive call, the scheduled turns' answers (each with whether it was cut
-    /// off), and the commentary. Let go once the spotter and the pilot are quiet and, but for an urgent call, once
-    /// it fits before the next braking zone
+    /// strategy controller's proactive call, the scheduled turns' answers (each with whether it was
+    /// cut off), and the commentary. Let go once the spotter and the pilot are quiet and, but for an
+    /// urgent call, once it fits before the next braking zone
     scheduler: SpeechScheduler<(ScheduledAnswer, bool), Speech>,
     /// Their speech being synthesized
     synthesizing: Vec<(Parked, SpeechOutput)>,
@@ -439,19 +443,51 @@ impl<T: Send + 'static> AbortedTurn for Task<T> {
     }
 }
 
-/// A pilot remark held for the race analyst until the engineer has answered it, so the analyst
-/// hears what the engineer told the pilot and did about it (a stop cancelled, say) and doesn't
-/// call the same again. Sent when it's dropped with the turn's task, however the turn ends:
-/// answered, failed or aborted.
-struct HeldRemark {
-    to: RemarkSender,
-    remark: PilotRemark,
+/// Runs the deterministic local [`StrategyController`] on each LMU race progress snapshot while
+/// keeping pit-menu I/O and optional Motivation rendering off the UI thread.
+struct StrategyRunner {
+    controller: StrategyController,
+    seen: SeenStore,
+    last_seq: Option<u64>,
+    next_call_id: u64,
+    ready_tx: mpsc::UnboundedSender<QueuedCall>,
+    ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-impl Drop for HeldRemark {
-    fn drop(&mut self) {
-        // Never waits: the analyst's worker takes it in its own time
-        self.to.send(self.remark.clone());
+impl StrategyRunner {
+    fn new() -> Self {
+        let (ready_tx, ready_rx) = mpsc::unbounded_channel();
+        Self {
+            controller: StrategyController::new(ProactiveThresholds::default()),
+            seen: SeenStore::default(),
+            last_seq: None,
+            next_call_id: 1,
+            ready_tx,
+            ready_rx,
+            tasks: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        while self.ready_rx.try_recv().is_ok() {}
+        self.controller.reset();
+        self.seen = SeenStore::default();
+        self.last_seq = None;
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_call_id;
+        self.next_call_id += 1;
+        id
+    }
+
+    fn drain_ready(&mut self) -> Vec<QueuedCall> {
+        self.tasks.retain(|task| !task.is_finished());
+        std::iter::from_fn(|| self.ready_rx.try_recv().ok()).collect()
     }
 }
 
@@ -853,7 +889,7 @@ struct SessionState {
 impl Engineer {
     pub fn new(client: reqwest::Client, account: Option<Account>) -> Self {
         Self {
-            analyst: RaceAnalyst::new(client.clone()),
+            strategy: StrategyRunner::new(),
             commentary: CommentarySession::new(client.clone()),
             quiet: QuietState::default(),
             pilot_asked: false,
@@ -1527,26 +1563,299 @@ impl Engineer {
         self.sync_conditions();
     }
 
-    /// Has the race analyst follow the race: it starts and stops its worker, and tells it about
-    /// the race at each new progress snapshot. Nothing here waits: what it reads is in memory,
-    /// and what it asks of the website or the recording runs on the runtime.
-    fn follow_race(&mut self, rt: &Handle, sim: Option<&Sim>, config: &Config) -> Vec<AnalystEvent> {
-        let lang = self.language(config);
-        let lease = self.cloud_lease(rt);
-        let config_now = config.get();
-        let race = Race {
-            enabled: *config_now.race_analyst(),
-            account: self.account.as_ref(),
-            tool: self.tool.as_ref(),
-            progress: self.progress.as_ref(),
-            pit: sim.and_then(|sim| sim.pit()),
-            pit_lock: self.pit_lock.clone(),
-            auto_prepare: *config_now.auto_prepare_pit_stops(),
-            lease: lease.as_ref(),
-            lang,
-            style: *config_now.engineer_style(),
+    /// Builds an optional Motivation client for strategy speech rendering. Returns `None` when
+    /// signed out on Bono Cloud (so strategy calls fall back immediately to localized `intl.json`
+    /// phrases without creating a lease or blocking).
+    fn strategy_motivation_client(
+        &mut self,
+        rt: &Handle,
+        config: &Config,
+    ) -> Option<Arc<dyn CommentaryClient>> {
+        let model = config.get().model.clone();
+        match model.provider() {
+            ModelProvider::BonoCloud => {
+                let account = self
+                    .account
+                    .as_ref()
+                    .filter(|acc| matches!(acc.status(), Status::SignedIn(_)))?
+                    .clone();
+                let lease = self.cloud_lease(rt)?;
+                Some(Arc::new(BonoCloudCommentaryClient {
+                    account,
+                    client: self.client.clone(),
+                    lease,
+                }))
+            }
+            _ => Some(Arc::new(ByokCommentaryClient::new(
+                model,
+                self.client.clone(),
+            ))),
+        }
+    }
+
+    /// Spoken radio transcript snapshot shared by background strategy Motivation calls and
+    /// commentary remarks.
+    fn background_transcript(
+        &self,
+        auto_session: bool,
+        sim_id: Option<&'static str>,
+    ) -> Vec<TranscriptEntry> {
+        match &self.session {
+            Some(session) => lock(&session.transcript).for_commentary(),
+            None => {
+                let mut transcript = (!auto_session)
+                    .then(|| self.carried_transcript.as_ref())
+                    .flatten()
+                    .filter(|c| sim_id == Some(c.sim))
+                    .map_or_else(
+                        || SpokenTranscript::new(ANSWER_EXCHANGES),
+                        |c| c.transcript.clone(),
+                    );
+                for text in &self.played_before_session {
+                    transcript.push_proactive_call(text.clone());
+                }
+                transcript.for_commentary()
+            }
+        }
+    }
+
+    /// Runs the deterministic strategy controller on each new LMU race progress snapshot.
+    /// Everything on the UI thread is pure CPU (< 0.1 ms); pit preparation (`autopit`) and
+    /// optional Motivation phrasing run asynchronously on `rt`.
+    fn follow_race(
+        &mut self,
+        rt: &Handle,
+        sim: Option<&Sim>,
+        config: &Config,
+        synth: &mut Synthesizer,
+    ) {
+        let strategy_calls_on = *config.get().strategy_calls();
+        for call in self.strategy.drain_ready() {
+            if strategy_calls_on {
+                self.enqueue_strategy_call(rt, config, synth, call);
+            } else {
+                self.report(CallOutcome {
+                    id: call.id,
+                    status: CallStatus::Dropped,
+                });
+            }
+        }
+
+        let Some(tool) = self
+            .tool
+            .as_ref()
+            .filter(|tool| tool.has_strategy_engine())
+            .cloned()
+        else {
+            return;
         };
-        self.analyst.update(rt, race)
+        let Some(progress) = self.progress.as_ref() else {
+            return;
+        };
+        if self.strategy.last_seq == Some(progress.seq) {
+            return;
+        }
+        self.strategy.last_seq = Some(progress.seq);
+        let Some(race) = progress.race.clone() else {
+            return;
+        };
+
+        let track = self.track_now();
+        let past_pit_entry = track.as_ref().is_some_and(TrackNow::past_pit_entry);
+        // Conservative high-speed (70 m/s ~= 252 km/h) estimate of time left until pit entry so
+        // urgent calls approaching pit entry switch immediately to local 25-language fallbacks.
+        let time_to_pit_entry_s = track.as_ref().and_then(|t| {
+            if t.past_pit_entry() {
+                Some(0.0)
+            } else {
+                t.pit_entry_m
+                    .map(|entry| (entry - t.lap_distance_m).max(0.0) / 70.0)
+            }
+        });
+        let weather = tool.weather();
+        let (wetness_step, rain_level) = weather
+            .as_ref()
+            .map_or((0, 0), |w| (w.state.step, w.state.level));
+        let strategy_snap = tool.strategy();
+        let pit_service = sim.and_then(|s| s.pit());
+        let (auto_prepare, strategy_calls, style, corner_names, auto_session, lang_code) = {
+            let config_now = config.get();
+            let strategy_calls = *config_now.strategy_calls();
+            let auto_prepare =
+                strategy_calls && *config_now.auto_prepare_pit_stops() && pit_service.is_some();
+            let lang = config_now
+                .engineer_reply_language()
+                .unwrap_or_else(|| self.language(config));
+            let lang = self.voice(config, lang).unwrap_or(lang);
+            (
+                auto_prepare,
+                strategy_calls,
+                *config_now.engineer_style(),
+                *config_now.corner_names(),
+                *config_now.auto_session(),
+                lang.to_string(),
+            )
+        };
+
+        let tick = ControllerTick {
+            epoch: progress.epoch.unwrap_or(0),
+            race: race.clone(),
+            wetness_step,
+            rain_level,
+            strategy: strategy_snap,
+            auto_prepare,
+            strategy_calls,
+            time_to_pit_entry_s,
+            past_pit_entry,
+            lang: lang_code,
+        };
+        let events = self.strategy.controller.tick(&tick);
+        if events.is_empty() {
+            return;
+        }
+
+        let sim_id = tool.sim().or_else(|| sim.map(Sim::id));
+        let game = sim_id.and_then(|s| progress.game_session(s));
+        let client = self.strategy_motivation_client(rt, config);
+        let pit_tool = pit_service.map(|pit| PitTool::with_lock(pit, self.pit_lock.clone()));
+        let seen = self.strategy.seen.clone();
+        let damage = Damage::of_race(&race);
+        let racing = matches!(
+            race.phase.as_deref(),
+            None | Some("green" | "full_course_yellow")
+        );
+        let new_tyres_left = tool.calibration().and_then(|cal| cal.new_tyres_left);
+        let transcript = self.background_transcript(auto_session, sim_id);
+        let pilot_asked = self.pilot_asked;
+        let has_pit = pit_tool.is_some();
+
+        for event in events {
+            let call_id = self.strategy.next_id();
+            let tx = self.strategy.ready_tx.clone();
+            let tool = tool.clone();
+            let client = client.clone();
+            let pit_tool = pit_tool.clone();
+            let seen = seen.clone();
+            let game = game.clone();
+            let transcript = transcript.clone();
+            let handle = rt.spawn(async move {
+                let render = |speech: StrategySpeech, suffix: Option<&'static str>| {
+                    let tool = tool.clone();
+                    let client = client.clone();
+                    let game = game.clone();
+                    let transcript = transcript.clone();
+                    async move {
+                        let skip_llm = client.is_none()
+                            || (speech.priority == CallPriority::Urgent
+                                && speech
+                                    .time_to_pit_entry_s
+                                    .is_some_and(|s| s < URGENT_PIT_DEADLINE_S));
+                        let (snapshot, situation) = if skip_llm {
+                            (String::new(), SituationHeader::unknown())
+                        } else {
+                            tool.strategy_motivation_snapshot().await
+                        };
+                        let mut text = render_strategy_speech(
+                            client.as_deref(),
+                            &speech,
+                            SpeechContext {
+                                sim: sim_id,
+                                game,
+                                style,
+                                has_pit,
+                                has_strategy_engine: true,
+                                corner_names,
+                                pilot_asked,
+                                snapshot,
+                                situation,
+                                transcript,
+                            },
+                            URGENT_MOTIVATION_TIMEOUT,
+                            NORMAL_MOTIVATION_TIMEOUT,
+                        )
+                        .await;
+                        if let Some(extra) = suffix
+                            && !extra.is_empty()
+                        {
+                            text = format!("{text} {extra}");
+                        }
+                        let _ = tx.send(speech.to_queued_call(call_id, text));
+                    }
+                };
+
+                match event {
+                    ControllerEvent::PrepareAndSpeak {
+                        setup,
+                        fallback_plans,
+                        fuel_only,
+                        press_anyway,
+                        speech,
+                    } => {
+                        let mut speech = speech;
+                        let mut suffix = None;
+                        if let Some(pit) = pit_tool {
+                            let to_finish = tool.to_finish().await.unwrap_or_default();
+                            let preparer = LivePitPreparer {
+                                pit,
+                                seen,
+                                pit_stops: race.pit_stops,
+                                damage,
+                                racing,
+                                to_finish,
+                                new_tyres_left,
+                            };
+                            let result = execute_prepare_with_fallback(
+                                &preparer,
+                                setup,
+                                &fallback_plans,
+                                fuel_only,
+                                press_anyway,
+                            )
+                            .await;
+                            if !result.failed_fields.is_empty() {
+                                tool.pit_menu_changed();
+                                if let Some(s) = &mut speech {
+                                    if result.prepared.held_back {
+                                        s.kind = StrategySpeechKind::PitPrepFailed {
+                                            fields: result.failed_fields.clone(),
+                                        };
+                                    } else {
+                                        suffix = Outcome::Incomplete.words(&s.lang);
+                                    }
+                                }
+                            } else if let (Some(applied), Some(s)) =
+                                (result.applied_compound, &mut speech)
+                            {
+                                match &mut s.kind {
+                                    StrategySpeechKind::BoxNow { compound, .. } => {
+                                        *compound = Some(applied);
+                                    }
+                                    StrategySpeechKind::ApproachingStop { compound, .. } => {
+                                        *compound = applied;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(speech) = speech {
+                            render(speech, suffix).await;
+                        }
+                    }
+                    ControllerEvent::CancelStop { speech } => {
+                        if let Some(pit) = pit_tool {
+                            autopit::cancel_request(pit).await;
+                        }
+                        if let Some(speech) = speech {
+                            render(speech, None).await;
+                        }
+                    }
+                    ControllerEvent::Speak(speech) => {
+                        render(speech, None).await;
+                    }
+                }
+            });
+            self.strategy.tasks.push(handle);
+        }
     }
 
     /// Has the commentary follow the session: it starts and stops its worker, and tells it about
@@ -1576,11 +1885,17 @@ impl Engineer {
         }
         let hearing = (self.hearing)
             .is_some_and(|released| self.now().saturating_duration_since(released) < HEARING_WAIT);
+        let strategy_running = self
+            .tool
+            .as_ref()
+            .is_some_and(EngineerTool::has_strategy_engine)
+            && self.progress.as_ref().is_some_and(|p| p.race.is_some())
+            && *config.get().strategy_calls();
         let quiet = QuietState {
-            analyst_running: self.analyst.is_running(),
+            analyst_running: strategy_running,
             analyst_call_active: calling,
             turn_active: self.turn.is_some() || self.scheduled.is_some() || self.talking || hearing,
-            recent_analyst_rival_stop_s: self.analyst.last_rival_stop_s(),
+            recent_analyst_rival_stop_s: None,
             ..self.quiet
         };
         let lease = self.cloud_lease(rt);
@@ -1681,48 +1996,38 @@ impl Engineer {
         self.reply(remark.text, Some(t!("engineer.detail_commentary").into()));
     }
 
-    /// Takes in what the race analyst published: a proactive call goes to be synthesized and
-    /// waits in the scheduler, replacing any waiting; a newer brief with another call drops it
-    fn analyst_event(
+    /// Enqueues a proactive strategy call to be synthesized and parked in the scheduler,
+    /// replacing any waiting call.
+    fn enqueue_strategy_call(
         &mut self,
         rt: &Handle,
         config: &Config,
         synth: &mut Synthesizer,
-        event: AnalystEvent,
+        call: QueuedCall,
     ) {
-        match event {
-            AnalystEvent::BriefChanged { .. } => {
-                if let Some(outcome) = self.scheduler.drop_proactive() {
-                    self.report(outcome);
-                }
-                self.drop_waiting_calls(|_, _| true);
-            }
-            AnalystEvent::Call(call) => {
-                // One call waits at a time: the newer one replaces any not yet started
-                self.drop_waiting_calls(|_, _| true);
-                // The commentary makes way for it, at once for an urgent one
-                self.drop_waiting_remark();
-                if call.candidate.priority == CallPriority::Urgent {
-                    self.drop_answers(|playback| playback.remark.is_some());
-                }
-                let asked = (ArrayStr::from_str(&call.candidate.lang))
-                    .unwrap_or_else(|| self.language(config));
-                // It can't be said aloud
-                let Some(lang) = self.voice(config, asked) else {
-                    self.report(CallOutcome {
-                        id: call.id,
-                        status: CallStatus::Dropped,
-                    });
-                    return;
-                };
-                let speech = self.synthesize_once(rt, config, synth, lang, call.candidate.text.clone());
-                let id = call.id;
-                if let Some(outcome) = self.scheduler.enqueue_proactive(call, self.now()) {
-                    self.report(outcome);
-                }
-                self.synthesizing.push((Parked::Call(id), speech));
-            }
+        // One call waits at a time: the newer one replaces any not yet started
+        self.drop_waiting_calls(|_, _| true);
+        // The commentary makes way for it, at once for an urgent one
+        self.drop_waiting_remark();
+        if call.candidate.priority == CallPriority::Urgent {
+            self.drop_answers(|playback| playback.remark.is_some());
         }
+        let asked = (ArrayStr::from_str(&call.candidate.lang))
+            .unwrap_or_else(|| self.language(config));
+        // It can't be said aloud
+        let Some(lang) = self.voice(config, asked) else {
+            self.report(CallOutcome {
+                id: call.id,
+                status: CallStatus::Dropped,
+            });
+            return;
+        };
+        let speech = self.synthesize_once(rt, config, synth, lang, call.candidate.text.clone());
+        let id = call.id;
+        if let Some(outcome) = self.scheduler.enqueue_proactive(call, self.now()) {
+            self.report(outcome);
+        }
+        self.synthesizing.push((Parked::Call(id), speech));
     }
 
     /// The proactive calls in the line, or on their way to it, that haven't started and `which`
@@ -1735,12 +2040,11 @@ impl Engineer {
         });
     }
 
-    /// What became of a proactive call, for the race analyst
+    /// Records what became of a proactive strategy call
     fn report(&mut self, outcome: CallOutcome) {
         log::info!("Proactive call {}: {}", outcome.id, outcome.status.as_str());
         #[cfg(test)]
-        self.outcomes.push(outcome.clone());
-        self.analyst.report_call_outcome(outcome);
+        self.outcomes.push(outcome);
     }
 
     /// A proactive call started playing: the analyst hears it was, and the transcript and chat
@@ -2063,7 +2367,7 @@ impl Engineer {
                 matches!(s.model.provider(), ModelProvider::BonoCloud) && s.db == db
             });
             if trial_not_asked {
-                if self.proactive_lease.take().is_some() && !self.analyst.draws_on_lease() {
+                if self.proactive_lease.take().is_some() {
                     lease.clear_game_on(rt);
                 }
             } else if !(access.is_none() && live_cloud_conversation) {
@@ -2121,16 +2425,10 @@ impl Engineer {
         proactive.held.warm(game);
     }
 
-    /// Whether the signed-in account may use the race analyst, as last asked
-    pub fn analyst_entitled(&self) -> bool {
-        self.analyst.entitled()
-    }
-
-    /// The spotter just said `text` (in English), about a car alongside if `traffic`: neither the
-    /// race analyst nor the commentary repeats it
+    /// The spotter just said `text` (in English), about a car alongside if `traffic`: the
+    /// commentary doesn't repeat it
     pub fn notify_spotter_call(&self, text: String, traffic: bool) {
-        self.commentary.spotter_called(text.clone(), traffic);
-        self.analyst.spotter_called(text);
+        self.commentary.spotter_called(text, traffic);
     }
 
     /// Applies a finished turn's changes to the requests, at the newest progress. Those that
@@ -2384,10 +2682,9 @@ impl Engineer {
             }
             self.drop_waiting_calls(|_, _| true);
             self.drop_waiting_remark();
-            // The game's over (or rotated to a new weekend): so is its lease. The race analyst
-            // stops first, so a wake of its can't start the lease again for the old game, and so
-            // does the commentary.
-            self.analyst.stop();
+            // The game's over (or rotated to a new weekend): reset the strategy runner and stop
+            // commentary before clearing the lease.
+            self.strategy.reset();
             self.commentary.stop();
             self.proactive_lease = None;
             self.cloud_access = None;
@@ -2671,18 +2968,11 @@ impl Engineer {
         let phrase = acknowledgement::phrase(&lang);
         // Pushed a little early, to be heard on time once it's synthesized
         let acknowledge = phrase.zip(self.acknowledge_delay());
-        // What the pilot tells that the telemetry can't show (Bono Cloud's `wake_analyst`, in
-        // races) goes to the race analyst running now, if any, as of the race when they asked
-        let race = self.progress.as_ref().and_then(|p| p.race.as_ref());
-        // The analyst's normal call written before the question goes unsaid: the answer is the
-        // fresher word, and the call may only repeat it (as a damage call after "any damage?")
-        if let Some(race) = race {
+        // Any normal proactive strategy call written before the pilot's question goes unsaid: the
+        // engineer's live answer is fresher.
+        if let Some(race) = self.progress.as_ref().and_then(|p| p.race.as_ref()) {
             self.pilot_asked_s = Some(race.session_time_s);
         }
-        let analyst_wake = self.analyst.remark_sender().map(|tx| {
-            let (lap, session_time_s) = race.map_or((0, 0.0), |r| (r.lap, r.session_time_s));
-            (tx, lap, session_time_s)
-        });
         // Questions steering the turn join it, so the notes are told once. The language is told
         // last, after the question (and its snapshot) and after each tool result: by the answer,
         // the skill, the telemetry and often earlier answers are all in English
@@ -2693,8 +2983,6 @@ impl Engineer {
         let task = Task::spawn(async move {
             // Shared by the model's text and the timer, never locked across an await
             let acknowledgement = std::sync::Mutex::new(Acknowledgement::new());
-            // Bono Cloud's `wake_analyst`, sent once the turn is over (see `HeldRemark`)
-            let held = std::sync::Mutex::new(None::<HeldRemark>);
             let say = |text: Option<String>| {
                 let Some(text) = text else {
                     return;
@@ -2733,28 +3021,7 @@ impl Engineer {
                         AnswerEvent::Unanswered => acknowledgement.tools(true),
                         // Bono Cloud's: Hard's acknowledgement, written for the question
                         AnswerEvent::Ack(phrase) => server_ack(phrase),
-                        AnswerEvent::Meta {
-                            escalated,
-                            wake_analyst,
-                            ..
-                        } => {
-                            // Not sent yet: the engineer is yet to answer it, and the analyst
-                            // mustn't repeat what the answer says or does. Cancel any older wake in
-                            // flight now so it can't finish mid-turn and fight the pilot's order.
-                            if let Some(text) = wake_analyst
-                                && let Some((wake, lap, session_time_s)) = &analyst_wake
-                            {
-                                wake.cancel_wake();
-                                *held.lock().unwrap() = Some(HeldRemark {
-                                    to: wake.clone(),
-                                    remark: PilotRemark {
-                                        lap: *lap,
-                                        session_time_s: *session_time_s,
-                                        text: text.to_owned(),
-                                        answered: None,
-                                    },
-                                });
-                            }
+                        AnswerEvent::Meta { escalated, .. } => {
                             // Easy handed the turn to Hard without a word: acknowledged now, as
                             // Hard takes a while (unless something was said already)
                             match escalated {
@@ -2806,15 +3073,6 @@ impl Engineer {
             };
             let mut acknowledgement = acknowledgement.into_inner().unwrap();
             say(acknowledgement.end());
-            // The remark for the analyst goes with what the pilot heard of the answer (dropped
-            // here, it's sent; a turn that failed or was refused leaves it without)
-            if let Some(mut held) = held.into_inner().unwrap()
-                && let Ok((reply, ..)) = &result
-                && reply.stop != StopReason::Refusal
-            {
-                let heard = acknowledgement.heard().unwrap_or(&reply.text);
-                held.remark.answered = Some(heard.to_owned()).filter(|h| !h.trim().is_empty());
-            }
             // Next turns are told what the pilot heard: not one that failed or was refused.
             // Questions Hard took as it worked were asked with the first, and answered together.
             if let Ok((reply, _, steered)) = &result
@@ -3059,11 +3317,9 @@ impl Engineer {
                 }
             }
         }
-        // Bono Cloud's no longer picked (or the game stopped), and the race analyst doesn't draw
-        // on the lease (it isn't running, or Bono Cloud halted it): the lease isn't needed until
-        // one of them asks again
+        // Bono Cloud's no longer picked (or the game stopped): the lease isn't needed until asked
+        // again
         if (sim.is_none() || !matches!(config.get().model.provider(), ModelProvider::BonoCloud))
-            && !self.analyst.draws_on_lease()
             && let Some((_, lease)) = &self.cloud_lease
         {
             lease.end_on(rt);
@@ -3079,22 +3335,11 @@ impl Engineer {
 
         // Before a turn's changes are applied, at the newest progress
         self.follow_progress();
-        let analyst_was_running = self.analyst.is_running();
-        for event in self.follow_race(rt, sim.as_deref(), config) {
-            self.analyst_event(rt, config, synth, event);
-        }
-        // Run after `follow_race` so `analyst.draws_on_lease()` reflects this frame's state.
+        self.follow_race(rt, sim.as_deref(), config, synth);
         self.follow_cloud_lease(rt, sim.is_some(), config);
-        // The race analyst was turned off, the account signed out, or its worker stopped: any
-        // proactive call still waiting doesn't play later
-        let signed_out = self
-            .account
-            .as_ref()
-            .is_some_and(|account| matches!(account.status(), Status::SignedOut));
-        if !*config.get().race_analyst()
-            || signed_out
-            || (analyst_was_running && !self.analyst.is_running())
-        {
+        // Strategy calls were turned off: drop any parked proactive call. Signing out does NOT
+        // stop the local deterministic strategy controller (it falls back to local i18n speech).
+        if !*config.get().strategy_calls() {
             if let Some(outcome) = self.scheduler.drop_proactive() {
                 self.report(outcome);
             }
@@ -3759,10 +4004,8 @@ impl Engineer {
 
         self.stop();
         self.schedule.clear();
-        let workers_released = [
-            ("race analyst", self.analyst.quit()),
-            ("commentary", self.commentary.quit()),
-        ];
+        self.strategy.reset();
+        let workers_released = [("commentary", self.commentary.quit())];
         self.proactive_lease = None;
         self.cloud_access = None;
         let lease = self.cloud_lease.take().map(|(_, lease)| lease);
@@ -3992,8 +4235,6 @@ impl SessionState {
         let message = message + &notes;
         let asked = tool::asked_at(SystemTime::now());
         let (snapshot, situation) = self.tool.answer_snapshot(pit.as_ref()).await;
-        // Only the analyst of a race in Le Mans Ultimate is woken
-        let wakes = self.sim == "lmu" && situation.session_type == "race";
         let request = AnswerRequest {
             turn_id: format!("turn-{:032x}", rand::random::<u128>()),
             mode,
@@ -4006,16 +4247,6 @@ impl SessionState {
             transcript: lock(&self.transcript).for_answer(),
             question: format!("{message}\n\n{asked}"),
             snapshot: format!("{snapshot}\n\n{pending_text}"),
-        };
-        let on_event = &mut |event: AnswerEvent<'_>| match event {
-            AnswerEvent::Meta {
-                route, escalated, ..
-            } if !wakes => on_event(AnswerEvent::Meta {
-                route,
-                escalated,
-                wake_analyst: None,
-            }),
-            event => on_event(event),
         };
         let reply = self
             .answers
@@ -7152,11 +7383,11 @@ mod tests {
     }
 
     impl Scripted {
-        /// The race analyst publishes `event`
-        fn analyst_says(&mut self, event: AnalystEvent) {
+        /// Enqueues a proactive strategy call on the engineer
+        fn strategy_says(&mut self, call: QueuedCall) {
             let _entered = self.runtime.enter();
             let (config, synth) = (&self.config, &mut self.synth);
-            (self.engineer).analyst_event(self.runtime.handle(), config, synth, event);
+            (self.engineer).enqueue_strategy_call(self.runtime.handle(), config, synth, call);
         }
 
         /// Runs one of the app's frames, the spotter `busy` saying a call or not
@@ -7184,7 +7415,7 @@ mod tests {
         let mut scripted = Scripted::recorded_with(VOICES);
         scripted.engineer.track = Some(braking());
         let call = proactive_call(1, proactive::CallPriority::Normal);
-        scripted.analyst_says(AnalystEvent::Call(call));
+        scripted.strategy_says(call);
         // Synthesized in the pilot's language, in one piece
         let synthesis = scripted.engineer.synthesis.as_ref().unwrap();
         let last = synthesis.last().unwrap();
@@ -7223,14 +7454,14 @@ mod tests {
         // No voice
         let mut scripted = Scripted::recorded();
         let call = proactive_call(1, proactive::CallPriority::Normal);
-        scripted.analyst_says(AnalystEvent::Call(call.clone()));
+        scripted.strategy_says(call.clone());
         assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
         assert!(scripted.engineer.synthesizing.is_empty());
 
         // Its synthesis failed
         let mut scripted = Scripted::recorded_with(VOICES);
         scripted.engineer.track = Some(straight());
-        scripted.analyst_says(AnalystEvent::Call(call));
+        scripted.strategy_says(call);
         scripted.synthesized(Err(anyhow::anyhow!("no voice model")));
         scripted.until("taken in", |s| s.engineer.synthesizing.is_empty());
         assert_eq!(scripted.engineer.outcomes, [dropped(1)]);
@@ -7264,7 +7495,7 @@ mod tests {
             let mut scripted = Scripted::recorded_with(VOICES);
             scripted.engineer.track = Some(straight());
             scripted.engineer.pilot_asked_s = Some(105.0);
-            scripted.analyst_says(AnalystEvent::Call(proactive_call(1, priority)));
+            scripted.strategy_says(proactive_call(1, priority));
             scripted.synthesized(Ok(piece()));
             let played = no_speaker(&scripted.engineer);
             scripted.until("taken in", |s| s.engineer.synthesizing.is_empty());
@@ -7283,7 +7514,7 @@ mod tests {
                 let mut scripted = Scripted::recorded_with(VOICES);
                 scripted.engineer.track = Some(braking());
                 let call = proactive_call(1, proactive::CallPriority::Normal);
-                scripted.analyst_says(AnalystEvent::Call(call));
+                scripted.strategy_says(call);
                 if synthesized {
                     scripted.synthesized(Ok(piece()));
                 }
@@ -7368,18 +7599,15 @@ mod tests {
         assert_eq!(engineer.line.len(), 2);
         assert!(engineer.outcomes.is_empty());
 
-        // A newer brief, a newer call, the game stopping: only one call is ever waiting
-        for how in ["brief", "call", "game stopped"] {
+        // A newer call or the game stopping: only one call is ever waiting
+        for how in ["call", "game stopped"] {
             let mut scripted = Scripted::recorded_with(VOICES);
             scripted.engineer.track = Some(straight());
             call_behind_an_answer(&mut scripted.engineer);
             match how {
-                "brief" => scripted.analyst_says(AnalystEvent::BriefChanged {
-                    call: "stay out".into(),
-                }),
                 "call" => {
                     let call = proactive_call(2, proactive::CallPriority::Normal);
-                    scripted.analyst_says(AnalystEvent::Call(call));
+                    scripted.strategy_says(call);
                 }
                 _ => {
                     let _entered = scripted.runtime.enter();
@@ -7447,24 +7675,123 @@ mod tests {
     }
 
     #[test]
-    fn disabling_race_analyst_drops_parked_proactive_call() {
+    fn disabling_strategy_calls_drops_parked_strategy_call() {
         let mut scripted = Scripted::recorded_with(VOICES);
         scripted.engineer.track = Some(braking());
-        scripted.analyst_says(AnalystEvent::Call(proactive_call(
+        scripted.strategy_says(proactive_call(
             11,
             proactive::CallPriority::Normal,
-        )));
+        ));
         scripted.synthesized(Ok(piece()));
         scripted.frame();
         assert!(scripted.engineer.outcomes.is_empty());
 
-        // Turning off the race analyst drops the parked call instead of playing it on a straight
+        // Turning off strategy calls drops the parked call instead of playing it on a straight
         let played = no_speaker(&scripted.engineer);
-        (scripted.config).update(|raw| raw.race_analyst.set(false));
+        (scripted.config).update(|raw| raw.strategy_calls.set(false));
         scripted.engineer.track = Some(straight());
         scripted.frame();
         assert_eq!(no_speaker(&scripted.engineer), played);
         assert_eq!(scripted.engineer.outcomes, [dropped(11)]);
+    }
+
+    #[test]
+    fn offline_signed_out_race_still_runs_controller_and_autopit() {
+        use crate::sim::pit::{PitMenu, PitService, Resolved, StopOutcome, tests::menu};
+        use crate::sqlite::Database;
+        use std::sync::atomic::Ordering;
+
+        struct RecordingPit {
+            requested: AtomicU32,
+        }
+
+        impl PitService for RecordingPit {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                Ok(menu())
+            }
+
+            fn write(&self, _menu: &PitMenu, _change: &Resolved) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn takes_stop_requests(&self) -> bool {
+                true
+            }
+
+            fn request_stop(&self, request: bool) -> anyhow::Result<StopOutcome> {
+                if request {
+                    self.requested.fetch_add(1, Ordering::SeqCst);
+                    Ok(StopOutcome::Requested)
+                } else {
+                    Ok(StopOutcome::Cancelled)
+                }
+            }
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let rt = runtime.handle().clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = bono_sim::recorder::Recorder::new(dir.path()).unwrap();
+        recorder.flush();
+        let path = recorder.active_path().unwrap();
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(Database::read_only(Arc::new(path)), one, one);
+        let pit = Arc::new(RecordingPit {
+            requested: AtomicU32::new(0),
+        });
+        let mut sim = crate::sim::lmu_recording(pool, Some(pit.clone()));
+
+        // Signed-out account (`None`), Bono Cloud default provider, Spanish voice configured.
+        let config = Config::from_raw(
+            serde_json::from_str(r#"{"voices":{"es":"voices/es.onnx"},"spoken_language":"es"}"#)
+                .unwrap(),
+        );
+        let mut synth = Synthesizer::new(&rt, &crate::config::RawConfig::default());
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.synthesis = Some(Vec::new());
+        engineer.track = Some(straight());
+        engineer.follow_recording(&rt, Some(&mut *sim), true);
+        assert!(engineer.tool.as_ref().unwrap().has_strategy_engine());
+
+        // Inject a live race tick with a flat tyre (no account, no lease, no network).
+        engineer.progress = Some(Progress {
+            seq: 1,
+            epoch: Some(1),
+            session_type: Some("race".into()),
+            race: Some(tool::RaceNow {
+                session_time_s: 120.0,
+                lap: 5,
+                phase: Some("green".into()),
+                tire_flat_or_detached: true,
+                front_compound: Some("Medium".into()),
+                rear_compound: Some("Medium".into()),
+                ..tool::RaceNow::default()
+            }),
+            ..Progress::default()
+        });
+
+        // Drive follow_race until the async autopit + localized fallback call completes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engineer.synthesis.as_ref().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "offline controller never emitted localized call"
+            );
+            engineer.follow_race(&rt, Some(&*sim), &config, &mut synth);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Pit stop was requested via autopit without any account or cloud lease.
+        assert_eq!(pit.requested.load(Ordering::SeqCst), 1);
+        assert!(engineer.cloud_lease.is_none());
+        let spoken = engineer.synthesis.as_ref().unwrap().last().unwrap();
+        assert_eq!(spoken.lang, arrstr!("es"));
+        assert_eq!(spoken.text, t!("radio.strategy_box_flat": "es"));
+
+        runtime.block_on(engineer.quit(&rt)).unwrap();
+        drop(recorder);
     }
 
     fn remark(id: u64) -> QueuedCommentary {
@@ -7666,11 +7993,11 @@ mod tests {
             }
         }
 
-        // The analyst's urgent call cuts in too; a normal one waits for its end
+        // Strategy urgent call cuts in too; a normal one waits for its end
         for (priority, cut) in [(CallPriority::Urgent, true), (CallPriority::Normal, false)] {
             let mut scripted = Scripted::recorded_with(VOICES);
             playing(&mut scripted.engineer, remark(1));
-            scripted.analyst_says(AnalystEvent::Call(proactive_call(1, priority)));
+            scripted.strategy_says(proactive_call(1, priority));
             assert_eq!(scripted.engineer.line.is_empty(), cut);
         }
     }
@@ -8979,64 +9306,21 @@ mod tests {
     }
 
     #[test]
-    fn v2_wake_analyst_forwards_remark_nonblocking() {
-        const REMARK: &str = "Pilot reports front left feels dead.";
-        // Only a race in Le Mans Ultimate wakes it
-        for (race, sim) in [(true, "lmu"), (true, "test"), (false, "lmu")] {
-            let mut scripted = match race {
-                true => Scripted::cloud(),
-                false => Scripted::cloud_unrecorded(),
-            };
-            let session = scripted.engineer.session.as_ref().unwrap();
-            session.state.try_lock().unwrap().sim = sim;
-            let (wake, mut woken) = analyst::worker::RemarkSender::channel();
-            scripted.engineer.analyst.listen_for_remarks(wake);
-            scripted.ask("The front left feels dead.");
-            scripted.acts.send(Act::Meta(Route::Easy, false, Some(REMARK))).unwrap();
-            scripted.acts.send(Act::Write("Copy, I'll watch it.")).unwrap();
-            scripted.until("said", |s| s.answer().is_some());
-            // Held while the engineer answers, so the analyst hears what was said
-            assert!(scripted.engineer.is_thinking());
-            assert!(woken().is_none(), "race: {race}, {sim}");
-            scripted.finish(Act::Say("Copy, I'll watch it.".into()));
-            // Woken once the answer is done, only in a race, told what the pilot heard
-            match race && sim == "lmu" {
-                true => {
-                    let remark = woken().unwrap();
-                    assert_eq!(remark.text, REMARK);
-                    assert_eq!(remark.answered.as_deref(), Some("Copy, I'll watch it."));
-                }
-                false => assert!(woken().is_none(), "race: {race}, {sim}"),
-            }
-            assert!(woken().is_none(), "race: {race}, {sim}");
-            if !race {
-                // Nothing recorded to read: the engineer is told it has no telemetry
-                let request = &scripted.requests()[0];
-                let snapshot = format!(
-                    "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{}\n[END UNTRUSTED TELEMETRY \
-                     SNAPSHOT]\n\n{NO_REQUESTS}",
-                    tool::SNAPSHOT_UNAVAILABLE
-                );
-                assert_eq!(request.snapshot, snapshot);
-                assert_eq!(request.situation, tool::SituationHeader::unknown());
-            }
-        }
-    }
-
-    #[test]
-    fn v2_wake_analyst_remark_still_sent_when_the_turn_fails() {
-        const REMARK: &str = "Pilot reports front left feels dead.";
-        let mut scripted = Scripted::cloud();
-        let session = scripted.engineer.session.as_ref().unwrap();
-        session.state.try_lock().unwrap().sim = "lmu";
-        let (wake, mut woken) = analyst::worker::RemarkSender::channel();
-        scripted.engineer.analyst.listen_for_remarks(wake);
+    fn v2_unrecorded_session_sends_snapshot_unavailable() {
+        let mut scripted = Scripted::cloud_unrecorded();
         scripted.ask("The front left feels dead.");
-        scripted.acts.send(Act::Meta(Route::Hard, false, Some(REMARK))).unwrap();
-        scripted.finish(Act::Fail);
-        // Nothing was said to the pilot, but what they told the analyst still reaches it
-        let remark = woken().unwrap();
-        assert_eq!((remark.text.as_str(), remark.answered), (REMARK, None));
+        scripted.acts.send(Act::Meta(Route::Easy, false, None)).unwrap();
+        scripted.acts.send(Act::Write("Copy, I'll watch it.")).unwrap();
+        scripted.until("said", |s| s.answer().is_some());
+        scripted.finish(Act::Say("Copy, I'll watch it.".into()));
+        let request = &scripted.requests()[0];
+        let snapshot = format!(
+            "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{}\n[END UNTRUSTED TELEMETRY \
+             SNAPSHOT]\n\n{NO_REQUESTS}",
+            tool::SNAPSHOT_UNAVAILABLE
+        );
+        assert_eq!(request.snapshot, snapshot);
+        assert_eq!(request.situation, tool::SituationHeader::unknown());
     }
 
     #[test]
@@ -9704,7 +9988,7 @@ mod tests {
         let config = Config::from_raw(
             serde_json::from_value(json!({
                 "model": {"provider": "ollama"},
-                "race_analyst": false,
+                "strategy_calls": false,
                 "proactive_commentary": false
             }))
             .unwrap(),
@@ -10146,7 +10430,7 @@ mod tests {
             let config = Config::from_raw(
                 serde_json::from_value(json!({
                     "model": {"provider": "bono_cloud"},
-                    "race_analyst": false,
+                    "strategy_calls": false,
                     "proactive_commentary": false
                 }))
                 .unwrap(),

@@ -123,21 +123,21 @@
         "en": "The engineer speaks up on the straights, without being asked, about your pace, your rivals, your tyres and your mistakes. In practice, qualifying and races",
         "es": "El ingeniero habla en las rectas, sin que le preguntes, sobre tu ritmo, tus rivales, tus neumáticos y tus errores. En entrenamientos, clasificación y carreras"
     },
-    "engineer.race_analyst": {
-        "en": "Race analyst",
-        "es": "Analista de carrera"
+    "engineer.strategy_calls": {
+        "en": "Strategy calls",
+        "es": "Llamadas de estrategia"
     },
-    "engineer.race_analyst_hover": {
-        "en": "In Le Mans Ultimate races, the race analyst follows the race in the background on Bono Cloud and keeps the engineer's strategy up to date. It uses your plan's race analyst allowance",
-        "es": "En las carreras de Le Mans Ultimate, el analista de carrera sigue la carrera en segundo plano en Bono Cloud y mantiene al día la estrategia del ingeniero. Usa la asignación de analista de carrera de tu plan"
+    "engineer.strategy_calls_hover": {
+        "en": "In Le Mans Ultimate races, Bono runs its local strategy engine and calls pit stops, tyre switches and damage alerts on the radio",
+        "es": "En las carreras de Le Mans Ultimate, Bono ejecuta su motor local de estrategia y te avisa por radio de paradas en boxes, cambios de neumáticos y daños"
     },
     "engineer.auto_prepare_pit_stops": {
         "en": "Prepare pit stops",
         "es": "Preparar paradas en boxes"
     },
     "engineer.auto_prepare_pit_stops_hover": {
-        "en": "When the race analyst calls a stop, Bono sets its fuel, tyres and repair in the pit menu, and keeps the fuel to the flag up to date each lap. Never while you're in the pit lane, and never a setting you changed yourself before the stop",
-        "es": "Cuando el analista de carrera pide una parada, Bono pone su combustible, neumáticos y reparación en el menú de boxes, y mantiene al día el combustible hasta la bandera en cada vuelta. Nunca mientras estás en el pit lane, ni un ajuste que hayas cambiado tú antes de la parada"
+        "en": "When Bono calls or pre-stages a strategy stop, it sets fuel and tyres in the pit menu and keeps the fuel to the flag up to date each lap. Never while you're in the pit lane, and never a setting you changed yourself before the stop",
+        "es": "Cuando Bono avisa o prepara una parada de estrategia, ajusta el combustible y los neumáticos en el menú de boxes y mantiene al día el combustible hasta la bandera en cada vuelta. Nunca mientras estás en el pit lane, ni un ajuste que hayas cambiado tú antes de la parada"
     },
     "spotter": {
         "en": "Spotter",

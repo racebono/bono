@@ -29,9 +29,6 @@ pub struct CallCheckState {
     pub rain_level: u8,
 }
 
-/// Temporary compatibility alias while legacy analyst code is retired
-pub type BriefCheckState = CallCheckState;
-
 /// A change in the race that makes a queued proactive call stale, written as a tag
 /// (`"fcy_ends"`, `"after_laps:3"`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +103,7 @@ impl From<InvalidateTag> for String {
 }
 
 /// Why a proactive call candidate can't be spoken as written
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallValidationError {
     EmptyProactiveCall,
@@ -115,6 +113,7 @@ pub enum CallValidationError {
     ProactiveCallTooLong(usize),
 }
 
+#[cfg(test)]
 impl fmt::Display for CallValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -133,13 +132,16 @@ impl fmt::Display for CallValidationError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for CallValidationError {}
 
 /// Most words a proactive call may take, so it stays terse and fits on a straight
+#[cfg(test)]
 pub const MAX_CALL_WORDS: usize = 40;
 
 /// Characters a proactive call may not contain besides control characters: it's spoken as is,
 /// so no markdown or symbols
+#[cfg(test)]
 const UNSPOKEN: [char; 4] = ['*', '#', '`', '/'];
 
 /// The oldest a proactive call may get before it's dropped unsaid, in session or wall-clock
@@ -157,8 +159,6 @@ pub struct ProactiveThresholds {
     pub weather_forecast_min: f64,
     /// ...and at least this unlikely under the scenarios the plan was made with (0-1)
     pub weather_plan_min: f64,
-    /// A rival's stop surprises when the strategy engine gave it less than this chance (0-1)
-    pub rival_surprise_max_prob: f64,
     /// Races the current root must have simulated before a new leading move can hold within it
     pub flip_min_races: usize,
     /// Published snapshots in a row of the current root the new move must lead, unless the root has
@@ -187,7 +187,6 @@ impl Default for ProactiveThresholds {
         Self {
             weather_forecast_min: 0.75,
             weather_plan_min: 0.85,
-            rival_surprise_max_prob: 0.15,
             flip_min_races: 256,
             flip_min_snapshots: 2,
             lead_pos_z: 2.0,
@@ -209,11 +208,6 @@ impl ProactiveThresholds {
     pub fn weather_is_surprising(&self, s: &Surprise) -> bool {
         s.forecast >= self.weather_forecast_min
             && s.plan.is_some_and(|plan| plan >= self.weather_plan_min)
-    }
-
-    /// Whether a rival's stop, given this chance by the strategy engine, surprised it
-    pub fn rival_stop_is_surprising(&self, prob: f64) -> bool {
-        prob < self.rival_surprise_max_prob
     }
 
     /// Whether a paired lead stands clear of the noise, in places or in time. With no other call
@@ -317,6 +311,7 @@ pub struct ProactiveCallCandidate {
     pub invalidate_when: Vec<InvalidateTag>,
 }
 
+#[cfg(test)]
 impl ProactiveCallCandidate {
     /// Checks the call can be spoken as is.
     pub fn validate(&self) -> Result<(), CallValidationError> {
@@ -340,8 +335,8 @@ pub struct QueuedCall {
     /// Counts up through the race, to match its outcome to it
     pub id: u64,
     pub candidate: ProactiveCallCandidate,
-    /// The race when the wake's digest was built, to check its deadline and tags against
-    pub baseline: BriefCheckState,
+    /// The race when the call was built, to check its deadline and tags against
+    pub baseline: CallCheckState,
     pub baseline_session_time_s: f64,
     /// The strategy engine's leading call it follows (see `call_text`), when it says to follow
     /// the engine on a flip: dropped once the engine leads with another
@@ -353,7 +348,6 @@ pub struct QueuedCall {
 /// What became of a proactive call
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallStatus {
-    Pending,
     /// It started playing
     Played,
     /// It was dropped before it started
@@ -363,7 +357,6 @@ pub enum CallStatus {
 impl CallStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Pending => "pending",
             Self::Played => "played",
             Self::Dropped => "dropped",
         }
@@ -450,12 +443,7 @@ impl StrategyFlipTracker {
         *self = Self::new(self.thresholds.clone());
     }
 
-    /// The call the brief covers (see `call_text`), once there is one
-    pub fn committed_move(&self) -> Option<&str> {
-        self.committed_move.as_deref()
-    }
-
-    /// The brief now covers `move_id` (see `call_text`), whether it leaves on wets (`leaves_on_wets`),
+    /// The controller now covers `move_id` (see `call_text`), whether it leaves on wets (`leaves_on_wets`),
     /// and its projected next stop: flips are counted from them
     pub fn commit(
         &mut self,

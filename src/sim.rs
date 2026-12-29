@@ -714,6 +714,32 @@ pub(crate) fn recording(pool: Pool) -> Box<Sim> {
     Box::new(Sim::always_running(Recording(pool), "Test", "test"))
 }
 
+/// A running LMU simulator backed by `pool` and an optional mock pit service, for tests.
+#[cfg(test)]
+pub(crate) fn lmu_recording(pool: Pool, pit: Option<Arc<dyn pit::PitService>>) -> Box<Sim> {
+    struct LmuRecording {
+        pool: Pool,
+        pit: Option<Arc<dyn pit::PitService>>,
+    }
+
+    impl Simulator for LmuRecording {
+        fn database(&mut self, running: bool) -> Option<&Pool> {
+            running.then_some(&self.pool)
+        }
+        fn apply(&mut self, _: &SimulatorSettings) {}
+        fn clear(&mut self) {}
+        fn pit(&self) -> Option<Arc<dyn pit::PitService>> {
+            self.pit.clone()
+        }
+    }
+
+    Box::new(Sim::always_running(
+        LmuRecording { pool, pit },
+        "Le Mans Ultimate",
+        "lmu",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -257,7 +257,8 @@ macro_rules! settings {
         $(#[$meta:meta])*
         $vis:vis struct $name:ident {
             $(
-                $(#[$field_meta:meta])*
+                $(#[doc = $doc:literal])*
+                $(#[serde($($serde_attr:tt)*)])*
                 $field_vis:vis $field:ident: $ty:ty = $default:expr,
             )*
         }
@@ -274,7 +275,8 @@ macro_rules! settings {
         #[derive(Clone, Default, Serialize, Deserialize)]
         $vis struct $name {
             $(
-                $(#[$field_meta])*
+                $(#[doc = $doc])*
+                $(#[serde($($serde_attr)*)])*
                 #[serde(default, skip_serializing_if = "Setting::is_default")]
                 $field_vis $field: Setting<$ty>,
             )*
@@ -287,7 +289,7 @@ macro_rules! settings {
 
         impl $name {
             $(
-                $(#[$field_meta])*
+                $(#[doc = $doc])*
                 pub fn $field(&self) -> &$ty {
                     static DEFAULT: std::sync::LazyLock<$ty> = std::sync::LazyLock::new(|| $default);
                     self.$field.get_or(&DEFAULT)
@@ -368,10 +370,11 @@ settings! {
         pub engineer_style: EngineerStyle = EngineerStyle::Spicy,
         /// Whether the engineer speaks up unasked about the session (pace, rivals, the car)
         pub proactive_commentary: bool = true,
-        /// Whether the race analyst runs in races, for accounts whose Bono Cloud plan has it
-        pub race_analyst: bool = true,
-        /// Whether the race analyst's stops are prepared in the pit menu (LMU): fuel, tyres and
-        /// repair set before the stop, and the fuel to the flag kept up to date each lap
+        /// Whether the engineer makes proactive strategy calls in races (LMU)
+        #[serde(alias = "race_analyst")]
+        pub strategy_calls: bool = true,
+        /// Whether Bono prepares strategy stops in the pit menu (LMU): fuel and tyres set before
+        /// the stop, and fuel to the flag kept up to date each lap
         pub auto_prepare_pit_stops: bool = true,
         /// The engineer's reply language; the pilot's language when `None`.
         pub spoken_language: Option<ArrayStr<2>> = None,
@@ -1219,5 +1222,20 @@ mod tests {
         let saved = load_config(&path).await.unwrap();
         assert_eq!(saved.locale(), "en-US");
         assert_eq!(saved.voices(), config.get().voices());
+    }
+
+    #[test]
+    fn legacy_race_analyst_false_migrates_to_strategy_calls_false() {
+        let defaults = RawConfig::default();
+        assert!(*defaults.strategy_calls());
+
+        let legacy: RawConfig = serde_json::from_str(r#"{"race_analyst": false}"#).unwrap();
+        assert!(!*legacy.strategy_calls());
+        let saved = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(saved.get("strategy_calls"), Some(&serde_json::json!(false)));
+        assert!(saved.get("race_analyst").is_none());
+
+        let modern: RawConfig = serde_json::from_str(r#"{"strategy_calls": false}"#).unwrap();
+        assert!(!*modern.strategy_calls());
     }
 }

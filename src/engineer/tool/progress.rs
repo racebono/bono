@@ -19,8 +19,10 @@ pub enum ConditionState {
     Failed,
 }
 
-/// Whether the analyst's brief still holds
+/// Wire-compatibility stub for `/api/cloud/v1/answer`'s `situation.brief_status` until the cloud
+/// backend retires the field; desktop always sends [`BriefStatus::Absent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum BriefStatus {
     Fresh,
     /// Something it was to be dropped on has happened, and a new one is on its way

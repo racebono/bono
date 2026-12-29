@@ -12,7 +12,6 @@
 use super::pulse::{FlyingLap, PulseWatch, pulse_sample};
 use super::*;
 use crate::engineer::{
-    analyst::{brief::BriefSnapshot, digest::RivalDigestLine},
     scheduler::{self, TrackWindows},
     weather::{
         LEVELS, STEPS, history,
@@ -271,10 +270,6 @@ CREATE TABLE setup_changes (
     new_value TEXT,
     source TEXT, session_time_s REAL
 );
-CREATE TABLE brief_now (
-    as_of_lap INTEGER, as_of_session_time_s REAL, wake_trigger TEXT, posture TEXT, stale INTEGER,
-    brief_text TEXT
-);
 CREATE TABLE strategy_now (
     kind TEXT, rank INTEGER, subject TEXT, vehicle_id INTEGER, summary TEXT, at_s REAL,
     use_per_lap REAL, use_unit TEXT, laps_to_floor REAL, residual_s REAL, damage_s REAL,
@@ -472,55 +467,8 @@ fn insert(conn: &Connection, table: &str, columns: Columns) -> rusqlite::Result<
     Ok(())
 }
 
-/// The analyst's latest brief, as its one row in `brief_now`
-#[derive(Clone, Debug, PartialEq)]
-pub struct BriefRow {
-    pub as_of_lap: i64,
-    pub as_of_session_time_s: f64,
-    /// What woke the analyst (e.g. `full_course_yellow`)
-    pub trigger: String,
-    pub posture: String,
-    pub stale: bool,
-    /// The brief as the answer path reads it ([`BriefSnapshot::render_text`])
-    pub brief_text: String,
-}
-
-impl BriefRow {
-    pub fn new(snapshot: &BriefSnapshot, stale: bool) -> Self {
-        Self {
-            as_of_lap: snapshot.baseline.lap.into(),
-            as_of_session_time_s: snapshot.as_of_session_time_s,
-            trigger: snapshot.trigger.clone(),
-            posture: snapshot.brief.posture.as_str().into(),
-            stale,
-            brief_text: snapshot.render_text(stale),
-        }
-    }
-}
-
-/// Puts `row` in `brief_now` in place of the brief there, or empties it
-fn set_brief(conn: &Connection, row: Option<BriefRow>) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    conn.execute("DELETE FROM brief_now", [])?;
-    if let Some(row) = row {
-        insert(
-            conn,
-            "brief_now",
-            vec![
-                ("as_of_lap", Value::Integer(row.as_of_lap)),
-                ("as_of_session_time_s", real(Some(row.as_of_session_time_s))),
-                ("wake_trigger", Value::Text(row.trigger)),
-                ("posture", Value::Text(row.posture)),
-                ("stale", flag(row.stale)),
-                ("brief_text", Value::Text(row.brief_text)),
-            ],
-        )?;
-    }
-    tx.commit()
-}
-
-/// The player's race now, for the race analyst's wake gate: none before the player's car, its
-/// lap and the session time are in the tables of how things are now
+/// The player's race now, for the deterministic strategy controller: none before the player's car,
+/// its lap and the session time are in the tables of how things are now
 fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
     let Some(r) = row(
         conn,
@@ -580,28 +528,6 @@ pub(super) fn body_severity(zones: Option<&str>) -> u32 {
     (zones.into_iter().flat_map(|zones| zones.split(", ")))
         .filter_map(|zone| zone.rsplit_once(' ')?.1.parse::<u32>().ok())
         .sum()
-}
-
-/// The race as the analyst's digest reads it, from the tables of how things are now
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AnalystRace {
-    pub track: String,
-    /// The player's lap
-    pub lap: u32,
-    pub sector: u8,
-    pub class_pos: u32,
-    /// e.g. `72:10 left, 14 laps left`
-    pub time_or_laps_left: String,
-    /// `weather_now`'s row; none until the water is followed
-    pub weather: Option<String>,
-    /// The event's tyre rules, if it has any
-    pub tyre_rules: Option<String>,
-    /// `strategy_now`'s rows in words, a line each: none before the strategy engine has any
-    pub strategy: Option<String>,
-    /// The other cars of the player's class
-    pub rivals: Vec<RivalDigestLine>,
-    /// What to leave the box with to reach the flag, boxing at the end of this lap
-    pub to_finish: ToFinish,
 }
 
 /// What to leave the box with to reach the flag when boxing at the end of this lap, at today's
@@ -679,143 +605,6 @@ fn to_finish(conn: &Connection, margin_laps_override: Option<f64>) -> rusqlite::
 /// The most laps a race counts as having: LMU gives timed races a huge lap limit
 pub(super) const MAX_RACE_LAPS: i64 = 10_000;
 
-/// The race for the analyst's digest
-fn analyst_race(conn: &Connection, margin_laps_override: Option<f64>) -> anyhow::Result<AnalystRace> {
-    let me = row(
-        conn,
-        "SELECT r.track, r.time_left_s, r.max_laps, r.leader_laps_completed, c.lap, c.sector, \
-         c.class_position, c.vehicle_class \
-         FROM race_state r JOIN cars_now c ON c.is_player = 1",
-        [],
-    )?
-    .context("the player's car isn't in the session yet")?;
-    let mut left = Vec::new();
-    if let Some(time) = me.f("time_left_s").filter(|time| *time > 0.0) {
-        left.push(format!("{} left", clock(time)));
-    }
-    if let (Some(max), Some(done)) = (me.i("max_laps"), me.i("leader_laps_completed"))
-        && (1..MAX_RACE_LAPS).contains(&max)
-    {
-        left.push(format!("{} laps left", (max - done).max(0)));
-    }
-    let count = |r: &Row, name| r.i(name).and_then(|n| u32::try_from(n).ok());
-
-    let weather_columns = [
-        "label",
-        "rain_level",
-        "raining",
-        "wetness_step_pct",
-        "track_c",
-        "rain_in_10_min_pct",
-        "rain_in_30_min_pct",
-        "dry_in_30_min_pct",
-        "median_wetness_in_30_min_pct",
-        "forecast_score",
-        "plan_score",
-    ];
-    let weather = row(
-        conn,
-        &format!("SELECT {} FROM weather_now", weather_columns.join(", ")),
-        [],
-    )?
-    .map(|w| {
-        (weather_columns.iter())
-            .filter_map(|name| match w.value(name)? {
-                Value::Text(text) => Some(format!("{name} {text}")),
-                Value::Real(x) => Some(format!("{name} {}", real_text(*x))),
-                Value::Integer(n) => Some(format!("{name} {n}")),
-                Value::Null | Value::Blob(_) => None,
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
-
-    let tyre_rules = rows(
-        conn,
-        "SELECT name, session_type, value FROM rules_now \
-         WHERE name LIKE '%tire%' OR name LIKE '%tyre%'",
-        [],
-    )?
-    .iter()
-    .map(|r| {
-        let session = r.text("session_type").unwrap_or("every session");
-        let value = r.text("value").unwrap_or("?");
-        format!("{} {value} ({session})", r.text("name").unwrap_or("?"))
-    })
-    .collect::<Vec<_>>();
-
-    // As the answer path reads them (`summary`), in the order `feed::write_strategy_now` writes
-    let mut strategy = rows(
-        conn,
-        "SELECT kind, summary FROM strategy_now ORDER BY CASE kind \
-         WHEN 'calibration' THEN 0 WHEN 'pace' THEN 1 WHEN 'search' THEN 2 WHEN 'plan' THEN 3 \
-         ELSE 4 END, rank, rowid",
-        [],
-    )?
-    .iter()
-    .map(|r| {
-        let (kind, summary) = (
-            r.text("kind").unwrap_or("?"),
-            r.text("summary").unwrap_or(""),
-        );
-        format!("{kind}: {summary}")
-    })
-    .collect::<Vec<_>>();
-    // The calibration comes in every session, before the race's first plans
-    if !strategy.is_empty() && !strategy.iter().any(|line| line.starts_with("plan: ")) {
-        strategy.push(
-            "plan: none yet, the strategy engine hasn't published plans for this race".into(),
-        );
-    }
-
-    let rivals = rows(
-        conn,
-        "SELECT c.vehicle_id, c.class_position, c.car_number, c.team, c.race_gap_to_player_s, \
-         c.front_compound, c.rear_compound, c.pit_stops, c.last_lap_s, \
-         (SELECT d.name FROM drivers_now d WHERE d.vehicle_id = c.vehicle_id \
-         ORDER BY d.last_seen_s DESC LIMIT 1) AS driver \
-         FROM cars_now c WHERE c.is_player = 0 AND c.vehicle_class IS ? \
-         AND c.class_position IS NOT NULL",
-        [me.text("vehicle_class")],
-    )?
-    .iter()
-    .filter_map(|r| {
-        Some(RivalDigestLine {
-            class_pos: count(r, "class_position")?,
-            car_number: r.text("car_number").unwrap_or("?").to_owned(),
-            vehicle_id: r.i("vehicle_id"),
-            name: (r.text("driver").or(r.text("team")))
-                .unwrap_or("unknown")
-                .to_owned(),
-            gap_to_us_s: r.f("race_gap_to_player_s").unwrap_or(f64::NAN),
-            compound: compound_label(r.text("front_compound"), r.text("rear_compound"))
-                .unwrap_or_else(|| "unknown".into()),
-            summary: format!(
-                "pit stops {}, last lap {}",
-                int(r.i("pit_stops")),
-                fmt_lap(r.f("last_lap_s"))
-            ),
-        })
-    })
-    .collect();
-
-    Ok(AnalystRace {
-        track: me.text("track").unwrap_or("unknown").to_owned(),
-        lap: count(&me, "lap").unwrap_or(0),
-        sector: (me.i("sector").and_then(|n| u8::try_from(n).ok())).unwrap_or(0),
-        class_pos: count(&me, "class_position").unwrap_or(0),
-        time_or_laps_left: match left.is_empty() {
-            true => "time and laps left unknown".into(),
-            false => left.join(", "),
-        },
-        weather,
-        tyre_rules: (!tyre_rules.is_empty()).then(|| tyre_rules.join("; ")),
-        strategy: (!strategy.is_empty()).then(|| strategy.join("\n")),
-        rivals,
-        to_finish: to_finish(conn, margin_laps_override)?,
-    })
-}
-
 // --------------------------------------------------------------------------- the thread
 
 /// What's asked of the thread.
@@ -824,15 +613,8 @@ pub(super) enum Job {
         query: String,
         limit: Option<usize>,
     },
-    /// The analyst's `sql`: of the derived tables only (see [`Data::analyst_sql`])
-    AnalystSql {
-        query: String,
-        limit: usize,
-    },
-    /// Mirrors the analyst's brief into `brief_now`, or empties it
-    SetBrief(Option<BriefRow>),
-    /// The race for the analyst's digest
-    AnalystRace,
+    /// What to leave the box with to reach the flag when boxing at the end of this lap
+    ToFinish,
     /// Whether a scheduled request's condition holds now
     Condition {
         query: String,
@@ -854,8 +636,8 @@ pub(super) enum Answer {
     /// Whether a condition returned a row, and the last progress snapshot published by then: a
     /// later one was measured after it
     Holds(Option<bool>, u64, Option<i64>),
-    /// The race for the analyst's digest
-    AnalystRace(Box<AnalystRace>),
+    /// What to leave the box with to reach the flag
+    ToFinish(ToFinish),
 }
 
 impl Answer {
@@ -881,9 +663,9 @@ impl Answer {
         }
     }
 
-    pub fn analyst_race(self) -> anyhow::Result<AnalystRace> {
+    pub fn to_finish(self) -> anyhow::Result<ToFinish> {
         match self {
-            Self::AnalystRace(race) => Ok(*race),
+            Self::ToFinish(to_finish) => Ok(to_finish),
             _ => bail!("the engineer's data thread answered another question"),
         }
     }
@@ -937,14 +719,6 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                 return;
             }
         };
-        // A connection the recording couldn't be attached to again (see `Data::analyst_sql`) is
-        // opened anew, as one that failed to open is
-        if data.as_ref().is_some_and(|data| data.detached) {
-            data = None;
-            let stale_progress = lock(&shared.progress).take();
-            drop(stale_progress);
-            *lock(&shared.track_now) = None;
-        }
         if data.is_none() {
             match open(&shared.path) {
                 Ok(conn) => {
@@ -957,7 +731,6 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                         conn,
                         stream: Stream::default(),
                         watch: Watch::default(),
-                        detached: false,
                         feed,
                     });
                 }
@@ -977,11 +750,8 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
         };
         match request {
             // Nobody waits for its answer anymore (a dropped turn's lookup): the jobs after it don't
-            // wait for it either. A brief is mirrored all the same: the wake that published it may
-            // have been dropped since, and `brief_now` would otherwise keep the one before.
-            Some(request)
-                if request.reply.is_closed() && !matches!(request.job, Job::SetBrief(_)) =>
-            {
+            // wait for it either.
+            Some(request) if request.reply.is_closed() => {
                 log::debug!("The engineer's data thread skipped a job nobody waits for");
             }
             Some(request) => {
@@ -995,15 +765,7 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                     Job::Sql { query, limit } => {
                         (data.sql(shared, &query, limit, abandoned)).map(Answer::Text)
                     }
-                    Job::AnalystSql { query, limit } => {
-                        (data.analyst_sql(shared, &query, limit, abandoned)).map(Answer::Text)
-                    }
-                    Job::SetBrief(row) => (set_brief(&data.conn, row))
-                        .map(|()| Answer::Text(String::new()))
-                        .map_err(anyhow::Error::new),
-                    Job::AnalystRace => {
-                        (data.analyst_race(shared)).map(|race| Answer::AnalystRace(Box::new(race)))
-                    }
+                    Job::ToFinish => data.to_finish(shared).map(Answer::ToFinish),
                     Job::Condition { query } => {
                         let seq = data.watch.seq;
                         // Checked in the epoch the tables are of: `condition` refuses any other
@@ -1094,9 +856,6 @@ struct Data {
     conn: Connection,
     stream: Stream,
     watch: Watch,
-    /// The recording couldn't be attached again after the analyst's query: the thread opens a
-    /// new connection
-    detached: bool,
     /// Feeds the strategy engine, when the tool runs one
     feed: Option<feed::Feed>,
 }
@@ -1190,70 +949,17 @@ impl Data {
         result
     }
 
-    /// The race for the analyst's digest, read from the tables of how things are now once
-    /// they've caught up with the recording
-    fn analyst_race(&mut self, shared: &Shared) -> anyhow::Result<AnalystRace> {
+    /// What to leave the box with to reach the flag, read from the current stint table once caught up
+    fn to_finish(&mut self, shared: &Shared) -> anyhow::Result<ToFinish> {
         self.catch_up(shared);
         if let Some(note) = self.stream.refresh_if_stale(&self.conn, shared)? {
-            log::debug!("The analyst's race is read from incomplete tables: {note}");
+            log::debug!("To-finish fuel read from incomplete tables: {note}");
         }
         let margin = shared
             .strategy
             .as_ref()
             .and_then(|h| h.orders().fuel_margin_laps);
-        analyst_race(&self.conn, margin)
-    }
-
-    /// Runs the analyst's `query` on the derived tables alone (no raw telemetry), as `sql` runs
-    /// the model's but without `PRAGMA` or `pragma_*` functions.
-    ///
-    /// The recording is detached while it runs so no statement (including `NATURAL JOIN` and
-    /// `USING`, for which SQLite builds join columns without invoking `SQLITE_READ`) can read it;
-    /// [`authorize_analyst`] still keeps the query read-only and forbids `ATTACH` / `PRAGMA`.
-    fn analyst_sql(
-        &mut self,
-        shared: &Shared,
-        query: &str,
-        limit: usize,
-        abandoned: impl Fn() -> bool + Send + 'static,
-    ) -> anyhow::Result<String> {
-        let query = match read_only(query) {
-            Ok(query)
-                if !without_leading_comments(query)
-                    .to_lowercase()
-                    .starts_with("pragma") =>
-            {
-                query
-            }
-            _ => bail!("only SELECT / WITH queries are allowed"),
-        };
-        self.catch_up(shared);
-        let note = match self.stream.refresh_if_stale(&self.conn, shared) {
-            Ok(note) => note,
-            Err(e) => Some(format!("{e:#}")),
-        };
-
-        let conn = &self.conn;
-        // No statement prepared against the recording outlives its attachment: the cached ones are
-        // finalized (`Connection::flush_prepared_statement_cache`), and prepared afresh once it's
-        // back. SQLite recompiles a statement as it steps after a schema change
-        // (https://sqlite.org/c3ref/prepare.html), but doesn't say a DETACH and ATTACH is one.
-        conn.flush_prepared_statement_cache();
-        conn.execute("DETACH DATABASE recording", [])?;
-        let (header, limit) = (derived_header(&self.stream), Some(limit));
-        let result = guarded_with(conn, authorize_analyst, || {
-            run_query(conn, &header, query, limit, note.as_deref(), abandoned)
-        });
-        // Whatever the query did
-        if let Err(e) = attach(conn, &shared.path) {
-            log::warn!("The engineer's data thread couldn't attach the recording again: {e}");
-            self.detached = true;
-        } else {
-            // Re-attaching resets SQLite's per-attachment `data_version` counter.
-            self.stream.refreshed = None;
-            self.stream.standings_ver = None;
-        }
-        result
+        Ok(to_finish(&self.conn, margin)?)
     }
 
     /// Whether a condition holds now: checked as `sql` runs a query, against the tables as of now.
@@ -1719,23 +1425,6 @@ fn without_leading_comments(mut query: &str) -> &str {
     }
 }
 
-/// What the analyst's query may do while `recording` is detached: read-only access to the
-/// in-memory derived tables without `PRAGMA` or `pragma_*` table-valued functions.
-fn authorize_analyst(context: AuthContext<'_>) -> Authorization {
-    match context.action {
-        AuthAction::Read { table_name, .. }
-            if table_name.to_ascii_lowercase().starts_with("pragma_") =>
-        {
-            Authorization::Deny
-        }
-        AuthAction::Select
-        | AuthAction::Read { .. }
-        | AuthAction::Function { .. }
-        | AuthAction::Recursive => Authorization::Allow,
-        _ => Authorization::Deny,
-    }
-}
-
 /// What the model's query may do. Nothing but reading: not even in the in-memory tables, or
 /// through a `PRAGMA` changing how the connection works, which this thread's writes depend on.
 fn authorize(context: AuthContext<'_>) -> Authorization {
@@ -1821,18 +1510,6 @@ fn recording_header(conn: &Connection, stream: &Stream) -> String {
             out,
             "-- the lap and corner tables are still reading the session (up to telemetry row {} of {latest}): their figures are partial",
             stream.cursor
-        );
-    }
-    out
-}
-
-/// The same for the analyst's, which can't read the recording: only whether they're partial.
-fn derived_header(stream: &Stream) -> String {
-    let mut out = String::new();
-    if stream.behind || stream.failed {
-        say!(
-            out,
-            "-- the lap and corner tables are still reading the session: their figures are partial"
         );
     }
     out
@@ -15691,76 +15368,10 @@ mod tests {
         assert!(table_info.iter().any(|row| row[1] == "\"stint_id\""));
     }
 
-    fn sample_brief_row(lap: u32, trigger: &str) -> BriefRow {
-        use crate::engineer::analyst::brief::{
-            Brief, BriefCheckState, BriefSnapshot, InvalidateTag, Posture,
-        };
-        let snapshot = BriefSnapshot {
-            as_of_session_time_s: 1800.0,
-            trigger: trigger.into(),
-            baseline: BriefCheckState {
-                lap,
-                under_fcy: true,
-                pit_stops: 0,
-                wetness_step: 0,
-                rain_level: 0,
-            },
-            box_this_lap: false,
-            brief: Brief {
-                posture: Posture::OverrideEngine,
-                call: "Box now under FCY for Mediums.".into(),
-                why: "FCY cuts the pit loss.".into(),
-                pilot_context: None,
-                contingencies: Vec::new(),
-                invalidate_when: vec![InvalidateTag::FcyEnds],
-                invalidate_note: None,
-            },
-        };
-        BriefRow::new(&snapshot, false)
-    }
-
+    /// The deterministic strategy controller reads `progress.race` and `to_finish` from the live
+    /// tables.
     #[tokio::test(flavor = "multi_thread")]
-    async fn set_brief_replaces_single_row_and_clears_on_none() {
-        let (_dir, engineer) = race();
-        let rows = async || {
-            query(
-                &engineer,
-                "SELECT as_of_lap, wake_trigger, posture, stale, brief_text FROM brief_now",
-            )
-            .await
-        };
-        engineer
-            .set_brief(Some(sample_brief_row(10, "full_course_yellow")))
-            .await
-            .unwrap();
-        let first = rows().await;
-        assert_eq!(first.len(), 1, "{first:?}");
-        assert_eq!(
-            first[0][..4],
-            ["10", "\"full_course_yellow\"", "\"override_engine\"", "0"]
-        );
-        assert!(first[0][4].contains("BRIEF as_of=L10"), "{first:?}");
-        engineer
-            .set_brief(Some(sample_brief_row(12, "rival_pitted")))
-            .await
-            .unwrap();
-        let second = rows().await;
-        assert_eq!(second.len(), 1, "{second:?}");
-        assert_eq!(second[0][..2], ["12", "\"rival_pitted\""]);
-        engineer.set_brief(None).await.unwrap();
-        assert!(rows().await.is_empty());
-        // Mirrored even when the wake that published it was dropped before the thread got to it
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        drop(answer);
-        let job = Job::SetBrief(Some(sample_brief_row(14, "our_pit_stop")));
-        engineer.inner.data.send(Request { job, reply }).unwrap();
-        assert_eq!(rows().await[0][..2], ["14", "\"our_pit_stop\""]);
-    }
-
-    /// The race analyst reads the player's race from the tables of how things are now: its wake
-    /// gate's with every progress snapshot, its digest's when it wakes.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_analyst_reads_the_race_from_the_tables_of_how_things_are_now() {
+    async fn progress_race_and_to_finish_read_from_current_tables() {
         let (_dir, engineer) = race();
         engineer.ask(Job::Progress).await.unwrap();
         let progress = engineer.progress().unwrap();
@@ -15770,140 +15381,8 @@ mod tests {
         assert!(!now.under_fcy && !now.tire_flat_or_detached && !now.parts_detached);
         assert_eq!((now.max_damage, now.pit_stops, now.penalties), (0.0, 0, 0));
 
-        let race = engineer.analyst_race().await.unwrap();
-        assert_eq!((race.track.as_str(), race.lap), ("Test Ring", now.lap));
-        assert!(race.time_or_laps_left.ends_with(" left"), "{race:?}");
-        assert_eq!(race.rivals.len(), 1, "{race:?}");
-        let rival = &race.rivals[0];
-        assert_eq!(rival.name, "Lena Fischer");
-        assert_eq!(rival.compound, "Medium");
-        assert!(rival.summary.starts_with("pit stops "), "{rival:?}");
-        assert!(rival.vehicle_id.is_some(), "{rival:?}");
-        // Without a strategy engine, nothing in `strategy_now` to say
-        assert_eq!(race.strategy, None);
-    }
-
-    #[test]
-    fn the_analysts_strategy_is_strategy_now_in_words() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(TABLES).unwrap();
-        conn.execute_batch(
-            "INSERT INTO race_state (track) VALUES ('Test Ring');
-             INSERT INTO cars_now (vehicle_id, is_player, car_number, vehicle_class, \
-                 class_position, lap) \
-             VALUES (1, 1, '22', 'LMP2', 2, 5), (12, 0, '7', 'LMP2', 1, 5);
-             INSERT INTO strategy_now (kind, rank, summary) VALUES \
-                 ('rival', NULL, 'vehicle 12: stops ~L31'), ('plan', 2, '#2 box now'), \
-                 ('plan', 1, '#1 stay out'), ('search', NULL, '1024 races'), \
-                 ('pace', NULL, 'Medium: 100 s'), ('calibration', NULL, 'use 3 L a lap');",
-        )
-        .unwrap();
-        let race = analyst_race(&conn, None).unwrap();
-        assert_eq!(
-            race.strategy.as_deref(),
-            Some(
-                "calibration: use 3 L a lap\npace: Medium: 100 s\nsearch: 1024 races\n\
-                 plan: #1 stay out\nplan: #2 box now\nrival: vehicle 12: stops ~L31"
-            )
-        );
-        // The rival as `score_custom_plan` names it, and as the strategy rows do
-        let rival = &race.rivals[0];
-        assert_eq!(
-            (rival.car_number.as_str(), rival.vehicle_id),
-            ("7", Some(12))
-        );
-
-        // Before the race's first plans, the calibration alone: it says there are none yet
-        conn.execute("DELETE FROM strategy_now WHERE kind <> 'calibration'", [])
-            .unwrap();
-        assert_eq!(
-            analyst_race(&conn, None).unwrap().strategy.as_deref(),
-            Some(
-                "calibration: use 3 L a lap\n\
-                 plan: none yet, the strategy engine hasn't published plans for this race"
-            )
-        );
-
-        conn.execute("DELETE FROM strategy_now", []).unwrap();
-        assert_eq!(analyst_race(&conn, None).unwrap().strategy, None);
-    }
-
-    /// The analyst's `sql` reads the derived tables only: nothing of the recording attached under
-    /// them, however it's named or joined, and no `PRAGMA`. The answer path's `sql` still reads all
-    /// of it, before and after.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn analyst_sql_allows_derived_tables_and_denies_attached_recording_tables() {
-        let (_dir, engineer) = race();
-        engineer.sync().await.unwrap();
-        engineer
-            .set_brief(Some(sample_brief_row(10, "full_course_yellow")))
-            .await
-            .unwrap();
-        let brief = engineer
-            .analyst_sql("SELECT posture, brief_text FROM brief_now".into(), 10)
-            .await
-            .unwrap();
-        assert!(brief.contains("override_engine"), "{brief}");
-        // Nothing about the recording's ids, which it can't read
-        assert!(!brief.contains("vehicle_id"), "{brief}");
-        for allowed in [
-            "SELECT lap FROM lap_stats LIMIT 1",
-            "SELECT * FROM weather_now",
-            "SELECT COUNT(*) FROM cars_now",
-            "WITH laps AS (SELECT lap FROM main.lap_stats) SELECT MAX(lap) FROM laps",
-            "WITH laps AS (SELECT lap FROM main.lap_stats) SELECT COUNT(*) FROM laps",
-        ] {
-            let out = engineer.analyst_sql(allowed.into(), 10).await;
-            assert!(out.is_ok(), "{allowed}: {out:?}");
-        }
-        let laps = engineer
-            .analyst_sql("SELECT lap FROM lap_stats".into(), 2)
-            .await
-            .unwrap();
-        assert!(laps.contains("(stopped at 2 rows)"), "{laps}");
-        for denied in [
-            "SELECT id FROM recording.telemetry LIMIT 1",
-            "SELECT id FROM telemetry LIMIT 1",
-            "SELECT 1 FROM telemetry LIMIT 1",
-            "SELECT COUNT(*) FROM telemetry",
-            "SELECT COUNT(*) FROM RECORDING.Telemetry",
-            "SELECT COUNT(*) FROM (SELECT 1 FROM telemetry)",
-            "SELECT l.lap FROM lap_stats l JOIN telemetry t ON t.id = l.first_id",
-            "SELECT lap FROM lap_stats WHERE first_id IN (SELECT id FROM standings)",
-            "SELECT name FROM recording.sqlite_master",
-            "SELECT COUNT(*) FROM lap_stats NATURAL JOIN telemetry",
-            "SELECT lap_distance FROM (SELECT NULL AS lap_distance) x \
-             FULL JOIN recording.telemetry USING (lap_distance) \
-             WHERE lap_distance IS NOT NULL ORDER BY lap_distance DESC LIMIT 3",
-            "PRAGMA table_info(telemetry)",
-            "SELECT * FROM pragma_table_list",
-        ] {
-            let out = engineer.analyst_sql(denied.into(), 10).await;
-            assert!(out.is_err(), "{denied}: {out:?}");
-            // The answer path's `sql` reads it, the recording attached again: the analyst's alone
-            // can't
-            let answer = engineer
-                .ask(Job::Sql {
-                    query: denied.into(),
-                    limit: Some(10),
-                })
-                .await;
-            assert!(answer.is_ok(), "{denied}");
-        }
-        for denied in [
-            "PRAGMA table_info(lap_stats)",
-            "  /* a comment */ pragma table_list",
-            "ATTACH DATABASE 'other.db' AS recording",
-            "DELETE FROM brief_now",
-            "SELECT 1; DELETE FROM brief_now",
-        ] {
-            let out = engineer.analyst_sql(denied.into(), 10).await;
-            assert!(out.is_err(), "{denied}: {out:?}");
-        }
-        assert_eq!(
-            number(&engineer, "SELECT COUNT(*) FROM brief_now").await,
-            1.0
-        );
+        let to_finish = engineer.to_finish().await.unwrap();
+        assert!(to_finish.fuel_l.is_some() || to_finish.energy_pct.is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -16850,7 +16329,6 @@ mod tests {
             conditions: Mutex::new(Vec::new()),
             weather: Mutex::new(None),
             track_now: Mutex::new(None),
-            brief: Mutex::new(None),
             mood: Mutex::new(None),
             follows_weather: false,
             learning: None,
@@ -16868,7 +16346,6 @@ mod tests {
             conn: open(&shared.path).unwrap(),
             stream: Stream::default(),
             watch: Watch::default(),
-            detached: false,
             feed: None,
         };
         (shared, data)
@@ -19383,7 +18860,6 @@ mod tests {
             conn: timed("open", || open(&path).unwrap()),
             stream: Stream::default(),
             watch: Watch::default(),
-            detached: false,
             feed: None,
         };
 
@@ -19447,10 +18923,6 @@ mod tests {
         let _ = timed("Job::Sql (stale)", || {
             data.sql(&shared, query, None, || false).unwrap()
         });
-        let _ = timed("Job::AnalystSql", || {
-            data.analyst_sql(&shared, query, 50, || false).unwrap()
-        });
-        let _ = timed("refresh_now after AnalystSql", || refresh(&mut data));
 
         // On its own connection, as from the pool
         let quick = bono_sim::recorder::open_read_only(&path).unwrap();
