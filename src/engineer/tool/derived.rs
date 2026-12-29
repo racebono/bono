@@ -530,7 +530,11 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
          c.penalties, c.track_limit_points_left, c.engine_overheating, c.parts_detached, \
          MAX(COALESCE(c.engine_damage, 0), COALESCE(c.transmission_damage, 0), \
          COALESCE(c.aero_damage, 0), COALESCE(c.suspension_damage, 0)) AS max_damage, \
-         c.body_damage, EXISTS (SELECT 1 FROM wheels_now w WHERE w.vehicle_id = c.vehicle_id \
+         COALESCE(c.suspension_damage, 0) AS suspension_damage, \
+         c.body_damage, c.front_compound, c.rear_compound, c.in_pit_lane, \
+         (COALESCE(c.in_garage, 0) <> 0 OR COALESCE(c.finish_status, 'none') <> 'none') \
+         AS finished_or_retired, \
+         EXISTS (SELECT 1 FROM wheels_now w WHERE w.vehicle_id = c.vehicle_id \
          AND (w.flat OR w.detached)) AS tire_flat_or_detached \
          FROM race_state r JOIN cars_now c ON c.is_player = 1",
         [],
@@ -548,6 +552,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         phase: r.text("phase").map(str::to_owned),
         under_fcy: r.b("under_fcy"),
         max_damage: r.f("max_damage").unwrap_or(0.0),
+        suspension_damage: r.f("suspension_damage").unwrap_or(0.0),
         body_damage: body_severity(r.text("body_damage")),
         parts_detached: r.b("parts_detached"),
         tire_flat_or_detached: r.b("tire_flat_or_detached"),
@@ -556,6 +561,16 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         track_limit_points_left: count("track_limit_points_left"),
         in_pit_window: r.b("in_pit_window"),
         pit_stops: count("pit_stops").unwrap_or(0),
+        front_compound: r
+            .text("front_compound")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        rear_compound: r
+            .text("rear_compound")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        in_pit_lane: r.b("in_pit_lane"),
+        finished_or_retired: r.b("finished_or_retired"),
     }))
 }
 

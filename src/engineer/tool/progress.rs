@@ -167,6 +167,8 @@ pub struct RaceNow {
     pub under_fcy: bool,
     /// The most damaged mechanical part (0-1)
     pub max_damage: f64,
+    /// Worst-wheel suspension damage (0-1)
+    pub suspension_damage: f64,
     /// Bodywork damage summed over the zones (1 some, 2 more a zone)
     pub body_damage: u32,
     pub parts_detached: bool,
@@ -178,6 +180,13 @@ pub struct RaceNow {
     /// The pit window is open
     pub in_pit_window: bool,
     pub pit_stops: u32,
+    /// Current front/rear compounds reported for our car
+    pub front_compound: Option<String>,
+    pub rear_compound: Option<String>,
+    /// Whether our car is currently in pit lane
+    pub in_pit_lane: bool,
+    /// Whether our car has finished, DNF'd, been DQ'd, or retired to the garage
+    pub finished_or_retired: bool,
 }
 
 /// The furthest the session clock can step back without the recorder starting a new epoch (see

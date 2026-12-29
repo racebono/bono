@@ -516,12 +516,62 @@ impl Worker {
     }
 }
 
+/// Which kind of unasked Motivation call is being evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotivationKind {
+    /// Optional flavor commentary (`proactive_commentary`); Trial waits for first PTT.
+    Flavor,
+    /// Deterministic strategy / fuel-saving radio call; Trial allowed from lap 1.
+    Strategy,
+}
+
 /// On the trial, only once the pilot used Bono Cloud themselves: commentary never starts it
 fn may_speak(access: CommentaryAccess, pilot_asked: bool) -> bool {
-    match access {
-        CommentaryAccess::Subscriber => true,
-        CommentaryAccess::Trial => pilot_asked,
-        CommentaryAccess::None => false,
+    may_speak_for(MotivationKind::Flavor, access, pilot_asked)
+}
+
+pub(crate) fn may_speak_for(
+    kind: MotivationKind,
+    access: CommentaryAccess,
+    pilot_asked: bool,
+) -> bool {
+    match kind {
+        MotivationKind::Flavor => match access {
+            CommentaryAccess::Subscriber => true,
+            CommentaryAccess::Trial => pilot_asked,
+            CommentaryAccess::None => false,
+        },
+        MotivationKind::Strategy => {
+            matches!(
+                access,
+                CommentaryAccess::Subscriber | CommentaryAccess::Trial
+            )
+        }
+    }
+}
+
+/// Prompt for strategy/fuel-saving Motivation turns: relays the concrete instruction from the
+/// `Moment:` line in 16-22 spoken words, forbidding `[SILENCE]` on urgent pit calls.
+pub(crate) fn strategy_question(moment: &str, urgent: bool) -> String {
+    if urgent {
+        format!(
+            "Moment: {moment}\nRelay the strategy instruction from the Moment line in 16 to 22 \
+             spoken words, plain speech; never reply {SILENCE} on urgent pit calls."
+        )
+    } else {
+        format!(
+            "Moment: {moment}\nRelay the strategy update from the Moment line in 16 to 22 spoken \
+             words, plain speech; do not add unstated pit instructions."
+        )
+    }
+}
+
+/// Validates Easy's strategy Motivation reply (`[SILENCE]` is rejected on urgent calls).
+pub(crate) fn spoken_strategy(reply: &str, urgent: bool) -> Result<String, Unsaid> {
+    match spoken(reply) {
+        Ok(text) => Ok(text),
+        Err(Unsaid::Silence) if urgent => Err(Unsaid::Silence),
+        Err(err) => Err(err),
     }
 }
 
@@ -544,7 +594,7 @@ fn question(summary: &str, spotter_calls: &VecDeque<(Instant, String)>) -> Strin
 
 /// Why Easy's reply isn't said
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Unsaid {
+pub(crate) enum Unsaid {
     /// It replied [`SILENCE`]: the moment isn't worth a word
     Silence,
     Empty,

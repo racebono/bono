@@ -94,6 +94,15 @@ impl Damage {
         )
     }
 
+    pub fn of_race(race: &crate::engineer::tool::RaceNow) -> Self {
+        Self::new(
+            race.max_damage,
+            race.body_damage,
+            race.parts_detached,
+            race.tire_flat_or_detached,
+        )
+    }
+
     /// Whether the car was damaged, or a tyre went flat, since `last`
     pub fn worse_than(&self, last: &Damage) -> bool {
         self.max > last.max

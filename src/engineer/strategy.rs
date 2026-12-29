@@ -5,6 +5,7 @@
 
 pub mod autopit;
 pub mod calibration;
+pub mod controller;
 pub mod digest;
 pub mod math;
 #[cfg(test)]

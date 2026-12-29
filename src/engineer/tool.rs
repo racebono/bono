@@ -476,6 +476,22 @@ impl Engineer {
         (snapshot, situation)
     }
 
+    /// Snapshot trimmed for strategy/fuel-saving Motivation calls (`QUICK`, `SESSION`, `ALERTS`,
+    /// `STRATEGY_NOW`, `STRATEGY`, `DRIVER_PLAN`, `WEATHER_NOW`, `MOOD`).
+    pub async fn strategy_motivation_snapshot(&self) -> (String, SituationHeader) {
+        let (quick, situation) = match self.quick_and_situation().await.map_err(busy_retry) {
+            Ok((quick, situation)) => (filter_strategy_motivation_quick(&quick), situation),
+            Err(e) => {
+                log::warn!("Error reading the engineer's telemetry snapshot: {e:#}");
+                (SNAPSHOT_UNAVAILABLE.to_owned(), SituationHeader::unknown())
+            }
+        };
+        let snapshot = format!(
+            "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\n{quick}\n[END UNTRUSTED TELEMETRY SNAPSHOT]"
+        );
+        (snapshot, situation)
+    }
+
     /// What the data thread last measured for the scheduled requests (see [`Progress`]), without
     /// waiting for it, read to step the schedule through: the next snapshot's `new_epochs` start
     /// after it. `None` until its first snapshot, while its tables catch up with the recording
@@ -3712,6 +3728,28 @@ fn filter_motivation_quick(quick: &str, include_tyres: bool) -> String {
                 || line.starts_with("ALERTS ")
                 || line.starts_with("MOOD ")
                 || (include_tyres && line.starts_with("TYRES "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if kept.is_empty() {
+        quick.trim_end().to_owned()
+    } else {
+        kept
+    }
+}
+
+fn filter_strategy_motivation_quick(quick: &str) -> String {
+    let kept = quick
+        .lines()
+        .filter(|line| {
+            line.starts_with("QUICK ")
+                || line.starts_with("SESSION ")
+                || line.starts_with("ALERTS ")
+                || line.starts_with("STRATEGY_NOW ")
+                || line.starts_with("STRATEGY ")
+                || line.starts_with("DRIVER_PLAN ")
+                || line.starts_with("WEATHER_NOW ")
+                || line.starts_with("MOOD ")
         })
         .collect::<Vec<_>>()
         .join("\n");
