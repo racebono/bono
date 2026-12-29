@@ -419,26 +419,7 @@ fn one_line(text: &str) -> String {
     }
 }
 
-/// `text` with its square brackets (fullwidth ones too) turned into parentheses, so it can't
-/// contain either marker, and into spaces its control characters, unusual whitespace and the
-/// invisible ones that could hide text from a reader: zero-width, bidirectional and tag
-/// characters. The analyst worker cleans its tools' results with it too.
-pub(crate) fn unbracket(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '[' | '\u{FF3B}' => '(',
-            ']' | '\u{FF3D}' => ')',
-            '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}' => ' ',
-            c if c.is_control() || (c.is_whitespace() && c != ' ') => ' ',
-            c => c,
-        })
-        .collect()
-}
+pub(crate) use crate::engineer::tool::unbracket;
 
 /// A number, or NaN for `null` (as `serde_json` writes NaN)
 #[cfg(test)]

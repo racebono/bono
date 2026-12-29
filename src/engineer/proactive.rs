@@ -4,7 +4,6 @@
 //! Pure rules and types: nothing here waits, reads the database or talks to the model.
 
 use super::{
-    analyst::brief::{BriefCheckState, BriefValidationError, InvalidateTag},
     strategy::{
         LeadDelta, Move,
         search::{StopForecast, StrategySnapshot},
@@ -15,6 +14,126 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// The parts of the race that proactive call invalidation tags are checked against
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CallCheckState {
+    /// Our car's lap
+    pub lap: u32,
+    pub under_fcy: bool,
+    /// Our car's completed pit stops
+    pub pit_stops: u32,
+    /// LMU's wetness step (an index into `weather::STEPS`)
+    pub wetness_step: u8,
+    /// The plugin's rain level (an index into `weather::LEVELS`)
+    pub rain_level: u8,
+}
+
+/// Temporary compatibility alias while legacy analyst code is retired
+pub type BriefCheckState = CallCheckState;
+
+/// A change in the race that makes a queued proactive call stale, written as a tag
+/// (`"fcy_ends"`, `"after_laps:3"`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum InvalidateTag {
+    FcyEnds,
+    FcyStarts,
+    OurPitStop,
+    WetnessStepChange,
+    RainLevelChange,
+    /// This many laps after the call's baseline (at least 1)
+    AfterLaps(u32),
+}
+
+impl InvalidateTag {
+    /// The tag written as `text`, if it is one
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "fcy_ends" => Self::FcyEnds,
+            "fcy_starts" => Self::FcyStarts,
+            "our_pit_stop" => Self::OurPitStop,
+            "wetness_step_change" => Self::WetnessStepChange,
+            "rain_level_change" => Self::RainLevelChange,
+            _ => {
+                let laps: u32 = text.strip_prefix("after_laps:")?.parse().ok()?;
+                if laps == 0 {
+                    return None;
+                }
+                Self::AfterLaps(laps)
+            }
+        })
+    }
+
+    /// Whether the race differs this way between `baseline` and `now`
+    pub(crate) fn fired(self, baseline: &CallCheckState, now: &CallCheckState) -> bool {
+        match self {
+            Self::FcyEnds => baseline.under_fcy && !now.under_fcy,
+            Self::FcyStarts => !baseline.under_fcy && now.under_fcy,
+            Self::OurPitStop => now.pit_stops != baseline.pit_stops,
+            Self::WetnessStepChange => now.wetness_step != baseline.wetness_step,
+            Self::RainLevelChange => now.rain_level != baseline.rain_level,
+            Self::AfterLaps(laps) => now.lap >= baseline.lap.saturating_add(laps),
+        }
+    }
+}
+
+impl fmt::Display for InvalidateTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FcyEnds => f.write_str("fcy_ends"),
+            Self::FcyStarts => f.write_str("fcy_starts"),
+            Self::OurPitStop => f.write_str("our_pit_stop"),
+            Self::WetnessStepChange => f.write_str("wetness_step_change"),
+            Self::RainLevelChange => f.write_str("rain_level_change"),
+            Self::AfterLaps(laps) => write!(f, "after_laps:{laps}"),
+        }
+    }
+}
+
+impl TryFrom<String> for InvalidateTag {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::parse(&text).ok_or_else(|| format!("unknown invalidate_when tag {text:?}"))
+    }
+}
+
+impl From<InvalidateTag> for String {
+    fn from(tag: InvalidateTag) -> Self {
+        tag.to_string()
+    }
+}
+
+/// Why a proactive call candidate can't be spoken as written
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallValidationError {
+    EmptyProactiveCall,
+    /// The proactive call contains this character, which can't be spoken
+    UnspokenCharacter(char),
+    /// The proactive call takes this many words, more than [`MAX_CALL_WORDS`]
+    ProactiveCallTooLong(usize),
+}
+
+impl fmt::Display for CallValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyProactiveCall => f.write_str("the proactive call has no text"),
+            Self::UnspokenCharacter(c) => {
+                write!(
+                    f,
+                    "the proactive call contains {c:?}, which can't be spoken"
+                )
+            }
+            Self::ProactiveCallTooLong(words) => write!(
+                f,
+                "the proactive call takes {words} words, more than {MAX_CALL_WORDS}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CallValidationError {}
 
 /// Most words a proactive call may take, so it stays terse and fits on a straight
 pub const MAX_CALL_WORDS: usize = 40;
@@ -104,7 +223,8 @@ impl ProactiveThresholds {
             return true;
         };
         (lead.pos_mean > self.lead_pos_z * lead.pos_se && lead.pos_mean >= self.lead_pos_min)
-            || (lead.time_s_mean > self.lead_time_z * lead.time_s_se
+            || (lead.pos_mean >= 0.0
+                && lead.time_s_mean > self.lead_time_z * lead.time_s_se
                 && lead.time_s_mean >= self.lead_time_min_s)
     }
 }
@@ -198,18 +318,17 @@ pub struct ProactiveCallCandidate {
 }
 
 impl ProactiveCallCandidate {
-    /// Checks the call can be spoken as is. A bad call is dropped on its own: the brief that came
-    /// with it can still be published.
-    pub fn validate(&self) -> Result<(), BriefValidationError> {
+    /// Checks the call can be spoken as is.
+    pub fn validate(&self) -> Result<(), CallValidationError> {
         if self.text.trim().is_empty() {
-            return Err(BriefValidationError::EmptyProactiveCall);
+            return Err(CallValidationError::EmptyProactiveCall);
         }
         if let Some(c) = (self.text.chars()).find(|c| c.is_control() || UNSPOKEN.contains(c)) {
-            return Err(BriefValidationError::UnspokenCharacter(c));
+            return Err(CallValidationError::UnspokenCharacter(c));
         }
         let words = self.text.split_whitespace().count();
         if words > MAX_CALL_WORDS {
-            return Err(BriefValidationError::ProactiveCallTooLong(words));
+            return Err(CallValidationError::ProactiveCallTooLong(words));
         }
         Ok(())
     }
@@ -614,23 +733,32 @@ mod tests {
     }
 
     #[test]
+    fn lead_is_clear_rejects_time_lead_with_negative_position_mean() {
+        let t = ProactiveThresholds::default();
+        assert!(!t.lead_is_clear(Some(delta(-0.04, 0.05, 3.5, 0.5))));
+        assert!(t.lead_is_clear(Some(delta(0.0, 0.05, 3.5, 0.5))));
+        assert!(t.lead_is_clear(Some(delta(0.20, 0.05, 0.2, 0.5))));
+        assert!(t.lead_is_clear(None));
+    }
+
+    #[test]
     fn candidate_validate_rejects_empty_markdown_and_overlong() {
         assert_eq!(
             candidate("  ").validate(),
-            Err(BriefValidationError::EmptyProactiveCall)
+            Err(CallValidationError::EmptyProactiveCall)
         );
         assert_eq!(
             candidate("Box **now**").validate(),
-            Err(BriefValidationError::UnspokenCharacter('*'))
+            Err(CallValidationError::UnspokenCharacter('*'))
         );
         assert_eq!(
             candidate("Box now\nfor wets").validate(),
-            Err(BriefValidationError::UnspokenCharacter('\n'))
+            Err(CallValidationError::UnspokenCharacter('\n'))
         );
         let words = |n: usize| vec!["word"; n].join(" ");
         assert_eq!(
             candidate(&words(41)).validate(),
-            Err(BriefValidationError::ProactiveCallTooLong(41))
+            Err(CallValidationError::ProactiveCallTooLong(41))
         );
         assert_eq!(candidate(&words(40)).validate(), Ok(()));
 

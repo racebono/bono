@@ -3,9 +3,11 @@
 //! calls by.
 
 use crate::engineer::{
-    analyst::brief::BriefCheckState,
     commentary::QueuedCommentary,
-    proactive::{CallDeadline, CallOutcome, CallPriority, CallStatus, MAX_CALL_AGE_S, QueuedCall},
+    proactive::{
+        BriefCheckState, CallDeadline, CallOutcome, CallPriority, CallStatus, MAX_CALL_AGE_S,
+        QueuedCall,
+    },
     tool::call_boxes_now,
 };
 use std::time::Instant;
@@ -914,9 +916,8 @@ mod tests {
 
     // ----------------------------------------------------------------------- the speech scheduler
 
-    use crate::engineer::{
-        analyst::brief::InvalidateTag,
-        proactive::{CallDeadline, CallPriority, ProactiveCallCandidate},
+    use crate::engineer::proactive::{
+        CallDeadline, CallPriority, InvalidateTag, ProactiveCallCandidate,
     };
     use std::time::Duration;
 

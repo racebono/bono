@@ -3,11 +3,13 @@
 //!
 //! Plain Rust over data passed in, keeping no globals.
 
+pub mod autopit;
 pub mod calibration;
 pub mod digest;
 pub mod math;
 #[cfg(test)]
 mod offline;
+pub mod plan;
 pub mod priors;
 pub mod search;
 pub mod simulator;

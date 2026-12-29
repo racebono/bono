@@ -4,8 +4,10 @@
 //! The brief holds standing judgment, not live figures: the answer path reads those from
 //! `strategy_now`, `weather_now` and telemetry alongside it.
 
-pub use crate::engineer::proactive::ProactiveCallCandidate;
-use crate::sim::pit::{CornerMap, Fit};
+pub use crate::engineer::{
+    proactive::{BriefCheckState, InvalidateTag, ProactiveCallCandidate},
+    strategy::autopit::{PitFuelMode, PitSetup},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Write},
@@ -43,82 +45,6 @@ impl Posture {
     }
 }
 
-/// A change in the race that makes the brief stale, written as a tag (`"fcy_ends"`,
-/// `"after_laps:3"`) so the desktop can check it
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub enum InvalidateTag {
-    FcyEnds,
-    FcyStarts,
-    OurPitStop,
-    WetnessStepChange,
-    RainLevelChange,
-    /// This many laps after the brief's (at least 1; a published brief's are limited by
-    /// [`Brief::limit_after_laps`])
-    AfterLaps(u32),
-}
-
-impl InvalidateTag {
-    /// The tag written as `text`, if it is one
-    pub fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "fcy_ends" => Self::FcyEnds,
-            "fcy_starts" => Self::FcyStarts,
-            "our_pit_stop" => Self::OurPitStop,
-            "wetness_step_change" => Self::WetnessStepChange,
-            "rain_level_change" => Self::RainLevelChange,
-            _ => {
-                let laps: u32 = text.strip_prefix("after_laps:")?.parse().ok()?;
-                if laps == 0 {
-                    return None;
-                }
-                Self::AfterLaps(laps)
-            }
-        })
-    }
-
-    /// Whether the race differs this way between `baseline` and `now`. A change that reverts
-    /// (FCY ends, then a new one starts) stops showing here, so `BriefStore` keeps staleness once
-    /// seen.
-    pub(crate) fn fired(self, baseline: &BriefCheckState, now: &BriefCheckState) -> bool {
-        match self {
-            Self::FcyEnds => baseline.under_fcy && !now.under_fcy,
-            Self::FcyStarts => !baseline.under_fcy && now.under_fcy,
-            Self::OurPitStop => now.pit_stops != baseline.pit_stops,
-            Self::WetnessStepChange => now.wetness_step != baseline.wetness_step,
-            Self::RainLevelChange => now.rain_level != baseline.rain_level,
-            Self::AfterLaps(laps) => now.lap >= baseline.lap.saturating_add(laps),
-        }
-    }
-}
-
-impl fmt::Display for InvalidateTag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FcyEnds => f.write_str("fcy_ends"),
-            Self::FcyStarts => f.write_str("fcy_starts"),
-            Self::OurPitStop => f.write_str("our_pit_stop"),
-            Self::WetnessStepChange => f.write_str("wetness_step_change"),
-            Self::RainLevelChange => f.write_str("rain_level_change"),
-            Self::AfterLaps(laps) => write!(f, "after_laps:{laps}"),
-        }
-    }
-}
-
-impl TryFrom<String> for InvalidateTag {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        Self::parse(&text).ok_or_else(|| format!("unknown invalidate_when tag {text:?}"))
-    }
-}
-
-impl From<InvalidateTag> for String {
-    fn from(tag: InvalidateTag) -> Self {
-        tag.to_string()
-    }
-}
-
 /// The analyst's standing judgment on the race, for the answer path
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Brief {
@@ -146,60 +72,6 @@ pub struct AnalystOutput {
     /// Missing from older Bono Cloud answers.
     #[serde(default)]
     pub pit_setup: Option<PitSetup>,
-}
-
-/// How much fuel or virtual energy the prepared stop leaves with
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PitFuelMode {
-    /// Enough to reach the flag, worked out live by the desktop and kept up to date lap by lap
-    ToFinish,
-    /// A full tank, or 100% energy
-    Full,
-    /// `fuel_leave_l` or `energy_leave_pct`
-    Exact,
-    /// Whatever level the menu has, left as set: it may be a full tank, so it doesn't mean no fuel
-    Keep,
-}
-
-/// The pit menu the analyst wants for the stop it calls or pre-stages.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PitSetup {
-    pub fuel_mode: PitFuelMode,
-    #[serde(default)]
-    pub fuel_leave_l: Option<f64>,
-    #[serde(default)]
-    pub energy_leave_pct: Option<f64>,
-    /// Exact mountable compound name from PIT_MENU_AND_TYRES (e.g. "Wet", "Medium"),
-    /// `"no_change"` to keep the fitted tyres (cancelling any staged change), or null to leave as
-    /// set
-    #[serde(default)]
-    pub tyres: Option<String>,
-    /// Per corner (`fl`, `fr`, `rl`, `rr`), the tyre to fit as PIT_MENU_AND_TYRES lists it, or
-    /// null to keep that corner's; when set it wins over `tyres`
-    #[serde(default)]
-    pub tyres_by_corner: Option<CornerMap<Fit>>,
-    /// Exact repair option as listed under PIT_MENU_AND_TYRES's `repair:` line, or null to leave
-    /// as set
-    #[serde(default)]
-    pub repair: Option<String>,
-    /// True when the stop is for the end of this lap (BoxNow / urgent); false when pre-staging an
-    /// approaching stop
-    pub for_this_lap: bool,
-}
-
-/// The parts of the race the invalidation tags are checked against
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BriefCheckState {
-    /// Our car's lap
-    pub lap: u32,
-    pub under_fcy: bool,
-    /// Our car's completed pit stops
-    pub pit_stops: u32,
-    /// LMU's wetness step (an index into `weather::STEPS`)
-    pub wetness_step: u8,
-    /// The plugin's rain level (an index into `weather::LEVELS`)
-    pub rain_level: u8,
 }
 
 /// A published brief and the race it was written for

@@ -5,9 +5,10 @@
 
 use super::{Engineer, derived::custom_plan_text};
 use crate::{
-    engineer::{
-        analyst::plan::{ServiceArgs, parse_service},
-        strategy::{Move, search::CustomPlan},
+    engineer::strategy::{
+        Move,
+        plan::{ServiceArgs, parse_service},
+        search::CustomPlan,
     },
     provider::ToolHandler,
 };

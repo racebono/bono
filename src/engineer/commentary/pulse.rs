@@ -7,7 +7,7 @@ use super::{
     CommentaryOutcome,
     mood::{MoodNow, MoodState},
 };
-use crate::engineer::{analyst::digest::unbracket, tool::fmt_lap};
+use crate::engineer::tool::{fmt_lap, unbracket};
 
 /// Laps kept to judge the pace by
 const RECENT_LAPS: usize = 8;

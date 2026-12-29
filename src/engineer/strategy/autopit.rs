@@ -9,19 +9,60 @@
 //! aren't taken for the pilot's. What reads or writes the game runs on the runtime, through a
 //! [`PitTool`] that takes turns with the conversation's.
 
-use super::{
-    brief::{PitFuelMode, PitSetup},
-    gate::GateInput,
-};
 use crate::{
-    engineer::{pit::PitTool, strategy::Compound, tool::ToFinish},
+    engineer::{
+        analyst::gate::GateInput,
+        pit::PitTool,
+        strategy::{Compound, FuelTarget, Move, PitServiceChoice, search::PlanSummary},
+        tool::ToFinish,
+    },
     sim::pit::{
         Corner, CornerMap, Fit, NoChangeTag, Number, PitChange, PitMenu, Position, Resolved,
         StopOutcome, Tyre, TyreRequest, check,
     },
 };
 use bono_i18n::t;
+use serde::{Deserialize, Serialize};
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
+
+/// How much fuel or virtual energy the prepared stop leaves with
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PitFuelMode {
+    /// Enough to reach the flag, worked out live by the desktop and kept up to date lap by lap
+    ToFinish,
+    /// A full tank, or 100% energy
+    Full,
+    /// `fuel_leave_l` or `energy_leave_pct`
+    Exact,
+    /// Whatever level the menu has, left as set: it may be a full tank, so it doesn't mean no fuel
+    Keep,
+}
+
+/// The pit menu the strategy controller wants for the stop it calls or pre-stages.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PitSetup {
+    pub fuel_mode: PitFuelMode,
+    #[serde(default)]
+    pub fuel_leave_l: Option<f64>,
+    #[serde(default)]
+    pub energy_leave_pct: Option<f64>,
+    /// Exact mountable compound name from the pit menu (e.g. "Wet", "Medium"),
+    /// `"no_change"` to keep the fitted tyres (cancelling any staged change), or null to leave as
+    /// set
+    #[serde(default)]
+    pub tyres: Option<String>,
+    /// Per corner (`fl`, `fr`, `rl`, `rr`), the tyre to fit, or null to keep that corner's;
+    /// when set it wins over `tyres`
+    #[serde(default)]
+    pub tyres_by_corner: Option<CornerMap<Fit>>,
+    /// Exact repair option as listed under the pit menu's repair row, or null to leave as set
+    #[serde(default)]
+    pub repair: Option<String>,
+    /// True when the stop is for the end of this lap (BoxNow / urgent); false when pre-staging an
+    /// approaching stop
+    pub for_this_lap: bool,
+}
 
 /// Our car's damage, as the latest tick has it
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -35,13 +76,22 @@ pub struct Damage {
 }
 
 impl Damage {
-    pub fn of(race: &GateInput) -> Self {
+    pub fn new(max: f64, body: u32, parts_detached: bool, tire_flat_or_detached: bool) -> Self {
         Self {
-            max: race.max_damage,
-            body: race.body_damage,
-            parts_detached: race.parts_detached,
-            tire_flat_or_detached: race.tire_flat_or_detached,
+            max,
+            body,
+            parts_detached,
+            tire_flat_or_detached,
         }
+    }
+
+    pub fn of(race: &GateInput) -> Self {
+        Self::new(
+            race.max_damage,
+            race.body_damage,
+            race.parts_detached,
+            race.tire_flat_or_detached,
+        )
     }
 
     /// Whether the car was damaged, or a tyre went flat, since `last`
@@ -411,6 +461,113 @@ pub const PREPARE_RETRIES: u32 = 2;
 
 /// The wait before each of those tries, for the game to settle. A guess, not measured.
 pub const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// Builds a [`PitSetup`] from a strategy engine [`PitServiceChoice`]. Leaves `repair: None` when
+/// `respect_game_repair` is true so LMU's own damage selection stands without locale-hardcoded
+/// strings.
+pub fn setup_from_service(
+    service: &PitServiceChoice,
+    for_this_lap: bool,
+    energy_per_lap: Option<f64>,
+    fuel_per_lap: Option<f64>,
+    current_energy_pct: Option<f64>,
+    current_fuel_l: Option<f64>,
+) -> PitSetup {
+    let (fuel_mode, fuel_leave_l, energy_leave_pct) = match service.fuel {
+        FuelTarget::ToFlag => (PitFuelMode::ToFinish, None, None),
+        FuelTarget::Full => (PitFuelMode::Full, None, None),
+        FuelTarget::ShortFillLaps(laps) => {
+            if let Some(per_lap) = energy_per_lap {
+                let target = (laps * per_lap).max(current_energy_pct.unwrap_or(0.0));
+                (PitFuelMode::Exact, None, Some(target.clamp(0.0, 100.0)))
+            } else if let Some(per_lap) = fuel_per_lap {
+                let target = (laps * per_lap).max(current_fuel_l.unwrap_or(0.0));
+                (PitFuelMode::Exact, Some(target.max(0.0)), None)
+            } else {
+                (PitFuelMode::Full, None, None)
+            }
+        }
+    };
+    let all_keep = service.tyres.iter().all(Option::is_none);
+    let matched_new = service.tyres[0]
+        .as_ref()
+        .filter(|first| {
+            first.used_tread_pct.is_none()
+                && service.tyres[1..].iter().all(|t| t.as_ref() == Some(first))
+        })
+        .map(|first| first.compound.name.clone());
+    let (tyres, tyres_by_corner) = if all_keep {
+        (Some("no_change".to_owned()), None)
+    } else if let Some(name) = matched_new {
+        (Some(name), None)
+    } else {
+        let to_fit = |opt: &Option<crate::engineer::strategy::TyreFit>| {
+            opt.as_ref().map(|fit| Fit {
+                compound: fit.compound.name.clone(),
+                used: fit.used_tread_pct.is_some(),
+                tread_pct: fit.used_tread_pct,
+            })
+        };
+        (
+            None,
+            Some(CornerMap {
+                fl: to_fit(&service.tyres[0]),
+                fr: to_fit(&service.tyres[1]),
+                rl: to_fit(&service.tyres[2]),
+                rr: to_fit(&service.tyres[3]),
+            }),
+        )
+    };
+    PitSetup {
+        fuel_mode,
+        fuel_leave_l,
+        energy_leave_pct,
+        tyres,
+        tyres_by_corner,
+        // Never hardcode locale-specific repair text; leave LMU's own repair selection intact.
+        repair: None,
+        for_this_lap,
+    }
+}
+
+/// Walks the top ranked `BoxNow` plans (`#1..=#3`) and picks the highest-ranked one whose tyres
+/// and fuel fit `menu` cleanly (`unavailable.is_empty()`), or returns the failed fields from the
+/// top `BoxNow` plan when none fit.
+pub fn select_compatible_box_plan<'a>(
+    plans: &'a [PlanSummary],
+    menu: &PitMenu,
+    to_finish: &ToFinish,
+    edited: Edited,
+    new_tyres_left: Option<u32>,
+    for_this_lap: bool,
+) -> Result<(&'a PlanSummary, PitSetup), Vec<&'static str>> {
+    let mut first_failed: Option<Vec<&'static str>> = None;
+    for candidate in plans
+        .iter()
+        .filter(|p| matches!(p.r#move, Move::BoxNow(_)))
+        .take(3)
+    {
+        let Move::BoxNow(service) = &candidate.r#move else {
+            continue;
+        };
+        let setup = setup_from_service(
+            service,
+            for_this_lap,
+            to_finish.energy_pct.map(|l| l.per_lap),
+            to_finish.fuel_l.map(|l| l.per_lap),
+            None,
+            None,
+        );
+        let checked = plan(&setup, menu, to_finish, edited, false, new_tyres_left);
+        if checked.unavailable.is_empty() {
+            return Ok((candidate, setup));
+        }
+        if first_failed.is_none() {
+            first_failed = Some(checked.unavailable);
+        }
+    }
+    Err(first_failed.unwrap_or_default())
+}
 
 /// What a prepare came to
 #[derive(Clone, Debug, PartialEq)]
@@ -1397,5 +1554,68 @@ pub(crate) mod tests {
         };
         let prepared = prepare_after_change(&game, &tool, setup, Damage::default()).await;
         assert_eq!((prepared.outcome, game.writes()), (Outcome::Set, 0));
+    }
+
+    #[test]
+    fn select_compatible_box_plan_falls_back_to_second_plan_when_first_compound_unavailable() {
+        use crate::engineer::strategy::search::Expected;
+        let plan_of = |rank, compound: &str| PlanSummary {
+            r#move: Move::BoxNow(PitServiceChoice::new_set(
+                Compound::from_name(compound),
+                FuelTarget::ToFlag,
+            )),
+            rank,
+            expected: Expected {
+                races: 64,
+                pos_mean: 1.0,
+                pos_p10: 1.0,
+                pos_p90: 1.0,
+                time_s_mean: 0.0,
+                time_s_p10: 0.0,
+                time_s_p90: 0.0,
+                laps_mean: 10.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: None,
+            lead_over_distinct_call: None,
+            leaves_on_wets: Some(compound.eq_ignore_ascii_case("Wet")),
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 2,
+            hinges_on: Vec::new(),
+            follows: None,
+            outlap_traffic: None,
+        };
+        let plans = vec![plan_of(1, "Soft"), plan_of(2, "Medium")];
+        // `menu_at` offers Medium and Wet, not Soft
+        let menu = menu_at(100.0);
+        let to_finish = to_finish(60.0, 8.0);
+        let (picked, setup) = select_compatible_box_plan(
+            &plans,
+            &menu,
+            &to_finish,
+            Edited::default(),
+            None,
+            true,
+        )
+        .expect("should fall back to #2 Medium");
+        assert_eq!(picked.rank, 2);
+        assert_eq!(setup.tyres.as_deref(), Some("Medium"));
+        assert!(setup.for_this_lap);
+
+        // When no plan's compound is in the menu, return Err with the failed fields
+        let impossible = vec![plan_of(1, "Soft"), plan_of(2, "Hard")];
+        let err = select_compatible_box_plan(
+            &impossible,
+            &menu,
+            &to_finish,
+            Edited::default(),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err, vec!["tyres"]);
     }
 }

@@ -522,6 +522,28 @@ impl Worker {
         if self.live.is_none() || self.stalled {
             return;
         }
+        let retired_or_finished = self.live.as_ref().is_some_and(|live| {
+            live.race.is_none()
+                && live
+                    .fit
+                    .cars
+                    .iter()
+                    .find(|car| car.is_player)
+                    .is_some_and(|car| {
+                        car.in_garage
+                            || car
+                                .finish_status
+                                .as_deref()
+                                .is_some_and(|status| status != "none")
+                    })
+        });
+        if retired_or_finished {
+            self.search = None;
+            self.prev_best = None;
+            if lock(&self.published.strategy).take().is_some() {
+                self.published.version.fetch_add(1, Ordering::Release);
+            }
+        }
         let (inventory, mountable) = (self.inventory(), self.mountable());
         self.read_pit(started, &inbox);
         let compounds = self.mountable();
@@ -1883,5 +1905,48 @@ mod tests {
         );
         worker.step(inbox3);
         assert!(worker.other_fitted.is_empty());
+    }
+
+    #[test]
+    fn dnf_player_clears_published_strategy_snapshot() {
+        let published = Arc::new(Published::default());
+        let mut worker = Worker::new(None, config(64), published.clone());
+        let state = live("race", 100.0, false);
+        let mut inbox = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(state.clone()),
+                wakes: vec![WakeEvent::PhaseChanged],
+            },
+            &mut inbox,
+        );
+        worker.step(inbox);
+        while worker.refining() {
+            worker.step(Inbox::default());
+        }
+        assert!(
+            lock(&published.strategy).is_some(),
+            "active race should publish a strategy snapshot"
+        );
+
+        // Player DNFs: race becomes None and finish_status is "dnf"
+        let mut dnf_state = state;
+        dnf_state.at_s = 120.0;
+        dnf_state.race = None;
+        dnf_state.fit.cars[0].finish_status = Some("dnf".to_owned());
+        let mut dnf_inbox = Inbox::default();
+        worker.take(
+            WorkerMsg::Live {
+                state: Box::new(dnf_state),
+                wakes: Vec::new(),
+            },
+            &mut dnf_inbox,
+        );
+        worker.step(dnf_inbox);
+        assert!(
+            lock(&published.strategy).is_none(),
+            "DNF must clear any previously published StrategySnapshot"
+        );
+        assert!(worker.search.is_none());
     }
 }

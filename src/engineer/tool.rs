@@ -97,6 +97,27 @@ pub(crate) fn quoted(text: &str, max_chars: usize) -> String {
     escaped
 }
 
+/// `text` with its square brackets (fullwidth ones too) turned into parentheses, so it can't
+/// contain either marker, and into spaces its control characters, unusual whitespace and the
+/// invisible ones that could hide text from a reader: zero-width, bidirectional and tag
+/// characters.
+pub(crate) fn unbracket(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '[' | '\u{FF3B}' => '(',
+            ']' | '\u{FF3D}' => ')',
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}' => ' ',
+            c if c.is_control() || (c.is_whitespace() && c != ' ') => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// Simulator-specific caveats for `sim` (all three when `sim` is `None` or unrecognized).
 pub fn sim_notes(sim: Option<&str>) -> String {
     match sim {
