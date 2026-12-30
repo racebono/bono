@@ -469,6 +469,34 @@ impl Drop for StrategyToolGuard {
     }
 }
 
+/// Builds closed-loop [`LapFeedback`] from the latest completed lap in [`Progress`], waiting until
+/// the sim's lap-validity verdict settles (`invalid: Some(_)`), matching `PulseTracker`.
+fn last_lap_feedback_from_progress(
+    progress: &Progress,
+    uses_energy: bool,
+) -> Option<crate::engineer::strategy::fuel_tracker::LapFeedback> {
+    let ll = progress.last_lap?;
+    let invalid = ll.invalid?;
+    let lap = u32::try_from(ll.lap).ok()?;
+    let clean_green = ll.green && !invalid;
+    let actual_burn = if uses_energy {
+        ll.energy_used_pct
+    } else {
+        ll.fuel_used_l
+    };
+    let obs = progress
+        .last_lap_saving_obs
+        .filter(|&(vid, l, _)| vid == ll.vehicle && l == ll.lap)
+        .map(|(_, _, obs)| obs)
+        .unwrap_or_default();
+    Some(crate::engineer::strategy::fuel_tracker::LapFeedback {
+        lap,
+        clean_green,
+        actual_burn,
+        obs,
+    })
+}
+
 /// Runs the deterministic local [`StrategyController`] on each LMU race progress snapshot while
 /// keeping pit-menu I/O and optional Motivation rendering off the UI thread.
 struct StrategyRunner {
@@ -477,10 +505,14 @@ struct StrategyRunner {
     last_seq: Option<u64>,
     next_call_id: u64,
     last_enqueued_id: u64,
+    last_urgent_id: u64,
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
     ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// In-flight strategy tasks paired with whether the task carries spoken output (`Some(speech)`
+    /// / `Speak`). Pruned only in [`Self::drain_ready`] so a task that pushes a call into
+    /// `ready_rx` and exits before the next `drain_ready` keeps `speech_pending` true.
+    tasks: Vec<(tokio::task::JoinHandle<()>, bool)>,
 }
 
 impl StrategyRunner {
@@ -492,6 +524,7 @@ impl StrategyRunner {
             last_seq: None,
             next_call_id: 1,
             last_enqueued_id: 0,
+            last_urgent_id: 0,
             cached_byok_client: None,
             ready_tx,
             ready_rx,
@@ -502,7 +535,7 @@ impl StrategyRunner {
     /// Aborts all in-flight strategy tasks and returns their handles so callers (`drop_tool` /
     /// `quit`) can await completion off the UI thread before releasing the recording.
     fn reset(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
-        let tasks: Vec<_> = self.tasks.drain(..).collect();
+        let tasks: Vec<_> = self.tasks.drain(..).map(|(task, _)| task).collect();
         for task in &tasks {
             task.abort();
         }
@@ -515,6 +548,7 @@ impl StrategyRunner {
         self.seen = SeenStore::default();
         self.last_seq = None;
         self.last_enqueued_id = 0;
+        self.last_urgent_id = 0;
         self.cached_byok_client = None;
         tasks
     }
@@ -525,16 +559,31 @@ impl StrategyRunner {
         id
     }
 
+    /// Whether any tracked strategy speech task has not yet been pruned by [`Self::drain_ready`].
+    /// Intentionally read-only: pruning happens solely in `drain_ready()` before draining
+    /// `ready_rx`, closing the window where a finished task's call is still unread in `ready_rx`.
+    fn has_speech_task(&self) -> bool {
+        self.tasks.iter().any(|(_, has_speech)| *has_speech)
+    }
+
     /// Drains completed strategy calls, discarding any older call that arrived out of order
-    /// behind a newer call (`call.id < last_enqueued_id`).
+    /// behind a newer call while never allowing a `Normal` call to drop a slower `Urgent` call.
     fn drain_ready(&mut self) -> Vec<QueuedCall> {
-        self.tasks.retain(|task| !task.is_finished());
+        self.tasks.retain(|(task, _)| !task.is_finished());
         let mut ready = Vec::new();
         while let Ok(call) = self.ready_rx.try_recv() {
-            if call.id < self.last_enqueued_id {
-                continue;
+            if call.candidate.priority == CallPriority::Urgent {
+                if call.id < self.last_urgent_id {
+                    continue;
+                }
+                self.last_urgent_id = call.id;
+                self.last_enqueued_id = self.last_enqueued_id.max(call.id);
+            } else {
+                if call.id < self.last_enqueued_id || call.id < self.last_urgent_id {
+                    continue;
+                }
+                self.last_enqueued_id = call.id;
             }
-            self.last_enqueued_id = call.id;
             ready.push(call);
         }
         ready
@@ -1741,8 +1790,53 @@ impl Engineer {
             .as_ref()
             .map_or((0, 0), |w| (w.state.step, w.state.level));
         let strategy_snap = tool.strategy();
+        let cal_snap = tool.calibration();
+        let orders = tool.orders();
+        let uses_energy = progress
+            .fuel_profile
+            .as_ref()
+            .map(|p| p.uses_energy)
+            .or_else(|| cal_snap.as_ref().map(|c| c.uses_energy))
+            .unwrap_or(false);
+        let base_push_burn = cal_snap
+            .as_ref()
+            .map(|c| c.use_per_lap.mean)
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .or_else(|| progress.fuel_profile.as_ref().map(|p| p.lap_burn));
+        let last_completed_lap = progress
+            .last_lap
+            .and_then(|ll| u32::try_from(ll.lap).ok());
+        let last_lap_feedback = last_lap_feedback_from_progress(progress, uses_energy);
+        let fuel_left = if uses_energy {
+            race.energy_left_pct
+        } else {
+            race.fuel_left_l
+        };
+        let push_margin_laps_to_target =
+            crate::engineer::strategy::fuel_tracker::compute_push_margin_laps_to_target(
+                fuel_left,
+                base_push_burn,
+                race.lap,
+                race.lap_fraction,
+                race.laps_needed,
+                &orders,
+                strategy_snap.as_ref(),
+            );
+        let rival_behind_s = progress
+            .pulse
+            .as_ref()
+            .and_then(|pulse| pulse.rival_behind.as_ref())
+            .and_then(|rival| rival.gap_s);
         let pit_service = sim.and_then(|s| s.pit());
-        let (auto_prepare, strategy_calls, style, corner_names, auto_session, lang_code) = {
+        let (
+            auto_prepare,
+            strategy_calls,
+            auto_fuel_saving,
+            style,
+            corner_names,
+            auto_session,
+            lang_code,
+        ) = {
             let config_now = config.get();
             let strategy_calls = *config_now.strategy_calls();
             let auto_prepare =
@@ -1754,12 +1848,21 @@ impl Engineer {
             (
                 auto_prepare,
                 strategy_calls,
+                *config_now.auto_fuel_saving(),
                 *config_now.engineer_style(),
                 *config_now.corner_names(),
                 *config_now.auto_session(),
                 lang.to_string(),
             )
         };
+
+        let speech_pending = self.strategy.has_speech_task()
+            || self.scheduler.has_proactive()
+            || self
+                .incoming
+                .iter()
+                .chain(&self.line)
+                .any(|playback| !playback.started && playback.proactive.is_some());
 
         let tick = ControllerTick {
             epoch: progress.epoch.unwrap_or(0),
@@ -1769,8 +1872,20 @@ impl Engineer {
             strategy: strategy_snap,
             auto_prepare,
             strategy_calls,
+            auto_fuel_saving,
+            orders,
+            fuel_profile: progress.fuel_profile.clone(),
+            fuel_capabilities: progress.fuel_capabilities.clone(),
+            short_shift: progress.short_shift.clone(),
+            base_push_burn,
+            uses_energy,
+            push_margin_laps_to_target,
+            last_lap_feedback,
+            last_completed_lap,
+            rival_behind_s,
             time_to_pit_entry_s,
             past_pit_entry,
+            speech_pending,
             lang: lang_code,
         };
         let events = self.strategy.controller.tick(&tick);
@@ -1788,14 +1903,32 @@ impl Engineer {
             race.phase.as_deref(),
             None | Some("green" | "full_course_yellow")
         );
-        let new_tyres_left = tool.calibration().and_then(|cal| cal.new_tyres_left);
-        let fuel_margin_laps = tool
-            .strategy_orders_margin_laps();
+        let new_tyres_left = cal_snap.and_then(|cal| cal.new_tyres_left);
+        let fuel_margin_laps = tool.strategy_orders_margin_laps();
         let transcript = self.background_transcript(auto_session, sim_id);
         let pilot_asked = self.pilot_asked;
         let has_pit = pit_tool.is_some();
 
         for event in events {
+            match event {
+                ControllerEvent::SetAutoSaveAdopted(adopted) => {
+                    tool.set_auto_save_adopted(adopted);
+                    continue;
+                }
+                ControllerEvent::BackoffStintToPush { stint } => {
+                    tool.backoff_stint_to_push(stint);
+                    continue;
+                }
+                _ => {}
+            }
+            let has_speech = matches!(
+                &event,
+                ControllerEvent::PrepareAndSpeak {
+                    speech: Some(_),
+                    ..
+                } | ControllerEvent::CancelStop { speech: Some(_) }
+                    | ControllerEvent::Speak(_)
+            );
             let call_id = self.strategy.next_id();
             let followup_id = self.strategy.next_id();
             let tx = self.strategy.ready_tx.clone();
@@ -1966,9 +2099,11 @@ impl Engineer {
                     ControllerEvent::Speak(speech) => {
                         render(speech, None, call_id).await;
                     }
+                    ControllerEvent::SetAutoSaveAdopted(_)
+                    | ControllerEvent::BackoffStintToPush { .. } => {}
                 }
             });
-            self.strategy.tasks.push(handle);
+            self.strategy.tasks.push((handle, has_speech));
         }
     }
 
@@ -1999,17 +2134,19 @@ impl Engineer {
         }
         let hearing = (self.hearing)
             .is_some_and(|released| self.now().saturating_duration_since(released) < HEARING_WAIT);
+        let strategy_calls = *config.get().strategy_calls();
         let strategy_running = self
             .tool
             .as_ref()
             .is_some_and(EngineerTool::has_strategy_engine)
             && self.progress.as_ref().is_some_and(|p| p.race.is_some())
-            && *config.get().strategy_calls();
+            && strategy_calls;
         let quiet = QuietState {
             analyst_running: strategy_running,
             analyst_call_active: calling,
             turn_active: self.turn.is_some() || self.scheduled.is_some() || self.talking || hearing,
             recent_analyst_rival_stop_s: None,
+            fuel_save_active: strategy_calls && self.strategy.controller.fuel_save_active(),
             ..self.quiet
         };
         let lease = self.cloud_lease(rt);
@@ -2120,6 +2257,23 @@ impl Engineer {
         synth: &mut Synthesizer,
         call: QueuedCall,
     ) {
+        // Never let a Normal strategy call drop or replace an unstarted Urgent call (e.g.,
+        // "Box this lap" or "Stay out") waiting in the scheduler or synthesis queue.
+        let has_waiting_urgent = self.scheduler.has_urgent_proactive()
+            || self.incoming.iter().chain(&self.line).any(|playback| {
+                !playback.started
+                    && playback
+                        .proactive
+                        .as_ref()
+                        .is_some_and(|(queued, _)| queued.candidate.priority == CallPriority::Urgent)
+            });
+        if call.candidate.priority != CallPriority::Urgent && has_waiting_urgent {
+            self.report(CallOutcome {
+                id: call.id,
+                status: CallStatus::Dropped,
+            });
+            return;
+        }
         // One call waits at a time: the newer one replaces any not yet started
         self.drop_waiting_calls(|_, _| true);
         // The commentary makes way for it, at once for an urgent one
@@ -7725,14 +7879,14 @@ mod tests {
         assert_eq!(engineer.line.len(), 2);
         assert!(engineer.outcomes.is_empty());
 
-        // A newer call or the game stopping: only one call is ever waiting
+        // A newer equal/higher-priority call or the game stopping: only one call is ever waiting
         for how in ["call", "game stopped"] {
             let mut scripted = Scripted::recorded_with(VOICES);
             scripted.engineer.track = Some(straight());
             call_behind_an_answer(&mut scripted.engineer);
             match how {
                 "call" => {
-                    let call = proactive_call(2, proactive::CallPriority::Normal);
+                    let call = proactive_call(2, proactive::CallPriority::Urgent);
                     scripted.strategy_says(call);
                 }
                 _ => {
@@ -7746,6 +7900,19 @@ mod tests {
             assert!(!waiting, "{how}");
             assert_eq!(scripted.engineer.outcomes, [dropped(1)], "{how}");
         }
+
+        // A Normal advisory call must NOT replace an unstarted Urgent call waiting in the line
+        let mut scripted = Scripted::recorded_with(VOICES);
+        scripted.engineer.track = Some(straight());
+        call_behind_an_answer(&mut scripted.engineer);
+        scripted.strategy_says(proactive_call(2, proactive::CallPriority::Normal));
+        let waiting = (scripted.engineer.line.iter()).any(|p| {
+            p.proactive
+                .as_ref()
+                .is_some_and(|(q, _)| q.id == 1 && q.candidate.priority == proactive::CallPriority::Urgent)
+        });
+        assert!(waiting, "Normal call must not drop waiting Urgent call 1");
+        assert_eq!(scripted.engineer.outcomes, [dropped(2)]);
     }
 
     #[test]
@@ -10759,5 +10926,162 @@ mod tests {
             "StrategyRunner::reset() must replace the channel so aborted tasks cannot deliver stale calls"
         );
         assert!(runner.drain_ready().is_empty());
+    }
+
+    #[test]
+    fn normal_strategy_call_finishing_first_cannot_drop_slower_urgent_call() {
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+
+        let mut runner = StrategyRunner::new();
+        let box_id = runner.next_id();
+        let _followup_id = runner.next_id();
+        let normal_id = runner.next_id();
+        let make_call = |id, priority, text: &str| QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: text.into(),
+                lang: "en".into(),
+                priority,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            baseline: CallCheckState {
+                lap: 10,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 100.0,
+            strategy_move_id: None,
+            epoch: 1,
+        };
+
+        // Fast Normal call (`id = 3`) finishes while Urgent BoxNow (`id = 1`) is still preparing
+        // the pit menu.
+        runner
+            .ready_tx
+            .send(make_call(normal_id, CallPriority::Normal, "Fuel saving update."))
+            .unwrap();
+        let batch1 = runner.drain_ready();
+        assert_eq!(batch1.len(), 1);
+        assert_eq!(batch1[0].id, normal_id);
+
+        // Urgent BoxNow (`id = 1`) finishes shortly after -> MUST NOT be dropped by Normal id = 3!
+        runner
+            .ready_tx
+            .send(make_call(box_id, CallPriority::Urgent, "Box this lap."))
+            .unwrap();
+        let batch2 = runner.drain_ready();
+        assert_eq!(
+            batch2.len(),
+            1,
+            "slower Urgent call (id={box_id}) must NOT be dropped just because Normal call (id={normal_id}) finished first"
+        );
+        assert_eq!(batch2[0].id, box_id);
+    }
+
+    #[test]
+    fn last_lap_feedback_waits_for_invalid_verdict_before_emitting() {
+        use crate::engineer::tool::LastLap;
+
+        let mut progress = Progress::default();
+        progress.last_lap = Some(LastLap {
+            vehicle: 1,
+            lap: 5,
+            time_s: Some(95.0),
+            invalid: None,
+            green: true,
+            fuel_used_l: Some(3.4),
+            energy_used_pct: None,
+            min_gap_ahead_s: None,
+            close_ahead_share: None,
+            slower_cars_lapped: 0,
+            faster_cars_passed_by: 0,
+            same_class_close: false,
+        });
+        assert!(
+            last_lap_feedback_from_progress(&progress, false).is_none(),
+            "must wait while invalid verdict is pending (None) instead of consuming lap as clean green"
+        );
+
+        progress.last_lap.as_mut().unwrap().invalid = Some(true);
+        let fb_inv = last_lap_feedback_from_progress(&progress, false)
+            .expect("settled invalid=Some(true) emits feedback");
+        assert_eq!(fb_inv.lap, 5);
+        assert!(!fb_inv.clean_green);
+
+        progress.last_lap.as_mut().unwrap().invalid = Some(false);
+        let fb_ok = last_lap_feedback_from_progress(&progress, false)
+            .expect("settled invalid=Some(false) emits feedback");
+        assert_eq!(fb_ok.lap, 5);
+        assert!(fb_ok.clean_green);
+    }
+
+    #[test]
+    fn strategy_runner_keeps_finished_task_pending_until_drain_ready_prunes_it() {
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut runner = StrategyRunner::new();
+            // A silent pit-prep task (`has_speech = false`) does not set `has_speech_task`.
+            let silent = tokio::spawn(async {});
+            runner.tasks.push((silent, false));
+            assert!(!runner.has_speech_task());
+
+            let call_id = runner.next_id();
+            let tx = runner.ready_tx.clone();
+            let handle = tokio::spawn(async move {
+                let _ = tx.send(QueuedCall {
+                    id: call_id,
+                    candidate: ProactiveCallCandidate {
+                        text: "Box this lap.".into(),
+                        lang: "en".into(),
+                        priority: CallPriority::Urgent,
+                        deadline: CallDeadline::PitEntryThisLap,
+                        invalidate_when: Vec::new(),
+                    },
+                    baseline: CallCheckState {
+                        lap: 10,
+                        under_fcy: false,
+                        pit_stops: 0,
+                        wetness_step: 0,
+                        rain_level: 0,
+                    },
+                    baseline_session_time_s: 100.0,
+                    strategy_move_id: None,
+                    epoch: 1,
+                });
+            });
+            runner.tasks.push((handle, true));
+            // Let the task push its call into ready_rx and exit BEFORE drain_ready() runs.
+            for _ in 0..10 {
+                if runner.tasks.last().unwrap().0.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(runner.tasks.last().unwrap().0.is_finished());
+
+            // Before drain_ready(), the task's call is still sitting unread in ready_rx, so the
+            // pending check MUST still report true (must NOT prune finished tasks prematurely).
+            assert!(
+                runner.has_speech_task(),
+                "task that exited after drain_ready must stay visible until next drain_ready moves its call into the scheduler"
+            );
+
+            let drained = runner.drain_ready();
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].id, call_id);
+            assert!(!runner.has_speech_task());
+        });
     }
 }

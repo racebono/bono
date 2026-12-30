@@ -341,6 +341,19 @@ pub enum EngineerStyle {
     Neutral,
 }
 
+/// How Bono handles fuel/virtual-energy saving coaching in races.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoFuelSaving {
+    /// Automatically adopt clear saving wins (<= 6%, >= 8 s gain) and coach closed-loop.
+    #[default]
+    Auto,
+    /// Speak a one-time radio offer for clear saving wins without adopting until confirmed.
+    Propose,
+    /// Never initiate unprompted fuel-saving coaching (Q&A and explicit driver orders still work).
+    Off,
+}
+
 settings! {
     #[derive(Debug)]
     pub struct RawConfig {
@@ -376,6 +389,8 @@ settings! {
         /// Whether Bono prepares strategy stops in the pit menu (LMU): fuel and tyres set before
         /// the stop, and fuel to the flag kept up to date each lap
         pub auto_prepare_pit_stops: bool = true,
+        /// How Bono handles fuel/virtual-energy saving coaching in races (`auto`, `propose`, `off`)
+        pub auto_fuel_saving: AutoFuelSaving = AutoFuelSaving::Auto,
         /// The engineer's reply language; the pilot's language when `None`.
         pub spoken_language: Option<ArrayStr<2>> = None,
         /// The pilot's input language; automatic when `None` (fixed by a lone voice language).
@@ -1237,5 +1252,26 @@ mod tests {
 
         let modern: RawConfig = serde_json::from_str(r#"{"strategy_calls": false}"#).unwrap();
         assert!(!*modern.strategy_calls());
+    }
+
+    #[test]
+    fn auto_fuel_saving_defaults_to_auto_and_round_trips() {
+        let defaults = RawConfig::default();
+        assert_eq!(*defaults.auto_fuel_saving(), AutoFuelSaving::Auto);
+
+        for (raw_json, expected) in [
+            (r#"{"auto_fuel_saving": "auto"}"#, AutoFuelSaving::Auto),
+            (
+                r#"{"auto_fuel_saving": "propose"}"#,
+                AutoFuelSaving::Propose,
+            ),
+            (r#"{"auto_fuel_saving": "off"}"#, AutoFuelSaving::Off),
+        ] {
+            let parsed: RawConfig = serde_json::from_str(raw_json).unwrap();
+            assert_eq!(*parsed.auto_fuel_saving(), expected);
+            let value = serde_json::to_value(&parsed).unwrap();
+            let reparsed: RawConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(*reparsed.auto_fuel_saving(), expected);
+        }
     }
 }

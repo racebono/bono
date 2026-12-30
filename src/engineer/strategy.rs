@@ -7,6 +7,7 @@ pub mod autopit;
 pub mod calibration;
 pub mod controller;
 pub mod digest;
+pub mod fuel_tracker;
 pub mod math;
 #[cfg(test)]
 mod offline;
@@ -16,6 +17,79 @@ pub mod priors;
 pub mod search;
 pub mod simulator;
 pub mod worker;
+
+use std::collections::BTreeMap;
+
+/// Default end-of-saving-stint fuel/VE safety cushion in laps (overridden when
+/// `DriverStrategyOrders.fuel_margin_laps` is explicitly set).
+pub const DEFAULT_SAVE_CUSHION_LAPS: f64 = 0.25;
+
+/// Coarse strategic goal of a fuel/VE saving move, used as the stable key in
+/// `StrategyFlipTracker` and `held_for` so small `save_pct` drift never causes flip churn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SaveGoal {
+    /// Stretch the current tank to reach the flag without a final splash-and-dash.
+    SkipFinalSplash,
+    /// Distribute saving across remaining stints to eliminate at least one full pit stop.
+    CutStopAcrossRace,
+    /// Stretch the current stint to a forecast weather crossover, pit window, or pinned stop lap.
+    BridgeToEvent,
+    /// Follow an explicit driver per-stint `TargetBurn` / `SavePct` order.
+    DriverOrder,
+}
+
+impl SaveGoal {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SkipFinalSplash => "skip final splash",
+            Self::CutStopAcrossRace => "cut a stop",
+            Self::BridgeToEvent => "bridge to event",
+            Self::DriverOrder => "driver target",
+        }
+    }
+}
+
+/// Planned per-stint fuel/VE saving schedule across the current and remaining race stints.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StintFuelPlan {
+    /// 1-based race stint number -> planned saving percentage (`0.0..=100.0`, `0.0` = push).
+    pub by_stint: BTreeMap<u32, f64>,
+}
+
+impl StintFuelPlan {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn single_stint(stint: u32, save_pct: f64) -> Self {
+        let mut by_stint = BTreeMap::new();
+        by_stint.insert(stint, save_pct.clamp(0.0, 95.0));
+        Self { by_stint }
+    }
+
+    pub fn save_pct_for(&self, stint: u32) -> f64 {
+        self.by_stint
+            .get(&stint)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    }
+
+    pub fn has_any_saving(&self) -> bool {
+        self.by_stint.values().any(|&v| v.is_finite() && v > 1e-3)
+    }
+}
+
+/// Active fuel/VE saving state carried on our car (`is_us`) during a simulated race.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSave {
+    /// Per-stint planned saving schedule (1-based stint -> `save_pct` in `[0, 100]`).
+    pub plan: StintFuelPlan,
+    /// Active saving percentage (`0..100`) on the current stint (`0.0` = flat-out push).
+    pub save_pct: f64,
+    /// Lap-time penalty (s/lap) applied on the current stint (`Δt(save_pct, η)`).
+    pub lap_cost_s: f64,
+}
 
 /// A tyre compound as LMU names it. Names differ by car and language, so only wet or dry is read
 /// from the name.
@@ -106,6 +180,9 @@ pub struct PitServiceChoice {
     pub tyres: [Option<TyreFit>; 4],
     pub fuel: FuelTarget,
     pub repair_bodywork: bool,
+    /// Optional per-stint fuel saving plan carried into the post-stop stints (e.g. `BoxNow(Full)`
+    /// followed by saving across remaining stints to cut a later stop).
+    pub post_stop_plan: Option<StintFuelPlan>,
 }
 
 impl PitServiceChoice {
@@ -120,6 +197,7 @@ impl PitServiceChoice {
             }),
             fuel,
             repair_bodywork: false,
+            post_stop_plan: None,
         }
     }
 
@@ -129,6 +207,7 @@ impl PitServiceChoice {
             tyres: [None, None, None, None],
             fuel,
             repair_bodywork: false,
+            post_stop_plan: None,
         }
     }
 
@@ -306,6 +385,11 @@ impl TyreInventory {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Move {
     StayOut,
+    /// Stay out this lap while executing a physics-backed per-stint fuel/VE saving plan.
+    StayOutSave {
+        goal: SaveGoal,
+        plan: StintFuelPlan,
+    },
     BoxNow(PitServiceChoice),
     /// Box with `service` if the target stays out this lap, else stay out
     BoxOpposite {
@@ -317,6 +401,14 @@ pub enum Move {
         target_vehicle_id: i64,
         service: PitServiceChoice,
     },
+}
+
+impl Move {
+    /// True when this move stays out on track at the end of the current lap (`StayOut` or
+    /// `StayOutSave`).
+    pub fn stays_out(&self) -> bool {
+        matches!(self, Self::StayOut | Self::StayOutSave { .. })
+    }
 }
 
 /// A move's paired lead over the next, in both units, over the same simulated races

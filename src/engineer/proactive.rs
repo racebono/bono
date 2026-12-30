@@ -424,6 +424,18 @@ struct Shift {
     restarts: u32,
 }
 
+/// Whether a move call string represents staying out on track (either push or fuel-saving).
+fn call_stays_out(call: &str) -> bool {
+    call == "stay out" || call.starts_with("stay out save:")
+}
+
+/// Whether two immediate-move call strings represent the same lap-level decision (treating plain
+/// `"stay out"` and `"stay out save: ..."` as equivalent stay-out calls so transitions between
+/// them fall through to `FollowsShift` instead of firing spurious `ImmediateMove` flips).
+fn same_immediate_call(a: &str, b: &str) -> bool {
+    a == b || (call_stays_out(a) && call_stays_out(b))
+}
+
 /// Stable comparison key for a projected next stop's tyre plan: `"keep"` for fuel-only stops,
 /// or the lowercase compound name when changing tyres.
 fn follows_key(stop: &StopForecast) -> String {
@@ -472,7 +484,7 @@ impl StrategyFlipTracker {
     /// was pre-committed to `"stay out"` with no forecast yet, preventing an unchanged projected
     /// stop from firing a spurious `FollowsShift` 4–5 laps out.
     pub fn seed_follows_if_unset(&mut self, follows: Option<&StopForecast>) {
-        if self.committed_move.as_deref() == Some("stay out")
+        if self.committed_move.as_deref().is_some_and(call_stays_out)
             && self.committed_follows.is_none()
             && let Some(stop) = follows
             && stop.share >= self.thresholds.follows_min_share
@@ -495,7 +507,7 @@ impl StrategyFlipTracker {
             Some(root) if root.at_s == snap.at_s => {
                 if snap.races_simulated > root.races {
                     root.races = snap.races_simulated;
-                    root.snapshots = if root.call == call {
+                    root.snapshots = if same_immediate_call(&root.call, &call) {
                         root.snapshots + 1
                     } else {
                         1
@@ -508,7 +520,7 @@ impl StrategyFlipTracker {
                     };
                     root.call = call.clone();
                     root.leaves_on_wets = wets;
-                } else if root.call != call {
+                } else if !same_immediate_call(&root.call, &call) {
                     *root = RootLead {
                         at_s: snap.at_s,
                         races: snap.races_simulated,
@@ -540,7 +552,7 @@ impl StrategyFlipTracker {
         let t = &self.thresholds;
 
         // A different call this lap
-        if call != *committed {
+        if !same_immediate_call(&call, committed) {
             self.shift = None;
             // A flip to boxing only has to beat staying out, however close the tyres to fit are.
             // Once we box, by the brief or the flip last reported, a wet/dry switch only has to
@@ -595,7 +607,7 @@ impl StrategyFlipTracker {
         }
 
         // Staying out still leads: has our next stop shifted, soon?
-        let near = (top.r#move == Move::StayOut)
+        let near = (top.r#move.stays_out())
             .then_some(top.follows.as_ref())
             .flatten()
             .filter(|stop| {
@@ -656,6 +668,9 @@ impl StrategyFlipTracker {
                     compound: y,
                 },
             ) => x == y && a.abs_diff(*b) < self.thresholds.follows_min_lap_shift,
+            (Some(FlipKind::ImmediateMove(a)), FlipKind::ImmediateMove(b)) => {
+                same_immediate_call(a, b)
+            }
             (fired, flip) => fired.as_ref() == Some(flip),
         };
         if same {
@@ -845,6 +860,7 @@ mod tests {
             races_simulated,
             moves_evaluated: 2,
             plans: vec![top],
+            advisory_save: None,
             rivals: vec![],
         }
     }
@@ -1196,6 +1212,124 @@ mod tests {
                     compound: "wet".into()
                 })
             ]
+        );
+    }
+
+    #[test]
+    fn flip_tracker_ignores_small_save_pct_drift_within_same_save_goal() {
+        use crate::engineer::strategy::{SaveGoal, StintFuelPlan};
+
+        let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
+        let save_plan = |pct: f64| {
+            let m = Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, pct),
+            };
+            plan(m, 2, Some(delta(0.5, 0.1, 12.0, 1.0)), None)
+        };
+        // Commit at 3.4% save
+        assert_eq!(tracker.observe(10, &snap(1000.0, 512, save_plan(3.4))), None);
+        // Drift to 3.6% under same SaveGoal must NOT fire a flip!
+        assert_eq!(tracker.observe(11, &snap(1100.0, 512, save_plan(3.6))), None);
+    }
+
+    #[test]
+    fn stay_out_and_stay_out_save_transitions_fire_follows_shift_not_immediate_move() {
+        use crate::engineer::strategy::{SaveGoal, StintFuelPlan};
+
+        let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
+        let save_move = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: StintFuelPlan::single_stint(1, 3.5),
+        };
+        let mut save_with_med = plan(
+            save_move.clone(),
+            2,
+            Some(delta(0.5, 0.1, 12.0, 1.0)),
+            None,
+        );
+        save_with_med.follows = Some(stop(20, "Medium", 0.9));
+
+        // Commit StayOutSave with follows = (Medium, lap 20)
+        assert_eq!(tracker.observe(18, &snap(1000.0, 512, save_with_med)), None);
+
+        // Rain arrives: plans[0] becomes plain StayOut with follows = (Wet, lap 19), even with
+        // a clear lead over StayOutSave. Must fall through to FollowsShift, NOT ImmediateMove!
+        let mut stay_wet = plan(
+            Move::StayOut,
+            2,
+            Some(delta(0.8, 0.1, 15.0, 1.0)),
+            None,
+        );
+        stay_wet.follows = Some(stop(19, "Wet", 0.9));
+        let flips: Vec<_> = (0..3)
+            .map(|n| {
+                tracker.observe(
+                    18,
+                    &snap(1100.0 + 10.0 * n as f64, 512, stay_wet.clone()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            flips,
+            [
+                None,
+                None,
+                Some(FlipKind::FollowsShift {
+                    lap_median: 19,
+                    compound: "wet".into(),
+                }),
+            ],
+            "StayOutSave -> StayOut must fire FollowsShift, never ImmediateMove"
+        );
+
+        // Symmetric: StayOut committed with (Medium, lap 20) -> StayOutSave shifting stop to
+        // lap 23 (3 laps later, still within follows_action_laps=5) fires FollowsShift too.
+        let mut sym = StrategyFlipTracker::new(ProactiveThresholds::default());
+        sym.commit(Some("stay out".into()), None, Some(&stop(20, "Medium", 0.9)));
+        let mut save_later = plan(
+            save_move.clone(),
+            2,
+            Some(delta(0.6, 0.1, 12.0, 1.0)),
+            None,
+        );
+        save_later.follows = Some(stop(23, "Medium", 0.9));
+        let sym_flips: Vec<_> = (0..3)
+            .map(|n| {
+                sym.observe(
+                    18,
+                    &snap(1200.0 + 10.0 * n as f64, 512, save_later.clone()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sym_flips,
+            [
+                None,
+                None,
+                Some(FlipKind::FollowsShift {
+                    lap_median: 23,
+                    compound: "medium".into(),
+                }),
+            ],
+            "StayOut -> StayOutSave must fire FollowsShift, never ImmediateMove"
+        );
+
+        // Meanwhile BoxNow -> StayOutSave must STILL fire ImmediateMove (CancelStop)!
+        let mut cancel = StrategyFlipTracker::new(ProactiveThresholds::default());
+        cancel.commit(Some("box now: medium".into()), Some(false), None);
+        let save_cancel = plan(
+            save_move,
+            2,
+            Some(delta(0.6, 0.1, 10.0, 1.0)),
+            None,
+        );
+        assert!(
+            matches!(
+                cancel.observe(18, &snap(1300.0, 512, save_cancel)),
+                Some(FlipKind::ImmediateMove(_))
+            ),
+            "BoxNow -> StayOutSave must still fire ImmediateMove"
         );
     }
 }

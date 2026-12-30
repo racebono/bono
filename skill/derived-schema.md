@@ -30,7 +30,7 @@
 `rules_now` (event settings): `name`(e.g. `fuel_use_multiplier`, `tire_wear_multiplier`) `session_type`(NULL=whole event) `value`(game wording incl. unit, e.g. `×2`).
 
 ## earlier_laps
-`earlier_laps` (player's complete laps from earlier sessions, oldest first; never in `lap_stats`): `session_type` `session_number` `this_session`(1=earlier part of current session before restart/replay/rejoin) `car`(plans use current car only) `lap` `time_s` `complete` `green` `invalid` `pit` `fuel_used_l` `energy_used_pct` `wetness_avg_pct` `track_c` `compound`.
+`earlier_laps` (player's complete laps from earlier sessions, oldest first; never in `lap_stats`): `session_type` `session_number` `this_session`(1=earlier part of current session before restart/replay/rejoin) `car`(plans use current car only) `lap` `time_s` `complete` `green` `invalid` `pit` `fuel_used_l` `energy_used_pct` `wetness_avg_pct` `track_c` `compound` `observed_coast_save_pct` `observed_short_shift`.
 
 ## earlier_lap_wheel_stats
 `earlier_lap_wheel_stats` (player's tyres, 1 row/wheel of each lap in `earlier_laps` that had tyre figures; `lap_wheel_stats` is the current session's alone and empty after a session change): `session_type` `session_number` `this_session` `car` `lap` (join `earlier_laps` on these) and `lap_wheel_stats`' `wheel` `wheel_name` `life_start_pct` `life_end_pct` `surface_avg_c` `surface_peak_c` `inner_avg_c` `middle_avg_c` `outer_avg_c` `carcass_avg_c` `optimal_c` `pressure_avg_kpa` `brake_avg_c` `brake_peak_c` `grip_force_avg_n`.
@@ -40,3 +40,7 @@
 
 ## lap_sector_stats
 `lap_sector_stats` (complete laps with official sector time; join `lap_stats` on `vehicle_id, lap`): `vehicle_id` `lap` `sector`(from 1) `time_s`.
+
+## fuel_save_now
+`fuel_save_now` (per-lap lift-and-coast profile, capability gate, and empirical short-shift model; empty until a clean player lap completes):
+- `kind`(`summary`/`zone`) `rank`(0 for summary, 1+ cheapest zone first) `turn_index` `turn_name` `brake_start_m` `max_lift_m` `max_save_pct` `cost_s_per_pct` `coast_c0` `coast_c2` `motor_map_advice` `short_shift_knee_rpm` `last_coast_save_pct` `last_short_shift` `summary`.

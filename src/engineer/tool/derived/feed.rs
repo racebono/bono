@@ -298,6 +298,10 @@ struct Followed {
     /// (so crossing the S/F line inside pit exit cannot clear it early), then `Some(Some(lap))`
     /// once on track until fuel/energy refreshes (`> 0.0`) or the next lap starts.
     post_stop_guard: Option<Option<i64>>,
+    /// Player lap numbers during which Bono fuel saving was active, used to tag `LapRow`.
+    saving_laps: BTreeSet<i64>,
+    /// Last player lap whose `FuelSaveProfile` was forwarded to the strategy worker.
+    last_fuel_profile_lap: Option<i64>,
 }
 
 /// Our bodywork damage, as followed from one live state to the next
@@ -437,7 +441,12 @@ impl Feed {
                 }
             }
         }
-        let laps = noted_laps(conn, &now)?;
+        if handle.fuel_saving_active()
+            && let Some(lap) = now.our_car().and_then(|c| c.i("lap"))
+        {
+            f.saving_laps.insert(lap);
+        }
+        let laps = noted_laps_with_saving(conn, &now, &f.saving_laps)?;
         let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
             handle.send(WorkerMsg::Laps(laps));
@@ -453,6 +462,16 @@ impl Feed {
             state: Box::new(state),
             wakes,
         });
+        // Send FuelProfile AFTER Live so a profile built on session start / catch-up arrives
+        // after the session-start Live message and is never discarded by the session-change reset.
+        if let Some(fs) = stream.cars.get(&us).and_then(|c| c.fuel_save.as_deref())
+            && let Some(profile) = fs.profile.as_ref()
+            && let Some(lap) = fs.profile_lap.or_else(|| fs.last_obs.map(|(l, _)| l))
+            && f.last_fuel_profile_lap != Some(lap)
+        {
+            f.last_fuel_profile_lap = Some(lap);
+            handle.send(WorkerMsg::FuelProfile(profile.clone()));
+        }
         Ok(())
     }
 }
@@ -884,6 +903,14 @@ const CLASS_CAR_AHEAD_MAX_GAP_S: f64 = 3.0;
 /// it and already finished `lap` is re-emitted too so its `class_car_ahead.passed` updates once
 /// the passed car crosses the line. The notes stay until the sender clears them
 fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
+    noted_laps_with_saving(conn, now, &BTreeSet::new())
+}
+
+fn noted_laps_with_saving(
+    conn: &Connection,
+    now: &Now,
+    saving_laps: &BTreeSet<i64>,
+) -> rusqlite::Result<Vec<LapRow>> {
     let initial = conn
         .prepare_cached("SELECT vehicle_id, lap FROM temp.strategy_laps")?
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
@@ -925,7 +952,7 @@ fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
     }
     let mut laps = Vec::new();
     for (vehicle, lap) in keys {
-        if let Some(row) = lap_row(conn, now, vehicle, lap)? {
+        if let Some(row) = lap_row_with_saving(conn, now, vehicle, lap, saving_laps)? {
             laps.push(row);
         }
     }
@@ -1004,11 +1031,22 @@ fn live_class_car_ahead(
 }
 
 /// Car `vehicle`'s lap `lap` as the pool takes it, if it's complete and the car is in `cars_now`
+#[cfg(test)]
 fn lap_row(
     conn: &Connection,
     now: &Now,
     vehicle: i64,
     lap: i64,
+) -> rusqlite::Result<Option<LapRow>> {
+    lap_row_with_saving(conn, now, vehicle, lap, &BTreeSet::new())
+}
+
+fn lap_row_with_saving(
+    conn: &Connection,
+    now: &Now,
+    vehicle: i64,
+    lap: i64,
+    saving_laps: &BTreeSet<i64>,
 ) -> rusqlite::Result<Option<LapRow>> {
     let (Some(car), Some(l)) = (
         now.car(vehicle),
@@ -1166,6 +1204,11 @@ fn lap_row(
         wheel_carcass_c,
         wheel_surface_c,
         wheel_optimal_c,
+        observed_coast_save_pct: is_player
+            .then(|| l.f("observed_coast_save_pct"))
+            .flatten(),
+        observed_short_shift: is_player && l.b("observed_short_shift"),
+        fuel_saving_active: is_player && saving_laps.contains(&lap),
     }))
 }
 
@@ -2060,6 +2103,7 @@ fn race_root_for_class(
             race_time_s,
             pending_outlap_s,
             laps,
+            active_save: None,
         });
     }
     let Some(mut length) = race_length(now, &cars, class_pace) else {
@@ -2333,7 +2377,7 @@ fn write_plan(conn: &Connection, plan: &PlanSummary) -> rusqlite::Result<()> {
         | Move::Mirror {
             target_vehicle_id, ..
         } => Some(*target_vehicle_id),
-        Move::StayOut | Move::BoxNow(_) => None,
+        Move::StayOut | Move::StayOutSave { .. } | Move::BoxNow(_) => None,
     };
     strategy_row(
         conn,
@@ -2443,6 +2487,9 @@ const STRATEGY_NOW_RIVALS: usize = 3;
 /// leaves with, which the search doesn't give
 pub(super) fn strategy_now_line(strategy: &StrategySnapshot, stint: Option<&str>) -> String {
     let mut parts = strategy.plans.iter().map(plan_text).collect::<Vec<_>>();
+    if let Some(adv) = &strategy.advisory_save {
+        parts.push(format!("advisory save: {}", plan_text(adv)));
+    }
     let mut stopping = (strategy.rivals.iter())
         .filter_map(|rival| Some((rival.next_stop.as_ref()?.lap_median, rival)))
         .collect::<Vec<_>>();
@@ -2550,19 +2597,20 @@ fn stop_text(who: &str, stop: &StopForecast) -> String {
     }
 }
 
-/// A move in words: "stay out", "box now: new Medium, fuel to the flag", "box opposite vehicle 4
-/// (if it stays out): ..."
+/// A move in words: "stay out", "stay out (save: cut a stop — stint 1: -4.0%, stint 2: push)",
+/// "box now: new Medium, fuel to the flag", "box opposite vehicle 4 (if it stays out): ..."
 fn move_text(m: &Move) -> String {
-    move_with(m, service_text)
+    move_with(m, service_text, true)
 }
 
 /// A move's call, as the engine counts how long one leads (`held_for`, `search::same_call`): its
 /// kind, target, compound (in any case), tyres and repair, whatever the fuel: "box now: new
-/// medium, repair"
+/// medium, repair". Saving moves key strictly on their coarse [`SaveGoal`] so small `save_pct`
+/// drift never triggers flip churn.
 pub(crate) fn call_text(m: &Move) -> String {
     let service =
         |service: &PitServiceChoice| format!("{}{}", service.tyres_text(), repair_text(service));
-    move_with(m, service).to_lowercase()
+    move_with(m, service, false).to_lowercase()
 }
 
 /// Whether `call`, as [`call_text`] words it, is a box now
@@ -2570,10 +2618,39 @@ pub(crate) fn call_boxes_now(call: &str) -> bool {
     call.starts_with("box now: ")
 }
 
+fn stint_plan_text(plan: &crate::engineer::strategy::StintFuelPlan) -> String {
+    plan.by_stint
+        .iter()
+        .map(|(&stint, &pct)| {
+            if pct > 0.05 {
+                format!("stint {stint}: -{pct:.1}%")
+            } else {
+                format!("stint {stint}: push")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A move in words, its stop as `service` words it
-fn move_with(m: &Move, service: impl Fn(&PitServiceChoice) -> String) -> String {
+fn move_with(
+    m: &Move,
+    service: impl Fn(&PitServiceChoice) -> String,
+    include_save_details: bool,
+) -> String {
     match m {
         Move::StayOut => "stay out".into(),
+        Move::StayOutSave { goal, plan } => {
+            if include_save_details && !plan.by_stint.is_empty() {
+                format!(
+                    "stay out (save: {} — {})",
+                    goal.label(),
+                    stint_plan_text(plan)
+                )
+            } else {
+                format!("stay out save: {}", goal.label())
+            }
+        }
         Move::BoxNow(stop) => format!("box now: {}", service(stop)),
         Move::BoxOpposite {
             target_vehicle_id,
@@ -2598,7 +2675,17 @@ fn service_text(service: &PitServiceChoice) -> String {
         FuelTarget::Full => "full tank".to_owned(),
         FuelTarget::ShortFillLaps(laps) => format!("fuel for {laps:.0} laps"),
     };
-    format!("{}, {fuel}{}", service.tyres_text(), repair_text(service))
+    let post_save = service
+        .post_stop_plan
+        .as_ref()
+        .filter(|p| p.has_any_saving())
+        .map(|p| format!(", then save ({})", stint_plan_text(p)))
+        .unwrap_or_default();
+    format!(
+        "{}, {fuel}{}{post_save}",
+        service.tyres_text(),
+        repair_text(service)
+    )
 }
 
 fn repair_text(service: &PitServiceChoice) -> &'static str {
@@ -3417,6 +3504,7 @@ mod tests {
                     outlap_traffic: None,
                 },
             ],
+            advisory_save: None,
             rivals: vec![
                 rival(5, Some(stop(33))),
                 rival(4, None),

@@ -195,6 +195,8 @@ struct Shared {
     /// Where the weather model learns from the recording's finished sessions, and the numbers it
     /// loads at each session's start; none: the shipped numbers, and nothing learned
     learning: Option<Learning>,
+    /// Simulator identifier (`"lmu"`, `"iracing"`, `"rrre"`), set once via [`Engineer::with_sim`].
+    sim: std::sync::OnceLock<&'static str>,
     /// The strategy engine the data thread feeds, LMU's only. Dropped with the last of the tool,
     /// which waits for its thread: never on the UI thread (see [`Inner`]'s drop)
     strategy: Option<worker::Handle>,
@@ -255,6 +257,7 @@ impl Engineer {
             mood: Mutex::new(None),
             follows_weather,
             learning,
+            sim: std::sync::OnceLock::new(),
             strategy,
         });
         let (data, data_thread) = derived::spawn(shared.clone());
@@ -350,7 +353,6 @@ impl Engineer {
             .and_then(|s| s.orders().fuel_margin_laps)
     }
 
-    #[cfg(test)]
     pub fn orders(&self) -> DriverStrategyOrders {
         self.inner
             .shared
@@ -359,9 +361,34 @@ impl Engineer {
             .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
     }
 
+    /// Adopts (`true`) or clears (`false`) engine-initiated (`Auto`) fuel saving in `SearchSession`.
+    /// Non-blocking channel send + atomic store.
+    pub fn set_auto_save_adopted(&self, adopted: bool) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            strategy.send(worker::WorkerMsg::SetAutoSaveAdopted(adopted));
+        }
+    }
+
+    /// Auto-backs off an unheeded engine-initiated (`Auto`) saving stint to `StintFuelTarget::Push`
+    /// and clears auto-save adoption. Brief mutex lock + non-blocking channel send.
+    pub fn backoff_stint_to_push(&self, stint: u32) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            let _ = strategy.modify_orders(|orders, current_stint, _| {
+                if current_stint == stint {
+                    orders
+                        .stint_fuel
+                        .insert(stint, super::strategy::orders::StintFuelTarget::Push);
+                }
+                Ok(())
+            });
+            strategy.send(worker::WorkerMsg::SetAutoSaveAdopted(false));
+        }
+    }
+
     /// Scopes on-demand raw-table schema output to `sim` (e.g. `"lmu"`, `"iracing"`, `"rrre"`).
     pub fn with_sim(mut self, sim: &'static str) -> Self {
         self.sim = Some(sim);
+        let _ = self.inner.shared.sim.set(sim);
         self
     }
 
@@ -406,7 +433,7 @@ impl Engineer {
                     "type": "string",
                     "enum": [
                         "telemetry", "telemetry_wheel", "car_state", "scoring",
-                        "stints", "strategy_now", "weather_now", "forecast_now",
+                        "stints", "strategy_now", "fuel_save_now", "weather_now", "forecast_now",
                         "sessions_now", "rules_now", "earlier_laps", "earlier_lap_wheel_stats",
                         "sectors_now", "lap_sector_stats"
                     ],
@@ -664,6 +691,7 @@ pub enum SchemaTable {
     Scoring,
     Stints,
     StrategyNow,
+    FuelSaveNow,
     WeatherNow,
     ForecastNow,
     SessionsNow,
@@ -683,6 +711,7 @@ impl SchemaTable {
             Self::Scoring => "scoring",
             Self::Stints => "stints",
             Self::StrategyNow => "strategy_now",
+            Self::FuelSaveNow => "fuel_save_now",
             Self::WeatherNow => "weather_now",
             Self::ForecastNow => "forecast_now",
             Self::SessionsNow => "sessions_now",
@@ -791,7 +820,7 @@ macro_rules! say {
     };
 }
 
-mod derived;
+pub(crate) mod derived;
 mod orders;
 mod plan;
 mod progress;
@@ -3343,6 +3372,9 @@ fn cmd_quick(ctx: &Ctx, out: &mut String) -> anyhow::Result<SituationHeader> {
             say!(out, "DRIVER_PLAN {plan}");
         }
     }
+    if let Some(line) = player_line(progress.and_then(|p| p.fuel_save.as_ref())) {
+        say!(out, "FUEL_SAVE {line}");
+    }
 
     let optimal = wheels
         .values()
@@ -3648,6 +3680,9 @@ fn cmd_quick_off_track_in(
             say!(out, "DRIVER_PLAN {plan}");
         }
     }
+    if let Some(line) = player_line(progress.and_then(|p| p.fuel_save.as_ref())) {
+        say!(out, "FUEL_SAVE {line}");
+    }
 
     let text = |column| session.text(column).unwrap_or("unknown").to_owned();
     Ok(Some(SituationHeader {
@@ -3691,6 +3726,7 @@ fn filter_strategy_motivation_quick(quick: &str) -> String {
                 || line.starts_with("STRATEGY_NOW ")
                 || line.starts_with("STRATEGY ")
                 || line.starts_with("DRIVER_PLAN ")
+                || line.starts_with("FUEL_SAVE ")
                 || line.starts_with("WEATHER_NOW ")
                 || line.starts_with("MOOD ")
         })
@@ -6869,5 +6905,17 @@ Not taken: {fields}"),
             }
             freshen.abort();
         });
+    }
+
+    #[test]
+    fn input_schema_includes_fuel_save_now_table() {
+        let schema = Engineer::input_schema();
+        let tables = schema["properties"]["table"]["enum"]
+            .as_array()
+            .expect("table enum array");
+        assert!(
+            tables.iter().any(|v| v.as_str() == Some("fuel_save_now")),
+            "Engineer::input_schema() must include 'fuel_save_now' in table enum: {tables:?}"
+        );
     }
 }
