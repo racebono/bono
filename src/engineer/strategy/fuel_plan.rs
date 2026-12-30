@@ -23,17 +23,22 @@ pub struct FuelPlan {
     pub margin_laps: f64,
     /// Calibrated push burn per lap (L/lap or % VE/lap) — never contaminated by saving laps.
     pub push_burn: f64,
-    /// Integer remaining laps from the start of `root_lap` (10th percentile of simulated races).
+    /// Planned burn per lap for the next stint after a stop (push burn for `Auto`/`Push`).
+    pub next_stint_burn: f64,
+    /// Median integer remaining laps from the start of `root_lap` across simulated races.
     pub nominal_laps_to_flag: u32,
-    /// Share of simulated races (`0.0..=1.0`) requiring `nominal_laps_to_flag + 1` or more laps.
+    /// High-quantile integer remaining laps (smallest lap count exceeded in < 15% of races),
+    /// used to size pit-stop exit fuel safely even under mixed dry/rain forecasts.
+    pub fill_laps_to_flag: u32,
+    /// Share of simulated races (`0.0..=1.0`) requiring more than `nominal_laps_to_flag` laps.
     pub extra_lap_prob: f64,
     pub nominal_target_burn: f64,
     pub nominal_save_pct: f64,
     pub extra_lap_target_burn: f64,
     pub extra_lap_save_pct: f64,
     pub active_target: StintFuelTarget,
-    /// Leave-with level when boxing at the end of `root_lap`, sized at the next stint's planned
-    /// burn (push burn for `Auto`/`Push`), covering extra-lap risk when `extra_lap_prob >= 0.15`.
+    /// Leave-with level when boxing at the end of `root_lap`, sized at `next_stint_burn`,
+    /// covering `fill_laps_to_flag` plus `margin_laps`, capped at `tank_capacity`.
     pub exit_level_to_finish: Option<f64>,
 }
 
@@ -87,14 +92,23 @@ impl FuelPlan {
         let mut sorted = input.simulated_remaining_laps.to_vec();
         sorted.sort_unstable();
         let n = sorted.len();
-        // Use the 10th percentile so 1–2 outlier seeds cannot shift the nominal integer lap count.
-        let nominal_laps_to_flag = sorted[(n / 10).min(n - 1)];
+        // Median integer lap count so minority wet/dry tails do not distort the nominal race length.
+        let nominal_laps_to_flag = sorted[(n - 1) / 2];
         let extra_count = sorted.iter().filter(|&&l| l > nominal_laps_to_flag).count();
         let extra_lap_prob = extra_count as f64 / n as f64;
+        // Smallest lap count exceeded in strictly fewer than EXTRA_LAP_FILL_PROB (15%) of races.
+        let fill_laps_to_flag = sorted
+            .iter()
+            .copied()
+            .find(|&l| {
+                (sorted.iter().filter(|&&x| x > l).count() as f64 / n as f64) < EXTRA_LAP_FILL_PROB
+            })
+            .unwrap_or(sorted[n - 1]);
 
         let frac = input.lap_fraction.clamp(0.0, 1.0);
         let rem_nom = (f64::from(nominal_laps_to_flag) - frac).max(0.0);
-        let rem_extra = rem_nom + 1.0;
+        let extra_delta = fill_laps_to_flag.saturating_sub(nominal_laps_to_flag).max(1);
+        let rem_extra = rem_nom + f64::from(extra_delta);
         let (nominal_target_burn, nominal_save_pct) =
             target_burn_and_save_pct(input.live_level, input.push_burn, rem_nom);
         let (extra_lap_target_burn, extra_lap_save_pct) =
@@ -113,19 +127,9 @@ impl FuelPlan {
         let next_target = input
             .orders
             .resolve_stint_target(current_stint.saturating_add(1), input.is_next_stint_final);
-        let next_burn = effective_burn(next_target, input.push_burn);
+        let next_stint_burn = effective_burn(next_target, input.push_burn);
 
-        let laps_after_stop = nominal_laps_to_flag.saturating_sub(1)
-            + u32::from(extra_lap_prob >= EXTRA_LAP_FILL_PROB);
-        let exit_level_to_finish = if laps_after_stop == 0 {
-            Some(0.0)
-        } else {
-            let raw = (f64::from(laps_after_stop) + margin_laps) * next_burn;
-            raw.is_finite()
-                .then(|| raw.clamp(0.0, input.tank_capacity))
-        };
-
-        Some(Self {
+        let mut plan = Self {
             at_s: input.at_s,
             root_lap: input.root_lap,
             root_pit_stops: input.root_pit_stops,
@@ -133,15 +137,36 @@ impl FuelPlan {
             tank_capacity: input.tank_capacity,
             margin_laps,
             push_burn: input.push_burn,
+            next_stint_burn,
             nominal_laps_to_flag,
+            fill_laps_to_flag,
             extra_lap_prob,
             nominal_target_burn,
             nominal_save_pct,
             extra_lap_target_burn,
             extra_lap_save_pct,
             active_target,
-            exit_level_to_finish,
-        })
+            exit_level_to_finish: None,
+        };
+        plan.exit_level_to_finish = plan.live_exit_level_to_finish(input.root_lap);
+        Some(plan)
+    }
+
+    /// Leave-with level when boxing at the end of `current_lap`, advancing by
+    /// `current_lap - root_lap` so lap-end top-ups and lap-0 calls stay exact across lap rollovers.
+    pub fn live_exit_level_to_finish(&self, current_lap: u32) -> Option<f64> {
+        let elapsed = current_lap.saturating_sub(self.root_lap);
+        let laps_after_stop = self
+            .fill_laps_to_flag
+            .saturating_sub(elapsed)
+            .saturating_sub(1);
+        if laps_after_stop == 0 {
+            Some(0.0)
+        } else {
+            let raw = (f64::from(laps_after_stop) + self.margin_laps) * self.next_stint_burn;
+            raw.is_finite()
+                .then(|| raw.clamp(0.0, self.tank_capacity))
+        }
     }
 
     /// Remaining nominal laps from `(current_lap, lap_fraction)`, keeping progress live even if
@@ -165,12 +190,15 @@ impl FuelPlan {
         current_level / self.push_burn - rem
     }
 
-    /// Builds a [`ToFinish`] leave-with target for `autopit` without querying the derived thread.
-    pub fn live_to_finish(&self, _current_level: f64, _lap_fraction: f64) -> ToFinish {
-        let level = self.exit_level_to_finish.map(|leave| LeaveLevel {
-            leave,
-            per_lap: self.push_burn,
-        });
+    /// Builds a [`ToFinish`] leave-with target for `autopit` on `current_lap` without querying the
+    /// derived thread.
+    pub fn live_to_finish(&self, current_lap: u32) -> ToFinish {
+        let level = self
+            .live_exit_level_to_finish(current_lap)
+            .map(|leave| LeaveLevel {
+                leave,
+                per_lap: self.next_stint_burn,
+            });
         if self.uses_energy {
             ToFinish {
                 fuel_l: None,
@@ -203,9 +231,16 @@ impl FuelPlan {
         };
         let rem_nom = self.live_nominal_laps_remaining(current_lap, lap_fraction);
         let margin = self.live_margin_laps(current_level, current_lap, lap_fraction);
+        let extra_delta = self
+            .fill_laps_to_flag
+            .saturating_sub(self.nominal_laps_to_flag)
+            .max(1);
         let (_, live_nom_save) = target_burn_and_save_pct(current_level, self.push_burn, rem_nom);
-        let (_, live_extra_save) =
-            target_burn_and_save_pct(current_level, self.push_burn, rem_nom + 1.0);
+        let (_, live_extra_save) = target_burn_and_save_pct(
+            current_level,
+            self.push_burn,
+            rem_nom + f64::from(extra_delta),
+        );
 
         let mut parts = vec![format!(
             "{kind} {:.2}{unit}/lap (push), {laps_left:.1} laps left",
@@ -221,12 +256,13 @@ impl FuelPlan {
             ));
         }
         if self.extra_lap_prob >= BORDERLINE_EXTRA_LAP_DISPLAY_PROB {
+            let lap_word = if extra_delta == 1 { "lap" } else { "laps" };
             flag.push_str(&format!(
-                "; borderline +1 lap ({:.0}%): {live_extra_save:.1}% save",
+                "; borderline +{extra_delta} {lap_word} ({:.0}%): {live_extra_save:.1}% save",
                 self.extra_lap_prob * 100.0
             ));
         }
-        if let Some(exit) = self.exit_level_to_finish {
+        if let Some(exit) = self.live_exit_level_to_finish(current_lap) {
             flag.push_str(&format!(", box end of lap leaves with {exit:.1}{unit}"));
         }
         parts.push(flag);
@@ -307,8 +343,79 @@ mod tests {
         // 25 laps after box + 0.5 margin = 25.5 * 2.60 = 66.3 L (NOT 25.5 * 2.444 = 62.3 L).
         let exit = plan.exit_level_to_finish.expect("exit fill");
         assert!((exit - 66.3).abs() < 0.2, "got {exit}");
-        let tf = plan.live_to_finish(3.0, 0.5);
+        let tf = plan.live_to_finish(30);
         assert!((tf.fuel_l.unwrap().leave - 66.3).abs() < 0.2);
         assert!((tf.fuel_l.unwrap().per_lap - 2.60).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mixed_weather_spread_sizes_fill_from_high_quantile_and_advances_on_lap_rollover() {
+        let orders = DriverStrategyOrders::default();
+        // 20% rain (21 laps), 80% dry (24 laps): likely race is 24 laps, NOT 21.
+        let mut dry_likely = vec![21_u32; 20];
+        dry_likely.extend(vec![24_u32; 80]);
+        let plan_dry = FuelPlan::build(FuelPlanInput {
+            at_s: 2000.0,
+            root_lap: 20,
+            root_pit_stops: 0,
+            uses_energy: false,
+            tank_capacity: 100.0,
+            push_burn: 2.60,
+            live_level: 55.0,
+            lap_fraction: 0.0,
+            simulated_remaining_laps: &dry_likely,
+            orders: &orders,
+            is_final_stint: false,
+            is_next_stint_final: true,
+            default_margin_laps: 1.0,
+        })
+        .unwrap();
+        assert_eq!(plan_dry.nominal_laps_to_flag, 24);
+        // 23 laps after stop + 1.0 margin = 24.0 * 2.60 = 62.4 L
+        assert!(
+            (plan_dry.exit_level_to_finish.unwrap() - 62.4).abs() < 0.2,
+            "mixed dry-likely fill must cover 24 dry laps, got {:?}",
+            plan_dry.exit_level_to_finish
+        );
+
+        // 75% rain (21 laps), 5% (22), 20% dry (24): nominal is 21, but 20% >= 15% need 24 laps!
+        let mut rain_likely = vec![21_u32; 75];
+        rain_likely.extend(vec![22_u32; 5]);
+        rain_likely.extend(vec![24_u32; 20]);
+        let plan_rain = FuelPlan::build(FuelPlanInput {
+            at_s: 2000.0,
+            root_lap: 20,
+            root_pit_stops: 0,
+            uses_energy: false,
+            tank_capacity: 100.0,
+            push_burn: 2.60,
+            live_level: 55.0,
+            lap_fraction: 0.0,
+            simulated_remaining_laps: &rain_likely,
+            orders: &orders,
+            is_final_stint: false,
+            is_next_stint_final: true,
+            default_margin_laps: 1.0,
+        })
+        .unwrap();
+        assert_eq!(plan_rain.nominal_laps_to_flag, 21);
+        assert!(
+            (plan_rain.exit_level_to_finish.unwrap() - 62.4).abs() < 0.2,
+            "fill must use 85th-percentile 24 laps (not nominal+1 = 22), got {:?}",
+            plan_rain.exit_level_to_finish
+        );
+        let text_l20 = plan_rain.stint_now_text(55.0, 20, 0.0);
+        assert!(
+            text_l20.contains("+3 laps"),
+            "3-lap spread must not claim +1 lap: {text_l20}"
+        );
+
+        // Rolling over to lap 21 before a new root publishes must advance exit fuel by 1 lap:
+        // 22 laps after stop + 1.0 margin = 23.0 * 2.60 = 59.8 L.
+        let text_l21 = plan_rain.stint_now_text(52.4, 21, 0.0);
+        assert!(
+            text_l21.contains("59.8 L"),
+            "exit fuel must decrement on lap rollover (expected 59.8 L): {text_l21}"
+        );
     }
 }

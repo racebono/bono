@@ -3100,7 +3100,18 @@ fn step_class_lap(
             (0.0, None, base)
         } else {
             match target {
-                StintFuelTarget::Push => (0.0, plan_opt, base),
+                StintFuelTarget::Push => {
+                    // Plain `StayOut` has `plan_opt == None` (`0%` save). An explicit root-stint
+                    // advisory `StayOutSave` carries a non-zero `plan.save_pct_for(root_stint)`
+                    // specifically to evaluate whether lifting `Push` avoids an extra pit stop.
+                    let pct = if stint == env.root_stint && env.custom_fuel.is_none() {
+                        plan_opt.as_ref().map_or(0.0, |p| p.save_pct_for(stint))
+                    } else {
+                        0.0
+                    };
+                    let burn = base * (1.0 - pct / 100.0);
+                    (pct, plan_opt, burn)
+                }
                 StintFuelTarget::SavePct(p) => {
                     let pct = if p.is_finite() { p.clamp(0.0, 95.0) } else { 0.0 };
                     (pct, plan_opt, orders::effective_burn(target, base))

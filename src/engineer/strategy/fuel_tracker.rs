@@ -799,6 +799,12 @@ impl FuelSaveTracker {
         let Move::StayOutSave { goal, plan } = &adv.r#move else {
             return;
         };
+        if !matches!(
+            goal,
+            SaveGoal::SkipFinalSplash | SaveGoal::CutStopAcrossRace
+        ) {
+            return;
+        }
         let req_save_pct = plan.save_pct_for(current_stint);
         if !req_save_pct.is_finite() || req_save_pct <= 0.1 {
             return;

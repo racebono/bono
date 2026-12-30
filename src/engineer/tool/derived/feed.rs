@@ -2382,7 +2382,10 @@ pub(super) fn write_fuel_plan_now(
             ),
             ("live_level", real(live_level)),
             ("live_push_margin_laps", real(live_margin)),
-            ("exit_level_to_finish", real(plan.exit_level_to_finish)),
+            (
+                "exit_level_to_finish",
+                real(plan.live_exit_level_to_finish(current_lap)),
+            ),
         ],
     )
 }

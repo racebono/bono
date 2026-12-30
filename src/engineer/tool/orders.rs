@@ -210,6 +210,29 @@ impl ToolHandler for AdjustStrategyTool {
     }
 }
 
+/// Checks whether an `adjust_strategy` tool input carries race-wide or multi-stint fuel fields
+/// disallowed on the Easy / BYOK route (`default_fuel`, `final_stint_fuel`, or explicit `stint`
+/// numbers in `stint_fuel`).
+pub(crate) fn easy_cant_adjust_strategy(input: &Value) -> Option<&'static str> {
+    let obj = input.as_object()?;
+    if obj.contains_key("default_fuel") || obj.contains_key("final_stint_fuel") {
+        return Some(
+            "whole-race fuel orders (`default_fuel` / `final_stint_fuel`) require explicit race-wide handling",
+        );
+    }
+    if let Some(entries) = obj.get("stint_fuel").and_then(Value::as_array)
+        && entries.iter().any(|e| {
+            e.as_object()
+                .is_some_and(|m| m.get("stint").is_some_and(|v| !v.is_null()))
+        })
+    {
+        return Some(
+            "explicit stint numbers in `stint_fuel` are not supported here; omit `stint` to target the current stint",
+        );
+    }
+    None
+}
+
 /// Current-stint-only wrapper around [`AdjustStrategyTool`] for Easy / BYOK: rejects race-wide
 /// `default_fuel`, `final_stint_fuel`, and explicit `stint` numbers on `stint_fuel` entries.
 #[derive(Clone)]
@@ -224,22 +247,8 @@ impl ToolHandler for StintOnlyAdjustStrategyTool {
     ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
         let inner = self.0.clone();
         async move {
-            if let Some(obj) = input.as_object() {
-                if obj.contains_key("default_fuel") || obj.contains_key("final_stint_fuel") {
-                    bail!(
-                        "whole-race fuel orders (`default_fuel` / `final_stint_fuel`) require explicit race-wide handling"
-                    );
-                }
-                if let Some(entries) = obj.get("stint_fuel").and_then(Value::as_array)
-                    && entries.iter().any(|e| {
-                        e.as_object()
-                            .is_some_and(|m| m.get("stint").is_some_and(|v| !v.is_null()))
-                    })
-                {
-                    bail!(
-                        "explicit stint numbers in `stint_fuel` are not supported here; omit `stint` to target the current stint"
-                    );
-                }
+            if let Some(reason) = easy_cant_adjust_strategy(&input) {
+                bail!("{reason}");
             }
             inner.run(input).await
         }

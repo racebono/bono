@@ -521,19 +521,9 @@ fn playback_blocks_fuel_tracker(playback: &Playback) -> bool {
 
 fn resolve_prepare_to_finish(
     fuel_plan: Option<&crate::engineer::strategy::fuel_plan::FuelPlan>,
-    fuel_left_l: Option<f64>,
-    energy_left_pct: Option<f64>,
-    lap_fraction: Option<f64>,
+    current_lap: u32,
 ) -> Option<tool::ToFinish> {
-    let plan = fuel_plan?;
-    let level = if plan.uses_energy {
-        energy_left_pct
-    } else {
-        fuel_left_l
-    }
-    .unwrap_or(0.0);
-    let frac = lap_fraction.unwrap_or(0.0);
-    Some(plan.live_to_finish(level, frac))
+    Some(fuel_plan?.live_to_finish(current_lap))
 }
 
 fn should_prepare_pit_shared(
@@ -590,6 +580,8 @@ struct StrategyRunner {
     next_call_id: u64,
     last_enqueued_id: u64,
     last_urgent_id: u64,
+    last_urgent_is_box: bool,
+    box_call_ids: std::collections::HashSet<u64>,
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
     ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
@@ -612,6 +604,8 @@ impl StrategyRunner {
             next_call_id: 1,
             last_enqueued_id: 0,
             last_urgent_id: 0,
+            last_urgent_is_box: false,
+            box_call_ids: std::collections::HashSet::new(),
             cached_byok_client: None,
             ready_tx,
             ready_rx,
@@ -628,9 +622,14 @@ impl StrategyRunner {
             pit_stops,
             in_pit_lane,
         };
+        if in_pit_lane {
+            // Making the stop: nothing left to cancel.
+            lock(&self.pending_pit_calls).clear();
+        }
     }
 
-    fn register_pit_call(&self, call_id: u64, pit: PitTool) {
+    fn register_pit_call(&mut self, call_id: u64, pit: PitTool) {
+        self.box_call_ids.insert(call_id);
         lock(&self.pending_pit_calls).insert(
             call_id,
             PendingPitCall {
@@ -639,6 +638,52 @@ impl StrategyRunner {
                 dropped: false,
             },
         );
+    }
+
+    fn mark_box_call(&mut self, call_id: u64) {
+        self.box_call_ids.insert(call_id);
+    }
+
+    fn is_box_call(&self, call_id: u64) -> bool {
+        self.box_call_ids.contains(&call_id)
+    }
+
+    /// Hands any pending pit-request ownership from older unstarted box calls over to `new_call_id`
+    /// when a newer `for_this_lap` box call or `< 18 s` follow-up replaces it, preventing
+    /// cancel-on-drop from cancelling the live stop that `new_call_id` tells the pilot to take.
+    fn handoff_pit_call(&self, new_call_id: u64) {
+        let mut map = lock(&self.pending_pit_calls);
+        let other_ids: Vec<u64> = map
+            .keys()
+            .copied()
+            .filter(|&id| id != new_call_id)
+            .collect();
+        let mut transferred: Option<PendingPitCall> = None;
+        for old_id in other_ids {
+            if let Some(old) = map.remove(&old_id) {
+                match &mut transferred {
+                    Some(acc) => {
+                        acc.pressed |= old.pressed;
+                    }
+                    None => transferred = Some(old),
+                }
+            }
+        }
+        if let Some(old) = transferred {
+            match map.get_mut(&new_call_id) {
+                Some(existing) => existing.pressed |= old.pressed,
+                None => {
+                    map.insert(
+                        new_call_id,
+                        PendingPitCall {
+                            pit: old.pit,
+                            pressed: old.pressed,
+                            dropped: false,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -663,6 +708,7 @@ impl StrategyRunner {
     }
 
     fn on_call_outcome(&mut self, outcome: CallOutcome) {
+        self.box_call_ids.remove(&outcome.id);
         let mut map = lock(&self.pending_pit_calls);
         match outcome.status {
             CallStatus::Played => {
@@ -704,6 +750,8 @@ impl StrategyRunner {
         self.last_seq = None;
         self.last_enqueued_id = 0;
         self.last_urgent_id = 0;
+        self.last_urgent_is_box = false;
+        self.box_call_ids.clear();
         self.cached_byok_client = None;
         *lock(&self.live_pit_state) = LivePitState::default();
         for (_, entry) in lock(&self.pending_pit_calls).drain() {
@@ -729,18 +777,32 @@ impl StrategyRunner {
 
     /// Drains completed strategy calls, discarding any older call that arrived out of order
     /// behind a newer call while never allowing a `Normal` call to drop a slower `Urgent` call.
+    /// Discarded calls report `CallStatus::Dropped` (or hand off pit-request ownership if the
+    /// newer urgent call is itself a `for_this_lap` box call) so late pit requests never leak.
     fn drain_ready(&mut self) -> Vec<QueuedCall> {
         self.tasks.retain(|(task, _)| !task.is_finished());
         let mut ready = Vec::new();
         while let Ok(call) = self.ready_rx.try_recv() {
             if call.candidate.priority == CallPriority::Urgent {
                 if call.id < self.last_urgent_id {
+                    if self.last_urgent_is_box && self.is_box_call(call.id) {
+                        self.handoff_pit_call(self.last_urgent_id);
+                    }
+                    self.on_call_outcome(CallOutcome {
+                        id: call.id,
+                        status: CallStatus::Dropped,
+                    });
                     continue;
                 }
                 self.last_urgent_id = call.id;
+                self.last_urgent_is_box = self.is_box_call(call.id);
                 self.last_enqueued_id = self.last_enqueued_id.max(call.id);
             } else {
                 if call.id < self.last_enqueued_id || call.id < self.last_urgent_id {
+                    self.on_call_outcome(CallOutcome {
+                        id: call.id,
+                        status: CallStatus::Dropped,
+                    });
                     continue;
                 }
                 self.last_enqueued_id = call.id;
@@ -2107,6 +2169,8 @@ impl Engineer {
                     speech: Some(_),
                     ..
                 } if setup.for_this_lap => {
+                    self.strategy.mark_box_call(call_id);
+                    self.strategy.mark_box_call(followup_id);
                     if let Some(pit) = pit_tool.clone() {
                         self.strategy.register_pit_call(call_id, pit);
                         Some(call_id)
@@ -2121,9 +2185,6 @@ impl Engineer {
             let expected_lap = race.lap;
             let expected_pit_stops = race.pit_stops;
             let fuel_plan_for_prep = fuel_plan.clone();
-            let fuel_left_l = race.fuel_left_l;
-            let energy_left_pct = race.energy_left_pct;
-            let lap_fraction = race.lap_fraction;
             let tx = self.strategy.ready_tx.clone();
             let tool = Arc::new(StrategyToolGuard::new(tool.clone()));
             let client = client.clone();
@@ -2232,9 +2293,7 @@ impl Engineer {
                             let prep_started = tokio::time::Instant::now();
                             let to_finish = match resolve_prepare_to_finish(
                                 fuel_plan_for_prep.as_ref(),
-                                fuel_left_l,
-                                energy_left_pct,
-                                lap_fraction,
+                                expected_lap,
                             ) {
                                 Some(tf) => tf,
                                 None => tool.get().to_finish().await.unwrap_or_default(),
@@ -2497,6 +2556,12 @@ impl Engineer {
                 status: CallStatus::Dropped,
             });
             return;
+        }
+        // When a newer `for_this_lap` box call or `< 18 s` follow-up replaces an unstarted box
+        // call, hand over pit-request ownership before dropping the old call so cancel-on-drop
+        // does not cancel Bono's own live Pit Request.
+        if self.strategy.is_box_call(call.id) {
+            self.strategy.handoff_pit_call(call.id);
         }
         // One call waits at a time: the newer one replaces any not yet started
         self.drop_waiting_calls(|_, _| true);
@@ -11470,13 +11535,13 @@ mod tests {
             default_margin_laps: 0.5,
         })
         .unwrap();
-        let tf = resolve_prepare_to_finish(Some(&plan), Some(3.0), None, Some(0.5))
+        let tf = resolve_prepare_to_finish(Some(&plan), 30)
             .expect("FuelPlan must resolve ToFinish directly without querying derived thread");
         let fuel = tf.fuel_l.expect("fuel leave level");
         assert!((fuel.leave - 66.3).abs() < 0.2, "got {}", fuel.leave);
         assert!((fuel.per_lap - 2.60).abs() < 1e-6);
         assert!(
-            resolve_prepare_to_finish(None, Some(3.0), None, Some(0.5)).is_none(),
+            resolve_prepare_to_finish(None, 30).is_none(),
             "without FuelPlan, PrepareAndSpeak falls back to derived to_finish()"
         );
     }
@@ -11499,6 +11564,128 @@ mod tests {
         assert!(
             playback_blocks_fuel_tracker(&pb),
             "playing scheduled reply must still block overlapping fuel tracker speech"
+        );
+    }
+
+    #[test]
+    fn replacing_box_call_hands_off_pit_request_and_drain_ready_discard_cancels() {
+        use crate::engineer::pit::PitTool;
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Default)]
+        struct RecordingPit {
+            cancels: AtomicUsize,
+        }
+        impl PitService for RecordingPit {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                anyhow::bail!("no menu")
+            }
+            fn write(&self, _: &PitMenu, _: &crate::sim::pit::Resolved) -> anyhow::Result<()> {
+                anyhow::bail!("no menu")
+            }
+            fn request_stop(&self, request: bool) -> anyhow::Result<crate::sim::pit::StopOutcome> {
+                if request {
+                    Ok(crate::sim::pit::StopOutcome::Requested)
+                } else {
+                    self.cancels.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(crate::sim::pit::StopOutcome::Cancelled)
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_call = |id: u64, priority: CallPriority| QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: "Box this lap.".into(),
+                lang: "en".into(),
+                priority,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            strategy_move_id: None,
+            baseline: CallCheckState {
+                lap: 30,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 100.0,
+            epoch: 1,
+        };
+
+        // (a) Box call 1 presses Pit Request, then followup/replacement box call 2 takes over:
+        // dropping call 1 must NOT cancel the pit request, while dropping call 2 DOES cancel it.
+        let mut runner = StrategyRunner::new();
+        let svc_a = Arc::new(RecordingPit::default());
+        let pit_a = PitTool::new(svc_a.clone());
+        let id1 = runner.next_id();
+        let id2 = runner.next_id();
+        runner.register_pit_call(id1, pit_a.clone());
+        runner.mark_box_call(id2);
+        rt.block_on(pit_a.request_stop(true)).unwrap();
+        assert!(runner.note_pit_pressed(Some(id1), true).is_none());
+
+        runner.handoff_pit_call(id2);
+        runner.on_call_outcome(CallOutcome {
+            id: id1,
+            status: CallStatus::Dropped,
+        });
+        runner.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_a.cancels.load(AtomicOrdering::SeqCst),
+            0,
+            "dropping superseded box call after handoff to replacement box call must NOT cancel pit request"
+        );
+
+        runner.on_call_outcome(CallOutcome {
+            id: id2,
+            status: CallStatus::Dropped,
+        });
+        runner.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_a.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "dropping the final owning box call must cancel the pit request"
+        );
+
+        // (b) Late out-of-order box call discarded in drain_ready behind a newer non-box Urgent
+        // call ("Stay out") must trigger cancel-on-drop!
+        let mut runner_b = StrategyRunner::new();
+        let svc_b = Arc::new(RecordingPit::default());
+        let pit_b = PitTool::new(svc_b.clone());
+        let box_id = runner_b.next_id();
+        let stay_out_id = runner_b.next_id();
+        runner_b.register_pit_call(box_id, pit_b.clone());
+        rt.block_on(pit_b.request_stop(true)).unwrap();
+        assert!(runner_b.note_pit_pressed(Some(box_id), true).is_none());
+
+        // Newer non-box Urgent call ("Stay out") drains first; older box call arrives late.
+        let _ = runner_b
+            .ready_tx
+            .send(make_call(stay_out_id, CallPriority::Urgent));
+        let first_batch = runner_b.drain_ready();
+        assert_eq!(first_batch.len(), 1);
+        let _ = runner_b
+            .ready_tx
+            .send(make_call(box_id, CallPriority::Urgent));
+        let second_batch = runner_b.drain_ready();
+        assert!(second_batch.is_empty());
+        runner_b.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_b.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "late box call discarded in drain_ready behind StayOut must cancel its pit request"
         );
     }
 }

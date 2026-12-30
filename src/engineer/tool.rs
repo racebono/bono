@@ -839,6 +839,7 @@ pub use derived::LeaveLevel;
 pub(crate) use derived::{call_boxes_now, call_text};
 #[cfg(test)]
 pub(crate) use derived::replay;
+pub(crate) use orders::easy_cant_adjust_strategy;
 pub use orders::{AdjustStrategyTool, StintOnlyAdjustStrategyTool};
 pub use plan::ScorePlanTool;
 pub use progress::*;
