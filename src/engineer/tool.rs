@@ -3851,9 +3851,15 @@ fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<Str
         ),
         None => (lap_time(me, "last_lap_time"), ""),
     };
+    let standings_best = lap_time(me, "best_lap_time");
+    let best = match (standings_best, last) {
+        (Some(b), Some(l)) if validity == " (valid)" => Some(b.min(l)),
+        (None, Some(l)) if validity == " (valid)" => Some(l),
+        (b, _) => b,
+    };
     let mut parts = vec![
         format!("last {}{validity}", fmt_lap(last)),
-        format!("best {}", fmt_lap(lap_time(me, "best_lap_time"))),
+        format!("best {}", fmt_lap(best)),
     ];
     // In races, the data thread's gaps: the standings' last rows are from whenever each car's
     // last changed, so subtracting them can be far off
@@ -3889,7 +3895,7 @@ fn laps_line(ctx: &Ctx, sc: &Scoring, progress: Option<&Progress>) -> Option<Str
                 _ => None,
             }
         } else {
-            (lap_time(me, "best_lap_time").zip(lap_time(r, "best_lap_time")))
+            (best.zip(lap_time(r, "best_lap_time")))
                 .map(|(me, them)| format!("{:.3}s", me - them))
         };
         format!(
@@ -3930,14 +3936,28 @@ fn weather_now_line(weather: &WeatherNow, now: Option<f64>) -> String {
         format!("track {:.0} C", state.track_c),
     ];
     if let Some(outlook) = &weather.outlook {
-        parts.push(format!(
-            "rain within 10 min {:.0}%, within 30 min {:.0}% | dry track in 30 min {:.0}%, \
-             median wetness then {}",
-            outlook.rain_in_10_min_pct,
-            outlook.rain_in_30_min_pct,
-            outlook.dry_in_30_min_pct,
-            pct(Some(outlook.median_wetness_in_30_min))
-        ));
+        let dry_forecast = state.level == 0
+            && !weather.forecast.points.is_empty()
+            && weather.forecast.points.iter().all(|p| p.rain_chance <= 0.0);
+        if dry_forecast {
+            parts.push(format!(
+                "baseline rain within 10 min {:.0}%, within 30 min {:.0}% (0% forecast) | \
+                 dry track in 30 min {:.0}%, median wetness then {}",
+                outlook.rain_in_10_min_pct,
+                outlook.rain_in_30_min_pct,
+                outlook.dry_in_30_min_pct,
+                pct(Some(outlook.median_wetness_in_30_min))
+            ));
+        } else {
+            parts.push(format!(
+                "rain within 10 min {:.0}%, within 30 min {:.0}% | dry track in 30 min {:.0}%, \
+                 median wetness then {}",
+                outlook.rain_in_10_min_pct,
+                outlook.rain_in_30_min_pct,
+                outlook.dry_in_30_min_pct,
+                pct(Some(outlook.median_wetness_in_30_min))
+            ));
+        }
     }
     if let Some(surprise) = &weather.surprise {
         parts.push(format!(
@@ -6380,6 +6400,151 @@ SETUP "), "{out}");
             // The rest of the track goes on past the line
             assert_eq!(track["straight"][0]["end"].as_f64(), Some(shifted(1.0)));
         }
+    }
+
+    #[test]
+    fn laps_line_uses_faster_valid_last_lap_as_best() {
+        let make_row = |cols: &[(&str, Value)]| Row {
+            columns: Arc::new(
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, (k, _))| ((*k).to_owned(), i))
+                    .collect(),
+            ),
+            values: cols.iter().map(|(_, v)| v.clone()).collect(),
+        };
+        let (_dir, engineer) = race();
+        let conn = Connection::open_in_memory().unwrap();
+        let player = make_row(&[
+            ("vehicle_id", Value::Integer(1)),
+            ("lap", Value::Integer(7)),
+        ]);
+        let ctx = Ctx {
+            conn: &conn,
+            shared: &engineer.inner.shared,
+            epoch: Epoch::default(),
+            vehicle: 1,
+            last_id: 1,
+            player,
+            scoring: OnceCell::new(),
+        };
+        let standings_row = make_row(&[
+            ("vehicle_id", Value::Integer(1)),
+            ("position", Value::Integer(1)),
+            ("vehicle_class", Value::Text("LMP2_ELMS".into())),
+            ("last_lap_time", Value::Real(95.379)),
+            ("best_lap_time", Value::Real(95.379)),
+        ]);
+        let mut cars = BTreeMap::new();
+        cars.insert(1, standings_row.clone());
+        let sc = Scoring {
+            session: Some(make_row(&[("session_type", Value::Text("race".into()))])),
+            yellow_sectors: Vec::new(),
+            sector_yellows: false,
+            cars,
+            player: Some(standings_row),
+            event: Vec::new(),
+            rules: Vec::new(),
+        };
+
+        // Valid faster last lap (1:35.160) updates lagging standings best (1:35.379).
+        let valid_progress = Progress {
+            last_lap: Some(LastLap {
+                vehicle: 1,
+                lap: 6,
+                time_s: Some(95.160),
+                invalid: Some(false),
+                green: true,
+                fuel_used_l: Some(2.4),
+                energy_used_pct: None,
+                min_gap_ahead_s: None,
+                close_ahead_share: None,
+                slower_cars_lapped: 0,
+                faster_cars_passed_by: 0,
+                same_class_close: false,
+            }),
+            ..Progress::default()
+        };
+        let line = laps_line(&ctx, &sc, Some(&valid_progress)).expect("laps line");
+        assert!(
+            line.contains("last 1:35.160 (valid)") && line.contains("best 1:35.160"),
+            "valid faster last lap must reconcile lagging best: {line}"
+        );
+
+        // Invalid faster last lap must NOT overwrite best.
+        let invalid_progress = Progress {
+            last_lap: Some(LastLap {
+                invalid: Some(true),
+                ..valid_progress.last_lap.unwrap()
+            }),
+            ..Progress::default()
+        };
+        let line_invalid = laps_line(&ctx, &sc, Some(&invalid_progress)).expect("laps line");
+        assert!(
+            line_invalid.contains("last 1:35.160 (invalid)")
+                && line_invalid.contains("best 1:35.379"),
+            "invalid last lap must leave best at standings best: {line_invalid}"
+        );
+    }
+
+    #[test]
+    fn weather_now_line_qualifies_baseline_rain_chance_when_dry_and_forecast_zero() {
+        use crate::engineer::weather::{
+            Forecast, ForecastPoint,
+            scenario::{Outlook, WeatherState},
+            test_model,
+        };
+        let dry_weather = WeatherNow {
+            state: WeatherState {
+                t: 1200.0,
+                level: 0,
+                water: 0.0,
+                step: 0,
+                track_c: 28.0,
+            },
+            forecast: Forecast {
+                length_s: 5400.0,
+                points: vec![
+                    ForecastPoint {
+                        fraction: 0.0,
+                        sky: 0,
+                        rain_chance: 0.0,
+                        air_c: 22.0,
+                        humidity: 0.5,
+                    },
+                    ForecastPoint {
+                        fraction: 1.0,
+                        sky: 1,
+                        rain_chance: 0.0,
+                        air_c: 22.0,
+                        humidity: 0.5,
+                    },
+                ],
+            },
+            model: Arc::new(test_model::fitted()),
+            surprise: None,
+            outlook: Some(Outlook {
+                rain_in_10_min_pct: 6.0,
+                rain_in_30_min_pct: 19.0,
+                dry_in_30_min_pct: 95.0,
+                median_wetness_in_30_min: 0.0,
+            }),
+            at: 1200.0,
+        };
+        let line = weather_now_line(&dry_weather, None);
+        assert!(
+            line.contains("baseline rain within 10 min 6%, within 30 min 19% (0% forecast)"),
+            "dry 0% forecast must qualify baseline onset chance: {line}"
+        );
+
+        // Non-zero forecast keeps standard rain-risk phrasing.
+        let mut wet_forecast = dry_weather.clone();
+        wet_forecast.forecast.points[1].rain_chance = 0.4;
+        let wet_line = weather_now_line(&wet_forecast, None);
+        assert!(
+            !wet_line.contains("baseline ") && wet_line.contains("rain within 10 min 6%"),
+            "non-zero forecast must not use dry baseline phrasing: {wet_line}"
+        );
     }
 }
 

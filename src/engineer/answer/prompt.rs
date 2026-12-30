@@ -41,7 +41,7 @@ Route hard for everything else, including:
 
 Multi-part messages go hard if any part does. When unsure, pick hard.
 
-ack: only when route is hard and mode is pilot: at most eight words (aim for three to six, especially in Spanish, Italian and French), in reply_language, plain spoken words with no symbols or digits, saying what is being checked ("Copy, checking your corners."). Never a figure, verdict or answer. Otherwise null.
+ack: only when route is hard and mode is pilot: at most eight words (aim for three to six, especially in Spanish, Italian and French), in reply_language, plain spoken words with no symbols or digits, accurately matching what the pilot asked about (corners, fuel, schedule, rivals, setup — never an off-topic subject) and using natural motorsport terms in reply_language (e.g. Spanish "curvas", never literal "esquinas"). Never a figure, verdict or answer. Otherwise null.
 
 wake_analyst: always null."#;
 
@@ -568,6 +568,15 @@ mod tests {
         assert!(
             prompts.hard.contains("root L") && prompts.easy.contains("root L"),
             "both prompts must document STRATEGY_NOW root lap and age freshness"
+        );
+    }
+
+    #[test]
+    fn orchestrator_prompt_guides_accurate_native_acks() {
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::default());
+        assert!(
+            prompts.orchestrator.contains("curvas") && prompts.orchestrator.contains("esquinas"),
+            "orchestrator prompt must guide natural motorsport Spanish acks"
         );
     }
 }
