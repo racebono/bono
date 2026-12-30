@@ -534,8 +534,20 @@ impl SearchSession {
                 goal: SaveGoal::DriverOrder,
                 ..
             } => false,
-            Move::StayOutSave { .. } => {
+            Move::StayOutSave { goal, .. } => {
+                let push_goal = match goal {
+                    SaveGoal::SkipFinalSplash => matches!(
+                        self.orders.resolve_stint_target(self.current_stint, true),
+                        StintFuelTarget::Push
+                    ),
+                    SaveGoal::CutStopAcrossRace => matches!(
+                        self.orders.resolve_stint_target(self.current_stint, false),
+                        StintFuelTarget::Push
+                    ),
+                    SaveGoal::BridgeToEvent | SaveGoal::DriverOrder => false,
+                };
                 self.current_stint_is_push()
+                    || push_goal
                     || (!self.auto_save_adopted && !self.has_explicit_saving_order_now())
             }
             Move::BoxNow(s) if s.post_stop_plan.is_some() => !self.auto_save_adopted,
@@ -4812,6 +4824,65 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, FuelSaveEvent::OrderConflict { .. })),
             "BridgeToEvent must not trigger OrderConflict: {bridge_events:?}"
+        );
+    }
+
+    #[test]
+    fn final_stint_push_keeps_skip_final_splash_advisory_even_when_adopted() {
+        use crate::engineer::tool::derived::fuel_save::CurvePoint;
+        let mut profile = search_fuel_profile();
+        profile.curve.push(CurvePoint {
+            save_pct: 25.0,
+            dt_ideal_s: 1.4,
+            dt_fixed_s: 3.0,
+        });
+        profile.s_max = 25.0;
+
+        // 10 laps left (total 11, laps 1), fuel = 40 L, burn = 5 L/lap:
+        // `fuel * 1.15` = 46 L -> 9.2 laps (< 10) so `current_stint_is_final()` is false,
+        // while SkipFinalSplash is feasible within `s_max = 25%` (~20% save).
+        let car = CarSimState {
+            laps: 1,
+            fuel: 40.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 11 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let orders = DriverStrategyOrders {
+            final_stint_fuel: Some(StintFuelTarget::Push),
+            ..DriverStrategyOrders::default()
+        };
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(profile))
+        .with_auto_save_adopted(true)
+        .with_orders(orders, 1);
+        assert!(
+            !sess.current_stint_is_final(),
+            "test fixture must exercise non-final current_stint_is_final()"
+        );
+        sess.run_batch(64);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 100.0);
+        assert!(
+            !snap.plans.iter().any(|p| matches!(
+                p.r#move,
+                Move::StayOutSave {
+                    goal: SaveGoal::SkipFinalSplash,
+                    ..
+                }
+            )),
+            "final_stint_fuel=Push must keep SkipFinalSplash out of active plans even when auto_save_adopted=true: {:?}",
+            snap.plans
         );
     }
 }

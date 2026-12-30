@@ -406,13 +406,10 @@ impl AnswerClient {
             ),
             crate::engineer::tool::AdjustStrategyTool::NAME
                 if route == Route::Easy
-                    && crate::engineer::tool::easy_cant_adjust_strategy(&call.input).is_some() =>
+                    && let Some(reason) =
+                        crate::engineer::tool::easy_cant_adjust_strategy(&call.input) =>
             {
-                bail!(
-                    "whole-race or multi-stint fuel orders (`default_fuel`, `final_stint_fuel`, or \
-                     explicit `stint` numbers) need the full strategy engineer, so nothing was \
-                     changed: escalate instead"
-                )
+                bail!("{reason}, so nothing was changed: escalate instead")
             }
             name => tools.handle(name, &call.input).await,
         }
@@ -1549,6 +1546,11 @@ mod tests {
                 .unwrap_or_default()
                 .contains("escalate"),
             "Easy guard should tell Cloud Easy to escalate: {tool_result}"
+        );
+        assert!(
+            crate::engineer::tool::easy_cant_adjust_strategy(&json!({"stint_fuel": null}))
+                .is_some(),
+            "Easy guard must also reject stint_fuel: null to protect future stints"
         );
     }
 }

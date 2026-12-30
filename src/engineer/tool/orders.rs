@@ -81,11 +81,15 @@ impl AdjustStrategyTool {
         props.insert(
             "stint_fuel".into(),
             serde_json::json!({
-                "type": ["array", "null"],
+                "type": if allow_race_wide {
+                    serde_json::json!(["array", "null"])
+                } else {
+                    serde_json::json!("array")
+                },
                 "description": if allow_race_wide {
                     "Per-stint fuel targets keyed by 1-based stint number (omit stint to target current stint). Pass null to clear all explicit per-stint targets."
                 } else {
-                    "Current-stint fuel target (applies to this stint only). Pass null to clear explicit stint targets."
+                    "Current-stint fuel target (applies to this stint only). Use [{\"mode\":\"clear\"}] to clear only the current stint."
                 },
                 "items": {
                     "type": "object",
@@ -220,15 +224,22 @@ pub(crate) fn easy_cant_adjust_strategy(input: &Value) -> Option<&'static str> {
             "whole-race fuel orders (`default_fuel` / `final_stint_fuel`) require explicit race-wide handling",
         );
     }
-    if let Some(entries) = obj.get("stint_fuel").and_then(Value::as_array)
-        && entries.iter().any(|e| {
-            e.as_object()
-                .is_some_and(|m| m.get("stint").is_some_and(|v| !v.is_null()))
-        })
-    {
-        return Some(
-            "explicit stint numbers in `stint_fuel` are not supported here; omit `stint` to target the current stint",
-        );
+    if let Some(stint_fuel) = obj.get("stint_fuel") {
+        if stint_fuel.is_null() {
+            return Some(
+                "clearing all per-stint targets (`stint_fuel: null`) affects future stints; use `stint_fuel: [{\"mode\":\"clear\"}]` to clear only the current stint",
+            );
+        }
+        if let Some(entries) = stint_fuel.as_array()
+            && entries.iter().any(|e| {
+                e.as_object()
+                    .is_some_and(|m| m.get("stint").is_some_and(|v| !v.is_null()))
+            })
+        {
+            return Some(
+                "explicit stint numbers in `stint_fuel` are not supported here; omit `stint` to target the current stint",
+            );
+        }
     }
     None
 }
@@ -569,16 +580,48 @@ mod tests {
         orders.on_pit_stop_finished(2);
         assert_eq!(orders.resolve_stint_target(2, true), StintFuelTarget::default());
 
-        // Race-wide fields and explicit future-stint numbers are rejected.
+        // Race-wide fields, `stint_fuel: null`, and explicit future-stint numbers are rejected.
         for bad in [
             json!({ "default_fuel": { "mode": "push" } }),
             json!({ "final_stint_fuel": { "mode": "push" } }),
             json!({ "stint_fuel": [{ "stint": 2, "mode": "push" }] }),
+            json!({ "stint_fuel": null }),
         ] {
             assert!(
                 tool.handle(bad.clone()).await.is_err(),
                 "StintOnlyAdjustStrategyTool must reject {bad}"
             );
         }
+
+        // Clearing only the current stint via `[{"mode":"clear"}]` preserves future stints set by Hard.
+        AdjustStrategyTool::new(engineer.clone())
+            .handle(json!({
+                "stint_fuel": [
+                    { "stint": 1, "mode": "push" },
+                    { "stint": 2, "mode": "save_pct", "value": 4.0 }
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(tool.handle(json!({ "stint_fuel": null })).await.is_err());
+        assert_eq!(
+            engineer.orders().stint_fuel.get(&2),
+            Some(&StintFuelTarget::SavePct(4.0)),
+            "rejected stint_fuel: null must leave future stints intact"
+        );
+        tool.handle(json!({ "stint_fuel": [{ "mode": "clear" }] }))
+            .await
+            .expect("clearing current stint only must succeed");
+        let after = engineer.orders();
+        assert_eq!(after.stint_fuel.get(&1), None);
+        assert_eq!(
+            after.stint_fuel.get(&2),
+            Some(&StintFuelTarget::SavePct(4.0)),
+            "current-stint clear must leave future stints intact"
+        );
+        assert_eq!(
+            AdjustStrategyTool::stint_only_input_schema()["properties"]["stint_fuel"]["type"],
+            json!("array")
+        );
     }
 }
