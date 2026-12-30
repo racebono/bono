@@ -104,6 +104,12 @@ impl Default for SearchConfig {
 pub struct StrategySnapshot {
     /// Session time it was taken at (s)
     pub at_s: f64,
+    /// 1-based player lap at which this search was rooted (matches `RaceNow::lap`)
+    pub root_lap: u32,
+    /// Player completed pit stops at which this search was rooted (matches `RaceNow::pit_stops`)
+    pub root_pit_stops: u32,
+    /// Whether the player was in pit lane when this search was rooted
+    pub root_in_pit_lane: bool,
     /// What re-rooted the search
     pub wake_event: WakeEvent,
     pub races_simulated: usize,
@@ -1445,6 +1451,17 @@ impl SearchSession {
     /// The search so far: the top 3 moves, staying out and the best `box now`, and each rival's
     /// next stop under the leading move. No plans before a race has run
     pub fn snapshot(&self, wake_event: WakeEvent, at_s: f64) -> StrategySnapshot {
+        self.snapshot_for_root(wake_event, at_s, 0, false)
+    }
+
+    /// Snapshot stamped with the exact root pit-stop count and pit-lane flag from [`LiveState`].
+    pub fn snapshot_for_root(
+        &self,
+        wake_event: WakeEvent,
+        at_s: f64,
+        root_pit_stops: u32,
+        root_in_pit_lane: bool,
+    ) -> StrategySnapshot {
         let (order, demoted_at) = if self.races_done > 0 {
             self.ranking_with_demoted()
         } else {
@@ -1583,6 +1600,9 @@ impl SearchSession {
         };
         StrategySnapshot {
             at_s,
+            root_lap: self.our_laps,
+            root_pit_stops,
+            root_in_pit_lane,
             wake_event,
             races_simulated: self.races_done,
             moves_evaluated: self.moves.len(),

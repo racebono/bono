@@ -4410,6 +4410,9 @@ fn benchmark_pr2_fuel_saving_recordings() {
         };
         let adv_snap = StrategySnapshot {
             at_s: 400.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 256,
             moves_evaluated: 4,
@@ -4450,6 +4453,9 @@ fn benchmark_pr2_fuel_saving_recordings() {
 
         let active_snap = StrategySnapshot {
             at_s: 500.0,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 256,
             moves_evaluated: 4,

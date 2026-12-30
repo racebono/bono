@@ -856,6 +856,9 @@ mod tests {
     fn snap(at_s: f64, races_simulated: usize, top: PlanSummary) -> StrategySnapshot {
         StrategySnapshot {
             at_s,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated,
             moves_evaluated: 2,

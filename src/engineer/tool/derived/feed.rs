@@ -1674,6 +1674,7 @@ impl Followed {
                 .and_then(|c| c.i("pit_stops"))
                 .unwrap_or(0)
                 .max(0) as u32,
+            our_in_pit_lane: our.is_some_and(|c| c.b("in_pit_lane")),
             at_s: now.at_s,
         })
     }
@@ -3483,6 +3484,9 @@ mod tests {
         };
         let strategy = StrategySnapshot {
             at_s: 1200.0,
+            root_lap: 12,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 64,
             moves_evaluated: 3,

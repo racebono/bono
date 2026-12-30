@@ -1157,6 +1157,9 @@ mod tests {
     ) -> StrategySnapshot {
         StrategySnapshot {
             at_s,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 256,
             moves_evaluated: 4,
@@ -1184,6 +1187,9 @@ mod tests {
     ) -> StrategySnapshot {
         StrategySnapshot {
             at_s,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 256,
             moves_evaluated: 4,
@@ -1734,6 +1740,9 @@ mod tests {
         // Pit stop 2 -> Stint 3 (Push): switches cleanly to Idle and stops coaching.
         let snap_s3 = StrategySnapshot {
             at_s: 4100.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::OurStopFinished,
             races_simulated: 256,
             moves_evaluated: 2,
@@ -1769,6 +1778,9 @@ mod tests {
         });
         let snap_post = StrategySnapshot {
             at_s: 500.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -1794,6 +1806,9 @@ mod tests {
         // NO competing `Aborted` speech event that could race/drop urgent BoxNow!
         let snap_box = StrategySnapshot {
             at_s: 600.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -1833,6 +1848,9 @@ mod tests {
         // Final stint (`follows: None`) where StayOutSave(DriverOrder) replaced plain StayOut.
         let make_driver_snap = |at_s: f64| StrategySnapshot {
             at_s,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -1932,6 +1950,9 @@ mod tests {
         // Must NOT emit Aborted; once margin reaches +0.35 on 2 snapshots, emits TargetBanked!
         let make_stay_leads = |at_s: f64| StrategySnapshot {
             at_s,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -1978,6 +1999,9 @@ mod tests {
         ));
         let s_abort1 = StrategySnapshot {
             at_s: 500.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -2039,6 +2063,9 @@ mod tests {
         let orders = DriverStrategyOrders::default();
         let final_snap = StrategySnapshot {
             at_s: 500.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -2085,6 +2112,9 @@ mod tests {
         anchored.stop_lap = Some(StopLapOrder::ExactLap(20));
         let non_final_snap = StrategySnapshot {
             at_s: 500.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -2145,6 +2175,9 @@ mod tests {
         let mut tracker = FuelSaveTracker::new();
         let snap = StrategySnapshot {
             at_s: 400.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -2231,6 +2264,9 @@ mod tests {
         for step in 0..3_u32 {
             let s_cut = StrategySnapshot {
                 at_s: 500.0 + f64::from(step) * 50.0,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 512,
                 moves_evaluated: 3,
@@ -2271,6 +2307,9 @@ mod tests {
         // After 2 snapshots, must emit `Aborted` (NOT `TargetBanked`)!
         let mut s_rain1 = StrategySnapshot {
             at_s: 700.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -2303,6 +2342,9 @@ mod tests {
             .insert(1, StintFuelTarget::SavePct(3.0));
         let s_min = StrategySnapshot {
             at_s: 800.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -2404,6 +2446,9 @@ mod tests {
         // still has a planned stop at lap 20 (`follows: Some(20)`). Stint 1 is NOT final!
         let snap = StrategySnapshot {
             at_s: 500.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -2511,6 +2556,9 @@ mod tests {
         // via SyncAdoption(false), NOT emit TargetBanked!
         let box_snap = StrategySnapshot {
             at_s: 500.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -2742,6 +2790,9 @@ mod tests {
             });
             StrategySnapshot {
                 at_s,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 256,
                 moves_evaluated: 4,
@@ -2837,6 +2888,9 @@ mod tests {
         {
             let snap = StrategySnapshot {
                 at_s,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 256,
                 moves_evaluated: 3,
@@ -2873,6 +2927,9 @@ mod tests {
         for at_s in [3650.0, 3680.0] {
             let snap = StrategySnapshot {
                 at_s,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 256,
                 moves_evaluated: 3,
@@ -2911,6 +2968,9 @@ mod tests {
         for at_s in [3200.0, 3250.0] {
             let snap = StrategySnapshot {
                 at_s,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 256,
                 moves_evaluated: 3,
@@ -2942,6 +3002,9 @@ mod tests {
         final_orders.final_stint_fuel = Some(StintFuelTarget::SavePct(3.0));
         let snap_outlier = StrategySnapshot {
             at_s: 4000.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 256,
             moves_evaluated: 2,

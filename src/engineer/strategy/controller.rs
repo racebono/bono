@@ -417,10 +417,6 @@ pub struct StrategyController {
     urgent_box_lap: Option<(u32, u32)>,
     terminal_box_lap: Option<(u32, u32)>,
     cancelled_stop_lap: Option<(u32, u32)>,
-    /// Ignore any `StrategySnapshot` with `at_s <= min_strategy_at_s` after a pit visit (except a
-    /// `WakeEvent::OurStopFinished` snapshot at `at_s >= min_strategy_at_s`) so a stale pre-stop
-    /// `BoxNow` snapshot cannot trigger on pit exit before the post-stop search publishes.
-    min_strategy_at_s: Option<f64>,
     reported_suspension_pct: Option<u32>,
     warned_mixed_pit_stops: Option<u32>,
 }
@@ -447,7 +443,6 @@ impl StrategyController {
             urgent_box_lap: None,
             terminal_box_lap: None,
             cancelled_stop_lap: None,
-            min_strategy_at_s: None,
             reported_suspension_pct: None,
             warned_mixed_pit_stops: None,
         }
@@ -515,9 +510,6 @@ impl StrategyController {
             self.urgent_box_lap = None;
             self.terminal_box_lap = None;
             self.cancelled_stop_lap = None;
-            if !was_in_pit_lane {
-                self.min_strategy_at_s = Some(tick.race.session_time_s);
-            }
             self.reported_suspension_pct = None;
             self.flip_tracker.reset();
             self.flip_tracker.commit(Some("stay out".into()), None, None);
@@ -551,7 +543,6 @@ impl StrategyController {
 
         // Do not stage menus or issue new strategy box calls while already inside pit lane.
         if tick.race.in_pit_lane {
-            self.min_strategy_at_s = Some(tick.race.session_time_s);
             return events;
         }
 
@@ -565,11 +556,9 @@ impl StrategyController {
 
         let mut prepared_this_tick = false;
         let fresh_strategy = tick.strategy.as_ref().filter(|snap| {
-            self.min_strategy_at_s.is_none_or(|min_t| {
-                snap.at_s > min_t
-                    || (snap.wake_event == super::WakeEvent::OurStopFinished
-                        && snap.at_s >= min_t)
-            })
+            snap.root_pit_stops == tick.race.pit_stops
+                && (!snap.root_in_pit_lane
+                    || snap.wake_event == super::WakeEvent::OurStopFinished)
         });
 
         // Clear any staged approaching stop once its projected lap has passed without pitting.
@@ -693,10 +682,12 @@ impl StrategyController {
         {
             let must_box = matches!(top.r#move, Move::BoxNow(_))
                 && (top.lead_over_stay_out.is_none() || top.stay_out_over_dry_cap);
-            let box_now_past_entry = matches!(top.r#move, Move::BoxNow(_)) && tick.past_pit_entry;
+            let box_now_for_this_lap = snap.root_lap == tick.race.lap;
+            let box_now_suppressed = matches!(top.r#move, Move::BoxNow(_))
+                && (tick.past_pit_entry || !box_now_for_this_lap);
 
             if must_box
-                && !tick.past_pit_entry
+                && !box_now_suppressed
                 && self.urgent_box_lap != Some((tick.race.lap, tick.race.pit_stops))
                 && let Move::BoxNow(service) = &top.r#move
             {
@@ -734,7 +725,7 @@ impl StrategyController {
                 } else if let Some(speech) = speech {
                     events.push(ControllerEvent::Speak(speech));
                 }
-            } else if !box_now_past_entry {
+            } else if !box_now_suppressed {
                 if top.r#move.stays_out() {
                     self.flip_tracker.seed_follows_if_unset(top.follows.as_ref());
                 }
@@ -747,7 +738,7 @@ impl StrategyController {
                     );
                     match flip {
                         FlipKind::ImmediateMove(_) => match &top.r#move {
-                            Move::BoxNow(service) if !tick.past_pit_entry => {
+                            Move::BoxNow(service) if box_now_for_this_lap && !tick.past_pit_entry => {
                                 let setup =
                                     setup_from_service(service, true, None, None, None, None, None);
                                 let fallback_plans = box_now_plans(snap);
@@ -2046,6 +2037,9 @@ mod tests {
         tick.race.tire_flat_or_detached = true;
         tick.strategy = Some(StrategySnapshot {
             at_s: 1100.0,
+            root_lap: 11,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::Damage,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -2079,6 +2073,9 @@ mod tests {
         let mut tick = base_tick(28);
         tick.strategy = Some(StrategySnapshot {
             at_s: 2800.0,
+            root_lap: 28,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -2175,6 +2172,9 @@ mod tests {
         flat_susp.race.suspension_damage = 0.41;
         flat_susp.strategy = Some(StrategySnapshot {
             at_s: 1100.0,
+            root_lap: 11,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::Damage,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -2655,6 +2655,9 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let inlap_snap = StrategySnapshot {
             at_s: 3100.0,
+            root_lap: 31,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -2694,6 +2697,9 @@ mod tests {
         outlap_fresh.race.pit_stops = 1;
         outlap_fresh.strategy = Some(StrategySnapshot {
             at_s: 3160.0,
+            root_lap: 32,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::OurStopFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -2717,6 +2723,9 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let make_stay = |at_s: f64, stop_lap: u32| StrategySnapshot {
             at_s,
+            root_lap: ((at_s / 100.0).floor() as u32).max(1),
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -2791,6 +2800,9 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let make_stay = |at_s: f64, stop_lap: u32| StrategySnapshot {
             at_s,
+            root_lap: ((at_s / 100.0).floor() as u32).max(1),
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3032,6 +3044,9 @@ mod tests {
         let mut t1 = base_tick(2);
         t1.strategy = Some(StrategySnapshot {
             at_s: 200.0,
+            root_lap: 2,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::WeatherChanged,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3060,6 +3075,9 @@ mod tests {
         let mut stay10 = base_tick(10);
         stay10.strategy = Some(StrategySnapshot {
             at_s: 1000.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -3073,6 +3091,9 @@ mod tests {
         past10.past_pit_entry = true;
         past10.strategy = Some(StrategySnapshot {
             at_s: 1050.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::WeatherChanged,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3089,6 +3110,9 @@ mod tests {
         lap11.past_pit_entry = false;
         lap11.strategy = Some(StrategySnapshot {
             at_s: 1100.0,
+            root_lap: 11,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3119,6 +3143,9 @@ mod tests {
         let mut med12 = base_tick(12);
         med12.strategy = Some(StrategySnapshot {
             at_s: 1200.0,
+            root_lap: 12,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3133,6 +3160,9 @@ mod tests {
         wet_plan.lead_over_other_kind = wet_plan.lead_over_stay_out;
         wet12.strategy = Some(StrategySnapshot {
             at_s: 1230.0,
+            root_lap: 12,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::WeatherChanged,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3171,6 +3201,9 @@ mod tests {
         tick.race.tire_flat_or_detached = true;
         tick.strategy = Some(StrategySnapshot {
             at_s: 1400.0,
+            root_lap: 14,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -3358,6 +3391,9 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let stay_then_box = StrategySnapshot {
             at_s: 1000.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3401,6 +3437,9 @@ mod tests {
         let mut strat_box = base_tick(12);
         strat_box.strategy = Some(StrategySnapshot {
             at_s: 1200.0,
+            root_lap: 12,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3437,6 +3476,9 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let make_stay = |at_s: f64, lap_median: u32| StrategySnapshot {
             at_s,
+            root_lap: ((at_s / 100.0).floor() as u32).max(1),
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -3483,6 +3525,9 @@ mod tests {
         exit_tick.race.pit_stops = 1;
         exit_tick.strategy = Some(StrategySnapshot {
             at_s: 1020.0,
+            root_lap: 16,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::OurStopFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3511,6 +3556,9 @@ mod tests {
         let mut ctrl = StrategyController::new(ProactiveThresholds::default());
         let make_stay = |at_s: f64, lap_median: u32, compound: Compound| StrategySnapshot {
             at_s,
+            root_lap: ((at_s / 100.0).floor() as u32).max(1),
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -3759,6 +3807,9 @@ mod tests {
         tick.auto_prepare = false;
         tick.strategy = Some(StrategySnapshot {
             at_s: 2800.0,
+            root_lap: 28,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -3801,6 +3852,9 @@ mod tests {
         let mut t10_box = base_tick(10);
         t10_box.strategy = Some(StrategySnapshot {
             at_s: 1000.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3817,6 +3871,9 @@ mod tests {
         t10_stay.race.session_time_s = 1015.0;
         t10_stay.strategy = Some(StrategySnapshot {
             at_s: 1015.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::WeatherChanged,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3853,6 +3910,9 @@ mod tests {
         let mut t11 = base_tick(11);
         t11.strategy = Some(StrategySnapshot {
             at_s: 1100.0,
+            root_lap: 11,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 4,
@@ -3930,6 +3990,9 @@ mod tests {
             });
             t.strategy = Some(StrategySnapshot {
                 at_s: f64::from(lap) * 100.0,
+                root_lap: lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 512,
                 moves_evaluated: 3,
@@ -3954,6 +4017,9 @@ mod tests {
         t5.push_margin_laps_to_target = Some(-0.4);
         t5.strategy = Some(StrategySnapshot {
             at_s: 500.0,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -3970,6 +4036,9 @@ mod tests {
             t.push_margin_laps_to_target = Some(0.4);
             t.strategy = Some(StrategySnapshot {
                 at_s,
+                root_lap: ((at_s / 100.0).floor() as u32).max(1),
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 512,
                 moves_evaluated: 3,
@@ -4106,6 +4175,9 @@ mod tests {
         flat_tick.race.tire_flat_or_detached = true;
         flat_tick.strategy = Some(StrategySnapshot {
             at_s: 1400.0,
+            root_lap: 14,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::Damage,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -4213,6 +4285,9 @@ mod tests {
             let mut t = base_tick(lap);
             t.strategy = Some(StrategySnapshot {
                 at_s: f64::from(lap) * 100.0,
+                root_lap: lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 512,
                 moves_evaluated: 2,
@@ -4322,6 +4397,9 @@ mod tests {
         t4.base_push_burn = Some(3.5);
         t4.strategy = Some(StrategySnapshot {
             at_s: 400.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -4481,6 +4559,9 @@ mod tests {
         t_box.base_push_burn = Some(3.5);
         t_box.strategy = Some(StrategySnapshot {
             at_s: 400.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -4515,6 +4596,9 @@ mod tests {
         // `SetAutoSaveAdopted(true)` and `Speak(FuelSave(Initiate))`!
         let snap_cancel_and_adv = StrategySnapshot {
             at_s: 420.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -4642,6 +4726,9 @@ mod tests {
         t4.base_push_burn = Some(3.5);
         t4.strategy = Some(StrategySnapshot {
             at_s: 400.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -4707,6 +4794,9 @@ mod tests {
         t5.speech_pending = true;
         t5.strategy = Some(StrategySnapshot {
             at_s: 404.0,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -4788,6 +4878,9 @@ mod tests {
             });
             t.strategy = Some(StrategySnapshot {
                 at_s: lap as f64 * 100.0,
+                root_lap: lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 512,
                 moves_evaluated: 2,
@@ -4830,6 +4923,9 @@ mod tests {
         t18.base_push_burn = Some(3.5);
         t18.strategy = Some(StrategySnapshot {
             at_s: 1800.0,
+            root_lap: 18,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 3,
@@ -4933,6 +5029,9 @@ mod tests {
         let mut t18 = base_tick(18);
         t18.strategy = Some(StrategySnapshot {
             at_s: 1800.0,
+            root_lap: 18,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -4975,6 +5074,9 @@ mod tests {
             });
             t.strategy = Some(StrategySnapshot {
                 at_s: 1810.0 + 10.0 * n as f64,
+                root_lap: 18,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
                 wake_event: WakeEvent::LapFinished,
                 races_simulated: 512,
                 moves_evaluated: 2,
@@ -5002,6 +5104,169 @@ mod tests {
         assert!(
             shifted_to_wet,
             "StayOutSave -> StayOut switching follows from Medium L20 to Wet L19 must refresh staged menu and emit StopShifted"
+        );
+    }
+
+    #[test]
+    fn stale_lap_or_pit_stops_box_now_snapshot_is_rejected() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Case 1: in-lane lap-30/0-stop BoxNow snapshot arrives after pit exit (lap 31, 1 stop).
+        let mut exit_tick = base_tick(31);
+        exit_tick.race.pit_stops = 1;
+        exit_tick.race.in_pit_lane = false;
+        exit_tick.race.session_time_s = 3180.0;
+        exit_tick.strategy = Some(StrategySnapshot {
+            at_s: 3116.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: true,
+            wake_event: WakeEvent::RivalPitStateChanged {
+                vehicle_id: 42,
+                pit: super::super::RivalPit::Entered,
+            },
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_plan(1, medium(), true)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev1 = ctrl.tick(&exit_tick);
+        assert!(
+            ev1.is_empty(),
+            "stale lap-30/0-stop in-lane BoxNow must be rejected after pit exit: {ev1:?}"
+        );
+
+        // Case 2: 80 ms LMU pit-exit window where `in_pit_lane` cleared before `pit_stops` rose:
+        // an in-lane non-OurStopFinished root (lap 31, 0 stops, in_pit_lane = true) must still be
+        // rejected even though `root_lap` and `root_pit_stops` temporarily match.
+        let mut ctrl2 = StrategyController::new(ProactiveThresholds::default());
+        let mut gap_tick = base_tick(31);
+        gap_tick.race.pit_stops = 0;
+        gap_tick.race.in_pit_lane = false;
+        gap_tick.race.session_time_s = 3173.55;
+        gap_tick.strategy = Some(StrategySnapshot {
+            at_s: 3116.0,
+            root_lap: 31,
+            root_pit_stops: 0,
+            root_in_pit_lane: true,
+            wake_event: WakeEvent::RivalPitStateChanged {
+                vehicle_id: 42,
+                pit: super::super::RivalPit::Entered,
+            },
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_plan(1, medium(), true)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev2 = ctrl2.tick(&gap_tick);
+        assert!(
+            ev2.is_empty(),
+            "in-pit-lane non-OurStopFinished root must be rejected in the pit-exit gap: {ev2:?}"
+        );
+    }
+
+    #[test]
+    fn in_pit_lane_our_stop_finished_snapshot_is_still_accepted() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let mut in_pit = base_tick(15);
+        in_pit.race.session_time_s = 1000.0;
+        in_pit.race.in_pit_lane = true;
+        assert!(ctrl.tick(&in_pit).is_empty());
+
+        // In 24/62 LMU stops, `in_pit_lane` still read 1 on the tick `pit_stops` rose, so the
+        // `OurStopFinished` root has `root_in_pit_lane = true` and `root_pit_stops = 1`.
+        let mut exit_tick = base_tick(16);
+        exit_tick.race.session_time_s = 1020.0;
+        exit_tick.race.pit_stops = 1;
+        exit_tick.race.in_pit_lane = false;
+        exit_tick.strategy = Some(StrategySnapshot {
+            at_s: 1019.98,
+            root_lap: 16,
+            root_pit_stops: 1,
+            root_in_pit_lane: true,
+            wake_event: WakeEvent::OurStopFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_plan(1, wet(), true)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev = ctrl.tick(&exit_tick);
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow { .. },
+                        ..
+                    }),
+                    ..
+                }
+            )),
+            "OurStopFinished root stamped while in_pit_lane=true must still be accepted: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn mid_stint_previous_lap_box_now_is_rejected_while_stay_out_is_accepted() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // On lap 20, a stale lap-19 BoxNow must not trigger a pit stop.
+        let mut t20 = base_tick(20);
+        t20.race.pit_stops = 0;
+        t20.strategy = Some(StrategySnapshot {
+            at_s: 1850.0,
+            root_lap: 19,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box_plan(1, medium(), true)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        assert!(
+            ctrl.tick(&t20).is_empty(),
+            "previous-lap BoxNow snapshot must be rejected on lap 20"
+        );
+
+        // On lap 20, a lap-19 StayOut snapshot with approaching stop on lap 22 is still valid.
+        t20.strategy = Some(StrategySnapshot {
+            at_s: 1850.0,
+            root_lap: 19,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 22,
+                lap_p10: 21,
+                lap_p90: 23,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev = ctrl.tick(&t20);
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::ApproachingStop { laps_until: 2, .. },
+                        ..
+                    }),
+                    ..
+                }
+            )),
+            "same-stint previous-lap StayOut snapshot must still be accepted: {ev:?}"
         );
     }
 }
