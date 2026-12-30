@@ -265,7 +265,7 @@ impl Handle {
         let is_final = lock(&self.published.strategy)
             .as_ref()
             .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
-            .is_some_and(|p| p.follows.is_none());
+            .is_some_and(super::fuel_tracker::plan_reaches_flag);
         let state = lock(&self.published.orders);
         matches!(
             state

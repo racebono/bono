@@ -27,6 +27,13 @@ pub const MIN_RESTARTS_INITIATE: u32 = 2;
 pub const MAX_P_DRY_GATE: f64 = 0.015;
 /// Minimum expected time gain (s) for `Auto` initiation.
 pub const AUTO_MIN_GAIN_S: f64 = 8.0;
+/// Minimum paired position gain (places, > 2 SE) for `Auto` initiation — handles timed-race
+/// last-lap splashes where finishing a lap down truncates `common_lap_times` `time_s_mean`.
+pub const AUTO_MIN_POS_GAIN: f64 = 0.50;
+/// Minimum paired position gain (places, > 2 SE) to speak a one-time `Proposed` offer.
+pub const PROPOSE_MIN_POS_GAIN: f64 = 0.25;
+/// Minimum signal-to-noise ratio (`pos_mean / pos_se`) required for position-based initiation.
+const POS_GAIN_Z: f64 = 2.0;
 /// Maximum `save_pct` (%) for automatic initiation (`Auto` mode); heavier wins propose only.
 pub const AUTO_MAX_SAVE_PCT: f64 = 6.0;
 /// Additional lap buffer above effective push margin required to declare `TargetBanked`.
@@ -134,7 +141,7 @@ pub fn compute_push_margin_laps_to_target(
         .clamp(0.0, 1.0);
     let stay_plan = strategy.and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()));
     let top = stay_plan.or_else(|| strategy.and_then(|s| s.plans.first()));
-    let is_final_stint = stay_plan.is_some_and(|p| p.follows.is_none());
+    let is_final_stint = stay_plan.is_some_and(plan_reaches_flag);
     let flag_laps = laps_to_flag.filter(|n| n.is_finite() && *n > 0.0);
 
     let target_laps = if is_final_stint {
@@ -165,14 +172,35 @@ pub fn compute_push_margin_laps_to_target(
     Some(remaining / push_burn - target_laps)
 }
 
+/// Maximum `StopForecast::share` for a staying-out plan to count as reaching the chequered flag
+/// (final stint / dual-gate hold band) rather than projecting another stop.
+const FINAL_STINT_MAX_STOP_SHARE: f64 = 0.50;
+/// Maximum `StopForecast::share` for plain `StayOut` to clear `TargetBanked` on a final stint
+/// (at least 95% of push-pace simulations reach the flag without a splash).
+const TARGET_BANKED_MAX_STOP_SHARE: f64 = 0.05;
+
+/// Whether a staying-out plan projects reaching the chequered flag without another stop (ignoring
+/// rare Monte Carlo outlier stops below 50% share).
+pub(crate) fn plan_reaches_flag(plan: &super::search::PlanSummary) -> bool {
+    plan.follows
+        .as_ref()
+        .is_none_or(|f| f.share < FINAL_STINT_MAX_STOP_SHARE)
+}
+
 /// Whether a plain push `Move::StayOut` plan actually reaches the active saving target without
-/// taking an extra/earlier stop: true on final stints (`follows.is_none()`) or when anchored on
-/// an `ExactLap(L)` whose stop lap `plain_stay` reaches (`follows.lap_median >= L`).
+/// taking an extra/earlier stop: true on final stints (`follows` absent or `<= max_flag_stop_share`)
+/// or when anchored on an `ExactLap(L)` whose stop lap `plain_stay` reaches
+/// (`follows.lap_median >= L`).
 fn plain_stay_reaches_target(
     plain_stay: &super::search::PlanSummary,
     orders: &DriverStrategyOrders,
+    max_flag_stop_share: f64,
 ) -> bool {
-    if plain_stay.follows.is_none() {
+    if plain_stay
+        .follows
+        .as_ref()
+        .is_none_or(|f| f.share <= max_flag_stop_share)
+    {
         return true;
     }
     if let Some(super::orders::StopLapOrder::ExactLap(target_lap)) = orders.stop_lap {
@@ -316,7 +344,7 @@ impl FuelSaveTracker {
         let is_final_stint = tick
             .strategy
             .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
-            .is_some_and(|p| p.follows.is_none());
+            .is_some_and(plan_reaches_flag);
         let driver_target = tick
             .orders
             .resolve_stint_target(current_stint, is_final_stint);
@@ -559,14 +587,13 @@ impl FuelSaveTracker {
         let post_adoption_not_saving =
             !self.awaiting_adopted_snapshot && snap.advisory_save.is_none() && !top_is_save;
         if post_adoption_not_saving {
-            let margin_needed = effective_push_margin_laps(tick.orders) + TARGET_BANKED_EXTRA_LAPS;
             let in_dual_gate_band = top.is_some_and(|p| {
                 matches!(p.r#move, Move::StayOut)
                     && p.expected.p_dry <= MAX_P_DRY_GATE
-                    && plain_stay_reaches_target(p, tick.orders)
+                    && plain_stay_reaches_target(p, tick.orders, FINAL_STINT_MAX_STOP_SHARE)
             }) && tick
                 .push_margin_laps_to_target
-                .is_some_and(|m| m.is_finite() && m >= 0.0 && m < margin_needed);
+                .is_some_and(|m| m.is_finite() && m >= 0.0);
             if in_dual_gate_band || self.banked_snapshots > 0 {
                 self.abort_snapshots = 0;
                 self.last_abort_snap_at_s = None;
@@ -696,12 +723,28 @@ impl FuelSaveTracker {
             }
         }
 
-        let gain_s = adv.lead_over_next.map_or(0.0, |l| l.time_s_mean);
+        let lead = adv.lead_over_next;
+        let gain_s = lead.map_or(0.0, |l| l.time_s_mean);
+        let pos_gain = lead.map_or(0.0, |l| l.pos_mean);
+        let pos_se = lead.map_or(f64::INFINITY, |l| l.pos_se);
+        let pos_significant = pos_gain > POS_GAIN_Z * pos_se;
+        let auto_gain_clear = (gain_s >= AUTO_MIN_GAIN_S && pos_gain >= 0.0)
+            || (pos_gain >= AUTO_MIN_POS_GAIN && pos_significant);
+        let propose_gain_clear = (gain_s >= PROPOSE_MIN_GAIN_S && pos_gain >= 0.0)
+            || (pos_gain >= PROPOSE_MIN_POS_GAIN && pos_significant);
         let target_burn = base_burn.map_or(0.0, |b| b * (1.0 - req_save_pct / 100.0));
-        let cue = build_cue(tick, *goal, current_stint, req_save_pct, target_burn, Some(gain_s));
+        let cue_gain_s = (gain_s >= 1.0).then_some(gain_s);
+        let cue = build_cue(
+            tick,
+            *goal,
+            current_stint,
+            req_save_pct,
+            target_burn,
+            cue_gain_s,
+        );
 
         let auto_clear = tick.mode == AutoFuelSaving::Auto
-            && gain_s >= AUTO_MIN_GAIN_S
+            && auto_gain_clear
             && req_save_pct <= AUTO_MAX_SAVE_PCT;
         if auto_clear {
             self.state = FuelSaveState::ActiveAuto;
@@ -722,7 +765,7 @@ impl FuelSaveTracker {
         }
 
         if !self.proposed_this_stint
-            && gain_s >= PROPOSE_MIN_GAIN_S
+            && propose_gain_clear
             && matches!(tick.mode, AutoFuelSaving::Propose | AutoFuelSaving::Auto)
         {
             self.state = FuelSaveState::Proposed;
@@ -758,7 +801,8 @@ impl FuelSaveTracker {
             })
             .is_some_and(|p| {
                 p.expected.p_dry <= MAX_P_DRY_GATE
-                    && (is_driver_order || plain_stay_reaches_target(p, tick.orders))
+                    && (is_driver_order
+                        || plain_stay_reaches_target(p, tick.orders, TARGET_BANKED_MAX_STOP_SHARE))
             });
         let margin_needed = effective_push_margin_laps(tick.orders) + TARGET_BANKED_EXTRA_LAPS;
         let margin_clears = tick
@@ -1085,7 +1129,7 @@ mod tests {
             rank: 1,
             expected: expected(p_dry),
             lead_over_next: Some(LeadDelta {
-                pos_mean: 0.5,
+                pos_mean: if gain_s >= AUTO_MIN_GAIN_S { 0.5 } else { 0.1 },
                 pos_se: 0.1,
                 time_s_mean: gain_s,
                 time_s_se: 1.0,
@@ -2671,6 +2715,259 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, FuelSaveEvent::UnderSavingTrying { .. })),
             "pre-saving lap 4 must not count toward UnderSavingTrying streak: {ev_l5:?}"
+        );
+    }
+
+    #[test]
+    fn timed_race_last_lap_splash_auto_initiates_and_proposes_on_clear_position_gain() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+
+        let snap_with_lead = |at_s: f64, save_pct: f64, pos_mean: f64, pos_se: f64, time_s_mean: f64| {
+            let mut adv = plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::SkipFinalSplash,
+                    plan: StintFuelPlan::single_stint(2, save_pct),
+                },
+                0.0,
+                time_s_mean,
+                2,
+                None,
+            );
+            adv.lead_over_next = Some(LeadDelta {
+                pos_mean,
+                pos_se,
+                time_s_mean,
+                time_s_se: 1.0,
+            });
+            StrategySnapshot {
+                at_s,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 4,
+                plans: vec![plan_summary(Move::StayOut, 0.0, 0.0, 2, None)],
+                advisory_save: Some(adv),
+                rivals: Vec::new(),
+            }
+        };
+
+        // 1. Timed race where push takes a last-lap splash (finishes 1 lap down): common_lap_times
+        //    truncates time_s_mean to -0.1 s, while SkipFinalSplash gains +0.85 +/- 0.08 places!
+        //    Must AutoInitiate cleanly and omit the truncated negative gain_s.
+        let mut t_auto = FuelSaveTracker::new();
+        let snap_pos_win = snap_with_lead(2900.0, 3.8, 0.85, 0.08, -0.1);
+        let tick = make_tick(29, 1, AutoFuelSaving::Auto, Some(&snap_pos_win), &orders, &profile);
+        let ev = t_auto.tick(&tick);
+        assert_eq!(t_auto.state(), FuelSaveState::ActiveAuto);
+        match ev.as_slice() {
+            [FuelSaveEvent::AutoInitiate { cue }] => {
+                assert_eq!(
+                    cue.gain_s, None,
+                    "truncated/negative common-lap time_s_mean must not be passed as cue.gain_s"
+                );
+            }
+            other => panic!("expected AutoInitiate on clear +0.85 pos gain, got {other:?}"),
+        }
+
+        // 2. Noisy position gain (0.60 <= 2 * 0.40) with tiny dT must stay quiet.
+        let mut t_noisy = FuelSaveTracker::new();
+        let snap_noisy = snap_with_lead(2910.0, 3.8, 0.60, 0.40, 1.0);
+        let tick_noisy = make_tick(29, 1, AutoFuelSaving::Auto, Some(&snap_noisy), &orders, &profile);
+        assert!(t_noisy.tick(&tick_noisy).is_empty());
+
+        // 3. Heavy save (> 6.0%) with clear position win proposes once without adopting.
+        let mut t_heavy = FuelSaveTracker::new();
+        let snap_heavy = snap_with_lead(2920.0, 6.5, 0.85, 0.08, -0.1);
+        let tick_heavy = make_tick(29, 1, AutoFuelSaving::Auto, Some(&snap_heavy), &orders, &profile);
+        let ev_heavy = t_heavy.tick(&tick_heavy);
+        assert_eq!(t_heavy.state(), FuelSaveState::Proposed);
+        match ev_heavy.as_slice() {
+            [FuelSaveEvent::Proposed { cue }] => assert_eq!(cue.gain_s, None),
+            other => panic!("expected Proposed for heavy >6% position win, got {other:?}"),
+        }
+
+        // 4. Modest clear position gain (+0.35 +/- 0.08) in Propose mode speaks Proposed.
+        let mut t_prop = FuelSaveTracker::new();
+        let snap_prop = snap_with_lead(2930.0, 3.8, 0.35, 0.08, 0.5);
+        let tick_prop = make_tick(29, 1, AutoFuelSaving::Propose, Some(&snap_prop), &orders, &profile);
+        assert!(matches!(
+            t_prop.tick(&tick_prop).as_slice(),
+            [FuelSaveEvent::Proposed { .. }]
+        ));
+
+        // 5. Negative position gain (-0.20) despite large time gain (+12.0 s) must NOT initiate.
+        let mut t_neg = FuelSaveTracker::new();
+        let snap_neg = snap_with_lead(2940.0, 3.8, -0.20, 0.05, 12.0);
+        let tick_neg = make_tick(29, 1, AutoFuelSaving::Auto, Some(&snap_neg), &orders, &profile);
+        assert!(t_neg.tick(&tick_neg).is_empty());
+    }
+
+    #[test]
+    fn low_share_outlier_stop_forecast_does_not_falsely_abort_or_break_final_stint() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders::default();
+        let stop_with_share = |lap_median: u32, share: f64| StopForecast {
+            share,
+            lap_p10: lap_median,
+            lap_median,
+            lap_p90: lap_median,
+            compound: super::super::Compound {
+                name: "Hard".into(),
+                wet: false,
+            },
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        };
+
+        // Enter ActiveAuto on SkipFinalSplash.
+        let mut tracker = FuelSaveTracker::new();
+        let adv = snap_advisory(3000.0, 2, 3.8, 12.0, 2, 0.0, 0.0);
+        let mut t0 = make_tick(30, 1, AutoFuelSaving::Auto, Some(&adv), &orders, &profile);
+        t0.clean_green_laps_completed = 20;
+        assert!(matches!(
+            tracker.tick(&t0).as_slice(),
+            [FuelSaveEvent::AutoInitiate { .. }]
+        ));
+
+        // Driver saves enough that plain StayOut regains plans[0] inside the dual-gate cushion
+        // band (push_margin = +0.10..+0.20), with a residual low-share stop forecast (22% then 2%
+        // of seeds still splashing on L37). Must hold ActiveAuto, NOT falsely emit Aborted!
+        for (idx, (at_s, share, margin)) in
+            [(3500.0, 0.22, 0.10), (3600.0, 0.02, 0.20)].into_iter().enumerate()
+        {
+            let snap = StrategySnapshot {
+                at_s,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans: vec![plan_summary(
+                    Move::StayOut,
+                    0.0,
+                    0.0,
+                    2,
+                    Some(stop_with_share(37, share)),
+                )],
+                advisory_save: None,
+                rivals: Vec::new(),
+            };
+            let mut t = make_tick(
+                35 + idx as u32,
+                1,
+                AutoFuelSaving::Auto,
+                Some(&snap),
+                &orders,
+                &profile,
+            );
+            t.push_margin_laps_to_target = Some(margin);
+            let ev = tracker.tick(&t);
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+                "low-share residual splash forecast ({:.0}%) inside cushion band must not emit Aborted: {ev:?}",
+                share * 100.0
+            );
+            assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+        }
+
+        // Once margin clears +0.35 with <= 5% residual stop share across 2 snapshots -> TargetBanked!
+        let mut banked = false;
+        for at_s in [3650.0, 3680.0] {
+            let snap = StrategySnapshot {
+                at_s,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans: vec![plan_summary(
+                    Move::StayOut,
+                    0.0,
+                    0.0,
+                    2,
+                    Some(stop_with_share(37, 0.02)),
+                )],
+                advisory_save: None,
+                rivals: Vec::new(),
+            };
+            let mut t = make_tick(36, 1, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+            t.push_margin_laps_to_target = Some(0.35);
+            if tracker
+                .tick(&t)
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. }))
+            {
+                banked = true;
+            }
+        }
+        assert!(
+            banked && tracker.state() == FuelSaveState::TargetBanked,
+            "2% residual stop share with +0.35 push margin must bank cleanly"
+        );
+
+        // High-share stop forecast (e.g. 85% rain stop) still triggers Aborted after 2 snapshots.
+        let mut t_abort = FuelSaveTracker::new();
+        assert!(matches!(
+            t_abort.tick(&t0).as_slice(),
+            [FuelSaveEvent::AutoInitiate { .. }]
+        ));
+        let mut aborted = false;
+        for at_s in [3200.0, 3250.0] {
+            let snap = StrategySnapshot {
+                at_s,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans: vec![plan_summary(
+                    Move::StayOut,
+                    0.0,
+                    0.0,
+                    2,
+                    Some(stop_with_share(33, 0.85)),
+                )],
+                advisory_save: None,
+                rivals: Vec::new(),
+            };
+            let mut t = make_tick(32, 1, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+            t.push_margin_laps_to_target = Some(0.15);
+            if t_abort
+                .tick(&t)
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::Aborted { .. }))
+            {
+                aborted = true;
+            }
+        }
+        assert!(aborted, "high-share (85%) projected stop must still emit Aborted");
+
+        // Final-stint explicit order still activates even when 3% of MC seeds project an outlier stop.
+        let mut order_tracker = FuelSaveTracker::new();
+        let mut final_orders = DriverStrategyOrders::default();
+        final_orders.final_stint_fuel = Some(StintFuelTarget::SavePct(3.0));
+        let snap_outlier = StrategySnapshot {
+            at_s: 4000.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![plan_summary(
+                Move::StayOut,
+                0.0,
+                0.0,
+                2,
+                Some(stop_with_share(59, 0.03)),
+            )],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let t_ord = make_tick(
+            42,
+            1,
+            AutoFuelSaving::Off,
+            Some(&snap_outlier),
+            &final_orders,
+            &profile,
+        );
+        let _ = order_tracker.tick(&t_ord);
+        assert_eq!(
+            order_tracker.state(),
+            FuelSaveState::ActiveDriverOrder,
+            "3% outlier stop forecast must not disable final_stint_fuel on the final stint"
         );
     }
 }
