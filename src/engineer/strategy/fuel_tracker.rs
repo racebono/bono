@@ -183,6 +183,27 @@ const FINAL_STINT_MAX_STOP_SHARE: f64 = 0.50;
 /// (at least 95% of push-pace simulations reach the flag without a splash).
 const TARGET_BANKED_MAX_STOP_SHARE: f64 = 0.05;
 
+/// Whether `goal` conflicts with an explicit `Push` driver order on its target stint scope
+/// (e.g. `SkipFinalSplash` against `final_stint_fuel = Push` even when plain `StayOut` needs a
+/// splash stop so `is_final_stint` evaluated to `false`).
+fn goal_blocked_by_push(
+    orders: &super::orders::DriverStrategyOrders,
+    stint: u32,
+    goal: SaveGoal,
+) -> bool {
+    match goal {
+        SaveGoal::SkipFinalSplash => matches!(
+            orders.resolve_stint_target(stint, true),
+            super::orders::StintFuelTarget::Push
+        ),
+        SaveGoal::CutStopAcrossRace => matches!(
+            orders.resolve_stint_target(stint, false),
+            super::orders::StintFuelTarget::Push
+        ),
+        SaveGoal::BridgeToEvent | SaveGoal::DriverOrder => false,
+    }
+}
+
 /// Whether a staying-out plan projects reaching the chequered flag without another stop (ignoring
 /// rare Monte Carlo outlier stops below 50% share).
 pub(crate) fn plan_reaches_flag(plan: &super::search::PlanSummary) -> bool {
@@ -521,6 +542,20 @@ impl FuelSaveTracker {
         let Some(snap) = tick.strategy else {
             return;
         };
+        if self
+            .active_goal
+            .is_some_and(|g| goal_blocked_by_push(tick.orders, current_stint, g))
+        {
+            self.state = FuelSaveState::Idle;
+            self.active_goal = None;
+            self.active_save_pct = None;
+            self.awaiting_adopted_snapshot = false;
+            self.adopted_snap_at_s = None;
+            self.reset_streaks();
+            events.push(FuelSaveEvent::SyncAdoption(false));
+            self.check_push_order_conflict(tick, current_stint, base_burn, events);
+            return;
+        }
         let top = snap.plans.first();
         let top_is_save = matches!(top.map(|p| &p.r#move), Some(Move::StayOutSave { .. }));
         if top_is_save
@@ -533,9 +568,16 @@ impl FuelSaveTracker {
         }
 
         // Defensive re-sync: if we are already past initial adoption confirmation (`!awaiting`)
-        // yet the worker published an unadopted snapshot (`advisory_save.is_some()`), re-sync
-        // adoption immediately so tracker and worker never stay desynchronized.
-        if !self.awaiting_adopted_snapshot && !top_is_save && snap.advisory_save.is_some() {
+        // yet the worker published an unadopted non-push-blocked snapshot (`advisory_save`),
+        // re-sync adoption immediately so tracker and worker never stay desynchronized.
+        let has_adoptable_advisory = snap.advisory_save.as_ref().is_some_and(|adv| {
+            !matches!(
+                adv.r#move,
+                Move::StayOutSave { goal, .. }
+                    if goal_blocked_by_push(tick.orders, current_stint, goal)
+            )
+        });
+        if !self.awaiting_adopted_snapshot && !top_is_save && has_adoptable_advisory {
             self.awaiting_adopted_snapshot = true;
             self.adopted_snap_at_s = Some(snap.at_s);
             events.push(FuelSaveEvent::SyncAdoption(true));
@@ -696,6 +738,10 @@ impl FuelSaveTracker {
         let Move::StayOutSave { goal, plan } = &adv.r#move else {
             return;
         };
+        if goal_blocked_by_push(tick.orders, current_stint, *goal) {
+            self.check_push_order_conflict(tick, current_stint, base_burn, events);
+            return;
+        }
         let req_save_pct = plan.save_pct_for(current_stint);
         if !req_save_pct.is_finite() || req_save_pct <= 0.1 {
             return;
@@ -3177,6 +3223,121 @@ mod tests {
         assert!(
             ev2.is_empty(),
             "OrderConflict must fire at most once per stint: {ev2:?}"
+        );
+    }
+
+    #[test]
+    fn final_stint_push_blocks_skip_final_splash_auto_initiate_and_aborts_active_auto() {
+        let mut tracker = FuelSaveTracker::new();
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.final_stint_fuel = Some(StintFuelTarget::Push);
+
+        let mut plan = StintFuelPlan::new();
+        plan.by_stint.insert(2, 5.0);
+        let mut adv = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::SkipFinalSplash,
+                plan,
+            },
+            0.0,
+            24.0,
+            2,
+            None,
+        );
+        adv.lead_over_next = Some(LeadDelta {
+            pos_mean: 1.6,
+            pos_se: 0.2,
+            time_s_mean: 24.0,
+            time_s_se: 1.5,
+        });
+        // StayOut needs a splash stop (follows.share = 0.95 -> is_final_stint = false),
+        // while final_stint_fuel = Push with default_fuel = Auto!
+        let snap = StrategySnapshot {
+            at_s: 3600.0,
+            root_lap: 36,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![plan_summary(
+                Move::StayOut,
+                0.0,
+                0.0,
+                2,
+                Some(StopForecast {
+                    share: 0.95,
+                    lap_p10: 54,
+                    lap_median: 55,
+                    lap_p90: 55,
+                    compound: Compound::from_name("Medium"),
+                    compound_share: 1.0,
+                    tyre_action: StopTyreAction::Keep,
+                }),
+            )],
+            advisory_save: Some(adv),
+            rivals: Vec::new(),
+        };
+
+        let tick1 = make_tick(36, 1, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+        let ev1 = tracker.tick(&tick1);
+        assert_eq!(
+            tracker.state(),
+            FuelSaveState::Idle,
+            "final_stint_fuel=Push must not enter ActiveAuto for SkipFinalSplash: {ev1:?}"
+        );
+        assert!(
+            !ev1.iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. } | FuelSaveEvent::Proposed { .. })),
+            "final_stint_fuel=Push must emit neither AutoInitiate nor Proposed: {ev1:?}"
+        );
+        assert!(
+            ev1.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::OrderConflict {
+                    active_target: StintFuelTarget::Push,
+                    ..
+                }
+            )),
+            "final_stint_fuel=Push with avoidable SkipFinalSplash must emit OrderConflict: {ev1:?}"
+        );
+
+        // Also test applying `final_stint_fuel = Push` while ALREADY in `ActiveAuto` for
+        // `SkipFinalSplash`: must immediately clear adoption and return to `Idle`.
+        let mut active_tracker = FuelSaveTracker::new();
+        let auto_orders = DriverStrategyOrders::default();
+        let ev_init = active_tracker.tick(&make_tick(
+            36,
+            1,
+            AutoFuelSaving::Auto,
+            Some(&snap),
+            &auto_orders,
+            &profile,
+        ));
+        assert!(ev_init
+            .iter()
+            .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })));
+        assert_eq!(active_tracker.state(), FuelSaveState::ActiveAuto);
+
+        let ev_clear = active_tracker.tick(&make_tick(
+            37,
+            1,
+            AutoFuelSaving::Auto,
+            Some(&snap),
+            &orders,
+            &profile,
+        ));
+        assert_eq!(
+            active_tracker.state(),
+            FuelSaveState::Idle,
+            "setting final_stint_fuel=Push while ActiveAuto on SkipFinalSplash must exit ActiveAuto: {ev_clear:?}"
+        );
+        assert!(
+            ev_clear
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::SyncAdoption(false))),
+            "exiting ActiveAuto on final_stint_fuel=Push must emit SyncAdoption(false): {ev_clear:?}"
         );
     }
 }

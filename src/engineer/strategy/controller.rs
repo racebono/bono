@@ -761,6 +761,14 @@ impl StrategyController {
             let box_now_for_this_lap = snap.root_lap == tick.race.lap;
             let box_now_suppressed = matches!(top.r#move, Move::BoxNow(_))
                 && (tick.past_pit_entry || !box_now_for_this_lap);
+            // Once we have already committed a box call on this lap (e.g. via the lap-0 fallback),
+            // a retained `StayOut` snapshot from an earlier lap (`root_lap < race.lap`) must not
+            // feed `flip_tracker.observe()` and self-cancel the stop before the current lap's root
+            // settles.
+            let stale_stay_out_for_boxed_lap = self.urgent_box_lap
+                == Some((tick.race.lap, tick.race.pit_stops))
+                && top.r#move.stays_out()
+                && snap.root_lap < tick.race.lap;
 
             if must_box
                 && !box_now_suppressed
@@ -801,7 +809,7 @@ impl StrategyController {
                 } else if let Some(speech) = speech {
                     events.push(ControllerEvent::Speak(speech));
                 }
-            } else if !box_now_suppressed {
+            } else if !box_now_suppressed && !stale_stay_out_for_boxed_lap {
                 if top.r#move.stays_out() {
                     self.flip_tracker.seed_follows_if_unset(top.follows.as_ref());
                 }
@@ -6542,6 +6550,99 @@ mod tests {
                 })
             )),
             "deferred SuspensionDamage must emit on the next free tick: {ev2:?}"
+        );
+    }
+
+    #[test]
+    fn lap0_staged_stop_not_cancelled_by_retained_prev_lap_stay_out_snapshot() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Clear-lead StayOut snapshot staging a lap-30 stop (both lap 27 and retained lap 29).
+        let make_stay_30 = |root_lap: u32, at_s: f64| {
+            let mut p = stay_plan(Some(StopForecast {
+                lap_median: 30,
+                lap_p10: 29,
+                lap_p90: 31,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }));
+            p.lead_over_next = Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 12.0,
+                time_s_se: 0.5,
+            });
+            p.lead_over_distinct_call = p.lead_over_next;
+            p.held_for = 3;
+            StrategySnapshot {
+                at_s,
+                root_lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 4,
+                plans: vec![p],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        // Stage stop on lap 27.
+        let mut t27 = base_tick(27);
+        t27.race.session_time_s = 2500.0;
+        t27.strategy = Some(make_stay_30(27, 2500.0));
+        assert!(!ctrl.tick(&t27).is_empty());
+
+        // Lap 29 settles with StayOut still projecting lap 30.
+        let lap29_snap = make_stay_30(29, 2700.0);
+        let mut t29 = base_tick(29);
+        t29.race.session_time_s = 2700.0;
+        t29.strategy = Some(lap29_snap.clone());
+        let _ = ctrl.tick(&t29);
+
+        // Lap 30 tick 1 near pit entry with retained lap-29 snapshot: lap-0 fallback fires BoxNow.
+        let mut t30_1 = base_tick(30);
+        t30_1.race.session_time_s = 2770.0;
+        t30_1.time_to_pit_entry_s = Some(25.0);
+        t30_1.strategy = Some(lap29_snap.clone());
+        let ev1 = ctrl.tick(&t30_1);
+        assert!(
+            ev1.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow { .. },
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap
+            )),
+            "lap-0 fallback must fire BoxNow when lap-29 StayOut is retained: {ev1:?}"
+        );
+
+        // Lap 30 tick 2 (1 s later, STILL seeing retained lap-29 StayOut): must NOT self-cancel!
+        let mut t30_2 = t30_1.clone();
+        t30_2.race.session_time_s = 2771.0;
+        t30_2.time_to_pit_entry_s = Some(24.0);
+        let ev2 = ctrl.tick(&t30_2);
+        assert!(
+            !ev2.iter().any(|e| matches!(e, ControllerEvent::CancelStop { .. })),
+            "retained lap-29 StayOut snapshot must NEVER cancel the lap-30 fallback stop: {ev2:?}"
+        );
+
+        // Once a fresh lap-30 StayOut snapshot genuinely arrives with clear lead, CancelStop works.
+        let mut t30_3 = t30_2.clone();
+        t30_3.race.session_time_s = 2773.0;
+        t30_3.time_to_pit_entry_s = Some(22.0);
+        t30_3.strategy = Some(make_stay_30(30, 2773.0));
+        let ev3 = ctrl.tick(&t30_3);
+        assert!(
+            ev3.iter().any(|e| matches!(e, ControllerEvent::CancelStop { .. })),
+            "a genuine fresh lap-30 StayOut snapshot must still cancel the staged stop: {ev3:?}"
         );
     }
 }
