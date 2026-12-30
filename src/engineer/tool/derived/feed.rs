@@ -16,6 +16,7 @@
 //! session's: the derived tables don't hold the earlier sessions' laps of every car.
 
 use super::*;
+use rusqlite::OptionalExtension;
 use crate::engineer::{
     proactive::ProactiveThresholds,
     strategy::{
@@ -333,20 +334,24 @@ impl Feed {
     }
 
     /// Reads the signals and sends what's due (see [`Self::send`]). A failure is logged as it
-    /// starts, and the next tick tries again
+    /// starts, and the next tick tries again. Returns how many strategy laps were processed.
     pub fn tick(
         &mut self,
         conn: &Connection,
         stream: &mut Stream,
         shared: &Shared,
         handle: &Handle,
-    ) {
+    ) -> usize {
         match self.send(conn, stream, shared, handle) {
-            Ok(()) => self.failing = false,
+            Ok(queued_laps) => {
+                self.failing = false;
+                queued_laps
+            }
             Err(e) => {
                 if !std::mem::replace(&mut self.failing, true) {
                     log::debug!("The strategy engine wasn't fed: {e:#}");
                 }
+                0
             }
         }
     }
@@ -359,9 +364,9 @@ impl Feed {
         stream: &mut Stream,
         shared: &Shared,
         handle: &Handle,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         let Some(us) = stream.player.filter(|_| !stream.behind && !stream.failed) else {
-            return Ok(());
+            return Ok(0);
         };
         let f = &mut self.followed;
         if f.signals.is_none() || f.epoch != stream.epoch.id {
@@ -384,10 +389,10 @@ impl Feed {
         let fresh = (stream.refreshed_at)
             .is_some_and(|refreshed| f.sent_at.is_none_or(|sent| refreshed > sent));
         if !fresh || !stream.now_written {
-            return Ok(());
+            return Ok(0);
         }
         let Some(now) = Now::read(conn, f, stream.water_wetness.clone())? else {
-            return Ok(());
+            return Ok(0);
         };
         // Everything read before anything is sent or marked sent: a failure leaves it for the
         // next tick
@@ -447,6 +452,7 @@ impl Feed {
             f.saving_laps.insert(lap);
         }
         let laps = noted_laps_with_saving(conn, &now, &f.saving_laps)?;
+        let queued_laps = laps.len();
         let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
             handle.send(WorkerMsg::Laps(laps));
@@ -472,7 +478,7 @@ impl Feed {
             f.last_fuel_profile_lap = Some(lap);
             handle.send(WorkerMsg::FuelProfile(profile.clone()));
         }
-        Ok(())
+        Ok(queued_laps)
     }
 }
 
@@ -950,8 +956,24 @@ fn noted_laps_with_saving(
             }
         }
     }
-    let mut laps = Vec::new();
-    for (vehicle, lap) in keys {
+    // Walk in chronological (`first_id`) order (matching `replay.rs`) so multi-car re-emits
+    // sweep BONOVFS1 chunks once instead of car-by-car.
+    let mut ordered = Vec::with_capacity(keys.len());
+    {
+        let mut first_id_stmt =
+            conn.prepare_cached("SELECT first_id FROM lap_stats WHERE vehicle_id = ?1 AND lap = ?2")?;
+        for (vehicle, lap) in keys {
+            let first_id = first_id_stmt
+                .query_row(params![vehicle, lap], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten()
+                .unwrap_or(i64::MAX);
+            ordered.push((first_id, vehicle, lap));
+        }
+    }
+    ordered.sort_unstable();
+    let mut laps = Vec::with_capacity(ordered.len());
+    for (_, vehicle, lap) in ordered {
         if let Some(row) = lap_row_with_saving(conn, now, vehicle, lap, saving_laps)? {
             laps.push(row);
         }
@@ -4229,6 +4251,33 @@ mod tests {
         assert!(
             live2.race.is_some(),
             "parts_detached on post-stop out-lap must bypass post_stop_stale guard immediately"
+        );
+    }
+
+    #[test]
+    fn noted_laps_walks_in_chronological_first_id_order() {
+        let conn = tables();
+        let _feed = Feed::new(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, vehicle, \
+                 vehicle_class, lap, laps_completed, lap_distance_m, lap_elapsed_s, last_lap_s, \
+                 energy_left_pct, front_compound, finish_status, pit_state, telemetry_id) VALUES \
+                 (10, 0, 10, 'Car C', 'Hypercar', 4, 3, 400, 40, 100, 70, 'Medium', 'none', \
+                     'none', 1000);
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green, front_compound, rear_compound) VALUES \
+                 (10, 1, 100, 149, 0.0, 100.0, 1, 1, 'Medium', 'Medium'), \
+                 (2,  1, 120, 169, 20.0, 100.0, 1, 1, 'Medium', 'Medium'), \
+                 (10, 2, 200, 249, 100.0, 100.0, 1, 1, 'Medium', 'Medium'), \
+                 (2,  2, 210, 259, 120.0, 100.0, 1, 1, 'Medium', 'Medium');",
+        )
+        .unwrap();
+        let now = read_now(&conn);
+        let rows = noted_laps_with_saving(&conn, &now, &BTreeSet::new()).unwrap();
+        let order: Vec<(i64, i64)> = rows.iter().map(|r| (r.vehicle_id, r.lap)).collect();
+        assert_eq!(
+            order,
+            vec![(10, 1), (2, 1), (10, 2), (2, 2)],
+            "noted_laps must sweep chronologically by first_id instead of car-by-car"
         );
     }
 }

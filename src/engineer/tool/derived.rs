@@ -808,6 +808,7 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                 }
             }
             None => {
+                let tick_started = Instant::now();
                 match data.stream.tick(&data.conn, shared) {
                     Ok(()) => failing = false,
                     // The recorder is busy, or hasn't made its tables yet: the next tick tries
@@ -818,8 +819,24 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                         }
                     }
                 }
+                let stream_ms = tick_started.elapsed().as_millis();
+                let progress_started = Instant::now();
                 data.follow_progress(shared);
-                data.feed_strategy(shared);
+                let progress_ms = progress_started.elapsed().as_millis();
+                let feed_started = Instant::now();
+                let queued_laps = data.feed_strategy(shared);
+                let feed_ms = feed_started.elapsed().as_millis();
+                let total = tick_started.elapsed();
+                if total > Duration::from_secs(1) {
+                    log::warn!(
+                        "Derived tick took {} ms (stream={} ms, progress={} ms, feed={} ms, queued_laps={})",
+                        total.as_millis(),
+                        stream_ms,
+                        progress_ms,
+                        feed_ms,
+                        queued_laps
+                    );
+                }
             }
         }
     }
@@ -904,12 +921,13 @@ struct Watch {
 }
 
 impl Data {
-    /// Sends the strategy engine what's new, on the thread's tick (see [`feed`])
-    fn feed_strategy(&mut self, shared: &Shared) {
+    /// Sends the strategy engine what's new, on the thread's tick (see [`feed`]). Returns how
+    /// many strategy laps were processed on this tick for stall logging.
+    fn feed_strategy(&mut self, shared: &Shared) -> usize {
         let (Some(feed), Some(handle)) = (&mut self.feed, &shared.strategy) else {
-            return;
+            return 0;
         };
-        feed.tick(&self.conn, &mut self.stream, shared, handle);
+        feed.tick(&self.conn, &mut self.stream, shared, handle)
     }
 
     fn catch_up(&mut self, shared: &Shared) {
@@ -3451,13 +3469,16 @@ fn resegment(
     for span in &spans {
         let [id, across] = stint_columns(&stints, span.lap, span.start, span.end);
         conn.prepare_cached(
-            "UPDATE lap_stats SET stint_id = ?, stint_boundary = ? WHERE vehicle_id = ? AND lap = ?",
+            "UPDATE lap_stats SET stint_id = ?1, stint_boundary = ?2 \
+             WHERE vehicle_id = ?3 AND lap = ?4 \
+             AND (stint_id IS NOT ?1 OR stint_boundary IS NOT ?2)",
         )?
         .execute(params![id, across, vehicle, span.lap])?;
         if let Place::Stint(_) = place(&stints, span.lap, span.start, span.end) {
             conn.prepare_cached(
-                "UPDATE corner_passes SET stint_id = ?, stint_boundary = ? \
-                 WHERE vehicle_id = ? AND lap = ?",
+                "UPDATE corner_passes SET stint_id = ?1, stint_boundary = ?2 \
+                 WHERE vehicle_id = ?3 AND lap = ?4 \
+                 AND (stint_id IS NOT ?1 OR stint_boundary IS NOT ?2)",
             )?
             .execute(params![id, across, vehicle, span.lap])?;
             continue;
@@ -3472,8 +3493,9 @@ fn resegment(
             let (from, to) = pass_span(r.f("entered_at_s"), r.f("exited_at_s"), r.f("total_s"));
             let [id, across] = stint_columns(&stints, span.lap, from, to);
             conn.prepare_cached(
-                "UPDATE corner_passes SET stint_id = ?, stint_boundary = ? \
-                 WHERE vehicle_id = ? AND lap = ? AND turn_index = ?",
+                "UPDATE corner_passes SET stint_id = ?1, stint_boundary = ?2 \
+                 WHERE vehicle_id = ?3 AND lap = ?4 AND turn_index = ?5 \
+                 AND (stint_id IS NOT ?1 OR stint_boundary IS NOT ?2)",
             )?
             .execute(params![id, across, vehicle, span.lap, r.i("turn_index")])?;
         }
@@ -6169,8 +6191,9 @@ impl Stream {
             for lap in &car.finished {
                 let (front, rear) = lap_tyres(series, lap.end);
                 conn.prepare_cached(
-                    "UPDATE lap_stats SET front_compound = ?, rear_compound = ? \
-                     WHERE vehicle_id = ? AND lap = ?",
+                    "UPDATE lap_stats SET front_compound = ?1, rear_compound = ?2 \
+                     WHERE vehicle_id = ?3 AND lap = ?4 \
+                     AND (front_compound IS NOT ?1 OR rear_compound IS NOT ?2)",
                 )?
                 .execute(params![
                     text_or_null(front),
@@ -19504,6 +19527,206 @@ mod tests {
         assert!(
             lap1_b_obs.is_some_and(|p| p > 3.0),
             "Lap-1 saving lap lifted > 120 m must still report observed_coast_save_pct via zone-independent WOT rate, got {lap1_b_obs:?}"
+        );
+    }
+
+    fn simple_lap(lap: i64, start: f64, end: f64, pit: bool) -> Lap {
+        Lap {
+            lap,
+            first_id: lap * 100,
+            last_id: lap * 100 + 99,
+            start: Some(start),
+            end: Some(end),
+            time: Some(end - start),
+            complete: true,
+            invalid: false,
+            pit,
+            refuelled: false,
+            contact: false,
+            green: !pit,
+            impact: None,
+            track_limit_steps: None,
+            top_speed: None,
+            fuel_start: Some(50.0),
+            fuel_end: Some(47.5),
+            fuel_used: Some(2.5),
+            energy_start: None,
+            energy_end: None,
+            energy_used: None,
+            gap_ahead_end: None,
+            gap_behind_end: None,
+            min_gap_ahead: None,
+            close_ahead_share: None,
+            slower_cars_lapped: 0,
+            faster_cars_passed_by: 0,
+            same_class_close: false,
+            corner_same_class_close: false,
+            wear_start: [None; 4],
+            wear_end: [None; 4],
+            pit_span: None,
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
+        }
+    }
+
+    #[test]
+    fn resegment_queues_only_laps_whose_stint_changed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let _feed = feed::Feed::new(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE corner_updates (lap INTEGER NOT NULL);
+             CREATE TEMP TRIGGER corner_pass_updated AFTER UPDATE ON corner_passes
+             BEGIN INSERT INTO temp.corner_updates VALUES (NEW.lap); END;",
+        )
+        .unwrap();
+
+        let mut car = Car::default();
+        let mut ids = StintIds::default();
+        for lap in 1..=5 {
+            let start = (lap - 1) as f64 * 100.0;
+            let end = lap as f64 * 100.0;
+            car.finished.push(simple_lap(lap, start, end, false));
+            conn.execute(
+                "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green) \
+                 VALUES (1, ?1, ?2, ?3, ?4, 100.0, 1, 1)",
+                params![lap, lap * 100, lap * 100 + 99, start],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO corner_passes (vehicle_id, lap, turn_index, entered_at_s, exited_at_s, total_s) \
+                 VALUES (1, ?1, 1, ?2, ?3, 5.0)",
+                params![lap, start + 10.0, start + 15.0],
+            )
+            .unwrap();
+        }
+        resegment(&conn, 1, &mut car, &[], &mut ids).unwrap();
+
+        // Add pit lap 6 (still stint 1) and out-lap 7 (creates stint 2); pre-populate lap 6's
+        // stint 1 columns and leave lap 7 NULL so only lap 7 needs updating.
+        let stint1_id: i64 = conn
+            .query_row(
+                "SELECT stint_id FROM lap_stats WHERE vehicle_id = 1 AND lap = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        car.finished.push(simple_lap(6, 500.0, 620.0, true));
+        car.finished.push(simple_lap(7, 620.0, 720.0, false));
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, pit, stint_id, stint_boundary) \
+             VALUES (1, 6, 600, 699, 500.0, 120.0, 1, 1, ?1, 0)",
+            params![stint1_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO corner_passes (vehicle_id, lap, turn_index, entered_at_s, exited_at_s, total_s, stint_id, stint_boundary) \
+             VALUES (1, 6, 1, 510.0, 515.0, 5.0, ?1, 0)",
+            params![stint1_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green) \
+             VALUES (1, 7, 700, 799, 620.0, 100.0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO corner_passes (vehicle_id, lap, turn_index, entered_at_s, exited_at_s, total_s) \
+             VALUES (1, 7, 1, 630.0, 635.0, 5.0)",
+            [],
+        )
+        .unwrap();
+        // Clear triggers from inserts so we observe only what `resegment` updates.
+        conn.execute("DELETE FROM temp.strategy_laps", []).unwrap();
+        conn.execute("DELETE FROM temp.corner_updates", []).unwrap();
+        resegment(&conn, 1, &mut car, &[], &mut ids).unwrap();
+
+        let queued_laps: Vec<i64> = conn
+            .prepare("SELECT lap FROM temp.strategy_laps ORDER BY lap")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            queued_laps,
+            vec![7],
+            "resegment must not re-queue unchanged historical laps 1..=6"
+        );
+        let updated_corners: Vec<i64> = conn
+            .prepare("SELECT DISTINCT lap FROM temp.corner_updates ORDER BY lap")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            updated_corners,
+            vec![7],
+            "resegment must not rewrite unchanged historical corner_passes for laps 1..=6"
+        );
+    }
+
+    #[test]
+    fn compound_backfill_skips_unchanged_laps() {
+        let conn = Connection::open_in_memory().unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let _feed = feed::Feed::new(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO session (id, session_type, session_number, session_time) \
+             VALUES (1, 'race', 1, 600.0)",
+            [],
+        )
+        .unwrap();
+
+        let mut stream = Stream::default();
+        let mut car = Car::default();
+        for lap in 1..=5 {
+            let start = (lap - 1) as f64 * 100.0;
+            let end = lap as f64 * 100.0;
+            car.finished.push(simple_lap(lap, start, end, false));
+            conn.execute(
+                "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, front_compound, rear_compound) \
+                 VALUES (1, ?1, ?2, ?3, ?4, 100.0, 1, 'Medium', 'Medium')",
+                params![lap, lap * 100, lap * 100 + 99, start],
+            )
+            .unwrap();
+        }
+        car.finished.push(simple_lap(6, 500.0, 620.0, true));
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, front_compound, rear_compound) \
+             VALUES (1, 6, 600, 699, 500.0, 120.0, 1, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        stream.cars.insert(1, car);
+        stream
+            .compounds
+            .insert(1, vec![(50.0, Some("Medium".into()), Some("Medium".into()))]);
+        conn.execute("DELETE FROM temp.strategy_laps", []).unwrap();
+
+        // A standings row arrives switching to Wet at t=550 (during lap 6, end=620).
+        conn.execute(
+            "INSERT INTO standings (id, session_time, vehicle_id, front_tire_compound_name, rear_tire_compound_name) \
+             VALUES (1, 550.0, 1, 'Wet', 'Wet')",
+            [],
+        )
+        .unwrap();
+        stream.read_standings(&conn).unwrap();
+
+        let queued_laps: Vec<i64> = conn
+            .prepare("SELECT lap FROM temp.strategy_laps ORDER BY lap")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            queued_laps,
+            vec![6],
+            "compound backfill must skip laps 1..=5 whose compounds did not change"
         );
     }
 }
