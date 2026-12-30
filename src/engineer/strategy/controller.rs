@@ -56,6 +56,10 @@ pub const NORMAL_MOTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CATASTROPHIC_SUSPENSION_DAMAGE: f64 = 0.80;
 /// Minimum suspension damage fraction reported via radio when staying out.
 pub const MODERATE_SUSPENSION_DAMAGE: f64 = 0.05;
+/// Heavy bodywork damage severity threshold (sum across zones; 2 = heavy damage in a zone).
+pub const HEAVY_BODY_DAMAGE_THRESHOLD: u32 = 2;
+/// Aero damage fraction at or above which we report damage via radio when staying out.
+pub const HEAVY_AERO_DAMAGE_THRESHOLD: f64 = 0.03;
 /// Approaching-stop staging window in laps ahead of `follows.lap_median`.
 const APPROACHING_WINDOW_MAX_LAPS: u32 = 3;
 
@@ -103,6 +107,10 @@ pub enum StrategySpeechKind {
     },
     SuspensionDamage {
         pct: u32,
+    },
+    BodyworkDamage {
+        body_damage: u32,
+        aero_pct: u32,
     },
     MixedCompounds {
         front: String,
@@ -190,6 +198,13 @@ impl StrategySpeechKind {
             } => t!("radio.strategy_stop_shifted_fuel_only": lang, lap = lap_median),
             Self::SuspensionDamage { pct } => {
                 t!("radio.strategy_suspension_damage": lang, pct = pct)
+            }
+            Self::BodyworkDamage { aero_pct, .. } => {
+                if *aero_pct > 0 {
+                    t!("radio.strategy_bodywork_damage": lang, pct = aero_pct)
+                } else {
+                    t!("radio.strategy_bodywork_damage_no_aero": lang).to_owned()
+                }
             }
             Self::MixedCompounds { front, rear } => {
                 let front = localize_compound_for_tts(front, lang);
@@ -313,6 +328,20 @@ impl StrategySpeechKind {
             Self::SuspensionDamage { pct } => format!(
                 "Suspension damage reported at {pct} percent. Advise staying out if the car tracks straight and asking to box if it needs repair."
             ),
+            Self::BodyworkDamage {
+                body_damage,
+                aero_pct,
+            } => {
+                if *aero_pct > 0 {
+                    format!(
+                        "Heavy bodywork and aero damage reported (body severity {body_damage}, about {aero_pct} percent aero loss). Ask how the car balance feels."
+                    )
+                } else {
+                    format!(
+                        "Heavy bodywork damage reported (severity {body_damage}). Ask how the car balance feels."
+                    )
+                }
+            }
             Self::MixedCompounds { front, rear } => format!(
                 "Warning: car exited pits on mixed compounds, {front} front and {rear} rear."
             ),
@@ -443,6 +472,7 @@ pub struct StrategyController {
     terminal_box_lap: Option<(u32, u32)>,
     cancelled_stop_lap: Option<(u32, u32)>,
     reported_suspension_pct: Option<u32>,
+    reported_body_damage: Option<(u32, u32)>,
     warned_mixed_pit_stops: Option<u32>,
     prev_stint_had_fuel_order: bool,
     announced_post_stop_stint: Option<u32>,
@@ -471,6 +501,7 @@ impl StrategyController {
             terminal_box_lap: None,
             cancelled_stop_lap: None,
             reported_suspension_pct: None,
+            reported_body_damage: None,
             warned_mixed_pit_stops: None,
             prev_stint_had_fuel_order: false,
             announced_post_stop_stint: None,
@@ -540,6 +571,7 @@ impl StrategyController {
             self.terminal_box_lap = None;
             self.cancelled_stop_lap = None;
             self.reported_suspension_pct = None;
+            self.reported_body_damage = None;
             self.flip_tracker.reset();
             self.flip_tracker.commit(Some("stay out".into()), None, None);
 
@@ -729,6 +761,33 @@ impl StrategyController {
                     events.push(ControllerEvent::Speak(self.speech(
                         tick,
                         StrategySpeechKind::SuspensionDamage { pct },
+                        CallPriority::Normal,
+                        CallDeadline::AfterLaps(1),
+                        vec![InvalidateTag::OurPitStop],
+                        None,
+                    )));
+                }
+            }
+        }
+
+        // 4b. Heavy bodywork or aero damage (staying out): report once per worsening step.
+        if terminal_reason.is_none()
+            && (tick.race.body_damage >= HEAVY_BODY_DAMAGE_THRESHOLD
+                || tick.race.aero_damage >= HEAVY_AERO_DAMAGE_THRESHOLD)
+        {
+            let aero_pct = (tick.race.aero_damage * 100.0).round() as u32;
+            let worse = self.reported_body_damage.is_none_or(|(prev_body, prev_aero)| {
+                tick.race.body_damage > prev_body || aero_pct >= prev_aero.saturating_add(3)
+            });
+            if worse {
+                self.reported_body_damage = Some((tick.race.body_damage, aero_pct));
+                if tick.strategy_calls {
+                    events.push(ControllerEvent::Speak(self.speech(
+                        tick,
+                        StrategySpeechKind::BodyworkDamage {
+                            body_damage: tick.race.body_damage,
+                            aero_pct,
+                        },
                         CallPriority::Normal,
                         CallDeadline::AfterLaps(1),
                         vec![InvalidateTag::OurPitStop],
@@ -1412,6 +1471,35 @@ fn is_unnamed_braking_zone(z: &ZoneCue) -> bool {
     trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("braking zone ")
 }
 
+fn parse_leading_turn_prefix(name: &str) -> Option<(u32, &str)> {
+    let trimmed = name.trim();
+    let rest = if let Some(after) = trimmed
+        .strip_prefix('T')
+        .or_else(|| trimmed.strip_prefix('t'))
+    {
+        if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            after
+        } else {
+            let lower = trimmed.to_ascii_lowercase();
+            let tail_len = lower.strip_prefix("turn ")?.len();
+            &trimmed[trimmed.len() - tail_len..]
+        }
+    } else {
+        return None;
+    };
+    let rest = rest.trim_start();
+    let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let tail = &rest[digit_len..];
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let num: u32 = rest[..digit_len].parse().ok()?;
+    Some((num, tail.trim()))
+}
+
 fn localize_zone_name(z: &ZoneCue, lang: &str) -> Option<String> {
     if is_unnamed_braking_zone(z) {
         return None;
@@ -1422,7 +1510,15 @@ fn localize_zone_name(z: &ZoneCue, lang: &str) -> Option<String> {
         }
         return Some(t!("radio.fuel_save_turn": lang, n = z.turn_index));
     }
-    Some(z.name.clone())
+    if let Some((num, tail)) = parse_leading_turn_prefix(&z.name) {
+        let turn = t!("radio.fuel_save_turn": lang, n = num);
+        return Some(if tail.is_empty() {
+            turn
+        } else {
+            format!("{turn} {tail}")
+        });
+    }
+    Some(z.name.trim().to_owned())
 }
 
 fn localize_zones_for_tts(zones: &[ZoneCue], lang: &str) -> Option<String> {
@@ -1430,11 +1526,8 @@ fn localize_zones_for_tts(zones: &[ZoneCue], lang: &str) -> Option<String> {
         .iter()
         .filter_map(|z| {
             let label = localize_zone_name(z, lang)?;
-            Some(if is_japanese(lang) {
-                format!("{label}で{:.0}メートル", z.lift_m)
-            } else {
-                format!("{label} {:.0} m", z.lift_m)
-            })
+            let meters = format!("{:.0}", z.lift_m);
+            Some(t!("radio.fuel_save_zone_lift": lang, zone = label, meters = meters))
         })
         .take(3)
         .collect();
@@ -2656,6 +2749,14 @@ mod tests {
                 compound: None,
             },
             StrategySpeechKind::SuspensionDamage { pct: 18 },
+            StrategySpeechKind::BodyworkDamage {
+                body_damage: 2,
+                aero_pct: 5,
+            },
+            StrategySpeechKind::BodyworkDamage {
+                body_damage: 2,
+                aero_pct: 0,
+            },
             StrategySpeechKind::MixedCompounds {
                 front: "Wet".into(),
                 rear: "Medium".into(),
@@ -3071,6 +3172,14 @@ mod tests {
                 compound: None,
             },
             StrategySpeechKind::SuspensionDamage { pct: 18 },
+            StrategySpeechKind::BodyworkDamage {
+                body_damage: 2,
+                aero_pct: 5,
+            },
+            StrategySpeechKind::BodyworkDamage {
+                body_damage: 2,
+                aero_pct: 0,
+            },
             StrategySpeechKind::MixedCompounds {
                 front: "Wet".into(),
                 rear: "Medium".into(),
@@ -4688,7 +4797,7 @@ mod tests {
         }];
         assert_eq!(
             localize_zones_for_tts(&mapped, "en").as_deref(),
-            Some("Variante della Roggia 100 m")
+            Some("Variante della Roggia 100 meters")
         );
         let ja = localize_zones_for_tts(&mapped, "ja").expect("ja mapped turn");
         assert!(
@@ -5663,6 +5772,93 @@ mod tests {
                 } if setup.for_this_lap
             )),
             "fresh lap-30 StayOut snapshot must suppress staged lap-0 BoxNow: {ev30:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_zone_tts_localizes_turn_prefix_and_metres_in_spanish() {
+        let zones = vec![
+            ZoneCue {
+                turn_index: 5,
+                name: "T5 Outer Loop".into(),
+                lift_m: 150.0,
+                save_pct: 3.0,
+            },
+            ZoneCue {
+                turn_index: 11,
+                name: "T11".into(),
+                lift_m: 75.0,
+                save_pct: 1.5,
+            },
+        ];
+        let text = localize_zones_for_tts(&zones, "es").expect("localized zones");
+        assert!(!text.contains("T5"), "raw abbreviation leaked: {text}");
+        assert!(!text.contains("T11"), "raw abbreviation leaked: {text}");
+        assert!(
+            !text.contains(" m,") && !text.ends_with(" m"),
+            "bare metric unit leaked: {text}"
+        );
+        assert!(
+            text.contains("curva 5") && text.contains("curva 11") && text.contains("metros"),
+            "expected localized Spanish turn and metre words: {text}"
+        );
+    }
+
+    #[test]
+    fn heavy_bodywork_or_aero_damage_emits_one_time_spoken_callout() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let t0 = base_tick(10);
+        assert!(ctrl.tick(&t0).is_empty());
+
+        // Heavy impact: body_damage 0 -> 2, aero_damage 0.0 -> 0.049.
+        let mut damaged = base_tick(54);
+        damaged.race.body_damage = 2;
+        damaged.race.aero_damage = 0.049;
+        let ev = ctrl.tick(&damaged);
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::BodyworkDamage {
+                        body_damage: 2,
+                        aero_pct: 5,
+                    },
+                    ..
+                })
+            )),
+            "heavy bodywork/aero damage must emit BodyworkDamage callout: {ev:?}"
+        );
+
+        // Same damage level on the next tick does not repeat.
+        let ev_repeat = ctrl.tick(&damaged);
+        assert!(
+            !ev_repeat.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::BodyworkDamage { .. },
+                    ..
+                })
+            )),
+            "same bodywork damage level must not repeat: {ev_repeat:?}"
+        );
+
+        // Worsening damage emits again.
+        let mut worse = base_tick(55);
+        worse.race.body_damage = 4;
+        worse.race.aero_damage = 0.09;
+        let ev_worse = ctrl.tick(&worse);
+        assert!(
+            ev_worse.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::BodyworkDamage {
+                        body_damage: 4,
+                        aero_pct: 9,
+                    },
+                    ..
+                })
+            )),
+            "worsening bodywork/aero damage must emit updated callout: {ev_worse:?}"
         );
     }
 }

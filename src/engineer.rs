@@ -515,6 +515,10 @@ struct PendingPitCall {
     dropped: bool,
 }
 
+fn playback_blocks_fuel_tracker(playback: &Playback) -> bool {
+    (!playback.started && playback.proactive.is_some()) || playback.scheduled.is_some()
+}
+
 fn resolve_prepare_to_finish(
     fuel_plan: Option<&crate::engineer::strategy::fuel_plan::FuelPlan>,
     fuel_left_l: Option<f64>,
@@ -2028,7 +2032,7 @@ impl Engineer {
                 .incoming
                 .iter()
                 .chain(&self.line)
-                .any(|playback| !playback.started && playback.proactive.is_some());
+                .any(playback_blocks_fuel_tracker);
 
         let tick = ControllerTick {
             epoch: progress.epoch.unwrap_or(0),
@@ -11474,6 +11478,27 @@ mod tests {
         assert!(
             resolve_prepare_to_finish(None, Some(3.0), None, Some(0.5)).is_none(),
             "without FuelPlan, PrepareAndSpeak falls back to derived to_finish()"
+        );
+    }
+
+    #[test]
+    fn speech_pending_includes_queued_scheduled_reply() {
+        let mut pb = Playback::tone();
+        assert!(!playback_blocks_fuel_tracker(&pb));
+        pb.scheduled = Some(ScheduledAnswer {
+            text: "Last lap used 2.40 litres.".into(),
+            fired: Vec::new(),
+            conversation: None,
+            entry: None,
+        });
+        assert!(
+            playback_blocks_fuel_tracker(&pb),
+            "unstarted scheduled reply must block fuel tracker speech"
+        );
+        pb.started = true;
+        assert!(
+            playback_blocks_fuel_tracker(&pb),
+            "playing scheduled reply must still block overlapping fuel tracker speech"
         );
     }
 }

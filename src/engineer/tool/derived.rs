@@ -498,6 +498,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
          MAX(COALESCE(c.engine_damage, 0), COALESCE(c.transmission_damage, 0), \
          COALESCE(c.aero_damage, 0), COALESCE(c.suspension_damage, 0)) AS max_damage, \
          COALESCE(c.suspension_damage, 0) AS suspension_damage, \
+         COALESCE(c.aero_damage, 0) AS aero_damage, \
          c.body_damage, c.front_compound, c.rear_compound, c.in_pit_lane, \
          (COALESCE(c.in_garage, 0) <> 0 OR COALESCE(c.finish_status, 'none') <> 'none') \
          AS finished_or_retired, \
@@ -522,6 +523,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         under_fcy: r.b("under_fcy"),
         max_damage: r.f("max_damage").unwrap_or(0.0),
         suspension_damage: r.f("suspension_damage").unwrap_or(0.0),
+        aero_damage: r.f("aero_damage").unwrap_or(0.0),
         body_damage: body_severity(r.text("body_damage")),
         parts_detached: r.b("parts_detached"),
         tire_flat_or_detached: r.b("tire_flat_or_detached"),
@@ -3596,6 +3598,30 @@ pub(super) struct Layout {
     pub corners: Vec<Corner>,
 }
 
+const BRAKING_ZONE_MAX_APEX_LEAD_M: f64 = 400.0;
+
+/// Matches a telemetry braking zone's brake start position to the first layout corner whose apex
+/// lies ahead within [`BRAKING_ZONE_MAX_APEX_LEAD_M`] (wrapping across start/finish for T1).
+fn match_braking_zone_corner(
+    layout: &Layout,
+    start_m: f64,
+    _apex_m: f64,
+) -> Option<(usize, String)> {
+    if !layout.length.is_finite() || layout.length <= 0.0 || !start_m.is_finite() {
+        return None;
+    }
+    layout
+        .corners
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            let ahead = (c.apex - start_m).rem_euclid(layout.length);
+            (ahead <= BRAKING_ZONE_MAX_APEX_LEAD_M).then_some((ahead, idx + 1, c.name.clone()))
+        })
+        .min_by(|(a, _, _), (b, _, _)| a.total_cmp(b))
+        .map(|(_, turn_index, name)| (turn_index, name))
+}
+
 /// The fixed sections of a lap. The first starts at the line and the last ends at it, so a pass
 /// only ever needs its own lap's rows. A boundary between two turns is halfway from the end of one
 /// to the start of the next, so braking falls in the next turn's section, and between the apexes
@@ -4565,19 +4591,9 @@ impl Writer<'_> {
                 .iter()
                 .enumerate()
                 .map(|(k, &(start_m, apex_m))| {
-                    let matched = self.layout.and_then(|layout| {
-                        layout
-                            .corners
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| (c.apex - apex_m).abs() < 120.0)
-                            .min_by(|(_, a), (_, b)| {
-                                (a.apex - apex_m)
-                                    .abs()
-                                    .total_cmp(&(b.apex - apex_m).abs())
-                            })
-                            .map(|(idx, c)| (idx + 1, c.name.clone()))
-                    });
+                    let matched = self
+                        .layout
+                        .and_then(|layout| match_braking_zone_corner(layout, start_m, apex_m));
                     let (turn_index, name) =
                         matched.unwrap_or_else(|| (k + 1, format!("braking zone {}", k + 1)));
                     fuel_save::BrakingZone {
@@ -19938,6 +19954,42 @@ mod tests {
                 "SELECT 1 FROM fuel_plan_now WHERE nominal_laps_to_flag = 15 AND extra_lap_prob > 0.3"
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn braking_zone_matches_first_corner_ahead_of_brake_start() {
+        let turn = |label: &str, start: f64, apex: f64, end: f64| Turn {
+            label: label.to_owned(),
+            direction: None,
+            scale: None,
+            start,
+            apex,
+            end,
+        };
+        let watkins = layout(
+            vec![
+                turn("T1 The Ninety", 60.0, 120.0, 220.0),
+                turn("Inner Loop", 1740.0, 1855.0, 1963.0),
+                turn("T5 Outer Loop", 2023.0, 2176.0, 2400.0),
+            ],
+            5552.0,
+            TRACK_DATA,
+        );
+        // Brake starts at 1720 m before Inner Loop; speed-minimum drifts across the bus stop
+        // to 2040 m (dead zone) or 2070 m (closer to Outer Loop apex). Must always map to Inner Loop.
+        assert_eq!(
+            match_braking_zone_corner(&watkins, 1720.0, 2040.0),
+            Some((2, "Inner Loop".to_owned()))
+        );
+        assert_eq!(
+            match_braking_zone_corner(&watkins, 1720.0, 2070.0),
+            Some((2, "Inner Loop".to_owned()))
+        );
+        // Braking before start/finish for T1 wraps cleanly across track length.
+        assert_eq!(
+            match_braking_zone_corner(&watkins, 5490.0, 120.0),
+            Some((1, "T1 The Ninety".to_owned()))
         );
     }
 }
