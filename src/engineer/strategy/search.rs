@@ -517,15 +517,6 @@ impl SearchSession {
         )
     }
 
-    /// True when the current stint resolves to an explicit `Push` order.
-    fn current_stint_is_push(&self) -> bool {
-        let is_final = self.current_stint_is_final();
-        matches!(
-            self.orders.resolve_stint_target(self.current_stint, is_final),
-            StintFuelTarget::Push
-        )
-    }
-
     /// Whether `m` is an unadopted fuel-saving move that must stay in `advisory_save` rather than
     /// competing in `plans`.
     fn is_unadopted_save_move(&self, m: &Move) -> bool {
@@ -535,19 +526,7 @@ impl SearchSession {
                 ..
             } => false,
             Move::StayOutSave { goal, .. } => {
-                let push_goal = match goal {
-                    SaveGoal::SkipFinalSplash => matches!(
-                        self.orders.resolve_stint_target(self.current_stint, true),
-                        StintFuelTarget::Push
-                    ),
-                    SaveGoal::CutStopAcrossRace => matches!(
-                        self.orders.resolve_stint_target(self.current_stint, false),
-                        StintFuelTarget::Push
-                    ),
-                    SaveGoal::BridgeToEvent | SaveGoal::DriverOrder => false,
-                };
-                self.current_stint_is_push()
-                    || push_goal
+                super::fuel_tracker::goal_blocked_by_push(&self.orders, self.current_stint, *goal)
                     || (!self.auto_save_adopted && !self.has_explicit_saving_order_now())
             }
             Move::BoxNow(s) if s.post_stop_plan.is_some() => !self.auto_save_adopted,
@@ -4883,6 +4862,53 @@ mod tests {
             )),
             "final_stint_fuel=Push must keep SkipFinalSplash out of active plans even when auto_save_adopted=true: {:?}",
             snap.plans
+        );
+    }
+
+    #[test]
+    fn bridge_to_event_with_final_stint_push_is_adopted_consistently_with_tracker() {
+        // `fuel = 46 L`, `burn = 5 L/lap`, 10 laps left (`total = 11, laps = 1`):
+        // plain StayOut runs short (46 < 50 + margin), while `fuel * 1.15` = 52.9 L reaches the
+        // flag (`current_stint_is_final() == true`). With `final_stint_fuel = Push` and
+        // `default_fuel = Auto`, a `BridgeToEvent` save is NOT the final stint and must be
+        // adoptable by `SearchSession` (matching `FuelSaveTracker`) so the tracker cannot wedge.
+        let car = CarSimState {
+            laps: 1,
+            fuel: 46.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 11 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let orders = DriverStrategyOrders {
+            final_stint_fuel: Some(StintFuelTarget::Push),
+            ..DriverStrategyOrders::default()
+        };
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_auto_save_adopted(true)
+        .with_orders(orders.clone(), 1);
+        assert!(
+            sess.current_stint_is_final(),
+            "fixture must have current_stint_is_final() == true"
+        );
+        let bridge_move = Move::StayOutSave {
+            goal: SaveGoal::BridgeToEvent,
+            plan: StintFuelPlan::single_stint(1, 4.0),
+        };
+        assert!(
+            !sess.is_unadopted_save_move(&bridge_move),
+            "BridgeToEvent under final_stint_fuel=Push (default Auto) must be adopted when auto_save_adopted=true"
         );
     }
 }

@@ -184,9 +184,10 @@ const FINAL_STINT_MAX_STOP_SHARE: f64 = 0.50;
 const TARGET_BANKED_MAX_STOP_SHARE: f64 = 0.05;
 
 /// Whether `goal` conflicts with an explicit `Push` driver order on its target stint scope
-/// (e.g. `SkipFinalSplash` against `final_stint_fuel = Push` even when plain `StayOut` needs a
-/// splash stop so `is_final_stint` evaluated to `false`).
-fn goal_blocked_by_push(
+/// (`SkipFinalSplash` stretches to the flag -> final stint; `CutStopAcrossRace` and
+/// `BridgeToEvent` have a pit stop ahead -> non-final stint). Shared by `SearchSession` and
+/// `FuelSaveTracker` so adoption and tracker initiation can never diverge.
+pub(crate) fn goal_blocked_by_push(
     orders: &super::orders::DriverStrategyOrders,
     stint: u32,
     goal: SaveGoal,
@@ -196,11 +197,11 @@ fn goal_blocked_by_push(
             orders.resolve_stint_target(stint, true),
             super::orders::StintFuelTarget::Push
         ),
-        SaveGoal::CutStopAcrossRace => matches!(
+        SaveGoal::CutStopAcrossRace | SaveGoal::BridgeToEvent => matches!(
             orders.resolve_stint_target(stint, false),
             super::orders::StintFuelTarget::Push
         ),
-        SaveGoal::BridgeToEvent | SaveGoal::DriverOrder => false,
+        SaveGoal::DriverOrder => false,
     }
 }
 
