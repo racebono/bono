@@ -515,6 +515,23 @@ struct PendingPitCall {
     dropped: bool,
 }
 
+fn resolve_prepare_to_finish(
+    fuel_plan: Option<&crate::engineer::strategy::fuel_plan::FuelPlan>,
+    fuel_left_l: Option<f64>,
+    energy_left_pct: Option<f64>,
+    lap_fraction: Option<f64>,
+) -> Option<tool::ToFinish> {
+    let plan = fuel_plan?;
+    let level = if plan.uses_energy {
+        energy_left_pct
+    } else {
+        fuel_left_l
+    }
+    .unwrap_or(0.0);
+    let frac = lap_fraction.unwrap_or(0.0);
+    Some(plan.live_to_finish(level, frac))
+}
+
 fn should_prepare_pit_shared(
     live: &std::sync::Mutex<LivePitState>,
     pending: &std::sync::Mutex<HashMap<u64, PendingPitCall>>,
@@ -1933,17 +1950,19 @@ impl Engineer {
             .as_ref()
             .map_or((0, 0), |w| (w.state.step, w.state.level));
         let strategy_snap = tool.strategy();
+        let fuel_plan = tool.fuel_plan();
         let cal_snap = tool.calibration();
         let orders = tool.orders();
-        let uses_energy = progress
-            .fuel_profile
+        let uses_energy = fuel_plan
             .as_ref()
             .map(|p| p.uses_energy)
+            .or_else(|| progress.fuel_profile.as_ref().map(|p| p.uses_energy))
             .or_else(|| cal_snap.as_ref().map(|c| c.uses_energy))
             .unwrap_or(false);
-        let base_push_burn = cal_snap
+        let base_push_burn = fuel_plan
             .as_ref()
-            .map(|c| c.use_per_lap.mean)
+            .map(|p| p.push_burn)
+            .or_else(|| cal_snap.as_ref().map(|c| c.use_per_lap.mean))
             .filter(|b| b.is_finite() && *b > 0.0)
             .or_else(|| progress.fuel_profile.as_ref().map(|p| p.lap_burn));
         let last_completed_lap = progress
@@ -1955,13 +1974,17 @@ impl Engineer {
         } else {
             race.fuel_left_l
         };
+        let laps_to_flag = fuel_plan
+            .as_ref()
+            .map(|p| p.live_nominal_laps_remaining(race.lap, race.lap_fraction.unwrap_or(0.0)))
+            .or(race.laps_needed);
         let push_margin_laps_to_target =
             crate::engineer::strategy::fuel_tracker::compute_push_margin_laps_to_target(
                 fuel_left,
                 base_push_burn,
                 race.lap,
                 race.lap_fraction,
-                race.laps_needed,
+                laps_to_flag,
                 &orders,
                 strategy_snap.as_ref(),
             );
@@ -2093,6 +2116,10 @@ impl Engineer {
             let pending_pit_calls = self.strategy.pending_pit_calls.clone();
             let expected_lap = race.lap;
             let expected_pit_stops = race.pit_stops;
+            let fuel_plan_for_prep = fuel_plan.clone();
+            let fuel_left_l = race.fuel_left_l;
+            let energy_left_pct = race.energy_left_pct;
+            let lap_fraction = race.lap_fraction;
             let tx = self.strategy.ready_tx.clone();
             let tool = Arc::new(StrategyToolGuard::new(tool.clone()));
             let client = client.clone();
@@ -2199,7 +2226,15 @@ impl Engineer {
                         let mut prep_aborted = false;
                         if let Some(pit) = pit_tool {
                             let prep_started = tokio::time::Instant::now();
-                            let to_finish = tool.get().to_finish().await.unwrap_or_default();
+                            let to_finish = match resolve_prepare_to_finish(
+                                fuel_plan_for_prep.as_ref(),
+                                fuel_left_l,
+                                energy_left_pct,
+                                lap_fraction,
+                            ) {
+                                Some(tf) => tf,
+                                None => tool.get().to_finish().await.unwrap_or_default(),
+                            };
                             if !should_prepare_pit_shared(
                                 &live_pit_state,
                                 &pending_pit_calls,
@@ -11404,6 +11439,41 @@ mod tests {
             svc_c.cancels.load(AtomicOrdering::SeqCst),
             0,
             "cancel-on-drop must never undo a stop the pilot requested or cancelled since"
+        );
+    }
+
+    #[test]
+    fn prepare_and_speak_uses_published_fuel_plan_without_calling_derived_to_finish() {
+        use crate::engineer::strategy::{
+            fuel_plan::{FuelPlan, FuelPlanInput},
+            orders::DriverStrategyOrders,
+        };
+        let rem = vec![26_u32; 100];
+        let orders = DriverStrategyOrders::default();
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 3000.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.60,
+            live_level: 3.0,
+            lap_fraction: 0.5,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: false,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .unwrap();
+        let tf = resolve_prepare_to_finish(Some(&plan), Some(3.0), None, Some(0.5))
+            .expect("FuelPlan must resolve ToFinish directly without querying derived thread");
+        let fuel = tf.fuel_l.expect("fuel leave level");
+        assert!((fuel.leave - 66.3).abs() < 0.2, "got {}", fuel.leave);
+        assert!((fuel.per_lap - 2.60).abs() < 1e-6);
+        assert!(
+            resolve_prepare_to_finish(None, Some(3.0), None, Some(0.5)).is_none(),
+            "without FuelPlan, PrepareAndSpeak falls back to derived to_finish()"
         );
     }
 }

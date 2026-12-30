@@ -288,6 +288,12 @@ CREATE TABLE fuel_save_now (
     coast_c0 REAL, coast_c2 REAL, motor_map_advice TEXT, short_shift_knee_rpm INTEGER,
     last_coast_save_pct REAL, last_short_shift INTEGER, summary TEXT
 );
+CREATE TABLE fuel_plan_now (
+    at_s REAL, root_lap INTEGER, uses_energy INTEGER, push_burn REAL,
+    nominal_laps_to_flag INTEGER, extra_lap_prob REAL,
+    nominal_save_pct REAL, extra_lap_save_pct REAL, active_target TEXT,
+    live_level REAL, live_push_margin_laps REAL, exit_level_to_finish REAL
+);
 ";
 
 const STREAM_TABLES: [&str; 5] = [
@@ -315,7 +321,7 @@ const WHEEL_STATS_COLUMNS: [&str; 15] = [
     "brake_peak_c",
     "grip_force_avg_n",
 ];
-const NOW_TABLES: [&str; 16] = [
+const NOW_TABLES: [&str; 17] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -332,9 +338,10 @@ const NOW_TABLES: [&str; 16] = [
     "setup_changes",
     "strategy_now",
     "fuel_save_now",
+    "fuel_plan_now",
 ];
 /// Rewritten on every refresh; the remaining four (`setup_*`, `earlier_*`) are dirty-gated.
-const VOLATILE_NOW_TABLES: [&str; 12] = [
+const VOLATILE_NOW_TABLES: [&str; 13] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -347,6 +354,7 @@ const VOLATILE_NOW_TABLES: [&str; 12] = [
     "weather_now",
     "strategy_now",
     "fuel_save_now",
+    "fuel_plan_now",
 ];
 
 type Columns = Vec<(&'static str, Value)>;
@@ -1137,16 +1145,35 @@ impl Data {
         let searched = (shared.strategy.as_ref())
             .filter(|_| in_race)
             .and_then(|handle| handle.strategy());
+        let fuel_plan = (shared.strategy.as_ref())
+            .filter(|_| in_race)
+            .and_then(|handle| handle.fuel_plan());
         let strategy_now = match searched {
-            Some(searched) => scalar::<i64>(
-                conn,
-                "SELECT vehicle_id FROM cars_now WHERE is_player = 1",
-                [],
-            )?
-            .map(|vehicle| {
-                let stint = strategy.as_ref().map(|(_, line)| line.as_str());
-                (vehicle, feed::strategy_now_line(&searched, stint))
-            }),
+            Some(searched) => {
+                let fuel_stint = match &fuel_plan {
+                    Some(plan) => match player_live_fuel_state(conn, plan.uses_energy)? {
+                        Some((vehicle, Some(live_level), current_lap, lap_fraction)) => {
+                            Some((vehicle, plan.stint_now_text(live_level, current_lap, lap_fraction)))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                match fuel_stint {
+                    Some((vehicle, stint_text)) => {
+                        Some((vehicle, feed::strategy_now_line(&searched, Some(&stint_text))))
+                    }
+                    None => scalar::<i64>(
+                        conn,
+                        "SELECT vehicle_id FROM cars_now WHERE is_player = 1",
+                        [],
+                    )?
+                    .map(|vehicle| {
+                        let stint = strategy.as_ref().map(|(_, line)| line.as_str());
+                        (vehicle, feed::strategy_now_line(&searched, stint))
+                    }),
+                }
+            }
             None => None,
         };
         // What the race analyst's told: the snapshot goes on without it if it can't be read
@@ -7148,10 +7175,23 @@ impl Stream {
         if let Err(e) = self.write_weather(conn) {
             problems.push(format!("weather_now: {e}"));
         }
-        if let Some(strategy) = &shared.strategy
-            && let Err(e) = feed::write_strategy_now(conn, strategy)
-        {
-            problems.push(format!("strategy_now: {e}"));
+        if let Some(strategy) = &shared.strategy {
+            if let Err(e) = feed::write_strategy_now(conn, strategy) {
+                problems.push(format!("strategy_now: {e}"));
+            }
+            if let Some(plan) = strategy.fuel_plan() {
+                match player_live_fuel_state(conn, plan.uses_energy) {
+                    Ok(Some((_, live_level, lap, lap_fraction))) => {
+                        if let Err(e) =
+                            feed::write_fuel_plan_now(conn, &plan, live_level, lap, lap_fraction)
+                        {
+                            problems.push(format!("fuel_plan_now: {e}"));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => problems.push(format!("fuel_plan_now: {e}")),
+                }
+            }
         }
         if let Err(e) = self.write_fuel_save(conn, shared) {
             problems.push(format!("fuel_save_now: {e}"));
@@ -8511,6 +8551,42 @@ fn pit_services(st: &Row) -> (Option<String>, Option<String>) {
     (list("selected"), list("active"))
 }
 
+fn player_live_fuel_state(
+    conn: &Connection,
+    uses_energy: bool,
+) -> rusqlite::Result<Option<(i64, Option<f64>, u32, f64)>> {
+    let Some(r) = row(
+        conn,
+        "SELECT c.vehicle_id, c.fuel_l, c.energy_left_pct, c.lap, s.lap_fraction \
+         FROM cars_now c \
+         LEFT JOIN stints s ON s.stint_id = c.current_stint_id \
+         WHERE c.is_player = 1 LIMIT 1",
+        [],
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(vehicle_id) = r.i("vehicle_id") else {
+        return Ok(None);
+    };
+    let live_level = if uses_energy {
+        r.f("energy_left_pct")
+    } else {
+        r.f("fuel_l")
+    }
+    .filter(|v| v.is_finite());
+    let lap = r
+        .i("lap")
+        .and_then(|l| u32::try_from(l.max(0)).ok())
+        .unwrap_or(0);
+    let lap_fraction = r
+        .f("lap_fraction")
+        .filter(|f| f.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    Ok(Some((vehicle_id, live_level, lap, lap_fraction)))
+}
+
 /// One stint's laps, and the green ones its averages come from.
 struct Stint<'a> {
     /// The laps wholly in it
@@ -8544,20 +8620,37 @@ impl<'a> Stint<'a> {
             .collect::<Vec<_>>();
         let driver = stints[index].driver;
         let same_driver = |i: usize| driver.is_some() && stints[i].driver == driver;
-        let last_green = |of: &dyn Fn(usize) -> bool| {
+        let is_saving = |lap: &Lap| {
+            lap.observed_short_shift || lap.observed_coast_save_pct.is_some_and(|c| c > 1.5)
+        };
+        let last_green = |push_only: bool, of: &dyn Fn(usize) -> bool| {
             let green = placed
                 .iter()
                 .copied()
-                .filter(|(lap, i)| lap.green && of(*i))
+                .filter(|(lap, i)| lap.green && (!push_only || !is_saving(lap)) && of(*i))
                 .collect::<Vec<_>>();
             green[green.len().saturating_sub(5)..].to_vec()
         };
-        let mut baseline = last_green(&|i| i == index);
+        let mut baseline = last_green(true, &|i| i == index);
         if baseline.len() < 2 && driver.is_some() {
-            baseline = last_green(&same_driver);
+            baseline = last_green(true, &same_driver);
         }
         if baseline.len() < 2 {
-            baseline = last_green(&|_| true);
+            baseline = last_green(true, &|_| true);
+        }
+        let mut used_saving_fallback = false;
+        if baseline.len() < 2 {
+            let mut all_green = last_green(false, &|i| i == index);
+            if all_green.len() < 2 && driver.is_some() {
+                all_green = last_green(false, &same_driver);
+            }
+            if all_green.len() < 2 {
+                all_green = last_green(false, &|_| true);
+            }
+            if all_green.len() > baseline.len() {
+                used_saving_fallback = all_green.iter().any(|(lap, _)| is_saving(lap));
+                baseline = all_green;
+            }
         }
         let own = placed
             .iter()
@@ -8574,7 +8667,9 @@ impl<'a> Stint<'a> {
             };
         }
         let baseline_source = (!baseline.is_empty()).then(|| {
-            if baseline.iter().all(|(_, i)| *i == index) {
+            if used_saving_fallback {
+                "saving laps (estimated)"
+            } else if baseline.iter().all(|(_, i)| *i == index) {
                 "this stint"
             } else if baseline.iter().all(|(_, i)| same_driver(*i)) {
                 "this driver"
@@ -12868,7 +12963,14 @@ mod tests {
             .find(|line| line.starts_with("STRATEGY_NOW "))
             .unwrap_or_else(|| panic!("{out}"));
         assert!(line.starts_with("STRATEGY_NOW #1 "), "{line}");
-        assert!(line.contains(" | stint now: fuel "), "{line}");
+        assert!(line.contains(" | stint now: VE "), "{line}");
+        let fuel_plan_rows = query(
+            &engineer,
+            "SELECT uses_energy, nominal_laps_to_flag FROM fuel_plan_now",
+        )
+        .await;
+        assert_eq!(fuel_plan_rows.len(), 1, "{fuel_plan_rows:?}");
+        assert_eq!(fuel_plan_rows[0][0], "1", "{fuel_plan_rows:?}");
         assert!(
             !out.lines().any(|line| line.starts_with("STRATEGY ")),
             "{out}"
@@ -19727,6 +19829,110 @@ mod tests {
             queued_laps,
             vec![6],
             "compound backfill must skip laps 1..=5 whose compounds did not change"
+        );
+    }
+
+    #[test]
+    fn stint_fallback_excludes_saving_laps_when_push_laps_exist() {
+        let mut laps = Vec::new();
+        for lap in 1..=2 {
+            let mut l = simple_lap(lap, (lap - 1) as f64 * 95.0, lap as f64 * 95.0, false);
+            l.fuel_used = Some(2.60);
+            laps.push(l);
+        }
+        for lap in 3..=7 {
+            let mut l = simple_lap(lap, (lap - 1) as f64 * 96.0, lap as f64 * 96.0, false);
+            l.fuel_used = Some(2.39);
+            l.observed_coast_save_pct = Some(6.0);
+            laps.push(l);
+        }
+        let spans: Vec<LapSpan> = laps.iter().map(Lap::span).collect();
+        let stints = stints_of(&spans, &[]);
+        let places = vec![Place::Stint(0); laps.len()];
+        let stint = Stint::new(&laps, &places, &stints, 0, None);
+        let avg_fuel = stint.average_use(|l| l.fuel_used).expect("push fuel average");
+        assert!(
+            (avg_fuel - 2.60).abs() < 1e-6,
+            "Stint::new() must exclude saving laps when >= 2 push laps exist, got {avg_fuel}"
+        );
+    }
+
+    #[test]
+    fn stint_fallback_labels_saving_laps_when_fewer_than_two_push_laps_exist() {
+        let mut laps = Vec::new();
+        for lap in 1..=5 {
+            let mut l = simple_lap(lap, (lap - 1) as f64 * 96.0, lap as f64 * 96.0, false);
+            l.fuel_used = Some(2.39);
+            l.observed_coast_save_pct = Some(6.0);
+            laps.push(l);
+        }
+        let spans: Vec<LapSpan> = laps.iter().map(Lap::span).collect();
+        let stints = stints_of(&spans, &[]);
+        let places = vec![Place::Stint(0); laps.len()];
+        let stint = Stint::new(&laps, &places, &stints, 0, None);
+        let avg_fuel = stint
+            .average_use(|l| l.fuel_used)
+            .expect("must fall back to saving laps instead of returning None");
+        assert!((avg_fuel - 2.39).abs() < 1e-6, "got {avg_fuel}");
+        assert_eq!(stint.baseline_source, Some("saving laps (estimated)"));
+    }
+
+    #[test]
+    fn fuel_plan_now_table_and_condition_query_match_published_plan() {
+        use crate::engineer::strategy::{
+            fuel_plan::{FuelPlan, FuelPlanInput},
+            orders::DriverStrategyOrders,
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, lap, fuel_l) VALUES (1, 1, 42, 37.7);",
+        )
+        .unwrap();
+        let mut rem = vec![15_u32; 65];
+        rem.extend(vec![16_u32; 35]);
+        let orders = DriverStrategyOrders::default();
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 4000.0,
+            root_lap: 42,
+            root_pit_stops: 1,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.60,
+            live_level: 37.7,
+            lap_fraction: 0.0,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: true,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .unwrap();
+        feed::write_fuel_plan_now(&conn, &plan, Some(37.7), 42, 0.0).unwrap();
+
+        let (nom, extra_p, margin): (i64, f64, f64) = conn
+            .query_row(
+                "SELECT nominal_laps_to_flag, extra_lap_prob, live_push_margin_laps FROM fuel_plan_now",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(nom, 15);
+        assert!((extra_p - 0.35).abs() < 1e-6);
+        assert!((margin - (37.7 / 2.60 - 15.0)).abs() < 1e-4);
+        assert!(
+            !condition_holds(
+                &conn,
+                "SELECT 1 FROM fuel_plan_now WHERE live_push_margin_laps >= 0.5"
+            )
+            .unwrap()
+        );
+        assert!(
+            condition_holds(
+                &conn,
+                "SELECT 1 FROM fuel_plan_now WHERE nominal_laps_to_flag = 15 AND extra_lap_prob > 0.3"
+            )
+            .unwrap()
         );
     }
 }

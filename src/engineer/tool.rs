@@ -11,6 +11,7 @@ use crate::{
         scheduler::TrackNow,
         strategy::{
             calibration::CalibrationSnapshot,
+            fuel_plan::FuelPlan,
             orders::DriverStrategyOrders,
             search::{CustomPlan, CustomPlanResult, SearchConfig, StrategySnapshot},
             worker,
@@ -312,6 +313,11 @@ impl Engineer {
         self.inner.shared.strategy.as_ref()?.strategy()
     }
 
+    /// The strategy engine's latest unified fuel plan, when a race search has published one.
+    pub fn fuel_plan(&self) -> Option<FuelPlan> {
+        self.inner.shared.strategy.as_ref()?.fuel_plan()
+    }
+
     /// Scores `plan` against the strategy engine's current race search, waiting without holding a
     /// thread (see [`worker::Handle::score_custom_plan`]), or the rule of our tyres left its stop
     /// breaks. `None` without a race search
@@ -433,7 +439,7 @@ impl Engineer {
                     "type": "string",
                     "enum": [
                         "telemetry", "telemetry_wheel", "car_state", "scoring",
-                        "stints", "strategy_now", "fuel_save_now", "weather_now", "forecast_now",
+                        "stints", "strategy_now", "fuel_save_now", "fuel_plan_now", "weather_now", "forecast_now",
                         "sessions_now", "rules_now", "earlier_laps", "earlier_lap_wheel_stats",
                         "sectors_now", "lap_sector_stats"
                     ],
@@ -692,6 +698,7 @@ pub enum SchemaTable {
     Stints,
     StrategyNow,
     FuelSaveNow,
+    FuelPlanNow,
     WeatherNow,
     ForecastNow,
     SessionsNow,
@@ -712,6 +719,7 @@ impl SchemaTable {
             Self::Stints => "stints",
             Self::StrategyNow => "strategy_now",
             Self::FuelSaveNow => "fuel_save_now",
+            Self::FuelPlanNow => "fuel_plan_now",
             Self::WeatherNow => "weather_now",
             Self::ForecastNow => "forecast_now",
             Self::SessionsNow => "sessions_now",
@@ -6189,6 +6197,7 @@ SETUP "), "{out}");
         let derived_tables = [
             "stints",
             "strategy_now",
+            "fuel_plan_now",
             "weather_now",
             "forecast_now",
             "sessions_now",
@@ -6228,6 +6237,7 @@ SETUP "), "{out}");
             ("car_state", RAW_SCHEMA),
             ("stints", DERIVED_SCHEMA),
             ("strategy_now", DERIVED_SCHEMA),
+            ("fuel_plan_now", DERIVED_SCHEMA),
             ("weather_now", DERIVED_SCHEMA),
             ("forecast_now", DERIVED_SCHEMA),
             ("sessions_now", DERIVED_SCHEMA),

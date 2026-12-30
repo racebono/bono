@@ -44,3 +44,7 @@
 ## fuel_save_now
 `fuel_save_now` (per-lap lift-and-coast profile, capability gate, and empirical short-shift model; empty until a clean player lap completes):
 - `kind`(`summary`/`zone`) `rank`(0 for summary, 1+ cheapest zone first) `turn_index` `turn_name` `brake_start_m` `max_lift_m` `max_save_pct` `cost_s_per_pct` `coast_c0` `coast_c2` `motor_map_advice` `short_shift_knee_rpm` `last_coast_save_pct` `last_short_shift` `summary`.
+
+## fuel_plan_now
+`fuel_plan_now` (LMU races; 1 row owned by the strategy engine, updated on every refresh; fast enough for `schedule` conditions):
+- `at_s`(search root session time) `root_lap` `uses_energy`(1=VE %, 0=fuel L) `push_burn`(calibrated push burn/lap) `nominal_laps_to_flag`(integer remaining laps at `root_lap`) `extra_lap_prob`(0–1 share of simulated races needing +1 lap) `nominal_save_pct` `extra_lap_save_pct` `active_target`(resolved driver fuel order) `live_level`(current fuel L or VE %) `live_push_margin_laps`(positive = spare laps at push burn vs nominal laps to flag) `exit_level_to_finish`(leave-with target for boxing at end of `root_lap`, sized at next stint's planned burn).

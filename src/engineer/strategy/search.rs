@@ -1612,6 +1612,69 @@ impl SearchSession {
         }
     }
 
+    /// Builds the unified strategy-owned [`FuelPlan`](super::fuel_plan::FuelPlan) from the same
+    /// simulated race outcomes as [`Self::snapshot_for_root`].
+    pub fn fuel_plan(
+        &self,
+        at_s: f64,
+        root_pit_stops: u32,
+        live_level: f64,
+        lap_fraction: f64,
+        snapshot: &StrategySnapshot,
+    ) -> Option<super::fuel_plan::FuelPlan> {
+        if self.races_done == 0 {
+            return None;
+        }
+        let us = self.root.cars.iter().find(|c| c.is_us)?;
+        let (order, _) = self.ranking_with_demoted();
+        let ref_move = order
+            .iter()
+            .copied()
+            .find(|&m| self.moves[m].stays_out())
+            .or_else(|| order.first().copied())?;
+        let record = &self.records[ref_move];
+        let base_laps = self.our_laps.saturating_sub(1);
+        let non_dry: Vec<u32> = record
+            .rows
+            .iter()
+            .filter(|r| !r.dry)
+            .map(|r| r.laps.saturating_sub(base_laps))
+            .collect();
+        let rem_laps = if non_dry.is_empty() {
+            record
+                .rows
+                .iter()
+                .map(|r| r.laps.saturating_sub(base_laps))
+                .collect()
+        } else {
+            non_dry
+        };
+        let stay_plan = snapshot.plans.iter().find(|p| p.r#move.stays_out());
+        let is_final_stint = stay_plan.is_some_and(super::fuel_tracker::plan_reaches_flag);
+        let box_plan = snapshot
+            .plans
+            .iter()
+            .find(|p| matches!(p.r#move, Move::BoxNow(_)));
+        let is_next_stint_final =
+            is_final_stint || box_plan.is_some_and(super::fuel_tracker::plan_reaches_flag);
+
+        super::fuel_plan::FuelPlan::build(super::fuel_plan::FuelPlanInput {
+            at_s,
+            root_lap: self.our_laps,
+            root_pit_stops,
+            uses_energy: self.cal.uses_energy,
+            tank_capacity: us.tank,
+            push_burn: self.root_base_burn,
+            live_level,
+            lap_fraction,
+            simulated_remaining_laps: &rem_laps,
+            orders: &self.orders,
+            is_final_stint,
+            is_next_stint_final,
+            default_margin_laps: 1.0,
+        })
+    }
+
     /// Whether we leave a stop with `service` on wets: a stop never mixes wets and slicks, so any
     /// tyre it fits tells, or ours when it keeps them all
     fn leaves_on_wets(&self, service: &PitServiceChoice) -> bool {

@@ -1675,6 +1675,15 @@ impl Followed {
                 .unwrap_or(0)
                 .max(0) as u32,
             our_in_pit_lane: our.is_some_and(|c| c.b("in_pit_lane")),
+            our_live_level: our
+                .and_then(|c| match uses_energy {
+                    true => c.f("energy_left_pct"),
+                    false => c.f("fuel_l"),
+                })
+                .unwrap_or(0.0),
+            our_lap_fraction: our
+                .map(|c| into_lap(c, now.track_length_m, estimated))
+                .unwrap_or(0.0),
             at_s: now.at_s,
         })
     }
@@ -2338,6 +2347,44 @@ fn write_calibration(conn: &Connection, cal: &CalibrationSnapshot) -> rusqlite::
         )?;
     }
     Ok(())
+}
+
+pub(super) fn write_fuel_plan_now(
+    conn: &Connection,
+    plan: &crate::engineer::strategy::fuel_plan::FuelPlan,
+    live_level: Option<f64>,
+    current_lap: u32,
+    lap_fraction: f64,
+) -> rusqlite::Result<()> {
+    let live_margin = live_level
+        .filter(|l| l.is_finite())
+        .map(|l| plan.live_margin_laps(l, current_lap, lap_fraction));
+    insert(
+        conn,
+        "fuel_plan_now",
+        vec![
+            ("at_s", real(Some(plan.at_s))),
+            ("root_lap", Value::Integer(i64::from(plan.root_lap))),
+            ("uses_energy", flag(plan.uses_energy)),
+            ("push_burn", real(Some(plan.push_burn))),
+            (
+                "nominal_laps_to_flag",
+                Value::Integer(i64::from(plan.nominal_laps_to_flag)),
+            ),
+            ("extra_lap_prob", real(Some(plan.extra_lap_prob))),
+            ("nominal_save_pct", real(Some(plan.nominal_save_pct))),
+            ("extra_lap_save_pct", real(Some(plan.extra_lap_save_pct))),
+            (
+                "active_target",
+                Value::Text(crate::engineer::strategy::orders::target_text(
+                    plan.active_target,
+                )),
+            ),
+            ("live_level", real(live_level)),
+            ("live_push_margin_laps", real(live_margin)),
+            ("exit_level_to_finish", real(plan.exit_level_to_finish)),
+        ],
+    )
 }
 
 fn write_strategy(conn: &Connection, strategy: &StrategySnapshot) -> rusqlite::Result<()> {
