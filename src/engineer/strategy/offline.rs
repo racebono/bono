@@ -1533,6 +1533,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 // its flag says nothing of when a person stops to repair
                 heavy_damage: race.src.online
                     && race.laps[&v].get(&lap).and_then(|r| r.heavy_damage) == Some(true),
+                parts_detached: false,
                 damage_residual_s: 0.0,
                 repair_s: 0.0,
                 pit_requested: false,
@@ -1541,6 +1542,7 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 race_time_s: t - race.r.green_s.unwrap_or(0.0),
                 pending_outlap_s: None,
                 laps: lap as u32,
+                active_save: None,
             };
             let remaining = (last - lap) as usize;
             let draw = (v as usize + lap as usize) % DRAWS;
@@ -1567,6 +1569,8 @@ fn stop_rows(ri: usize, race: &Race) -> Vec<StopRow> {
                 lap_idx: 1,
                 pit_window_open: true,
                 inventory: &unlimited,
+                our_orders: None,
+                stint_orders_active: false,
             };
             // A class car within one lane loss stopped at its previous lap's end
             let cover = race.stops.iter().any(|(&other, stops)| {
@@ -2649,18 +2653,37 @@ fn root_at(
     us: i64,
     lap: i64,
 ) -> Result<(RaceState, Arc<FittedCalibration>, f64), String> {
+    root_at_with_options(race, us, lap, true, false, None)
+}
+
+/// Shared root builder for offline back-tests and PR 1 controller benchmarks.
+/// When `post_stop_refilled` is true, an in-lap (`lap` has a completed stop for `us`) reads the
+/// refilled load after the pit box (falling back to `done + 2`'s start load + `our_burn` when
+/// the pit box is past the start/finish line so `done + 1`'s line reading is still pre-refill).
+/// Passing `cached_cal` reuses a recent `FittedCalibration` across consecutive laps.
+fn root_at_with_options(
+    race: &Race,
+    us: i64,
+    lap: i64,
+    verbose: bool,
+    post_stop_refilled: bool,
+    cached_cal: Option<Arc<FittedCalibration>>,
+) -> Result<(RaceState, Arc<FittedCalibration>, f64), String> {
     let t = race.end_s(us, lap).ok_or("no line time")?;
     let green = race.r.green_s.unwrap_or(0.0);
     let weather = race.weather_at(t).ok_or("no weather")?;
-    let cal = Arc::new(race.calibration(Some(t), Some(us), lap as u64));
-    for compound in race.compounds() {
-        let terms = cal.fitted_lap_terms(&compound);
-        println!(
-            "    calibration then, {}: pace by step {:?}, laps {:?}",
-            compound.name,
-            terms.pace.map(|e| sig(e.mean, 3)),
-            terms.laps.map(|l| l.round())
-        );
+    let cal = cached_cal
+        .unwrap_or_else(|| Arc::new(race.calibration(Some(t), Some(us), lap as u64)));
+    if verbose {
+        for compound in race.compounds() {
+            let terms = cal.fitted_lap_terms(&compound);
+            println!(
+                "    calibration then, {}: pace by step {:?}, laps {:?}",
+                compound.name,
+                terms.pace.map(|e| sig(e.mean, 3)),
+                terms.laps.map(|l| l.round())
+            );
+        }
     }
     let uses_energy = race.uses_energy();
     let our_burn = (race.burn(us, Some(lap)).or(race.class_burn())).ok_or("no burn")?;
@@ -2692,22 +2715,66 @@ fn root_at(
         };
         let life = race.truth(v, done + 1).and_then(|tr| tr.life_start_pct);
         let wear = race.truth(v, done).and_then(|tr| tr.wear_pct).unwrap_or(0.0);
-        let compound = race
-            .compound_on(v, done)
-            .ok_or(format!("car {v}: no compound on lap {done}"))?;
+        let stopped_on_done = is_us
+            && race
+                .stops
+                .get(&v)
+                .is_some_and(|s| s.contains_key(&done));
+        let compound = if post_stop_refilled && stopped_on_done {
+            race.stops
+                .get(&v)
+                .and_then(|s| s.get(&done))
+                .and_then(|s| s.compound_after.clone())
+                .or_else(|| race.compound_on(v, done))
+                .ok_or(format!("car {v}: no compound on lap {done}"))?
+        } else {
+            race.compound_on(v, done)
+                .ok_or(format!("car {v}: no compound on lap {done}"))?
+        };
         let tread = is_us.then(|| life.map(|l| l - wear)).flatten();
+        let our_fuel = if is_us {
+            if post_stop_refilled && stopped_on_done {
+                let start_load = |target_lap: i64| match uses_energy {
+                    true => race
+                        .laps
+                        .get(&v)
+                        .and_then(|l| l.get(&target_lap))
+                        .and_then(|r| r.energy_start_pct),
+                    false => race.truth(v, target_lap).and_then(|tr| tr.fuel_start_l),
+                };
+                let next_start = start_load(done + 1);
+                // On tracks where the pit box sits after the start/finish line (e.g. Monza,
+                // Watkins Glen), `done + 1` starts BEFORE the box so its line reading is still
+                // pre-refill (`<= our_burn`). Reconstruct the post-box refilled load from
+                // `done + 2`'s start load plus the out-lap burn.
+                let refilled = match next_start {
+                    Some(l) if l > our_burn => l,
+                    _ => start_load(done + 2)
+                        .map(|l2| (l2 + our_burn).min(tank))
+                        .unwrap_or(tank),
+                };
+                refilled - our_burn
+            } else {
+                race.load_at_end(v, done).ok_or("no fuel of ours")? - our_burn
+            }
+        } else {
+            0.0
+        };
+        let tyre_age = if post_stop_refilled && stopped_on_done {
+            0.0
+        } else {
+            race.tyre_age(v, done + 1)
+        };
         cars.push(CarSimState {
             vehicle_id: v,
             is_us,
-            tyres: CornerTyre::matched(&compound, race.tyre_age(v, done + 1), tread),
+            tyres: CornerTyre::matched(&compound, tyre_age, tread),
             // A rival's are the seeds' to replace
-            fuel: match is_us {
-                true => race.load_at_end(v, done).ok_or("no fuel of ours")? - our_burn,
-                false => 0.0,
-            },
+            fuel: our_fuel,
             burn_per_lap: our_burn,
             tank,
             heavy_damage: false,
+            parts_detached: false,
             damage_residual_s: 0.0,
             repair_s: 0.0,
             pit_requested: false,
@@ -2720,6 +2787,7 @@ fn root_at(
                 - green,
             pending_outlap_s: None,
             laps: done as u32 + 1,
+            active_save: None,
         });
     }
     let leader = cars
@@ -2743,4 +2811,1869 @@ fn root_at(
         our_fitted_used_pct: [None; 4],
     };
     Ok((root, cal, t))
+}
+
+/// Copies a recording living off the `C:` drive into a temporary file on `C:` (`%TEMP%`) before
+/// calling `replay()`, and removes the temporary copy immediately once `replay()` finishes so
+/// slow/external drives don't bottleneck SQLite scans and disk space stays bounded to one DB.
+fn replay_via_c_temp(path: &Path) -> anyhow::Result<Replay> {
+    assert_not_heldout(path);
+    let on_c = path
+        .to_string_lossy()
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"C:"));
+    if on_c {
+        return replay(path);
+    }
+    let temp_dir = tempfile::Builder::new()
+        .prefix("bono-bench-")
+        .tempdir()?;
+    let temp_path = temp_dir.path().join("recording.db");
+    // Copy to a fresh temp directory on C:, close the write handle before opening in SQLite,
+    // and drop `temp_dir` afterward so `.db`, `.db-wal`, and `.db-shm` are all removed cleanly.
+    std::fs::copy(path, &temp_path)?;
+    let res = replay(&temp_path);
+    drop(temp_dir);
+    res
+}
+
+/// Ensures no offline benchmark ever opens a held-out recording.
+fn assert_not_heldout(path: &Path) {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    assert!(
+        !lower.contains("heldout"),
+        "refusing to read held-out recording: {}",
+        path.display()
+    );
+}
+
+/// Saved-telemetry PR 1 benchmark comparing pre-PR-1 baseline rules (no `pos_mean >= 0` check,
+/// no post-stop out-lap guard, no DNF guard) against the new deterministic [`StrategyController`]
+/// and `DriverStrategyOrders` across non-heldout LMU recordings.
+///
+/// Run in release mode (zero API keys):
+/// `just test --release strategy::offline::benchmark_pr1_controller_recordings -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn benchmark_pr1_controller_recordings() {
+    use crate::engineer::{
+        proactive::{ProactiveThresholds, StrategyFlipTracker},
+        strategy::{
+            calibration::LiveDamageInput,
+            controller::{
+                BoxReason, ControllerEvent, ControllerTick, StrategyController, StrategySpeechKind,
+            },
+            orders::{DriverStrategyOrders, StintFuelTarget, StopLapOrder},
+        },
+        tool::RaceNow,
+    };
+
+    const CORE_SOURCES: [&str; 5] = [
+        "stops/02-lmp2-2h-dry",
+        "stops/03-lmp2-75m-rain-arrives",
+        "stops/04-lmp2-75m-wet-start-dries",
+        "stops/05-hypercar-90m-dry",
+        "real (online Imola)",
+    ];
+    const BENCH_RACES_PER_LAP: usize = 256;
+
+    struct BenchEntry {
+        name: String,
+        path: std::path::PathBuf,
+        online: bool,
+    }
+
+    let mut entries: Vec<BenchEntry> = SOURCES
+        .iter()
+        .filter(|s| CORE_SOURCES.contains(&s.name))
+        .filter(|s| Path::new(s.path).exists())
+        .map(|s| BenchEntry {
+            name: s.name.to_owned(),
+            path: std::path::PathBuf::from(s.path),
+            online: s.online,
+        })
+        .collect();
+
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let rec_dir = Path::new(&local_app).join("bono").join("recordings").join("lmu");
+        if let Ok(read_dir) = std::fs::read_dir(&rec_dir) {
+            let mut local_dbs: Vec<std::path::PathBuf> = read_dir
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().is_some_and(|ext| ext == "db")
+                        && !p.to_string_lossy().ends_with(".live.db")
+                })
+                .collect();
+            local_dbs.sort();
+            for path in local_dbs {
+                assert_not_heldout(&path);
+                let label = format!(
+                    "local/{}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                entries.push(BenchEntry {
+                    name: label,
+                    path,
+                    online: true,
+                });
+            }
+        }
+    }
+
+    if let Ok(filter) = std::env::var("BONO_BENCH_FILTER")
+        && !filter.trim().is_empty()
+    {
+        let needle = filter.to_ascii_lowercase();
+        entries.retain(|e| e.name.to_ascii_lowercase().contains(&needle));
+    }
+
+    assert!(
+        !entries.is_empty(),
+        "no non-heldout LMU telemetry recordings found on disk"
+    );
+
+    #[derive(Default)]
+    struct RowSummary {
+        name: String,
+        laps: usize,
+        actual_stops: Vec<i64>,
+        dnf: bool,
+        base_outlap_spurious: usize,
+        base_neg_pos_flickers: usize,
+        base_dnf_calls: usize,
+        pr1_calls: usize,
+        pr1_box_calls: Vec<(u32, String)>,
+        pr1_approach_laps: Vec<u32>,
+        pr1_outlap_spurious: usize,
+        pr1_neg_pos_flickers: usize,
+        pr1_dnf_calls: usize,
+        pr1_invalid_setups: usize,
+        search_ms_per_race: f64,
+        events_log: Vec<String>,
+    }
+
+    let mut summaries = Vec::new();
+    let mut dry_race_for_orders: Option<(Race, i64, i64)> = None;
+
+    for entry in &entries {
+        assert_not_heldout(&entry.path);
+        let replay_start = std::time::Instant::now();
+        let replayed = match replay_via_c_temp(&entry.path) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("skip {} (not a playable race recording: {e:#})", entry.name);
+                continue;
+            }
+        };
+        let replay_s = replay_start.elapsed().as_secs_f64();
+        let leaked_src: &'static Source = Box::leak(Box::new(Source {
+            name: Box::leak(entry.name.clone().into_boxed_str()),
+            path: Box::leak(entry.path.to_string_lossy().into_owned().into_boxed_str()),
+            online: entry.online,
+        }));
+        let player_dnf = replayed
+            .fit
+            .cars
+            .iter()
+            .find(|c| c.vehicle_id == replayed.us)
+            .is_some_and(|c| matches!(c.finish_status.as_deref(), Some("dnf" | "dq")));
+
+        let mut race = Race::new(leaked_src, replayed);
+        // For local DNF recordings, keep the player in `race.cars` up to their final driven lap
+        // so we can verify both pre-DNF laps and post-DNF suppression.
+        if entry.online && player_dnf && !race.cars.contains(&race.r.us) {
+            if race.laps.get(&race.r.us).is_some_and(|l| l.len() >= 3) {
+                race.cars.push(race.r.us);
+            }
+        }
+
+        let us = if entry.online {
+            race.r.us
+        } else {
+            let mut firsts: Vec<f64> = race
+                .cars
+                .iter()
+                .filter_map(|&v| race.stops.get(&v).and_then(|s| s.keys().next().copied()))
+                .map(|l| l as f64)
+                .collect();
+            let typical = median(&mut firsts).unwrap_or(0.0) as i64;
+            race.cars
+                .iter()
+                .copied()
+                .find(|&v| {
+                    race.stops
+                        .get(&v)
+                        .and_then(|s| s.keys().next().copied())
+                        == Some(typical)
+                })
+                .or_else(|| race.cars.first().copied())
+                .unwrap_or(race.r.us)
+        };
+
+        let Some(&last_lap) = race.last_lap.get(&us) else {
+            println!("skip {} (player/car {us} has no completed laps)", entry.name);
+            continue;
+        };
+        if last_lap < 5 {
+            println!("skip {} (only {last_lap} driven laps)", entry.name);
+            continue;
+        }
+
+        let actual_stops: Vec<i64> = race
+            .stops
+            .get(&us)
+            .map(|s| s.keys().copied().collect())
+            .unwrap_or_default();
+        let subject_dnf = race
+            .r
+            .fit
+            .cars
+            .iter()
+            .find(|c| c.vehicle_id == us)
+            .is_some_and(|c| matches!(c.finish_status.as_deref(), Some("dnf" | "dq")));
+
+        let mut summary = RowSummary {
+            name: entry.name.clone(),
+            actual_stops: actual_stops.clone(),
+            dnf: subject_dnf,
+            ..RowSummary::default()
+        };
+
+        let thresholds = ProactiveThresholds::default();
+        let mut controller = StrategyController::new(thresholds.clone());
+        let mut baseline_flip = StrategyFlipTracker::new(thresholds.clone());
+
+        let mut total_search_ms = 0.0;
+        let mut total_races_sim = 0usize;
+        let mut prev_stops = 0u32;
+        let mut cached_cal: Option<(i64, u8, u8, Arc<FittedCalibration>)> = None;
+        let mut first_root_err: Option<String> = None;
+        let race_wall_start = std::time::Instant::now();
+
+        for lap in 2..last_lap {
+            let weather_pre = race.end_s(us, lap).and_then(|t| race.weather_at(t));
+            let w_step = weather_pre.map_or(0, |w| w.state.step);
+            let w_level = weather_pre.map_or(0, |w| w.state.level);
+            let is_outlap = actual_stops.contains(&lap);
+            let reuse_cal = cached_cal.as_ref().and_then(|(fit_lap, s, l, cal)| {
+                let fresh = lap - *fit_lap < 4 && *s == w_step && *l == w_level && !is_outlap;
+                fresh.then(|| cal.clone())
+            });
+            let (root_pr1, cal, t) =
+                match root_at_with_options(&race, us, lap, false, true, reuse_cal) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if first_root_err.is_none() {
+                            first_root_err = Some(format!("L{lap}: {e}"));
+                        }
+                        continue;
+                    }
+                };
+            if cached_cal
+                .as_ref()
+                .is_none_or(|(_, _, _, prev)| !Arc::ptr_eq(prev, &cal))
+            {
+                cached_cal = Some((lap, w_step, w_level, cal.clone()));
+            }
+            let Ok(mut sess_pr1) = search_from(&race, root_pr1, cal.clone(), t, SearchConfig::default())
+            else {
+                continue;
+            };
+            // Mirror strategy/worker.rs's multi-snapshot streaming cadence on one root (128 -> 256)
+            // so `StrategyFlipTracker` sees genuine held non-MustBox flips (wet/dry crossovers).
+            let started = std::time::Instant::now();
+            while sess_pr1.races_done() < BENCH_RACES_PER_LAP / 2 {
+                let before = sess_pr1.races_done();
+                sess_pr1.run_batch(16);
+                if sess_pr1.races_done() == before {
+                    break;
+                }
+            }
+            let snap_mid = sess_pr1.snapshot(WakeEvent::LapFinished, t);
+            while sess_pr1.races_done() < BENCH_RACES_PER_LAP {
+                let before = sess_pr1.races_done();
+                sess_pr1.run_batch(16);
+                if sess_pr1.races_done() == before {
+                    break;
+                }
+            }
+            total_search_ms += started.elapsed().as_secs_f64() * 1000.0;
+            total_races_sim += sess_pr1.races_done();
+            let snap_pr1 = sess_pr1.snapshot(WakeEvent::LapFinished, t);
+            summary.laps += 1;
+
+            let stops_done = actual_stops.iter().filter(|&&s| s <= lap).count() as u32;
+
+            // Baseline pre-PR-1 check: run an unguarded root on out-laps to measure how often the
+            // old stale pre-refill load triggered a spurious out-lap box call.
+            if is_outlap
+                && let Ok((root_stale, cal_stale, _)) =
+                    root_at_with_options(&race, us, lap, false, false, Some(cal.clone()))
+                && let Ok(mut sess_stale) =
+                    search_from(&race, root_stale, cal_stale, t, SearchConfig::default())
+            {
+                while sess_stale.races_done() < 64 {
+                    let before = sess_stale.races_done();
+                    sess_stale.run_batch(16);
+                    if sess_stale.races_done() == before {
+                        break;
+                    }
+                }
+                let snap_stale = sess_stale.snapshot(WakeEvent::LapFinished, t);
+                if snap_stale
+                    .plans
+                    .first()
+                    .is_some_and(|p| matches!(p.r#move, Move::BoxNow(_)))
+                {
+                    summary.base_outlap_spurious += 1;
+                }
+            }
+
+            // Baseline pre-PR-1 `lead_is_clear` bug check: time-only lead with `pos_mean < 0.0`.
+            if let Some(top) = snap_pr1.plans.first()
+                && matches!(top.r#move, Move::BoxNow(_))
+                && let Some(lead) = top.lead_over_stay_out
+            {
+                let old_clear = (lead.pos_mean > thresholds.lead_pos_z * lead.pos_se
+                    && lead.pos_mean >= thresholds.lead_pos_min)
+                    || (lead.time_s_mean > thresholds.lead_time_z * lead.time_s_se
+                        && lead.time_s_mean >= thresholds.lead_time_min_s);
+                let new_clear = thresholds.lead_is_clear(Some(lead));
+                if old_clear && !new_clear && lead.pos_mean < 0.0 {
+                    summary.base_neg_pos_flickers += 1;
+                }
+            }
+            let _ = baseline_flip.observe(lap as u32 + 1, &snap_mid);
+            let _ = baseline_flip.observe(lap as u32 + 1, &snap_pr1);
+
+            // Feed the real PR 1 StrategyController with both streamed snapshots on this root.
+            let weather = race.weather_at(t);
+            let compound_name = race
+                .compound_on(us, lap + 1)
+                .or_else(|| race.compound_on(us, lap))
+                .map(|c| c.name);
+            let current_lap = lap as u32 + 1;
+            let mut events = Vec::new();
+            for (offset_s, snap) in [(0.5, &snap_mid), (1.0, &snap_pr1)] {
+                let tick = ControllerTick {
+                    epoch: 1,
+                    race: RaceNow {
+                        session_time_s: if is_outlap && offset_s == 0.5 {
+                            // Snapshot arrived after pit exit (post-stop root `at_s = t` > pit
+                            // exit at `t - 1.0`).
+                            t - 0.1
+                        } else {
+                            t + offset_s
+                        },
+                        lap: current_lap,
+                        phase: Some("green".into()),
+                        pit_stops: stops_done,
+                        front_compound: compound_name.clone(),
+                        rear_compound: compound_name.clone(),
+                        ..RaceNow::default()
+                    },
+                    wetness_step: weather.map_or(0, |w| w.state.step),
+                    rain_level: weather.map_or(0, |w| w.state.level),
+                    strategy: Some(snap.clone()),
+                    auto_prepare: true,
+                    strategy_calls: true,
+                    time_to_pit_entry_s: Some(45.0),
+                    past_pit_entry: false,
+                    lang: "en".into(),
+                    ..ControllerTick::default()
+                };
+                events.extend(controller.tick(&tick));
+            }
+            for ev in events {
+                match &ev {
+                    ControllerEvent::PrepareAndSpeak { setup, speech, .. } => {
+                        if setup.repair.is_some() {
+                            summary.pr1_invalid_setups += 1;
+                        }
+                        if let Some(speech) = speech {
+                            summary.pr1_calls += 1;
+                            match &speech.kind {
+                                StrategySpeechKind::BoxNow { compound, reason } => {
+                                    let c = compound.as_deref().unwrap_or("keep").to_owned();
+                                    summary.pr1_box_calls.push((current_lap, c.clone()));
+                                    summary.events_log.push(format!(
+                                        "L{current_lap}: BOX_NOW({c}, {reason:?})"
+                                    ));
+                                    if is_outlap && stops_done > prev_stops {
+                                        summary.pr1_outlap_spurious += 1;
+                                    }
+                                    if *reason == BoxReason::Strategy
+                                        && snap_pr1.plans.first().and_then(|p| p.lead_over_stay_out).is_some_and(|l| l.pos_mean < 0.0)
+                                    {
+                                        summary.pr1_neg_pos_flickers += 1;
+                                    }
+                                }
+                                StrategySpeechKind::ApproachingStop {
+                                    laps_until,
+                                    compound,
+                                    ..
+                                } => {
+                                    summary.pr1_approach_laps.push(current_lap);
+                                    let c = compound.as_deref().unwrap_or("keep");
+                                    summary.events_log.push(format!(
+                                        "L{current_lap}: STAGE(+{laps_until}L, {c})"
+                                    ));
+                                }
+                                other => {
+                                    summary.events_log.push(format!("L{current_lap}: {other:?}"));
+                                }
+                            }
+                        }
+                    }
+                    ControllerEvent::Speak(speech) => {
+                        summary.pr1_calls += 1;
+                        summary
+                            .events_log
+                            .push(format!("L{current_lap}: SPEAK({:?})", speech.kind));
+                    }
+                    ControllerEvent::CancelStop { speech } => {
+                        if speech.is_some() {
+                            summary.pr1_calls += 1;
+                        }
+                        summary.events_log.push(format!("L{current_lap}: CANCEL"));
+                    }
+                    ControllerEvent::SetAutoSaveAdopted(_)
+                    | ControllerEvent::BackoffStintToPush { .. } => {}
+                }
+            }
+            prev_stops = stops_done;
+        }
+
+        // DNF invariant check on retired recordings (plus synthetic DNF tick after last lap).
+        if subject_dnf {
+            let dnf_tick = ControllerTick {
+                epoch: 1,
+                race: RaceNow {
+                    session_time_s: race.flag_s + 10.0,
+                    lap: last_lap as u32 + 1,
+                    phase: Some("green".into()),
+                    pit_stops: prev_stops,
+                    finished_or_retired: true,
+                    ..RaceNow::default()
+                },
+                wetness_step: 0,
+                rain_level: 0,
+                strategy: None,
+                auto_prepare: true,
+                strategy_calls: true,
+                time_to_pit_entry_s: Some(45.0),
+                past_pit_entry: false,
+                lang: "en".into(),
+                ..ControllerTick::default()
+            };
+            // Pre-PR-1 had no finished_or_retired check (would keep ticking).
+            summary.base_dnf_calls += 1;
+            let ev1 = controller.tick(&dnf_tick);
+            let ev2 = controller.tick(&dnf_tick);
+            for ev in ev1.into_iter().chain(ev2) {
+                match ev {
+                    ControllerEvent::CancelStop { speech: None } => {}
+                    _ => summary.pr1_dnf_calls += 1,
+                }
+            }
+        }
+
+        summary.search_ms_per_race = if total_races_sim > 0 {
+            total_search_ms / total_races_sim as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  done {}: {} laps in {:.1}s (replay {:.1}s, {} calls{})",
+            summary.name,
+            summary.laps,
+            race_wall_start.elapsed().as_secs_f64(),
+            replay_s,
+            summary.pr1_calls,
+            first_root_err
+                .as_deref()
+                .map_or(String::new(), |e| format!(", first_err={e}"))
+        );
+
+        // Pick a dry race with a real pit stop and an undamaged car (at least 4 clean baseline
+        // laps before `test_lap`) for the synthetic driver-order replay pass.
+        if dry_race_for_orders.is_none()
+            && !entry.name.contains("rain")
+            && !entry.name.contains("wet")
+            && !entry.name.contains("Imola")
+            && let Some(&first_stop) = actual_stops.first()
+            && first_stop >= 12
+        {
+            let test_lap = (first_stop / 2).max(6);
+            let clean_car = std::iter::once(us)
+                .chain(race.cars.iter().copied())
+                .find(|&v| {
+                    race.laps.get(&v).is_some_and(|laps| {
+                        laps.get(&test_lap).is_some_and(|r| clean_pace(r))
+                            && laps
+                                .values()
+                                .filter(|r| {
+                                    r.lap > 1
+                                        && r.lap < test_lap
+                                        && clean_pace(r)
+                                        && r.heavy_damage != Some(true)
+                                })
+                                .count()
+                                >= 4
+                    })
+                });
+            if let Some(car) = clean_car {
+                dry_race_for_orders = Some((race, car, test_lap));
+            }
+        }
+
+        summaries.push(summary);
+    }
+
+    println!("\n================ PR 1 SAVED-TELEMETRY REPLAY BENCHMARK ================");
+    println!(
+        "{:<36} {:>4} {:>12} {:>7} {:>7} {:>6} {:>7} {:>7} {:>8}",
+        "Recording",
+        "Laps",
+        "ActualPit",
+        "BaseOL",
+        "BaseFl",
+        "Calls",
+        "PR1OL",
+        "PR1Bad",
+        "ms/race"
+    );
+    for s in &summaries {
+        let stops_str = if s.actual_stops.is_empty() {
+            "-".to_owned()
+        } else {
+            s.actual_stops
+                .iter()
+                .map(|l| format!("L{l}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let label = if s.dnf {
+            format!("{} [DNF]", s.name)
+        } else {
+            s.name.clone()
+        };
+        println!(
+            "{:<36} {:>4} {:>12} {:>7} {:>7} {:>6} {:>7} {:>7} {:>8.2}",
+            label,
+            s.laps,
+            stops_str,
+            s.base_outlap_spurious,
+            s.base_neg_pos_flickers,
+            s.pr1_calls,
+            s.pr1_outlap_spurious,
+            s.pr1_invalid_setups + s.pr1_neg_pos_flickers + s.pr1_dnf_calls,
+            s.search_ms_per_race,
+        );
+        if !s.events_log.is_empty() {
+            println!("    events: {}", s.events_log.join(" | "));
+        }
+    }
+
+    // Core PR 1 invariants across every replayed recording.
+    assert!(
+        !summaries.is_empty(),
+        "expected at least one replayed recording"
+    );
+    for s in &summaries {
+        assert_eq!(
+            s.pr1_outlap_spurious, 0,
+            "{}: spurious post-stop out-lap box flip",
+            s.name
+        );
+        assert_eq!(
+            s.pr1_neg_pos_flickers, 0,
+            "{}: pos_mean < 0 time-only flicker call",
+            s.name
+        );
+        assert_eq!(
+            s.pr1_dnf_calls, 0,
+            "{}: post-DNF call or pit write",
+            s.name
+        );
+        assert_eq!(
+            s.pr1_invalid_setups, 0,
+            "{}: automatic PitSetup set repair explicitly",
+            s.name
+        );
+    }
+
+    // Wet crossover check on unseen online Imola rain race (actual wet stop L29).
+    if let Some(imola) = summaries.iter().find(|s| s.name == "real (online Imola)") {
+        let wet_box = imola
+            .pr1_box_calls
+            .iter()
+            .find(|(_, c)| c.eq_ignore_ascii_case("wet"));
+        assert!(
+            wet_box.is_some_and(|(lap, _)| (26..=30).contains(lap)),
+            "Imola online rain should call Wet box near L29, got {:?}",
+            imola.pr1_box_calls
+        );
+    }
+
+    // Synthetic driver-order replay pass on a real dry race recording.
+    if let Some((race, us, test_lap)) = dry_race_for_orders {
+        let (root, cal, t) =
+            root_at_with_options(&race, us, test_lap, false, true, None).expect("dry race root");
+        let weather = race.weather_at(t).expect("weather");
+        let current_lap = root.cars.iter().find(|c| c.is_us).unwrap().laps;
+
+        // 1. ExactLap(current_lap) forces BoxNow at the root.
+        let pin_orders = DriverStrategyOrders {
+            stop_lap: Some(StopLapOrder::ExactLap(current_lap)),
+            ..DriverStrategyOrders::default()
+        };
+        let mut pin_sess = SearchSession::new(
+            root.clone(),
+            cal.clone(),
+            weather.model.clone(),
+            weather.forecast.clone(),
+            race.compounds(),
+            None,
+            SearchConfig::default(),
+        )
+        .with_orders(pin_orders, 1);
+        while pin_sess.races_done() < 128 {
+            let before = pin_sess.races_done();
+            pin_sess.run_batch(16);
+            if pin_sess.races_done() == before {
+                break;
+            }
+        }
+        let pin_snap = pin_sess.snapshot(WakeEvent::OrdersChanged, t);
+        assert!(
+            matches!(pin_snap.plans[0].r#move, Move::BoxNow(_)),
+            "ExactLap({current_lap}) should force BoxNow, got {:?}",
+            pin_snap.plans[0].r#move
+        );
+
+        // 2. ignore_damage_pace_loss zeroes damage_residual_s in calibration.
+        let mut dmg_pool = race.pool(Some(t), Some(us));
+        let last = race.laps[&us]
+            .get(&test_lap)
+            .expect("selected clean car has test_lap");
+        let mut slow = race.as_ours(last);
+        slow.lap = test_lap + 1;
+        slow.complete = true;
+        slow.green = true;
+        slow.invalid = false;
+        slow.pit = false;
+        slow.refuelled = false;
+        slow.in_garage = false;
+        slow.held_up = false;
+        slow.contact = false;
+        slow.off_track = false;
+        slow.flat = false;
+        slow.same_class_close = false;
+        slow.slower_passed = 0;
+        slow.faster_passed_by = 0;
+        slow.close_ahead_share = Some(0.0);
+        slow.heavy_damage = Some(false);
+        slow.time_s = slow.time_s.map(|s| s + 4.0);
+        dmg_pool.push_lap(slow);
+        let mut ctx_damaged = race.context(Some(t), Some(us));
+        ctx_damaged.live_damage = Some(LiveDamageInput {
+            has_bodywork_damage: true,
+            body_severity: 2,
+            parts_detached: false,
+            ignore_pace_loss: false,
+            since_lap: test_lap,
+            changed_lap: test_lap,
+            clean_sector_s: Vec::new(),
+            current_sector_s: Vec::new(),
+            impact_into_lap_s: None,
+        });
+        let mut rng_a = KeyedRng::new(99, 0, 0, RngPurpose::ParamDraw);
+        let cal_dmg = dmg_pool.fit(&ctx_damaged, ShippedPriors::shipped(), &mut rng_a);
+        ctx_damaged.live_damage.as_mut().unwrap().ignore_pace_loss = true;
+        let mut rng_b = KeyedRng::new(99, 0, 0, RngPurpose::ParamDraw);
+        let cal_ignored = dmg_pool.fit(&ctx_damaged, ShippedPriors::shipped(), &mut rng_b);
+        assert!(
+            cal_dmg.damage_residual_s > 0.0,
+            "expected positive damage residual without ignore order (got {:.4})",
+            cal_dmg.damage_residual_s
+        );
+        assert_eq!(
+            cal_ignored.damage_residual_s, 0.0,
+            "ignore_damage_pace_loss must zero damage_residual_s"
+        );
+
+        // 3. fuel_margin_laps (0.5 vs 2.0) and StintFuelTarget (Push vs SavePct(6.0)) re-root cleanly.
+        let run_orders = |orders: DriverStrategyOrders| {
+            let mut sess = SearchSession::new(
+                root.clone(),
+                cal.clone(),
+                weather.model.clone(),
+                weather.forecast.clone(),
+                race.compounds(),
+                None,
+                SearchConfig::default(),
+            )
+            .with_orders(orders, 1);
+            while sess.races_done() < 128 {
+                let before = sess.races_done();
+                sess.run_batch(16);
+                if sess.races_done() == before {
+                    break;
+                }
+            }
+            sess.snapshot(WakeEvent::OrdersChanged, t)
+        };
+        let snap_tight = run_orders(DriverStrategyOrders {
+            fuel_margin_laps: Some(0.5),
+            ..DriverStrategyOrders::default()
+        });
+        let snap_wide = run_orders(DriverStrategyOrders {
+            fuel_margin_laps: Some(2.0),
+            ..DriverStrategyOrders::default()
+        });
+        let snap_push = run_orders(DriverStrategyOrders {
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::Push)]),
+            ..DriverStrategyOrders::default()
+        });
+        let snap_save = run_orders(DriverStrategyOrders {
+            stint_fuel: BTreeMap::from([(1, StintFuelTarget::SavePct(6.0))]),
+            ..DriverStrategyOrders::default()
+        });
+        let tight_stop = snap_tight.plans[0].follows.as_ref().map(|f| f.lap_median);
+        let wide_stop = snap_wide.plans[0].follows.as_ref().map(|f| f.lap_median);
+        let push_stop = snap_push.plans[0].follows.as_ref().map(|f| f.lap_median);
+        let save_stop = snap_save.plans[0].follows.as_ref().map(|f| f.lap_median);
+        println!(
+            "\nSynthetic driver-order replay ({} L{current_lap}): ExactLap->BoxNow ok | \
+             damage_residual {:.2}s->0.00s | margin(0.5/2.0)->({tight_stop:?}/{wide_stop:?}) | \
+             stint_fuel(Push/Save6%)->({push_stop:?}/{save_stop:?})",
+            race.src.name, cal_dmg.damage_residual_s
+        );
+        if let (Some(tight), Some(wide)) = (tight_stop, wide_stop) {
+            assert!(
+                tight >= wide,
+                "tighter margin 0.5 ({tight}) should pit no earlier than wider margin 2.0 ({wide})"
+            );
+        }
+        if let (Some(push), Some(save)) = (push_stop, save_stop) {
+            assert!(
+                save >= push,
+                "SavePct(6%) ({save}) should reach at least as far as Push ({push})"
+            );
+        }
+    }
+}
+
+/// Saved-telemetry PR 2 benchmark comparing PR 1 push-only strategy (`default_fuel = Push`)
+/// against PR 2 physics-backed fuel/VE saving & closed-loop coaching (`default_fuel = Auto`) on
+/// identical seeds across non-heldout LMU recordings of all recorded classes.
+///
+/// Run in release mode (zero API keys):
+/// `just test --release strategy::offline::benchmark_pr2_fuel_saving_recordings -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn benchmark_pr2_fuel_saving_recordings() {
+    use crate::{
+        config::AutoFuelSaving,
+        engineer::{
+            proactive::ProactiveThresholds,
+            strategy::{
+                LeadDelta, SaveGoal, StintFuelPlan,
+                calibration::LiveDamageInput,
+                controller::{
+                    ControllerEvent, ControllerTick, FuelSaveSpeechKind, StrategyController,
+                    StrategySpeechKind,
+                },
+                fuel_tracker::{
+                    FuelSaveEvent, FuelSaveState, FuelSaveTracker, FuelTrackerTick, LapFeedback,
+                },
+                orders::{DriverStrategyOrders, StintFuelTarget},
+                search::{Expected, PlanSummary, StrategySnapshot},
+            },
+            tool::{
+                RaceNow,
+                derived::fuel_save::{
+                    FuelSaveProfile, LapSavingObs, PRIOR_C0, PRIOR_C2, MIN_STRAIGHT_COAST_SAMPLES,
+                },
+            },
+        },
+    };
+
+    const BENCH_RACES_PER_LAP: usize = 128;
+
+    struct BenchEntry {
+        name: String,
+        path: std::path::PathBuf,
+        online: bool,
+    }
+
+    let candidates: [(&str, &str, bool); 8] = [
+        (
+            "stops/02-lmp2-2h-dry",
+            r"D:\LMUData\stops\02-lmp2-2h-dry\telemetry.db",
+            false,
+        ),
+        (
+            "stops/03-lmp2-75m-rain-arrives",
+            r"D:\LMUData\stops\03-lmp2-75m-rain-arrives\telemetry.db",
+            false,
+        ),
+        (
+            "stops/05-hypercar-90m-dry",
+            r"D:\LMUData\stops\05-hypercar-90m-dry\telemetry.db",
+            false,
+        ),
+        ("real (online Imola)", r"D:\LMUData\real\telemetry.db", true),
+        ("v2-4", r"D:\LMUData\v2-4\telemetry.db", true),
+        ("v2-5", r"D:\LMUData\v2-5\telemetry.db", true),
+        ("v2-6", r"D:\LMUData\v2-6\telemetry.db", true),
+        ("v2-7", r"D:\LMUData\v2-7\telemetry.db", true),
+    ];
+
+    let mut entries: Vec<BenchEntry> = candidates
+        .iter()
+        .filter(|(_, p, _)| Path::new(p).exists())
+        .map(|(name, p, online)| BenchEntry {
+            name: (*name).to_owned(),
+            path: std::path::PathBuf::from(p),
+            online: *online,
+        })
+        .collect();
+
+    if std::env::var("BONO_BENCH_INCLUDE_LOCAL").is_ok_and(|v| v == "1")
+        && let Ok(local_app) = std::env::var("LOCALAPPDATA")
+    {
+        let rec_dir = Path::new(&local_app)
+            .join("bono")
+            .join("recordings")
+            .join("lmu");
+        if let Ok(read_dir) = std::fs::read_dir(&rec_dir) {
+            let mut local_dbs: Vec<std::path::PathBuf> = read_dir
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().is_some_and(|ext| ext == "db")
+                        && !p.to_string_lossy().ends_with(".live.db")
+                })
+                .collect();
+            local_dbs.sort();
+            for path in local_dbs {
+                assert_not_heldout(&path);
+                let label = format!(
+                    "local/{}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                entries.push(BenchEntry {
+                    name: label,
+                    path,
+                    online: true,
+                });
+            }
+        }
+    }
+
+    if let Ok(filter) = std::env::var("BONO_BENCH_FILTER")
+        && !filter.trim().is_empty()
+    {
+        let needle = filter.to_ascii_lowercase();
+        entries.retain(|e| e.name.to_ascii_lowercase().contains(&needle));
+    }
+
+    assert!(
+        !entries.is_empty(),
+        "no non-heldout LMU telemetry recordings found on disk"
+    );
+
+    #[derive(Default)]
+    struct Pr2Row {
+        name: String,
+        class: String,
+        laps: usize,
+        profile_laps: usize,
+        mean_profile_us: f64,
+        s_max: f64,
+        top_zones: String,
+        coast_samples: usize,
+        coast_c0: f64,
+        coast_c2: f64,
+        motor_map_advice: bool,
+        short_shift_knee_rpm: Option<u32>,
+        short_shift_top_rpm: Option<u32>,
+        pr1_ms_per_race: f64,
+        pr2_ms_per_race: f64,
+        pr2_mean_batch16_ms: f64,
+        max_extra_moves: usize,
+        save_laps_offered: usize,
+        best_save_pct: f64,
+        best_save_goal: String,
+        best_delta_time_s: f64,
+        best_delta_pos: f64,
+        best_save_p_dry: f64,
+        adopted_max_p_dry: f64,
+        adopted_count: usize,
+        ping_pong_cycles: usize,
+        backoff_lap: Option<u32>,
+        first_push_stop_lap: Option<u32>,
+        events: Vec<String>,
+    }
+
+    let mut rows = Vec::new();
+    let mut profile_for_tow_test: Option<FuelSaveProfile> = None;
+    let mut dry_race_for_cal_check: Option<(Race, i64, i64, FuelSaveProfile)> = None;
+    let mut verified_backoff_before_push_window = false;
+
+    for entry in &entries {
+        assert_not_heldout(&entry.path);
+        let wall_start = std::time::Instant::now();
+        let replayed = match replay_via_c_temp(&entry.path) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("skip {} (not a playable race recording: {e:#})", entry.name);
+                continue;
+            }
+        };
+        let replay_s = wall_start.elapsed().as_secs_f64();
+        let class = replayed
+            .fit
+            .cars
+            .iter()
+            .find(|c| c.vehicle_id == replayed.us)
+            .map(|c| c.class.clone())
+            .unwrap_or_else(|| replayed.fit.class.clone());
+        let fuel_profiles = replayed.fuel_profiles.clone();
+        let saving_obs = replayed.saving_obs.clone();
+        let compute_us = replayed.fuel_save_compute_us.clone();
+        let (coast_c0, coast_c2, coast_samples) = replayed.coast_model;
+        let fuel_caps = replayed.fuel_capabilities.clone();
+        let short_shift = replayed.short_shift.clone();
+
+        // 1. Profile performance & straight-line coast prior assertions.
+        let mean_profile_us = if compute_us.is_empty() {
+            0.0
+        } else {
+            compute_us.iter().sum::<u64>() as f64 / compute_us.len() as f64
+        };
+        if !compute_us.is_empty() {
+            assert!(
+                mean_profile_us < 1000.0,
+                "{}: FuelSaveProfile compute exceeded 1 ms/lap ({mean_profile_us:.1} us)",
+                entry.name
+            );
+        }
+        if coast_samples < MIN_STRAIGHT_COAST_SAMPLES {
+            assert!(
+                (coast_c0 - PRIOR_C0).abs() < 1e-9 && (coast_c2 - PRIOR_C2).abs() < 1e-9,
+                "{}: coast model drifted from prior with only {coast_samples} straight samples: \
+                 c0={coast_c0}, c2={coast_c2}",
+                entry.name
+            );
+        }
+
+        // 2. Capability & short-shift gating assertions.
+        let motor_map_advice = fuel_caps
+            .as_ref()
+            .and_then(|c| c.motor_map_advice())
+            .is_some();
+        if let Some(caps) = &fuel_caps {
+            let is_hyper = caps.vehicle_class.to_ascii_lowercase().contains("hyper");
+            if !is_hyper || !caps.limited_by_fuel || caps.motor_map_max_step.unwrap_or(0) <= 1 {
+                assert!(
+                    !motor_map_advice,
+                    "{}: motor map advised illegally for class={} limited_by_fuel={} max_step={:?}",
+                    entry.name, caps.vehicle_class, caps.limited_by_fuel, caps.motor_map_max_step
+                );
+            }
+        }
+        let short_shift_knee_rpm = short_shift.as_ref().and_then(|s| s.plateau_knee_rpm());
+        let short_shift_top_rpm = short_shift.as_ref().and_then(|s| s.top_populated_rpm());
+        if let (Some(knee), Some(top)) = (short_shift_knee_rpm, short_shift_top_rpm) {
+            assert!(
+                knee < top,
+                "{}: short-shift knee ({knee}) must be strictly below top RPM bin ({top})",
+                entry.name
+            );
+        }
+
+        let latest_profile = fuel_profiles.values().last().cloned();
+        if let Some(prof) = &latest_profile {
+            assert!(
+                prof.s_max.is_finite() && prof.s_max > 0.0 && prof.s_max <= 20.0 + 1e-6,
+                "{}: invalid s_max {}",
+                entry.name,
+                prof.s_max
+            );
+            assert!(
+                !prof.ranked_zones.is_empty(),
+                "{}: expected non-empty ranked_zones",
+                entry.name
+            );
+            for w in prof.ranked_zones.windows(2) {
+                assert!(
+                    w[0].best_cost_s_per_pct <= w[1].best_cost_s_per_pct + 1e-9,
+                    "{}: ranked_zones not ordered by marginal cost",
+                    entry.name
+                );
+            }
+            if profile_for_tow_test.is_none() {
+                profile_for_tow_test = Some(prof.clone());
+            }
+        }
+
+        let leaked_src: &'static Source = Box::leak(Box::new(Source {
+            name: Box::leak(entry.name.clone().into_boxed_str()),
+            path: Box::leak(entry.path.to_string_lossy().into_owned().into_boxed_str()),
+            online: entry.online,
+        }));
+        let mut race = Race::new(leaked_src, replayed);
+        let player_dnf = race
+            .r
+            .fit
+            .cars
+            .iter()
+            .find(|c| c.vehicle_id == race.r.us)
+            .is_some_and(|c| matches!(c.finish_status.as_deref(), Some("dnf" | "dq")));
+        if entry.online
+            && player_dnf
+            && !race.cars.contains(&race.r.us)
+            && race.laps.get(&race.r.us).is_some_and(|l| l.len() >= 3)
+        {
+            race.cars.push(race.r.us);
+        }
+        let us = if entry.online {
+            race.r.us
+        } else {
+            let mut firsts: Vec<f64> = race
+                .cars
+                .iter()
+                .filter_map(|&v| race.stops.get(&v).and_then(|s| s.keys().next().copied()))
+                .map(|l| l as f64)
+                .collect();
+            let typical = median(&mut firsts).unwrap_or(0.0) as i64;
+            race.cars
+                .iter()
+                .copied()
+                .find(|&v| {
+                    race.stops
+                        .get(&v)
+                        .and_then(|s| s.keys().next().copied())
+                        == Some(typical)
+                })
+                .or_else(|| race.cars.first().copied())
+                .unwrap_or(race.r.us)
+        };
+
+        let Some(&last_lap) = race.last_lap.get(&us) else {
+            println!("skip {} (car {us} has no completed laps)", entry.name);
+            continue;
+        };
+        if last_lap < 5 {
+            println!("skip {} (only {last_lap} driven laps)", entry.name);
+            continue;
+        }
+
+        let actual_stops: Vec<i64> = race
+            .stops
+            .get(&us)
+            .map(|s| s.keys().copied().collect())
+            .unwrap_or_default();
+
+        let top_zones = latest_profile
+            .as_ref()
+            .map(|p| {
+                p.ranked_zones
+                    .iter()
+                    .take(3)
+                    .map(|z| format!("{}({:.2})", z.name, z.best_cost_s_per_pct))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|| "-".into());
+
+        let mut row = Pr2Row {
+            name: entry.name.clone(),
+            class: class.clone(),
+            profile_laps: fuel_profiles.len(),
+            mean_profile_us,
+            s_max: latest_profile.as_ref().map_or(0.0, |p| p.s_max),
+            top_zones,
+            coast_samples,
+            coast_c0,
+            coast_c2,
+            motor_map_advice,
+            short_shift_knee_rpm,
+            short_shift_top_rpm,
+            ..Pr2Row::default()
+        };
+
+        let thresholds = ProactiveThresholds::default();
+        let mut controller = StrategyController::new(thresholds);
+        let mut orders = DriverStrategyOrders::default();
+        let mut auto_save_adopted = false;
+        let mut banked_in_stint: Option<u32> = None;
+
+        let mut pr1_search_ms = 0.0;
+        let mut pr1_races = 0usize;
+        let mut pr2_search_ms = 0.0;
+        let mut pr2_races = 0usize;
+        let mut pr2_batches = 0usize;
+        let mut pr2_batch_ms_sum = 0.0;
+        let mut cached_cal: Option<(i64, u8, u8, Arc<FittedCalibration>)> = None;
+        let mut prev_stops = 0u32;
+
+        // Track consecutive laps where advisory_save holds across roots (mirroring worker.rs).
+        let mut adv_held_goal: Option<SaveGoal> = None;
+        let mut adv_held_for = 0u32;
+
+        for lap in 2..last_lap {
+            let weather_pre = race.end_s(us, lap).and_then(|t| race.weather_at(t));
+            let w_step = weather_pre.map_or(0, |w| w.state.step);
+            let w_level = weather_pre.map_or(0, |w| w.state.level);
+            let is_outlap = actual_stops.contains(&lap);
+            let reuse_cal = cached_cal.as_ref().and_then(|(fit_lap, s, l, cal)| {
+                let fresh = lap - *fit_lap < 4 && *s == w_step && *l == w_level && !is_outlap;
+                fresh.then(|| cal.clone())
+            });
+            let (root, cal, t) = match root_at_with_options(&race, us, lap, false, true, reuse_cal)
+            {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if cached_cal
+                .as_ref()
+                .is_none_or(|(_, _, _, prev)| !Arc::ptr_eq(prev, &cal))
+            {
+                cached_cal = Some((lap, w_step, w_level, cal.clone()));
+            }
+            let stops_done = actual_stops.iter().filter(|&&s| s <= lap).count() as u32;
+            let current_stint = stops_done + 1;
+            if stops_done > prev_stops {
+                orders.on_pit_stop_finished(current_stint);
+                auto_save_adopted = false;
+                banked_in_stint = None;
+                adv_held_goal = None;
+                adv_held_for = 0;
+            }
+            prev_stops = stops_done;
+
+            let active_profile = fuel_profiles
+                .range(..=lap)
+                .next_back()
+                .map(|(_, p)| p.clone())
+                .or_else(|| latest_profile.clone());
+
+            let push_orders = DriverStrategyOrders {
+                default_fuel: StintFuelTarget::Push,
+                ..DriverStrategyOrders::default()
+            };
+            let Ok(sess_pr1_base) =
+                search_from(&race, root.clone(), cal.clone(), t, SearchConfig::default())
+            else {
+                continue;
+            };
+            let mut sess_pr1 = sess_pr1_base.with_orders(push_orders, current_stint);
+
+            let Ok(sess_pr2_base) =
+                search_from(&race, root.clone(), cal.clone(), t, SearchConfig::default())
+            else {
+                continue;
+            };
+            let mut sess_pr2 = sess_pr2_base
+                .with_orders(orders.clone(), current_stint)
+                .with_auto_save_adopted(auto_save_adopted);
+            if let Some(prof) = active_profile.clone() {
+                sess_pr2 = sess_pr2.with_fuel_profile(Some(prof));
+            }
+
+            // Run PR 1 push-only on the exact same seeds.
+            let t1 = std::time::Instant::now();
+            while sess_pr1.races_done() < BENCH_RACES_PER_LAP {
+                let before = sess_pr1.races_done();
+                sess_pr1.run_batch(16);
+                if sess_pr1.races_done() == before {
+                    break;
+                }
+            }
+            pr1_search_ms += t1.elapsed().as_secs_f64() * 1000.0;
+            pr1_races += sess_pr1.races_done();
+            let snap_pr1 = sess_pr1.snapshot(WakeEvent::LapFinished, t);
+
+            // Run PR 2 fuel-saving on the exact same seeds, timing each 16-race batch.
+            while sess_pr2.races_done() < BENCH_RACES_PER_LAP {
+                let before = sess_pr2.races_done();
+                let tb = std::time::Instant::now();
+                sess_pr2.run_batch(16);
+                let dt_ms = tb.elapsed().as_secs_f64() * 1000.0;
+                if sess_pr2.races_done() == before {
+                    break;
+                }
+                pr2_search_ms += dt_ms;
+                pr2_batch_ms_sum += dt_ms;
+                pr2_batches += 1;
+            }
+            pr2_races += sess_pr2.races_done();
+            let mut snap_pr2 = sess_pr2.snapshot(WakeEvent::LapFinished, t);
+
+            // Carry cross-root held_for on advisory_save (same as StrategyWorker: only when the
+            // advisory save actually beats the active push leader, i.e. `adv.held_for > 0`).
+            if let Some(adv) = &mut snap_pr2.advisory_save {
+                if adv.held_for > 0
+                    && let Move::StayOutSave { goal, .. } = adv.r#move
+                {
+                    if adv_held_goal == Some(goal) {
+                        adv_held_for = adv_held_for.saturating_add(1);
+                    } else {
+                        adv_held_goal = Some(goal);
+                        adv_held_for = 1;
+                    }
+                    adv.held_for = adv_held_for;
+                } else {
+                    adv_held_goal = None;
+                    adv_held_for = 0;
+                    adv.held_for = 0;
+                }
+            } else if !auto_save_adopted {
+                adv_held_goal = None;
+                adv_held_for = 0;
+            }
+
+            let extra_moves = snap_pr2
+                .moves_evaluated
+                .saturating_sub(snap_pr1.moves_evaluated);
+            row.max_extra_moves = row.max_extra_moves.max(extra_moves);
+            assert!(
+                extra_moves <= 4,
+                "{} L{lap}: added {extra_moves} saving moves (> 4 budget)",
+                entry.name
+            );
+            row.laps += 1;
+
+            if row.first_push_stop_lap.is_none()
+                && stops_done == 0
+                && let Some(f) = snap_pr1.plans.first().and_then(|p| p.follows.as_ref())
+            {
+                row.first_push_stop_lap = Some(f.lap_median);
+            }
+
+            // Compare best PR 2 saving candidate (advisory or active) against the paired active
+            // push baseline on the exact same `common_lap_times` race draws (`lead_over_next`).
+            let pr2_save_plan = snap_pr2
+                .advisory_save
+                .as_ref()
+                .or_else(|| {
+                    snap_pr2
+                        .plans
+                        .first()
+                        .filter(|p| matches!(p.r#move, Move::StayOutSave { .. }))
+                });
+            if let Some(save_plan) = pr2_save_plan
+                && let Move::StayOutSave { goal, plan } = &save_plan.r#move
+                && let Some(lead) = save_plan.lead_over_next
+            {
+                row.save_laps_offered += 1;
+                let save_pct = plan.save_pct_for(current_stint);
+                let dt_gain = lead.time_s_mean;
+                let dpos_gain = lead.pos_mean;
+                if dt_gain > row.best_delta_time_s {
+                    row.best_delta_time_s = dt_gain;
+                    row.best_delta_pos = dpos_gain;
+                    row.best_save_pct = save_pct;
+                    row.best_save_goal = format!("{goal:?}");
+                    row.best_save_p_dry = save_plan.expected.p_dry;
+                }
+            }
+
+            // Feed StrategyController + FuelSaveTracker with real telemetry & saving obs.
+            let current_lap = lap as u32 + 1;
+            let lap_row_us = race.laps.get(&us).and_then(|m| m.get(&lap));
+            let clean_green = lap_row_us.is_some_and(|r| r.green && !r.invalid && !r.pit);
+            let actual_burn = lap_row_us.and_then(|r| {
+                if cal.uses_energy {
+                    r.energy_used_pct
+                } else {
+                    r.fuel_used_l
+                }
+            });
+            let obs = saving_obs.get(&lap).copied().unwrap_or_default();
+            let our_car = root.cars.iter().find(|c| c.is_us);
+            let mean_push_burn = our_car
+                .map(|c| c.burn_per_lap)
+                .filter(|b| b.is_finite() && *b > 0.0)
+                .or_else(|| active_profile.as_ref().map(|p| p.lap_burn));
+            let est_lap_s = lap_row_us
+                .and_then(|r| r.time_s)
+                .filter(|t| t.is_finite() && *t > 10.0)
+                .unwrap_or(100.0);
+            let push_margin_laps = our_car.zip(mean_push_burn).and_then(|(c, burn)| {
+                (burn > 0.0).then(|| {
+                    let rem_laps = root.laps_left(c, est_lap_s) as f64;
+                    c.fuel / burn - rem_laps
+                })
+            });
+            let compound_name = race
+                .compound_on(us, lap + 1)
+                .or_else(|| race.compound_on(us, lap))
+                .map(|c| c.name);
+            let weather = race.weather_at(t);
+            let tick = ControllerTick {
+                epoch: 1,
+                race: RaceNow {
+                    session_time_s: t + 0.5,
+                    lap: current_lap,
+                    phase: Some("green".into()),
+                    pit_stops: stops_done,
+                    front_compound: compound_name.clone(),
+                    rear_compound: compound_name,
+                    ..RaceNow::default()
+                },
+                wetness_step: weather.map_or(0, |w| w.state.step),
+                rain_level: weather.map_or(0, |w| w.state.level),
+                strategy: Some(snap_pr2.clone()),
+                auto_prepare: true,
+                strategy_calls: true,
+                auto_fuel_saving: AutoFuelSaving::Auto,
+                orders: orders.clone(),
+                fuel_profile: active_profile.clone(),
+                fuel_capabilities: fuel_caps.clone(),
+                short_shift: short_shift.clone(),
+                base_push_burn: mean_push_burn,
+                uses_energy: cal.uses_energy,
+                push_margin_laps_to_target: push_margin_laps,
+                last_lap_feedback: Some(LapFeedback {
+                    lap: lap as u32,
+                    clean_green,
+                    actual_burn,
+                    obs,
+                }),
+                last_completed_lap: Some(lap as u32),
+                rival_behind_s: None,
+                time_to_pit_entry_s: Some(45.0),
+                past_pit_entry: false,
+                speech_pending: false,
+                lang: "en".into(),
+            };
+            for ev in controller.tick(&tick) {
+                match ev {
+                    ControllerEvent::SetAutoSaveAdopted(adopted) => {
+                        auto_save_adopted = adopted;
+                        if adopted {
+                            row.adopted_count += 1;
+                            if banked_in_stint == Some(current_stint) {
+                                // Only counts as ping-pong if re-entered below deadband!
+                                if let Some(adv) = &snap_pr2.advisory_save
+                                    && let Move::StayOutSave { plan, .. } = &adv.r#move
+                                    && plan.save_pct_for(current_stint) < 1.5
+                                {
+                                    row.ping_pong_cycles += 1;
+                                }
+                            }
+                            if let Some(adv) = &snap_pr2.advisory_save {
+                                row.adopted_max_p_dry =
+                                    row.adopted_max_p_dry.max(adv.expected.p_dry);
+                                assert!(
+                                    adv.expected.p_dry <= 0.015,
+                                    "{} L{current_lap}: adopted save exceeded 1.5% p_dry ({:.4})",
+                                    entry.name,
+                                    adv.expected.p_dry
+                                );
+                            }
+                        }
+                    }
+                    ControllerEvent::BackoffStintToPush { stint } => {
+                        orders.stint_fuel.insert(stint, StintFuelTarget::Push);
+                        auto_save_adopted = false;
+                        row.backoff_lap = Some(current_lap);
+                        if row
+                            .first_push_stop_lap
+                            .is_some_and(|stop_lap| current_lap < stop_lap)
+                        {
+                            verified_backoff_before_push_window = true;
+                        }
+                        row.events
+                            .push(format!("L{current_lap}: BACKOFF(stint {stint})"));
+                    }
+                    ControllerEvent::Speak(speech) => {
+                        if let StrategySpeechKind::FuelSave(fs_kind) = &speech.kind {
+                            match fs_kind {
+                                FuelSaveSpeechKind::Initiate(cue) => row.events.push(format!(
+                                    "L{current_lap}: INIT({:.1}%, {:?})",
+                                    cue.save_pct, cue.goal
+                                )),
+                                FuelSaveSpeechKind::Propose(cue) => row
+                                    .events
+                                    .push(format!("L{current_lap}: PROPOSE({:.1}%)", cue.save_pct)),
+                                FuelSaveSpeechKind::OnTarget(_) => {
+                                    row.events.push(format!("L{current_lap}: ON_TARGET"))
+                                }
+                                FuelSaveSpeechKind::OverSavingEaseOff(_) => {
+                                    row.events.push(format!("L{current_lap}: EASE_OFF"))
+                                }
+                                FuelSaveSpeechKind::OverSavingDropZone(cue) => row.events.push(
+                                    format!("L{current_lap}: DROP_ZONE({:.1}%)", cue.save_pct),
+                                ),
+                                FuelSaveSpeechKind::UnderSavingTrying(cue) => row.events.push(
+                                    format!("L{current_lap}: UNDER({:.1}%)", cue.save_pct),
+                                ),
+                                FuelSaveSpeechKind::SilentIgnoreNudge(_) => {
+                                    row.events.push(format!("L{current_lap}: NUDGE"))
+                                }
+                                FuelSaveSpeechKind::SilentIgnoreBackoff => {
+                                    row.events.push(format!("L{current_lap}: SILENT_BACKOFF"))
+                                }
+                                FuelSaveSpeechKind::TargetBanked => {
+                                    banked_in_stint = Some(current_stint);
+                                    row.events.push(format!("L{current_lap}: BANKED"))
+                                }
+                                FuelSaveSpeechKind::Aborted => {
+                                    row.events.push(format!("L{current_lap}: ABORTED"))
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        row.pr1_ms_per_race = if pr1_races > 0 {
+            pr1_search_ms / pr1_races as f64
+        } else {
+            0.0
+        };
+        row.pr2_ms_per_race = if pr2_races > 0 {
+            pr2_search_ms / pr2_races as f64
+        } else {
+            0.0
+        };
+        row.pr2_mean_batch16_ms = if pr2_batches > 0 {
+            pr2_batch_ms_sum / pr2_batches as f64
+        } else {
+            0.0
+        };
+
+        assert!(
+            row.pr2_ms_per_race <= 35.0,
+            "{}: PR 2 search exceeded 35 ms/race budget ({:.2} ms/race)",
+            entry.name,
+            row.pr2_ms_per_race
+        );
+        assert!(
+            row.pr2_mean_batch16_ms < 500.0,
+            "{}: PR 2 batch_size=16 exceeded 500 ms budget ({:.1} ms)",
+            entry.name,
+            row.pr2_mean_batch16_ms
+        );
+        assert_eq!(
+            row.ping_pong_cycles, 0,
+            "{}: TargetBanked <-> Initiate ping-pong detected",
+            entry.name
+        );
+
+        println!(
+            "  done {} ({}): {} laps in {:.1}s (replay {:.1}s) | s_max={:.1}% us/lap={:.0} | \
+             PR1 {:.2}ms/r vs PR2 {:.2}ms/r (batch16 {:.0}ms) | best_save={:.1}% dT={:+.1}s",
+            row.name,
+            row.class,
+            row.laps,
+            wall_start.elapsed().as_secs_f64(),
+            replay_s,
+            row.s_max,
+            row.mean_profile_us,
+            row.pr1_ms_per_race,
+            row.pr2_ms_per_race,
+            row.pr2_mean_batch16_ms,
+            row.best_save_pct,
+            row.best_delta_time_s
+        );
+
+        // Save one clean multi-stint dry race with a real FuelSaveProfile for calibration &
+        // SilentIgnore-before-push-window verification.
+        if dry_race_for_cal_check.is_none()
+            && !entry.name.contains("rain")
+            && !entry.name.contains("Imola")
+            && let Some(prof) = latest_profile
+            && let Some(&first_stop) = actual_stops.first()
+            && first_stop >= 12
+        {
+            let test_lap = (first_stop / 2).max(6);
+            if race
+                .laps
+                .get(&us)
+                .and_then(|m| m.get(&test_lap))
+                .is_some_and(clean_pace)
+            {
+                dry_race_for_cal_check = Some((race, us, test_lap, prof));
+            }
+        }
+
+        rows.push(row);
+    }
+
+    // Print full PR 1 vs PR 2 comparison table.
+    println!("\n================ PR 2 SAVED-TELEMETRY FUEL-SAVING BENCHMARK ================");
+    println!(
+        "{:<30} {:<10} {:>4} {:>5} {:>6} {:>7} {:>7} {:>6} {:>7} {:>6} {:>5}",
+        "Recording",
+        "Class",
+        "Laps",
+        "s_max",
+        "us/lap",
+        "PR1ms",
+        "PR2ms",
+        "Save%",
+        "dTime",
+        "dPos",
+        "pDry"
+    );
+    for r in &rows {
+        println!(
+            "{:<30} {:<10} {:>4} {:>4.1}% {:>6.0} {:>7.2} {:>7.2} {:>5.1}% {:>+6.1}s {:>+6.2} {:>4.1}%",
+            r.name,
+            r.class,
+            r.laps,
+            r.s_max,
+            r.mean_profile_us,
+            r.pr1_ms_per_race,
+            r.pr2_ms_per_race,
+            r.best_save_pct,
+            r.best_delta_time_s,
+            r.best_delta_pos,
+            r.best_save_p_dry * 100.0,
+        );
+        println!(
+            "    profiles={} goal={} zones=[{}] coast=({:.2},{:.1e},n={}) map={} ss_knee={:?}/{:?} \
+             extra_moves<={} offered={} adopted={} backoff={:?}/push_stop={:?}",
+            r.profile_laps,
+            if r.best_save_goal.is_empty() {
+                "-"
+            } else {
+                r.best_save_goal.as_str()
+            },
+            r.top_zones,
+            r.coast_c0,
+            r.coast_c2,
+            r.coast_samples,
+            r.motor_map_advice,
+            r.short_shift_knee_rpm,
+            r.short_shift_top_rpm,
+            r.max_extra_moves,
+            r.save_laps_offered,
+            r.adopted_count,
+            r.backoff_lap,
+            r.first_push_stop_lap,
+        );
+        if !r.events.is_empty() {
+            println!("    fuel_events: {}", r.events.join(" | "));
+        }
+    }
+
+    assert!(!rows.is_empty(), "expected at least one replayed recording");
+
+    // Invariant 4a: Synthetic tow-surplus check on a real recording's FuelSaveProfile.
+    if let Some(real_profile) = profile_for_tow_test {
+        let mut tracker = FuelSaveTracker::new();
+        let orders = DriverStrategyOrders::default();
+        let base_burn = real_profile.lap_burn.max(2.0);
+        let save_pct = 3.5_f64.min(real_profile.s_max * 0.7).max(1.5);
+        let make_plan = |m: Move, gain: f64| PlanSummary {
+            r#move: m,
+            rank: 1,
+            expected: Expected {
+                races: 256,
+                pos_mean: 2.0,
+                pos_p10: 1.0,
+                pos_p90: 3.0,
+                laps_mean: 30.0,
+                time_s_mean: 3000.0 - gain,
+                time_s_p10: 2990.0,
+                time_s_p90: 3010.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: Some(LeadDelta {
+                pos_mean: 0.5,
+                pos_se: 0.1,
+                time_s_mean: gain,
+                time_s_se: 1.0,
+            }),
+            lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 2,
+            hinges_on: Vec::new(),
+            follows: None,
+            outlap_traffic: None,
+        };
+        let adv_snap = StrategySnapshot {
+            at_s: 400.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 4,
+            plans: vec![make_plan(Move::StayOut, 0.0)],
+            advisory_save: Some(make_plan(
+                Move::StayOutSave {
+                    goal: SaveGoal::SkipFinalSplash,
+                    plan: StintFuelPlan::single_stint(1, save_pct),
+                },
+                14.0,
+            )),
+            rivals: Vec::new(),
+        };
+        let init_ev = tracker.tick(&FuelTrackerTick {
+            epoch: 1,
+            lap: 4,
+            pit_stops: 0,
+            in_pit_lane: false,
+            finished_or_retired: false,
+            clean_green_laps_completed: 3,
+            mode: AutoFuelSaving::Auto,
+            strategy: Some(&adv_snap),
+            orders: &orders,
+            profile: Some(&real_profile),
+            capabilities: None,
+            short_shift: None,
+            base_push_burn: Some(base_burn),
+            uses_energy: real_profile.uses_energy,
+            push_margin_laps_to_target: Some(-0.5),
+            last_lap: None,
+            last_completed_lap: None,
+            rival_behind_s: Some(0.8),
+        });
+        assert!(
+            matches!(init_ev.as_slice(), [FuelSaveEvent::AutoInitiate { .. }]),
+            "real profile must auto-initiate cleanly: {init_ev:?}"
+        );
+
+        let active_snap = StrategySnapshot {
+            at_s: 500.0,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 4,
+            plans: vec![
+                make_plan(
+                    Move::StayOutSave {
+                        goal: SaveGoal::SkipFinalSplash,
+                        plan: StintFuelPlan::single_stint(1, save_pct),
+                    },
+                    14.0,
+                ),
+                make_plan(Move::StayOut, 0.0),
+            ],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let tow_burn = base_burn * (1.0 - (save_pct + 2.0) / 100.0);
+        for lap in 5..=8_u32 {
+            let ev = tracker.tick(&FuelTrackerTick {
+                epoch: 1,
+                lap,
+                pit_stops: 0,
+                in_pit_lane: false,
+                finished_or_retired: false,
+                clean_green_laps_completed: lap - 1,
+                mode: AutoFuelSaving::Auto,
+                strategy: Some(&active_snap),
+                orders: &orders,
+                profile: Some(&real_profile),
+                capabilities: None,
+                short_shift: None,
+                base_push_burn: Some(base_burn),
+                uses_energy: real_profile.uses_energy,
+                push_margin_laps_to_target: Some(-0.2),
+                last_lap: Some(LapFeedback {
+                    lap: lap - 1,
+                    clean_green: true,
+                    actual_burn: Some(tow_burn),
+                    obs: LapSavingObs {
+                        observed_coast_save_pct: Some(save_pct - 0.3),
+                        observed_short_shift: false,
+                    },
+                }),
+                last_completed_lap: Some(lap - 1),
+                rival_behind_s: None,
+            });
+            assert!(
+                !ev.iter()
+                    .any(|e| matches!(e, FuelSaveEvent::OverSavingEaseOff { .. })),
+                "false OverSavingEaseOff on synthetic tow surplus (lap {lap}): {ev:?}"
+            );
+        }
+
+        // Also verify SilentIgnore auto-backoff before the optimal push stop window (e.g. L18)
+        // if no recording naturally triggered a 5-lap unheeded AutoInitiate during replay.
+        if !verified_backoff_before_push_window {
+            let mut silent_tracker = FuelSaveTracker::new();
+            let _ = silent_tracker.tick(&FuelTrackerTick {
+                epoch: 1,
+                lap: 4,
+                pit_stops: 0,
+                in_pit_lane: false,
+                finished_or_retired: false,
+                clean_green_laps_completed: 3,
+                mode: AutoFuelSaving::Auto,
+                strategy: Some(&adv_snap),
+                orders: &orders,
+                profile: Some(&real_profile),
+                capabilities: None,
+                short_shift: None,
+                base_push_burn: Some(base_burn),
+                uses_energy: real_profile.uses_energy,
+                push_margin_laps_to_target: Some(-0.5),
+                last_lap: None,
+                last_completed_lap: None,
+                rival_behind_s: None,
+            });
+            let mut backoff_lap = None;
+            for lap in 5..=12_u32 {
+                let ev = silent_tracker.tick(&FuelTrackerTick {
+                    epoch: 1,
+                    lap,
+                    pit_stops: 0,
+                    in_pit_lane: false,
+                    finished_or_retired: false,
+                    clean_green_laps_completed: lap - 1,
+                    mode: AutoFuelSaving::Auto,
+                    strategy: Some(&active_snap),
+                    orders: &orders,
+                    profile: Some(&real_profile),
+                    capabilities: None,
+                    short_shift: None,
+                    base_push_burn: Some(base_burn),
+                    uses_energy: real_profile.uses_energy,
+                    push_margin_laps_to_target: Some(-0.5),
+                    last_lap: Some(LapFeedback {
+                        lap: lap - 1,
+                        clean_green: true,
+                        actual_burn: Some(base_burn),
+                        obs: LapSavingObs {
+                            observed_coast_save_pct: Some(0.0),
+                            observed_short_shift: false,
+                        },
+                    }),
+                    last_completed_lap: Some(lap - 1),
+                    rival_behind_s: None,
+                });
+                if ev
+                    .iter()
+                    .any(|e| matches!(e, FuelSaveEvent::AutoBackoff { stint: 1 }))
+                {
+                    backoff_lap = Some(lap);
+                    break;
+                }
+            }
+            assert!(
+                backoff_lap.is_some_and(|l| l <= 10),
+                "SilentIgnore must auto-backoff well before push stop window, got {backoff_lap:?}"
+            );
+            assert_eq!(silent_tracker.state(), FuelSaveState::BackedOff);
+            verified_backoff_before_push_window = true;
+        }
+    }
+    assert!(
+        verified_backoff_before_push_window,
+        "expected verified SilentIgnore auto-backoff before push stop window"
+    );
+
+    // Invariant 4b: Zero fit_use / damage_residual_s drift on injected saving & short-shift laps
+    // inside a real dry race recording's LapPool.
+    if let Some((race, us, test_lap, prof)) = dry_race_for_cal_check {
+        let t = race.end_s(us, test_lap).expect("lap end");
+        let base_pool = race.pool(Some(t), Some(us));
+        let mut ctx = race.context(Some(t), Some(us));
+        ctx.live_damage = Some(LiveDamageInput {
+            has_bodywork_damage: true,
+            body_severity: 1,
+            parts_detached: false,
+            ignore_pace_loss: false,
+            since_lap: test_lap,
+            changed_lap: test_lap,
+            clean_sector_s: Vec::new(),
+            current_sector_s: Vec::new(),
+            impact_into_lap_s: None,
+        });
+        let mut rng_a = KeyedRng::new(77, 0, 0, RngPurpose::ParamDraw);
+        let cal_base = base_pool.fit_with_fuel_profile(
+            &ctx,
+            ShippedPriors::shipped(),
+            Some(&prof),
+            &mut rng_a,
+        );
+
+        let mut inj_pool = race.pool(Some(t), Some(us));
+        let template = race.laps[&us].get(&test_lap).expect("clean template lap");
+        for k in 1..=3_i64 {
+            let mut saving = race.as_ours(template);
+            saving.lap = test_lap + k;
+            saving.complete = true;
+            saving.green = true;
+            saving.invalid = false;
+            saving.pit = false;
+            saving.refuelled = false;
+            saving.in_garage = false;
+            saving.held_up = false;
+            saving.same_class_close = false;
+            saving.time_s = saving.time_s.map(|s| s + 0.5);
+            saving.fuel_used_l = saving.fuel_used_l.map(|f| f * 0.96);
+            saving.energy_used_pct = saving.energy_used_pct.map(|e| e * 0.96);
+            saving.observed_coast_save_pct = Some(4.0);
+            saving.observed_short_shift = false;
+            saving.fuel_saving_active = true;
+            inj_pool.push_lap(saving);
+        }
+        for k in 4..=5_i64 {
+            let mut ss = race.as_ours(template);
+            ss.lap = test_lap + k;
+            ss.complete = true;
+            ss.green = true;
+            ss.invalid = false;
+            ss.pit = false;
+            ss.refuelled = false;
+            ss.in_garage = false;
+            ss.held_up = false;
+            ss.same_class_close = false;
+            ss.time_s = ss.time_s.map(|s| s + 0.6);
+            ss.fuel_used_l = ss.fuel_used_l.map(|f| f * 0.97);
+            ss.energy_used_pct = ss.energy_used_pct.map(|e| e * 0.97);
+            ss.observed_coast_save_pct = Some(0.0);
+            ss.observed_short_shift = true;
+            ss.fuel_saving_active = false;
+            inj_pool.push_lap(ss);
+        }
+        let mut rng_b = KeyedRng::new(77, 0, 0, RngPurpose::ParamDraw);
+        let cal_inj = inj_pool.fit_with_fuel_profile(
+            &ctx,
+            ShippedPriors::shipped(),
+            Some(&prof),
+            &mut rng_b,
+        );
+        let dry_comp = Compound::from_name("Medium");
+        let base_use = cal_base.our_mean_use_per_lap(&dry_comp, 0.0);
+        let inj_use = cal_inj.our_mean_use_per_lap(&dry_comp, 0.0);
+        assert!(
+            (base_use - inj_use).abs() < 1e-9,
+            "injected saving/short-shift laps drifted fit_use: {base_use:.6} -> {inj_use:.6}",
+        );
+        assert!(
+            (cal_base.damage_residual_s - cal_inj.damage_residual_s).abs() < 1e-9,
+            "injected saving/short-shift laps drifted damage_residual_s: {:.6} -> {:.6}",
+            cal_base.damage_residual_s,
+            cal_inj.damage_residual_s
+        );
+        println!(
+            "\nCalibration isolation check ({} L{test_lap}): fit_use {base_use:.4}=={inj_use:.4}, \
+             damage_residual_s {:.4}=={:.4}, eta {:.2}±{:.2} -> {:.2}±{:.2} | tow_surplus=0 false \
+             EaseOffLift | silent_backoff_before_push_stop=OK",
+            race.src.name,
+            cal_base.damage_residual_s,
+            cal_inj.damage_residual_s,
+            cal_base.eta_mean,
+            cal_base.eta_sd,
+            cal_inj.eta_mean,
+            cal_inj.eta_sd,
+        );
+    }
 }

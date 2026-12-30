@@ -19,8 +19,10 @@ pub enum ConditionState {
     Failed,
 }
 
-/// Whether the analyst's brief still holds
+/// Wire-compatibility stub for `/api/cloud/v1/answer`'s `situation.brief_status` until the cloud
+/// backend retires the field; desktop always sends [`BriefStatus::Absent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum BriefStatus {
     Fresh,
     /// Something it was to be dropped on has happened, and a new one is on its way
@@ -107,6 +109,11 @@ pub struct Progress {
     /// text it ends with), with the car it's of; none outside races and until the search has
     /// published one (see `feed::strategy_now_line`)
     pub strategy_now: Option<(i64, String)>,
+    pub fuel_save: Option<(i64, String)>,
+    pub fuel_profile: Option<super::derived::fuel_save::FuelSaveProfile>,
+    pub fuel_capabilities: Option<super::derived::fuel_save::CarFuelCapabilities>,
+    pub short_shift: Option<super::derived::fuel_save::ShortShiftProfile>,
+    pub last_lap_saving_obs: Option<(i64, i64, super::derived::fuel_save::LapSavingObs)>,
     /// The player's last complete lap, for `quick`'s `LAPS`
     pub last_lap: Option<LastLap>,
     /// The race gaps to the player of the cars leading the race or a class, for `quick`'s `LAPS`,
@@ -167,6 +174,8 @@ pub struct RaceNow {
     pub under_fcy: bool,
     /// The most damaged mechanical part (0-1)
     pub max_damage: f64,
+    /// Worst-wheel suspension damage (0-1)
+    pub suspension_damage: f64,
     /// Bodywork damage summed over the zones (1 some, 2 more a zone)
     pub body_damage: u32,
     pub parts_detached: bool,
@@ -178,6 +187,21 @@ pub struct RaceNow {
     /// The pit window is open
     pub in_pit_window: bool,
     pub pit_stops: u32,
+    /// Current front/rear compounds reported for our car
+    pub front_compound: Option<String>,
+    pub rear_compound: Option<String>,
+    /// Whether our car is currently in pit lane
+    pub in_pit_lane: bool,
+    /// Whether our car has finished, DNF'd, been DQ'd, or retired to the garage
+    pub finished_or_retired: bool,
+    /// Current fuel remaining in litres (`stints.fuel_l`), for true push-burn margin checks
+    pub fuel_left_l: Option<f64>,
+    /// Current virtual energy remaining in percent (`stints.energy_left_pct`)
+    pub energy_left_pct: Option<f64>,
+    /// Fractional progress through the current lap (`stints.lap_fraction`, 0..=1)
+    pub lap_fraction: Option<f64>,
+    /// Estimated fractional laps needed from now to the chequered flag (`stints.laps_needed`)
+    pub laps_needed: Option<f64>,
 }
 
 /// The furthest the session clock can step back without the recorder starting a new epoch (see

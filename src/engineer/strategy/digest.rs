@@ -93,12 +93,21 @@ pub fn from_earlier_laps(
     // Track last lap & minimum tyre life per (session_type, session_number) to disambiguate
     // restarted sessions (lap <= prev_lap) and split practice runs into stints at pit/reset laps.
     let mut session_runs: BTreeMap<(String, i64), (u32, i64, Option<f64>)> = BTreeMap::new();
+    let has_saving_cols = conn
+        .prepare("SELECT observed_coast_save_pct, observed_short_shift FROM earlier_laps LIMIT 0")
+        .is_ok();
     {
-        let mut stmt = conn.prepare(
+        let sql = if has_saving_cols {
+            "SELECT session_type, session_number, car, lap, time_s, complete, green, invalid, \
+             pit, fuel_used_l, energy_used_pct, wetness_avg_pct, track_c, compound, \
+             observed_coast_save_pct, observed_short_shift \
+             FROM earlier_laps WHERE COALESCE(this_session, 0) = 0 ORDER BY rowid"
+        } else {
             "SELECT session_type, session_number, car, lap, time_s, complete, green, invalid, \
              pit, fuel_used_l, energy_used_pct, wetness_avg_pct, track_c, compound \
-             FROM earlier_laps WHERE COALESCE(this_session, 0) = 0 ORDER BY rowid",
-        )?;
+             FROM earlier_laps WHERE COALESCE(this_session, 0) = 0 ORDER BY rowid"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let raw_session_type: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
@@ -204,6 +213,14 @@ pub fn from_earlier_laps(
             if min_life_start.is_some() {
                 state.2 = min_life_start;
             }
+            let (observed_coast_save_pct, observed_short_shift) = if has_saving_cols {
+                (
+                    r.get::<_, Option<f64>>(14)?,
+                    r.get::<_, Option<i64>>(15)?.unwrap_or(0) != 0,
+                )
+            } else {
+                (None, false)
+            };
             laps.push(LapRow {
                 session,
                 track: track.to_owned(),
@@ -237,6 +254,8 @@ pub fn from_earlier_laps(
                 wheel_carcass_c,
                 wheel_surface_c,
                 wheel_optimal_c,
+                observed_coast_save_pct,
+                observed_short_shift,
                 ..LapRow::default()
             });
         }
@@ -617,5 +636,61 @@ mod tests {
             "earlier wheel optimal temp should calibrate t_ss_dry_c before Race Lap 1, got {:.1}",
             cal.warmup().t_ss_dry_c
         );
+    }
+
+    #[test]
+    fn earlier_laps_preserves_observed_saving_tags_for_calibration_isolation() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE earlier_laps (
+                session_type TEXT, session_number INTEGER, this_session INTEGER, car TEXT, lap INTEGER,
+                time_s REAL, complete INTEGER, green INTEGER, invalid INTEGER, pit INTEGER, fuel_used_l REAL,
+                energy_used_pct REAL, wetness_avg_pct REAL, track_c REAL, compound TEXT,
+                observed_coast_save_pct REAL, observed_short_shift INTEGER
+            );
+            CREATE TABLE earlier_lap_wheel_stats (
+                session_type TEXT, session_number INTEGER, this_session INTEGER, car TEXT, lap INTEGER,
+                wheel INTEGER, wheel_name TEXT, life_start_pct REAL, life_end_pct REAL,
+                surface_avg_c REAL, surface_peak_c REAL, inner_avg_c REAL, middle_avg_c REAL, outer_avg_c REAL,
+                carcass_avg_c REAL, optimal_c REAL, pressure_avg_kpa REAL, brake_avg_c REAL, brake_peak_c REAL,
+                grip_force_avg_n REAL
+            );",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO earlier_laps VALUES ('practice', 1, 0, 'Ferrari 499P', 2, 95.5, 1, 1, 0, 0, 2.4, 3.5, 0.0, 28.0, 'Hard', 0.0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO earlier_laps VALUES ('practice', 1, 0, 'Ferrari 499P', 3, 96.0, 1, 1, 0, 0, 2.3, 3.35, 0.0, 28.0, 'Hard', 4.2, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO earlier_laps VALUES ('practice', 1, 0, 'Ferrari 499P', 4, 96.1, 1, 1, 0, 0, 2.3, 3.36, 0.0, 28.0, 'Hard', 0.2, 1)",
+            [],
+        )
+        .unwrap();
+
+        let digest = from_earlier_laps(
+            &conn,
+            "Monza",
+            "Hyper",
+            "Ferrari 499P",
+            1,
+            Some(100),
+            Some(1.0),
+            Some(1.0),
+        )
+        .expect("query")
+        .expect("digest");
+        assert_eq!(digest.laps.len(), 3);
+        assert_eq!(digest.laps[0].observed_coast_save_pct, Some(0.0));
+        assert!(!digest.laps[0].observed_short_shift);
+        assert_eq!(digest.laps[1].observed_coast_save_pct, Some(4.2));
+        assert!(!digest.laps[1].observed_short_shift);
+        assert_eq!(digest.laps[2].observed_coast_save_pct, Some(0.2));
+        assert!(digest.laps[2].observed_short_shift);
     }
 }

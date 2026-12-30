@@ -29,7 +29,7 @@ use crate::engineer::{
         priors::ShippedPriors,
         search::{
             CustomPlan, CustomPlanResult, DEFAULT_STAY_OUT_MIN_TIME_S, Expected, MIN_POS_DIFF,
-            PlanSummary, RivalStopSummary, StopForecast, StrategySnapshot, Trigger,
+            PlanSummary, RivalStopSummary, StopForecast, StopTyreAction, StrategySnapshot, Trigger,
         },
         simulator::{CarSimState, RaceLength, RaceState},
         worker::{Handle, LiveState, OtherClassRoot, WorkerMsg},
@@ -289,6 +289,19 @@ struct Followed {
     class: BTreeSet<i64>,
     /// Our bodywork damage, while we have some
     body_damage: Option<BodyDamage>,
+    /// Whether our car has reported positive virtual energy in this session
+    our_uses_energy: bool,
+    /// Our car's last observed completed pit stop count
+    our_pit_stops: Option<i64>,
+    /// Lap on which our pit stop count last rose, held until post-refuel load refreshes
+    /// Guard active after `our_pit_stops` rises: `Some(None)` while still inside the pit lane
+    /// (so crossing the S/F line inside pit exit cannot clear it early), then `Some(Some(lap))`
+    /// once on track until fuel/energy refreshes (`> 0.0`) or the next lap starts.
+    post_stop_guard: Option<Option<i64>>,
+    /// Player lap numbers during which Bono fuel saving was active, used to tag `LapRow`.
+    saving_laps: BTreeSet<i64>,
+    /// Last player lap whose `FuelSaveProfile` was forwarded to the strategy worker.
+    last_fuel_profile_lap: Option<i64>,
 }
 
 /// Our bodywork damage, as followed from one live state to the next
@@ -428,7 +441,12 @@ impl Feed {
                 }
             }
         }
-        let laps = noted_laps(conn, &now)?;
+        if handle.fuel_saving_active()
+            && let Some(lap) = now.our_car().and_then(|c| c.i("lap"))
+        {
+            f.saving_laps.insert(lap);
+        }
+        let laps = noted_laps_with_saving(conn, &now, &f.saving_laps)?;
         let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
             handle.send(WorkerMsg::Laps(laps));
@@ -444,6 +462,16 @@ impl Feed {
             state: Box::new(state),
             wakes,
         });
+        // Send FuelProfile AFTER Live so a profile built on session start / catch-up arrives
+        // after the session-start Live message and is never discarded by the session-change reset.
+        if let Some(fs) = stream.cars.get(&us).and_then(|c| c.fuel_save.as_deref())
+            && let Some(profile) = fs.profile.as_ref()
+            && let Some(lap) = fs.profile_lap.or_else(|| fs.last_obs.map(|(l, _)| l))
+            && f.last_fuel_profile_lap != Some(lap)
+        {
+            f.last_fuel_profile_lap = Some(lap);
+            handle.send(WorkerMsg::FuelProfile(profile.clone()));
+        }
         Ok(())
     }
 }
@@ -875,6 +903,14 @@ const CLASS_CAR_AHEAD_MAX_GAP_S: f64 = 3.0;
 /// it and already finished `lap` is re-emitted too so its `class_car_ahead.passed` updates once
 /// the passed car crosses the line. The notes stay until the sender clears them
 fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
+    noted_laps_with_saving(conn, now, &BTreeSet::new())
+}
+
+fn noted_laps_with_saving(
+    conn: &Connection,
+    now: &Now,
+    saving_laps: &BTreeSet<i64>,
+) -> rusqlite::Result<Vec<LapRow>> {
     let initial = conn
         .prepare_cached("SELECT vehicle_id, lap FROM temp.strategy_laps")?
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
@@ -916,7 +952,7 @@ fn noted_laps(conn: &Connection, now: &Now) -> rusqlite::Result<Vec<LapRow>> {
     }
     let mut laps = Vec::new();
     for (vehicle, lap) in keys {
-        if let Some(row) = lap_row(conn, now, vehicle, lap)? {
+        if let Some(row) = lap_row_with_saving(conn, now, vehicle, lap, saving_laps)? {
             laps.push(row);
         }
     }
@@ -995,11 +1031,22 @@ fn live_class_car_ahead(
 }
 
 /// Car `vehicle`'s lap `lap` as the pool takes it, if it's complete and the car is in `cars_now`
+#[cfg(test)]
 fn lap_row(
     conn: &Connection,
     now: &Now,
     vehicle: i64,
     lap: i64,
+) -> rusqlite::Result<Option<LapRow>> {
+    lap_row_with_saving(conn, now, vehicle, lap, &BTreeSet::new())
+}
+
+fn lap_row_with_saving(
+    conn: &Connection,
+    now: &Now,
+    vehicle: i64,
+    lap: i64,
+    saving_laps: &BTreeSet<i64>,
 ) -> rusqlite::Result<Option<LapRow>> {
     let (Some(car), Some(l)) = (
         now.car(vehicle),
@@ -1157,6 +1204,11 @@ fn lap_row(
         wheel_carcass_c,
         wheel_surface_c,
         wheel_optimal_c,
+        observed_coast_save_pct: is_player
+            .then(|| l.f("observed_coast_save_pct"))
+            .flatten(),
+        observed_short_shift: is_player && l.b("observed_short_shift"),
+        fuel_saving_active: is_player && saving_laps.contains(&lap),
     }))
 }
 
@@ -1416,7 +1468,47 @@ impl Followed {
     ) -> rusqlite::Result<LiveState> {
         let class = now.our_class().unwrap_or("").to_owned();
         let our = now.our_car();
-        let uses_energy = our.is_some_and(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0));
+        if our.is_some_and(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0)) {
+            self.our_uses_energy = true;
+        }
+        let uses_energy = self.our_uses_energy;
+        let damage = self.live_damage(conn, now)?;
+        let our_has_flat_or_detached = damage.as_ref().is_some_and(|d| d.parts_detached)
+            || now
+                .wheels
+                .get(&now.us)
+                .is_some_and(|wheels| wheels.iter().any(|w| w.b("flat") || w.b("detached")));
+        let post_stop_stale = if let Some(car) = our {
+            let stops = car.i("pit_stops").unwrap_or(0);
+            let lap = car.i("lap").unwrap_or(0);
+            if self.our_pit_stops.is_some_and(|prev| stops > prev) {
+                self.post_stop_guard = Some(None);
+            }
+            self.our_pit_stops = Some(stops);
+            if let Some(exit_lap_opt) = self.post_stop_guard {
+                if car.b("in_pit_lane") {
+                    !our_has_flat_or_detached
+                } else {
+                    let exit_lap = exit_lap_opt.unwrap_or(lap);
+                    self.post_stop_guard = Some(Some(exit_lap));
+                    let load = match uses_energy {
+                        true => car.f("energy_left_pct").unwrap_or(0.0),
+                        false => car.f("fuel_l").unwrap_or(0.0),
+                    };
+                    let refreshed = load.is_finite() && load > 0.0;
+                    if lap > exit_lap || refreshed {
+                        self.post_stop_guard = None;
+                        false
+                    } else {
+                        !our_has_flat_or_detached
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let estimated = self
             .estimated_lap_time
             .get(&now.us)
@@ -1426,7 +1518,6 @@ impl Followed {
             true => car.f("game_energy_per_lap_pct"),
             false => car.f("game_fuel_per_lap_l"),
         });
-        let damage = self.live_damage(conn, now)?;
         let cars = (now.cars.iter())
             .filter_map(|car| {
                 Some(CarNow {
@@ -1457,8 +1548,10 @@ impl Followed {
             .filter(|vehicle| *vehicle != now.us)
             .collect();
         // The worker searches only with the weather to run its races in; build `other_races`
-        // unconditionally alongside `race` so idle/coalesced ticks never drop other classes
-        let (race, other_races) = match (now.session_type == "race", &weather) {
+        // unconditionally alongside `race` so idle/coalesced ticks never drop other classes.
+        // Withhold `race` during a post-stop out-lap before fuel/VE refreshes (unless a tyre is
+        // flat/detached), so stale 0.0 readings never trigger a spurious immediate box-now.
+        let (race, other_races) = match (now.session_type == "race" && !post_stop_stale, &weather) {
             (true, Some(weather)) => {
                 let axle_compounds = read_axle_compounds(conn)?;
                 let other_classes = now.other_classes();
@@ -1467,6 +1560,7 @@ impl Followed {
                     now,
                     &class,
                     true,
+                    uses_energy,
                     &axle_compounds,
                     weather.state.clone(),
                     estimated,
@@ -1490,6 +1584,7 @@ impl Followed {
                             conn,
                             now,
                             &other_class,
+                            false,
                             false,
                             &axle_compounds,
                             weather.state.clone(),
@@ -1553,6 +1648,10 @@ impl Followed {
             weather,
             race,
             other_races,
+            our_pit_stops: our
+                .and_then(|c| c.i("pit_stops"))
+                .unwrap_or(0)
+                .max(0) as u32,
             at_s: now.at_s,
         })
     }
@@ -1568,7 +1667,9 @@ impl Followed {
             return Ok(None);
         };
         let telemetry_id = our.i("telemetry_id").unwrap_or(i64::MAX);
-        let Some(state) = car_state(conn, now.us, telemetry_id)?.filter(|s| severity(s) > 0) else {
+        let Some(state) =
+            car_state(conn, now.us, telemetry_id)?.filter(|s| severity(s) > 0 || s.b("parts_detached"))
+        else {
             self.body_damage = None;
             return Ok(None);
         };
@@ -1591,8 +1692,10 @@ impl Followed {
             [now.us],
         )?;
         Ok(Some(LiveDamageInput {
-            has_bodywork_damage: true,
+            has_bodywork_damage: level.0 > 0,
+            body_severity: level.0.max(0) as u32,
             parts_detached,
+            ignore_pace_loss: false,
             since_lap,
             changed_lap,
             clean_sector_s: sectors.iter().map_while(|s| s.f("best_s")).collect(),
@@ -1725,6 +1828,7 @@ fn race_root(
         now,
         class,
         true,
+        false,
         &axle_compounds,
         weather,
         estimated,
@@ -1743,6 +1847,7 @@ fn race_root_for_class(
     now: &Now,
     class: &str,
     is_our_class: bool,
+    our_uses_energy: bool,
     axle_compounds: &HashMap<i64, [i64; 2]>,
     weather: WeatherState,
     estimated: Option<f64>,
@@ -1765,7 +1870,7 @@ fn race_root_for_class(
         None
     };
     let uses_energy = match our {
-        Some(car) => car.f("energy_left_pct").is_some_and(|e| e > 0.0),
+        Some(car) => our_uses_energy || car.f("energy_left_pct").is_some_and(|e| e > 0.0),
         None => class_cars
             .iter()
             .any(|car| car.f("energy_left_pct").is_some_and(|e| e > 0.0)),
@@ -1988,6 +2093,7 @@ fn race_root_for_class(
             burn_per_lap: burn,
             tank,
             heavy_damage: state.as_ref().is_some_and(heavy),
+            parts_detached: state.as_ref().is_some_and(|s| s.b("parts_detached")),
             // The worker sets ours from the calibration it fits
             damage_residual_s: 0.0,
             repair_s: severity as f64 * repair_s_per_severity,
@@ -1997,6 +2103,7 @@ fn race_root_for_class(
             race_time_s,
             pending_outlap_s,
             laps,
+            active_save: None,
         });
     }
     let Some(mut length) = race_length(now, &cars, class_pace) else {
@@ -2270,7 +2377,7 @@ fn write_plan(conn: &Connection, plan: &PlanSummary) -> rusqlite::Result<()> {
         | Move::Mirror {
             target_vehicle_id, ..
         } => Some(*target_vehicle_id),
-        Move::StayOut | Move::BoxNow(_) => None,
+        Move::StayOut | Move::StayOutSave { .. } | Move::BoxNow(_) => None,
     };
     strategy_row(
         conn,
@@ -2380,6 +2487,9 @@ const STRATEGY_NOW_RIVALS: usize = 3;
 /// leaves with, which the search doesn't give
 pub(super) fn strategy_now_line(strategy: &StrategySnapshot, stint: Option<&str>) -> String {
     let mut parts = strategy.plans.iter().map(plan_text).collect::<Vec<_>>();
+    if let Some(adv) = &strategy.advisory_save {
+        parts.push(format!("advisory save: {}", plan_text(adv)));
+    }
     let mut stopping = (strategy.rivals.iter())
         .filter_map(|rival| Some((rival.next_stop.as_ref()?.lap_median, rival)))
         .collect::<Vec<_>>();
@@ -2429,12 +2539,7 @@ fn lead_text(lead: &LeadDelta) -> String {
 /// (±0.10) and -2.1 s (±0.9), over 256 races"
 pub(crate) fn custom_plan_text(result: &CustomPlanResult) -> String {
     let e = &result.expected;
-    let plan = match &result.plan {
-        CustomPlan::Move(m) => move_text(m),
-        CustomPlan::StopOnLap { lap, service } => {
-            format!("stay out to lap {lap}, then box: {}", service_text(service))
-        }
-    };
+    let plan = custom_plan_label(&result.plan);
     let mut text = format!("{plan}: {}", expected_text(e));
     if e.time_s_mean > 0.0 {
         text.push_str(&format!(
@@ -2454,32 +2559,58 @@ pub(crate) fn custom_plan_text(result: &CustomPlanResult) -> String {
     text
 }
 
-/// "stops ~L31 (L29–L33) in 80% of races, Wet 70%"
-fn stop_text(who: &str, stop: &StopForecast) -> String {
-    format!(
-        "{who} ~L{} (L{}–L{}) in {:.0}% of races, {} {:.0}%",
-        stop.lap_median,
-        stop.lap_p10,
-        stop.lap_p90,
-        stop.share * 100.0,
-        stop.compound.name,
-        stop.compound_share * 100.0,
-    )
+fn custom_plan_label(plan: &CustomPlan) -> String {
+    match plan {
+        CustomPlan::Move(m) => move_text(m),
+        CustomPlan::StopOnLap { lap, service } => {
+            format!("stay out to lap {lap}, then box: {}", service_text(service))
+        }
+        CustomPlan::WithFuelTarget { plan, target } => format!(
+            "{} ({})",
+            custom_plan_label(plan),
+            crate::engineer::strategy::orders::target_text(*target)
+        ),
+    }
 }
 
-/// A move in words: "stay out", "box now: new Medium, fuel to the flag", "box opposite vehicle 4
-/// (if it stays out): ..."
+/// "stops ~L31 (L29–L33) in 80% of races, Wet 70%" (or "keep tyres (Medium 100%)" when fuel-only)
+fn stop_text(who: &str, stop: &StopForecast) -> String {
+    match stop.tyre_action {
+        StopTyreAction::Keep => format!(
+            "{who} ~L{} (L{}–L{}) in {:.0}% of races, keep tyres ({} {:.0}%)",
+            stop.lap_median,
+            stop.lap_p10,
+            stop.lap_p90,
+            stop.share * 100.0,
+            stop.compound.name,
+            stop.compound_share * 100.0,
+        ),
+        StopTyreAction::FullSet | StopTyreAction::Partial => format!(
+            "{who} ~L{} (L{}–L{}) in {:.0}% of races, {} {:.0}%",
+            stop.lap_median,
+            stop.lap_p10,
+            stop.lap_p90,
+            stop.share * 100.0,
+            stop.compound.name,
+            stop.compound_share * 100.0,
+        ),
+    }
+}
+
+/// A move in words: "stay out", "stay out (save: cut a stop — stint 1: -4.0%, stint 2: push)",
+/// "box now: new Medium, fuel to the flag", "box opposite vehicle 4 (if it stays out): ..."
 fn move_text(m: &Move) -> String {
-    move_with(m, service_text)
+    move_with(m, service_text, true)
 }
 
 /// A move's call, as the engine counts how long one leads (`held_for`, `search::same_call`): its
 /// kind, target, compound (in any case), tyres and repair, whatever the fuel: "box now: new
-/// medium, repair"
+/// medium, repair". Saving moves key strictly on their coarse [`SaveGoal`] so small `save_pct`
+/// drift never triggers flip churn.
 pub(crate) fn call_text(m: &Move) -> String {
     let service =
         |service: &PitServiceChoice| format!("{}{}", service.tyres_text(), repair_text(service));
-    move_with(m, service).to_lowercase()
+    move_with(m, service, false).to_lowercase()
 }
 
 /// Whether `call`, as [`call_text`] words it, is a box now
@@ -2487,10 +2618,39 @@ pub(crate) fn call_boxes_now(call: &str) -> bool {
     call.starts_with("box now: ")
 }
 
+fn stint_plan_text(plan: &crate::engineer::strategy::StintFuelPlan) -> String {
+    plan.by_stint
+        .iter()
+        .map(|(&stint, &pct)| {
+            if pct > 0.05 {
+                format!("stint {stint}: -{pct:.1}%")
+            } else {
+                format!("stint {stint}: push")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A move in words, its stop as `service` words it
-fn move_with(m: &Move, service: impl Fn(&PitServiceChoice) -> String) -> String {
+fn move_with(
+    m: &Move,
+    service: impl Fn(&PitServiceChoice) -> String,
+    include_save_details: bool,
+) -> String {
     match m {
         Move::StayOut => "stay out".into(),
+        Move::StayOutSave { goal, plan } => {
+            if include_save_details && !plan.by_stint.is_empty() {
+                format!(
+                    "stay out (save: {} — {})",
+                    goal.label(),
+                    stint_plan_text(plan)
+                )
+            } else {
+                format!("stay out save: {}", goal.label())
+            }
+        }
         Move::BoxNow(stop) => format!("box now: {}", service(stop)),
         Move::BoxOpposite {
             target_vehicle_id,
@@ -2515,7 +2675,17 @@ fn service_text(service: &PitServiceChoice) -> String {
         FuelTarget::Full => "full tank".to_owned(),
         FuelTarget::ShortFillLaps(laps) => format!("fuel for {laps:.0} laps"),
     };
-    format!("{}, {fuel}{}", service.tyres_text(), repair_text(service))
+    let post_save = service
+        .post_stop_plan
+        .as_ref()
+        .filter(|p| p.has_any_saving())
+        .map(|p| format!(", then save ({})", stint_plan_text(p)))
+        .unwrap_or_default();
+    format!(
+        "{}, {fuel}{}{post_save}",
+        service.tyres_text(),
+        repair_text(service)
+    )
 }
 
 fn repair_text(service: &PitServiceChoice) -> &'static str {
@@ -2542,6 +2712,7 @@ fn wake_text(wake: &WakeEvent) -> String {
         }
         WakeEvent::OurStopFinished => "our stop finishing".into(),
         WakeEvent::PitMenuChanged => "the pit menu not taking a stop".into(),
+        WakeEvent::OrdersChanged => "pilot strategy orders changing".into(),
         WakeEvent::WeatherSurprise => "a weather surprise".into(),
     }
 }
@@ -3281,6 +3452,7 @@ mod tests {
             lap_p90: lap_median + 2,
             compound: medium.clone(),
             compound_share: 0.7,
+            tyre_action: StopTyreAction::FullSet,
         };
         let rival = |vehicle_id: i64, next_stop: Option<StopForecast>| RivalStopSummary {
             vehicle_id,
@@ -3332,6 +3504,7 @@ mod tests {
                     outlap_traffic: None,
                 },
             ],
+            advisory_save: None,
             rivals: vec![
                 rival(5, Some(stop(33))),
                 rival(4, None),
@@ -3809,5 +3982,253 @@ mod tests {
             [Some(68.0), Some(69.0), Some(67.0), Some(66.0)]
         );
         assert_eq!(row.wheel_optimal_c, [Some(92.0); 4]);
+    }
+
+    fn dry_weather_now() -> crate::engineer::weather::live::WeatherNow {
+        crate::engineer::weather::live::WeatherNow {
+            state: crate::engineer::weather::scenario::WeatherState {
+                t: 300.0,
+                level: 0,
+                water: 0.0,
+                step: 0,
+                track_c: 30.0,
+            },
+            forecast: crate::engineer::weather::test_model::flat_forecast(0.0, 1, 3600.0),
+            model: Arc::new(crate::engineer::weather::test_model::fitted()),
+            surprise: None,
+            outlook: None,
+            at: 300.0,
+        }
+    }
+
+    #[test]
+    fn post_stop_outlap_with_zero_fuel_does_not_publish_empty_root() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        // Normal lap before pit stop
+        let now1 = read_now(&conn);
+        let live1 = followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap();
+        assert!(live1.race.is_some());
+
+        // Pit stop count increments on pit-exit out-lap, with stale 0.0 energy reading
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 5, laps_completed = 4, pit_stops = 1, \
+             in_pit_lane = 0, pit_state = 'none', energy_left_pct = 0.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now2 = read_now(&conn);
+        let live2 = followed
+            .live_state_with_weather(&conn, &now2, Some(weather.clone()), 5.0)
+            .unwrap();
+        assert!(
+            live2.race.is_none(),
+            "stale 0.0 load on post-stop out-lap must not publish an empty root"
+        );
+
+        // Once energy refreshes post-refuel on the same out-lap, root publishes normally
+        conn.execute_batch("UPDATE cars_now SET energy_left_pct = 98.0 WHERE vehicle_id = 1;")
+            .unwrap();
+        let now3 = read_now(&conn);
+        let live3 = followed
+            .live_state_with_weather(&conn, &now3, Some(weather), 5.0)
+            .unwrap();
+        let us = live3
+            .race
+            .expect("refreshed fuel should resume publishing")
+            .cars
+            .into_iter()
+            .find(|c| c.is_us)
+            .unwrap();
+        assert!(us.fuel > 80.0);
+    }
+
+    #[test]
+    fn post_stop_outlap_flat_tyre_still_publishes_immediately() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let now1 = read_now(&conn);
+        let _ = followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap();
+
+        // Post-stop out-lap with stale 0.0 energy AND a flat rear-right tyre
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 5, laps_completed = 4, pit_stops = 1, \
+             in_pit_lane = 0, pit_state = 'none', energy_left_pct = 0.0 WHERE vehicle_id = 1;
+             INSERT INTO wheels_now (vehicle_id, wheel, wheel_name, life_left_pct, flat, detached) \
+             VALUES (1, 3, 'RR', 0.0, 1, 0);",
+        )
+        .unwrap();
+        let now2 = read_now(&conn);
+        let live2 = followed
+            .live_state_with_weather(&conn, &now2, Some(weather), 5.0)
+            .unwrap();
+        let us = live2
+            .race
+            .expect("flat tyre on post-stop out-lap must still publish immediately")
+            .cars
+            .into_iter()
+            .find(|c| c.is_us)
+            .unwrap();
+        assert!(us.tyres[3].flat);
+    }
+
+    #[test]
+    fn dnf_player_suppresses_race_root() {
+        let conn = tables();
+        conn.execute_batch("UPDATE cars_now SET finish_status = 'dnf' WHERE vehicle_id = 1;")
+            .unwrap();
+        let now = read_now(&conn);
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let live = followed
+            .live_state_with_weather(&conn, &now, Some(weather), 5.0)
+            .unwrap();
+        assert!(live.race.is_none());
+    }
+
+    #[test]
+    fn latched_energy_class_stays_energy_when_ve_hits_zero() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        // Tick 1: energy car with 15% VE left and 12 L fuel
+        conn.execute_batch(
+            "UPDATE cars_now SET energy_left_pct = 15.0, fuel_l = 12.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now1 = read_now(&conn);
+        let live1 = followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap();
+        let us1 = live1.race.unwrap().cars.into_iter().find(|c| c.is_us).unwrap();
+        assert_eq!(us1.tank, 100.0);
+
+        // Tick 2: VE drops to 0.0% while ICE fuel still has 12 L — must remain an energy car!
+        conn.execute_batch("UPDATE cars_now SET energy_left_pct = 0.0 WHERE vehicle_id = 1;")
+            .unwrap();
+        let now2 = read_now(&conn);
+        let live2 = followed
+            .live_state_with_weather(&conn, &now2, Some(weather), 5.0)
+            .unwrap();
+        let us2 = live2.race.unwrap().cars.into_iter().find(|c| c.is_us).unwrap();
+        assert_eq!(us2.tank, 100.0, "VE-empty car must not flip back to litres");
+        assert_eq!(us2.fuel, 0.0, "VE-empty car must report 0.0% VE, not spare ICE litres");
+    }
+
+    #[test]
+    fn post_stop_guard_holds_across_pit_box_before_sf_line_and_releases_on_low_keep_fuel() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let now1 = read_now(&conn);
+        assert!(followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap()
+            .race
+            .is_some());
+
+        // Pit box BEFORE S/F line (Imola/Spa): pit_stops increments on lap 4 while still in pit lane
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 4, laps_completed = 3, pit_stops = 1, \
+             in_pit_lane = 1, pit_state = 'exiting', energy_left_pct = 0.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now2 = read_now(&conn);
+        assert!(followed
+            .live_state_with_weather(&conn, &now2, Some(weather.clone()), 5.0)
+            .unwrap()
+            .race
+            .is_none());
+
+        // Crosses S/F line while STILL in pit lane (lap increments 4 -> 5, energy still 0.0)
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 5, laps_completed = 4, in_pit_lane = 1, \
+             energy_left_pct = 0.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now3 = read_now(&conn);
+        assert!(
+            followed
+                .live_state_with_weather(&conn, &now3, Some(weather.clone()), 5.0)
+                .unwrap()
+                .race
+                .is_none(),
+            "crossing S/F inside pit lane must not drop post_stop guard while still in_pit_lane"
+        );
+
+        // Exits pit lane on lap 5 with genuine low non-zero fuel (2.0% < 10.0% burn, e.g. Keep fuel
+        // flat-tyre stop): must publish immediately so fuel must-box is not delayed a full lap.
+        conn.execute_batch(
+            "UPDATE cars_now SET in_pit_lane = 0, pit_state = 'none', \
+             energy_left_pct = 2.0 WHERE vehicle_id = 1;",
+        )
+        .unwrap();
+        let now4 = read_now(&conn);
+        assert!(
+            followed
+                .live_state_with_weather(&conn, &now4, Some(weather), 5.0)
+                .unwrap()
+                .race
+                .is_some(),
+            "genuine non-zero low fuel after pit exit must resume publishing immediately"
+        );
+    }
+
+    #[test]
+    fn race_root_sets_parts_detached_on_car_sim_state() {
+        let conn = tables();
+        conn.execute_batch(
+            "INSERT INTO car_state (vehicle_id, telemetry_id, body_damage_front, parts_detached) \
+             VALUES (1, 1000, 1, 1);",
+        )
+        .unwrap();
+        let now = read_now(&conn);
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let live = followed
+            .live_state_with_weather(&conn, &now, Some(weather), 5.0)
+            .unwrap();
+        let us = live.race.unwrap().cars.into_iter().find(|c| c.is_us).unwrap();
+        assert!(us.parts_detached, "CarSimState must carry parts_detached from car_state");
+    }
+
+    #[test]
+    fn parts_detached_with_zero_body_severity_propagates_live_damage_and_bypasses_post_stop_guard() {
+        let conn = tables();
+        let mut followed = Followed::default();
+        let weather = dry_weather_now();
+        let now1 = read_now(&conn);
+        assert!(followed
+            .live_state_with_weather(&conn, &now1, Some(weather.clone()), 5.0)
+            .unwrap()
+            .race
+            .is_some());
+
+        // Post-stop out-lap with stale 0.0 energy AND parts_detached = 1 with body_damage_front = 0
+        conn.execute_batch(
+            "UPDATE cars_now SET lap = 5, laps_completed = 4, pit_stops = 1, \
+             in_pit_lane = 0, pit_state = 'none', energy_left_pct = 0.0 WHERE vehicle_id = 1;
+             INSERT INTO car_state (vehicle_id, telemetry_id, body_damage_front, parts_detached) \
+             VALUES (1, 1000, 0, 1);",
+        )
+        .unwrap();
+        let now2 = read_now(&conn);
+        let live2 = followed
+            .live_state_with_weather(&conn, &now2, Some(weather), 5.0)
+            .unwrap();
+        assert!(
+            live2.fit.live_damage.as_ref().is_some_and(|d| d.parts_detached && !d.has_bodywork_damage),
+            "parts_detached with 0 body severity must still populate live_damage for worker auto-clear: {:?}",
+            live2.fit.live_damage
+        );
+        assert!(
+            live2.race.is_some(),
+            "parts_detached on post-stop out-lap must bypass post_stop_stale guard immediately"
+        );
     }
 }

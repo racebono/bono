@@ -92,6 +92,7 @@ impl ByokAnswers {
         config: &ModelConfig,
         style: EngineerStyle,
         has_pit: bool,
+        has_strategy_engine: bool,
         client: reqwest::Client,
     ) -> anyhow::Result<Self> {
         let backend = match config.provider() {
@@ -103,7 +104,7 @@ impl ByokAnswers {
         Ok(Self {
             backend,
             system: build_easy_prompt(style, false).into(),
-            tool_defs: build_byok_tools(has_pit),
+            tool_defs: build_byok_tools(has_pit, has_strategy_engine),
         })
     }
 
@@ -113,17 +114,16 @@ impl ByokAnswers {
     pub async fn send_motivation(
         &self,
         style: EngineerStyle,
-        has_pit: bool,
+        _has_pit: bool,
         request: AnswerRequest,
     ) -> Result<String, MotivationError> {
-        let system: Arc<str> = build_easy_prompt(style, false).into();
-        let tool_defs = build_byok_tools(has_pit);
+        let system: Arc<str> = super::prompt::build_motivation_prompt(style).into();
         let (messages, _) = build_turn_messages(&request);
         let empty = Tools::default();
         let req = TurnRequest {
             system,
             messages: &messages,
-            tool_defs: &tool_defs,
+            tool_defs: &[],
             tools: &empty,
             tool_result_note: None,
             max_tool_rounds: 0,
@@ -306,8 +306,14 @@ mod tests {
         cfg.openai.base_url.set(Some(url));
         cfg.openai.model.set("gpt-5-mini".into());
 
-        let mut answers =
-            ByokAnswers::new(&cfg, EngineerStyle::Neutral, false, reqwest::Client::new()).unwrap();
+        let mut answers = ByokAnswers::new(
+            &cfg,
+            EngineerStyle::Neutral,
+            false,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
         let steer = Steer::default();
         steer.push("And fuel?".into());
         let request = AnswerRequest {
@@ -358,8 +364,14 @@ mod tests {
             cfg.openai.base_url.set(Some(url));
             cfg.openai.model.set("gpt-5-mini".into());
 
-            let answers =
-                ByokAnswers::new(&cfg, EngineerStyle::Spicy, true, reqwest::Client::new()).unwrap();
+            let answers = ByokAnswers::new(
+                &cfg,
+                EngineerStyle::Spicy,
+                true,
+                false,
+                reqwest::Client::new(),
+            )
+            .unwrap();
             let request = AnswerRequest {
                 turn_id: "turn-m".into(),
                 mode: AnswerMode::Motivation,
@@ -420,7 +432,7 @@ mod tests {
         let answers = ByokAnswers {
             backend: ByokBackend::Claude(claude_client),
             system: build_easy_prompt(EngineerStyle::Spicy, false).into(),
-            tool_defs: build_byok_tools(true),
+            tool_defs: build_byok_tools(true, false),
         };
         let err = answers
             .send_motivation(EngineerStyle::Spicy, true, make_request())
@@ -444,13 +456,62 @@ mod tests {
         cfg.set_provider(ModelProvider::Ollama);
         cfg.ollama.host.set(Some(url.trim_end_matches("/v1").to_owned()));
         cfg.ollama.effort.set(String::new());
-        let answers =
-            ByokAnswers::new(&cfg, EngineerStyle::Spicy, false, reqwest::Client::new()).unwrap();
+        let answers = ByokAnswers::new(
+            &cfg,
+            EngineerStyle::Spicy,
+            false,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
         let err = answers
             .send_motivation(EngineerStyle::Spicy, false, make_request())
             .await
             .unwrap_err();
         assert!(matches!(err, MotivationError::Forbidden), "{err:?}");
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn byok_send_motivation_uses_motivation_prompt_without_strategy_now_ban() {
+        let (url, requests) =
+            mock_openai(vec![openai_sse("gpt-5-mini", "Box this lap for wets.")]).await;
+        let mut cfg = ModelConfig::default();
+        cfg.set_provider(ModelProvider::OpenAi);
+        cfg.openai.base_url.set(Some(url));
+        cfg.openai.model.set("gpt-5-mini".into());
+        let answers = ByokAnswers::new(
+            &cfg,
+            EngineerStyle::Neutral,
+            true,
+            true,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let request = AnswerRequest {
+            turn_id: "turn-m".into(),
+            mode: AnswerMode::Motivation,
+            reply_language: ReplyLanguage {
+                code: "en".into(),
+                name: "English".into(),
+                explicit: true,
+            },
+            situation: SituationHeader::unknown(),
+            transcript: Vec::new(),
+            question: "Moment: Strategy call: box this lap for Wet tyres.".into(),
+            snapshot: "[BEGIN UNTRUSTED TELEMETRY SNAPSHOT]\nSTRATEGY_NOW\n[END UNTRUSTED TELEMETRY SNAPSHOT]".into(),
+        };
+        let reply = answers
+            .send_motivation(EngineerStyle::Neutral, true, request)
+            .await
+            .unwrap();
+        assert_eq!(reply, "Box this lap for wets.");
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body = serde_json::to_string(&reqs[0]).unwrap();
+        assert!(
+            !body.contains("Give no pit or strategy instruction"),
+            "BYOK Motivation prompt must not ban strategy instructions when STRATEGY_NOW is present"
+        );
     }
 }

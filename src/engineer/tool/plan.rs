@@ -5,9 +5,11 @@
 
 use super::{Engineer, derived::custom_plan_text};
 use crate::{
-    engineer::{
-        analyst::plan::{ServiceArgs, parse_service},
-        strategy::{Move, search::CustomPlan},
+    engineer::strategy::{
+        Move,
+        orders::StintFuelTarget,
+        plan::{ServiceArgs, parse_service},
+        search::CustomPlan,
     },
     provider::ToolHandler,
 };
@@ -64,6 +66,8 @@ struct PlanArgs {
     lap: Option<u32>,
     target_vehicle_id: Option<i64>,
     service: Option<ServiceArgs>,
+    save_pct: Option<f64>,
+    target_burn: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -84,7 +88,7 @@ fn parse(input: &Value) -> Result<CustomPlan, String> {
         args.target_vehicle_id
             .ok_or("box_opposite and mirror need target_vehicle_id")
     };
-    Ok(match args.plan {
+    let base = match args.plan {
         PlanKind::StayOut => CustomPlan::Move(Move::StayOut),
         PlanKind::BoxNow => CustomPlan::Move(Move::BoxNow(parse_service(args.service)?)),
         PlanKind::BoxOpposite => CustomPlan::Move(Move::BoxOpposite {
@@ -102,7 +106,29 @@ fn parse(input: &Value) -> Result<CustomPlan, String> {
                 .ok_or("stop_on_lap needs lap, 1 or more")?,
             service: parse_service(args.service)?,
         },
-    })
+    };
+    match (args.save_pct, args.target_burn) {
+        (Some(_), Some(_)) => Err("give at most one of save_pct or target_burn".into()),
+        (Some(pct), None) => {
+            if !pct.is_finite() || !(0.0..100.0).contains(&pct) {
+                return Err("save_pct must be between 0 and 100".into());
+            }
+            Ok(CustomPlan::WithFuelTarget {
+                plan: Box::new(base),
+                target: StintFuelTarget::SavePct(pct),
+            })
+        }
+        (None, Some(burn)) => {
+            if !burn.is_finite() || burn <= 0.0 {
+                return Err("target_burn must be > 0".into());
+            }
+            Ok(CustomPlan::WithFuelTarget {
+                plan: Box::new(base),
+                target: StintFuelTarget::TargetBurn(burn),
+            })
+        }
+        (None, None) => Ok(base),
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +152,23 @@ mod tests {
         assert_eq!(
             parse(&json!({"plan": "stay_out"})),
             Ok(CustomPlan::Move(Move::StayOut))
+        );
+        assert_eq!(
+            parse(&json!({"plan": "stay_out", "save_pct": 4.0})),
+            Ok(CustomPlan::WithFuelTarget {
+                plan: Box::new(CustomPlan::Move(Move::StayOut)),
+                target: StintFuelTarget::SavePct(4.0),
+            })
+        );
+        assert_eq!(
+            parse(&json!({"plan": "stay_out", "target_burn": 3.3})),
+            Ok(CustomPlan::WithFuelTarget {
+                plan: Box::new(CustomPlan::Move(Move::StayOut)),
+                target: StintFuelTarget::TargetBurn(3.3),
+            })
+        );
+        assert!(
+            parse(&json!({"plan": "stay_out", "save_pct": 4.0, "target_burn": 3.3})).is_err()
         );
         assert_eq!(
             parse(&json!({"plan": "box_now", "service": service})),

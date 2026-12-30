@@ -257,7 +257,8 @@ macro_rules! settings {
         $(#[$meta:meta])*
         $vis:vis struct $name:ident {
             $(
-                $(#[$field_meta:meta])*
+                $(#[doc = $doc:literal])*
+                $(#[serde($($serde_attr:tt)*)])*
                 $field_vis:vis $field:ident: $ty:ty = $default:expr,
             )*
         }
@@ -274,7 +275,8 @@ macro_rules! settings {
         #[derive(Clone, Default, Serialize, Deserialize)]
         $vis struct $name {
             $(
-                $(#[$field_meta])*
+                $(#[doc = $doc])*
+                $(#[serde($($serde_attr)*)])*
                 #[serde(default, skip_serializing_if = "Setting::is_default")]
                 $field_vis $field: Setting<$ty>,
             )*
@@ -287,7 +289,7 @@ macro_rules! settings {
 
         impl $name {
             $(
-                $(#[$field_meta])*
+                $(#[doc = $doc])*
                 pub fn $field(&self) -> &$ty {
                     static DEFAULT: std::sync::LazyLock<$ty> = std::sync::LazyLock::new(|| $default);
                     self.$field.get_or(&DEFAULT)
@@ -339,6 +341,19 @@ pub enum EngineerStyle {
     Neutral,
 }
 
+/// How Bono handles fuel/virtual-energy saving coaching in races.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoFuelSaving {
+    /// Automatically adopt clear saving wins (<= 6%, >= 8 s gain) and coach closed-loop.
+    #[default]
+    Auto,
+    /// Speak a one-time radio offer for clear saving wins without adopting until confirmed.
+    Propose,
+    /// Never initiate unprompted fuel-saving coaching (Q&A and explicit driver orders still work).
+    Off,
+}
+
 settings! {
     #[derive(Debug)]
     pub struct RawConfig {
@@ -368,11 +383,14 @@ settings! {
         pub engineer_style: EngineerStyle = EngineerStyle::Spicy,
         /// Whether the engineer speaks up unasked about the session (pace, rivals, the car)
         pub proactive_commentary: bool = true,
-        /// Whether the race analyst runs in races, for accounts whose Bono Cloud plan has it
-        pub race_analyst: bool = true,
-        /// Whether the race analyst's stops are prepared in the pit menu (LMU): fuel, tyres and
-        /// repair set before the stop, and the fuel to the flag kept up to date each lap
+        /// Whether the engineer makes proactive strategy calls in races (LMU)
+        #[serde(alias = "race_analyst")]
+        pub strategy_calls: bool = true,
+        /// Whether Bono prepares strategy stops in the pit menu (LMU): fuel and tyres set before
+        /// the stop, and fuel to the flag kept up to date each lap
         pub auto_prepare_pit_stops: bool = true,
+        /// How Bono handles fuel/virtual-energy saving coaching in races (`auto`, `propose`, `off`)
+        pub auto_fuel_saving: AutoFuelSaving = AutoFuelSaving::Auto,
         /// The engineer's reply language; the pilot's language when `None`.
         pub spoken_language: Option<ArrayStr<2>> = None,
         /// The pilot's input language; automatic when `None` (fixed by a lone voice language).
@@ -1219,5 +1237,41 @@ mod tests {
         let saved = load_config(&path).await.unwrap();
         assert_eq!(saved.locale(), "en-US");
         assert_eq!(saved.voices(), config.get().voices());
+    }
+
+    #[test]
+    fn legacy_race_analyst_false_migrates_to_strategy_calls_false() {
+        let defaults = RawConfig::default();
+        assert!(*defaults.strategy_calls());
+
+        let legacy: RawConfig = serde_json::from_str(r#"{"race_analyst": false}"#).unwrap();
+        assert!(!*legacy.strategy_calls());
+        let saved = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(saved.get("strategy_calls"), Some(&serde_json::json!(false)));
+        assert!(saved.get("race_analyst").is_none());
+
+        let modern: RawConfig = serde_json::from_str(r#"{"strategy_calls": false}"#).unwrap();
+        assert!(!*modern.strategy_calls());
+    }
+
+    #[test]
+    fn auto_fuel_saving_defaults_to_auto_and_round_trips() {
+        let defaults = RawConfig::default();
+        assert_eq!(*defaults.auto_fuel_saving(), AutoFuelSaving::Auto);
+
+        for (raw_json, expected) in [
+            (r#"{"auto_fuel_saving": "auto"}"#, AutoFuelSaving::Auto),
+            (
+                r#"{"auto_fuel_saving": "propose"}"#,
+                AutoFuelSaving::Propose,
+            ),
+            (r#"{"auto_fuel_saving": "off"}"#, AutoFuelSaving::Off),
+        ] {
+            let parsed: RawConfig = serde_json::from_str(raw_json).unwrap();
+            assert_eq!(*parsed.auto_fuel_saving(), expected);
+            let value = serde_json::to_value(&parsed).unwrap();
+            let reparsed: RawConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(*reparsed.auto_fuel_saving(), expected);
+        }
     }
 }

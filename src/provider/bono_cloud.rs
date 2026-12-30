@@ -98,22 +98,6 @@ pub async fn authorized(account: &Account, client: &reqwest::Client) -> anyhow::
     }
 }
 
-/// Whether `account` may use the race analyst, as the website says. Like [`authorized`], a `403`
-/// or `404` is a final no.
-pub async fn analyst_enabled(account: &Account, client: &reqwest::Client) -> anyhow::Result<bool> {
-    match entitlement(Some(account), client).await {
-        Ok(entitlement) => Ok(entitlement.analyst.is_some_and(|analyst| analyst.enabled)),
-        Err(e)
-            if e.downcast_ref::<claude::ApiError>().is_some_and(|e| {
-                matches!(e.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
-            }) =>
-        {
-            Ok(false)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// How the account has Bono Cloud, for the engineer's unasked commentary
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommentaryAccess {
@@ -158,9 +142,9 @@ pub struct Entitlement {
     /// How long the rest of the week's allowance lasts, roughly, in hours of driving
     #[serde(default)]
     pub estimated_hours_left: Option<f64>,
-    /// The race analyst's access and allowance, from websites that offer it. One that can't be
-    /// read is none (no access), and leaves the rest readable.
+    /// Legacy entitlement field parsed for compatibility with older responses.
     #[serde(default, deserialize_with = "or_none")]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub analyst: Option<AnalystEntitlement>,
 }
 
@@ -204,9 +188,10 @@ impl HardAllowance {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalystEntitlement {
+    #[allow(dead_code)]
     pub enabled: bool,
     #[serde(default)]
-    #[cfg_attr(not(test), allow(dead_code))] // shown with the allowance, still to be built
+    #[allow(dead_code)]
     pub week: Option<Week>,
 }
 
@@ -501,16 +486,6 @@ impl Lease {
 
     fn state(&self) -> MutexGuard<'_, LeaseState> {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Where the website's API is (`…/api/cloud`)
-    pub fn base_url(&self) -> &str {
-        &self.0.base_url
-    }
-
-    /// The client the lease's requests go through
-    pub fn client(&self) -> &reqwest::Client {
-        &self.0.client
     }
 
     /// The game session the requests are for now: another one ends the lease (once no turn is

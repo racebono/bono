@@ -2,7 +2,7 @@
 
 use crate::{
     app::topbar::{SETUP_COLOR, combo, section_header},
-    config::{ArrayStr, Config, EngineerStyle, ModelProvider},
+    config::{ArrayStr, AutoFuelSaving, Config, EngineerStyle, ModelProvider},
     language,
 };
 use bono_i18n::t;
@@ -16,7 +16,6 @@ impl EngineerTopbar {
         &mut self,
         ui: &mut egui::Ui,
         config: &mut Config,
-        analyst_entitled: bool,
         heard_language_conflict: Option<&[ArrayStr<2>]>,
     ) {
         section_header(ui, t!("engineer.section_languages"));
@@ -71,7 +70,7 @@ impl EngineerTopbar {
             .on_hover_text(t!("engineer.style_hover"))
             .changed()
         });
-        behavior_toggles(ui, config, analyst_entitled);
+        behavior_toggles(ui, config);
     }
 }
 
@@ -108,7 +107,7 @@ fn show_heard_language_conflict(ui: &mut egui::Ui, langs: &[ArrayStr<2>]) {
     });
 }
 
-fn behavior_toggles(ui: &mut egui::Ui, config: &mut Config, analyst_entitled: bool) {
+fn behavior_toggles(ui: &mut egui::Ui, config: &mut Config) {
     config.maybe_update(|raw| {
         raw.proactive_commentary
             .edit(*raw.proactive_commentary(), |on| {
@@ -127,28 +126,50 @@ fn behavior_toggles(ui: &mut egui::Ui, config: &mut Config, analyst_entitled: bo
             })
         });
     }
-    if analyst_entitled {
-        config.maybe_update(|raw| {
-            raw.race_analyst.edit(*raw.race_analyst(), |on| {
-                ui.checkbox(on, t!("engineer.race_analyst"))
-                    .on_hover_text(t!("engineer.race_analyst_hover"))
-                    .changed()
+    config.maybe_update(|raw| {
+        raw.strategy_calls.edit(*raw.strategy_calls(), |on| {
+            ui.checkbox(on, t!("engineer.strategy_calls"))
+                .on_hover_text(t!("engineer.strategy_calls_hover"))
+                .changed()
+        })
+    });
+    let strategy_on = *config.get().strategy_calls();
+    config.maybe_update(|raw| {
+        raw.auto_prepare_pit_stops
+            .edit(*raw.auto_prepare_pit_stops(), |on| {
+                ui.add_enabled(
+                    strategy_on,
+                    egui::Checkbox::new(on, t!("engineer.auto_prepare_pit_stops")),
+                )
+                .on_hover_text(t!("engineer.auto_prepare_pit_stops_hover"))
+                .changed()
             })
-        });
-        // Only the race analyst's stops are prepared
-        let analyst_on = *config.get().race_analyst();
+    });
+    ui.add_enabled_ui(strategy_on, |ui| {
         config.maybe_update(|raw| {
-            raw.auto_prepare_pit_stops
-                .edit(*raw.auto_prepare_pit_stops(), |on| {
-                    ui.add_enabled(
-                        analyst_on,
-                        egui::Checkbox::new(on, t!("engineer.auto_prepare_pit_stops")),
-                    )
-                    .on_hover_text(t!("engineer.auto_prepare_pit_stops_hover"))
-                    .changed()
-                })
+            let name = |mode: &AutoFuelSaving| match mode {
+                AutoFuelSaving::Auto => t!("engineer.auto_fuel_saving_auto"),
+                AutoFuelSaving::Propose => t!("engineer.auto_fuel_saving_propose"),
+                AutoFuelSaving::Off => t!("engineer.auto_fuel_saving_off"),
+            };
+            combo(
+                ui,
+                "engineer_auto_fuel_saving",
+                t!("engineer.auto_fuel_saving"),
+                *raw.auto_fuel_saving(),
+                &mut raw.auto_fuel_saving,
+                [
+                    AutoFuelSaving::Auto,
+                    AutoFuelSaving::Propose,
+                    AutoFuelSaving::Off,
+                ]
+                .map(|m| (m, name(&m).to_owned())),
+                |mode| name(mode).into(),
+            )
+            .on_hover_text(t!("engineer.auto_fuel_saving_hover"))
+            .changed()
         });
-    }
+    });
 }
 
 fn heard_language_options() -> Vec<(Option<ArrayStr<2>>, String)> {

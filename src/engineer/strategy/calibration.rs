@@ -22,7 +22,10 @@ use super::{
     },
     priors::{KNOT_COUNT, KNOTS, ShippedPriors, WetnessPriorCurve},
 };
-use crate::engineer::weather::{history::step_of, scenario::normal};
+use crate::engineer::{
+    tool::derived::fuel_save::FuelSaveProfile,
+    weather::{history::step_of, scenario::normal},
+};
 use rand::RngExt;
 use std::collections::BTreeMap;
 
@@ -190,6 +193,12 @@ pub struct LapRow {
     pub wheel_carcass_c: [Option<f64>; 4],
     pub wheel_surface_c: [Option<f64>; 4],
     pub wheel_optimal_c: [Option<f64>; 4],
+    /// Clean-lap straight-line coast saving (%) from `lap_stats.observed_coast_save_pct`. Ours only
+    pub observed_coast_save_pct: Option<f64>,
+    /// True when our median upshift RPM dropped >= 400 RPM across >= 3 upshifts (`lap_stats.observed_short_shift`)
+    pub observed_short_shift: bool,
+    /// True when Bono fuel saving (adopted auto-save or explicit driver saving order) was active on this lap
+    pub fuel_saving_active: bool,
 }
 
 /// The same-class car directly ahead of a car as a lap began
@@ -312,6 +321,9 @@ impl Default for LapRow {
             wheel_carcass_c: [None; 4],
             wheel_surface_c: [None; 4],
             wheel_optimal_c: [None; 4],
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
+            fuel_saving_active: false,
         }
     }
 }
@@ -1336,24 +1348,85 @@ fn burn_prior(our_use: Option<f64>, same_car: bool, full: f64) -> (Estimate, boo
     }
 }
 
-/// Our use per lap from our clean laps: energy (%) on an energy car, else fuel (L)
+/// Our use per lap from our clean push laps: energy (%) on an energy car, else fuel (L).
+/// Excludes observed saving / short-shift laps when push laps exist; otherwise reconstructs a
+/// push-equivalent burn capped at 15% observed coast saving.
 fn our_clean_use(ours: &[&LapRow]) -> Option<f64> {
     let energy_car = ours
         .iter()
         .any(|row| row.energy_start_pct.is_some_and(|e| e > 0.0));
-    let mut used: Vec<f64> = ours
-        .iter()
-        .filter(|row| clean_use(row))
-        .filter_map(|row| {
-            if energy_car {
-                row.energy_used_pct
-            } else {
-                row.fuel_used_l
-            }
-        })
+    let extract = |row: &LapRow| {
+        if energy_car {
+            row.energy_used_pct
+        } else {
+            row.fuel_used_l
+        }
         .filter(|u| u.is_finite() && *u > 0.0)
+    };
+    let mut push: Vec<f64> = ours
+        .iter()
+        .filter(|row| clean_use(row) && !is_saving_lap(row))
+        .filter_map(|row| extract(row))
         .collect();
-    median(&mut used)
+    if let Some(med) = median(&mut push) {
+        return Some(med);
+    }
+    let mut reconstructed: Vec<f64> = ours
+        .iter()
+        .filter(|row| clean_use(row) && is_saving_lap(row))
+        .filter_map(|row| {
+            let used = extract(row)?;
+            let frac = row
+                .observed_coast_save_pct
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or(0.0, |v| (v / 100.0).min(RECONSTRUCT_MAX_SAVE_FRAC));
+            Some(used / (1.0 - frac))
+        })
+        .collect();
+    median(&mut reconstructed)
+}
+
+/// Prior mean and SD of driver lift-and-coast execution efficiency `η ∈ [0, 1]`.
+pub const ETA_PRIOR_MEAN: f64 = 0.5;
+pub const ETA_PRIOR_SD: f64 = 0.3;
+/// Straight-line coast save (%) above which an unrequested lap counts as silent driver saving.
+const SILENT_SAVE_COAST_PCT: f64 = 1.5;
+/// Straight-line coast save (%) below which a `fuel_saving_active` lap counts as unheeded push.
+const UNHEEDED_SAVE_COAST_PCT: f64 = 1.0;
+/// Minimum clean straight-line coast save (%) required to update driver execution efficiency `η`.
+const ETA_MIN_COAST_SAVE_PCT: f64 = 1.5;
+/// Maximum observed coast-saving fraction used when reconstructing Lap-1 push burn.
+const RECONSTRUCT_MAX_SAVE_FRAC: f64 = 0.15;
+/// Weight for reconstructed Lap-1 saving laps in `fit_use` when no push laps or game burn exist.
+const RECONSTRUCT_USE_WEIGHT: f64 = 0.25;
+/// Fallback LiCo time cost (s per % saved) for `η` shrinkage when no `FuelSaveProfile` is passed.
+const FALLBACK_IDEAL_S_PER_PCT: f64 = 0.04;
+const FALLBACK_FIXED_S_PER_PCT: f64 = 0.16;
+const ETA_OBS_SD_MIN: f64 = 0.25;
+
+/// Whether a player lap shows observed fuel/VE saving (straight-line coasting or short-shifting)
+/// that must be excluded from push `fit_use`, `fit_laps`, and `damage_residual_s`.
+///
+/// - Silent driver saving (`observed_coast_save_pct > 1.5%` or `observed_short_shift`, even when
+///   `fuel_saving_active == false`) is excluded.
+/// - Unheeded Bono saving (`fuel_saving_active == true`, `observed_coast_save_pct < 1.0%` and
+///   `!observed_short_shift`) is NOT excluded so it counts as a push lap.
+fn is_saving_lap(row: &LapRow) -> bool {
+    if !row.is_player {
+        return false;
+    }
+    if row.observed_short_shift {
+        return true;
+    }
+    let coast = row
+        .observed_coast_save_pct
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    if row.fuel_saving_active {
+        coast >= UNHEEDED_SAVE_COAST_PCT
+    } else {
+        coast > SILENT_SAVE_COAST_PCT
+    }
 }
 
 fn tank(capacity: Option<f64>) -> Option<f64> {
@@ -1618,8 +1691,12 @@ pub struct FitContext {
 pub struct LiveDamageInput {
     /// Bodywork damage a repair mends: a `car_state.body_damage_*` zone at 1 or more
     pub has_bodywork_damage: bool,
+    /// Summed bodywork damage severity across reported zones (0 when undamaged)
+    pub body_severity: u32,
     /// `car_state.parts_detached`: our damaged laps are too far from our pace to fit
     pub parts_detached: bool,
+    /// Pilot order (`DriverStrategyOrders::ignore_damage_pace_loss`) suppressing `damage_residual_s`
+    pub ignore_pace_loss: bool,
     /// The lap it began on. Later complete laps are damaged laps; this one is only partly
     pub since_lap: i64,
     /// The lap it last got worse (or was partly repaired) on, `since_lap` until then: only laps
@@ -1799,6 +1876,11 @@ pub struct FittedCalibration {
     /// Our bodywork damage's pace loss per lap (s), never trimmed as an outlier. The simulator
     /// adds it to our clear-road time until a repair
     pub damage_residual_s: f64,
+    /// Posterior mean of driver lift-and-coast execution efficiency `η ∈ [0, 1]`
+    /// (`1.0` = ideal brake shift, `0.0` = fixed brake board; prior `0.5 ± 0.3`).
+    pub eta_mean: f64,
+    /// Posterior SD of driver lift-and-coast execution efficiency `η`.
+    pub eta_sd: f64,
     /// Our pace isn't from our own laps this weekend
     pub low_confidence: bool,
     /// Our last lap this session, for the snapshot's conditions
@@ -2260,6 +2342,18 @@ impl LapPool {
         priors: &ShippedPriors,
         rng: &mut impl rand::Rng,
     ) -> FittedCalibration {
+        self.fit_with_fuel_profile(ctx, priors, None, rng)
+    }
+
+    /// Like [`Self::fit`], supplying the current [`FuelSaveProfile`] so driver lift-and-coast
+    /// execution efficiency `η` shrinks against the car/track's exact ideal vs fixed-board costs.
+    pub fn fit_with_fuel_profile(
+        &self,
+        ctx: &FitContext,
+        priors: &ShippedPriors,
+        fuel_profile: Option<&FuelSaveProfile>,
+        rng: &mut impl rand::Rng,
+    ) -> FittedCalibration {
         let uses_energy = self
             .batches()
             .flat_map(|batch| batch.laps.values())
@@ -2344,6 +2438,7 @@ impl LapPool {
         let (passing, passing_draws) = fit_passing(&facts, &laps, ctx, priors, rng);
         let recent_residual_s = recent_residuals(&facts, &laps, ctx);
         let damage_residual_s = damage_residual(&facts, &laps, ctx);
+        let (eta_mean, eta_sd) = fit_eta(&facts, &laps, ctx, fuel_profile);
 
         let current_ours =
             |f: &&LapFacts| f.source.is_none() && f.row.session == ctx.session && f.row.is_player;
@@ -2406,6 +2501,8 @@ impl LapPool {
             rivals_use_prior,
             recent_residual_s,
             damage_residual_s,
+            eta_mean,
+            eta_sd,
             low_confidence,
             our_last,
             seen,
@@ -2713,11 +2810,17 @@ impl LapPool {
     /// preferring this weekend's laps over history. Summing before dividing telescopes LMU's
     /// `100/255 ≈ 0.392%` virtual-energy quantization across laps.
     fn player_litres_per_energy_pct(&self, ctx: &FitContext) -> Option<f64> {
-        let sum_batch = |batch: &Batch| -> (f64, f64) {
+        let sum_batch = |batch: &Batch, exclude_saving: bool| -> (f64, f64) {
             batch
                 .laps
                 .values()
-                .filter(|row| row.class == ctx.class && row.is_player && clean_use(row) && row.green)
+                .filter(|row| {
+                    row.class == ctx.class
+                        && row.is_player
+                        && clean_use(row)
+                        && row.green
+                        && (!exclude_saving || !is_saving_lap(row))
+                })
                 .filter_map(|row| {
                     let f = row.fuel_used_l.filter(|v| v.is_finite() && *v > 0.0)?;
                     let e = row.energy_used_pct.filter(|v| v.is_finite() && *v > 0.0)?;
@@ -2725,14 +2828,18 @@ impl LapPool {
                 })
                 .fold((0.0, 0.0), |(sf, se), (f, e)| (sf + f, se + e))
         };
-        let (wf, we) = sum_batch(&self.weekend);
+        let (wf, we) = sum_batch(&self.weekend, true);
         if we >= 2.0 {
             return Some(wf / we);
+        }
+        let (wf_all, we_all) = sum_batch(&self.weekend, false);
+        if we_all >= 2.0 {
+            return Some(wf_all / we_all);
         }
         let (hf, he) = self
             .history
             .values()
-            .map(sum_batch)
+            .map(|b| sum_batch(b, true))
             .fold((0.0, 0.0), |(sf, se), (f, e)| (sf + f, se + e));
         (he >= 2.0).then(|| hf / he)
     }
@@ -2958,6 +3065,7 @@ impl LapPool {
                     damaged,
                     in_fit: clean_pace(row)
                         && row.lap > 1
+                        && !is_saving_lap(row)
                         && match damage {
                             Some(_) => damaged,
                             None => row.heavy_damage != Some(true),
@@ -2980,18 +3088,22 @@ impl LapPool {
     ) -> (LevelDraw, Vec<LevelDraw>) {
         let mut cars = Cars::default();
         let mut rows = Vec::new();
+        let mut has_player_weekend_push = false;
+        let extract_used = |row: &LapRow| {
+            if uses_energy {
+                row.energy_used_pct
+            } else if row.is_player {
+                row.fuel_used_l
+            } else {
+                None
+            }
+            .filter(|u| u.is_finite() && *u > 0.0)
+        };
         for (source, batch) in self.sources() {
             for row in batch.laps.values() {
-                let used = if uses_energy {
-                    row.energy_used_pct
-                } else if row.is_player {
-                    row.fuel_used_l
-                } else {
-                    None
-                };
                 let (true, Some(used), Some(compound), Some(wetness)) = (
-                    row.class == ctx.class && clean_use(row),
-                    used.filter(|u| u.is_finite() && *u > 0.0),
+                    row.class == ctx.class && clean_use(row) && !is_saving_lap(row),
+                    extract_used(row),
                     row.front_compound.as_ref(),
                     row.wetness_avg_pct.filter(|w| w.is_finite()),
                 ) else {
@@ -3000,12 +3112,50 @@ impl LapPool {
                 let Some(mult) = positive_multiplier(row.fuel_use_multiplier) else {
                     continue;
                 };
+                if source.is_none() && row.is_player {
+                    has_player_weekend_push = true;
+                }
                 let y = (used / mult).ln();
                 let (g, j) = cars.slot(source, row, ctx, y);
                 let curve = USE_CURVES * usize::from(compound.wet);
                 rows.push(DesignRow {
                     y,
                     weight: similarity(row, ctx),
+                    shared: knot_entries(curve, wetness / 100.0).collect(),
+                    group: Some((g, vec![(0, 1.0), (j, 1.0)])),
+                });
+            }
+        }
+        // Lap-1 saving fallback: when we have zero weekend push laps and no game burn prior,
+        // reconstruct down-weighted (`0.25`) push-burn rows from observed saving laps rather than
+        // falling back to `GUESSED_LAPS_PER_TANK`.
+        if !has_player_weekend_push && valid(ctx.game_use_per_lap).is_none() {
+            for row in self.weekend.laps.values() {
+                let (true, Some(used), Some(compound), Some(wetness)) = (
+                    row.class == ctx.class
+                        && row.is_player
+                        && clean_use(row)
+                        && is_saving_lap(row),
+                    extract_used(row),
+                    row.front_compound.as_ref(),
+                    row.wetness_avg_pct.filter(|w| w.is_finite()),
+                ) else {
+                    continue;
+                };
+                let Some(mult) = positive_multiplier(row.fuel_use_multiplier) else {
+                    continue;
+                };
+                let obs_frac = row
+                    .observed_coast_save_pct
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map_or(0.0, |v| (v / 100.0).min(RECONSTRUCT_MAX_SAVE_FRAC));
+                let reconstructed = used / (1.0 - obs_frac);
+                let y = (reconstructed / mult).ln();
+                let (g, j) = cars.slot(None, row, ctx, y);
+                let curve = USE_CURVES * usize::from(compound.wet);
+                rows.push(DesignRow {
+                    y,
+                    weight: similarity(row, ctx) * RECONSTRUCT_USE_WEIGHT,
                     shared: knot_entries(curve, wetness / 100.0).collect(),
                     group: Some((g, vec![(0, 1.0), (j, 1.0)])),
                 });
@@ -4524,7 +4674,11 @@ fn recent_residuals(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> BTre
 /// slow lap reads as half its loss and two that agree read in full. Before such a lap completes,
 /// the live sectors' loss so far against our clean lap now
 fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
-    let Some(damage) = ctx.live_damage.as_ref().filter(|d| d.has_bodywork_damage) else {
+    let Some(damage) = ctx
+        .live_damage
+        .as_ref()
+        .filter(|d| d.has_bodywork_damage && !d.ignore_pace_loss)
+    else {
         return 0.0;
     };
     let mut ours = facts
@@ -4543,6 +4697,7 @@ fn damage_residual(facts: &[LapFacts], laps: &LapFit, ctx: &FitContext) -> f64 {
                 && clean_pace(f.row)
                 && no_incident(f.row)
                 && !f.row.held_up
+                && !is_saving_lap(f.row)
         })
         .map(|(f, level)| f.y.exp() - predicted(f, level, false))
         .collect();
@@ -4587,6 +4742,88 @@ fn sector_loss(damage: &LiveDamageInput, clean_lap_s: f64) -> f64 {
     }
     let per_lap = lost / (share + 1.0);
     if per_lap.is_finite() { per_lap } else { 0.0 }
+}
+
+/// Posterior `(eta_mean, eta_sd)` of driver lift-and-coast execution efficiency `η ∈ [0, 1]`,
+/// starting from prior `0.5 ± 0.3` and updating strictly on clean green, non-traffic,
+/// non-short-shift player laps with `observed_coast_save_pct >= 1.5%`.
+fn fit_eta(
+    facts: &[LapFacts],
+    laps: &LapFit,
+    ctx: &FitContext,
+    fuel_profile: Option<&FuelSaveProfile>,
+) -> (f64, f64) {
+    let mut prec = ETA_PRIOR_SD.powi(-2);
+    let mut weighted = ETA_PRIOR_MEAN * prec;
+    for (fact, level) in facts.iter().zip(&laps.levels) {
+        let Some(level) = level else {
+            continue;
+        };
+        let row = fact.row;
+        if fact.source.is_some()
+            || row.session != ctx.session
+            || !row.is_player
+            || row.lap <= 1
+            || !clean_pace(row)
+            || !no_incident(row)
+            || row.held_up
+            || row.same_class_close
+            || row.observed_short_shift
+            || row.heavy_damage == Some(true)
+            || fact.damaged
+        {
+            continue;
+        }
+        let Some(obs_save) = row
+            .observed_coast_save_pct
+            .filter(|v| v.is_finite() && *v >= ETA_MIN_COAST_SAVE_PCT)
+        else {
+            continue;
+        };
+        let predicted_push =
+            (level + fact.log_offset(&laps.layout, &laps.mean.shared, false)).exp();
+        if !(predicted_push.is_finite() && predicted_push > 0.0) {
+            continue;
+        }
+        let obs_dt_s = fact.y.exp() - predicted_push;
+        if !obs_dt_s.is_finite() {
+            continue;
+        }
+        let (ideal_s, fixed_s) = match fuel_profile {
+            Some(profile) if profile.s_max > 1e-3 => {
+                let s = obs_save.min(profile.s_max);
+                match (profile.lap_cost_s(s, 1.0), profile.lap_cost_s(s, 0.0)) {
+                    (Some(ideal), Some(fixed)) => {
+                        let scale = if obs_save > profile.s_max {
+                            obs_save / s
+                        } else {
+                            1.0
+                        };
+                        (ideal * scale, fixed * scale)
+                    }
+                    _ => (
+                        FALLBACK_IDEAL_S_PER_PCT * obs_save,
+                        FALLBACK_FIXED_S_PER_PCT * obs_save,
+                    ),
+                }
+            }
+            _ => (
+                FALLBACK_IDEAL_S_PER_PCT * obs_save,
+                FALLBACK_FIXED_S_PER_PCT * obs_save,
+            ),
+        };
+        let span = fixed_s - ideal_s;
+        if !(span.is_finite() && span > 0.02) {
+            continue;
+        }
+        let obs_eta = ((fixed_s - obs_dt_s) / span).clamp(0.0, 1.0);
+        let lap_sd_s = (laps.ridge.sigma * predicted_push).max(0.15);
+        let obs_sd = (lap_sd_s / span).max(ETA_OBS_SD_MIN);
+        let w = obs_sd.powi(-2);
+        prec += w;
+        weighted += w * obs_eta;
+    }
+    ((weighted / prec).clamp(0.0, 1.0), prec.sqrt().recip())
 }
 
 /// A finite reading, else `or`
@@ -4717,6 +4954,9 @@ mod tests {
             wheel_carcass_c: [None; 4],
             wheel_surface_c: [None; 4],
             wheel_optimal_c: [None; 4],
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
+            fuel_saving_active: false,
         }
     }
 
@@ -5486,7 +5726,9 @@ mod tests {
         // Bodywork damage on lap 32, whose first sector of three came in 1.8 s down
         let damage = LiveDamageInput {
             has_bodywork_damage: true,
+            body_severity: 1,
             parts_detached: false,
+            ignore_pace_loss: false,
             since_lap: 32,
             changed_lap: 32,
             clean_sector_s: vec![31.3, 31.4, 31.3],
@@ -5770,7 +6012,9 @@ mod tests {
         let damaged = |current_sector_s: Vec<f64>, impact_into_lap_s: Option<f64>| FitContext {
             live_damage: Some(LiveDamageInput {
                 has_bodywork_damage: true,
+                body_severity: 1,
                 parts_detached: false,
+                ignore_pace_loss: false,
                 since_lap: 32,
                 changed_lap: 32,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
@@ -5942,7 +6186,9 @@ mod tests {
         FitContext {
             live_damage: Some(LiveDamageInput {
                 has_bodywork_damage: true,
+                body_severity: 1,
                 parts_detached,
+                ignore_pace_loss: false,
                 since_lap,
                 changed_lap: since_lap,
                 clean_sector_s: vec![31.3, 31.4, 31.3],
@@ -6377,7 +6623,9 @@ mod tests {
         let mut ctx = fit_ctx();
         ctx.live_damage = Some(LiveDamageInput {
             has_bodywork_damage: true,
+            body_severity: 1,
             parts_detached: false,
+            ignore_pace_loss: false,
             since_lap: 13,
             changed_lap: 13,
             clean_sector_s: vec![31.0, 31.0, 32.0],
@@ -6403,6 +6651,10 @@ mod tests {
             "pinned traffic must not mask real damage: {}",
             cal_noisy.damage_residual_s
         );
+        // Setting `ignore_pace_loss` zeroes `damage_residual_s` without dropping the live damage state
+        ctx.live_damage.as_mut().unwrap().ignore_pace_loss = true;
+        let cal_ignored = fit(&noisy, &ctx);
+        assert_eq!(cal_ignored.damage_residual_s, 0.0);
     }
 
     #[test]
@@ -7319,6 +7571,342 @@ mod tests {
         assert!(
             (loss_tyres - 25.0).abs() < 0.5,
             "4-tyre net lane loss {loss_tyres:.2} should subtract out-lap warmup and match ~25.0 s"
+        );
+    }
+
+    #[test]
+    fn silent_lico_and_short_shift_excluded_from_push_fit_use_and_damage_residual() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        // 5 clean push laps at 3.50% VE/lap, 90.0 s.
+        for l in 2..=6_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(90.0),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(100.0 - 3.5 * (l - 2) as f64),
+                energy_used_pct: Some(3.50),
+                ..lap(1, l)
+            });
+        }
+        // 3 silent LiCo laps (fuel_saving_active = false, observed_coast_save_pct = Some(4.0))
+        // burning 3.36%/lap and 0.4 s slower.
+        for l in 7..=9_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(90.4),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(80.0 - 3.36 * (l - 7) as f64),
+                energy_used_pct: Some(3.36),
+                observed_coast_save_pct: Some(4.0),
+                fuel_saving_active: false,
+                ..lap(1, l)
+            });
+        }
+        // 2 short-shift laps burning 3.38%/lap and 0.5 s slower.
+        for l in 10..=11_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(90.5),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(68.0 - 3.38 * (l - 10) as f64),
+                energy_used_pct: Some(3.38),
+                observed_short_shift: true,
+                fuel_saving_active: false,
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            class: "Hypercar".into(),
+            cars: vec![CarNow {
+                class: "Hypercar".into(),
+                laps_completed: 11,
+                energy_left_pct: Some(60.0),
+                ..us()
+            }],
+            compounds: vec![med.clone()],
+            live_damage: Some(LiveDamageInput {
+                has_bodywork_damage: true,
+                body_severity: 1,
+                parts_detached: false,
+                ignore_pace_loss: false,
+                since_lap: 6,
+                changed_lap: 6,
+                clean_sector_s: vec![30.0, 30.0, 30.0],
+                current_sector_s: vec![],
+                impact_into_lap_s: None,
+            }),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let burn = cal.our_mean_use_per_lap(&med, 0.0);
+        assert!(
+            (burn - 3.50).abs() < 0.03,
+            "silent saving & short-shift laps must not bias push burn {burn:.4} away from 3.50"
+        );
+        assert_eq!(
+            cal.damage_residual_s, 0.0,
+            "silent saving & short-shift laps must not be read as aero damage"
+        );
+    }
+
+    #[test]
+    fn unheeded_saving_lap_counts_as_push_and_skips_eta_update() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        // 3 push laps at 3.50%/lap, 90.0 s.
+        for l in 2..=4_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(90.0),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(95.0 - 3.5 * (l - 2) as f64),
+                energy_used_pct: Some(3.50),
+                ..lap(1, l)
+            });
+        }
+        // 3 unheeded saving laps: Bono asked to save (`fuel_saving_active = true`),
+        // driver actually pushed (`observed_coast_save_pct = Some(0.2)`), burning 3.80%/lap.
+        for l in 5..=7_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(90.6),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(80.0 - 3.8 * (l - 5) as f64),
+                energy_used_pct: Some(3.80),
+                observed_coast_save_pct: Some(0.2),
+                observed_short_shift: false,
+                fuel_saving_active: true,
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            class: "Hypercar".into(),
+            cars: vec![CarNow {
+                class: "Hypercar".into(),
+                laps_completed: 7,
+                energy_left_pct: Some(68.0),
+                ..us()
+            }],
+            compounds: vec![med.clone()],
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let burn = cal.our_mean_use_per_lap(&med, 0.0);
+        assert!(
+            burn > 3.60,
+            "unheeded saving laps must count as push laps in fit_use (got {burn:.4})"
+        );
+        assert!(
+            (cal.eta_mean - 0.5).abs() < 1e-9 && (cal.eta_sd - 0.3).abs() < 1e-9,
+            "unheeded saving laps must leave eta at prior 0.5 +- 0.3 (got {} +- {})",
+            cal.eta_mean,
+            cal.eta_sd
+        );
+
+        // Now add a genuinely clean 4.0% coasting lap with ideal brake-shift pace loss (+0.16 s):
+        // eta must move upward and its SD must narrow.
+        pool.push_lap(LapRow {
+            is_player: true,
+            class: "Hypercar".into(),
+            time_s: Some(90.16),
+            front_compound: Some(med.clone()),
+            rear_compound: Some(med.clone()),
+            energy_start_pct: Some(68.0),
+            energy_used_pct: Some(3.36),
+            observed_coast_save_pct: Some(4.0),
+            observed_short_shift: false,
+            fuel_saving_active: true,
+            ..lap(1, 8)
+        });
+        let cal_after = fit(&pool, &ctx);
+        assert!(
+            cal_after.eta_mean > 0.52 && cal_after.eta_sd < 0.3,
+            "clean LiCo lap must update eta above prior (got {} +- {})",
+            cal_after.eta_mean,
+            cal_after.eta_sd
+        );
+    }
+
+    #[test]
+    fn lap1_saving_with_zero_push_laps_reconstructs_low_weight_push_burn() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        // 0 push laps and no game_use_per_lap: 2 saving laps from Lap 1 with 5.0% coasting.
+        for l in 1..=2_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(91.0),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(100.0 - 3.32 * (l - 1) as f64),
+                energy_used_pct: Some(3.32),
+                observed_coast_save_pct: Some(5.0),
+                fuel_saving_active: true,
+                ..lap(1, l)
+            });
+        }
+        let ctx = FitContext {
+            class: "Hypercar".into(),
+            cars: vec![CarNow {
+                class: "Hypercar".into(),
+                laps_completed: 2,
+                energy_left_pct: Some(93.36),
+                ..us()
+            }],
+            compounds: vec![med.clone()],
+            game_use_per_lap: None,
+            live_damage: Some(LiveDamageInput {
+                has_bodywork_damage: true,
+                body_severity: 1,
+                parts_detached: false,
+                ignore_pace_loss: false,
+                since_lap: 1,
+                changed_lap: 1,
+                clean_sector_s: vec![30.0, 30.0, 30.0],
+                current_sector_s: vec![],
+                impact_into_lap_s: None,
+            }),
+            ..fit_ctx()
+        };
+        let cal = fit(&pool, &ctx);
+        let burn = cal.our_mean_use_per_lap(&med, 0.0);
+        // Reconstructed push burn = 3.32 / (1 - 0.05) = 3.4947% (not 3.32% and not 4.0% GUESSED_LAPS_PER_TANK).
+        assert!(
+            (burn - 3.4947).abs() < 0.06,
+            "Lap-1 saving must reconstruct push burn ~3.49%, got {burn:.4}"
+        );
+        assert_eq!(
+            cal.damage_residual_s, 0.0,
+            "Lap-1 saving must keep damage_residual_s at 0.0"
+        );
+    }
+
+    #[test]
+    fn eta_shrinkage_ignores_traffic_and_short_shift_laps() {
+        let mut pool = LapPool::new();
+        let med = Compound::from_name("Medium");
+        // Establish clean push pace at 90.0 s.
+        for l in 2..=6_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(90.0),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(100.0 - 3.5 * (l - 2) as f64),
+                energy_used_pct: Some(3.50),
+                ..lap(1, l)
+            });
+        }
+        // Contaminated saving laps that MUST be ignored by eta shrinkage:
+        // Lap 7: held_up in traffic
+        pool.push_lap(LapRow {
+            is_player: true,
+            class: "Hypercar".into(),
+            time_s: Some(92.0),
+            front_compound: Some(med.clone()),
+            rear_compound: Some(med.clone()),
+            energy_start_pct: Some(80.0),
+            energy_used_pct: Some(3.36),
+            observed_coast_save_pct: Some(4.0),
+            held_up: true,
+            fuel_saving_active: true,
+            ..lap(1, 7)
+        });
+        // Lap 8: same_class_close (slipstream/battle)
+        pool.push_lap(LapRow {
+            is_player: true,
+            class: "Hypercar".into(),
+            time_s: Some(89.8),
+            front_compound: Some(med.clone()),
+            rear_compound: Some(med.clone()),
+            energy_start_pct: Some(76.6),
+            energy_used_pct: Some(3.36),
+            observed_coast_save_pct: Some(4.0),
+            same_class_close: true,
+            fuel_saving_active: true,
+            ..lap(1, 8)
+        });
+        // Lap 9: observed_short_shift
+        pool.push_lap(LapRow {
+            is_player: true,
+            class: "Hypercar".into(),
+            time_s: Some(91.5),
+            front_compound: Some(med.clone()),
+            rear_compound: Some(med.clone()),
+            energy_start_pct: Some(73.2),
+            energy_used_pct: Some(3.36),
+            observed_coast_save_pct: Some(4.0),
+            observed_short_shift: true,
+            fuel_saving_active: true,
+            ..lap(1, 9)
+        });
+        // Lap 10: below 1.5% coast threshold (1.2%)
+        pool.push_lap(LapRow {
+            is_player: true,
+            class: "Hypercar".into(),
+            time_s: Some(90.5),
+            front_compound: Some(med.clone()),
+            rear_compound: Some(med.clone()),
+            energy_start_pct: Some(69.8),
+            energy_used_pct: Some(3.45),
+            observed_coast_save_pct: Some(1.2),
+            fuel_saving_active: true,
+            ..lap(1, 10)
+        });
+        let ctx = FitContext {
+            class: "Hypercar".into(),
+            cars: vec![CarNow {
+                class: "Hypercar".into(),
+                laps_completed: 10,
+                energy_left_pct: Some(66.0),
+                ..us()
+            }],
+            compounds: vec![med.clone()],
+            ..fit_ctx()
+        };
+        let cal_ignored = fit(&pool, &ctx);
+        assert!(
+            (cal_ignored.eta_mean - 0.5).abs() < 1e-9 && (cal_ignored.eta_sd - 0.3).abs() < 1e-9,
+            "traffic, same_class_close, short-shift, and <1.5% coast laps must not move eta (got {} +- {})",
+            cal_ignored.eta_mean,
+            cal_ignored.eta_sd
+        );
+
+        // Now add 3 clean fixed-board LiCo laps (+0.64 s at 4.0% save -> eta ~ 0.0).
+        for l in 11..=13_i64 {
+            pool.push_lap(LapRow {
+                is_player: true,
+                class: "Hypercar".into(),
+                time_s: Some(90.64),
+                front_compound: Some(med.clone()),
+                rear_compound: Some(med.clone()),
+                energy_start_pct: Some(66.0 - 3.36 * (l - 11) as f64),
+                energy_used_pct: Some(3.36),
+                observed_coast_save_pct: Some(4.0),
+                observed_short_shift: false,
+                fuel_saving_active: true,
+                ..lap(1, l)
+            });
+        }
+        let cal_shrunk = fit(&pool, &ctx);
+        assert!(
+            cal_shrunk.eta_mean < 0.42 && cal_shrunk.eta_sd < 0.28,
+            "clean fixed-board LiCo laps must shrink eta downward (got {} +- {})",
+            cal_shrunk.eta_mean,
+            cal_shrunk.eta_sd
         );
     }
 }

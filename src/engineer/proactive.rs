@@ -4,10 +4,9 @@
 //! Pure rules and types: nothing here waits, reads the database or talks to the model.
 
 use super::{
-    analyst::brief::{BriefCheckState, BriefValidationError, InvalidateTag},
     strategy::{
         LeadDelta, Move,
-        search::{StopForecast, StrategySnapshot},
+        search::{StopForecast, StopTyreAction, StrategySnapshot},
         worker::SETTLE_RACES,
     },
     tool::{call_boxes_now, call_text},
@@ -16,11 +15,133 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// The parts of the race that proactive call invalidation tags are checked against
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CallCheckState {
+    /// Our car's lap
+    pub lap: u32,
+    pub under_fcy: bool,
+    /// Our car's completed pit stops
+    pub pit_stops: u32,
+    /// LMU's wetness step (an index into `weather::STEPS`)
+    pub wetness_step: u8,
+    /// The plugin's rain level (an index into `weather::LEVELS`)
+    pub rain_level: u8,
+}
+
+/// A change in the race that makes a queued proactive call stale, written as a tag
+/// (`"fcy_ends"`, `"after_laps:3"`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum InvalidateTag {
+    FcyEnds,
+    FcyStarts,
+    OurPitStop,
+    WetnessStepChange,
+    RainLevelChange,
+    /// This many laps after the call's baseline (at least 1)
+    AfterLaps(u32),
+}
+
+impl InvalidateTag {
+    /// The tag written as `text`, if it is one
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "fcy_ends" => Self::FcyEnds,
+            "fcy_starts" => Self::FcyStarts,
+            "our_pit_stop" => Self::OurPitStop,
+            "wetness_step_change" => Self::WetnessStepChange,
+            "rain_level_change" => Self::RainLevelChange,
+            _ => {
+                let laps: u32 = text.strip_prefix("after_laps:")?.parse().ok()?;
+                if laps == 0 {
+                    return None;
+                }
+                Self::AfterLaps(laps)
+            }
+        })
+    }
+
+    /// Whether the race differs this way between `baseline` and `now`
+    pub(crate) fn fired(self, baseline: &CallCheckState, now: &CallCheckState) -> bool {
+        match self {
+            Self::FcyEnds => baseline.under_fcy && !now.under_fcy,
+            Self::FcyStarts => !baseline.under_fcy && now.under_fcy,
+            Self::OurPitStop => now.pit_stops != baseline.pit_stops,
+            Self::WetnessStepChange => now.wetness_step != baseline.wetness_step,
+            Self::RainLevelChange => now.rain_level != baseline.rain_level,
+            Self::AfterLaps(laps) => now.lap >= baseline.lap.saturating_add(laps),
+        }
+    }
+}
+
+impl fmt::Display for InvalidateTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FcyEnds => f.write_str("fcy_ends"),
+            Self::FcyStarts => f.write_str("fcy_starts"),
+            Self::OurPitStop => f.write_str("our_pit_stop"),
+            Self::WetnessStepChange => f.write_str("wetness_step_change"),
+            Self::RainLevelChange => f.write_str("rain_level_change"),
+            Self::AfterLaps(laps) => write!(f, "after_laps:{laps}"),
+        }
+    }
+}
+
+impl TryFrom<String> for InvalidateTag {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::parse(&text).ok_or_else(|| format!("unknown invalidate_when tag {text:?}"))
+    }
+}
+
+impl From<InvalidateTag> for String {
+    fn from(tag: InvalidateTag) -> Self {
+        tag.to_string()
+    }
+}
+
+/// Why a proactive call candidate can't be spoken as written
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallValidationError {
+    EmptyProactiveCall,
+    /// The proactive call contains this character, which can't be spoken
+    UnspokenCharacter(char),
+    /// The proactive call takes this many words, more than [`MAX_CALL_WORDS`]
+    ProactiveCallTooLong(usize),
+}
+
+#[cfg(test)]
+impl fmt::Display for CallValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyProactiveCall => f.write_str("the proactive call has no text"),
+            Self::UnspokenCharacter(c) => {
+                write!(
+                    f,
+                    "the proactive call contains {c:?}, which can't be spoken"
+                )
+            }
+            Self::ProactiveCallTooLong(words) => write!(
+                f,
+                "the proactive call takes {words} words, more than {MAX_CALL_WORDS}"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for CallValidationError {}
+
 /// Most words a proactive call may take, so it stays terse and fits on a straight
+#[cfg(test)]
 pub const MAX_CALL_WORDS: usize = 40;
 
 /// Characters a proactive call may not contain besides control characters: it's spoken as is,
 /// so no markdown or symbols
+#[cfg(test)]
 const UNSPOKEN: [char; 4] = ['*', '#', '`', '/'];
 
 /// The oldest a proactive call may get before it's dropped unsaid, in session or wall-clock
@@ -38,8 +159,6 @@ pub struct ProactiveThresholds {
     pub weather_forecast_min: f64,
     /// ...and at least this unlikely under the scenarios the plan was made with (0-1)
     pub weather_plan_min: f64,
-    /// A rival's stop surprises when the strategy engine gave it less than this chance (0-1)
-    pub rival_surprise_max_prob: f64,
     /// Races the current root must have simulated before a new leading move can hold within it
     pub flip_min_races: usize,
     /// Published snapshots in a row of the current root the new move must lead, unless the root has
@@ -68,7 +187,6 @@ impl Default for ProactiveThresholds {
         Self {
             weather_forecast_min: 0.75,
             weather_plan_min: 0.85,
-            rival_surprise_max_prob: 0.15,
             flip_min_races: 256,
             flip_min_snapshots: 2,
             lead_pos_z: 2.0,
@@ -92,11 +210,6 @@ impl ProactiveThresholds {
             && s.plan.is_some_and(|plan| plan >= self.weather_plan_min)
     }
 
-    /// Whether a rival's stop, given this chance by the strategy engine, surprised it
-    pub fn rival_stop_is_surprising(&self, prob: f64) -> bool {
-        prob < self.rival_surprise_max_prob
-    }
-
     /// Whether a paired lead stands clear of the noise, in places or in time. With no other call
     /// to compare against (`None`), the lead is the only one there is.
     pub fn lead_is_clear(&self, lead: Option<LeadDelta>) -> bool {
@@ -104,7 +217,8 @@ impl ProactiveThresholds {
             return true;
         };
         (lead.pos_mean > self.lead_pos_z * lead.pos_se && lead.pos_mean >= self.lead_pos_min)
-            || (lead.time_s_mean > self.lead_time_z * lead.time_s_se
+            || (lead.pos_mean >= 0.0
+                && lead.time_s_mean > self.lead_time_z * lead.time_s_se
                 && lead.time_s_mean >= self.lead_time_min_s)
     }
 }
@@ -197,19 +311,19 @@ pub struct ProactiveCallCandidate {
     pub invalidate_when: Vec<InvalidateTag>,
 }
 
+#[cfg(test)]
 impl ProactiveCallCandidate {
-    /// Checks the call can be spoken as is. A bad call is dropped on its own: the brief that came
-    /// with it can still be published.
-    pub fn validate(&self) -> Result<(), BriefValidationError> {
+    /// Checks the call can be spoken as is.
+    pub fn validate(&self) -> Result<(), CallValidationError> {
         if self.text.trim().is_empty() {
-            return Err(BriefValidationError::EmptyProactiveCall);
+            return Err(CallValidationError::EmptyProactiveCall);
         }
         if let Some(c) = (self.text.chars()).find(|c| c.is_control() || UNSPOKEN.contains(c)) {
-            return Err(BriefValidationError::UnspokenCharacter(c));
+            return Err(CallValidationError::UnspokenCharacter(c));
         }
         let words = self.text.split_whitespace().count();
         if words > MAX_CALL_WORDS {
-            return Err(BriefValidationError::ProactiveCallTooLong(words));
+            return Err(CallValidationError::ProactiveCallTooLong(words));
         }
         Ok(())
     }
@@ -221,8 +335,8 @@ pub struct QueuedCall {
     /// Counts up through the race, to match its outcome to it
     pub id: u64,
     pub candidate: ProactiveCallCandidate,
-    /// The race when the wake's digest was built, to check its deadline and tags against
-    pub baseline: BriefCheckState,
+    /// The race when the call was built, to check its deadline and tags against
+    pub baseline: CallCheckState,
     pub baseline_session_time_s: f64,
     /// The strategy engine's leading call it follows (see `call_text`), when it says to follow
     /// the engine on a flip: dropped once the engine leads with another
@@ -234,7 +348,6 @@ pub struct QueuedCall {
 /// What became of a proactive call
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallStatus {
-    Pending,
     /// It started playing
     Played,
     /// It was dropped before it started
@@ -244,7 +357,6 @@ pub enum CallStatus {
 impl CallStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Pending => "pending",
             Self::Played => "played",
             Self::Dropped => "dropped",
         }
@@ -312,6 +424,27 @@ struct Shift {
     restarts: u32,
 }
 
+/// Whether a move call string represents staying out on track (either push or fuel-saving).
+fn call_stays_out(call: &str) -> bool {
+    call == "stay out" || call.starts_with("stay out save:")
+}
+
+/// Whether two immediate-move call strings represent the same lap-level decision (treating plain
+/// `"stay out"` and `"stay out save: ..."` as equivalent stay-out calls so transitions between
+/// them fall through to `FollowsShift` instead of firing spurious `ImmediateMove` flips).
+fn same_immediate_call(a: &str, b: &str) -> bool {
+    a == b || (call_stays_out(a) && call_stays_out(b))
+}
+
+/// Stable comparison key for a projected next stop's tyre plan: `"keep"` for fuel-only stops,
+/// or the lowercase compound name when changing tyres.
+fn follows_key(stop: &StopForecast) -> String {
+    match stop.tyre_action {
+        StopTyreAction::Keep => "keep".into(),
+        StopTyreAction::FullSet | StopTyreAction::Partial => stop.compound.name.to_lowercase(),
+    }
+}
+
 impl StrategyFlipTracker {
     pub fn new(thresholds: ProactiveThresholds) -> Self {
         Self {
@@ -331,12 +464,7 @@ impl StrategyFlipTracker {
         *self = Self::new(self.thresholds.clone());
     }
 
-    /// The call the brief covers (see `call_text`), once there is one
-    pub fn committed_move(&self) -> Option<&str> {
-        self.committed_move.as_deref()
-    }
-
-    /// The brief now covers `move_id` (see `call_text`), whether it leaves on wets (`leaves_on_wets`),
+    /// The controller now covers `move_id` (see `call_text`), whether it leaves on wets (`leaves_on_wets`),
     /// and its projected next stop: flips are counted from them
     pub fn commit(
         &mut self,
@@ -346,11 +474,23 @@ impl StrategyFlipTracker {
     ) {
         self.committed_move = move_id;
         self.committed_wets = leaves_on_wets;
-        self.committed_follows =
-            follows.map(|stop| (stop.compound.name.to_lowercase(), stop.lap_median));
+        self.committed_follows = follows.map(|stop| (follows_key(stop), stop.lap_median));
         self.shift = None;
         self.fired = None;
         self.fired_wets = None;
+    }
+
+    /// Seeds `committed_follows` from the first settled `StayOut` stop forecast when the tracker
+    /// was pre-committed to `"stay out"` with no forecast yet, preventing an unchanged projected
+    /// stop from firing a spurious `FollowsShift` 4–5 laps out.
+    pub fn seed_follows_if_unset(&mut self, follows: Option<&StopForecast>) {
+        if self.committed_move.as_deref().is_some_and(call_stays_out)
+            && self.committed_follows.is_none()
+            && let Some(stop) = follows
+            && stop.share >= self.thresholds.follows_min_share
+        {
+            self.committed_follows = Some((follows_key(stop), stop.lap_median));
+        }
     }
 
     /// The flip `snap` shows against the committed plan, once it has held; each is reported once
@@ -367,7 +507,7 @@ impl StrategyFlipTracker {
             Some(root) if root.at_s == snap.at_s => {
                 if snap.races_simulated > root.races {
                     root.races = snap.races_simulated;
-                    root.snapshots = if root.call == call {
+                    root.snapshots = if same_immediate_call(&root.call, &call) {
                         root.snapshots + 1
                     } else {
                         1
@@ -380,7 +520,7 @@ impl StrategyFlipTracker {
                     };
                     root.call = call.clone();
                     root.leaves_on_wets = wets;
-                } else if root.call != call {
+                } else if !same_immediate_call(&root.call, &call) {
                     *root = RootLead {
                         at_s: snap.at_s,
                         races: snap.races_simulated,
@@ -412,7 +552,7 @@ impl StrategyFlipTracker {
         let t = &self.thresholds;
 
         // A different call this lap
-        if call != *committed {
+        if !same_immediate_call(&call, committed) {
             self.shift = None;
             // A flip to boxing only has to beat staying out, however close the tyres to fit are.
             // Once we box, by the brief or the flip last reported, a wet/dry switch only has to
@@ -467,7 +607,7 @@ impl StrategyFlipTracker {
         }
 
         // Staying out still leads: has our next stop shifted, soon?
-        let near = (top.r#move == Move::StayOut)
+        let near = (top.r#move.stays_out())
             .then_some(top.follows.as_ref())
             .flatten()
             .filter(|stop| {
@@ -478,7 +618,7 @@ impl StrategyFlipTracker {
             self.shift = None;
             return None;
         };
-        let compound = stop.compound.name.to_lowercase();
+        let compound = follows_key(stop);
         let moved = |c: &str, lap: u32| {
             c != compound || stop.lap_median.abs_diff(lap) >= t.follows_min_lap_shift
         };
@@ -528,6 +668,9 @@ impl StrategyFlipTracker {
                     compound: y,
                 },
             ) => x == y && a.abs_diff(*b) < self.thresholds.follows_min_lap_shift,
+            (Some(FlipKind::ImmediateMove(a)), FlipKind::ImmediateMove(b)) => {
+                same_immediate_call(a, b)
+            }
             (fired, flip) => fired.as_ref() == Some(flip),
         };
         if same {
@@ -614,23 +757,32 @@ mod tests {
     }
 
     #[test]
+    fn lead_is_clear_rejects_time_lead_with_negative_position_mean() {
+        let t = ProactiveThresholds::default();
+        assert!(!t.lead_is_clear(Some(delta(-0.04, 0.05, 3.5, 0.5))));
+        assert!(t.lead_is_clear(Some(delta(0.0, 0.05, 3.5, 0.5))));
+        assert!(t.lead_is_clear(Some(delta(0.20, 0.05, 0.2, 0.5))));
+        assert!(t.lead_is_clear(None));
+    }
+
+    #[test]
     fn candidate_validate_rejects_empty_markdown_and_overlong() {
         assert_eq!(
             candidate("  ").validate(),
-            Err(BriefValidationError::EmptyProactiveCall)
+            Err(CallValidationError::EmptyProactiveCall)
         );
         assert_eq!(
             candidate("Box **now**").validate(),
-            Err(BriefValidationError::UnspokenCharacter('*'))
+            Err(CallValidationError::UnspokenCharacter('*'))
         );
         assert_eq!(
             candidate("Box now\nfor wets").validate(),
-            Err(BriefValidationError::UnspokenCharacter('\n'))
+            Err(CallValidationError::UnspokenCharacter('\n'))
         );
         let words = |n: usize| vec!["word"; n].join(" ");
         assert_eq!(
             candidate(&words(41)).validate(),
-            Err(BriefValidationError::ProactiveCallTooLong(41))
+            Err(CallValidationError::ProactiveCallTooLong(41))
         );
         assert_eq!(candidate(&words(40)).validate(), Ok(()));
 
@@ -650,6 +802,7 @@ mod tests {
             lap_p90: lap_median + 1,
             compound: Compound::from_name(compound),
             compound_share: 1.0,
+            tyre_action: StopTyreAction::FullSet,
         }
     }
 
@@ -707,6 +860,7 @@ mod tests {
             races_simulated,
             moves_evaluated: 2,
             plans: vec![top],
+            advisory_save: None,
             rivals: vec![],
         }
     }
@@ -1058,6 +1212,124 @@ mod tests {
                     compound: "wet".into()
                 })
             ]
+        );
+    }
+
+    #[test]
+    fn flip_tracker_ignores_small_save_pct_drift_within_same_save_goal() {
+        use crate::engineer::strategy::{SaveGoal, StintFuelPlan};
+
+        let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
+        let save_plan = |pct: f64| {
+            let m = Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, pct),
+            };
+            plan(m, 2, Some(delta(0.5, 0.1, 12.0, 1.0)), None)
+        };
+        // Commit at 3.4% save
+        assert_eq!(tracker.observe(10, &snap(1000.0, 512, save_plan(3.4))), None);
+        // Drift to 3.6% under same SaveGoal must NOT fire a flip!
+        assert_eq!(tracker.observe(11, &snap(1100.0, 512, save_plan(3.6))), None);
+    }
+
+    #[test]
+    fn stay_out_and_stay_out_save_transitions_fire_follows_shift_not_immediate_move() {
+        use crate::engineer::strategy::{SaveGoal, StintFuelPlan};
+
+        let mut tracker = StrategyFlipTracker::new(ProactiveThresholds::default());
+        let save_move = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: StintFuelPlan::single_stint(1, 3.5),
+        };
+        let mut save_with_med = plan(
+            save_move.clone(),
+            2,
+            Some(delta(0.5, 0.1, 12.0, 1.0)),
+            None,
+        );
+        save_with_med.follows = Some(stop(20, "Medium", 0.9));
+
+        // Commit StayOutSave with follows = (Medium, lap 20)
+        assert_eq!(tracker.observe(18, &snap(1000.0, 512, save_with_med)), None);
+
+        // Rain arrives: plans[0] becomes plain StayOut with follows = (Wet, lap 19), even with
+        // a clear lead over StayOutSave. Must fall through to FollowsShift, NOT ImmediateMove!
+        let mut stay_wet = plan(
+            Move::StayOut,
+            2,
+            Some(delta(0.8, 0.1, 15.0, 1.0)),
+            None,
+        );
+        stay_wet.follows = Some(stop(19, "Wet", 0.9));
+        let flips: Vec<_> = (0..3)
+            .map(|n| {
+                tracker.observe(
+                    18,
+                    &snap(1100.0 + 10.0 * n as f64, 512, stay_wet.clone()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            flips,
+            [
+                None,
+                None,
+                Some(FlipKind::FollowsShift {
+                    lap_median: 19,
+                    compound: "wet".into(),
+                }),
+            ],
+            "StayOutSave -> StayOut must fire FollowsShift, never ImmediateMove"
+        );
+
+        // Symmetric: StayOut committed with (Medium, lap 20) -> StayOutSave shifting stop to
+        // lap 23 (3 laps later, still within follows_action_laps=5) fires FollowsShift too.
+        let mut sym = StrategyFlipTracker::new(ProactiveThresholds::default());
+        sym.commit(Some("stay out".into()), None, Some(&stop(20, "Medium", 0.9)));
+        let mut save_later = plan(
+            save_move.clone(),
+            2,
+            Some(delta(0.6, 0.1, 12.0, 1.0)),
+            None,
+        );
+        save_later.follows = Some(stop(23, "Medium", 0.9));
+        let sym_flips: Vec<_> = (0..3)
+            .map(|n| {
+                sym.observe(
+                    18,
+                    &snap(1200.0 + 10.0 * n as f64, 512, save_later.clone()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sym_flips,
+            [
+                None,
+                None,
+                Some(FlipKind::FollowsShift {
+                    lap_median: 23,
+                    compound: "medium".into(),
+                }),
+            ],
+            "StayOut -> StayOutSave must fire FollowsShift, never ImmediateMove"
+        );
+
+        // Meanwhile BoxNow -> StayOutSave must STILL fire ImmediateMove (CancelStop)!
+        let mut cancel = StrategyFlipTracker::new(ProactiveThresholds::default());
+        cancel.commit(Some("box now: medium".into()), Some(false), None);
+        let save_cancel = plan(
+            save_move,
+            2,
+            Some(delta(0.6, 0.1, 10.0, 1.0)),
+            None,
+        );
+        assert!(
+            matches!(
+                cancel.observe(18, &snap(1300.0, 512, save_cancel)),
+                Some(FlipKind::ImmediateMove(_))
+            ),
+            "BoxNow -> StayOutSave must still fire ImmediateMove"
         );
     }
 }

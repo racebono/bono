@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::engineer::analyst::digest::unbracket;
+use crate::engineer::tool::unbracket;
 
 const MAX_SCORE: f32 = 3.0;
 /// How far from neutral the score has to be to show

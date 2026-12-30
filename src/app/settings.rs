@@ -16,7 +16,6 @@ use crate::{
     },
     button::ConfigButton,
     config::Config,
-    engineer::Engineer,
     recordings::RecordingsManager,
     synthesizer::Synthesizer,
 };
@@ -150,7 +149,6 @@ impl SettingsWindow {
         config: &mut Config,
         topbar: &mut Topbar,
         synth: &mut Synthesizer,
-        engineer: &Engineer,
         account: Option<&Account>,
         recordings: Option<&RecordingsManager>,
     ) -> SettingsAction {
@@ -249,7 +247,6 @@ impl SettingsWindow {
                                 topbar.engineer.update_modal(
                                     ui,
                                     config,
-                                    engineer.analyst_entitled(),
                                     conflict.as_deref(),
                                 );
                             }
