@@ -70,8 +70,19 @@ pub(crate) struct Replay {
 pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
     let sim_cell = std::sync::OnceLock::new();
     let _ = sim_cell.set("lmu");
+    let conn = open(path)?;
+    // Offline replay scans every completed lap across all cars; a 128 MiB cache keeps active
+    // 8 MiB BONOVFS1 zstd chunks hot in memory during chronological lap/stop scans.
+    let _ = conn.pragma_update(Some("recording"), "cache_size", -(128 * 1024));
+    // Resolve the recording's track from Bono's bundled catalog into a temporary directory if
+    // `track.json` next to `path` is absent or belongs to a different track (e.g., replaying an
+    // older race from a shared `%LOCALAPPDATA%` folder whose `track.json` is from a newer race).
+    let track_temp = resolve_bundled_track_dir(&conn, path);
+    let shared_path = track_temp
+        .as_ref()
+        .map_or_else(|| path.to_owned(), |dir| dir.path().join("recording.db"));
     let shared = Shared {
-        path: path.to_owned(),
+        path: shared_path,
         calibration: Mutex::new(None),
         progress: Mutex::new(None),
         read: Default::default(),
@@ -85,10 +96,6 @@ pub(crate) fn replay(path: &Path) -> anyhow::Result<Replay> {
         sim: sim_cell,
         strategy: None,
     };
-    let conn = open(path)?;
-    // Offline replay scans every completed lap across all cars; a 128 MiB cache keeps active
-    // 8 MiB BONOVFS1 zstd chunks hot in memory during chronological lap/stop scans.
-    let _ = conn.pragma_update(Some("recording"), "cache_size", -(128 * 1024));
     let mut stream = Stream {
         fuel_save_fallback_enabled: true,
         ..Stream::default()
@@ -289,4 +296,82 @@ fn follow_weather(conn: &Connection, session_from: i64) -> anyhow::Result<Vec<We
         }
     }
     Ok(out)
+}
+
+/// If `read_track(db_path, session.track)` finds no matching `track.json` next to `db_path`,
+/// resolves the track from Bono's bundled `assets/tracks/` catalog into a temporary directory
+/// without touching any user files on disk.
+fn resolve_bundled_track_dir(conn: &Connection, db_path: &Path) -> Option<tempfile::TempDir> {
+    let session = row(
+        conn,
+        "SELECT track, track_length FROM session WHERE track IS NOT NULL AND track != '' \
+         ORDER BY id DESC LIMIT 1",
+        [],
+    )
+    .ok()??;
+    let track_name = session.text("track")?.to_owned();
+    if read_track(db_path, Some(&track_name)).is_some() {
+        return None;
+    }
+    let track_length = session.f("track_length");
+    let tracks_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("tracks");
+    let resolved = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().build().ok()?;
+        rt.block_on(async move {
+            let mut manifest = crate::track::Manifest::new(tracks_dir, None);
+            let mut data = crate::track::TrackData::new("lmu");
+            data.get(&mut manifest, &track_name, track_length).await.ok()?
+        })
+    })
+    .join()
+    .ok()??;
+    let dir = tempfile::Builder::new()
+        .prefix("bono-replay-track-")
+        .tempdir()
+        .ok()?;
+    let bytes = serde_json::to_vec_pretty(resolved.as_ref()).ok()?;
+    std::fs::write(dir.path().join(crate::track::TRACK_FILE), bytes).ok()?;
+    Some(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_bundled_track_dir_loads_watkins_glen_despite_stale_monza_track_json() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id INTEGER PRIMARY KEY, track TEXT, track_length REAL);
+             INSERT INTO session (id, track, track_length)
+             VALUES (1, 'Watkins Glen International', 5552.0);",
+        )
+        .unwrap();
+
+        let rec_dir = tempfile::tempdir().unwrap();
+        let db_path = rec_dir.path().join("old-watkins.db");
+        std::fs::write(
+            rec_dir.path().join(crate::track::TRACK_FILE),
+            r#"{"source_track":"Monza Curva Grande Circuit","name":"Monza","turn":[]}"#,
+        )
+        .unwrap();
+
+        let resolved_dir = resolve_bundled_track_dir(&conn, &db_path)
+            .expect("must resolve Watkins Glen from bundled catalog when track.json is Monza");
+        let resolved_db = resolved_dir.path().join("recording.db");
+        let track = read_track(&resolved_db, Some("Watkins Glen International"))
+            .expect("resolved track.json must match Watkins Glen International");
+        let turns = track["turn"].as_array().expect("turns array");
+        assert!(
+            turns
+                .iter()
+                .any(|t| t["name"].as_str() == Some("Inner Loop")),
+            "Watkins Glen catalog must include Inner Loop: {turns:?}"
+        );
+        // Original stale track.json in the user's recording directory is left untouched.
+        let orig = read_track(&db_path, Some("Monza Curva Grande Circuit"));
+        assert!(orig.is_some(), "must not overwrite user's existing track.json");
+    }
 }

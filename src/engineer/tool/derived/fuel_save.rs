@@ -803,8 +803,13 @@ impl FuelSaveProfile {
         Some(fixed + eta * (ideal - fixed))
     }
 
-    /// Optimal lift-distance coaching cues across zones to hit `save_pct` (%), sorted by save
-    /// contribution descending.
+    /// Maximum number of braking zones named in a single radio coaching cue.
+    pub const MAX_COACHING_ZONES: usize = 3;
+
+    /// Optimal lift-distance coaching cues across up to [`Self::MAX_COACHING_ZONES`] (3) zones to
+    /// hit `save_pct` (%), sorted by save contribution descending. Constrains the marginal-cost
+    /// allocator to at most 3 active zones so the spoken lifts actually sum to `save_pct` instead
+    /// of spreading thinly across every corner and truncating afterward.
     pub fn zones_for_target(&self, save_pct: f64) -> Vec<ZoneCue> {
         if !save_pct.is_finite() || save_pct <= 1e-3 || self.ranked_zones.is_empty() {
             return Vec::new();
@@ -813,11 +818,15 @@ impl FuelSaveProfile {
         let mut idx = vec![0usize; self.ranked_zones.len()];
         let mut lift_alloc = vec![0.0_f64; self.ranked_zones.len()];
         let mut save_alloc = vec![0.0_f64; self.ranked_zones.len()];
+        let mut active_zones = 0usize;
         let mut total = 0.0;
 
         while total + 1e-4 < goal {
             let mut best: Option<(usize, f64, f64, f64, f64)> = None;
             for (zi, zone) in self.ranked_zones.iter().enumerate() {
+                if active_zones >= Self::MAX_COACHING_ZONES && save_alloc[zi] == 0.0 {
+                    continue;
+                }
                 let next_i = idx[zi];
                 if next_i >= zone.steps.len() {
                     continue;
@@ -843,6 +852,9 @@ impl FuelSaveProfile {
             };
             if marg > MAX_MARGINAL_COST_S_PER_PCT {
                 break;
+            }
+            if save_alloc[zi] == 0.0 {
+                active_zones += 1;
             }
             idx[zi] += 1;
             let rem = goal - total;
@@ -2202,5 +2214,80 @@ mod tests {
                 "zones_for_target must never emit a 0 m lift cue: {cues:?}"
             );
         }
+    }
+
+    #[test]
+    fn zones_for_target_allocates_within_top_three_zones_to_hit_target() {
+        let make_zone = |turn_index: usize, name: &str, cost: f64| RankedZone {
+            turn_index,
+            name: name.into(),
+            brake_start_m: turn_index as f64 * 600.0,
+            max_lift_m: 150.0,
+            max_save_pct: 3.0,
+            best_cost_s_per_pct: cost,
+            steps: vec![
+                LiftStep {
+                    lift_m: 25.0,
+                    save_pct: 0.6,
+                    dt_ideal_s: 0.6 * 0.6 * cost,
+                    dt_fixed_s: 0.6 * 0.6 * cost * 1.5,
+                },
+                LiftStep {
+                    lift_m: 50.0,
+                    save_pct: 1.2,
+                    dt_ideal_s: 1.2 * 1.2 * cost,
+                    dt_fixed_s: 1.2 * 1.2 * cost * 1.5,
+                },
+                LiftStep {
+                    lift_m: 100.0,
+                    save_pct: 2.2,
+                    dt_ideal_s: 2.2 * 2.2 * cost,
+                    dt_fixed_s: 2.2 * 2.2 * cost * 1.5,
+                },
+                LiftStep {
+                    lift_m: 150.0,
+                    save_pct: 3.0,
+                    dt_ideal_s: 3.0 * 3.0 * cost,
+                    dt_fixed_s: 3.0 * 3.0 * cost * 1.5,
+                },
+            ],
+        };
+        let profile = FuelSaveProfile {
+            curve: vec![
+                CurvePoint {
+                    save_pct: 0.0,
+                    dt_ideal_s: 0.0,
+                    dt_fixed_s: 0.0,
+                },
+                CurvePoint {
+                    save_pct: 18.0,
+                    dt_ideal_s: 1.5,
+                    dt_fixed_s: 2.5,
+                },
+            ],
+            s_max: 18.0,
+            ranked_zones: vec![
+                make_zone(1, "Inner Loop", 0.012),
+                make_zone(2, "The Ninety", 0.015),
+                make_zone(3, "The Heel", 0.020),
+                make_zone(4, "Turn 11", 0.024),
+                make_zone(5, "The Chute", 0.028),
+                make_zone(6, "The Toe", 0.035),
+            ],
+            uses_energy: true,
+            lap_burn: 4.4,
+            wot_burn_rate: 0.08,
+        };
+
+        let cues = profile.zones_for_target(4.0);
+        assert!(
+            cues.len() <= 3,
+            "zones_for_target must allocate across at most 3 spoken zones: {cues:?}"
+        );
+        let sum_pct: f64 = cues.iter().map(|c| c.save_pct).sum();
+        assert!(
+            sum_pct >= 3.9,
+            "top 3 spoken zones must sum to the 4.0% target (not truncate after spreading across 6 zones): sum={sum_pct:.2}% cues={cues:?}"
+        );
     }
 }

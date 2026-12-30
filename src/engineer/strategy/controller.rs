@@ -1290,40 +1290,47 @@ fn fmt_pct_for_tts(pct: f64) -> String {
     }
 }
 
-fn localize_zone_name(z: &ZoneCue, lang: &str) -> String {
-    if is_japanese(lang) {
-        if !z.name.contains(|c: char| c.is_ascii_alphabetic()) && !z.name.trim().is_empty() {
-            return z.name.clone();
-        }
-        return t!("radio.fuel_save_turn": lang, n = z.turn_index);
-    }
-    if z.name.trim().is_empty() || z.name.to_ascii_lowercase().starts_with("braking zone ") {
-        return t!("radio.fuel_save_turn": lang, n = z.turn_index);
-    }
-    z.name.clone()
+/// Unmapped telemetry braking-zone indices (`"braking zone N"`) skip flat-out corners and do not
+/// correspond to official circuit turn numbers — never relabel them as `"Turn N"`.
+fn is_unnamed_braking_zone(z: &ZoneCue) -> bool {
+    let trimmed = z.name.trim();
+    trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("braking zone ")
 }
 
-fn localize_zones_for_tts(zones: &[ZoneCue], lang: &str) -> Option<String> {
-    if zones.is_empty() {
+fn localize_zone_name(z: &ZoneCue, lang: &str) -> Option<String> {
+    if is_unnamed_braking_zone(z) {
         return None;
     }
     if is_japanese(lang) {
-        let parts: Vec<String> = zones
-            .iter()
-            .take(3)
-            .map(|z| {
-                let label = localize_zone_name(z, lang);
-                format!("{label}で{:.0}メートル", z.lift_m)
-            })
-            .collect();
-        return Some(parts.join("、"));
+        if !z.name.contains(|c: char| c.is_ascii_alphabetic()) {
+            return Some(z.name.clone());
+        }
+        return Some(t!("radio.fuel_save_turn": lang, n = z.turn_index));
     }
+    Some(z.name.clone())
+}
+
+fn localize_zones_for_tts(zones: &[ZoneCue], lang: &str) -> Option<String> {
     let parts: Vec<String> = zones
         .iter()
+        .filter_map(|z| {
+            let label = localize_zone_name(z, lang)?;
+            Some(if is_japanese(lang) {
+                format!("{label}で{:.0}メートル", z.lift_m)
+            } else {
+                format!("{label} {:.0} m", z.lift_m)
+            })
+        })
         .take(3)
-        .map(|z| format!("{} {:.0} m", localize_zone_name(z, lang), z.lift_m))
         .collect();
-    Some(parts.join(", "))
+    if parts.is_empty() {
+        return None;
+    }
+    Some(if is_japanese(lang) {
+        parts.join("、")
+    } else {
+        parts.join(", ")
+    })
 }
 
 fn append_fuel_cue_suffixes(base: String, cue: &FuelSaveCue, lang: &str) -> String {
@@ -1389,6 +1396,7 @@ fn fuel_save_moment_text(kind: &FuelSaveSpeechKind) -> String {
     let fmt_zones = |zones: &[ZoneCue]| {
         zones
             .iter()
+            .filter(|z| !is_unnamed_braking_zone(z))
             .take(3)
             .map(|z| format!("{} ({:.0} m early)", z.name, z.lift_m))
             .collect::<Vec<_>>()
@@ -4364,26 +4372,66 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_braking_zone_is_localized_for_non_english_tts() {
+    fn unnamed_braking_zone_omits_fake_turn_number_and_uses_no_zones_fallback() {
+        use super::super::SaveGoal;
+        use crate::engineer::strategy::fuel_tracker::FuelSaveCue;
         use crate::engineer::tool::derived::fuel_save::ZoneCue;
 
-        let zones = vec![ZoneCue {
-            turn_index: 3,
-            name: "braking zone 3".into(),
-            lift_m: 150.0,
+        let unnamed = vec![ZoneCue {
+            turn_index: 2,
+            name: "braking zone 2".into(),
+            lift_m: 50.0,
             save_pct: 2.0,
         }];
-        let de = localize_zones_for_tts(&zones, "de").expect("de zone");
-        assert!(
-            !de.contains("braking zone"),
-            "German fallback must localize 'braking zone 3' instead of speaking English: {de}"
+        for lang in ["en", "de", "es", "ja"] {
+            assert_eq!(
+                localize_zones_for_tts(&unnamed, lang),
+                None,
+                "unmapped braking zone must not invent fake Turn N in {lang}"
+            );
+            let cue = FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 2,
+                save_pct: 3.8,
+                target_burn: 4.23,
+                uses_energy: true,
+                zones: unnamed.clone(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: None,
+            };
+            let fb = fuel_save_fallback_text(&FuelSaveSpeechKind::Initiate(cue.clone()), lang);
+            assert!(
+                !fb.to_ascii_lowercase().contains("braking zone")
+                    && !fb.contains("Turn 2")
+                    && !fb.contains("Kurve 2")
+                    && !fb.contains("curva 2"),
+                "unmapped fallback in {lang} must use no_zones phrasing without fake Turn 2: {fb}"
+            );
+            let moment = fuel_save_moment_text(&FuelSaveSpeechKind::Initiate(cue));
+            assert!(
+                !moment.to_ascii_lowercase().contains("braking zone"),
+                "Motivation prompt must omit unmapped braking zone indices: {moment}"
+            );
+        }
+
+        // Mapped track corners keep real names in Latin scripts and localize to real turn numbers in Japanese.
+        let mapped = vec![ZoneCue {
+            turn_index: 2,
+            name: "Variante della Roggia".into(),
+            lift_m: 100.0,
+            save_pct: 2.0,
+        }];
+        assert_eq!(
+            localize_zones_for_tts(&mapped, "en").as_deref(),
+            Some("Variante della Roggia 100 m")
         );
-        assert!(de.contains("3"), "German fallback should retain turn number: {de}");
-        let es = localize_zones_for_tts(&zones, "es").expect("es zone");
+        let ja = localize_zones_for_tts(&mapped, "ja").expect("ja mapped turn");
         assert!(
-            !es.contains("braking zone"),
-            "Spanish fallback must localize 'braking zone 3' instead of speaking English: {es}"
+            !ja.chars().any(|c| c.is_ascii_alphabetic()),
+            "Japanese mapped fallback must have no ASCII letters: {ja}"
         );
+        assert!(ja.contains('2'), "Japanese mapped fallback keeps real turn index: {ja}");
     }
 
     #[test]
