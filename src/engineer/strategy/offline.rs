@@ -4229,6 +4229,10 @@ fn benchmark_pr2_fuel_saving_recordings() {
                                 FuelSaveSpeechKind::Aborted => {
                                     row.events.push(format!("L{current_lap}: ABORTED"))
                                 }
+                                FuelSaveSpeechKind::OrderConflict(cue) => row.events.push(format!(
+                                    "L{current_lap}: ORDER_CONFLICT({:.1}%)",
+                                    cue.save_pct
+                                )),
                             }
                         }
                     }

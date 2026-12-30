@@ -80,6 +80,7 @@ pub enum FuelSaveSpeechKind {
     SilentIgnoreBackoff,
     TargetBanked,
     Aborted,
+    OrderConflict(FuelSaveCue),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +107,10 @@ pub enum StrategySpeechKind {
     MixedCompounds {
         front: String,
         rear: String,
+    },
+    PostStopFuelTarget {
+        stint: u32,
+        target: super::orders::StintFuelTarget,
     },
     PitPrepFailed {
         fields: Vec<String>,
@@ -191,6 +196,22 @@ impl StrategySpeechKind {
                 let rear = localize_compound_for_tts(rear, lang);
                 t!("radio.strategy_mixed_compounds": lang, front = front, rear = rear)
             }
+            Self::PostStopFuelTarget { target, .. } => match target {
+                super::orders::StintFuelTarget::Auto { .. } => {
+                    t!("radio.strategy_post_stop_fuel_auto": lang).to_owned()
+                }
+                super::orders::StintFuelTarget::Push => {
+                    t!("radio.strategy_post_stop_fuel_push": lang).to_owned()
+                }
+                super::orders::StintFuelTarget::SavePct(pct) => {
+                    let pct = fmt_pct_for_tts(*pct);
+                    t!("radio.strategy_post_stop_fuel_save_pct": lang, pct = pct)
+                }
+                super::orders::StintFuelTarget::TargetBurn(burn) => {
+                    let burn = format!("{burn:.2}");
+                    t!("radio.strategy_post_stop_fuel_target_burn": lang, burn = burn)
+                }
+            },
             Self::PitPrepFailed { fields } => {
                 if fields.is_empty() {
                     t!("radio.pit_menu_incomplete": lang).to_owned()
@@ -294,6 +315,10 @@ impl StrategySpeechKind {
             ),
             Self::MixedCompounds { front, rear } => format!(
                 "Warning: car exited pits on mixed compounds, {front} front and {rear} rear."
+            ),
+            Self::PostStopFuelTarget { stint, target } => format!(
+                "Pit exit fuel plan update for stint {stint}: active fuel target is {}.",
+                super::orders::target_text(*target)
             ),
             Self::PitPrepFailed { fields } => {
                 if fields.is_empty() {
@@ -419,6 +444,8 @@ pub struct StrategyController {
     cancelled_stop_lap: Option<(u32, u32)>,
     reported_suspension_pct: Option<u32>,
     warned_mixed_pit_stops: Option<u32>,
+    prev_stint_had_fuel_order: bool,
+    announced_post_stop_stint: Option<u32>,
 }
 
 impl StrategyController {
@@ -445,6 +472,8 @@ impl StrategyController {
             cancelled_stop_lap: None,
             reported_suspension_pct: None,
             warned_mixed_pit_stops: None,
+            prev_stint_had_fuel_order: false,
+            announced_post_stop_stint: None,
         }
     }
 
@@ -535,6 +564,39 @@ impl StrategyController {
                         None,
                     )));
                 }
+            }
+            // 2b. State the active fuel target after exiting pits when the previous stint had an
+            // explicit/non-default fuel order or the new stint carries a non-default target.
+            let new_stint = tick.race.pit_stops.saturating_add(1);
+            let new_target = tick.orders.resolve_stint_target(new_stint, false);
+            let had_prev_order = std::mem::replace(&mut self.prev_stint_had_fuel_order, false);
+            if self.announced_post_stop_stint != Some(new_stint)
+                && (had_prev_order || new_target != super::orders::StintFuelTarget::default())
+            {
+                self.announced_post_stop_stint = Some(new_stint);
+                if tick.strategy_calls {
+                    events.push(ControllerEvent::Speak(self.speech(
+                        tick,
+                        StrategySpeechKind::PostStopFuelTarget {
+                            stint: new_stint,
+                            target: new_target,
+                        },
+                        CallPriority::Normal,
+                        CallDeadline::AfterLaps(2),
+                        vec![InvalidateTag::OurPitStop],
+                        None,
+                    )));
+                }
+            }
+        }
+
+        if !tick.race.in_pit_lane {
+            let current_stint = tick.race.pit_stops.saturating_add(1);
+            if tick.orders.stint_fuel.contains_key(&current_stint)
+                || tick.orders.resolve_stint_target(current_stint, false)
+                    != super::orders::StintFuelTarget::default()
+            {
+                self.prev_stint_had_fuel_order = true;
             }
         }
 
@@ -1187,6 +1249,18 @@ impl StrategyController {
                         )));
                     }
                 }
+                FuelSaveEvent::OrderConflict { cue, .. } => {
+                    if speak_fuel {
+                        events.push(ControllerEvent::Speak(self.speech(
+                            tick,
+                            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OrderConflict(cue)),
+                            CallPriority::Normal,
+                            CallDeadline::AfterLaps(2),
+                            vec![InvalidateTag::OurPitStop],
+                            None,
+                        )));
+                    }
+                }
                 FuelSaveEvent::SyncAdoption(adopted) => {
                     events.push(ControllerEvent::SetAutoSaveAdopted(adopted));
                 }
@@ -1380,6 +1454,10 @@ fn fuel_save_fallback_text(kind: &FuelSaveSpeechKind, lang: &str) -> String {
         }
         FuelSaveSpeechKind::TargetBanked => t!("radio.fuel_save_target_banked": lang).to_owned(),
         FuelSaveSpeechKind::Aborted => t!("radio.fuel_save_aborted": lang).to_owned(),
+        FuelSaveSpeechKind::OrderConflict(cue) => {
+            let pct = fmt_pct_for_tts(cue.save_pct);
+            t!("radio.fuel_save_order_conflict": lang, pct = pct)
+        }
     }
 }
 
@@ -1493,6 +1571,10 @@ fn fuel_save_moment_text(kind: &FuelSaveSpeechKind) -> String {
         FuelSaveSpeechKind::Aborted => {
             "Fuel saving aborted due to strategy shift: back to normal push pace.".into()
         }
+        FuelSaveSpeechKind::OrderConflict(cue) => format!(
+            "Active push order conflict on stint {}: staying flat out forces an extra stop, while saving {:.1}% avoids it. Warn the pilot once and ask if they want to save fuel instead.",
+            cue.stint, cue.save_pct
+        ),
     }
 }
 
@@ -2528,6 +2610,33 @@ mod tests {
                 front: "Wet".into(),
                 rear: "Medium".into(),
             },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::Auto { max_save_pct: None },
+            },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::Push,
+            },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::SavePct(5.0),
+            },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::TargetBurn(2.45),
+            },
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OrderConflict(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 2,
+                save_pct: 5.0,
+                target_burn: 2.47,
+                uses_energy: false,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: Some(24.0),
+            })),
             StrategySpeechKind::PitPrepFailed {
                 fields: vec!["tyres".into()],
             },
@@ -2916,6 +3025,33 @@ mod tests {
                 front: "Wet".into(),
                 rear: "Medium".into(),
             },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::Auto { max_save_pct: None },
+            },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::Push,
+            },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::SavePct(5.0),
+            },
+            StrategySpeechKind::PostStopFuelTarget {
+                stint: 2,
+                target: super::super::orders::StintFuelTarget::TargetBurn(2.45),
+            },
+            StrategySpeechKind::FuelSave(FuelSaveSpeechKind::OrderConflict(FuelSaveCue {
+                goal: SaveGoal::SkipFinalSplash,
+                stint: 2,
+                save_pct: 5.0,
+                target_burn: 2.47,
+                uses_energy: false,
+                zones: Vec::new(),
+                motor_map_step_up: false,
+                short_shift_rpm: None,
+                gain_s: Some(24.0),
+            })),
             StrategySpeechKind::PitPrepFailed {
                 fields: vec!["fuel".into(), "tyres".into()],
             },
@@ -5267,6 +5403,67 @@ mod tests {
                 }
             )),
             "same-stint previous-lap StayOut snapshot must still be accepted: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn pit_exit_announces_active_fuel_target_after_non_default_order() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Stint 1 had an explicit 6% save order; default_fuel is Auto.
+        let mut s1 = base_tick(30);
+        s1.orders
+            .stint_fuel
+            .insert(1, super::super::orders::StintFuelTarget::SavePct(6.0));
+        let _ = ctrl.tick(&s1);
+
+        // Pit stop completes into Stint 2 (stint 1 cleared by orders.on_pit_stop_finished(2)).
+        let mut in_pit = base_tick(30);
+        in_pit.race.in_pit_lane = true;
+        let _ = ctrl.tick(&in_pit);
+
+        let mut exit = base_tick(31);
+        exit.race.pit_stops = 1;
+        exit.race.in_pit_lane = false;
+        let ev = ctrl.tick(&exit);
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::PostStopFuelTarget {
+                        stint: 2,
+                        target: super::super::orders::StintFuelTarget::Auto { .. },
+                    },
+                    ..
+                })
+            )),
+            "pit exit after a stint with explicit fuel orders must state stint 2's active target: {ev:?}"
+        );
+
+        // Also announce when `default_fuel = Push` remains active on exit into Stint 3.
+        let mut in_pit2 = base_tick(45);
+        in_pit2.race.pit_stops = 1;
+        in_pit2.race.in_pit_lane = true;
+        in_pit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push;
+        let _ = ctrl.tick(&in_pit2);
+
+        let mut exit2 = base_tick(46);
+        exit2.race.pit_stops = 2;
+        exit2.race.in_pit_lane = false;
+        exit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push;
+        let ev2 = ctrl.tick(&exit2);
+        assert!(
+            ev2.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::PostStopFuelTarget {
+                        stint: 3,
+                        target: super::super::orders::StintFuelTarget::Push,
+                    },
+                    ..
+                })
+            )),
+            "pit exit with active race-wide Push order must state Push on stint 3: {ev2:?}"
         );
     }
 }

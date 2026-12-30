@@ -77,6 +77,10 @@ pub enum FuelSaveEvent {
     AutoBackoff { stint: u32 },
     TargetBanked { stint: u32, clear_adoption: bool },
     Aborted { stint: u32, clear_adoption: bool },
+    OrderConflict {
+        cue: FuelSaveCue,
+        active_target: super::orders::StintFuelTarget,
+    },
     SyncAdoption(bool),
 }
 
@@ -247,6 +251,7 @@ pub struct FuelSaveTracker {
     adopted_snap_at_s: Option<f64>,
     last_abort_snap_at_s: Option<f64>,
     abort_snapshots: u32,
+    conflict_warned_stint: Option<u32>,
 }
 
 impl FuelSaveTracker {
@@ -467,6 +472,7 @@ impl FuelSaveTracker {
                 if was_auto {
                     events.push(FuelSaveEvent::SyncAdoption(false));
                 }
+                self.check_push_order_conflict(tick, current_stint, base_burn, &mut events);
                 return events;
             }
             super::orders::StintFuelTarget::Auto { max_save_pct } => {
@@ -772,6 +778,66 @@ impl FuelSaveTracker {
             self.proposed_this_stint = true;
             events.push(FuelSaveEvent::Proposed { cue });
         }
+    }
+
+    fn check_push_order_conflict(
+        &mut self,
+        tick: &FuelTrackerTick<'_>,
+        current_stint: u32,
+        base_burn: Option<f64>,
+        events: &mut Vec<FuelSaveEvent>,
+    ) {
+        if tick.mode == AutoFuelSaving::Off || self.conflict_warned_stint == Some(current_stint) {
+            return;
+        }
+        let Some(snap) = tick.strategy else {
+            return;
+        };
+        let Some(adv) = snap.advisory_save.as_ref() else {
+            return;
+        };
+        let Move::StayOutSave { goal, plan } = &adv.r#move else {
+            return;
+        };
+        let req_save_pct = plan.save_pct_for(current_stint);
+        if !req_save_pct.is_finite() || req_save_pct <= 0.1 {
+            return;
+        }
+        if let Some(profile) = tick.profile
+            && req_save_pct > profile.s_max + 1e-3
+        {
+            return;
+        }
+        if tick.clean_green_laps_completed < MIN_GREEN_LAPS_INITIATE
+            || adv.held_for < MIN_RESTARTS_INITIATE
+            || adv.expected.p_dry > MAX_P_DRY_GATE
+        {
+            return;
+        }
+        let lead = adv.lead_over_next;
+        let gain_s = lead.map_or(0.0, |l| l.time_s_mean);
+        let pos_gain = lead.map_or(0.0, |l| l.pos_mean);
+        let pos_se = lead.map_or(f64::INFINITY, |l| l.pos_se);
+        let pos_significant = pos_gain > POS_GAIN_Z * pos_se;
+        let gain_clear = (gain_s >= PROPOSE_MIN_GAIN_S && pos_gain >= 0.0)
+            || (pos_gain >= PROPOSE_MIN_POS_GAIN && pos_significant);
+        if !gain_clear {
+            return;
+        }
+        let target_burn = base_burn.map_or(0.0, |b| b * (1.0 - req_save_pct / 100.0));
+        let cue = build_cue(
+            tick,
+            *goal,
+            current_stint,
+            req_save_pct,
+            target_burn,
+            (gain_s >= 1.0).then_some(gain_s),
+        );
+        self.conflict_warned_stint = Some(current_stint);
+        events.push(FuelSaveEvent::OrderConflict {
+            cue,
+            active_target: super::orders::StintFuelTarget::Push,
+        });
     }
 
     fn check_target_banked(&mut self, tick: &FuelTrackerTick<'_>, is_driver_order: bool) -> bool {
@@ -3031,6 +3097,80 @@ mod tests {
             order_tracker.state(),
             FuelSaveState::ActiveDriverOrder,
             "3% outlier stop forecast must not disable final_stint_fuel on the final stint"
+        );
+    }
+
+    #[test]
+    fn push_order_emits_one_time_order_conflict_when_saving_avoids_splash() {
+        let mut tracker = FuelSaveTracker::new();
+        let profile = test_profile();
+        let mut orders = DriverStrategyOrders::default();
+        orders.default_fuel = StintFuelTarget::Push;
+
+        let mut plan = StintFuelPlan::new();
+        plan.by_stint.insert(2, 5.0);
+        let mut adv = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::SkipFinalSplash,
+                plan,
+            },
+            0.0,
+            24.0,
+            2,
+            None,
+        );
+        adv.lead_over_next = Some(LeadDelta {
+            pos_mean: 1.6,
+            pos_se: 0.2,
+            time_s_mean: 24.0,
+            time_s_se: 1.5,
+        });
+        let snap = StrategySnapshot {
+            at_s: 3600.0,
+            root_lap: 36,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![plan_summary(
+                Move::StayOut,
+                0.0,
+                0.0,
+                2,
+                Some(StopForecast {
+                    share: 0.95,
+                    lap_p10: 54,
+                    lap_median: 55,
+                    lap_p90: 55,
+                    compound: Compound::from_name("Medium"),
+                    compound_share: 1.0,
+                    tyre_action: StopTyreAction::Keep,
+                }),
+            )],
+            advisory_save: Some(adv),
+            rivals: Vec::new(),
+        };
+
+        let tick1 = make_tick(36, 1, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+        let ev1 = tracker.tick(&tick1);
+        assert!(
+            ev1.iter().any(|e| matches!(
+                e,
+                FuelSaveEvent::OrderConflict {
+                    active_target: StintFuelTarget::Push,
+                    ..
+                }
+            )),
+            "active Push order hiding an avoidable splash stop must emit OrderConflict: {ev1:?}"
+        );
+
+        // Must NOT repeat on subsequent ticks of the same stint.
+        let tick2 = make_tick(37, 1, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+        let ev2 = tracker.tick(&tick2);
+        assert!(
+            ev2.is_empty(),
+            "OrderConflict must fire at most once per stint: {ev2:?}"
         );
     }
 }

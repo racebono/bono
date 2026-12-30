@@ -212,21 +212,25 @@ fn schedule_tool_def(input_schema: serde_json::Value) -> ToolDef {
     }
 }
 
-fn adjust_strategy_tool_def(has_strategy_engine: bool) -> Option<ToolDef> {
+fn adjust_strategy_tool_def(has_strategy_engine: bool, race_wide: bool) -> Option<ToolDef> {
     has_strategy_engine.then(|| ToolDef {
         name: AdjustStrategyTool::NAME.into(),
         description: AdjustStrategyTool::description(),
-        input_schema: AdjustStrategyTool::input_schema(),
+        input_schema: if race_wide {
+            AdjustStrategyTool::input_schema()
+        } else {
+            AdjustStrategyTool::stint_only_input_schema()
+        },
     })
 }
 
-/// Easy's local tools for BYOK providers: `pit` when the session `has_pit`, `adjust_strategy`
-/// when `has_strategy_engine`, plus simple `schedule` (no `condition` triggers, no `replace`, no
-/// `escalate`).
+/// Easy's local tools for BYOK providers: `pit` when the session `has_pit`, current-stint-only
+/// `adjust_strategy` when `has_strategy_engine`, plus simple `schedule` (no `condition` triggers,
+/// no `replace`, no `escalate`).
 pub fn build_byok_tools(has_pit: bool, has_strategy_engine: bool) -> Vec<ToolDef> {
     pit_tool_def(has_pit)
         .into_iter()
-        .chain(adjust_strategy_tool_def(has_strategy_engine))
+        .chain(adjust_strategy_tool_def(has_strategy_engine, false))
         .chain([schedule_tool_def(ScheduleTool::simple_input_schema())])
         .collect()
 }
@@ -283,7 +287,7 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
         .chain([escalate])
         .collect();
     let score_custom_plan = has_strategy_engine.then(score_custom_plan_tool_def);
-    let adjust_strategy = adjust_strategy_tool_def(has_strategy_engine);
+    let adjust_strategy = adjust_strategy_tool_def(has_strategy_engine, true);
     let hard = (score_custom_plan.into_iter())
         .chain(adjust_strategy)
         .chain([sql, track, schema])
@@ -513,5 +517,34 @@ mod tests {
         assert!(!names(&without.easy).contains(&"adjust_strategy"));
         assert!(!names(&without.hard).contains(&"adjust_strategy"));
         assert!(!names(&build_byok_tools(true, false)).contains(&"adjust_strategy"));
+    }
+
+    #[test]
+    fn easy_adjust_strategy_schema_omits_race_wide_fuel_fields() {
+        let find_schema = |defs: &[ToolDef]| {
+            defs.iter()
+                .find(|d| d.name == "adjust_strategy")
+                .expect("adjust_strategy present")
+                .input_schema
+                .clone()
+        };
+        let tools = build_tools(true, true);
+        for easy_schema in [
+            find_schema(&tools.easy),
+            find_schema(&build_byok_tools(true, true)),
+        ] {
+            let props = easy_schema["properties"].as_object().unwrap();
+            assert!(!props.contains_key("default_fuel"), "{easy_schema}");
+            assert!(!props.contains_key("final_stint_fuel"), "{easy_schema}");
+            let item_props = easy_schema["properties"]["stint_fuel"]["items"]["properties"]
+                .as_object()
+                .unwrap();
+            assert!(!item_props.contains_key("stint"), "{easy_schema}");
+        }
+
+        let hard_schema = find_schema(&tools.hard);
+        let hard_props = hard_schema["properties"].as_object().unwrap();
+        assert!(hard_props.contains_key("default_fuel"));
+        assert!(hard_props.contains_key("final_stint_fuel"));
     }
 }

@@ -4800,7 +4800,10 @@ fn byok_tools(
         tools.insert(PitTool::NAME, pit_tool.clone());
     }
     if tool.has_strategy_engine() {
-        tools.insert(AdjustStrategyTool::NAME, AdjustStrategyTool::new(tool.clone()));
+        tools.insert(
+            AdjustStrategyTool::NAME,
+            tool::StintOnlyAdjustStrategyTool(AdjustStrategyTool::new(tool.clone())),
+        );
     }
     tools
 }
