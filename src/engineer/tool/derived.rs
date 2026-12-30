@@ -1160,9 +1160,10 @@ impl Data {
                     None => None,
                 };
                 match fuel_stint {
-                    Some((vehicle, stint_text)) => {
-                        Some((vehicle, feed::strategy_now_line(&searched, Some(&stint_text))))
-                    }
+                    Some((vehicle, stint_text)) => Some((
+                        vehicle,
+                        feed::strategy_now_line(&searched, session_time_s, Some(&stint_text)),
+                    )),
                     None => scalar::<i64>(
                         conn,
                         "SELECT vehicle_id FROM cars_now WHERE is_player = 1",
@@ -1170,7 +1171,10 @@ impl Data {
                     )?
                     .map(|vehicle| {
                         let stint = strategy.as_ref().map(|(_, line)| line.as_str());
-                        (vehicle, feed::strategy_now_line(&searched, stint))
+                        (
+                            vehicle,
+                            feed::strategy_now_line(&searched, session_time_s, stint),
+                        )
                     }),
                 }
             }
@@ -12962,7 +12966,8 @@ mod tests {
         let line = (out.lines())
             .find(|line| line.starts_with("STRATEGY_NOW "))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(line.starts_with("STRATEGY_NOW #1 "), "{line}");
+        assert!(line.starts_with("STRATEGY_NOW root L"), "{line}");
+        assert!(line.contains(" | #1 "), "{line}");
         assert!(line.contains(" | stint now: VE "), "{line}");
         let fuel_plan_rows = query(
             &engineer,

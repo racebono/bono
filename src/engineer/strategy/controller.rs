@@ -1028,6 +1028,56 @@ impl StrategyController {
             }
         }
 
+        // 5b. Deterministic lap-0 staged-stop fallback: if a stop was already staged for this lap
+        // and no fresh lap-N `StayOut` snapshot has superseded it, issue "box this lap" even if
+        // the current lap's strategy root has not settled yet.
+        let fresh_stay_out_this_lap = fresh_strategy.is_some_and(|snap| {
+            snap.root_lap == tick.race.lap
+                && snap.plans.first().is_some_and(|p| p.r#move.stays_out())
+        });
+        if !prepared_this_tick
+            && !fresh_stay_out_this_lap
+            && !tick.past_pit_entry
+            && self.staged_stop_lap == Some(tick.race.lap)
+            && self.urgent_box_lap != Some((tick.race.lap, tick.race.pit_stops))
+            && self.cancelled_stop_lap != Some((tick.race.lap, tick.race.pit_stops))
+            && let Some(mut setup) = self.staged_setup.clone()
+        {
+            setup.for_this_lap = true;
+            let compound = setup_compound_name(&setup);
+            self.urgent_box_lap = Some((tick.race.lap, tick.race.pit_stops));
+            self.stop_requested = true;
+            self.staged_setup = Some(setup.clone());
+            self.flip_tracker
+                .commit(Some("box now (staged)".into()), None, None);
+            let speech = tick.strategy_calls.then(|| {
+                self.speech(
+                    tick,
+                    StrategySpeechKind::BoxNow {
+                        compound,
+                        reason: BoxReason::Strategy,
+                    },
+                    CallPriority::Urgent,
+                    CallDeadline::PitEntryThisLap,
+                    vec![InvalidateTag::OurPitStop],
+                    None,
+                )
+            });
+            if tick.auto_prepare {
+                events.push(ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    fallback_plans: Vec::new(),
+                    fuel_only: false,
+                    press_anyway: true,
+                    forbid_no_change: false,
+                    speech,
+                });
+                prepared_this_tick = true;
+            } else if let Some(speech) = speech {
+                events.push(ControllerEvent::Speak(speech));
+            }
+        }
+
         // 6. Lap-end ToFinish fuel top-up while a stop is staged (no duplicate speech).
         if !prepared_this_tick
             && lap_ended
@@ -5464,6 +5514,155 @@ mod tests {
                 })
             )),
             "pit exit with active race-wide Push order must state Push on stint 3: {ev2:?}"
+        );
+    }
+
+    #[test]
+    fn staged_stop_fires_box_this_lap_on_stop_lap_without_fresh_root() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Stage a lap-30 stop on lap 27 via ApproachingStop.
+        let mut t27 = base_tick(27);
+        t27.strategy = Some(StrategySnapshot {
+            at_s: 2500.0,
+            root_lap: 27,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 30,
+                lap_p10: 29,
+                lap_p90: 31,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev27 = ctrl.tick(&t27);
+        assert!(
+            ev27.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::ApproachingStop { laps_until: 3, .. },
+                        ..
+                    }),
+                    ..
+                }
+            )),
+            "expected ApproachingStop on lap 27: {ev27:?}"
+        );
+
+        // Advance to lap 30 with no fresh lap-30 snapshot (`None`, simulating a slow search).
+        let mut t30 = base_tick(30);
+        t30.strategy = None;
+        let ev30 = ctrl.tick(&t30);
+        assert!(
+            ev30.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    press_anyway: true,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow { .. },
+                        strategy_move_id: None,
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap
+            )),
+            "staged stop must fire BoxNow on lap 30 even without a fresh root: {ev30:?}"
+        );
+
+        // Subsequent tick on lap 30 must not fire a duplicate BoxNow.
+        let ev30_again = ctrl.tick(&t30);
+        assert!(
+            !ev30_again.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow { .. },
+                        ..
+                    }),
+                    ..
+                } | ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::BoxNow { .. },
+                    ..
+                })
+            )),
+            "staged lap-0 BoxNow must only fire once per (lap, pit_stops): {ev30_again:?}"
+        );
+    }
+
+    #[test]
+    fn fresh_stay_out_on_stop_lap_suppresses_staged_lap0_call() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Stage a lap-30 stop on lap 27.
+        let mut t27 = base_tick(27);
+        t27.strategy = Some(StrategySnapshot {
+            at_s: 2500.0,
+            root_lap: 27,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 30,
+                lap_p10: 29,
+                lap_p90: 31,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let _ = ctrl.tick(&t27);
+
+        // On lap 30, a fresh lap-30 StayOut snapshot says the stop shifted to lap 32.
+        let mut t30 = base_tick(30);
+        t30.strategy = Some(StrategySnapshot {
+            at_s: 2800.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay_plan(Some(StopForecast {
+                lap_median: 32,
+                lap_p10: 31,
+                lap_p90: 33,
+                share: 0.95,
+                compound: medium(),
+                compound_share: 0.95,
+                tyre_action: StopTyreAction::FullSet,
+            }))],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev30 = ctrl.tick(&t30);
+        assert!(
+            !ev30.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak {
+                    setup,
+                    speech: Some(StrategySpeech {
+                        kind: StrategySpeechKind::BoxNow { .. },
+                        ..
+                    }),
+                    ..
+                } if setup.for_this_lap
+            )),
+            "fresh lap-30 StayOut snapshot must suppress staged lap-0 BoxNow: {ev30:?}"
         );
     }
 }

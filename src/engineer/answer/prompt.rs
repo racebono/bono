@@ -547,4 +547,27 @@ mod tests {
         assert!(hard_props.contains_key("default_fuel"));
         assert!(hard_props.contains_key("final_stint_fuel"));
     }
+
+    #[test]
+    fn prompts_document_fuel_plan_now_and_forbid_hardcoded_scheduled_fuel_targets() {
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::default());
+        assert!(
+            prompts.hard.contains("fuel_plan_now"),
+            "hard prompt must document fuel_plan_now for schedule conditions"
+        );
+        assert!(
+            prompts.hard.contains("active target")
+                && prompts.hard.to_lowercase().contains("hardcode"),
+            "hard prompt must forbid hardcoding numeric fuel targets in schedules"
+        );
+        assert!(
+            prompts.easy.contains("active target")
+                && prompts.easy.to_lowercase().contains("hardcode"),
+            "easy prompt must forbid hardcoding numeric fuel targets in schedules"
+        );
+        assert!(
+            prompts.hard.contains("root L") && prompts.easy.contains("root L"),
+            "both prompts must document STRATEGY_NOW root lap and age freshness"
+        );
+    }
 }

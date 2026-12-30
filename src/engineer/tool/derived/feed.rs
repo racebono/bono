@@ -2552,11 +2552,24 @@ fn rival_text(rival: &RivalStopSummary) -> String {
 /// The most rivals `STRATEGY_NOW` names: the ones stopping soonest
 const STRATEGY_NOW_RIVALS: usize = 3;
 
-/// `quick`'s `STRATEGY_NOW`, on one line: the search's plans, best first; the rivals stopping
-/// soonest; and `stint`, the stint's fuel and energy outlook (`STRATEGY`'s), for the levels a stop
-/// leaves with, which the search doesn't give
-pub(super) fn strategy_now_line(strategy: &StrategySnapshot, stint: Option<&str>) -> String {
-    let mut parts = strategy.plans.iter().map(plan_text).collect::<Vec<_>>();
+/// `quick`'s `STRATEGY_NOW`, on one line: the root lap and age; the search's plans, best first;
+/// the rivals stopping soonest; and `stint`, the stint's fuel and energy outlook (`STRATEGY`'s or
+/// `FuelPlan`'s), for the levels a stop leaves with, which the search doesn't give
+pub(super) fn strategy_now_line(
+    strategy: &StrategySnapshot,
+    now_s: Option<f64>,
+    stint: Option<&str>,
+) -> String {
+    let root_header = match now_s.filter(|t| t.is_finite()) {
+        Some(now) => {
+            let age = (now - strategy.at_s).max(0.0);
+            format!("root L{}, {:.0}s old", strategy.root_lap, age)
+        }
+        None => format!("root L{}", strategy.root_lap),
+    };
+    let mut parts = Vec::with_capacity(strategy.plans.len() + 3);
+    parts.push(root_header);
+    parts.extend(strategy.plans.iter().map(plan_text));
     if let Some(adv) = &strategy.advisory_save {
         parts.push(format!("advisory save: {}", plan_text(adv)));
     }
@@ -3589,9 +3602,9 @@ mod tests {
         let stint = "fuel 2.50 L/lap, 20.0 laps left, out during lap 31 | to the flag 13.8 laps, \
                      34.5 L: 8.8 laps short on fuel, boxing at the end of this lap leave with 30.0 L";
         assert_eq!(
-            strategy_now_line(&strategy, Some(stint)),
+            strategy_now_line(&strategy, Some(strategy.at_s), Some(stint)),
             format!(
-                "#1 stay out: P3.2 (P3–P5) in class, 41.0 laps; ahead of the next by +0.40 places \
+                "root L12, 0s old | #1 stay out: P3.2 (P3–P5) in class, 41.0 laps; ahead of the next by +0.40 places \
                  (±0.10) and +3.2 s (±1.1); has led 2 restarts in a row; then we stop ~L31 \
                  (L29–L33) in 80% of races, Medium 70% \
                  | #2 box now: new Medium, fuel to the flag: P3.6 (P3–P5) in class, 41.0 laps, \
@@ -3607,9 +3620,56 @@ mod tests {
             rivals: vec![rival(4, None)],
             ..strategy
         };
-        let line = strategy_now_line(&strategy, None);
+        let line = strategy_now_line(&strategy, None, None);
+        assert!(line.starts_with("root L12 | "), "{line}");
         assert!(line.ends_with("runs dry in 1.5% of races"), "{line}");
         assert!(!line.contains("rival") && !line.contains("stint"), "{line}");
+    }
+
+    #[test]
+    fn strategy_now_line_includes_root_lap_and_age() {
+        let strategy = StrategySnapshot {
+            at_s: 3000.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![PlanSummary {
+                rank: 1,
+                r#move: Move::StayOut,
+                expected: Expected {
+                    races: 512,
+                    pos_mean: 3.0,
+                    pos_p10: 2.0,
+                    pos_p90: 4.0,
+                    laps_mean: 56.0,
+                    time_s_mean: 5400.0,
+                    time_s_p10: 5390.0,
+                    time_s_p90: 5410.0,
+                    p_dry: 0.0,
+                    p_out_of_tyres: 0.0,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 1,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let line = strategy_now_line(&strategy, Some(strategy.at_s + 14.2), Some("fuel 2.60 L/lap"));
+        assert!(
+            line.starts_with("root L30, 14s old | "),
+            "STRATEGY_NOW must prefix root lap and age: {line}"
+        );
     }
 
     #[test]
