@@ -406,7 +406,10 @@ fn apply_args(
     }
     let stint_fuel_unchanged = matches!(args.stint_fuel, Patch::Unchanged);
     let default_fuel_set = matches!(args.default_fuel, Patch::Set(_));
-    let final_stint_fuel_set = matches!(args.final_stint_fuel, Patch::Set(_));
+    let final_stint_fuel_set = matches!(
+        args.final_stint_fuel,
+        Patch::Set(ref arg) if !matches!(arg.mode, FuelMode::Clear)
+    );
     match args.stint_fuel {
         Patch::Unchanged => {}
         Patch::Clear => orders.stint_fuel.clear(),
@@ -1015,7 +1018,7 @@ mod tests {
 
         // 3. Stale stint-1 snapshot (root_pit_stops: 0 while current_stint == 2) must NOT treat
         //    stint 2 as final and expose default_fuel=Push.
-        let mut stale_snap = final_stint_snap;
+        let mut stale_snap = final_stint_snap.clone();
         stale_snap.root_pit_stops = 0;
         engineer.set_strategy_and_stint_for_test(2, stale_snap);
         hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
@@ -1035,6 +1038,54 @@ mod tests {
             engineer.orders().resolve_stint_target(2, false),
             StintFuelTarget::default(),
             "stale stint-1 snapshot must not clear non-final synthetic Auto pin on stint 2"
+        );
+
+        // 4. Clearing final_stint_fuel via `{"mode": "clear"}` on final stint 2 under
+        //    default_fuel=Push must behave identically to `null` (preserving the synthetic Auto
+        //    pin in both two-call and same-call flows so default_fuel=Push does not shadow
+        //    accept_save_plan).
+        engineer.set_strategy_and_stint_for_test(2, final_stint_snap);
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({
+                "default_fuel": { "mode": "push" },
+                "final_stint_fuel": { "mode": "save_pct", "value": 4.0 }
+            }))
+            .await
+            .unwrap();
+        easy_tool
+            .handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+        hard_tool
+            .handle(json!({ "final_stint_fuel": { "mode": "clear" } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(2, true),
+            StintFuelTarget::default(),
+            "follow-up final_stint_fuel clear on final stint 2 must preserve synthetic Auto pin over default_fuel=Push"
+        );
+
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({
+                "default_fuel": { "mode": "push" },
+                "final_stint_fuel": { "mode": "push" }
+            }))
+            .await
+            .unwrap();
+        hard_tool
+            .handle(json!({
+                "accept_save_plan": true,
+                "final_stint_fuel": { "mode": "clear" }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(2, true),
+            StintFuelTarget::default(),
+            "same-call accept_save_plan + final_stint_fuel clear on final stint 2 must keep stint 2 Auto over default_fuel=Push"
         );
     }
 }

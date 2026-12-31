@@ -1583,7 +1583,6 @@ impl StrategyController {
                 let is_final_stint =
                     super::fuel_tracker::active_stay_plan(&tick.orders, fresh_strategy)
                         .is_some_and(super::fuel_tracker::plan_reaches_flag);
-                let needs_splash_manage = !is_final_stint && advisory_skips_splash;
                 let new_target = tick.orders.resolve_stint_target(new_stint, is_final_stint);
                 // Flag-relative `live_margin_laps` is only meaningful on the final stint (or when
                 // a winning feasible `SkipFinalSplash` advisory can stretch this stint to the
@@ -1653,7 +1652,7 @@ impl StrategyController {
                 let has_brief_content = had_prev_order
                     || new_target != super::orders::StintFuelTarget::default()
                     || margin_laps.is_some()
-                    || needs_splash_manage
+                    || advisory_skips_splash
                     || close_rival.is_some()
                     || active_save_pct.is_some();
                 // Always consume the pending pit-exit brief once hold conditions pass (with or
@@ -1685,7 +1684,7 @@ impl StrategyController {
                                         pct,
                                         explicit_order: false,
                                     }
-                                } else if needs_splash_manage
+                                } else if advisory_skips_splash
                                     || margin_laps.is_some_and(|m| m.is_finite() && m < 0.0)
                                 {
                                     PitExitFuelAction::ManageFuel
@@ -1755,6 +1754,12 @@ impl StrategyController {
             || tick.race.aero_damage >= HEAVY_AERO_DAMAGE_THRESHOLD
         {
             let aero_pct = (tick.race.aero_damage * 100.0).round() as u32;
+            let kept_aero = if tick.race.aero_damage_known {
+                aero_pct
+            } else {
+                self.reported_body_damage
+                    .map_or(aero_pct, |(_, prev_aero)| prev_aero.max(aero_pct))
+            };
             let worse = self.reported_body_damage.is_none_or(|(prev_body, prev_aero)| {
                 tick.race.body_damage > prev_body || aero_pct >= prev_aero.saturating_add(3)
             });
@@ -1764,7 +1769,7 @@ impl StrategyController {
                     .is_none_or(|(_, prev_aero)| aero_pct >= prev_aero.saturating_add(3));
             if worse {
                 if emitted_suspension_this_tick {
-                    self.reported_body_damage = Some((tick.race.body_damage, aero_pct));
+                    self.reported_body_damage = Some((tick.race.body_damage, kept_aero));
                     self.pending_body_damage_at_s = None;
                 } else if aero_worsened {
                     if !has_speech_before_damage {
@@ -1795,7 +1800,7 @@ impl StrategyController {
                         }
                     };
                     if now_s - started_s >= AERO_DAMAGE_WAIT_S && !has_speech_before_damage {
-                        self.reported_body_damage = Some((tick.race.body_damage, aero_pct));
+                        self.reported_body_damage = Some((tick.race.body_damage, kept_aero));
                         self.pending_body_damage_at_s = None;
                         if tick.strategy_calls {
                             events.push(ControllerEvent::Speak(self.speech(
@@ -9163,6 +9168,51 @@ mod tests {
             )),
             "new aero 15% arriving during wait must emit single updated call: {ev_w2:?}"
         );
+
+        // 4. Mid-stint stale NULL aero (`aero_damage_known = false`, reading 0.0) during a
+        //    worsening bodywork contact (body 2 -> 3) must preserve prior reported aero (12%) so
+        //    REST recovery at the same 12% does NOT re-announce aero damage.
+        let mut ctrl_mid = StrategyController::new(ProactiveThresholds::default());
+        let mut m0 = base_tick(10);
+        m0.race.session_time_s = 400.0;
+        m0.race.body_damage = 2;
+        m0.race.aero_damage = 0.12;
+        m0.race.aero_damage_known = true;
+        assert!(ctrl_mid.tick(&m0).iter().any(|e| matches!(
+            e,
+            ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::BodyworkDamage { aero_pct: 12, .. })
+        )));
+        let mut m1 = m0.clone();
+        m1.race.session_time_s = 500.0;
+        m1.race.body_damage = 3;
+        m1.race.aero_damage = 0.0;
+        m1.race.aero_damage_known = false;
+        assert!(ctrl_mid.tick(&m1).is_empty());
+        let mut m2 = m1.clone();
+        m2.race.session_time_s = 500.0 + AERO_DAMAGE_WAIT_S;
+        assert!(ctrl_mid.tick(&m2).iter().any(|e| matches!(
+            e,
+            ControllerEvent::Speak(s) if matches!(
+                s.kind,
+                StrategySpeechKind::BodyworkDamage {
+                    body_damage: 3,
+                    aero_pct: 0,
+                    aero_confirmed_zero: false,
+                }
+            )
+        )));
+        let mut m3 = m2.clone();
+        m3.race.session_time_s = 505.0;
+        m3.race.aero_damage = 0.12;
+        m3.race.aero_damage_known = true;
+        let ev_m3 = ctrl_mid.tick(&m3);
+        assert!(
+            !ev_m3.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::BodyworkDamage { .. })
+            )),
+            "REST recovery to unchanged 12% aero after mid-stint NULL contact must not duplicate: {ev_m3:?}"
+        );
     }
 
     #[test]
@@ -9630,6 +9680,45 @@ mod tests {
                     )
                 )),
                 "winning stop-cutting SkipFinalSplash with margin {margin_opt:?} must emit ManageFuel, not Push: {ev_pos:?}"
+            );
+        }
+
+        // 9. Borderline 25-49% splash-risk final stint (`follows.share = 0.35`, `stops_mean = 0.35`,
+        //    so `is_final_stint` is true via `plan_reaches_flag`) with a winning stop-cutting
+        //    SkipFinalSplash (`stops_mean = 0.0`) and positive (+0.7) or missing (None) margin
+        //    must STILL emit ManageFuel rather than Push!
+        for margin_opt in [Some(0.7), None] {
+            let mut ctrl_band = StrategyController::new(ProactiveThresholds::default());
+            let _ = ctrl_band.tick(&pit_in);
+            let mut exit_band = exit.clone();
+            exit_band.live_margin_laps = margin_opt;
+            exit_band.push_margin_laps_to_target = None;
+            exit_band.close_rival_ahead = None;
+            let mut stay_35 = stay_plan(Some(StopForecast {
+                lap_p10: 54,
+                lap_median: 55,
+                lap_p90: 56,
+                share: 0.35,
+                compound: medium(),
+                compound_share: 1.0,
+                tyre_action: StopTyreAction::Keep,
+            }));
+            stay_35.expected.stops_mean = 0.35;
+            exit_band.strategy.as_mut().unwrap().plans = vec![stay_35];
+            let ev_band = ctrl_band.tick(&exit_band);
+            assert!(
+                ev_band.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::Speak(s) if matches!(
+                        s.kind,
+                        StrategySpeechKind::PitExitBrief {
+                            stint: 2,
+                            action: PitExitFuelAction::ManageFuel,
+                            ..
+                        }
+                    )
+                )),
+                "35%-splash final stint with winning SkipFinalSplash and margin {margin_opt:?} must emit ManageFuel: {ev_band:?}"
             );
         }
     }
