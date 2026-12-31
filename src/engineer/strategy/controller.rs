@@ -1413,6 +1413,9 @@ impl StrategyController {
             base_push_burn: tick.base_push_burn,
             uses_energy: tick.uses_energy,
             push_margin_laps_to_target: tick.push_margin_laps_to_target,
+            fuel_left: None,
+            lap_fraction: None,
+            laps_to_flag: None,
             last_lap: tick.last_lap_feedback,
             last_completed_lap: tick.last_completed_lap,
             rival_behind_s: tick.rival_behind_s,
@@ -1567,6 +1570,7 @@ impl StrategyController {
                         )));
                     }
                 }
+                FuelSaveEvent::ProgressUpdate { .. } | FuelSaveEvent::WeakSaveOrder { .. } => {}
                 FuelSaveEvent::SyncAdoption(adopted) => {
                     events.push(ControllerEvent::SetAutoSaveAdopted(adopted));
                 }
