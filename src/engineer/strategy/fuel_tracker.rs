@@ -1046,8 +1046,19 @@ impl FuelSaveTracker {
         //   effective_margin + 0.25`), hold `ActiveAuto` so the driver finishes banking cleanly.
         // - Outside the band (e.g., rain shifting a stop earlier), require 2 distinct post-adoption
         //   snapshots before emitting `Aborted`.
-        let post_adoption_not_saving =
-            !self.awaiting_adopted_snapshot && snap.advisory_save.is_none() && !top_is_save;
+        let has_live_save_in_plans = snap.plans.iter().any(|p| {
+            matches!(
+                p.r#move,
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
+                    ..
+                }
+            )
+        });
+        let post_adoption_not_saving = !self.awaiting_adopted_snapshot
+            && snap.advisory_save.is_none()
+            && !top_is_save
+            && !(tick.orders.accept_save_plan && has_live_save_in_plans);
         if post_adoption_not_saving {
             let in_dual_gate_band = top.is_some_and(|p| {
                 matches!(p.r#move, Move::StayOut)
@@ -1666,6 +1677,9 @@ impl FuelSaveTracker {
             self.last_update_lap = Some(tick.lap);
             self.announced_save_pct = Some(req_save_pct);
             self.pending_target_shift = None;
+            if actual_save >= req_save_pct - 0.6 {
+                self.on_target_confirmed = true;
+            }
             let push_from_lap = compute_push_lap();
             events.push(FuelSaveEvent::ProgressUpdate {
                 cue,
@@ -4594,5 +4608,163 @@ mod tests {
         // - Already have enough fuel to push (fuel_left = 70.0 L) -> None.
         let banked = compute_push_from_lap(5, 0.0, 29.0, 70.0, 2.64, 2.64 * 0.92, 0.25);
         assert_eq!(banked, None);
+    }
+
+    #[test]
+    fn accept_save_plan_does_not_abort_when_save_plan_ranks_second_while_still_cutting_a_stop() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let mut tracker = FuelSaveTracker::new();
+        let make_snap = |at_s: f64, stay_first: bool| {
+            let mut save = plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan: StintFuelPlan::single_stint(1, 5.0),
+                },
+                0.0,
+                if stay_first { -0.5 } else { 2.0 },
+                2,
+                None,
+            );
+            save.expected.stops_mean = 1.05;
+            let mut stay = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+            stay.expected.stops_mean = 2.0;
+            let plans = if stay_first {
+                vec![stay, save]
+            } else {
+                vec![save, stay]
+            };
+            StrategySnapshot {
+                at_s,
+                root_lap: 5,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans,
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        let s0 = make_snap(100.0, false);
+        let _ = tracker.tick(&make_tick(4, 0, AutoFuelSaving::Propose, Some(&s0), &orders, &profile));
+        assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+
+        // StayOut temporarily edges ahead at plans[0], while CutStopAcrossRace remains in plans[1]
+        // still cutting a stop (1.05 vs 2.0): accepted plan must NOT abort!
+        for (lap, at_s) in [(5_u32, 200.0), (6, 300.0), (7, 400.0)] {
+            let s = make_snap(at_s, true);
+            let ev = tracker.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+                "accepted save plan still cutting stops in plans[1] must not abort on L{lap}: {ev:?}"
+            );
+            assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+        }
+    }
+
+    #[test]
+    fn progress_update_when_meeting_target_prevents_next_lap_on_target_chatter() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let mut tracker = FuelSaveTracker::new();
+        let snap = |at_s: f64| StrategySnapshot {
+            at_s,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 3,
+            plans: vec![
+                {
+                    let mut p = plan_summary(
+                        Move::StayOutSave {
+                            goal: SaveGoal::CutStopAcrossRace,
+                            plan: StintFuelPlan::single_stint(1, 4.0),
+                        },
+                        0.0,
+                        2.0,
+                        2,
+                        None,
+                    );
+                    p.expected.stops_mean = 1.02;
+                    p
+                },
+                {
+                    let mut s = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+                    s.expected.stops_mean = 2.0;
+                    s
+                },
+            ],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+
+        // L7: initiate (4.0% target)
+        let s7 = snap(700.0);
+        let _ = tracker.tick(&make_tick(7, 0, AutoFuelSaving::Propose, Some(&s7), &orders, &profile));
+        assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+
+        // L8-L9: driver saves 4.9% (just above +0.6% on_target_band, below +1.5% over-save)
+        for (lap, at_s) in [(8_u32, 800.0), (9, 900.0)] {
+            let s = snap(at_s);
+            let mut t = make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile);
+            t.last_lap = Some(LapFeedback {
+                lap: lap - 1,
+                clean_green: true,
+                actual_burn: Some(3.5 * (1.0 - 0.049)),
+                obs: LapSavingObs {
+                    observed_coast_save_pct: Some(4.8),
+                    observed_short_shift: false,
+                },
+            });
+            let _ = tracker.tick(&t);
+        }
+
+        // L10: 3-lap periodic ProgressUpdate fires (4.9% vs 4.0% target).
+        let s10 = snap(1000.0);
+        let mut t10 = make_tick(10, 0, AutoFuelSaving::Propose, Some(&s10), &orders, &profile);
+        t10.last_lap = Some(LapFeedback {
+            lap: 9,
+            clean_green: true,
+            actual_burn: Some(3.5 * (1.0 - 0.049)),
+            obs: LapSavingObs {
+                observed_coast_save_pct: Some(4.8),
+                observed_short_shift: false,
+            },
+        });
+        let ev10 = tracker.tick(&t10);
+        assert!(
+            ev10.iter().any(|e| matches!(e, FuelSaveEvent::ProgressUpdate { .. })),
+            "expected L10 ProgressUpdate, got {ev10:?}"
+        );
+
+        // L11: driver hits 4.1% (inside ±0.6% on_target_band) — must NOT chatter OnTarget
+        // the very next lap after ProgressUpdate already confirmed we're hitting/beating target!
+        let s11 = snap(1100.0);
+        let mut t11 = make_tick(11, 0, AutoFuelSaving::Propose, Some(&s11), &orders, &profile);
+        t11.last_lap = Some(LapFeedback {
+            lap: 10,
+            clean_green: true,
+            actual_burn: Some(3.5 * (1.0 - 0.041)),
+            obs: LapSavingObs {
+                observed_coast_save_pct: Some(4.0),
+                observed_short_shift: false,
+            },
+        });
+        let ev11 = tracker.tick(&t11);
+        assert!(
+            !ev11.iter().any(|e| matches!(e, FuelSaveEvent::OnTarget { .. })),
+            "must not emit redundant OnTarget on L11 right after L10 ProgressUpdate: {ev11:?}"
+        );
     }
 }

@@ -252,7 +252,6 @@ pub struct CommentaryThresholds {
     pub settle_gap_s: f64,
     pub closing_laps: i64,
     pub closing_time_s: f64,
-    pub closing_battle_s: f64,
     /// Moments raised this close together are one remark
     pub batch_s: f64,
     pub cooldown_s: f64,
@@ -305,7 +304,6 @@ impl Default for CommentaryThresholds {
             settle_gap_s: 1.5,
             closing_laps: 5,
             closing_time_s: 600.0,
-            closing_battle_s: 5.0,
             batch_s: 1.5,
             cooldown_s: 90.0,
             retry_s: 20.0,

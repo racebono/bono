@@ -2922,6 +2922,29 @@ fn benchmark_pr1_controller_recordings() {
         }
     }
 
+    if let Ok(extra_paths) = std::env::var("BONO_BENCH_PATHS")
+        && !extra_paths.trim().is_empty()
+    {
+        entries.clear();
+        for raw in extra_paths.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (online, raw_path) = match raw.strip_prefix("ai:") {
+                Some(p) => (false, p.trim()),
+                None => (true, raw),
+            };
+            let path = std::path::PathBuf::from(raw_path);
+            assert_not_heldout(&path);
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw_path.to_owned());
+            entries.push(BenchEntry {
+                name: label,
+                path,
+                online,
+            });
+        }
+    }
+
     if let Ok(filter) = std::env::var("BONO_BENCH_FILTER")
         && !filter.trim().is_empty()
     {
@@ -3041,7 +3064,10 @@ fn benchmark_pr1_controller_recordings() {
             ..RowSummary::default()
         };
 
-        let thresholds = ProactiveThresholds::default();
+        let thresholds = ProactiveThresholds {
+            flip_min_races: BENCH_RACES_PER_LAP,
+            ..ProactiveThresholds::default()
+        };
         let mut controller = StrategyController::new(thresholds.clone());
         let mut baseline_flip = StrategyFlipTracker::new(thresholds.clone());
 
@@ -3675,6 +3701,29 @@ fn benchmark_pr2_fuel_saving_recordings() {
         }
     }
 
+    if let Ok(extra_paths) = std::env::var("BONO_BENCH_PATHS")
+        && !extra_paths.trim().is_empty()
+    {
+        entries.clear();
+        for raw in extra_paths.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (online, raw_path) = match raw.strip_prefix("ai:") {
+                Some(p) => (false, p.trim()),
+                None => (true, raw),
+            };
+            let path = std::path::PathBuf::from(raw_path);
+            assert_not_heldout(&path);
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw_path.to_owned());
+            entries.push(BenchEntry {
+                name: label,
+                path,
+                online,
+            });
+        }
+    }
+
     if let Ok(filter) = std::env::var("BONO_BENCH_FILTER")
         && !filter.trim().is_empty()
     {
@@ -3908,7 +3957,10 @@ fn benchmark_pr2_fuel_saving_recordings() {
             ..Pr2Row::default()
         };
 
-        let thresholds = ProactiveThresholds::default();
+        let thresholds = ProactiveThresholds {
+            flip_min_races: BENCH_RACES_PER_LAP,
+            ..ProactiveThresholds::default()
+        };
         let mut controller = StrategyController::new(thresholds);
         let mut orders = DriverStrategyOrders::default();
         let mut auto_save_adopted = false;
@@ -4199,8 +4251,23 @@ fn benchmark_pr2_fuel_saving_recordings() {
                         row.events
                             .push(format!("L{current_lap}: BACKOFF(stint {stint})"));
                     }
-                    ControllerEvent::Speak(speech) => {
-                        if let StrategySpeechKind::FuelSave(fs_kind) = &speech.kind {
+                    ControllerEvent::Speak(speech) => match &speech.kind {
+                        StrategySpeechKind::RacePlanBrief {
+                            stops,
+                            first_stop_lap,
+                            save_option_pct,
+                        } => row.events.push(format!(
+                            "L{current_lap}: RACE_PLAN({stops}s, lap={first_stop_lap:?}, save={save_option_pct:?})"
+                        )),
+                        StrategySpeechKind::PitExitBrief {
+                            stint,
+                            action,
+                            margin_laps,
+                            close_rival,
+                        } => row.events.push(format!(
+                            "L{current_lap}: PIT_EXIT(s{stint}, {action:?}, margin={margin_laps:?}, rival={close_rival:?})"
+                        )),
+                        StrategySpeechKind::FuelSave(fs_kind) => {
                             match fs_kind {
                                 FuelSaveSpeechKind::Initiate(cue) => row.events.push(format!(
                                     "L{current_lap}: INIT({:.1}%, {:?})",
@@ -4254,6 +4321,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                                 )),
                             }
                         }
+                        _ => {}
                     }
                     _ => {}
                 }
@@ -4718,4 +4786,587 @@ fn benchmark_pr2_fuel_saving_recordings() {
             cal_inj.eta_sd,
         );
     }
+}
+
+#[test]
+fn dual_lap_save_and_accept_save_plan_prevent_target_oscillation_and_fire_periodic_updates() {
+    use super::{
+        SaveGoal,
+        controller::{
+            CloseRival, ControllerEvent, ControllerTick, FuelSaveSpeechKind, PitExitFuelAction,
+            StrategyController, StrategySpeechKind,
+        },
+        fuel_tracker::LapFeedback,
+        orders::DriverStrategyOrders,
+        simulator::tests::{
+            US, calibration_from, dry, dry_forecast, medium, pool_lap, race, rival, treaded, us,
+        },
+    };
+    use crate::{
+        config::AutoFuelSaving,
+        engineer::{
+            proactive::ProactiveThresholds,
+            tool::{
+                RaceNow,
+                derived::fuel_save::{CurvePoint, FuelSaveProfile, LapSavingObs, LiftStep, RankedZone},
+            },
+            weather::test_model::fitted,
+        },
+    };
+
+    let push_burn = 2.64;
+    let lap_s = 95.5;
+    let leader_lap_s = 94.5;
+    let mut pool = LapPool::default();
+    for lap in 1..=8 {
+        let mut row = pool_lap(US, lap, lap_s, None);
+        row.is_player = true;
+        row.fuel_used_l = Some(push_burn);
+        row.energy_used_pct = None;
+        pool.push_lap(row);
+        let mut lead = pool_lap(2, lap, leader_lap_s, None);
+        lead.is_player = false;
+        lead.fuel_used_l = Some(push_burn);
+        lead.energy_used_pct = None;
+        pool.push_lap(lead);
+    }
+    let cal = Arc::new(calibration_from(&pool, 1.0, &[medium()]));
+    let mut dry_model = fitted();
+    dry_model.rain.on.a = -100.0;
+    let model = Arc::new(dry_model);
+
+    let profile = FuelSaveProfile {
+        curve: vec![
+            CurvePoint { save_pct: 0.0, dt_ideal_s: 0.0, dt_fixed_s: 0.0 },
+            CurvePoint { save_pct: 2.0, dt_ideal_s: 0.08, dt_fixed_s: 0.24 },
+            CurvePoint { save_pct: 4.0, dt_ideal_s: 0.18, dt_fixed_s: 0.50 },
+            CurvePoint { save_pct: 6.0, dt_ideal_s: 0.34, dt_fixed_s: 0.90 },
+            CurvePoint { save_pct: 10.0, dt_ideal_s: 0.72, dt_fixed_s: 1.80 },
+        ],
+        s_max: 10.0,
+        ranked_zones: vec![RankedZone {
+            turn_index: 1,
+            name: "Turn 1".into(),
+            brake_start_m: 800.0,
+            max_lift_m: 150.0,
+            max_save_pct: 4.0,
+            best_cost_s_per_pct: 0.04,
+            steps: vec![LiftStep {
+                lift_m: 150.0,
+                save_pct: 4.0,
+                dt_ideal_s: 0.16,
+                dt_fixed_s: 0.44,
+            }],
+        }],
+        uses_energy: false,
+        lap_burn: push_burn,
+        wot_burn_rate: 0.04,
+    };
+
+    let mut ctrl = StrategyController::new(ProactiveThresholds {
+        flip_min_races: 64,
+        ..ProactiveThresholds::default()
+    });
+    let mut orders = DriverStrategyOrders::default();
+    let mut fuel_l = 75.0 - 2.0 * push_burn;
+    // Race clock sits right on the 57-lap `ceil()` boundary at our 95.5 s/lap pace (~5444 s),
+    // while the faster leader (94.5 s/lap) forces 57-58 laps (2 stops at push, 1 stop with ~5-6% save).
+    let total_race_s = 5444.0;
+
+    // Lap 3: opening RacePlanBrief fires (2 stops at push, saving option noted).
+    let run_root = |laps_done: u32, fuel: f64, rem_s: f64, ord: &DriverStrategyOrders, stint: u32, adopted: bool, pit_stops: u32| {
+        let car = CarSimState {
+            laps: laps_done,
+            fuel,
+            tank: 75.0,
+            burn_per_lap: push_burn,
+            race_time_s: f64::from(laps_done) * lap_s,
+            tyres: super::CornerTyre::matched(&medium(), f64::from(laps_done), None),
+            ..treaded(us(medium()), None)
+        };
+        let leader = CarSimState {
+            laps: laps_done,
+            fuel,
+            tank: 75.0,
+            burn_per_lap: push_burn,
+            race_time_s: (f64::from(laps_done) * leader_lap_s - 25.0).max(0.0),
+            tyres: super::CornerTyre::matched(&medium(), f64::from(laps_done), None),
+            ..treaded(rival(medium()), None)
+        };
+        let root = race(
+            RaceLength::Timed {
+                time_left_s: rem_s,
+                extra_lap: false,
+            },
+            dry(),
+            vec![leader, car],
+        );
+        let mut sess = SearchSession::new(
+            root,
+            cal.clone(),
+            model.clone(),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(profile.clone()))
+        .with_auto_save_adopted(adopted)
+        .with_orders(ord.clone(), stint);
+        sess.run_batch(64);
+        sess.snapshot_for_root(WakeEvent::LapFinished, total_race_s - rem_s, pit_stops, false)
+    };
+
+    let snap3 = run_root(2, fuel_l, total_race_s - 2.0 * lap_s, &orders, 1, false, 0);
+    let snap3_top = snap3.plans.first().cloned();
+    let ev3 = ctrl.tick(&ControllerTick {
+        epoch: 1,
+        race: RaceNow {
+            lap: 3,
+            pit_stops: 0,
+            session_time_s: 2.0 * lap_s,
+            phase: Some("green".into()),
+            front_compound: Some("Medium".into()),
+            rear_compound: Some("Medium".into()),
+            ..RaceNow::default()
+        },
+        strategy: Some(snap3),
+        strategy_calls: true,
+        auto_fuel_saving: AutoFuelSaving::Propose,
+        orders: orders.clone(),
+        fuel_profile: Some(profile.clone()),
+        base_push_burn: Some(push_burn),
+        lang: "en".into(),
+        ..ControllerTick::default()
+    });
+    assert!(
+        ev3.iter().any(|e| matches!(
+            e,
+            ControllerEvent::Speak(s)
+                if matches!(s.kind, StrategySpeechKind::RacePlanBrief { stops: 2, .. })
+        )),
+        "expected L3 RacePlanBrief for 2-stop push race, got {ev3:?}; top={snap3_top:?}"
+    );
+
+    // Lap 4: pilot accepts Bono's live saving plan (`accept_save_plan = true`).
+    // Run laps 4..=12 with a borderline remaining-time wobble (+/-35 s between L6 and L7)
+    // while saving ~5.5%: verify immediate activation, zero false Aborted, steady targets,
+    // and periodic 3-lap ProgressUpdate calls.
+    orders.accept_save_plan = true;
+    let mut adopted = false;
+    let mut initiated = false;
+    let mut progress_updates = 0usize;
+    let mut observed_targets = Vec::new();
+    let mut driver_save_pct = 5.5_f64;
+
+    for lap in 4..=12_u32 {
+        let save_burn = push_burn * (1.0 - driver_save_pct / 100.0);
+        fuel_l -= save_burn;
+        // Small clock jitter across the integer `ceil(rem_s / ref_lap_s)` boundary flips
+        // `laps_left` by +/-1 lap while the faster leader still forces the +1-lap race length.
+        let wobble_s = if lap % 2 == 0 { 4.0 } else { -4.0 };
+        let rem_s = total_race_s - f64::from(lap - 1) * lap_s + wobble_s;
+        let snap = run_root(lap - 1, fuel_l, rem_s, &orders, 1, adopted, 0);
+        if let Some(save_pct) = snap.plans.iter().find_map(|p| match &p.r#move {
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan,
+            } => Some(plan.save_pct_for(1)),
+            _ => None,
+        }) {
+            observed_targets.push(save_pct);
+            driver_save_pct = save_pct;
+        }
+        let ev = ctrl.tick(&ControllerTick {
+            epoch: 1,
+            race: RaceNow {
+                lap,
+                pit_stops: 0,
+                session_time_s: f64::from(lap - 1) * lap_s,
+                phase: Some("green".into()),
+                front_compound: Some("Medium".into()),
+                rear_compound: Some("Medium".into()),
+                ..RaceNow::default()
+            },
+            strategy: Some(snap),
+            strategy_calls: true,
+            auto_fuel_saving: AutoFuelSaving::Propose,
+            orders: orders.clone(),
+            fuel_profile: Some(profile.clone()),
+            base_push_burn: Some(push_burn),
+            live_fuel_left: Some(fuel_l),
+            laps_to_flag: Some(rem_s / lap_s),
+            last_lap_feedback: Some(LapFeedback {
+                lap: lap - 1,
+                clean_green: true,
+                actual_burn: Some(save_burn),
+                obs: LapSavingObs {
+                    observed_coast_save_pct: Some(driver_save_pct),
+                    observed_short_shift: false,
+                },
+            }),
+            last_completed_lap: Some(lap - 1),
+            lang: "en".into(),
+            ..ControllerTick::default()
+        });
+        for e in &ev {
+            match e {
+                ControllerEvent::SetAutoSaveAdopted(a) => adopted = *a,
+                ControllerEvent::Speak(s) => match &s.kind {
+                    StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Initiate(_)) => {
+                        initiated = true;
+                    }
+                    StrategySpeechKind::FuelSave(FuelSaveSpeechKind::ProgressUpdate { .. }) => {
+                        progress_updates += 1;
+                    }
+                    StrategySpeechKind::FuelSave(FuelSaveSpeechKind::Aborted) => {
+                        panic!("borderline timed race must not falsely abort on L{lap}: {ev:?}");
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    assert!(initiated, "accept_save_plan must initiate ActiveAuto");
+    assert!(
+        progress_updates >= 2,
+        "expected >= 2 periodic 3-lap ProgressUpdates across L4..=12, got {progress_updates}"
+    );
+    assert!(
+        observed_targets.len() >= 6,
+        "expected CutStopAcrossRace save plan present across L4..=12: {observed_targets:?}"
+    );
+    let max_t = observed_targets.iter().copied().fold(0.0_f64, f64::max);
+    let min_t = observed_targets.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        max_t - min_t < 1.5,
+        "dual-lap saving target must stay stable despite lap-boundary wobble: {observed_targets:?}"
+    );
+
+    // Stint 2 pit exit: actionable PitExitBrief with margin + close rival, then TargetBanked on final stint.
+    orders.on_pit_stop_finished(2);
+    assert!(orders.accept_save_plan, "accept_save_plan must persist across pit stop");
+    let _ = ctrl.tick(&ControllerTick {
+        epoch: 1,
+        race: RaceNow {
+            lap: 29,
+            pit_stops: 0,
+            in_pit_lane: true,
+            session_time_s: 2770.0,
+            phase: Some("green".into()),
+            ..RaceNow::default()
+        },
+        strategy_calls: true,
+        orders: orders.clone(),
+        lang: "en".into(),
+        ..ControllerTick::default()
+    });
+    let snap_exit = run_root(29, 75.0, 26.0 * lap_s, &orders, 2, false, 1);
+    let ev_exit = ctrl.tick(&ControllerTick {
+        epoch: 1,
+        race: RaceNow {
+            lap: 30,
+            pit_stops: 1,
+            in_pit_lane: false,
+            session_time_s: 2810.0,
+            phase: Some("green".into()),
+            front_compound: Some("Medium".into()),
+            rear_compound: Some("Medium".into()),
+            ..RaceNow::default()
+        },
+        strategy: Some(snap_exit),
+        strategy_calls: true,
+        auto_fuel_saving: AutoFuelSaving::Propose,
+        orders: orders.clone(),
+        fuel_profile: Some(profile.clone()),
+        base_push_burn: Some(push_burn),
+        live_margin_laps: Some(0.45),
+        push_margin_laps_to_target: Some(0.20),
+        close_rival_behind: Some(("Rabin".into(), 0.3)),
+        lang: "en".into(),
+        ..ControllerTick::default()
+    });
+    assert!(
+        ev_exit.iter().any(|e| matches!(
+            e,
+            ControllerEvent::Speak(s)
+                if matches!(
+                    &s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        stint: 2,
+                        action: PitExitFuelAction::Push { explicit_order: false },
+                        close_rival: Some(CloseRival { name, ahead: false, .. }),
+                        ..
+                    } if name == "Rabin"
+                )
+        )),
+        "expected actionable PitExitBrief with Rabin on stint 2 exit, got {ev_exit:?}"
+    );
+
+    // Final stint: after observing tight margin (0.20), clearing margin >= 0.75 across 2 snapshots
+    // fires TargetBanked even from Idle!
+    let mut banked = false;
+    for (lap, rem_laps, margin) in [(31_u32, 25.0, 0.20), (32, 24.0, 0.85), (33, 23.0, 0.90)] {
+        let snap = run_root(
+            lap - 1,
+            ((rem_laps + margin + 1.0) * push_burn).min(75.0),
+            rem_laps * lap_s,
+            &orders,
+            2,
+            false,
+            1,
+        );
+        let ev = ctrl.tick(&ControllerTick {
+            epoch: 1,
+            race: RaceNow {
+                lap,
+                pit_stops: 1,
+                session_time_s: 2810.0 + f64::from(lap - 30) * lap_s,
+                phase: Some("green".into()),
+                front_compound: Some("Medium".into()),
+                rear_compound: Some("Medium".into()),
+                ..RaceNow::default()
+            },
+            strategy: Some(snap),
+            strategy_calls: true,
+            auto_fuel_saving: AutoFuelSaving::Propose,
+            orders: orders.clone(),
+            fuel_profile: Some(profile.clone()),
+            base_push_burn: Some(push_burn),
+            push_margin_laps_to_target: Some(margin),
+            lang: "en".into(),
+            ..ControllerTick::default()
+        });
+        if ev.iter().any(|e| {
+            matches!(
+                e,
+                ControllerEvent::Speak(s)
+                    if matches!(s.kind, StrategySpeechKind::FuelSave(FuelSaveSpeechKind::TargetBanked))
+            )
+        }) {
+            banked = true;
+        }
+    }
+    assert!(banked, "final stint must emit TargetBanked once margin clears >= 0.75");
+}
+
+#[test]
+fn multistop_and_rain_paired_stops_mean_never_false_banks() {
+    use super::{
+        SaveGoal, StintFuelPlan,
+        fuel_tracker::{FuelSaveEvent, FuelSaveState, FuelSaveTracker, FuelTrackerTick},
+        orders::DriverStrategyOrders,
+        search::{Expected, PlanSummary, StopForecast, StopTyreAction, StrategySnapshot},
+        simulator::tests::{
+            US, calibration_from, dry, dry_forecast, medium, pool_lap, race, treaded, us,
+        },
+    };
+    use crate::{
+        config::AutoFuelSaving,
+        engineer::{
+            tool::derived::fuel_save::{CurvePoint, FuelSaveProfile},
+            weather::test_model::fitted,
+        },
+    };
+
+    // Part A: Real SearchSession 3-stop dry race (80 laps, 27 push laps/tank) cut to 2 stops.
+    let push_burn = 2.64;
+    let mut pool = LapPool::default();
+    for lap in 1..=6 {
+        let mut row = pool_lap(US, lap, 95.0, None);
+        row.is_player = true;
+        row.fuel_used_l = Some(push_burn);
+        row.energy_used_pct = None;
+        pool.push_lap(row);
+    }
+    let cal = Arc::new(calibration_from(&pool, 1.0, &[medium()]));
+    let mut dry_model = fitted();
+    dry_model.rain.on.a = -100.0;
+    let model = Arc::new(dry_model);
+    let profile = FuelSaveProfile {
+        curve: vec![
+            CurvePoint { save_pct: 0.0, dt_ideal_s: 0.0, dt_fixed_s: 0.0 },
+            CurvePoint { save_pct: 4.0, dt_ideal_s: 0.18, dt_fixed_s: 0.50 },
+            CurvePoint { save_pct: 8.0, dt_ideal_s: 0.50, dt_fixed_s: 1.30 },
+        ],
+        s_max: 8.0,
+        ranked_zones: Vec::new(),
+        uses_energy: false,
+        lap_burn: push_burn,
+        wot_burn_rate: 0.04,
+    };
+    let orders = DriverStrategyOrders {
+        accept_save_plan: true,
+        ..DriverStrategyOrders::default()
+    };
+
+    // Early in Stint 1 (L5, 84 laps left = total 88, fuel 64.4 L): push needs 3 stops, while
+    // saving ~4-5% cuts to 2 stops.
+    let car_early = CarSimState {
+        laps: 4,
+        fuel: 64.4,
+        tank: 75.0,
+        burn_per_lap: push_burn,
+        ..treaded(us(medium()), None)
+    };
+    let mut sess_early = SearchSession::new(
+        race(RaceLength::Laps { total: 88 }, dry(), vec![car_early]),
+        cal.clone(),
+        model.clone(),
+        dry_forecast(),
+        vec![medium()],
+        None,
+        SearchConfig::default(),
+    )
+    .with_fuel_profile(Some(profile.clone()))
+    .with_orders(orders.clone(), 1);
+    sess_early.run_batch(64);
+    let snap_early = sess_early.snapshot(WakeEvent::LapFinished, 400.0);
+    let stay_early = snap_early
+        .plans
+        .iter()
+        .find(|p| matches!(p.r#move, Move::StayOut))
+        .expect("StayOut in 3-stop race");
+    let save_early = snap_early
+        .plans
+        .iter()
+        .find(|p| matches!(p.r#move, Move::StayOutSave { goal: SaveGoal::CutStopAcrossRace, .. }))
+        .expect("CutStopAcrossRace in 3-stop race");
+    assert!(
+        stay_early.expected.stops_mean >= 2.8 && save_early.expected.stops_mean <= 2.2,
+        "expected 3-stop push ({:.2}) cut to 2-stop save ({:.2})",
+        stay_early.expected.stops_mean,
+        save_early.expected.stops_mean
+    );
+
+    let mut tracker = FuelSaveTracker::new();
+    let tick_of = |tracker: &mut FuelSaveTracker, lap: u32, snap: &StrategySnapshot| {
+        tracker.tick(&FuelTrackerTick {
+            epoch: 1,
+            lap,
+            pit_stops: 0,
+            in_pit_lane: false,
+            finished_or_retired: false,
+            clean_green_laps_completed: lap.saturating_sub(1),
+            mode: AutoFuelSaving::Auto,
+            strategy: Some(snap),
+            orders: &orders,
+            profile: Some(&profile),
+            capabilities: None,
+            short_shift: None,
+            base_push_burn: Some(push_burn),
+            uses_energy: false,
+            push_margin_laps_to_target: Some(-1.0),
+            fuel_left: None,
+            lap_fraction: None,
+            laps_to_flag: None,
+            last_lap: None,
+            last_completed_lap: None,
+            rival_behind_s: None,
+        })
+    };
+    let ev0 = tick_of(&mut tracker, 5, &snap_early);
+    assert!(ev0.iter().any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })));
+
+    // Mid-stint (L10, push still needs 3 stops): must NOT false-bank!
+    let mut snap_mid = snap_early.clone();
+    snap_mid.at_s = 900.0;
+    let ev_mid = tick_of(&mut tracker, 10, &snap_mid);
+    assert!(
+        !ev_mid.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+        "must not false-bank while push still takes 3 stops: {ev_mid:?}"
+    );
+
+    // Part B: Mixed-rain race where wet stops add +0.25 stops to BOTH push (3.25) and save (2.25).
+    let make_rain_snap = |at_s: f64, save_stops: f64, stay_stops: f64| {
+        let make_plan = |m: Move, stops_mean: f64| PlanSummary {
+            r#move: m,
+            rank: 1,
+            expected: Expected {
+                races: 256,
+                pos_mean: 3.0,
+                pos_p10: 2.0,
+                pos_p90: 4.0,
+                laps_mean: 80.0,
+                stops_mean,
+                time_s_mean: 7600.0,
+                time_s_p10: 7590.0,
+                time_s_p90: 7610.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: None,
+            lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 2,
+            hinges_on: Vec::new(),
+            follows: Some(StopForecast {
+                share: 1.0,
+                lap_p10: 27,
+                lap_median: 28,
+                lap_p90: 29,
+                compound: medium(),
+                compound_share: 1.0,
+                tyre_action: StopTyreAction::FullSet,
+            }),
+            outlap_traffic: None,
+        };
+        StrategySnapshot {
+            at_s,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 3,
+            plans: vec![
+                make_plan(
+                    Move::StayOutSave {
+                        goal: SaveGoal::CutStopAcrossRace,
+                        plan: StintFuelPlan::single_stint(1, 5.0),
+                    },
+                    save_stops,
+                ),
+                make_plan(Move::StayOut, stay_stops),
+            ],
+            advisory_save: None,
+            rivals: Vec::new(),
+        }
+    };
+
+    // Rain banks only once push stops truly drop >= 0.5 (3.25 -> 2.27 matching 2.25).
+    let mut rain_bank = FuelSaveTracker::new();
+    let r0 = make_rain_snap(100.0, 2.25, 3.25);
+    let _ = tick_of(&mut rain_bank, 5, &r0);
+    let r_hold = make_rain_snap(200.0, 2.25, 2.85);
+    assert!(tick_of(&mut rain_bank, 15, &r_hold).is_empty());
+    let r_bank1 = make_rain_snap(300.0, 2.25, 2.27);
+    assert!(tick_of(&mut rain_bank, 25, &r_bank1).is_empty());
+    let r_bank2 = make_rain_snap(400.0, 2.25, 2.27);
+    let ev_rb = tick_of(&mut rain_bank, 26, &r_bank2);
+    assert!(
+        ev_rb.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { stint: 1, clear_adoption: true })),
+        "rain race must bank once push drops from 3.25 to 2.27 matching save 2.25: {ev_rb:?}"
+    );
+
+    // Rain surge where save fails (both end at 3.25): must emit Aborted, NEVER TargetBanked!
+    let mut rain_fail = FuelSaveTracker::new();
+    let _ = tick_of(&mut rain_fail, 5, &r0);
+    let rf1 = make_rain_snap(200.0, 3.25, 3.25);
+    let _ = tick_of(&mut rain_fail, 12, &rf1);
+    let rf2 = make_rain_snap(300.0, 3.25, 3.25);
+    let ev_rf = tick_of(&mut rain_fail, 13, &rf2);
+    assert!(
+        ev_rf.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { stint: 1, clear_adoption: true })),
+        "failed rain save (both 3.25) must abort: {ev_rf:?}"
+    );
+    assert!(
+        !ev_rf.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+        "failed rain save must NEVER false-bank: {ev_rf:?}"
+    );
+    assert_eq!(rain_fail.state(), FuelSaveState::Idle);
 }
