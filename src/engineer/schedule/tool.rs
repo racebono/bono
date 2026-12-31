@@ -34,6 +34,44 @@ const MIN_REPEAT_S: f64 = 10.0;
 /// The session types the simulator adapters write to `race_state.session_type`
 const SESSION_TYPES: [&str; 5] = ["test", "practice", "qualifying", "warmup", "race"];
 
+/// Columns that only measure real-time spatial proximity around the car (handled by the spotter)
+const PROXIMITY_COLUMNS: [&str; 7] = [
+    "cars_left",
+    "cars_right",
+    "ahead_of_player_m",
+    "right_of_player_m",
+    "position_x",
+    "position_y",
+    "position_z",
+];
+
+/// Columns that measure sub-second track position, live pedal/steering inputs, or instantaneous
+/// braking/turn-in dynamics
+const REALTIME_CUE_COLUMNS: [&str; 22] = [
+    "lap_distance",
+    "lap_distance_m",
+    "lap_elapsed_s",
+    "lap_fraction",
+    "lap_start_time",
+    "brake",
+    "brake_filtered",
+    "brake_pressure",
+    "throttle",
+    "throttle_filtered",
+    "steering",
+    "steering_filtered",
+    "steering_shaft_torque",
+    "clutch",
+    "clutch_filtered",
+    "abs_active",
+    "traction_control_active",
+    "lift_and_coast_progress",
+    "acceleration_longitudinal",
+    "acceleration_lateral",
+    "yaw_rate",
+    "velocity_lateral",
+];
+
 /// The tool, for one conversation. Cheap to clone; clones stage into the same turn.
 #[derive(Clone)]
 pub struct ScheduleTool {
@@ -81,9 +119,11 @@ impl ScheduleTool {
 
     pub fn description() -> String {
         "Adds, cancels or replaces scheduled pilot requests that fire in a future turn with fresh \
-         telemetry. A replace keeps what's been counted: its `until` counts from when the request \
-         was first made, and its next firing counts on from its last. To count from now, cancel it \
-         and add a new one. Changes apply when your reply finishes."
+         telemetry. Not for real-time or sub-second cues (several seconds of radio delay): never \
+         schedule alongside/proximity traffic alerts (`cars_left`/`cars_right`, rejoining traffic) \
+         or live braking-point/turn-in cues. A replace keeps what's been counted: its `until` \
+         counts from when the request was first made, and its next firing counts on from its last. \
+         To count from now, cancel it and add a new one. Changes apply when your reply finishes."
             .into()
     }
 
@@ -568,7 +608,8 @@ impl ScheduleInput {
         {
             bail!(
                 "`trigger`: a request that repeats needs at least {MIN_REPEAT_S} seconds of game \
-                 clock between firings, not {seconds}; for something sooner, use a condition"
+                 clock between firings, not {seconds} (scheduled calls cannot deliver real-time \
+                 or sub-second alerts; use a condition only for non-real-time event triggers)"
             );
         }
         let stale_after = self
@@ -623,10 +664,125 @@ impl TriggerInput {
                 if query.trim().is_empty() {
                     bail!("`{field}`: `query` is needed, one SELECT or WITH statement");
                 }
+                validate_condition_query(field, &query)?;
                 Trigger::Condition { query }
             }
         })
     }
+}
+
+/// Rejects condition queries that depend on real-time proximity or sub-second braking,
+/// track-position, or pedal/steering cues: scheduled conditions poll once a second and take
+/// several seconds to fire and speak.
+fn validate_condition_query(field: &str, query: &str) -> anyhow::Result<()> {
+    for ident in sql_identifiers(query) {
+        if let Some(column) = PROXIMITY_COLUMNS
+            .iter()
+            .find(|col| col.eq_ignore_ascii_case(&ident))
+        {
+            bail!(
+                "`{field}`: cannot schedule real-time proximity or alongside traffic alerts \
+                 (`{column}`): scheduled calls take several seconds to fire and speak, so they \
+                 arrive too late. Do not retry with another trigger or query; tell the pilot \
+                 plainly that real-time proximity around the car is handled by the spotter."
+            );
+        }
+        if let Some(column) = REALTIME_CUE_COLUMNS
+            .iter()
+            .find(|col| col.eq_ignore_ascii_case(&ident))
+        {
+            bail!(
+                "`{field}`: cannot schedule live track-position, braking-point, or pedal/steering \
+                 cues (`{column}`): scheduled calls poll once a second and take several seconds \
+                 to speak, so they arrive too late. Do not retry with another trigger or query; \
+                 tell the pilot plainly that radio delay makes live braking-point or turn-in \
+                 cues unreliable."
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Unquoted and quoted SQL identifiers in `query`, skipping SQL comments and single-quoted string
+/// literals.
+fn sql_identifiers(query: &str) -> Vec<String> {
+    let bytes = query.as_bytes();
+    let mut idents = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            i += 1;
+            let mut ident = String::new();
+            let mut chunk_start = i;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    ident.push_str(&query[chunk_start..i]);
+                    i += 1;
+                    if bytes.get(i) == Some(&quote) {
+                        ident.push(quote as char);
+                        i += 1;
+                        chunk_start = i;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                ident.push_str(&query[chunk_start..i]);
+            }
+            idents.push(ident);
+        } else if bytes[i] == b'[' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            idents.push(query[start..i].to_owned());
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] >= 0x80 {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
+            {
+                i += 1;
+            }
+            idents.push(query[start..i].to_owned());
+        } else {
+            i += 1;
+        }
+    }
+    idents
 }
 
 #[cfg(test)]
@@ -1303,5 +1459,215 @@ mod tests {
             "{reply}"
         );
         assert!(!reply.contains("Tell the pilot the fuel left."), "{reply}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_realtime_proximity_conditions() {
+        // Fails cheaply before waiting for progress
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(5);
+        let tool = ScheduleTool::new(open(&dir)).with_progress_wait(wait);
+        tool.begin(vec![RequestId(1)], RequestId(2));
+        let started = Instant::now();
+
+        let queries = [
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND cars_left > 0",
+                "cars_left",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND COALESCE(CARS_RIGHT, 0) > 0",
+                "cars_right",
+            ),
+            (
+                "SELECT 1 FROM telemetry t WHERE t.\"cars_left\" > 0",
+                "cars_left",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE `cars_right` > 0",
+                "cars_right",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE [cars_left] > 0",
+                "cars_left",
+            ),
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 0 AND ABS(ahead_of_player_m) < 10",
+                "ahead_of_player_m",
+            ),
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 0 AND ABS(right_of_player_m) < 4",
+                "right_of_player_m",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND position_x > 0",
+                "position_x",
+            ),
+        ];
+
+        for (query, col) in queries {
+            let error = format!("{:#}", call(&tool, add(condition(query))).await.unwrap_err());
+            assert!(error.contains("`trigger`"), "{query}: {error}");
+            assert!(error.contains(col), "{query}: {error}");
+            assert!(error.contains("spotter"), "{query}: {error}");
+            assert!(error.contains("Do not retry"), "{query}: {error}");
+        }
+
+        // Also rejected in `until`, `stale_after`, and `replace`
+        let mut until = add(laps(1));
+        until["repeat"] = json!("every");
+        until["until"] = condition("SELECT 1 FROM telemetry WHERE cars_left > 0");
+        let error = format!("{:#}", call(&tool, until).await.unwrap_err());
+        assert!(error.contains("`until`") && error.contains("spotter"), "{error}");
+
+        let mut stale = add(laps(1));
+        stale["stale_after"] = condition("SELECT 1 FROM cars_now WHERE ABS(right_of_player_m) < 3");
+        let error = format!("{:#}", call(&tool, stale).await.unwrap_err());
+        assert!(
+            error.contains("`stale_after`") && error.contains("spotter"),
+            "{error}"
+        );
+
+        let mut replace = add(condition("SELECT 1 FROM telemetry WHERE cars_right > 0"));
+        replace["action"] = json!("replace");
+        replace["id"] = json!("#1");
+        let error = format!("{:#}", call(&tool, replace).await.unwrap_err());
+        assert!(error.contains("spotter"), "{error}");
+
+        assert!(started.elapsed() < wait);
+        assert!(tool.take().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_braking_point_and_live_input_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(5);
+        let tool = ScheduleTool::new(open(&dir)).with_progress_wait(wait);
+        tool.begin(Vec::new(), RequestId(1));
+        let started = Instant::now();
+
+        let queries = [
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 1 AND lap_distance_m BETWEEN 800 AND 950",
+                "lap_distance_m",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND lap_distance > 1200",
+                "lap_distance",
+            ),
+            (
+                "SELECT 1 FROM cars_now WHERE is_player = 1 AND lap_elapsed_s > 25",
+                "lap_elapsed_s",
+            ),
+            (
+                "SELECT 1 FROM stints WHERE lap_fraction BETWEEN 0.18 AND 0.22",
+                "lap_fraction",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE session_time - lap_start_time > 25",
+                "lap_start_time",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND brake > 0.2",
+                "brake",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND brake_filtered > 0.1",
+                "brake_filtered",
+            ),
+            (
+                "SELECT 1 FROM telemetry_wheel WHERE brake_pressure > 10",
+                "brake_pressure",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND throttle < 0.1",
+                "throttle",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(steering) > 0.5",
+                "steering",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND steering_shaft_torque > 5",
+                "steering_shaft_torque",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND clutch > 0.5",
+                "clutch",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND abs_active = 1",
+                "abs_active",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND traction_control_active = 1",
+                "traction_control_active",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND lift_and_coast_progress > 0",
+                "lift_and_coast_progress",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND acceleration_longitudinal < -10",
+                "acceleration_longitudinal",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(acceleration_lateral) > 10",
+                "acceleration_lateral",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(yaw_rate) > 0.5",
+                "yaw_rate",
+            ),
+            (
+                "SELECT 1 FROM telemetry WHERE is_player = 1 AND ABS(velocity_lateral) > 2",
+                "velocity_lateral",
+            ),
+        ];
+
+        for (query, col) in queries {
+            let error = format!("{:#}", call(&tool, add(condition(query))).await.unwrap_err());
+            assert!(error.contains("`trigger`"), "{query}: {error}");
+            assert!(error.contains(col), "{query}: {error}");
+            assert!(error.contains("radio delay"), "{query}: {error}");
+            assert!(error.contains("Do not retry"), "{query}: {error}");
+        }
+
+        assert!(started.elapsed() < wait);
+        assert!(tool.take().is_empty());
+    }
+
+    #[test]
+    fn allows_non_realtime_conditions_and_handles_sql_edge_cases() {
+        let allowed = [
+            "SELECT 1 FROM cars_now WHERE is_player = 1 AND gap_place_behind_s < 1",
+            "SELECT 1 FROM wheels_now WHERE brake_c > 700",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 AND front_brake_bias_pct < 55",
+            "SELECT 1 FROM fuel_plan_now WHERE live_push_margin_laps >= 0.5",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 AND speed_kmh > 100",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 -- not [cars_left] or lap_distance_m",
+            "SELECT 1 FROM cars_now /* brake throttle */ WHERE is_player = 1",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 /* unterminated cars_left",
+            "SELECT 1 FROM cars_now WHERE is_player = 1 /*/ cars_left",
+            "SELECT 1 FROM cars_now WHERE team = 'cars_left' AND car_number = 'brake'",
+            "SELECT 1 FROM cars_now WHERE team = 'it''s cars_left' AND driver = 'José'",
+            "SELECT 1 FROM cars_now WHERE team = 'unterminated cars_left",
+            "SELECT 1 FROM cars_now WHERE \"a\"\"b\" = 1 AND brakeé > 0",
+        ];
+        for query in allowed {
+            validate_condition_query("trigger", query)
+                .unwrap_or_else(|e| panic!("unexpectedly rejected {query}: {e:#}"));
+        }
+
+        // Unclosed quoted/bracketed identifiers and UTF-8 strings before a blocked column still catch
+        for rejected in [
+            "SELECT 1 FROM telemetry WHERE driver = 'José' AND cars_left > 0",
+            "SELECT 1 FROM telemetry WHERE [cars_left",
+            "SELECT 1 FROM telemetry WHERE \"cars_right",
+            "SELECT 1 FROM cars_now WHERE \"a\"\"b\" = 1 AND \"lap_distance_m\" > 100",
+        ] {
+            validate_condition_query("trigger", rejected)
+                .expect_err(&format!("expected rejection for {rejected}"));
+        }
     }
 }
