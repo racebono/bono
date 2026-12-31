@@ -318,7 +318,7 @@ fn projected_stop_lap(
 }
 
 /// Minimum `plain_stay.stops_mean - save_plan.stops_mean` required for an accepted live save plan
-/// to initiate, stay live in `plans[1..]`, or capture a paired baseline.
+/// to initiate or stay live in `plans[1..]`.
 pub(crate) const ACCEPT_SAVE_MIN_STOPS_CUT: f64 = 0.25;
 
 /// Returns the first valid saving plan in `snap.plans` for `accept_save_plan`: prefers a leading
@@ -337,7 +337,7 @@ pub(crate) fn find_accepted_save_plan<'a>(
             cut >= ACCEPT_SAVE_MIN_STOPS_CUT
                 || (leads
                     && cut > PAIRED_STOPS_GAP_MAX
-                    && offer_gain_clears(p.lead_over_distinct_call))
+                    && offer_gain_clears(p.lead_over_stay_out))
         })
     };
     let valid_save = |p: &super::search::PlanSummary, leads: bool| {
@@ -522,7 +522,7 @@ pub struct FuelSaveTracker {
     /// `OrderConflict`), so a later `Push` order isn't argued with.
     conflict_warned_stint: Option<u32>,
     /// `plain_stay.expected.stops_mean` and `save_plan.expected.stops_mean` recorded when saving
-    /// began (when saving cut >= `ACCEPT_SAVE_MIN_STOPS_CUT` stops), used to distinguish genuine
+    /// began (when saving cut > `PAIRED_STOPS_GAP_MAX` stops), used to distinguish genuine
     /// stop-count banking from a failed save.
     baseline_push_stops_mean: Option<f64>,
     baseline_save_stops_mean: Option<f64>,
@@ -1194,8 +1194,7 @@ impl FuelSaveTracker {
                 // Lazily capture baseline if the initiating snapshot did not include plain StayOut.
                 if self.baseline_push_stops_mean.is_none()
                     && let Some(save) = save_plan
-                    && plain.expected.stops_mean - save.expected.stops_mean
-                        >= ACCEPT_SAVE_MIN_STOPS_CUT
+                    && live_save_still_cuts_stop
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
                     self.baseline_save_stops_mean = Some(save.expected.stops_mean);
@@ -1210,7 +1209,7 @@ impl FuelSaveTracker {
                     let push_drop = baseline - plain.expected.stops_mean;
                     let initial_gap = self
                         .baseline_save_stops_mean
-                        .map_or(1.0, |bs| (baseline - bs).max(ACCEPT_SAVE_MIN_STOPS_CUT));
+                        .map_or(1.0, |bs| (baseline - bs).max(PAIRED_STOPS_GAP_MAX));
                     let required_drop = (initial_gap * 0.5).min(PAIRED_STOPS_DROP_MIN);
                     let distinct_snap = self
                         .last_paired_snap_at_s
@@ -1236,9 +1235,7 @@ impl FuelSaveTracker {
                         } else {
                             self.paired_banked_snapshots = 0;
                             self.paired_failed_snapshots = 0;
-                            if let Some(save) = save_plan
-                                && gap >= ACCEPT_SAVE_MIN_STOPS_CUT
-                            {
+                            if let Some(save) = save_plan {
                                 // Adjust the paired baseline for shared regime shifts (e.g. rain
                                 // arriving or clearing moves both plain and save together). Use
                                 // baseline-relative deltas with a minimum shift deadband so
@@ -1629,8 +1626,7 @@ impl FuelSaveTracker {
                     .plans
                     .iter()
                     .find(|p| matches!(p.r#move, Move::StayOut))
-                    && plain.expected.stops_mean - adv.expected.stops_mean
-                        >= ACCEPT_SAVE_MIN_STOPS_CUT
+                    && plain.expected.stops_mean - adv.expected.stops_mean > PAIRED_STOPS_GAP_MAX
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
                     self.baseline_save_stops_mean = Some(adv.expected.stops_mean);
@@ -6784,7 +6780,7 @@ mod tests {
                 goal,
                 plan: StintFuelPlan::single_stint(1, 4.0),
             };
-            save.lead_over_distinct_call = save.lead_over_next;
+            save.lead_over_stay_out = save.lead_over_next;
             snap.plans.insert(0, save);
             snap
         };
@@ -6848,6 +6844,72 @@ mod tests {
         let snap = adopted(500.0, SaveGoal::SkipFinalSplash, 1.5);
         let ev = tracker.tick(&make_tick(6, 0, mode, Some(&snap), &accepted, &profile));
         assert!(ev.is_empty(), "{ev:?}");
+    }
+
+    #[test]
+    fn a_save_that_cuts_few_stops_reports_banked_or_aborted_correctly() {
+        let profile = test_profile();
+        // Runs a save that cuts `cut` stops, then either push drops to the save's stops or the
+        // save rises to push's, and returns the events that ended it.
+        let run = |accept: bool, exact_lap: bool, succeeds: bool, cut: f64| {
+            let orders = DriverStrategyOrders {
+                accept_save_plan: accept,
+                stop_lap: exact_lap.then_some(super::super::orders::StopLapOrder::ExactLap(20)),
+                ..DriverStrategyOrders::default()
+            };
+            let mut tracker = FuelSaveTracker::new();
+            let mut started = 0;
+            let mut ended = Vec::new();
+            for lap in 5..13 {
+                let mut snap = snap_advisory(f64::from(lap) * 100.0, 1, 4.0, 10.0, 2, 0.0, 0.0);
+                let mut save = snap.advisory_save.take().unwrap();
+                save.r#move = Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan: StintFuelPlan::single_stint(1, 4.0),
+                };
+                save.lead_over_stay_out = save.lead_over_next;
+                // The scheduled stop at lap 20, plus a splash in a share `cut` of races.
+                let running = lap < 8;
+                save.expected.stops_mean = if running || succeeds { 1.0 } else { 1.0 + cut };
+                let push = &mut snap.plans[0];
+                push.expected.stops_mean = if !running && succeeds { 1.0 } else { 1.0 + cut };
+                push.follows = Some(StopForecast {
+                    share: 1.0,
+                    lap_p10: 19,
+                    lap_median: 20,
+                    lap_p90: 21,
+                    compound: Compound::from_name("Medium"),
+                    compound_share: 1.0,
+                    tyre_action: StopTyreAction::Keep,
+                });
+                if lap == 5 && !accept {
+                    snap.advisory_save = Some(save);
+                } else {
+                    snap.plans.insert(if running { 0 } else { 1 }, save);
+                }
+                let mut t = make_tick(lap, 0, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+                t.push_margin_laps_to_target = Some(2.0);
+                for e in tracker.tick(&t) {
+                    match e {
+                        FuelSaveEvent::AutoInitiate { .. } => started += 1,
+                        FuelSaveEvent::TargetBanked { .. } => ended.push("banked"),
+                        FuelSaveEvent::Aborted { .. } => ended.push("aborted"),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(started, 1);
+            ended
+        };
+        for cut in [0.10, 0.20, 0.40] {
+            for accept in [true, false] {
+                for exact_lap in [true, false] {
+                    let case = format!("cut {cut} accept {accept} exact_lap {exact_lap}");
+                    assert_eq!(run(accept, exact_lap, true, cut), ["banked"], "{case}");
+                    assert_eq!(run(accept, exact_lap, false, cut), ["aborted"], "{case}");
+                }
+            }
+        }
     }
 
     #[test]

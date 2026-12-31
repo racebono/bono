@@ -9752,7 +9752,7 @@ mod tests {
         exit_adopted.orders.accept_save_plan = true;
         let snap = exit_adopted.strategy.as_mut().unwrap();
         let mut save = snap.advisory_save.take().unwrap();
-        save.lead_over_distinct_call = save.lead_over_next;
+        save.lead_over_stay_out = save.lead_over_next;
         snap.plans.insert(0, save);
         let ev_adopted = ctrl_adopted.tick(&exit_adopted);
         assert!(

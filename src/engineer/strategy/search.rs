@@ -150,7 +150,8 @@ pub struct PlanSummary {
     /// otherwise
     pub leaves_on_wets: Option<bool>,
     /// On the leading plan only, when it's a box now: its paired lead over staying out. `None`
-    /// means we can't stay out, so boxing is certain and only what the stop does is open
+    /// means we can't stay out, so boxing is certain and only what the stop does is open. When a
+    /// fuel save leads, its paired lead over staying out without saving
     pub lead_over_stay_out: Option<LeadDelta>,
     /// On the leading plan only, when it's a box now: staying out is legal, within the ranking,
     /// and disqualified by the run-dry cap while this stop is within it
@@ -1627,9 +1628,15 @@ impl SearchSession {
                         _ => None,
                     },
                     leaves_on_wets: top_boxes_on,
-                    lead_over_stay_out: top_boxes_on.and_then(|_| {
-                        lead_over_best(&order, &rows, |n| self.moves[n].stays_out())
-                    }),
+                    lead_over_stay_out: match &self.moves[m] {
+                        Move::BoxNow(_) if at == 0 => {
+                            lead_over_best(&order, &rows, |n| self.moves[n].stays_out())
+                        }
+                        Move::StayOutSave { .. } if at == 0 => lead_over_best(&order, &rows, |n| {
+                            matches!(self.moves[n], Move::StayOut)
+                        }),
+                        _ => None,
+                    },
                     stay_out_over_dry_cap: top_boxes_on.is_some()
                         && stay.is_some_and(|stay_at| {
                             let cap = self.config.max_run_dry_prob;
@@ -3290,6 +3297,32 @@ mod tests {
         let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let lead = distinct_call_lead(&moves, &[0, 1, 2], &rows).unwrap();
         assert!((lead.time_s_mean - 5.0).abs() < 1e-9, "{lead:?}");
+    }
+
+    #[test]
+    fn a_leading_save_has_its_lead_over_plain_staying_out_past_other_saves() {
+        let mut session = session(alone(30, 12), calibration(1.0), dry_forecast());
+        session.orders.accept_save_plan = true;
+        let save = |goal| Move::StayOutSave {
+            goal,
+            plan: StintFuelPlan::single_stint(1, 4.0),
+        };
+        session.moves = vec![
+            save(SaveGoal::CutStopAcrossRace),
+            save(SaveGoal::BridgeToEvent),
+            Move::StayOut,
+        ];
+        session.records = [0.0, 1.0, 6.0]
+            .map(|time_s| MoveRecord {
+                rows: timed(time_s),
+                ..MoveRecord::default()
+            })
+            .into();
+        session.races_done = 200;
+        let snap = session.snapshot(WakeEvent::LapFinished, 0.0);
+        assert_eq!(snap.plans[0].r#move, session.moves[0]);
+        let lead = snap.plans[0].lead_over_stay_out.unwrap();
+        assert!((lead.time_s_mean - 6.0).abs() < 1e-9, "{lead:?}");
     }
 
     #[test]
