@@ -288,6 +288,12 @@ CREATE TABLE fuel_save_now (
     coast_c0 REAL, coast_c2 REAL, motor_map_advice TEXT, short_shift_knee_rpm INTEGER,
     last_coast_save_pct REAL, last_short_shift INTEGER, summary TEXT
 );
+CREATE TABLE fuel_plan_now (
+    at_s REAL, root_lap INTEGER, uses_energy INTEGER, push_burn REAL,
+    nominal_laps_to_flag INTEGER, extra_lap_prob REAL,
+    nominal_save_pct REAL, extra_lap_save_pct REAL, active_target TEXT,
+    live_level REAL, live_push_margin_laps REAL, exit_level_to_finish REAL
+);
 ";
 
 const STREAM_TABLES: [&str; 5] = [
@@ -315,7 +321,7 @@ const WHEEL_STATS_COLUMNS: [&str; 15] = [
     "brake_peak_c",
     "grip_force_avg_n",
 ];
-const NOW_TABLES: [&str; 16] = [
+const NOW_TABLES: [&str; 17] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -332,9 +338,10 @@ const NOW_TABLES: [&str; 16] = [
     "setup_changes",
     "strategy_now",
     "fuel_save_now",
+    "fuel_plan_now",
 ];
 /// Rewritten on every refresh; the remaining four (`setup_*`, `earlier_*`) are dirty-gated.
-const VOLATILE_NOW_TABLES: [&str; 12] = [
+const VOLATILE_NOW_TABLES: [&str; 13] = [
     "race_state",
     "cars_now",
     "drivers_now",
@@ -347,6 +354,7 @@ const VOLATILE_NOW_TABLES: [&str; 12] = [
     "weather_now",
     "strategy_now",
     "fuel_save_now",
+    "fuel_plan_now",
 ];
 
 type Columns = Vec<(&'static str, Value)>;
@@ -490,6 +498,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
          MAX(COALESCE(c.engine_damage, 0), COALESCE(c.transmission_damage, 0), \
          COALESCE(c.aero_damage, 0), COALESCE(c.suspension_damage, 0)) AS max_damage, \
          COALESCE(c.suspension_damage, 0) AS suspension_damage, \
+         COALESCE(c.aero_damage, 0) AS aero_damage, \
          c.body_damage, c.front_compound, c.rear_compound, c.in_pit_lane, \
          (COALESCE(c.in_garage, 0) <> 0 OR COALESCE(c.finish_status, 'none') <> 'none') \
          AS finished_or_retired, \
@@ -514,6 +523,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         under_fcy: r.b("under_fcy"),
         max_damage: r.f("max_damage").unwrap_or(0.0),
         suspension_damage: r.f("suspension_damage").unwrap_or(0.0),
+        aero_damage: r.f("aero_damage").unwrap_or(0.0),
         body_damage: body_severity(r.text("body_damage")),
         parts_detached: r.b("parts_detached"),
         tire_flat_or_detached: r.b("tire_flat_or_detached"),
@@ -808,6 +818,7 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                 }
             }
             None => {
+                let tick_started = Instant::now();
                 match data.stream.tick(&data.conn, shared) {
                     Ok(()) => failing = false,
                     // The recorder is busy, or hasn't made its tables yet: the next tick tries
@@ -818,8 +829,24 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
                         }
                     }
                 }
+                let stream_ms = tick_started.elapsed().as_millis();
+                let progress_started = Instant::now();
                 data.follow_progress(shared);
-                data.feed_strategy(shared);
+                let progress_ms = progress_started.elapsed().as_millis();
+                let feed_started = Instant::now();
+                let queued_laps = data.feed_strategy(shared);
+                let feed_ms = feed_started.elapsed().as_millis();
+                let total = tick_started.elapsed();
+                if total > Duration::from_secs(1) {
+                    log::warn!(
+                        "Derived tick took {} ms (stream={} ms, progress={} ms, feed={} ms, queued_laps={})",
+                        total.as_millis(),
+                        stream_ms,
+                        progress_ms,
+                        feed_ms,
+                        queued_laps
+                    );
+                }
             }
         }
     }
@@ -904,12 +931,13 @@ struct Watch {
 }
 
 impl Data {
-    /// Sends the strategy engine what's new, on the thread's tick (see [`feed`])
-    fn feed_strategy(&mut self, shared: &Shared) {
+    /// Sends the strategy engine what's new, on the thread's tick (see [`feed`]). Returns how
+    /// many strategy laps were processed on this tick for stall logging.
+    fn feed_strategy(&mut self, shared: &Shared) -> usize {
         let (Some(feed), Some(handle)) = (&mut self.feed, &shared.strategy) else {
-            return;
+            return 0;
         };
-        feed.tick(&self.conn, &mut self.stream, shared, handle);
+        feed.tick(&self.conn, &mut self.stream, shared, handle)
     }
 
     fn catch_up(&mut self, shared: &Shared) {
@@ -1119,16 +1147,42 @@ impl Data {
         let searched = (shared.strategy.as_ref())
             .filter(|_| in_race)
             .and_then(|handle| handle.strategy());
+        let fuel_plan = (shared.strategy.as_ref())
+            .filter(|_| in_race)
+            .and_then(|handle| handle.fuel_plan());
         let strategy_now = match searched {
-            Some(searched) => scalar::<i64>(
-                conn,
-                "SELECT vehicle_id FROM cars_now WHERE is_player = 1",
-                [],
-            )?
-            .map(|vehicle| {
-                let stint = strategy.as_ref().map(|(_, line)| line.as_str());
-                (vehicle, feed::strategy_now_line(&searched, stint))
-            }),
+            Some(searched) => {
+                let fuel_stint = match &fuel_plan {
+                    Some(plan) => match live_fuel_plan_state(conn, plan)? {
+                        Some(state) => state.live_level.map(|live_level| {
+                            (
+                                state.vehicle_id,
+                                plan.stint_now_text(live_level, state.lap, state.lap_fraction),
+                            )
+                        }),
+                        None => None,
+                    },
+                    None => None,
+                };
+                match fuel_stint {
+                    Some((vehicle, stint_text)) => Some((
+                        vehicle,
+                        feed::strategy_now_line(&searched, session_time_s, Some(&stint_text)),
+                    )),
+                    None => scalar::<i64>(
+                        conn,
+                        "SELECT vehicle_id FROM cars_now WHERE is_player = 1",
+                        [],
+                    )?
+                    .map(|vehicle| {
+                        let stint = strategy.as_ref().map(|(_, line)| line.as_str());
+                        (
+                            vehicle,
+                            feed::strategy_now_line(&searched, session_time_s, stint),
+                        )
+                    }),
+                }
+            }
             None => None,
         };
         // What the race analyst's told: the snapshot goes on without it if it can't be read
@@ -3451,13 +3505,16 @@ fn resegment(
     for span in &spans {
         let [id, across] = stint_columns(&stints, span.lap, span.start, span.end);
         conn.prepare_cached(
-            "UPDATE lap_stats SET stint_id = ?, stint_boundary = ? WHERE vehicle_id = ? AND lap = ?",
+            "UPDATE lap_stats SET stint_id = ?1, stint_boundary = ?2 \
+             WHERE vehicle_id = ?3 AND lap = ?4 \
+             AND (stint_id IS NOT ?1 OR stint_boundary IS NOT ?2)",
         )?
         .execute(params![id, across, vehicle, span.lap])?;
         if let Place::Stint(_) = place(&stints, span.lap, span.start, span.end) {
             conn.prepare_cached(
-                "UPDATE corner_passes SET stint_id = ?, stint_boundary = ? \
-                 WHERE vehicle_id = ? AND lap = ?",
+                "UPDATE corner_passes SET stint_id = ?1, stint_boundary = ?2 \
+                 WHERE vehicle_id = ?3 AND lap = ?4 \
+                 AND (stint_id IS NOT ?1 OR stint_boundary IS NOT ?2)",
             )?
             .execute(params![id, across, vehicle, span.lap])?;
             continue;
@@ -3472,8 +3529,9 @@ fn resegment(
             let (from, to) = pass_span(r.f("entered_at_s"), r.f("exited_at_s"), r.f("total_s"));
             let [id, across] = stint_columns(&stints, span.lap, from, to);
             conn.prepare_cached(
-                "UPDATE corner_passes SET stint_id = ?, stint_boundary = ? \
-                 WHERE vehicle_id = ? AND lap = ? AND turn_index = ?",
+                "UPDATE corner_passes SET stint_id = ?1, stint_boundary = ?2 \
+                 WHERE vehicle_id = ?3 AND lap = ?4 AND turn_index = ?5 \
+                 AND (stint_id IS NOT ?1 OR stint_boundary IS NOT ?2)",
             )?
             .execute(params![id, across, vehicle, span.lap, r.i("turn_index")])?;
         }
@@ -3541,6 +3599,30 @@ pub(super) struct Layout {
     pub length: f64,
     pub source: &'static str,
     pub corners: Vec<Corner>,
+}
+
+const BRAKING_ZONE_MAX_APEX_LEAD_M: f64 = 400.0;
+
+/// Matches a telemetry braking zone's brake start position to the first layout corner whose apex
+/// lies ahead within [`BRAKING_ZONE_MAX_APEX_LEAD_M`] (wrapping across start/finish for T1).
+fn match_braking_zone_corner(
+    layout: &Layout,
+    start_m: f64,
+    _apex_m: f64,
+) -> Option<(usize, String)> {
+    if !layout.length.is_finite() || layout.length <= 0.0 || !start_m.is_finite() {
+        return None;
+    }
+    layout
+        .corners
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            let ahead = (c.apex - start_m).rem_euclid(layout.length);
+            (ahead <= BRAKING_ZONE_MAX_APEX_LEAD_M).then_some((ahead, idx + 1, c.name.clone()))
+        })
+        .min_by(|(a, _, _), (b, _, _)| a.total_cmp(b))
+        .map(|(_, turn_index, name)| (turn_index, name))
 }
 
 /// The fixed sections of a lap. The first starts at the line and the last ends at it, so a pass
@@ -4512,19 +4594,9 @@ impl Writer<'_> {
                 .iter()
                 .enumerate()
                 .map(|(k, &(start_m, apex_m))| {
-                    let matched = self.layout.and_then(|layout| {
-                        layout
-                            .corners
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| (c.apex - apex_m).abs() < 120.0)
-                            .min_by(|(_, a), (_, b)| {
-                                (a.apex - apex_m)
-                                    .abs()
-                                    .total_cmp(&(b.apex - apex_m).abs())
-                            })
-                            .map(|(idx, c)| (idx + 1, c.name.clone()))
-                    });
+                    let matched = self
+                        .layout
+                        .and_then(|layout| match_braking_zone_corner(layout, start_m, apex_m));
                     let (turn_index, name) =
                         matched.unwrap_or_else(|| (k + 1, format!("braking zone {}", k + 1)));
                     fuel_save::BrakingZone {
@@ -6169,8 +6241,9 @@ impl Stream {
             for lap in &car.finished {
                 let (front, rear) = lap_tyres(series, lap.end);
                 conn.prepare_cached(
-                    "UPDATE lap_stats SET front_compound = ?, rear_compound = ? \
-                     WHERE vehicle_id = ? AND lap = ?",
+                    "UPDATE lap_stats SET front_compound = ?1, rear_compound = ?2 \
+                     WHERE vehicle_id = ?3 AND lap = ?4 \
+                     AND (front_compound IS NOT ?1 OR rear_compound IS NOT ?2)",
                 )?
                 .execute(params![
                     text_or_null(front),
@@ -7125,10 +7198,27 @@ impl Stream {
         if let Err(e) = self.write_weather(conn) {
             problems.push(format!("weather_now: {e}"));
         }
-        if let Some(strategy) = &shared.strategy
-            && let Err(e) = feed::write_strategy_now(conn, strategy)
-        {
-            problems.push(format!("strategy_now: {e}"));
+        if let Some(strategy) = &shared.strategy {
+            if let Err(e) = feed::write_strategy_now(conn, strategy) {
+                problems.push(format!("strategy_now: {e}"));
+            }
+            if let Some(plan) = strategy.fuel_plan() {
+                match live_fuel_plan_state(conn, &plan) {
+                    Ok(Some(state)) => {
+                        if let Err(e) = feed::write_fuel_plan_now(
+                            conn,
+                            &plan,
+                            state.live_level,
+                            state.lap,
+                            state.lap_fraction,
+                        ) {
+                            problems.push(format!("fuel_plan_now: {e}"));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => problems.push(format!("fuel_plan_now: {e}")),
+                }
+            }
         }
         if let Err(e) = self.write_fuel_save(conn, shared) {
             problems.push(format!("fuel_save_now: {e}"));
@@ -8488,6 +8578,77 @@ fn pit_services(st: &Row) -> (Option<String>, Option<String>) {
     (list("selected"), list("active"))
 }
 
+struct PlayerLiveFuelState {
+    vehicle_id: i64,
+    live_level: Option<f64>,
+    lap: u32,
+    lap_fraction: f64,
+    pit_stops: u32,
+    in_race: bool,
+    session_time_s: f64,
+}
+
+fn player_live_fuel_state(
+    conn: &Connection,
+    uses_energy: bool,
+) -> rusqlite::Result<Option<PlayerLiveFuelState>> {
+    let Some(r) = row(
+        conn,
+        "SELECT c.vehicle_id, c.fuel_l, c.energy_left_pct, c.lap, c.pit_stops, \
+         s.lap_fraction, r.session_type, r.session_time_s \
+         FROM cars_now c \
+         LEFT JOIN stints s ON s.stint_id = c.current_stint_id \
+         LEFT JOIN race_state r ON 1 = 1 \
+         WHERE c.is_player = 1 LIMIT 1",
+        [],
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(vehicle_id) = r.i("vehicle_id") else {
+        return Ok(None);
+    };
+    let live_level = if uses_energy {
+        r.f("energy_left_pct")
+    } else {
+        r.f("fuel_l")
+    }
+    .filter(|v| v.is_finite());
+    let lap = r
+        .i("lap")
+        .and_then(|l| u32::try_from(l.max(0)).ok())
+        .unwrap_or(0);
+    let pit_stops = r
+        .i("pit_stops")
+        .and_then(|s| u32::try_from(s.max(0)).ok())
+        .unwrap_or(0);
+    let lap_fraction = r
+        .f("lap_fraction")
+        .filter(|f| f.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let in_race = r.text("session_type") == Some("race");
+    let session_time_s = r.f("session_time_s").unwrap_or(f64::NAN);
+    Ok(Some(PlayerLiveFuelState {
+        vehicle_id,
+        live_level,
+        lap,
+        lap_fraction,
+        pit_stops,
+        in_race,
+        session_time_s,
+    }))
+}
+
+fn live_fuel_plan_state(
+    conn: &Connection,
+    plan: &crate::engineer::strategy::fuel_plan::FuelPlan,
+) -> rusqlite::Result<Option<PlayerLiveFuelState>> {
+    Ok(player_live_fuel_state(conn, plan.uses_energy)?.filter(|state| {
+        state.in_race && plan.matches_live(state.pit_stops, state.lap, state.session_time_s)
+    }))
+}
+
 /// One stint's laps, and the green ones its averages come from.
 struct Stint<'a> {
     /// The laps wholly in it
@@ -8521,20 +8682,37 @@ impl<'a> Stint<'a> {
             .collect::<Vec<_>>();
         let driver = stints[index].driver;
         let same_driver = |i: usize| driver.is_some() && stints[i].driver == driver;
-        let last_green = |of: &dyn Fn(usize) -> bool| {
+        let is_saving = |lap: &Lap| {
+            lap.observed_short_shift || lap.observed_coast_save_pct.is_some_and(|c| c > 1.5)
+        };
+        let last_green = |push_only: bool, of: &dyn Fn(usize) -> bool| {
             let green = placed
                 .iter()
                 .copied()
-                .filter(|(lap, i)| lap.green && of(*i))
+                .filter(|(lap, i)| lap.green && (!push_only || !is_saving(lap)) && of(*i))
                 .collect::<Vec<_>>();
             green[green.len().saturating_sub(5)..].to_vec()
         };
-        let mut baseline = last_green(&|i| i == index);
+        let mut baseline = last_green(true, &|i| i == index);
         if baseline.len() < 2 && driver.is_some() {
-            baseline = last_green(&same_driver);
+            baseline = last_green(true, &same_driver);
         }
         if baseline.len() < 2 {
-            baseline = last_green(&|_| true);
+            baseline = last_green(true, &|_| true);
+        }
+        let mut used_saving_fallback = false;
+        if baseline.len() < 2 {
+            let mut all_green = last_green(false, &|i| i == index);
+            if all_green.len() < 2 && driver.is_some() {
+                all_green = last_green(false, &same_driver);
+            }
+            if all_green.len() < 2 {
+                all_green = last_green(false, &|_| true);
+            }
+            if all_green.len() > baseline.len() {
+                used_saving_fallback = all_green.iter().any(|(lap, _)| is_saving(lap));
+                baseline = all_green;
+            }
         }
         let own = placed
             .iter()
@@ -8551,7 +8729,9 @@ impl<'a> Stint<'a> {
             };
         }
         let baseline_source = (!baseline.is_empty()).then(|| {
-            if baseline.iter().all(|(_, i)| *i == index) {
+            if used_saving_fallback {
+                "saving laps (estimated)"
+            } else if baseline.iter().all(|(_, i)| *i == index) {
                 "this stint"
             } else if baseline.iter().all(|(_, i)| same_driver(*i)) {
                 "this driver"
@@ -12844,8 +13024,16 @@ mod tests {
         let line = (out.lines())
             .find(|line| line.starts_with("STRATEGY_NOW "))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(line.starts_with("STRATEGY_NOW #1 "), "{line}");
-        assert!(line.contains(" | stint now: fuel "), "{line}");
+        assert!(line.starts_with("STRATEGY_NOW root L"), "{line}");
+        assert!(line.contains(" | #1 "), "{line}");
+        assert!(line.contains(" | stint now: VE "), "{line}");
+        let fuel_plan_rows = query(
+            &engineer,
+            "SELECT uses_energy, nominal_laps_to_flag FROM fuel_plan_now",
+        )
+        .await;
+        assert_eq!(fuel_plan_rows.len(), 1, "{fuel_plan_rows:?}");
+        assert_eq!(fuel_plan_rows[0][0], "1", "{fuel_plan_rows:?}");
         assert!(
             !out.lines().any(|line| line.starts_with("STRATEGY ")),
             "{out}"
@@ -19504,6 +19692,404 @@ mod tests {
         assert!(
             lap1_b_obs.is_some_and(|p| p > 3.0),
             "Lap-1 saving lap lifted > 120 m must still report observed_coast_save_pct via zone-independent WOT rate, got {lap1_b_obs:?}"
+        );
+    }
+
+    fn simple_lap(lap: i64, start: f64, end: f64, pit: bool) -> Lap {
+        Lap {
+            lap,
+            first_id: lap * 100,
+            last_id: lap * 100 + 99,
+            start: Some(start),
+            end: Some(end),
+            time: Some(end - start),
+            complete: true,
+            invalid: false,
+            pit,
+            refuelled: false,
+            contact: false,
+            green: !pit,
+            impact: None,
+            track_limit_steps: None,
+            top_speed: None,
+            fuel_start: Some(50.0),
+            fuel_end: Some(47.5),
+            fuel_used: Some(2.5),
+            energy_start: None,
+            energy_end: None,
+            energy_used: None,
+            gap_ahead_end: None,
+            gap_behind_end: None,
+            min_gap_ahead: None,
+            close_ahead_share: None,
+            slower_cars_lapped: 0,
+            faster_cars_passed_by: 0,
+            same_class_close: false,
+            corner_same_class_close: false,
+            wear_start: [None; 4],
+            wear_end: [None; 4],
+            pit_span: None,
+            observed_coast_save_pct: None,
+            observed_short_shift: false,
+        }
+    }
+
+    #[test]
+    fn resegment_queues_only_laps_whose_stint_changed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let _feed = feed::Feed::new(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE corner_updates (lap INTEGER NOT NULL);
+             CREATE TEMP TRIGGER corner_pass_updated AFTER UPDATE ON corner_passes
+             BEGIN INSERT INTO temp.corner_updates VALUES (NEW.lap); END;",
+        )
+        .unwrap();
+
+        let mut car = Car::default();
+        let mut ids = StintIds::default();
+        for lap in 1..=5 {
+            let start = (lap - 1) as f64 * 100.0;
+            let end = lap as f64 * 100.0;
+            car.finished.push(simple_lap(lap, start, end, false));
+            conn.execute(
+                "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green) \
+                 VALUES (1, ?1, ?2, ?3, ?4, 100.0, 1, 1)",
+                params![lap, lap * 100, lap * 100 + 99, start],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO corner_passes (vehicle_id, lap, turn_index, entered_at_s, exited_at_s, total_s) \
+                 VALUES (1, ?1, 1, ?2, ?3, 5.0)",
+                params![lap, start + 10.0, start + 15.0],
+            )
+            .unwrap();
+        }
+        resegment(&conn, 1, &mut car, &[], &mut ids).unwrap();
+
+        // Add pit lap 6 (still stint 1) and out-lap 7 (creates stint 2); pre-populate lap 6's
+        // stint 1 columns and leave lap 7 NULL so only lap 7 needs updating.
+        let stint1_id: i64 = conn
+            .query_row(
+                "SELECT stint_id FROM lap_stats WHERE vehicle_id = 1 AND lap = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        car.finished.push(simple_lap(6, 500.0, 620.0, true));
+        car.finished.push(simple_lap(7, 620.0, 720.0, false));
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, pit, stint_id, stint_boundary) \
+             VALUES (1, 6, 600, 699, 500.0, 120.0, 1, 1, ?1, 0)",
+            params![stint1_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO corner_passes (vehicle_id, lap, turn_index, entered_at_s, exited_at_s, total_s, stint_id, stint_boundary) \
+             VALUES (1, 6, 1, 510.0, 515.0, 5.0, ?1, 0)",
+            params![stint1_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green) \
+             VALUES (1, 7, 700, 799, 620.0, 100.0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO corner_passes (vehicle_id, lap, turn_index, entered_at_s, exited_at_s, total_s) \
+             VALUES (1, 7, 1, 630.0, 635.0, 5.0)",
+            [],
+        )
+        .unwrap();
+        // Clear triggers from inserts so we observe only what `resegment` updates.
+        conn.execute("DELETE FROM temp.strategy_laps", []).unwrap();
+        conn.execute("DELETE FROM temp.corner_updates", []).unwrap();
+        resegment(&conn, 1, &mut car, &[], &mut ids).unwrap();
+
+        let queued_laps: Vec<i64> = conn
+            .prepare("SELECT lap FROM temp.strategy_laps ORDER BY lap")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            queued_laps,
+            vec![7],
+            "resegment must not re-queue unchanged historical laps 1..=6"
+        );
+        let updated_corners: Vec<i64> = conn
+            .prepare("SELECT DISTINCT lap FROM temp.corner_updates ORDER BY lap")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            updated_corners,
+            vec![7],
+            "resegment must not rewrite unchanged historical corner_passes for laps 1..=6"
+        );
+    }
+
+    #[test]
+    fn compound_backfill_skips_unchanged_laps() {
+        let conn = Connection::open_in_memory().unwrap();
+        bono_sim::sql::create_tables(&conn).unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let _feed = feed::Feed::new(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO session (id, session_type, session_number, session_time) \
+             VALUES (1, 'race', 1, 600.0)",
+            [],
+        )
+        .unwrap();
+
+        let mut stream = Stream::default();
+        let mut car = Car::default();
+        for lap in 1..=5 {
+            let start = (lap - 1) as f64 * 100.0;
+            let end = lap as f64 * 100.0;
+            car.finished.push(simple_lap(lap, start, end, false));
+            conn.execute(
+                "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, front_compound, rear_compound) \
+                 VALUES (1, ?1, ?2, ?3, ?4, 100.0, 1, 'Medium', 'Medium')",
+                params![lap, lap * 100, lap * 100 + 99, start],
+            )
+            .unwrap();
+        }
+        car.finished.push(simple_lap(6, 500.0, 620.0, true));
+        conn.execute(
+            "INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, front_compound, rear_compound) \
+             VALUES (1, 6, 600, 699, 500.0, 120.0, 1, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        stream.cars.insert(1, car);
+        stream
+            .compounds
+            .insert(1, vec![(50.0, Some("Medium".into()), Some("Medium".into()))]);
+        conn.execute("DELETE FROM temp.strategy_laps", []).unwrap();
+
+        // A standings row arrives switching to Wet at t=550 (during lap 6, end=620).
+        conn.execute(
+            "INSERT INTO standings (id, session_time, vehicle_id, front_tire_compound_name, rear_tire_compound_name) \
+             VALUES (1, 550.0, 1, 'Wet', 'Wet')",
+            [],
+        )
+        .unwrap();
+        stream.read_standings(&conn).unwrap();
+
+        let queued_laps: Vec<i64> = conn
+            .prepare("SELECT lap FROM temp.strategy_laps ORDER BY lap")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            queued_laps,
+            vec![6],
+            "compound backfill must skip laps 1..=5 whose compounds did not change"
+        );
+    }
+
+    #[test]
+    fn stint_fallback_excludes_saving_laps_when_push_laps_exist() {
+        let mut laps = Vec::new();
+        for lap in 1..=2 {
+            let mut l = simple_lap(lap, (lap - 1) as f64 * 95.0, lap as f64 * 95.0, false);
+            l.fuel_used = Some(2.60);
+            laps.push(l);
+        }
+        for lap in 3..=7 {
+            let mut l = simple_lap(lap, (lap - 1) as f64 * 96.0, lap as f64 * 96.0, false);
+            l.fuel_used = Some(2.39);
+            l.observed_coast_save_pct = Some(6.0);
+            laps.push(l);
+        }
+        let spans: Vec<LapSpan> = laps.iter().map(Lap::span).collect();
+        let stints = stints_of(&spans, &[]);
+        let places = vec![Place::Stint(0); laps.len()];
+        let stint = Stint::new(&laps, &places, &stints, 0, None);
+        let avg_fuel = stint.average_use(|l| l.fuel_used).expect("push fuel average");
+        assert!(
+            (avg_fuel - 2.60).abs() < 1e-6,
+            "Stint::new() must exclude saving laps when >= 2 push laps exist, got {avg_fuel}"
+        );
+    }
+
+    #[test]
+    fn stint_fallback_labels_saving_laps_when_fewer_than_two_push_laps_exist() {
+        let mut laps = Vec::new();
+        for lap in 1..=5 {
+            let mut l = simple_lap(lap, (lap - 1) as f64 * 96.0, lap as f64 * 96.0, false);
+            l.fuel_used = Some(2.39);
+            l.observed_coast_save_pct = Some(6.0);
+            laps.push(l);
+        }
+        let spans: Vec<LapSpan> = laps.iter().map(Lap::span).collect();
+        let stints = stints_of(&spans, &[]);
+        let places = vec![Place::Stint(0); laps.len()];
+        let stint = Stint::new(&laps, &places, &stints, 0, None);
+        let avg_fuel = stint
+            .average_use(|l| l.fuel_used)
+            .expect("must fall back to saving laps instead of returning None");
+        assert!((avg_fuel - 2.39).abs() < 1e-6, "got {avg_fuel}");
+        assert_eq!(stint.baseline_source, Some("saving laps (estimated)"));
+    }
+
+    #[test]
+    fn fuel_plan_now_table_and_condition_query_match_published_plan() {
+        use crate::engineer::strategy::{
+            fuel_plan::{FuelPlan, FuelPlanInput},
+            orders::DriverStrategyOrders,
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, lap, fuel_l) VALUES (1, 1, 42, 37.7);",
+        )
+        .unwrap();
+        let mut rem = vec![15_u32; 65];
+        rem.extend(vec![16_u32; 35]);
+        let orders = DriverStrategyOrders::default();
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 4000.0,
+            root_lap: 42,
+            root_pit_stops: 1,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.60,
+            live_level: 37.7,
+            lap_fraction: 0.0,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: true,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .unwrap();
+        feed::write_fuel_plan_now(&conn, &plan, Some(37.7), 42, 0.0).unwrap();
+
+        let (nom, extra_p, margin): (i64, f64, f64) = conn
+            .query_row(
+                "SELECT nominal_laps_to_flag, extra_lap_prob, live_push_margin_laps FROM fuel_plan_now",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(nom, 15);
+        assert!((extra_p - 0.35).abs() < 1e-6);
+        assert!((margin - (37.7 / 2.60 - 15.0)).abs() < 1e-4);
+        assert!(
+            !condition_holds(
+                &conn,
+                "SELECT 1 FROM fuel_plan_now WHERE live_push_margin_laps >= 0.5"
+            )
+            .unwrap()
+        );
+        assert!(
+            condition_holds(
+                &conn,
+                "SELECT 1 FROM fuel_plan_now WHERE nominal_laps_to_flag = 15 AND extra_lap_prob > 0.3"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn live_fuel_plan_state_rejects_non_race_post_stop_and_restarted_session_plans() {
+        use crate::engineer::strategy::{
+            fuel_plan::{FuelPlan, FuelPlanInput},
+            orders::DriverStrategyOrders,
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let rem = vec![15_u32; 50];
+        let orders = DriverStrategyOrders::default();
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 4000.0,
+            root_lap: 42,
+            root_pit_stops: 1,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.60,
+            live_level: 37.7,
+            lap_fraction: 0.0,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: true,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .unwrap();
+
+        // Matching live race state -> accepted.
+        conn.execute_batch(
+            "INSERT INTO race_state (session_type, session_time_s) VALUES ('race', 4010.0); \
+             INSERT INTO cars_now (vehicle_id, is_player, lap, pit_stops, fuel_l) VALUES (1, 1, 42, 1, 37.7);",
+        )
+        .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_some());
+
+        // Pit stop completed (pit_stops 1 -> 2) before worker clears published FuelPlan -> rejected.
+        conn.execute("UPDATE cars_now SET pit_stops = 2, fuel_l = 75.0", [])
+            .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_none());
+
+        // Session restarted to Race 2 lap 1 -> rejected.
+        conn.execute("UPDATE cars_now SET pit_stops = 1, lap = 1", [])
+            .unwrap();
+        conn.execute("UPDATE race_state SET session_time_s = 15.0", [])
+            .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_none());
+
+        // Non-race session (qualifying) -> rejected.
+        conn.execute("UPDATE cars_now SET lap = 42, pit_stops = 1", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE race_state SET session_type = 'qualifying', session_time_s = 4050.0",
+            [],
+        )
+        .unwrap();
+        assert!(live_fuel_plan_state(&conn, &plan).unwrap().is_none());
+    }
+
+    #[test]
+    fn braking_zone_matches_first_corner_ahead_of_brake_start() {
+        let turn = |label: &str, start: f64, apex: f64, end: f64| Turn {
+            label: label.to_owned(),
+            direction: None,
+            scale: None,
+            start,
+            apex,
+            end,
+        };
+        let watkins = layout(
+            vec![
+                turn("T1 The Ninety", 60.0, 120.0, 220.0),
+                turn("Inner Loop", 1740.0, 1855.0, 1963.0),
+                turn("T5 Outer Loop", 2023.0, 2176.0, 2400.0),
+            ],
+            5552.0,
+            TRACK_DATA,
+        );
+        // Brake starts at 1720 m before Inner Loop; speed-minimum drifts across the bus stop
+        // to 2040 m (dead zone) or 2070 m (closer to Outer Loop apex). Must always map to Inner Loop.
+        assert_eq!(
+            match_braking_zone_corner(&watkins, 1720.0, 2040.0),
+            Some((2, "Inner Loop".to_owned()))
+        );
+        assert_eq!(
+            match_braking_zone_corner(&watkins, 1720.0, 2070.0),
+            Some((2, "Inner Loop".to_owned()))
+        );
+        // Braking before start/finish for T1 wraps cleanly across track length.
+        assert_eq!(
+            match_braking_zone_corner(&watkins, 5490.0, 120.0),
+            Some((1, "T1 The Ninety".to_owned()))
         );
     }
 }

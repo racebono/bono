@@ -16,6 +16,7 @@
 //! session's: the derived tables don't hold the earlier sessions' laps of every car.
 
 use super::*;
+use rusqlite::OptionalExtension;
 use crate::engineer::{
     proactive::ProactiveThresholds,
     strategy::{
@@ -333,20 +334,24 @@ impl Feed {
     }
 
     /// Reads the signals and sends what's due (see [`Self::send`]). A failure is logged as it
-    /// starts, and the next tick tries again
+    /// starts, and the next tick tries again. Returns how many strategy laps were processed.
     pub fn tick(
         &mut self,
         conn: &Connection,
         stream: &mut Stream,
         shared: &Shared,
         handle: &Handle,
-    ) {
+    ) -> usize {
         match self.send(conn, stream, shared, handle) {
-            Ok(()) => self.failing = false,
+            Ok(queued_laps) => {
+                self.failing = false;
+                queued_laps
+            }
             Err(e) => {
                 if !std::mem::replace(&mut self.failing, true) {
                     log::debug!("The strategy engine wasn't fed: {e:#}");
                 }
+                0
             }
         }
     }
@@ -359,9 +364,9 @@ impl Feed {
         stream: &mut Stream,
         shared: &Shared,
         handle: &Handle,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         let Some(us) = stream.player.filter(|_| !stream.behind && !stream.failed) else {
-            return Ok(());
+            return Ok(0);
         };
         let f = &mut self.followed;
         if f.signals.is_none() || f.epoch != stream.epoch.id {
@@ -384,10 +389,10 @@ impl Feed {
         let fresh = (stream.refreshed_at)
             .is_some_and(|refreshed| f.sent_at.is_none_or(|sent| refreshed > sent));
         if !fresh || !stream.now_written {
-            return Ok(());
+            return Ok(0);
         }
         let Some(now) = Now::read(conn, f, stream.water_wetness.clone())? else {
-            return Ok(());
+            return Ok(0);
         };
         // Everything read before anything is sent or marked sent: a failure leaves it for the
         // next tick
@@ -447,6 +452,7 @@ impl Feed {
             f.saving_laps.insert(lap);
         }
         let laps = noted_laps_with_saving(conn, &now, &f.saving_laps)?;
+        let queued_laps = laps.len();
         let stops = f.new_stops(conn, &now, Some(stream))?;
         if !laps.is_empty() {
             handle.send(WorkerMsg::Laps(laps));
@@ -472,7 +478,7 @@ impl Feed {
             f.last_fuel_profile_lap = Some(lap);
             handle.send(WorkerMsg::FuelProfile(profile.clone()));
         }
-        Ok(())
+        Ok(queued_laps)
     }
 }
 
@@ -950,8 +956,24 @@ fn noted_laps_with_saving(
             }
         }
     }
-    let mut laps = Vec::new();
-    for (vehicle, lap) in keys {
+    // Walk in chronological (`first_id`) order (matching `replay.rs`) so multi-car re-emits
+    // sweep BONOVFS1 chunks once instead of car-by-car.
+    let mut ordered = Vec::with_capacity(keys.len());
+    {
+        let mut first_id_stmt =
+            conn.prepare_cached("SELECT first_id FROM lap_stats WHERE vehicle_id = ?1 AND lap = ?2")?;
+        for (vehicle, lap) in keys {
+            let first_id = first_id_stmt
+                .query_row(params![vehicle, lap], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten()
+                .unwrap_or(i64::MAX);
+            ordered.push((first_id, vehicle, lap));
+        }
+    }
+    ordered.sort_unstable();
+    let mut laps = Vec::with_capacity(ordered.len());
+    for (_, vehicle, lap) in ordered {
         if let Some(row) = lap_row_with_saving(conn, now, vehicle, lap, saving_laps)? {
             laps.push(row);
         }
@@ -1652,6 +1674,16 @@ impl Followed {
                 .and_then(|c| c.i("pit_stops"))
                 .unwrap_or(0)
                 .max(0) as u32,
+            our_in_pit_lane: our.is_some_and(|c| c.b("in_pit_lane")),
+            our_live_level: our
+                .and_then(|c| match uses_energy {
+                    true => c.f("energy_left_pct"),
+                    false => c.f("fuel_l"),
+                })
+                .unwrap_or(0.0),
+            our_lap_fraction: our
+                .map(|c| into_lap(c, now.track_length_m, estimated))
+                .unwrap_or(0.0),
             at_s: now.at_s,
         })
     }
@@ -2317,6 +2349,47 @@ fn write_calibration(conn: &Connection, cal: &CalibrationSnapshot) -> rusqlite::
     Ok(())
 }
 
+pub(super) fn write_fuel_plan_now(
+    conn: &Connection,
+    plan: &crate::engineer::strategy::fuel_plan::FuelPlan,
+    live_level: Option<f64>,
+    current_lap: u32,
+    lap_fraction: f64,
+) -> rusqlite::Result<()> {
+    let live_margin = live_level
+        .filter(|l| l.is_finite())
+        .map(|l| plan.live_margin_laps(l, current_lap, lap_fraction));
+    insert(
+        conn,
+        "fuel_plan_now",
+        vec![
+            ("at_s", real(Some(plan.at_s))),
+            ("root_lap", Value::Integer(i64::from(plan.root_lap))),
+            ("uses_energy", flag(plan.uses_energy)),
+            ("push_burn", real(Some(plan.push_burn))),
+            (
+                "nominal_laps_to_flag",
+                Value::Integer(i64::from(plan.nominal_laps_to_flag)),
+            ),
+            ("extra_lap_prob", real(Some(plan.extra_lap_prob))),
+            ("nominal_save_pct", real(Some(plan.nominal_save_pct))),
+            ("extra_lap_save_pct", real(Some(plan.extra_lap_save_pct))),
+            (
+                "active_target",
+                Value::Text(crate::engineer::strategy::orders::target_text(
+                    plan.active_target,
+                )),
+            ),
+            ("live_level", real(live_level)),
+            ("live_push_margin_laps", real(live_margin)),
+            (
+                "exit_level_to_finish",
+                real(plan.live_exit_level_to_finish(current_lap)),
+            ),
+        ],
+    )
+}
+
 fn write_strategy(conn: &Connection, strategy: &StrategySnapshot) -> rusqlite::Result<()> {
     strategy_row(
         conn,
@@ -2482,11 +2555,24 @@ fn rival_text(rival: &RivalStopSummary) -> String {
 /// The most rivals `STRATEGY_NOW` names: the ones stopping soonest
 const STRATEGY_NOW_RIVALS: usize = 3;
 
-/// `quick`'s `STRATEGY_NOW`, on one line: the search's plans, best first; the rivals stopping
-/// soonest; and `stint`, the stint's fuel and energy outlook (`STRATEGY`'s), for the levels a stop
-/// leaves with, which the search doesn't give
-pub(super) fn strategy_now_line(strategy: &StrategySnapshot, stint: Option<&str>) -> String {
-    let mut parts = strategy.plans.iter().map(plan_text).collect::<Vec<_>>();
+/// `quick`'s `STRATEGY_NOW`, on one line: the root lap and age; the search's plans, best first;
+/// the rivals stopping soonest; and `stint`, the stint's fuel and energy outlook (`STRATEGY`'s or
+/// `FuelPlan`'s), for the levels a stop leaves with, which the search doesn't give
+pub(super) fn strategy_now_line(
+    strategy: &StrategySnapshot,
+    now_s: Option<f64>,
+    stint: Option<&str>,
+) -> String {
+    let root_header = match now_s.filter(|t| t.is_finite()) {
+        Some(now) => {
+            let age = (now - strategy.at_s).max(0.0);
+            format!("root L{}, {:.0}s old", strategy.root_lap, age)
+        }
+        None => format!("root L{}", strategy.root_lap),
+    };
+    let mut parts = Vec::with_capacity(strategy.plans.len() + 3);
+    parts.push(root_header);
+    parts.extend(strategy.plans.iter().map(plan_text));
     if let Some(adv) = &strategy.advisory_save {
         parts.push(format!("advisory save: {}", plan_text(adv)));
     }
@@ -3461,6 +3547,9 @@ mod tests {
         };
         let strategy = StrategySnapshot {
             at_s: 1200.0,
+            root_lap: 12,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 64,
             moves_evaluated: 3,
@@ -3516,9 +3605,9 @@ mod tests {
         let stint = "fuel 2.50 L/lap, 20.0 laps left, out during lap 31 | to the flag 13.8 laps, \
                      34.5 L: 8.8 laps short on fuel, boxing at the end of this lap leave with 30.0 L";
         assert_eq!(
-            strategy_now_line(&strategy, Some(stint)),
+            strategy_now_line(&strategy, Some(strategy.at_s), Some(stint)),
             format!(
-                "#1 stay out: P3.2 (P3–P5) in class, 41.0 laps; ahead of the next by +0.40 places \
+                "root L12, 0s old | #1 stay out: P3.2 (P3–P5) in class, 41.0 laps; ahead of the next by +0.40 places \
                  (±0.10) and +3.2 s (±1.1); has led 2 restarts in a row; then we stop ~L31 \
                  (L29–L33) in 80% of races, Medium 70% \
                  | #2 box now: new Medium, fuel to the flag: P3.6 (P3–P5) in class, 41.0 laps, \
@@ -3534,9 +3623,56 @@ mod tests {
             rivals: vec![rival(4, None)],
             ..strategy
         };
-        let line = strategy_now_line(&strategy, None);
+        let line = strategy_now_line(&strategy, None, None);
+        assert!(line.starts_with("root L12 | "), "{line}");
         assert!(line.ends_with("runs dry in 1.5% of races"), "{line}");
         assert!(!line.contains("rival") && !line.contains("stint"), "{line}");
+    }
+
+    #[test]
+    fn strategy_now_line_includes_root_lap_and_age() {
+        let strategy = StrategySnapshot {
+            at_s: 3000.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 2,
+            plans: vec![PlanSummary {
+                rank: 1,
+                r#move: Move::StayOut,
+                expected: Expected {
+                    races: 512,
+                    pos_mean: 3.0,
+                    pos_p10: 2.0,
+                    pos_p90: 4.0,
+                    laps_mean: 56.0,
+                    time_s_mean: 5400.0,
+                    time_s_p10: 5390.0,
+                    time_s_p90: 5410.0,
+                    p_dry: 0.0,
+                    p_out_of_tyres: 0.0,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 1,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let line = strategy_now_line(&strategy, Some(strategy.at_s + 14.2), Some("fuel 2.60 L/lap"));
+        assert!(
+            line.starts_with("root L30, 14s old | "),
+            "STRATEGY_NOW must prefix root lap and age: {line}"
+        );
     }
 
     #[test]
@@ -4229,6 +4365,33 @@ mod tests {
         assert!(
             live2.race.is_some(),
             "parts_detached on post-stop out-lap must bypass post_stop_stale guard immediately"
+        );
+    }
+
+    #[test]
+    fn noted_laps_walks_in_chronological_first_id_order() {
+        let conn = tables();
+        let _feed = Feed::new(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cars_now (vehicle_id, is_player, current_stint_id, vehicle, \
+                 vehicle_class, lap, laps_completed, lap_distance_m, lap_elapsed_s, last_lap_s, \
+                 energy_left_pct, front_compound, finish_status, pit_state, telemetry_id) VALUES \
+                 (10, 0, 10, 'Car C', 'Hypercar', 4, 3, 400, 40, 100, 70, 'Medium', 'none', \
+                     'none', 1000);
+             INSERT INTO lap_stats (vehicle_id, lap, first_id, last_id, start_s, time_s, complete, green, front_compound, rear_compound) VALUES \
+                 (10, 1, 100, 149, 0.0, 100.0, 1, 1, 'Medium', 'Medium'), \
+                 (2,  1, 120, 169, 20.0, 100.0, 1, 1, 'Medium', 'Medium'), \
+                 (10, 2, 200, 249, 100.0, 100.0, 1, 1, 'Medium', 'Medium'), \
+                 (2,  2, 210, 259, 120.0, 100.0, 1, 1, 'Medium', 'Medium');",
+        )
+        .unwrap();
+        let now = read_now(&conn);
+        let rows = noted_laps_with_saving(&conn, &now, &BTreeSet::new()).unwrap();
+        let order: Vec<(i64, i64)> = rows.iter().map(|r| (r.vehicle_id, r.lap)).collect();
+        assert_eq!(
+            order,
+            vec![(10, 1), (2, 1), (10, 2), (2, 2)],
+            "noted_laps must sweep chronologically by first_id instead of car-by-car"
         );
     }
 }

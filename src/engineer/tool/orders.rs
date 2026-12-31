@@ -35,54 +35,91 @@ impl AdjustStrategyTool {
     }
 
     pub fn input_schema() -> Value {
-        let fuel_target = serde_json::json!({
-            "type": ["object", "null"],
-            "properties": {
-                "mode": {
-                    "type": "string",
-                    "enum": ["auto", "push", "target_burn", "save_pct", "clear"],
-                    "description": "auto (optional value = max_save_pct), push, target_burn (value = burn/lap in % VE or L), save_pct (value = % below push 0..100), or clear."
+        Self::schema_inner(true)
+    }
+
+    /// Restricted schema for Easy / BYOK: fuel targets apply to the current stint only (no
+    /// race-wide `default_fuel` or `final_stint_fuel`, and no explicit future `stint` field).
+    pub fn stint_only_input_schema() -> Value {
+        Self::schema_inner(false)
+    }
+
+    fn schema_inner(allow_race_wide: bool) -> Value {
+        let mut stint_item_props = serde_json::Map::new();
+        if allow_race_wide {
+            stint_item_props.insert(
+                "stint".into(),
+                serde_json::json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based race stint number (defaults to current stint when omitted)."
+                }),
+            );
+        }
+        stint_item_props.insert(
+            "mode".into(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["auto", "push", "target_burn", "save_pct", "clear"]
+            }),
+        );
+        stint_item_props.insert(
+            "value".into(),
+            serde_json::json!({
+                "type": ["number", "null"]
+            }),
+        );
+
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "clear_all".into(),
+            serde_json::json!({
+                "type": "boolean",
+                "description": "Reset all driver strategy orders back to engine defaults before applying any other fields."
+            }),
+        );
+        props.insert(
+            "stint_fuel".into(),
+            serde_json::json!({
+                "type": if allow_race_wide {
+                    serde_json::json!(["array", "null"])
+                } else {
+                    serde_json::json!("array")
                 },
-                "value": {
-                    "type": ["number", "null"],
-                    "description": "Required for target_burn (> 0) and save_pct (0..100); optional max_save_pct cap for auto."
+                "description": if allow_race_wide {
+                    "Per-stint fuel targets keyed by 1-based stint number (omit stint to target current stint). Pass null to clear all explicit per-stint targets."
+                } else {
+                    "Current-stint fuel target (applies to this stint only). Use [{\"mode\":\"clear\"}] to clear only the current stint."
+                },
+                "items": {
+                    "type": "object",
+                    "properties": stint_item_props,
+                    "required": ["mode"],
+                    "additionalProperties": false
                 }
-            },
-            "required": ["mode"],
-            "additionalProperties": false
-        });
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "clear_all": {
-                    "type": "boolean",
-                    "description": "Reset all driver strategy orders back to engine defaults before applying any other fields."
-                },
-                "stint_fuel": {
-                    "type": ["array", "null"],
-                    "description": "Per-stint fuel targets keyed by 1-based stint number (omit stint to target current stint). Pass null to clear all explicit per-stint targets.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "stint": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "description": "1-based race stint number (defaults to current stint when omitted)."
-                            },
-                            "mode": {
-                                "type": "string",
-                                "enum": ["auto", "push", "target_burn", "save_pct", "clear"]
-                            },
-                            "value": {
-                                "type": ["number", "null"]
-                            }
-                        },
-                        "required": ["mode"],
-                        "additionalProperties": false
+            }),
+        );
+        if allow_race_wide {
+            let fuel_target = serde_json::json!({
+                "type": ["object", "null"],
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "push", "target_burn", "save_pct", "clear"],
+                        "description": "auto (optional value = max_save_pct), push, target_burn (value = burn/lap in % VE or L), save_pct (value = % below push 0..100), or clear."
+                    },
+                    "value": {
+                        "type": ["number", "null"],
+                        "description": "Required for target_burn (> 0) and save_pct (0..100); optional max_save_pct cap for auto."
                     }
                 },
-                "final_stint_fuel": fuel_target,
-                "default_fuel": {
+                "required": ["mode"],
+                "additionalProperties": false
+            });
+            props.insert("final_stint_fuel".into(), fuel_target);
+            props.insert(
+                "default_fuel".into(),
+                serde_json::json!({
                     "type": ["object", "null"],
                     "description": "Race-scoped fallback target for stints without an explicit entry; pass null to reset to Auto.",
                     "properties": {
@@ -96,36 +133,52 @@ impl AdjustStrategyTool {
                     },
                     "required": ["mode"],
                     "additionalProperties": false
+                }),
+            );
+        }
+        props.insert(
+            "fuel_margin_laps".into(),
+            serde_json::json!({
+                "type": ["number", "null"],
+                "minimum": 0.0,
+                "description": "Race-scoped minimum fuel/VE margin in laps (pass null to restore defaults)."
+            }),
+        );
+        props.insert(
+            "ignore_damage_pace_loss".into(),
+            serde_json::json!({
+                "type": ["boolean", "null"],
+                "description": "true to zero bodywork damage pace loss (clears on pit stop or a worse impact); false or null to clear."
+            }),
+        );
+        props.insert(
+            "stop_lap".into(),
+            serde_json::json!({
+                "type": ["object", "null"],
+                "description": "Stint-scoped stop lap constraint (min_lap or exact_lap); pass null to clear.",
+                "properties": {
+                    "min_lap": { "type": "integer", "minimum": 1 },
+                    "exact_lap": { "type": "integer", "minimum": 1 }
                 },
-                "fuel_margin_laps": {
-                    "type": ["number", "null"],
-                    "minimum": 0.0,
-                    "description": "Race-scoped minimum fuel/VE margin in laps (pass null to restore defaults)."
+                "additionalProperties": false
+            }),
+        );
+        props.insert(
+            "compound_preference".into(),
+            serde_json::json!({
+                "type": ["object", "null"],
+                "description": "Stint-scoped tyre compound preference or veto (prefer, avoid, or avoid_wet: true); pass null to clear.",
+                "properties": {
+                    "prefer": { "type": "string" },
+                    "avoid": { "type": "string" },
+                    "avoid_wet": { "type": "boolean" }
                 },
-                "ignore_damage_pace_loss": {
-                    "type": ["boolean", "null"],
-                    "description": "true to zero bodywork damage pace loss (clears on pit stop or a worse impact); false or null to clear."
-                },
-                "stop_lap": {
-                    "type": ["object", "null"],
-                    "description": "Stint-scoped stop lap constraint (min_lap or exact_lap); pass null to clear.",
-                    "properties": {
-                        "min_lap": { "type": "integer", "minimum": 1 },
-                        "exact_lap": { "type": "integer", "minimum": 1 }
-                    },
-                    "additionalProperties": false
-                },
-                "compound_preference": {
-                    "type": ["object", "null"],
-                    "description": "Stint-scoped tyre compound preference or veto (prefer, avoid, or avoid_wet: true); pass null to clear.",
-                    "properties": {
-                        "prefer": { "type": "string" },
-                        "avoid": { "type": "string" },
-                        "avoid_wet": { "type": "boolean" }
-                    },
-                    "additionalProperties": false
-                }
-            },
+                "additionalProperties": false
+            }),
+        );
+        serde_json::json!({
+            "type": "object",
+            "properties": props,
             "additionalProperties": false
         })
     }
@@ -158,6 +211,58 @@ impl ToolHandler for AdjustStrategyTool {
     ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
         let tool = self.clone();
         async move { tool.run(input).await }
+    }
+}
+
+/// Checks whether an `adjust_strategy` tool input carries race-wide or multi-stint fuel fields
+/// disallowed on the Easy / BYOK route (`default_fuel`, `final_stint_fuel`, or explicit `stint`
+/// numbers in `stint_fuel`).
+pub(crate) fn easy_cant_adjust_strategy(input: &Value) -> Option<&'static str> {
+    let obj = input.as_object()?;
+    if obj.contains_key("default_fuel") || obj.contains_key("final_stint_fuel") {
+        return Some(
+            "whole-race fuel orders (`default_fuel` / `final_stint_fuel`) require explicit race-wide handling",
+        );
+    }
+    if let Some(stint_fuel) = obj.get("stint_fuel") {
+        if stint_fuel.is_null() {
+            return Some(
+                "clearing all per-stint targets (`stint_fuel: null`) affects future stints; use `stint_fuel: [{\"mode\":\"clear\"}]` to clear only the current stint",
+            );
+        }
+        if let Some(entries) = stint_fuel.as_array()
+            && entries.iter().any(|e| {
+                e.as_object()
+                    .is_some_and(|m| m.get("stint").is_some_and(|v| !v.is_null()))
+            })
+        {
+            return Some(
+                "explicit stint numbers in `stint_fuel` are not supported here; omit `stint` to target the current stint",
+            );
+        }
+    }
+    None
+}
+
+/// Current-stint-only wrapper around [`AdjustStrategyTool`] for Easy / BYOK: rejects race-wide
+/// `default_fuel`, `final_stint_fuel`, and explicit `stint` numbers on `stint_fuel` entries.
+#[derive(Clone)]
+pub struct StintOnlyAdjustStrategyTool(pub AdjustStrategyTool);
+
+impl ToolHandler for StintOnlyAdjustStrategyTool {
+    type Input = Value;
+
+    fn handle(
+        &self,
+        input: Value,
+    ) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
+        let inner = self.0.clone();
+        async move {
+            if let Some(reason) = easy_cant_adjust_strategy(&input) {
+                bail!("{reason}");
+            }
+            inner.run(input).await
+        }
     }
 }
 
@@ -444,6 +549,79 @@ mod tests {
         assert!(
             err.to_string().contains("fuel_margin_laps"),
             "oversized margin > 5.0 should be rejected: {err:#}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stint_only_adjust_strategy_applies_to_current_stint_and_rejects_race_wide_fields() {
+        use crate::sqlite::{Database, pool::Pool};
+        use std::{num::NonZeroUsize, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("none.db"))),
+            one,
+            one,
+        );
+        let engineer = Engineer::with_search(pool, None, SearchConfig::default());
+        let tool = StintOnlyAdjustStrategyTool(AdjustStrategyTool::new(engineer.clone()));
+
+        // Valid current-stint push order leaves `default_fuel` at `Auto`.
+        tool.handle(json!({ "stint_fuel": [{ "mode": "push" }] }))
+            .await
+            .expect("current-stint push should succeed");
+        let mut orders = engineer.orders();
+        assert_eq!(orders.stint_fuel.get(&1), Some(&StintFuelTarget::Push));
+        assert_eq!(orders.default_fuel, StintFuelTarget::default());
+        assert_eq!(orders.final_stint_fuel, None);
+
+        // After pit stop into stint 2, stint 1 clears and stint 2 resolves to Auto.
+        orders.on_pit_stop_finished(2);
+        assert_eq!(orders.resolve_stint_target(2, true), StintFuelTarget::default());
+
+        // Race-wide fields, `stint_fuel: null`, and explicit future-stint numbers are rejected.
+        for bad in [
+            json!({ "default_fuel": { "mode": "push" } }),
+            json!({ "final_stint_fuel": { "mode": "push" } }),
+            json!({ "stint_fuel": [{ "stint": 2, "mode": "push" }] }),
+            json!({ "stint_fuel": null }),
+        ] {
+            assert!(
+                tool.handle(bad.clone()).await.is_err(),
+                "StintOnlyAdjustStrategyTool must reject {bad}"
+            );
+        }
+
+        // Clearing only the current stint via `[{"mode":"clear"}]` preserves future stints set by Hard.
+        AdjustStrategyTool::new(engineer.clone())
+            .handle(json!({
+                "stint_fuel": [
+                    { "stint": 1, "mode": "push" },
+                    { "stint": 2, "mode": "save_pct", "value": 4.0 }
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(tool.handle(json!({ "stint_fuel": null })).await.is_err());
+        assert_eq!(
+            engineer.orders().stint_fuel.get(&2),
+            Some(&StintFuelTarget::SavePct(4.0)),
+            "rejected stint_fuel: null must leave future stints intact"
+        );
+        tool.handle(json!({ "stint_fuel": [{ "mode": "clear" }] }))
+            .await
+            .expect("clearing current stint only must succeed");
+        let after = engineer.orders();
+        assert_eq!(after.stint_fuel.get(&1), None);
+        assert_eq!(
+            after.stint_fuel.get(&2),
+            Some(&StintFuelTarget::SavePct(4.0)),
+            "current-stint clear must leave future stints intact"
+        );
+        assert_eq!(
+            AdjustStrategyTool::stint_only_input_schema()["properties"]["stint_fuel"]["type"],
+            json!("array")
         );
     }
 }

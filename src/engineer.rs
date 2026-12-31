@@ -25,7 +25,7 @@ use schedule::{
 };
 use sdl3::audio::{AudioDevice, AudioStreamOwner};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Weak,
@@ -289,6 +289,9 @@ pub struct Engineer {
     /// The track now, when a test sets it in place of the tool's
     #[cfg(test)]
     track: Option<TrackNow>,
+    /// Strategy top move override for tests exercising spotter-hold staleness checks
+    #[cfg(test)]
+    strategy_top_move_override: Option<String>,
 }
 
 /// What speech being synthesized for the scheduler is for
@@ -497,6 +500,214 @@ fn last_lap_feedback_from_progress(
     })
 }
 
+/// Latest car pit/lap state shared with in-flight async `PrepareAndSpeak` tasks so a stalled
+/// `to_finish().await` can re-validate immediately before mutating the sim pit menu or pressing
+/// Pit Request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LivePitState {
+    lap: u32,
+    pit_stops: u32,
+    in_pit_lane: bool,
+}
+
+/// Tracks a `for_this_lap` prepared pit stop tied to a spoken `call_id` so dropping the call
+/// unsaid (whether before or after pressing Pit Request, or after replacement handoff) cancels
+/// Bono's own stop request cleanly without leaking or cancelling a live replacement call.
+enum PitCallState {
+    Active {
+        pit: PitTool,
+        pressed: bool,
+        dropped: bool,
+        expected_lap: u32,
+        expected_pit_stops: u32,
+    },
+    /// Superseded by a newer `for_this_lap` box call (`by > id`). Prep that has not started yet
+    /// aborts; an in-flight press forwards to the active owner (or cancels immediately if that
+    /// owner already dropped or rolled over onto a new lap/stint).
+    Superseded {
+        pit: PitTool,
+        by: u64,
+    },
+    Played {
+        expected_lap: u32,
+        expected_pit_stops: u32,
+    },
+    Dropped,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UrgentBoxState {
+    #[default]
+    None,
+    Active,
+    Played,
+    Dropped,
+}
+
+fn resolve_pit_owner(map: &HashMap<u64, PitCallState>, mut id: u64) -> u64 {
+    for _ in 0..map.len() {
+        match map.get(&id) {
+            Some(PitCallState::Superseded { by, .. }) if *by != id => id = *by,
+            _ => break,
+        }
+    }
+    id
+}
+
+fn playback_blocks_fuel_tracker(playback: &Playback) -> bool {
+    (!playback.started && playback.proactive.is_some()) || playback.scheduled.is_some()
+}
+
+fn resolve_prepare_to_finish(
+    fuel_plan: Option<&crate::engineer::strategy::fuel_plan::FuelPlan>,
+    current_lap: u32,
+    current_pit_stops: u32,
+    session_time_s: f64,
+) -> Option<tool::ToFinish> {
+    let plan = fuel_plan.filter(|p| p.matches_live(current_pit_stops, current_lap, session_time_s))?;
+    Some(plan.live_to_finish(current_lap))
+}
+
+fn should_prepare_pit_shared(
+    live: &std::sync::Mutex<LivePitState>,
+    pending: &std::sync::Mutex<HashMap<u64, PitCallState>>,
+    call_id: Option<u64>,
+    expected_lap: Option<u32>,
+    expected_pit_stops: u32,
+) -> bool {
+    let state = *lock(live);
+    let stale_lap = expected_lap.is_some_and(|lap| state.lap != lap);
+    if stale_lap || state.pit_stops != expected_pit_stops || state.in_pit_lane {
+        if let Some(id) = call_id {
+            let mut map = lock(pending);
+            if matches!(
+                map.get(&id),
+                Some(PitCallState::Active { pressed: false, .. })
+            ) {
+                map.insert(id, PitCallState::Dropped);
+            }
+        }
+        return false;
+    }
+    if let Some(id) = call_id {
+        let mut map = lock(pending);
+        match map.get(&id) {
+            Some(PitCallState::Active { dropped: true, .. }) => {
+                map.insert(id, PitCallState::Dropped);
+                return false;
+            }
+            Some(PitCallState::Superseded { .. } | PitCallState::Dropped) => return false,
+            // `Played` must still proceed: on `< 18 s` urgent calls `call_id` is queued before
+            // prep and may start playing before `to_finish().await` / menu setup begins.
+            Some(PitCallState::Active { dropped: false, .. } | PitCallState::Played { .. })
+            | None => {}
+        }
+    }
+    true
+}
+
+fn note_pit_pressed_shared(
+    live: &std::sync::Mutex<LivePitState>,
+    pending: &std::sync::Mutex<HashMap<u64, PitCallState>>,
+    call_id: Option<u64>,
+    pit: &PitTool,
+    expected_lap: u32,
+    expected_pit_stops: u32,
+    pressed: bool,
+) -> Option<PitTool> {
+    let id = call_id?;
+    let state = *lock(live);
+    let mut map = lock(pending);
+    if !pressed {
+        let rolled_over = !state.in_pit_lane
+            && (state.lap != expected_lap || state.pit_stops != expected_pit_stops);
+        if rolled_over {
+            match map.get(&id) {
+                Some(PitCallState::Active { pressed: true, .. }) => {
+                    map.insert(id, PitCallState::Dropped);
+                    return Some(pit.clone());
+                }
+                Some(PitCallState::Active { pressed: false, .. }) => {
+                    map.insert(id, PitCallState::Dropped);
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if let Some(PitCallState::Active {
+            pressed: false,
+            dropped: true,
+            ..
+        }) = map.get(&id)
+        {
+            map.insert(id, PitCallState::Dropped);
+        }
+        return None;
+    }
+    let owner_id = resolve_pit_owner(&map, id);
+    let owner_rolled_over = match map.get(&owner_id) {
+        Some(
+            PitCallState::Active {
+                expected_lap: ol,
+                expected_pit_stops: os,
+                ..
+            }
+            | PitCallState::Played {
+                expected_lap: ol,
+                expected_pit_stops: os,
+            },
+        ) => !state.in_pit_lane && (state.lap != *ol || state.pit_stops != *os),
+        _ => false,
+    };
+    // If the owning call itself (including a same-lap `Played` replacement) has already crossed
+    // onto a new lap/stint outside pit lane during preparation, cancel the stale Pit Request now.
+    if owner_rolled_over {
+        map.insert(owner_id, PitCallState::Dropped);
+        return Some(pit.clone());
+    }
+    match map.get_mut(&owner_id) {
+        Some(entry @ PitCallState::Active { dropped: true, .. }) => {
+            *entry = PitCallState::Dropped;
+            Some(pit.clone())
+        }
+        Some(PitCallState::Active {
+            pressed: owner_pressed,
+            dropped: false,
+            ..
+        }) => {
+            *owner_pressed = true;
+            None
+        }
+        Some(PitCallState::Dropped) => Some(pit.clone()),
+        Some(PitCallState::Played { .. } | PitCallState::Superseded { .. }) | None => None,
+    }
+}
+
+/// Whether the call is still valid to emit its `< 18 s` follow-up or deferred speech after pit
+/// preparation finishes. Staging calls (`expected_lap == None`, e.g. `ApproachingStop` /
+/// `StopShifted` with `AfterLaps(2)`) survive crossing start/finish on the same stint.
+fn should_emit_pit_followup_shared(
+    live: &std::sync::Mutex<LivePitState>,
+    pending: &std::sync::Mutex<HashMap<u64, PitCallState>>,
+    call_id: Option<u64>,
+    expected_lap: Option<u32>,
+    expected_pit_stops: u32,
+) -> bool {
+    let state = *lock(live);
+    let stale_lap = expected_lap.is_some_and(|lap| state.lap != lap);
+    if stale_lap || state.pit_stops != expected_pit_stops || state.in_pit_lane {
+        return false;
+    }
+    if let Some(id) = call_id {
+        let map = lock(pending);
+        return matches!(
+            map.get(&id),
+            Some(PitCallState::Active { dropped: false, .. } | PitCallState::Played { .. })
+        );
+    }
+    true
+}
+
 /// Runs the deterministic local [`StrategyController`] on each LMU race progress snapshot while
 /// keeping pit-menu I/O and optional Motivation rendering off the UI thread.
 struct StrategyRunner {
@@ -506,6 +717,13 @@ struct StrategyRunner {
     next_call_id: u64,
     last_enqueued_id: u64,
     last_urgent_id: u64,
+    last_urgent_box: UrgentBoxState,
+    /// `(lap, pit_stops)` of the last box call that `Played` to the pilot (cleared on
+    /// `CancelStop`, pit entry, stint change, epoch crossing, and `reset`). Used both to prevent
+    /// cancelling a same-lap stop already announced to the pilot and to tell
+    /// `on_box_call_flipped_back` whether a stop is still armed in this stint.
+    played_box_lap: Option<(u32, u32)>,
+    box_call_ids: std::collections::HashSet<u64>,
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
     ready_rx: mpsc::UnboundedReceiver<QueuedCall>,
@@ -513,6 +731,9 @@ struct StrategyRunner {
     /// / `Speak`). Pruned only in [`Self::drain_ready`] so a task that pushes a call into
     /// `ready_rx` and exits before the next `drain_ready` keeps `speech_pending` true.
     tasks: Vec<(tokio::task::JoinHandle<()>, bool)>,
+    live_pit_state: Arc<std::sync::Mutex<LivePitState>>,
+    pending_pit_calls: Arc<std::sync::Mutex<HashMap<u64, PitCallState>>>,
+    pending_cancels: Vec<PitTool>,
 }
 
 impl StrategyRunner {
@@ -525,10 +746,329 @@ impl StrategyRunner {
             next_call_id: 1,
             last_enqueued_id: 0,
             last_urgent_id: 0,
+            last_urgent_box: UrgentBoxState::None,
+            played_box_lap: None,
+            box_call_ids: std::collections::HashSet::new(),
             cached_byok_client: None,
             ready_tx,
             ready_rx,
             tasks: Vec::new(),
+            live_pit_state: Arc::default(),
+            pending_pit_calls: Arc::default(),
+            pending_cancels: Vec::new(),
+        }
+    }
+
+    fn update_live_pit(&mut self, lap: u32, pit_stops: u32, in_pit_lane: bool) {
+        *lock(&self.live_pit_state) = LivePitState {
+            lap,
+            pit_stops,
+            in_pit_lane,
+        };
+        if in_pit_lane {
+            // Making the stop: nothing left to cancel.
+            lock(&self.pending_pit_calls).clear();
+            self.played_box_lap = None;
+        } else if self.played_box_lap.is_some_and(|(_, s)| s != pit_stops) {
+            self.played_box_lap = None;
+        }
+    }
+
+    fn track_box_event(
+        &mut self,
+        event: &ControllerEvent,
+        call_id: u64,
+        followup_id: u64,
+        pit_tool: Option<&PitTool>,
+        lap: u32,
+        pit_stops: u32,
+    ) -> Option<u64> {
+        match event {
+            ControllerEvent::PrepareAndSpeak {
+                setup,
+                speech: Some(_),
+                ..
+            } if setup.for_this_lap => {
+                self.mark_box_call(call_id);
+                self.mark_box_call(followup_id);
+                if let Some(pit) = pit_tool.cloned() {
+                    self.register_pit_call(call_id, pit, lap, pit_stops);
+                    Some(call_id)
+                } else {
+                    None
+                }
+            }
+            ControllerEvent::Speak(speech)
+                if matches!(
+                    speech.kind,
+                    strategy::controller::StrategySpeechKind::BoxNow { .. }
+                ) =>
+            {
+                self.mark_box_call(call_id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn played_box_in_stint(&self, pit_stops: u32) -> bool {
+        self.played_box_lap.is_some_and(|(_, s)| s == pit_stops)
+    }
+
+    fn register_pit_call(
+        &mut self,
+        call_id: u64,
+        pit: PitTool,
+        expected_lap: u32,
+        expected_pit_stops: u32,
+    ) {
+        self.box_call_ids.insert(call_id);
+        lock(&self.pending_pit_calls).insert(
+            call_id,
+            PitCallState::Active {
+                pit,
+                pressed: false,
+                dropped: false,
+                expected_lap,
+                expected_pit_stops,
+            },
+        );
+    }
+
+    fn mark_box_call(&mut self, call_id: u64) {
+        self.box_call_ids.insert(call_id);
+    }
+
+    fn is_box_call(&self, call_id: u64) -> bool {
+        self.box_call_ids.contains(&call_id)
+    }
+
+    /// Hands any pending pit-request ownership from older box calls (`id < new_call_id`) over to
+    /// `new_call_id` when a newer `for_this_lap` box call or `< 18 s` follow-up replaces it.
+    /// Older active entries stay recorded as `Superseded { by: new_call_id }` so unstarted stale
+    /// prep aborts and late in-flight presses forward cleanly to `new_call_id`.
+    fn handoff_pit_call(&mut self, new_call_id: u64) {
+        let mut map = lock(&self.pending_pit_calls);
+        let older_active: Vec<u64> = map
+            .iter()
+            .filter_map(|(&id, state)| {
+                (id < new_call_id && matches!(state, PitCallState::Active { .. })).then_some(id)
+            })
+            .collect();
+        let mut any_pressed = false;
+        let mut transferred: Option<(PitTool, u32, u32)> = None;
+        for old_id in older_active {
+            if let Some(PitCallState::Active {
+                pit,
+                pressed,
+                expected_lap,
+                expected_pit_stops,
+                ..
+            }) = map.remove(&old_id)
+            {
+                any_pressed |= pressed;
+                transferred = Some((pit.clone(), expected_lap, expected_pit_stops));
+                map.insert(
+                    old_id,
+                    PitCallState::Superseded {
+                        pit,
+                        by: new_call_id,
+                    },
+                );
+            }
+        }
+        let Some((pit, inherited_lap, inherited_stops)) = transferred else {
+            return;
+        };
+        let owner_id = resolve_pit_owner(&map, new_call_id);
+        match map.get_mut(&owner_id) {
+            Some(entry @ PitCallState::Active { .. }) => {
+                if let PitCallState::Active {
+                    pit: owner_pit,
+                    pressed,
+                    dropped,
+                    ..
+                } = entry
+                {
+                    *pressed |= any_pressed;
+                    if *pressed && *dropped {
+                        let cancel = owner_pit.clone();
+                        *entry = PitCallState::Dropped;
+                        self.pending_cancels.push(cancel);
+                    }
+                }
+            }
+            Some(PitCallState::Dropped) => {
+                if any_pressed {
+                    self.pending_cancels.push(pit);
+                }
+            }
+            Some(PitCallState::Played { .. } | PitCallState::Superseded { .. }) => {}
+            None => {
+                map.insert(
+                    new_call_id,
+                    PitCallState::Active {
+                        pit,
+                        pressed: any_pressed,
+                        dropped: false,
+                        expected_lap: inherited_lap,
+                        expected_pit_stops: inherited_stops,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Revokes all tracked pending pit calls when `CancelStop` ("Stay out") is issued so
+    /// unstarted prep aborts, any in-flight press (even from an already-`Played` `< 18 s` call)
+    /// cancels immediately, and any earlier rendering box call (`id < CancelStop.call_id`) is
+    /// discarded by `drain_ready` before it can speak after the pit request was cancelled.
+    fn revoke_pending_pit_calls(&mut self) {
+        self.last_urgent_box = UrgentBoxState::None;
+        self.played_box_lap = None;
+        self.last_urgent_id = self.last_urgent_id.max(self.next_call_id);
+        let mut map = lock(&self.pending_pit_calls);
+        for state in map.values_mut() {
+            *state = PitCallState::Dropped;
+        }
+    }
+
+    #[cfg(test)]
+    fn should_prepare_pit(
+        &self,
+        call_id: Option<u64>,
+        expected_lap: Option<u32>,
+        expected_pit_stops: u32,
+    ) -> bool {
+        should_prepare_pit_shared(
+            &self.live_pit_state,
+            &self.pending_pit_calls,
+            call_id,
+            expected_lap,
+            expected_pit_stops,
+        )
+    }
+
+    #[cfg(test)]
+    fn note_pit_pressed(&self, call_id: Option<u64>, pressed: bool) -> Option<PitTool> {
+        let state = *lock(&self.live_pit_state);
+        let pit = call_id.and_then(|id| {
+            let map = lock(&self.pending_pit_calls);
+            match map.get(&id) {
+                Some(PitCallState::Active { pit, .. } | PitCallState::Superseded { pit, .. }) => {
+                    Some(pit.clone())
+                }
+                _ => None,
+            }
+        })?;
+        note_pit_pressed_shared(
+            &self.live_pit_state,
+            &self.pending_pit_calls,
+            call_id,
+            &pit,
+            state.lap,
+            state.pit_stops,
+            pressed,
+        )
+    }
+
+    #[cfg(test)]
+    fn note_pit_pressed_for(
+        &self,
+        call_id: Option<u64>,
+        pit: &PitTool,
+        expected_lap: u32,
+        expected_pit_stops: u32,
+        pressed: bool,
+    ) -> Option<PitTool> {
+        note_pit_pressed_shared(
+            &self.live_pit_state,
+            &self.pending_pit_calls,
+            call_id,
+            pit,
+            expected_lap,
+            expected_pit_stops,
+            pressed,
+        )
+    }
+
+    #[cfg(test)]
+    fn should_emit_pit_followup(
+        &self,
+        call_id: Option<u64>,
+        expected_lap: Option<u32>,
+        expected_pit_stops: u32,
+    ) -> bool {
+        should_emit_pit_followup_shared(
+            &self.live_pit_state,
+            &self.pending_pit_calls,
+            call_id,
+            expected_lap,
+            expected_pit_stops,
+        )
+    }
+
+    fn on_call_outcome(&mut self, outcome: CallOutcome) {
+        let is_box = self.box_call_ids.remove(&outcome.id);
+        if outcome.id == self.last_urgent_id && self.last_urgent_box == UrgentBoxState::Active {
+            self.last_urgent_box = match outcome.status {
+                CallStatus::Played => UrgentBoxState::Played,
+                CallStatus::Dropped => UrgentBoxState::Dropped,
+            };
+        }
+        let mut map = lock(&self.pending_pit_calls);
+        match outcome.status {
+            CallStatus::Played => {
+                let mut played_lap = None;
+                if let Some(entry @ PitCallState::Active { .. }) = map.get_mut(&outcome.id)
+                    && let PitCallState::Active {
+                        expected_lap,
+                        expected_pit_stops,
+                        ..
+                    } = *entry
+                {
+                    played_lap = Some((expected_lap, expected_pit_stops));
+                    *entry = PitCallState::Played {
+                        expected_lap,
+                        expected_pit_stops,
+                    };
+                }
+                if is_box {
+                    self.played_box_lap = Some(played_lap.unwrap_or_else(|| {
+                        let live = *lock(&self.live_pit_state);
+                        (live.lap, live.pit_stops)
+                    }));
+                }
+            }
+            CallStatus::Dropped => {
+                if let Some(entry @ PitCallState::Active { .. }) = map.get_mut(&outcome.id) {
+                    if let PitCallState::Active {
+                        pit,
+                        pressed,
+                        dropped,
+                        expected_lap,
+                        expected_pit_stops,
+                    } = entry
+                    {
+                        *dropped = true;
+                        let same_lap_already_played =
+                            self.played_box_lap == Some((*expected_lap, *expected_pit_stops));
+                        if *pressed {
+                            let cancel = pit.clone();
+                            *entry = PitCallState::Dropped;
+                            if !same_lap_already_played {
+                                self.pending_cancels.push(cancel);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_pending_cancels(&mut self, rt: &Handle) {
+        for pit in self.pending_cancels.drain(..) {
+            rt.spawn(autopit::cancel_request(pit));
         }
     }
 
@@ -549,7 +1089,21 @@ impl StrategyRunner {
         self.last_seq = None;
         self.last_enqueued_id = 0;
         self.last_urgent_id = 0;
+        self.last_urgent_box = UrgentBoxState::None;
+        self.played_box_lap = None;
+        self.box_call_ids.clear();
         self.cached_byok_client = None;
+        *lock(&self.live_pit_state) = LivePitState::default();
+        for (_, entry) in lock(&self.pending_pit_calls).drain() {
+            if let PitCallState::Active {
+                pit,
+                pressed: true,
+                ..
+            } = entry
+            {
+                self.pending_cancels.push(pit);
+            }
+        }
         tasks
     }
 
@@ -568,18 +1122,73 @@ impl StrategyRunner {
 
     /// Drains completed strategy calls, discarding any older call that arrived out of order
     /// behind a newer call while never allowing a `Normal` call to drop a slower `Urgent` call.
+    /// Discarded calls report `CallStatus::Dropped` (or hand off pit-request ownership if the
+    /// newer urgent call is still an active `for_this_lap` box call) so late pit requests never
+    /// leak.
     fn drain_ready(&mut self) -> Vec<QueuedCall> {
         self.tasks.retain(|(task, _)| !task.is_finished());
         let mut ready = Vec::new();
         while let Ok(call) = self.ready_rx.try_recv() {
+            if self.is_box_call(call.id)
+                && matches!(
+                    lock(&self.pending_pit_calls).get(&call.id),
+                    Some(PitCallState::Dropped)
+                )
+            {
+                self.on_call_outcome(CallOutcome {
+                    id: call.id,
+                    status: CallStatus::Dropped,
+                });
+                continue;
+            }
             if call.candidate.priority == CallPriority::Urgent {
                 if call.id < self.last_urgent_id {
+                    if self.is_box_call(call.id) {
+                        match self.last_urgent_box {
+                            UrgentBoxState::Active => {
+                                self.handoff_pit_call(self.last_urgent_id);
+                            }
+                            UrgentBoxState::Played => {
+                                // The pilot was already told to box by `last_urgent_id`: mark
+                                // this late superseded box call Played without cancelling or
+                                // re-inserting a zombie entry under `last_urgent_id`.
+                                let mut map = lock(&self.pending_pit_calls);
+                                if let Some(entry @ PitCallState::Active { .. }) =
+                                    map.get_mut(&call.id)
+                                    && let PitCallState::Active {
+                                        expected_lap,
+                                        expected_pit_stops,
+                                        ..
+                                    } = *entry
+                                {
+                                    *entry = PitCallState::Played {
+                                        expected_lap,
+                                        expected_pit_stops,
+                                    };
+                                }
+                            }
+                            UrgentBoxState::Dropped | UrgentBoxState::None => {}
+                        }
+                    }
+                    self.on_call_outcome(CallOutcome {
+                        id: call.id,
+                        status: CallStatus::Dropped,
+                    });
                     continue;
                 }
                 self.last_urgent_id = call.id;
+                self.last_urgent_box = if self.is_box_call(call.id) {
+                    UrgentBoxState::Active
+                } else {
+                    UrgentBoxState::None
+                };
                 self.last_enqueued_id = self.last_enqueued_id.max(call.id);
             } else {
                 if call.id < self.last_enqueued_id || call.id < self.last_urgent_id {
+                    self.on_call_outcome(CallOutcome {
+                        id: call.id,
+                        status: CallStatus::Dropped,
+                    });
                     continue;
                 }
                 self.last_enqueued_id = call.id;
@@ -1044,6 +1653,8 @@ impl Engineer {
             remark_outcomes: Vec::new(),
             #[cfg(test)]
             track: None,
+            #[cfg(test)]
+            strategy_top_move_override: None,
         }
     }
 
@@ -1417,6 +2028,31 @@ impl Engineer {
         self.hold_front();
     }
 
+    /// Notifies `StrategyController` when an unstarted waiting box call was dropped because the
+    /// strategy briefly flipped back to staying out (shared by `release_parked` and
+    /// `drop_stale_proactive_front` so spotter-release drops recover identically).
+    fn notify_box_call_flipped_back(
+        &mut self,
+        active_box_before: Option<(u32, u32)>,
+        top: Option<&str>,
+        epoch_crossed: bool,
+        race_over: bool,
+    ) {
+        let top_stays_out =
+            top.is_some_and(|t| t == "stay out" || t.starts_with("stay out save:"));
+        if top_stays_out
+            && !epoch_crossed
+            && !race_over
+            && let Some((lap, pit_stops)) = active_box_before
+            && self.strategy.last_urgent_box == UrgentBoxState::Dropped
+        {
+            let already_played = self.strategy.played_box_in_stint(pit_stops);
+            self.strategy
+                .controller
+                .on_box_call_flipped_back(lap, pit_stops, already_played);
+        }
+    }
+
     /// Drops the proactive call at the front of the line if it's no longer worth saying (see
     /// [`is_proactive_stale`]), the rest of it unsaid
     fn drop_stale_proactive_front(&mut self) {
@@ -1429,8 +2065,22 @@ impl Engineer {
             .flatten();
         let now = self.now();
         if is_proactive_stale(call, *enqueued, track.as_ref(), top.as_deref(), now, false, false) {
+            let active_box_before = (self.strategy.last_urgent_box == UrgentBoxState::Active)
+                .then(|| self.strategy.controller.urgent_box_lap())
+                .flatten();
+            let race_over = (self.progress.as_ref())
+                .and_then(|progress| progress.race.as_ref())
+                .is_some_and(|race| {
+                    race.phase.as_deref() == Some("over") || race.finished_or_retired
+                });
             log::info!("Dropped proactive call {} as stale after the spotter", call.id);
             self.drop_front();
+            self.notify_box_call_flipped_back(
+                active_box_before,
+                top.as_deref(),
+                self.epoch_crossed,
+                race_over,
+            );
         }
     }
 
@@ -1632,6 +2282,7 @@ impl Engineer {
         // A session's proactive call isn't said in another
         if !progress.new_epochs.is_empty() {
             self.epoch_crossed = true;
+            self.strategy.played_box_lap = None;
             self.played_before_session.clear();
             (self.quiet, self.pilot_asked) = (QuietState::default(), false);
         }
@@ -1754,6 +2405,7 @@ impl Engineer {
             }
         }
 
+        self.strategy.drain_pending_cancels(rt);
         let Some(tool) = self
             .tool
             .as_ref()
@@ -1772,6 +2424,8 @@ impl Engineer {
         let Some(race) = progress.race.clone() else {
             return;
         };
+        self.strategy
+            .update_live_pit(race.lap, race.pit_stops, race.in_pit_lane);
 
         let track = self.track_now();
         let past_pit_entry = track.as_ref().is_some_and(TrackNow::past_pit_entry);
@@ -1790,17 +2444,21 @@ impl Engineer {
             .as_ref()
             .map_or((0, 0), |w| (w.state.step, w.state.level));
         let strategy_snap = tool.strategy();
+        let fuel_plan = tool
+            .fuel_plan()
+            .filter(|p| p.matches_live(race.pit_stops, race.lap, race.session_time_s));
         let cal_snap = tool.calibration();
         let orders = tool.orders();
-        let uses_energy = progress
-            .fuel_profile
+        let uses_energy = fuel_plan
             .as_ref()
             .map(|p| p.uses_energy)
+            .or_else(|| progress.fuel_profile.as_ref().map(|p| p.uses_energy))
             .or_else(|| cal_snap.as_ref().map(|c| c.uses_energy))
             .unwrap_or(false);
-        let base_push_burn = cal_snap
+        let base_push_burn = fuel_plan
             .as_ref()
-            .map(|c| c.use_per_lap.mean)
+            .map(|p| p.push_burn)
+            .or_else(|| cal_snap.as_ref().map(|c| c.use_per_lap.mean))
             .filter(|b| b.is_finite() && *b > 0.0)
             .or_else(|| progress.fuel_profile.as_ref().map(|p| p.lap_burn));
         let last_completed_lap = progress
@@ -1812,13 +2470,17 @@ impl Engineer {
         } else {
             race.fuel_left_l
         };
+        let laps_to_flag = fuel_plan
+            .as_ref()
+            .map(|p| p.live_nominal_laps_remaining(race.lap, race.lap_fraction.unwrap_or(0.0)))
+            .or(race.laps_needed);
         let push_margin_laps_to_target =
             crate::engineer::strategy::fuel_tracker::compute_push_margin_laps_to_target(
                 fuel_left,
                 base_push_burn,
                 race.lap,
                 race.lap_fraction,
-                race.laps_needed,
+                laps_to_flag,
                 &orders,
                 strategy_snap.as_ref(),
             );
@@ -1862,7 +2524,7 @@ impl Engineer {
                 .incoming
                 .iter()
                 .chain(&self.line)
-                .any(|playback| !playback.started && playback.proactive.is_some());
+                .any(playback_blocks_fuel_tracker);
 
         let tick = ControllerTick {
             epoch: progress.epoch.unwrap_or(0),
@@ -1910,14 +2572,23 @@ impl Engineer {
         let has_pit = pit_tool.is_some();
 
         for event in events {
-            match event {
+            match &event {
                 ControllerEvent::SetAutoSaveAdopted(adopted) => {
-                    tool.set_auto_save_adopted(adopted);
+                    tool.set_auto_save_adopted(*adopted);
                     continue;
                 }
                 ControllerEvent::BackoffStintToPush { stint } => {
-                    tool.backoff_stint_to_push(stint);
+                    tool.backoff_stint_to_push(*stint);
                     continue;
+                }
+                ControllerEvent::CancelStop { .. } => {
+                    self.strategy.revoke_pending_pit_calls();
+                    self.synthesizing
+                        .retain(|(parked, _)| !matches!(parked, Parked::Call(_)));
+                    if let Some(outcome) = self.scheduler.drop_proactive() {
+                        self.report(outcome);
+                    }
+                    self.drop_waiting_calls(|_, _| true);
                 }
                 _ => {}
             }
@@ -1931,6 +2602,20 @@ impl Engineer {
             );
             let call_id = self.strategy.next_id();
             let followup_id = self.strategy.next_id();
+            let track_pit_call_id = self.strategy.track_box_event(
+                &event,
+                call_id,
+                followup_id,
+                pit_tool.as_ref(),
+                race.lap,
+                race.pit_stops,
+            );
+            let live_pit_state = self.strategy.live_pit_state.clone();
+            let pending_pit_calls = self.strategy.pending_pit_calls.clone();
+            let expected_lap = race.lap;
+            let expected_pit_stops = race.pit_stops;
+            let expected_session_time_s = race.session_time_s;
+            let fuel_plan_for_prep = fuel_plan.clone();
             let tx = self.strategy.ready_tx.clone();
             let tool = Arc::new(StrategyToolGuard::new(tool.clone()));
             let client = client.clone();
@@ -2034,57 +2719,106 @@ impl Engineer {
                         };
 
                         let mut suffix = None;
+                        let mut prep_aborted = false;
+                        let prep_expected_lap = setup.for_this_lap.then_some(expected_lap);
                         if let Some(pit) = pit_tool {
                             let prep_started = tokio::time::Instant::now();
-                            let to_finish = tool.get().to_finish().await.unwrap_or_default();
-                            let preparer = LivePitPreparer {
-                                pit,
-                                seen,
-                                pit_stops: race.pit_stops,
-                                damage,
-                                racing,
-                                to_finish: to_finish.clone(),
-                                new_tyres_left,
+                            let to_finish = match resolve_prepare_to_finish(
+                                fuel_plan_for_prep.as_ref(),
+                                expected_lap,
+                                expected_pit_stops,
+                                expected_session_time_s,
+                            ) {
+                                Some(tf) => tf,
+                                None => tool.get().to_finish().await.unwrap_or_default(),
                             };
-                            let result = execute_prepare_with_fallback(
-                                &preparer,
-                                setup,
-                                &fallback_plans,
-                                &to_finish,
-                                fuel_margin_laps,
-                                fuel_only,
-                                press_anyway,
-                                forbid_no_change,
-                            )
-                            .await;
-                            let prep_elapsed_s = prep_started.elapsed().as_secs_f64();
-                            if result.prepared.outcome == Outcome::Incomplete {
-                                tool.get().pit_menu_changed();
-                            }
-                            if let Some((sent, box_text)) = immediate_speech {
+                            if !should_prepare_pit_shared(
+                                &live_pit_state,
+                                &pending_pit_calls,
+                                track_pit_call_id,
+                                prep_expected_lap,
+                                expected_pit_stops,
+                            ) {
+                                log::info!(
+                                    "Skipped stale pit menu preparation (expected lap {expected_lap}, stops {expected_pit_stops})"
+                                );
+                                prep_aborted = true;
+                            } else {
+                                let preparer = LivePitPreparer {
+                                    pit: pit.clone(),
+                                    seen,
+                                    pit_stops: race.pit_stops,
+                                    damage,
+                                    racing,
+                                    to_finish: to_finish.clone(),
+                                    new_tyres_left,
+                                };
+                                let result = execute_prepare_with_fallback(
+                                    &preparer,
+                                    setup,
+                                    &fallback_plans,
+                                    &to_finish,
+                                    fuel_margin_laps,
+                                    fuel_only,
+                                    press_anyway,
+                                    forbid_no_change,
+                                )
+                                .await;
+                                if let Some(cancel_pit) = note_pit_pressed_shared(
+                                    &live_pit_state,
+                                    &pending_pit_calls,
+                                    track_pit_call_id,
+                                    &pit,
+                                    expected_lap,
+                                    expected_pit_stops,
+                                    result.prepared.pressed,
+                                ) {
+                                    autopit::cancel_request(cancel_pit).await;
+                                    prep_aborted = true;
+                                } else if !should_emit_pit_followup_shared(
+                                    &live_pit_state,
+                                    &pending_pit_calls,
+                                    track_pit_call_id,
+                                    prep_expected_lap,
+                                    expected_pit_stops,
+                                ) {
+                                    prep_aborted = true;
+                                }
+                                let prep_elapsed_s = prep_started.elapsed().as_secs_f64();
                                 if result.prepared.outcome == Outcome::Incomplete {
-                                    // Keep the original box instruction in the follow-up so
-                                    // replacing an unstarted waiting call never silences "Box this
-                                    // lap".
-                                    let combined = format_urgent_prep_failed_followup(
-                                        &box_text,
-                                        &result.failed_fields,
-                                        &sent.lang,
-                                    );
-                                    let _ = tx.send(sent.to_queued_call(followup_id, combined));
-                                } else if let Some(corrected) =
-                                    format_urgent_compound_correction(&sent, &result)
-                                {
-                                    let _ = tx.send(sent.to_queued_call(followup_id, corrected));
+                                    tool.get().pit_menu_changed();
                                 }
-                            } else if let Some(s) = &mut speech {
-                                if let Some(secs) = &mut s.time_to_pit_entry_s {
-                                    *secs = (*secs - prep_elapsed_s).max(0.0);
+                                if !prep_aborted {
+                                    if let Some((sent, box_text)) = immediate_speech {
+                                        if result.prepared.outcome == Outcome::Incomplete {
+                                            // Keep the original box instruction in the follow-up so
+                                            // replacing an unstarted waiting call never silences
+                                            // "Box this lap".
+                                            let combined = format_urgent_prep_failed_followup(
+                                                &box_text,
+                                                &result.failed_fields,
+                                                &sent.lang,
+                                            );
+                                            let _ = tx
+                                                .send(sent.to_queued_call(followup_id, combined));
+                                        } else if let Some(corrected) =
+                                            format_urgent_compound_correction(&sent, &result)
+                                        {
+                                            let _ = tx
+                                                .send(sent.to_queued_call(followup_id, corrected));
+                                        }
+                                    } else if let Some(s) = &mut speech {
+                                        if let Some(secs) = &mut s.time_to_pit_entry_s {
+                                            *secs = (*secs - prep_elapsed_s).max(0.0);
+                                        }
+                                        suffix = apply_prepare_outcome(s, &result);
+                                    }
                                 }
-                                suffix = apply_prepare_outcome(s, &result);
                             }
                         }
-                        if let Some(speech) = speech {
+                        if !prep_aborted
+                            && let Some(speech) = speech
+                        {
                             render(speech, suffix, call_id).await;
                         }
                     }
@@ -2274,6 +3008,12 @@ impl Engineer {
             });
             return;
         }
+        // When a newer `for_this_lap` box call or `< 18 s` follow-up replaces an unstarted box
+        // call, hand over pit-request ownership before dropping the old call so cancel-on-drop
+        // does not cancel Bono's own live Pit Request.
+        if self.strategy.is_box_call(call.id) {
+            self.strategy.handoff_pit_call(call.id);
+        }
         // One call waits at a time: the newer one replaces any not yet started
         self.drop_waiting_calls(|_, _| true);
         // The commentary makes way for it, at once for an urgent one
@@ -2312,6 +3052,7 @@ impl Engineer {
     /// Records what became of a proactive strategy call
     fn report(&mut self, outcome: CallOutcome) {
         log::info!("Proactive call {}: {}", outcome.id, outcome.status.as_str());
+        self.strategy.on_call_outcome(outcome.clone());
         #[cfg(test)]
         self.outcomes.push(outcome);
     }
@@ -2341,6 +3082,10 @@ impl Engineer {
 
     /// The strategy engine's leading call (see `call_text`), if it has plans
     fn strategy_top_move(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.strategy_top_move_override.is_some() {
+            return self.strategy_top_move_override.clone();
+        }
         let strategy = self.tool.as_ref()?.strategy()?;
         Some(tool::call_text(&strategy.plans.first()?.r#move))
     }
@@ -2408,6 +3153,7 @@ impl Engineer {
             });
         let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
         if epoch_crossed {
+            self.strategy.played_box_lap = None;
             self.last_car_trouble = (false, false, false);
             self.car_trouble_since_s = None;
             self.pilot_asked_s = None;
@@ -2434,6 +3180,9 @@ impl Engineer {
         }
         let (now, pilot_asked_s) = (self.now(), self.pilot_asked_s);
         let commentary_check = self.commentary_check(track.as_ref(), now, epoch_crossed);
+        let active_box_before_step = (self.strategy.last_urgent_box == UrgentBoxState::Active)
+            .then(|| self.strategy.controller.urgent_box_lap())
+            .flatten();
         // A call already let go is checked until it starts, as one parked is
         self.drop_waiting_calls(|call, enqueued| {
             let track = track.as_ref();
@@ -2481,6 +3230,12 @@ impl Engineer {
         for outcome in out.proactive_dropped {
             self.report(outcome);
         }
+        self.notify_box_call_flipped_back(
+            active_box_before_step,
+            top.as_deref(),
+            epoch_crossed,
+            race_over,
+        );
         for (answer, _) in out.scheduled_dropped {
             self.unsaid(answer);
         }
@@ -3706,6 +4461,7 @@ impl Engineer {
         self.collect_synthesis();
         self.release_parked(spotter_busy);
         self.play(config, speaker);
+        self.strategy.drain_pending_cancels(rt);
     }
 
     /// Shows the turn's `reply` in the chat, and sounds what its end calls for. If the app
@@ -4613,7 +5369,10 @@ fn byok_tools(
         tools.insert(PitTool::NAME, pit_tool.clone());
     }
     if tool.has_strategy_engine() {
-        tools.insert(AdjustStrategyTool::NAME, AdjustStrategyTool::new(tool.clone()));
+        tools.insert(
+            AdjustStrategyTool::NAME,
+            tool::StintOnlyAdjustStrategyTool(AdjustStrategyTool::new(tool.clone())),
+        );
     }
     tools
 }
@@ -11083,5 +11842,932 @@ mod tests {
             assert_eq!(drained[0].id, call_id);
             assert!(!runner.has_speech_task());
         });
+    }
+
+    #[test]
+    fn prepare_and_speak_skips_press_when_lap_or_stops_changed_during_prep() {
+        let mut runner = StrategyRunner::new();
+        runner.update_live_pit(30, 0, false);
+        assert!(runner.should_prepare_pit(None, Some(30), 0));
+
+        // Pit stop finished while `PrepareAndSpeak` was awaiting `to_finish`.
+        runner.update_live_pit(31, 1, false);
+        assert!(
+            !runner.should_prepare_pit(None, Some(30), 0),
+            "must abort pit prep once lap or pit_stops changed"
+        );
+
+        // Entering pit lane on the same lap also aborts pressing.
+        runner.update_live_pit(30, 0, true);
+        assert!(
+            !runner.should_prepare_pit(None, Some(30), 0),
+            "must abort pit prep once car is in pit lane"
+        );
+
+        // Staging calls (`expected_lap = None`, e.g. ApproachingStop / StopShifted with
+        // AfterLaps(2)) MUST survive crossing start/finish on the same stint, while still
+        // aborting on pit entry or stop completion.
+        runner.update_live_pit(28, 0, false);
+        assert!(
+            runner.should_prepare_pit(None, None, 0),
+            "staging prep must not abort when crossing start/finish on the same stint"
+        );
+        assert!(
+            runner.should_emit_pit_followup(None, None, 0),
+            "staging speech must not be dropped when menu prep crosses start/finish"
+        );
+        runner.update_live_pit(28, 0, true);
+        assert!(!runner.should_prepare_pit(None, None, 0));
+        assert!(!runner.should_emit_pit_followup(None, None, 0));
+        runner.update_live_pit(29, 1, false);
+        assert!(!runner.should_prepare_pit(None, None, 0));
+        assert!(!runner.should_emit_pit_followup(None, None, 0));
+    }
+
+    #[test]
+    fn dropped_box_call_cancels_pit_request_before_and_after_press() {
+        use crate::provider::ToolHandler as _;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Default)]
+        struct RecordingPit {
+            requests: AtomicUsize,
+            cancels: AtomicUsize,
+        }
+
+        impl PitService for RecordingPit {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                anyhow::bail!("no menu")
+            }
+            fn write(&self, _: &PitMenu, _: &crate::sim::pit::Resolved) -> anyhow::Result<()> {
+                anyhow::bail!("no menu")
+            }
+            fn request_stop(&self, request: bool) -> anyhow::Result<crate::sim::pit::StopOutcome> {
+                if request {
+                    self.requests.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(crate::sim::pit::StopOutcome::Requested)
+                } else {
+                    self.cancels.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(crate::sim::pit::StopOutcome::Cancelled)
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // (a) Drop AFTER press -> cancels Bono's own stop request.
+        let svc_a = Arc::new(RecordingPit::default());
+        let pit_a = PitTool::new(svc_a.clone());
+        let mut runner = StrategyRunner::new();
+        runner.update_live_pit(30, 0, false);
+        let id_a = runner.next_id();
+        runner.register_pit_call(id_a, pit_a.clone(), 30, 0);
+        rt.block_on(pit_a.request_stop(true)).unwrap();
+        assert!(runner.note_pit_pressed(Some(id_a), true).is_none());
+        runner.on_call_outcome(CallOutcome {
+            id: id_a,
+            status: CallStatus::Dropped,
+        });
+        runner.drain_pending_cancels(rt.handle());
+        rt.block_on(async {
+            for _ in 0..20 {
+                if svc_a.cancels.load(AtomicOrdering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(svc_a.cancels.load(AtomicOrdering::SeqCst), 1);
+
+        // (b) Drop BEFORE press -> skips pressing, and if already mid-press returns Some(pit) to cancel immediately.
+        let svc_b = Arc::new(RecordingPit::default());
+        let pit_b = PitTool::new(svc_b.clone());
+        let id_b = runner.next_id();
+        runner.register_pit_call(id_b, pit_b.clone(), 30, 0);
+        runner.on_call_outcome(CallOutcome {
+            id: id_b,
+            status: CallStatus::Dropped,
+        });
+        assert!(
+            !runner.should_prepare_pit(Some(id_b), Some(30), 0),
+            "dropped call must skip pressing Pit Request"
+        );
+        // Simulate race where press already happened before drop was observed:
+        let id_b2 = runner.next_id();
+        runner.register_pit_call(id_b2, pit_b.clone(), 30, 0);
+        rt.block_on(pit_b.request_stop(true)).unwrap();
+        runner.on_call_outcome(CallOutcome {
+            id: id_b2,
+            status: CallStatus::Dropped,
+        });
+        let immediate_cancel = runner
+            .note_pit_pressed(Some(id_b2), true)
+            .expect("drop arriving during press must return pit tool for immediate cancel");
+        rt.block_on(crate::engineer::strategy::autopit::cancel_request(
+            immediate_cancel,
+        ));
+        assert_eq!(svc_b.cancels.load(AtomicOrdering::SeqCst), 1);
+
+        // (c) Pilot manually requests stop between Bono's press and the drop -> must NOT cancel pilot's stop.
+        let svc_c = Arc::new(RecordingPit::default());
+        let pit_c = PitTool::new(svc_c.clone());
+        let id_c = runner.next_id();
+        runner.register_pit_call(id_c, pit_c.clone(), 30, 0);
+        rt.block_on(pit_c.request_stop(true)).unwrap();
+        assert!(runner.note_pit_pressed(Some(id_c), true).is_none());
+        // Pilot calls pit tool directly (`PitInput::RequestStop`), clearing `own_stop`.
+        rt.block_on(pit_c.handle(pit::PitInput::RequestStop)).unwrap();
+        runner.on_call_outcome(CallOutcome {
+            id: id_c,
+            status: CallStatus::Dropped,
+        });
+        runner.drain_pending_cancels(rt.handle());
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        });
+        assert_eq!(
+            svc_c.cancels.load(AtomicOrdering::SeqCst),
+            0,
+            "cancel-on-drop must never undo a stop the pilot requested or cancelled since"
+        );
+    }
+
+    #[test]
+    fn prepare_and_speak_uses_published_fuel_plan_without_calling_derived_to_finish() {
+        use crate::engineer::strategy::{
+            fuel_plan::{FuelPlan, FuelPlanInput},
+            orders::DriverStrategyOrders,
+        };
+        let rem = vec![26_u32; 100];
+        let orders = DriverStrategyOrders::default();
+        let plan = FuelPlan::build(FuelPlanInput {
+            at_s: 3000.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            uses_energy: false,
+            tank_capacity: 75.0,
+            push_burn: 2.60,
+            live_level: 3.0,
+            lap_fraction: 0.5,
+            simulated_remaining_laps: &rem,
+            orders: &orders,
+            is_final_stint: false,
+            is_next_stint_final: true,
+            default_margin_laps: 0.5,
+        })
+        .unwrap();
+        let tf = resolve_prepare_to_finish(Some(&plan), 30, 0, 3005.0)
+            .expect("FuelPlan must resolve ToFinish directly without querying derived thread");
+        let fuel = tf.fuel_l.expect("fuel leave level");
+        assert!((fuel.leave - 66.3).abs() < 0.2, "got {}", fuel.leave);
+        assert!((fuel.per_lap - 2.60).abs() < 1e-6);
+        assert!(
+            resolve_prepare_to_finish(None, 30, 0, 3005.0).is_none(),
+            "without FuelPlan, PrepareAndSpeak falls back to derived to_finish()"
+        );
+        assert!(
+            resolve_prepare_to_finish(Some(&plan), 31, 1, 3100.0).is_none(),
+            "stale pre-stop FuelPlan (pit_stops mismatch) must fall back to derived to_finish()"
+        );
+        assert!(
+            resolve_prepare_to_finish(Some(&plan), 1, 0, 20.0).is_none(),
+            "stale previous-race FuelPlan (lap/session rollback) must fall back to derived to_finish()"
+        );
+    }
+
+    #[test]
+    fn speech_pending_includes_queued_scheduled_reply() {
+        let mut pb = Playback::tone();
+        assert!(!playback_blocks_fuel_tracker(&pb));
+        pb.scheduled = Some(ScheduledAnswer {
+            text: "Last lap used 2.40 litres.".into(),
+            fired: Vec::new(),
+            conversation: None,
+            entry: None,
+        });
+        assert!(
+            playback_blocks_fuel_tracker(&pb),
+            "unstarted scheduled reply must block fuel tracker speech"
+        );
+        pb.started = true;
+        assert!(
+            playback_blocks_fuel_tracker(&pb),
+            "playing scheduled reply must still block overlapping fuel tracker speech"
+        );
+    }
+
+    #[test]
+    fn replacing_box_call_hands_off_pit_request_and_drain_ready_discard_cancels() {
+        use crate::engineer::pit::PitTool;
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Default)]
+        struct RecordingPit {
+            cancels: AtomicUsize,
+        }
+        impl PitService for RecordingPit {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                anyhow::bail!("no menu")
+            }
+            fn write(&self, _: &PitMenu, _: &crate::sim::pit::Resolved) -> anyhow::Result<()> {
+                anyhow::bail!("no menu")
+            }
+            fn request_stop(&self, request: bool) -> anyhow::Result<crate::sim::pit::StopOutcome> {
+                if request {
+                    Ok(crate::sim::pit::StopOutcome::Requested)
+                } else {
+                    self.cancels.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(crate::sim::pit::StopOutcome::Cancelled)
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_call = |id: u64, priority: CallPriority| QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: "Box this lap.".into(),
+                lang: "en".into(),
+                priority,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            strategy_move_id: None,
+            baseline: CallCheckState {
+                lap: 30,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 100.0,
+            epoch: 1,
+        };
+
+        // (a) Box call 1 presses Pit Request, then followup/replacement box call 2 takes over:
+        // dropping call 1 must NOT cancel the pit request, while dropping call 2 DOES cancel it.
+        let mut runner = StrategyRunner::new();
+        let svc_a = Arc::new(RecordingPit::default());
+        let pit_a = PitTool::new(svc_a.clone());
+        let id1 = runner.next_id();
+        let id2 = runner.next_id();
+        runner.register_pit_call(id1, pit_a.clone(), 0, 0);
+        runner.mark_box_call(id2);
+        rt.block_on(pit_a.request_stop(true)).unwrap();
+        assert!(runner.note_pit_pressed(Some(id1), true).is_none());
+
+        runner.handoff_pit_call(id2);
+        runner.on_call_outcome(CallOutcome {
+            id: id1,
+            status: CallStatus::Dropped,
+        });
+        runner.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_a.cancels.load(AtomicOrdering::SeqCst),
+            0,
+            "dropping superseded box call after handoff to replacement box call must NOT cancel pit request"
+        );
+
+        runner.on_call_outcome(CallOutcome {
+            id: id2,
+            status: CallStatus::Dropped,
+        });
+        runner.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_a.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "dropping the final owning box call must cancel the pit request"
+        );
+
+        // (b) Late out-of-order box call discarded in drain_ready behind a newer non-box Urgent
+        // call ("Stay out") must trigger cancel-on-drop!
+        let mut runner_b = StrategyRunner::new();
+        let svc_b = Arc::new(RecordingPit::default());
+        let pit_b = PitTool::new(svc_b.clone());
+        let box_id = runner_b.next_id();
+        let stay_out_id = runner_b.next_id();
+        runner_b.register_pit_call(box_id, pit_b.clone(), 0, 0);
+        rt.block_on(pit_b.request_stop(true)).unwrap();
+        assert!(runner_b.note_pit_pressed(Some(box_id), true).is_none());
+
+        // Newer non-box Urgent call ("Stay out") drains first; older box call arrives late.
+        let _ = runner_b
+            .ready_tx
+            .send(make_call(stay_out_id, CallPriority::Urgent));
+        let first_batch = runner_b.drain_ready();
+        assert_eq!(first_batch.len(), 1);
+        let _ = runner_b
+            .ready_tx
+            .send(make_call(box_id, CallPriority::Urgent));
+        let second_batch = runner_b.drain_ready();
+        assert!(second_batch.is_empty());
+        runner_b.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_b.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "late box call discarded in drain_ready behind StayOut must cancel its pit request"
+        );
+    }
+
+    #[test]
+    fn replacement_box_call_preserves_inherited_press_and_handles_late_drain_states() {
+        use crate::engineer::pit::PitTool;
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Default)]
+        struct RecordingPit {
+            cancels: AtomicUsize,
+        }
+        impl PitService for RecordingPit {
+            fn read(&self) -> anyhow::Result<PitMenu> {
+                anyhow::bail!("no menu")
+            }
+            fn write(&self, _: &PitMenu, _: &crate::sim::pit::Resolved) -> anyhow::Result<()> {
+                anyhow::bail!("no menu")
+            }
+            fn request_stop(&self, request: bool) -> anyhow::Result<crate::sim::pit::StopOutcome> {
+                if !request {
+                    self.cancels.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(crate::sim::pit::StopOutcome::Cancelled)
+                } else {
+                    Ok(crate::sim::pit::StopOutcome::Requested)
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_call = |id: u64, priority: CallPriority| QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: "Box this lap.".into(),
+                lang: "en".into(),
+                priority,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            strategy_move_id: None,
+            baseline: CallCheckState {
+                lap: 30,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 100.0,
+            epoch: 1,
+        };
+
+        // (a) Trigger A: replacement #2 inherits `pressed = true` from #1, then #2's own prep sees
+        // `StopRequested` (`pressed = false`). Dropping #2 must STILL cancel the pit request!
+        let mut r_a = StrategyRunner::new();
+        r_a.update_live_pit(30, 0, false);
+        let svc_a = Arc::new(RecordingPit::default());
+        let pit_a = PitTool::new(svc_a.clone());
+        let id1 = r_a.next_id();
+        let id2 = r_a.next_id();
+        r_a.register_pit_call(id1, pit_a.clone(), 30, 0);
+        r_a.register_pit_call(id2, pit_a.clone(), 30, 0);
+        rt.block_on(pit_a.request_stop(true)).unwrap();
+        assert!(r_a.note_pit_pressed(Some(id1), true).is_none());
+        r_a.handoff_pit_call(id2);
+        r_a.on_call_outcome(CallOutcome {
+            id: id1,
+            status: CallStatus::Dropped,
+        });
+        assert!(r_a.note_pit_pressed(Some(id2), false).is_none());
+        r_a.on_call_outcome(CallOutcome {
+            id: id2,
+            status: CallStatus::Dropped,
+        });
+        r_a.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_a.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "replacement call returning pressed=false must keep inherited pressed=true and cancel on drop"
+        );
+
+        // (b) Trigger B: #1 superseded by #2 while still preparing must abort `should_prepare_pit`,
+        // forward a late in-flight press to #2, and handoff(2) must not steal newer #3 (> 2).
+        let mut r_b = StrategyRunner::new();
+        r_b.update_live_pit(30, 0, false);
+        let svc_b = Arc::new(RecordingPit::default());
+        let pit_b = PitTool::new(svc_b.clone());
+        let b1 = r_b.next_id();
+        let b2 = r_b.next_id();
+        let b3 = r_b.next_id();
+        r_b.register_pit_call(b1, pit_b.clone(), 30, 0);
+        r_b.register_pit_call(b2, pit_b.clone(), 30, 0);
+        r_b.register_pit_call(b3, pit_b.clone(), 30, 0);
+        r_b.handoff_pit_call(b2);
+        assert!(
+            !r_b.should_prepare_pit(Some(b1), Some(30), 0),
+            "superseded call #1 must abort pit preparation"
+        );
+        assert!(
+            r_b.should_prepare_pit(Some(b3), Some(30), 0),
+            "handoff(b2) must not touch newer call b3 > b2"
+        );
+        // Simulate b1 having already pressed in flight before seeing supersession -> credits b2!
+        rt.block_on(pit_b.request_stop(true)).unwrap();
+        assert!(r_b.note_pit_pressed(Some(b1), true).is_none());
+        r_b.on_call_outcome(CallOutcome {
+            id: b2,
+            status: CallStatus::Dropped,
+        });
+        r_b.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_b.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "late press from superseded b1 must credit b2 so dropping b2 cancels the stop"
+        );
+
+        // (c) Late box call #1 arriving in drain_ready AFTER newer urgent box call #3 was already
+        // DROPPED must cancel #1 rather than re-inserting a zombie entry under dead #3.
+        let mut r_c = StrategyRunner::new();
+        let svc_c = Arc::new(RecordingPit::default());
+        let pit_c = PitTool::new(svc_c.clone());
+        let c1 = r_c.next_id();
+        let c3 = r_c.next_id();
+        r_c.register_pit_call(c1, pit_c.clone(), 0, 0);
+        r_c.register_pit_call(c3, pit_c.clone(), 0, 0);
+        rt.block_on(pit_c.request_stop(true)).unwrap();
+        assert!(r_c.note_pit_pressed(Some(c1), true).is_none());
+        let _ = r_c.ready_tx.send(make_call(c3, CallPriority::Urgent));
+        assert_eq!(r_c.drain_ready().len(), 1);
+        r_c.on_call_outcome(CallOutcome {
+            id: c3,
+            status: CallStatus::Dropped,
+        });
+        // Now c1 arrives late behind already-dropped c3: must cancel c1!
+        let _ = r_c.ready_tx.send(make_call(c1, CallPriority::Urgent));
+        assert!(r_c.drain_ready().is_empty());
+        r_c.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_c.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "late box call behind an already-dropped newer urgent box call must cancel its pit request"
+        );
+
+        // (d) Late box call arriving behind an already-PLAYED newer urgent box call must NOT
+        // cancel the stop (pilot was already told to box) and must NOT leave a zombie entry.
+        let mut r_d = StrategyRunner::new();
+        let svc_d = Arc::new(RecordingPit::default());
+        let pit_d = PitTool::new(svc_d.clone());
+        let d1 = r_d.next_id();
+        let d3 = r_d.next_id();
+        r_d.register_pit_call(d1, pit_d.clone(), 0, 0);
+        r_d.register_pit_call(d3, pit_d.clone(), 0, 0);
+        rt.block_on(pit_d.request_stop(true)).unwrap();
+        assert!(r_d.note_pit_pressed(Some(d1), true).is_none());
+        let _ = r_d.ready_tx.send(make_call(d3, CallPriority::Urgent));
+        assert_eq!(r_d.drain_ready().len(), 1);
+        r_d.on_call_outcome(CallOutcome {
+            id: d3,
+            status: CallStatus::Played,
+        });
+        let _ = r_d.ready_tx.send(make_call(d1, CallPriority::Urgent));
+        assert!(r_d.drain_ready().is_empty());
+        r_d.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_d.cancels.load(AtomicOrdering::SeqCst),
+            0,
+            "late box call behind an already-played newer urgent box call must not cancel"
+        );
+
+        // (e) `< 18 s` follow-up gating: once a box call is dropped (or car enters pits),
+        // `should_emit_pit_followup` returns false so `followup_id` ("Box this lap...") is never
+        // sent after cancelling a dropped pit request; while Played still allows follow-up.
+        let mut r_e = StrategyRunner::new();
+        r_e.update_live_pit(30, 0, false);
+        let svc_e = Arc::new(RecordingPit::default());
+        let pit_e = PitTool::new(svc_e.clone());
+        let e1 = r_e.next_id();
+        r_e.register_pit_call(e1, pit_e.clone(), 30, 0);
+        assert!(r_e.should_emit_pit_followup(Some(e1), Some(30), 0));
+        r_e.on_call_outcome(CallOutcome {
+            id: e1,
+            status: CallStatus::Dropped,
+        });
+        assert!(
+            !r_e.should_emit_pit_followup(Some(e1), Some(30), 0),
+            "dropped box call must suppress < 18 s followup_id"
+        );
+        let e2 = r_e.next_id();
+        r_e.register_pit_call(e2, pit_e, 30, 0);
+        r_e.on_call_outcome(CallOutcome {
+            id: e2,
+            status: CallStatus::Played,
+        });
+        assert!(
+            r_e.should_emit_pit_followup(Some(e2), Some(30), 0),
+            "already-played box call should still permit incomplete/compound followup"
+        );
+        assert!(
+            r_e.should_prepare_pit(Some(e2), Some(30), 0),
+            "already-played < 18 s box call must STILL prepare pit menu and press Pit Request"
+        );
+
+        // (f) Lap rollover during `>= 18 s` preparation: `note_pit_pressed_for` cancels the stale
+        // press immediately instead of leaking an unannounced Pit Request onto the next lap.
+        let mut r_f = StrategyRunner::new();
+        r_f.update_live_pit(30, 0, false);
+        let svc_f = Arc::new(RecordingPit::default());
+        let pit_f = PitTool::new(svc_f.clone());
+        let f1 = r_f.next_id();
+        r_f.register_pit_call(f1, pit_f.clone(), 30, 0);
+        rt.block_on(pit_f.request_stop(true)).unwrap();
+        // Car crosses S/F onto lap 31 (missed pit entry) while menu prep was running.
+        r_f.update_live_pit(31, 0, false);
+        let rollover_cancel = r_f
+            .note_pit_pressed_for(Some(f1), &pit_f, 30, 0, true)
+            .expect("lap rollover during prep must return pit tool to cancel stale press");
+        rt.block_on(crate::engineer::strategy::autopit::cancel_request(
+            rollover_cancel,
+        ));
+        assert_eq!(svc_f.cancels.load(AtomicOrdering::SeqCst), 1);
+
+        // (g) `CancelStop` ("Stay out") revokes even an already-`Played` `< 18 s` box call so a
+        // late in-flight press immediately cancels itself instead of re-arming after "Stay out",
+        // AND advances `last_urgent_id` so an in-flight revoked box call (`strategy_move_id: None`)
+        // finishing before `CancelStop` is discarded by `drain_ready` while `CancelStop` drains.
+        let mut r_g = StrategyRunner::new();
+        r_g.update_live_pit(30, 0, false);
+        let svc_g = Arc::new(RecordingPit::default());
+        let pit_g = PitTool::new(svc_g.clone());
+        let g1 = r_g.next_id();
+        r_g.register_pit_call(g1, pit_g.clone(), 30, 0);
+        r_g.on_call_outcome(CallOutcome {
+            id: g1,
+            status: CallStatus::Played,
+        });
+        assert!(r_g.should_prepare_pit(Some(g1), Some(30), 0));
+        // Strategy flips to StayOut while g1's menu retries are still in flight:
+        r_g.revoke_pending_pit_calls();
+        let cancel_id = r_g.next_id();
+        assert!(
+            !r_g.should_prepare_pit(Some(g1), Some(30), 0),
+            "CancelStop must abort unstarted prep even for an already-Played box call"
+        );
+        // Revoked g1 finishing speech before CancelStop must be dropped by drain_ready,
+        // while CancelStop's own `cancel_id` must be accepted!
+        let _ = r_g.ready_tx.send(make_call(g1, CallPriority::Urgent));
+        assert!(
+            r_g.drain_ready().is_empty(),
+            "revoked box call must never drain after CancelStop"
+        );
+        let _ = r_g.ready_tx.send(make_call(cancel_id, CallPriority::Urgent));
+        assert_eq!(
+            r_g.drain_ready().len(),
+            1,
+            "CancelStop's own call_id must drain normally"
+        );
+        rt.block_on(pit_g.request_stop(true)).unwrap();
+        let revoked_cancel = r_g
+            .note_pit_pressed_for(Some(g1), &pit_g, 30, 0, true)
+            .expect("late press from Played box call revoked by CancelStop must cancel immediately");
+        rt.block_on(crate::engineer::strategy::autopit::cancel_request(
+            revoked_cancel,
+        ));
+        assert_eq!(svc_g.cancels.load(AtomicOrdering::SeqCst), 1);
+
+        // (h) Superseded same-lap box call pressing after lap rollover cancels when its same-lap
+        // `Played` owner ALSO rolled over, while preserving a press owned by a new lap-31 call!
+        let mut r_h = StrategyRunner::new();
+        r_h.update_live_pit(30, 0, false);
+        let svc_h = Arc::new(RecordingPit::default());
+        let pit_h = PitTool::new(svc_h.clone());
+        let h1 = r_h.next_id();
+        let h2 = r_h.next_id();
+        r_h.register_pit_call(h1, pit_h.clone(), 30, 0);
+        r_h.register_pit_call(h2, pit_h.clone(), 30, 0);
+        r_h.handoff_pit_call(h2);
+        r_h.on_call_outcome(CallOutcome {
+            id: h2,
+            status: CallStatus::Played,
+        });
+        // Car misses pit entry and crosses S/F onto lap 31 while h1 was still pressing.
+        r_h.update_live_pit(31, 0, false);
+        rt.block_on(pit_h.request_stop(true)).unwrap();
+        let stale_superseded_cancel = r_h
+            .note_pit_pressed_for(Some(h1), &pit_h, 30, 0, true)
+            .expect("superseded lap-30 call pressing on lap 31 behind lap-30 Played owner must cancel");
+        rt.block_on(crate::engineer::strategy::autopit::cancel_request(
+            stale_superseded_cancel,
+        ));
+        assert_eq!(svc_h.cancels.load(AtomicOrdering::SeqCst), 1);
+
+        // Contrast: superseded lap-30 call pressing on lap 31 behind a genuine LAP-31 Played owner
+        // must NOT cancel lap 31's live stop!
+        let mut r_h2 = StrategyRunner::new();
+        r_h2.update_live_pit(30, 0, false);
+        let svc_h2 = Arc::new(RecordingPit::default());
+        let pit_h2 = PitTool::new(svc_h2.clone());
+        let k1 = r_h2.next_id();
+        r_h2.register_pit_call(k1, pit_h2.clone(), 30, 0);
+        r_h2.update_live_pit(31, 0, false);
+        let k2 = r_h2.next_id();
+        r_h2.register_pit_call(k2, pit_h2.clone(), 31, 0);
+        r_h2.handoff_pit_call(k2);
+        r_h2.on_call_outcome(CallOutcome {
+            id: k2,
+            status: CallStatus::Played,
+        });
+        rt.block_on(pit_h2.request_stop(true)).unwrap();
+        assert!(
+            r_h2.note_pit_pressed_for(Some(k1), &pit_h2, 30, 0, true)
+                .is_none(),
+            "late press forwarded to a genuine lap-31 Played owner must not cancel lap 31's stop"
+        );
+
+        // (i) Once box call A has `Played` on lap 30 (stint 0):
+        //  - Dropping a same-lap replacement B (lap 30) must NOT cancel A's armed Pit Request,
+        //    and `played_box_in_stint(0)` is true so controller sets `reissue_box = true` while
+        //    preserving `CancelStop`.
+        //  - Dropping a next-lap re-issue B2 (lap 31, stint 0) DOES cancel B2's unplayed lap-31
+        //    press, while `played_box_in_stint(0)` remains true until `CancelStop` or pit entry.
+        let mut r_i = StrategyRunner::new();
+        r_i.update_live_pit(30, 0, false);
+        let svc_i = Arc::new(RecordingPit::default());
+        let pit_i = PitTool::new(svc_i.clone());
+        let a_id = r_i.next_id();
+        let b_id = r_i.next_id();
+        r_i.register_pit_call(a_id, pit_i.clone(), 30, 0);
+        r_i.register_pit_call(b_id, pit_i.clone(), 30, 0);
+        let _ = r_i.ready_tx.send(make_call(a_id, CallPriority::Urgent));
+        assert_eq!(r_i.drain_ready().len(), 1);
+        r_i.on_call_outcome(CallOutcome {
+            id: a_id,
+            status: CallStatus::Played,
+        });
+        assert!(r_i.played_box_in_stint(0));
+        // Same-lap compound-change B presses and drops via flip -> must NOT cancel lap-30 stop!
+        rt.block_on(pit_i.request_stop(true)).unwrap();
+        assert!(r_i.note_pit_pressed(Some(b_id), true).is_none());
+        let _ = r_i.ready_tx.send(make_call(b_id, CallPriority::Urgent));
+        assert_eq!(r_i.drain_ready().len(), 1);
+        r_i.on_call_outcome(CallOutcome {
+            id: b_id,
+            status: CallStatus::Dropped,
+        });
+        r_i.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_i.cancels.load(AtomicOrdering::SeqCst),
+            0,
+            "dropping same-lap box call B after A already Played on lap 30 must not cancel lap-30 stop"
+        );
+        assert!(r_i.played_box_in_stint(0));
+
+        // Next lap (lap 31, same stint 0): re-issue B2 presses and drops -> DOES cancel B2's
+        // unplayed lap-31 press, while played_box_in_stint(0) stays true!
+        r_i.update_live_pit(31, 0, false);
+        let b2_id = r_i.next_id();
+        r_i.register_pit_call(b2_id, pit_i.clone(), 31, 0);
+        rt.block_on(pit_i.request_stop(true)).unwrap();
+        assert!(r_i.note_pit_pressed(Some(b2_id), true).is_none());
+        let _ = r_i.ready_tx.send(make_call(b2_id, CallPriority::Urgent));
+        assert_eq!(r_i.drain_ready().len(), 1);
+        r_i.on_call_outcome(CallOutcome {
+            id: b2_id,
+            status: CallStatus::Dropped,
+        });
+        r_i.drain_pending_cancels(rt.handle());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
+        assert_eq!(
+            svc_i.cancels.load(AtomicOrdering::SeqCst),
+            1,
+            "dropping unplayed lap-31 re-issue B2 must cancel B2's lap-31 press"
+        );
+        assert!(r_i.played_box_in_stint(0));
+
+        // After `CancelStop` revokes pending pit calls, `played_box_in_stint` clears:
+        r_i.revoke_pending_pit_calls();
+        assert!(!r_i.played_box_in_stint(0));
+
+        // (j) With `auto_prepare_pit_stops = false`, `ControllerEvent::Speak(BoxNow)` must still
+        // mark `call_id` as a box call so same-lap `flipped_back` recovery works.
+        let mut r_j = StrategyRunner::new();
+        r_j.update_live_pit(30, 0, false);
+        let sp_id = r_j.next_id();
+        let sp_follow = r_j.next_id();
+        let speak_box = ControllerEvent::Speak(crate::engineer::strategy::controller::StrategySpeech {
+            kind: crate::engineer::strategy::controller::StrategySpeechKind::BoxNow {
+                compound: Some("Medium".into()),
+                reason: crate::engineer::strategy::controller::BoxReason::Strategy,
+            },
+            priority: CallPriority::Urgent,
+            deadline: CallDeadline::PitEntryThisLap,
+            invalidate_when: Vec::new(),
+            strategy_move_id: Some("box now: new medium".into()),
+            baseline: CallCheckState {
+                lap: 30,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 2800.0,
+            epoch: 1,
+            lang: "en".into(),
+            time_to_pit_entry_s: Some(25.0),
+        });
+        assert!(
+            r_j.track_box_event(&speak_box, sp_id, sp_follow, None, 30, 0)
+                .is_none()
+        );
+        assert!(
+            r_j.is_box_call(sp_id),
+            "Speak(BoxNow) with auto_prepare off must mark call_id as a box call"
+        );
+        let _ = r_j.ready_tx.send(make_call(sp_id, CallPriority::Urgent));
+        assert_eq!(r_j.drain_ready().len(), 1);
+        r_j.on_call_outcome(CallOutcome {
+            id: sp_id,
+            status: CallStatus::Dropped,
+        });
+        assert_eq!(r_j.last_urgent_box, UrgentBoxState::Dropped);
+        assert!(!r_j.played_box_in_stint(0));
+    }
+
+    #[test]
+    fn drop_stale_proactive_front_notifies_controller_on_box_flipped_back() {
+        use crate::config::AutoFuelSaving;
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+        use crate::engineer::strategy::{
+            Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, TyreFit, WakeEvent,
+            controller::ControllerTick,
+            orders::DriverStrategyOrders,
+            search::{Expected, PlanSummary, StrategySnapshot},
+        };
+        use crate::engineer::tool::RaceNow;
+
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(straight());
+
+        // Trigger a real lap-30 BoxNow in the controller so `urgent_box_lap == Some((30, 0))`.
+        let med = Compound::from_name("Medium");
+        let fit = TyreFit {
+            compound: med,
+            used_tread_pct: None,
+        };
+        let plan = PlanSummary {
+            r#move: Move::BoxNow(PitServiceChoice {
+                tyres: [
+                    Some(fit.clone()),
+                    Some(fit.clone()),
+                    Some(fit.clone()),
+                    Some(fit),
+                ],
+                fuel: FuelTarget::ToFlag,
+                repair_bodywork: false,
+                post_stop_plan: None,
+            }),
+            rank: 1,
+            expected: Expected {
+                races: 512,
+                pos_mean: 5.0,
+                pos_p10: 4.0,
+                pos_p90: 6.0,
+                laps_mean: 56.0,
+                time_s_mean: 5400.0,
+                time_s_p10: 5390.0,
+                time_s_p90: 5410.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 10.0,
+                time_s_se: 0.5,
+            }),
+            lead_over_distinct_call: Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 10.0,
+                time_s_se: 0.5,
+            }),
+            leaves_on_wets: Some(false),
+            lead_over_stay_out: Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 10.0,
+                time_s_se: 0.5,
+            }),
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 3,
+            hinges_on: Vec::new(),
+            follows: None,
+            outlap_traffic: None,
+        };
+        let tick = ControllerTick {
+            epoch: 1,
+            race: RaceNow {
+                lap: 30,
+                pit_stops: 0,
+                session_time_s: 2800.0,
+                ..RaceNow::default()
+            },
+            wetness_step: 0,
+            rain_level: 0,
+            strategy: Some(StrategySnapshot {
+                at_s: 2800.0,
+                root_lap: 30,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 4,
+                plans: vec![plan],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }),
+            auto_prepare: true,
+            strategy_calls: true,
+            auto_fuel_saving: AutoFuelSaving::Auto,
+            orders: DriverStrategyOrders::default(),
+            fuel_profile: None,
+            fuel_capabilities: None,
+            short_shift: None,
+            base_push_burn: None,
+            uses_energy: false,
+            push_margin_laps_to_target: None,
+            last_lap_feedback: None,
+            last_completed_lap: None,
+            rival_behind_s: None,
+            past_pit_entry: false,
+            time_to_pit_entry_s: Some(30.0),
+            speech_pending: false,
+            lang: "en".into(),
+        };
+        assert!(!engineer.strategy.controller.tick(&tick).is_empty());
+        assert_eq!(engineer.strategy.controller.urgent_box_lap(), Some((30, 0)));
+
+        // Park the unstarted BoxNow call at the front of `line`, held by the spotter.
+        let id = engineer.strategy.next_id();
+        engineer.strategy.mark_box_call(id);
+        engineer.strategy.last_urgent_id = id;
+        engineer.strategy.last_urgent_box = UrgentBoxState::Active;
+        let call = QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: "Box this lap.".into(),
+                lang: "en".into(),
+                priority: CallPriority::Urgent,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            strategy_move_id: Some("box now: new medium".into()),
+            baseline: CallCheckState {
+                lap: 30,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 2800.0,
+            epoch: 1,
+        };
+        let mut playback = Playback::new(SpeechOutput::ready(piece()), true);
+        playback.proactive = Some((call, engineer.now()));
+        playback.started = false;
+        engineer.line.push_back(playback);
+
+        // Spotter holds, strategy flips to StayOut, spotter releases -> drop_stale_proactive_front
+        // drops the unstarted call AND must reset controller.urgent_box_lap!
+        engineer.hold(true);
+        engineer.strategy_top_move_override = Some("stay out".into());
+        engineer.hold(false);
+        assert!(engineer.line.is_empty());
+        assert_eq!(
+            engineer.strategy.controller.urgent_box_lap(),
+            None,
+            "drop_stale_proactive_front flipping back an unstarted BoxNow must notify on_box_call_flipped_back"
+        );
     }
 }

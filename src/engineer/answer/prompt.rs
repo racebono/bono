@@ -24,7 +24,7 @@ Route easy when the message is clearly one of these:
 - radio checks, greetings, thanks, acknowledgements, requests to repeat the last message ("repeat", "say again"), off-topic chit-chat, questions or complaints about units, language, the app or automatic radio warnings, and pilot callouts or reactions not asking for handling, setup, incident or strategy analysis ("I'm retiring", "I messed up", "I avoided a crash", "I'm pushing");
 - garbled, truncated or misheard speech that is unintelligible or sounds like a snapshot check, unless it clearly asks a hard question despite a misheard word;
 - direct pit actions with a clear target ("box this lap", "set ninety litres", "cancel the stop");
-- direct driver strategy orders or overrides ("push this stint", "target 3.3 percent on stints one and two, push stint three", "that was traffic, not aero damage", "ignore aero damage", "box on lap 29", "stay out past lap 25", "no wets yet", "prefer Hards", "keep half a lap fuel margin", "clear my strategy orders");
+- direct current-stint driver strategy orders or overrides ("push this stint", "target 3.3 percent this stint", "that was traffic, not aero damage", "ignore aero damage", "box on lap 29", "stay out past lap 25", "no wets yet", "prefer Hards", "keep half a lap fuel margin", "clear my strategy orders");
 - when mode is pilot, setting or cancelling a simple schedule by time, laps or next session ("remind me in three laps", "fuel every lap"); a fired schedule (mode scheduled) is routed by what it checks, not by this rule.
 
 Route hard for everything else, including:
@@ -32,7 +32,7 @@ Route hard for everything else, including:
 - car setup values and balance advice: current wing or aero settings, brake bias, TC, ARBs or ride height, or handling complaints/advice (understeer, oversteer, loose rear, pressures to set) — aero damage checks are easy;
 - rivals' pace, best or last laps, closing rates, who pitted, multiclass traffic, or standings beyond own position, leader/class leader and cars immediately ahead/behind;
 - own sector times or sector performance (not which sector you or a yellow flag are in), multi-lap pace, stint averages, pit stop timing;
-- strategy what-ifs, race planning, fuel or energy to add at a stop, stop count or when to pit without strategy_now_present ("thirty minute race, how much fuel?", "what if I take ninety litres?", "can I cut a stop if I save four percent?"), and replies giving race length or pace for an ongoing calculation;
+- strategy what-ifs, race planning, fuel or energy to add at a stop, stop count or when to pit without strategy_now_present ("thirty minute race, how much fuel?", "what if I take ninety litres?", "can I cut a stop if I save four percent?"), multi-stint or whole-race fuel orders ("push all race", "target 3.3 percent on stints one and two, push stint three", "push the final stint"), and replies giving race length or pace for an ongoing calculation;
 - tyre or stop call while it rains, the track is wet or conditions are changing ("wets or slicks?", "should I box for inters?");
 - incident diagnosis: why a spin, slide, lockup, off-track or pace loss happened, ABS, vibrations, or who hit us — a plain damage check after contact is easy;
 - track layout, corner names, distances on track (e.g. to finish line) and pit lane time loss;
@@ -41,7 +41,7 @@ Route hard for everything else, including:
 
 Multi-part messages go hard if any part does. When unsure, pick hard.
 
-ack: only when route is hard and mode is pilot: at most eight words (aim for three to six, especially in Spanish, Italian and French), in reply_language, plain spoken words with no symbols or digits, saying what is being checked ("Copy, checking your corners."). Never a figure, verdict or answer. Otherwise null.
+ack: only when route is hard and mode is pilot: at most eight words (aim for three to six, especially in Spanish, Italian and French), in reply_language, plain spoken words with no symbols or digits, accurately matching what the pilot asked about (corners, fuel, schedule, rivals, setup — never an off-topic subject) and using natural motorsport terms in reply_language (e.g. Spanish "curvas", never literal "esquinas"). Never a figure, verdict or answer. Otherwise null.
 
 wake_analyst: always null."#;
 
@@ -128,6 +128,7 @@ pub fn build_easy_prompt(style: EngineerStyle, can_escalate: bool) -> String {
                  snapshot can't answer a pilot's question: corner or driving advice, car setup, \
                  rivals' pace or stops over time, sector times or pace trends, strategy what-ifs, \
                  incidents, the track layout, a tyre or stop call in rain or changing conditions, \
+                 a whole-race or multi-stint fuel order, \
                  or a scheduled request needing a condition or a change. Never guess instead.",
             ),
             false => (
@@ -212,21 +213,25 @@ fn schedule_tool_def(input_schema: serde_json::Value) -> ToolDef {
     }
 }
 
-fn adjust_strategy_tool_def(has_strategy_engine: bool) -> Option<ToolDef> {
+fn adjust_strategy_tool_def(has_strategy_engine: bool, race_wide: bool) -> Option<ToolDef> {
     has_strategy_engine.then(|| ToolDef {
         name: AdjustStrategyTool::NAME.into(),
         description: AdjustStrategyTool::description(),
-        input_schema: AdjustStrategyTool::input_schema(),
+        input_schema: if race_wide {
+            AdjustStrategyTool::input_schema()
+        } else {
+            AdjustStrategyTool::stint_only_input_schema()
+        },
     })
 }
 
-/// Easy's local tools for BYOK providers: `pit` when the session `has_pit`, `adjust_strategy`
-/// when `has_strategy_engine`, plus simple `schedule` (no `condition` triggers, no `replace`, no
-/// `escalate`).
+/// Easy's local tools for BYOK providers: `pit` when the session `has_pit`, current-stint-only
+/// `adjust_strategy` when `has_strategy_engine`, plus simple `schedule` (no `condition` triggers,
+/// no `replace`, no `escalate`).
 pub fn build_byok_tools(has_pit: bool, has_strategy_engine: bool) -> Vec<ToolDef> {
     pit_tool_def(has_pit)
         .into_iter()
-        .chain(adjust_strategy_tool_def(has_strategy_engine))
+        .chain(adjust_strategy_tool_def(has_strategy_engine, false))
         .chain([schedule_tool_def(ScheduleTool::simple_input_schema())])
         .collect()
 }
@@ -283,7 +288,7 @@ pub fn build_tools(has_pit: bool, has_strategy_engine: bool) -> AnswerTools {
         .chain([escalate])
         .collect();
     let score_custom_plan = has_strategy_engine.then(score_custom_plan_tool_def);
-    let adjust_strategy = adjust_strategy_tool_def(has_strategy_engine);
+    let adjust_strategy = adjust_strategy_tool_def(has_strategy_engine, true);
     let hard = (score_custom_plan.into_iter())
         .chain(adjust_strategy)
         .chain([sql, track, schema])
@@ -513,5 +518,83 @@ mod tests {
         assert!(!names(&without.easy).contains(&"adjust_strategy"));
         assert!(!names(&without.hard).contains(&"adjust_strategy"));
         assert!(!names(&build_byok_tools(true, false)).contains(&"adjust_strategy"));
+    }
+
+    #[test]
+    fn easy_adjust_strategy_schema_omits_race_wide_fuel_fields() {
+        let find_schema = |defs: &[ToolDef]| {
+            defs.iter()
+                .find(|d| d.name == "adjust_strategy")
+                .expect("adjust_strategy present")
+                .input_schema
+                .clone()
+        };
+        let tools = build_tools(true, true);
+        for easy_schema in [
+            find_schema(&tools.easy),
+            find_schema(&build_byok_tools(true, true)),
+        ] {
+            let props = easy_schema["properties"].as_object().unwrap();
+            assert!(!props.contains_key("default_fuel"), "{easy_schema}");
+            assert!(!props.contains_key("final_stint_fuel"), "{easy_schema}");
+            let item_props = easy_schema["properties"]["stint_fuel"]["items"]["properties"]
+                .as_object()
+                .unwrap();
+            assert!(!item_props.contains_key("stint"), "{easy_schema}");
+        }
+
+        let hard_schema = find_schema(&tools.hard);
+        let hard_props = hard_schema["properties"].as_object().unwrap();
+        assert!(hard_props.contains_key("default_fuel"));
+        assert!(hard_props.contains_key("final_stint_fuel"));
+    }
+
+    #[test]
+    fn prompts_document_fuel_plan_now_and_forbid_hardcoded_scheduled_fuel_targets() {
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::default());
+        assert!(
+            prompts.hard.contains("fuel_plan_now"),
+            "hard prompt must document fuel_plan_now for schedule conditions"
+        );
+        assert!(
+            prompts.hard.contains("active target")
+                && prompts.hard.to_lowercase().contains("hardcode"),
+            "hard prompt must forbid hardcoding numeric fuel targets in schedules"
+        );
+        assert!(
+            prompts.easy.contains("active target")
+                && prompts.easy.to_lowercase().contains("hardcode"),
+            "easy prompt must forbid hardcoding numeric fuel targets in schedules"
+        );
+        assert!(
+            prompts.hard.contains("root L") && prompts.easy.contains("root L"),
+            "both prompts must document STRATEGY_NOW root lap and age freshness"
+        );
+    }
+
+    #[test]
+    fn orchestrator_prompt_guides_accurate_native_acks() {
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::default());
+        assert!(
+            prompts.orchestrator.contains("curvas") && prompts.orchestrator.contains("esquinas"),
+            "orchestrator prompt must guide natural motorsport Spanish acks"
+        );
+    }
+
+    #[test]
+    fn orchestrator_routes_multi_stint_fuel_orders_to_hard() {
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::default());
+        let (easy_section, hard_section) = prompts
+            .orchestrator
+            .split_once("Route hard for everything else")
+            .expect("orchestrator split");
+        assert!(
+            !easy_section.contains("stints one and two"),
+            "Easy routing rules must not claim multi-stint fuel orders: {easy_section}"
+        );
+        assert!(
+            hard_section.contains("multi-stint") || hard_section.contains("whole-race"),
+            "Hard routing rules must claim multi-stint / whole-race fuel orders: {hard_section}"
+        );
     }
 }

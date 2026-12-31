@@ -90,6 +90,9 @@ impl MoodState {
             true => 0.0,
             false => self.score - DECAY_PER_LAP.copysign(self.score),
         };
+        if self.score.abs() < LEVEL_AT {
+            self.reasons.clear();
+        }
     }
 
     pub fn snapshot(&self) -> MoodNow {
@@ -171,5 +174,27 @@ mod tests {
         assert!(line.chars().count() <= 140, "{line}");
         assert!(line.ends_with("L4"), "whole reasons only: {line}");
         assert!(!line.contains(['\n', '[', ']']));
+    }
+
+    #[test]
+    fn mood_clears_reasons_when_score_returns_to_neutral() {
+        let mut mood = MoodState::default();
+        mood.apply_delta(2.0, Some("clean pass on Roven L15".into()));
+        assert_eq!(mood.snapshot().level, MoodLevel::Happy);
+        assert_eq!(mood.snapshot().reasons.len(), 1);
+
+        // One clean lap: 2.0 -> 1.65 (still Happy >= 1.5), reason stays.
+        mood.on_clean_lap();
+        assert_eq!(mood.snapshot().level, MoodLevel::Happy);
+        assert_eq!(mood.snapshot().reasons.len(), 1);
+
+        // Second clean lap: 1.65 -> 1.30 (Neutral < 1.5), reasons must clear.
+        mood.on_clean_lap();
+        assert_eq!(mood.snapshot().level, MoodLevel::Neutral);
+        assert!(
+            mood.snapshot().reasons.is_empty(),
+            "stale mood reasons must clear once score returns to neutral: {:?}",
+            mood.snapshot().reasons
+        );
     }
 }

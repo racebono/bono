@@ -1,7 +1,7 @@
 ## stints
 `stints` (1 row/car/stint, past and current; pit stop at line between in/out laps or driver swap starts a stint; leaving garage isn't one; current stint is `cars_now.current_stint_id`, join ids within a query):
 - `stint_id` `vehicle_id` `stint_number` `driver_id` `start_reason`(`first seen`/`pit stop`/`driver change`/`pit stop and driver change`) `start_from_s` `start_to_s` `start_standing_id` `start_lap` `end_lap` `laps_complete`
-- `baseline_laps` `baseline_source`(`this stint`/`this driver`/`any driver` — note if partly another driver's — or `earlier session`, named in `baseline_session`) `baseline_session` `avg_lap_s` `pace_trend_s_per_lap` `fuel_per_lap_l` `energy_per_lap_pct` (green-lap averages, not this lap)
+- `baseline_laps` `baseline_source`(`this stint`/`this driver`/`any driver` — note if partly another driver's — `saving laps (estimated)`, or `earlier session`, named in `baseline_session`) `baseline_session` `avg_lap_s` `pace_trend_s_per_lap` `fuel_per_lap_l` `energy_per_lap_pct` (green-lap averages, not this lap)
 - Projection as of `calculated_at_s` (compare `race_state.session_time_s`; ended stints hold history): `lap_fraction` `fuel_l` `fuel_laps_left` `fuel_runs_out_lap` `tank_capacity_l` `energy_left_pct` `energy_laps_left` `energy_runs_out_lap` `game_fuel_per_lap_l` `game_energy_per_lap_pct` `limited_by`(fuel/energy) `laps_left` `last_full_lap` `laps_needed`(incl post-flag lap) `laps_needed_source` `margin_laps`(no-stop verdict) `save_pct_needed`(set when short) `stops_needed`(full-tank stops at this pace) `fuel_to_finish_l` `fuel_deficit_l` `energy_to_finish_pct` `energy_deficit_pct` (all NULL outside races). `*_to_finish_*` = total from now to flag; `*_deficit_*` = total to add across remaining stops; leave-with target = remaining laps from pit lap * per-lap use. Pilot-given race length overrides recorded one (compare `laps_left`).
 
 ## strategy_now
@@ -44,3 +44,7 @@
 ## fuel_save_now
 `fuel_save_now` (per-lap lift-and-coast profile, capability gate, and empirical short-shift model; empty until a clean player lap completes):
 - `kind`(`summary`/`zone`) `rank`(0 for summary, 1+ cheapest zone first) `turn_index` `turn_name` `brake_start_m` `max_lift_m` `max_save_pct` `cost_s_per_pct` `coast_c0` `coast_c2` `motor_map_advice` `short_shift_knee_rpm` `last_coast_save_pct` `last_short_shift` `summary`.
+
+## fuel_plan_now
+`fuel_plan_now` (LMU races; 1 row owned by the strategy engine, updated on every refresh; fast enough for `schedule` conditions):
+- `at_s`(search root session time) `root_lap` `uses_energy`(1=VE %, 0=fuel L) `push_burn`(calibrated push burn/lap) `nominal_laps_to_flag`(integer remaining laps at `root_lap`) `extra_lap_prob`(0–1 share of simulated races needing +1 lap) `nominal_save_pct` `extra_lap_save_pct` `active_target`(resolved driver fuel order) `live_level`(current fuel L or VE %) `live_push_margin_laps`(positive = spare laps at push burn vs nominal laps to flag) `exit_level_to_finish`(leave-with target for boxing at end of `root_lap`, sized at next stint's planned burn).

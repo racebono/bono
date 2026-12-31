@@ -404,6 +404,13 @@ impl AnswerClient {
                 "conditions and replacing requests need queries you can't write, so nothing was \
                  changed: escalate instead"
             ),
+            crate::engineer::tool::AdjustStrategyTool::NAME
+                if route == Route::Easy
+                    && let Some(reason) =
+                        crate::engineer::tool::easy_cant_adjust_strategy(&call.input) =>
+            {
+                bail!("{reason}, so nothing was changed: escalate instead")
+            }
             name => tools.handle(name, &call.input).await,
         }
     }
@@ -1490,5 +1497,60 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert!(requests[0].1.get("session_id").is_none());
         assert!(requests[1].1.get("session_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn easy_route_blocks_race_wide_adjust_strategy_at_runtime() {
+        let adjust_call = sse(&[
+            meta("easy", false, None),
+            calls(
+                json!([{
+                    "id": "call-1",
+                    "name": "adjust_strategy",
+                    "input": {"default_fuel": {"mode": "push"}}
+                }]),
+                "state-1",
+            ),
+            done(),
+        ]);
+        let answer = sse(&[text("Escalating."), done()]);
+        let (url, requests) = mock_headers(vec![adjust_call, answer], "").await;
+        let account = signed_in(url, "access-old");
+        let lease = Lease::new(account, reqwest::Client::new());
+        let prompts = AnswerPrompts {
+            orchestrator: "Route it.".into(),
+            easy: "Answer fast.".into(),
+            hard: "Answer well.".into(),
+            motivation: None,
+        };
+        let client = AnswerClient::new(lease, prompts, build_tools(true, true));
+        let recorder = Recorder::default();
+        let mut tools = tools(&recorder, &recorder, &recorder);
+        tools.insert(
+            crate::engineer::tool::AdjustStrategyTool::NAME,
+            recorder.clone(),
+        );
+
+        let (reply, _) = run(&client, &tools, None).await;
+        assert_eq!(reply.unwrap().text, "Escalating.");
+        assert!(
+            recorder.inputs.lock().unwrap().is_empty(),
+            "Easy route must never invoke AdjustStrategyTool handler for race-wide default_fuel"
+        );
+        let requests = requests.lock().unwrap();
+        let tool_result = &requests[1].1["tool_results"][0];
+        assert_eq!(tool_result["is_error"], true, "{tool_result}");
+        assert!(
+            tool_result["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("escalate"),
+            "Easy guard should tell Cloud Easy to escalate: {tool_result}"
+        );
+        assert!(
+            crate::engineer::tool::easy_cant_adjust_strategy(&json!({"stint_fuel": null}))
+                .is_some(),
+            "Easy guard must also reject stint_fuel: null to protect future stints"
+        );
     }
 }

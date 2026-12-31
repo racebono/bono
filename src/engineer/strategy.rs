@@ -7,6 +7,7 @@ pub mod autopit;
 pub mod calibration;
 pub mod controller;
 pub mod digest;
+pub mod fuel_plan;
 pub mod fuel_tracker;
 pub mod math;
 #[cfg(test)]

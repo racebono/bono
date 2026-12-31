@@ -176,6 +176,8 @@ pub struct RaceNow {
     pub max_damage: f64,
     /// Worst-wheel suspension damage (0-1)
     pub suspension_damage: f64,
+    /// Aerodynamic damage (0-1)
+    pub aero_damage: f64,
     /// Bodywork damage summed over the zones (1 some, 2 more a zone)
     pub body_damage: u32,
     pub parts_detached: bool,

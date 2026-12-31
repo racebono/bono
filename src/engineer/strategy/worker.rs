@@ -92,6 +92,12 @@ pub struct LiveState {
     pub other_races: Vec<OtherClassRoot>,
     /// Completed pit stops of our car so far this session (1-based current stint = `our_pit_stops + 1`)
     pub our_pit_stops: u32,
+    /// Whether our car was in the pit lane when this live state was captured
+    pub our_in_pit_lane: bool,
+    /// Our car's live primary fuel (L) or virtual energy (%) level at this live state
+    pub our_live_level: f64,
+    /// Fractional progress through our current lap (`0.0..=1.0`) at this live state
+    pub our_lap_fraction: f64,
     /// Session time (s), stamped on the strategy snapshots
     pub at_s: f64,
 }
@@ -160,6 +166,7 @@ impl Default for OrdersState {
 struct Published {
     calibration: Mutex<Option<CalibrationSnapshot>>,
     strategy: Mutex<Option<StrategySnapshot>>,
+    fuel_plan: Mutex<Option<super::fuel_plan::FuelPlan>>,
     orders: Mutex<OrdersState>,
     /// True while engine-initiated (`Auto`) fuel saving has been adopted into `plans[0]`.
     auto_save_adopted: AtomicBool,
@@ -215,6 +222,11 @@ impl Handle {
     /// `None` outside races, and until a race's first search has run [`PUBLISH_RACES`] races
     pub fn strategy(&self) -> Option<StrategySnapshot> {
         lock(&self.published.strategy).clone()
+    }
+
+    /// Unified strategy-owned fuel plan published alongside [`Self::strategy`].
+    pub fn fuel_plan(&self) -> Option<super::fuel_plan::FuelPlan> {
+        lock(&self.published.fuel_plan).clone()
     }
 
     /// Monotonic counter incremented whenever `calibration`, `strategy`, or `orders` changes.
@@ -343,6 +355,11 @@ struct Search {
     /// What re-rooted it, and the session time of its root
     wake: WakeEvent,
     at_s: f64,
+    /// Completed pit stops and pit-lane flag of our car at its root
+    our_pit_stops: u32,
+    our_in_pit_lane: bool,
+    our_live_level: f64,
+    our_lap_fraction: f64,
     /// The rivals whose stop was requested at its root: the simulator stops them there in every
     /// race, so its stop share for them says nothing about the stop's surprise
     requested: Vec<i64>,
@@ -656,6 +673,7 @@ impl Worker {
                 state.live_damage = (0, false);
             }
             *lock(&self.published.strategy) = None;
+            *lock(&self.published.fuel_plan) = None;
             self.published.version.fetch_add(1, Ordering::Release);
         }
         let mut orders_refit = false;
@@ -746,7 +764,9 @@ impl Worker {
                         .store(false, Ordering::Release);
                     self.published.version.fetch_add(1, Ordering::Release);
                 }
-                if lock(&self.published.strategy).take().is_some() {
+                let strategy_cleared = lock(&self.published.strategy).take().is_some();
+                let plan_cleared = lock(&self.published.fuel_plan).take().is_some();
+                if strategy_cleared || plan_cleared {
                     self.published.version.fetch_add(1, Ordering::Release);
                 }
             }
@@ -795,7 +815,9 @@ impl Worker {
                     .store(false, Ordering::Release);
                 self.published.version.fetch_add(1, Ordering::Release);
             }
-            if lock(&self.published.strategy).take().is_some() {
+            let strategy_cleared = lock(&self.published.strategy).take().is_some();
+            let plan_cleared = lock(&self.published.fuel_plan).take().is_some();
+            if strategy_cleared || plan_cleared {
                 self.published.version.fetch_add(1, Ordering::Release);
             }
         }
@@ -1062,6 +1084,10 @@ impl Worker {
         let mut root = root.clone();
         let fitted = fitted.clone();
         let at_s = live.at_s;
+        let our_pit_stops = live.our_pit_stops;
+        let our_in_pit_lane = live.our_in_pit_lane;
+        let our_live_level = live.our_live_level;
+        let our_lap_fraction = live.our_lap_fraction;
 
         let mut other_models = Vec::with_capacity(other_roots.len());
         for other in other_roots {
@@ -1162,6 +1188,10 @@ impl Worker {
             session,
             wake,
             at_s,
+            our_pit_stops,
+            our_in_pit_lane,
+            our_live_level,
+            our_lap_fraction,
             requested,
             published_races: 0,
             started: Instant::now(),
@@ -1201,7 +1231,12 @@ impl Worker {
         if !due {
             return;
         }
-        let mut snapshot = search.session.snapshot(search.wake.clone(), search.at_s);
+        let mut snapshot = search.session.snapshot_for_root(
+            search.wake.clone(),
+            search.at_s,
+            search.our_pit_stops,
+            search.our_in_pit_lane,
+        );
         for rival in &mut snapshot.rivals {
             rival.last_actual_stop_prob = self.stop_probs.get(&rival.vehicle_id).copied();
         }
@@ -1213,6 +1248,14 @@ impl Worker {
             .filter(|plan| plan.held_for > 0)
             .map(|plan| (plan.r#move.clone(), plan.held_for));
         let settled = settled(&snapshot, &self.config);
+        let fuel_plan = search.session.fuel_plan(
+            search.at_s,
+            search.our_pit_stops,
+            search.our_live_level,
+            search.our_lap_fraction,
+            &snapshot,
+        );
+        *lock(&self.published.fuel_plan) = fuel_plan;
         *lock(&self.published.strategy) = Some(snapshot);
         self.published.version.fetch_add(1, Ordering::Release);
         if settled || races >= max {
@@ -1475,6 +1518,9 @@ mod tests {
             race: Some(race(RaceLength::Laps { total: 16 }, dry(), cars)),
             other_races: Vec::new(),
             our_pit_stops: 0,
+            our_in_pit_lane: false,
+            our_live_level: 50.0,
+            our_lap_fraction: 0.0,
             at_s,
         }
     }
@@ -1961,6 +2007,9 @@ mod tests {
     fn a_root_settles_on_a_clear_lead_with_enough_races_clear_of_the_dry_cap() {
         let snap = |races: usize, lead: Option<LeadDelta>, p_dry: f64| StrategySnapshot {
             at_s: 0.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: races,
             moves_evaluated: 2,
@@ -2335,6 +2384,9 @@ mod tests {
         // Seed a published pre-stop strategy snapshot.
         *lock(&published.strategy) = Some(StrategySnapshot {
             at_s: 100.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 512,
             moves_evaluated: 2,
@@ -2753,6 +2805,9 @@ mod tests {
         }
         *lock(&published.strategy) = Some(StrategySnapshot {
             at_s: 200.0,
+            root_lap: 10,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
             wake_event: WakeEvent::LapFinished,
             races_simulated: 64,
             moves_evaluated: 2,

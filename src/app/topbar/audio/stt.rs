@@ -992,15 +992,25 @@ impl LoadedModel {
             LoadedEngine::Parakeet(parakeet) => {
                 let text = speech(&parakeet.transcribe(samples)?);
                 log::debug!("Speech to text took {:?} with Parakeet", start.elapsed());
-                Ok(match text.is_empty() {
-                    true => Heard::Nothing,
+                if text.is_empty() {
+                    let (duration_s, rms, peak) = clip_diagnostics(samples);
+                    if duration_s > 5.0 {
+                        let voiced_s = voiced_duration_s(samples);
+                        log::warn!(
+                            "Parakeet returned empty transcript on long voiced clip: \
+                             duration={duration_s:.2}s, voiced={voiced_s:.2}s, \
+                             rms={rms:.5}, peak={peak:.4}"
+                        );
+                    }
+                    Ok(Heard::Nothing)
+                } else {
                     // Parakeet doesn't say which language it heard: it's only known if there's one
-                    false => Heard::Question {
+                    Ok(Heard::Question {
                         text,
                         lang: hint,
                         released,
-                    },
-                })
+                    })
+                }
             }
             LoadedEngine::SenseVoice(sensevoice) => {
                 let transcript = sensevoice.transcribe(samples, hint)?;
@@ -1069,16 +1079,44 @@ const SILENCE: f32 = 0.003_162;
 /// the talk button isn't speech.
 const MIN_VOICED: usize = 16000 / 10;
 
+/// Returns `(duration_s, rms, peak)` for a 16 kHz mono audio buffer (around its mean to ignore DC
+/// offset).
+fn clip_diagnostics(samples: &[f32]) -> (f32, f32, f32) {
+    let duration_s = samples.len() as f32 / 16_000.0;
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let n = samples.len() as f32;
+    let mean = samples.iter().sum::<f32>() / n;
+    let rms = (samples.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n).sqrt();
+    let peak = samples
+        .iter()
+        .map(|s| (s - mean).abs())
+        .fold(0.0_f32, f32::max);
+    (duration_s, rms, peak)
+}
+
+fn frame_is_voiced(frame: &[f32]) -> bool {
+    let len = frame.len() as f32;
+    // Around its mean: some inputs record silence offset from zero
+    let mean = frame.iter().sum::<f32>() / len;
+    let power = frame.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / len;
+    power > SILENCE * SILENCE
+}
+
+fn voiced_duration_s(samples: &[f32]) -> f32 {
+    let loud = samples
+        .chunks_exact(FRAME)
+        .filter(|frame| frame_is_voiced(frame))
+        .count();
+    (loud * FRAME) as f32 / 16_000.0
+}
+
 /// Whether `samples` are loud enough, for long enough, to have anything said in them.
 fn voiced(samples: &[f32]) -> bool {
-    let len = FRAME as f32;
-    let loud = (samples.chunks_exact(FRAME))
-        .filter(|frame| {
-            // Around its mean: some inputs record silence offset from zero
-            let mean = frame.iter().sum::<f32>() / len;
-            let power = frame.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / len;
-            power > SILENCE * SILENCE
-        })
+    let loud = samples
+        .chunks_exact(FRAME)
+        .filter(|frame| frame_is_voiced(frame))
         .count();
     loud * FRAME >= MIN_VOICED
 }
@@ -1648,5 +1686,18 @@ mod tests {
             (Engine::Parakeet, Why::NeedsHeardLanguage(vec![ES, JA]))
         );
         assert!(!stt.missing(&config.get(), &[ES, JA]));
+    }
+
+    #[test]
+    fn clip_diagnostics_reports_duration_rms_and_peak() {
+        // 10 s alternating +/-0.25 square wave (zero mean, exact RMS = 0.25, peak = 0.25).
+        let samples: Vec<f32> = (0..160_000)
+            .map(|i| if i % 2 == 0 { 0.25 } else { -0.25 })
+            .collect();
+        let (duration_s, rms, peak) = clip_diagnostics(&samples);
+        assert!((duration_s - 10.0).abs() < 1e-4, "duration={duration_s}");
+        assert!((rms - 0.25).abs() < 1e-4, "rms={rms}");
+        assert!((peak - 0.25).abs() < 1e-4, "peak={peak}");
+        assert_eq!(clip_diagnostics(&[]), (0.0, 0.0, 0.0));
     }
 }
