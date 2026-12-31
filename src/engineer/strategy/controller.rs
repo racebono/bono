@@ -673,6 +673,7 @@ pub struct StrategyController {
     cancelled_stop_lap: Option<(u32, u32)>,
     reported_suspension_pct: Option<u32>,
     reported_body_damage: Option<(u32, u32)>,
+    pending_aero_rebaseline: bool,
     pending_body_damage_at_s: Option<f64>,
     warned_mixed_pit_stops: Option<u32>,
     prev_stint_had_fuel_order: bool,
@@ -709,6 +710,7 @@ impl StrategyController {
             cancelled_stop_lap: None,
             reported_suspension_pct: None,
             reported_body_damage: None,
+            pending_aero_rebaseline: false,
             pending_body_damage_at_s: None,
             warned_mixed_pit_stops: None,
             prev_stint_had_fuel_order: false,
@@ -919,11 +921,15 @@ impl StrategyController {
                 self.reported_body_damage = (tick.race.body_damage >= HEAVY_BODY_DAMAGE_THRESHOLD
                     || tick.race.aero_damage >= HEAVY_AERO_DAMAGE_THRESHOLD)
                     .then_some((tick.race.body_damage, exit_aero_pct));
+                self.pending_aero_rebaseline = false;
             } else if let Some((prev_body, prev_aero)) = self.reported_body_damage {
                 let kept_body = prev_body.min(tick.race.body_damage);
                 self.reported_body_damage =
                     (kept_body >= HEAVY_BODY_DAMAGE_THRESHOLD || prev_aero >= 3)
                         .then_some((kept_body, prev_aero));
+                self.pending_aero_rebaseline = self.reported_body_damage.is_some();
+            } else {
+                self.pending_aero_rebaseline = false;
             }
             self.pending_body_damage_at_s = None;
             let new_stint = tick.race.pit_stops.saturating_add(1);
@@ -951,6 +957,20 @@ impl StrategyController {
         if tick.race.in_pit_lane {
             self.pending_body_damage_at_s = None;
             return events;
+        }
+
+        // Complete deferred pit-exit aero re-baselining on the first known REST aero frame so
+        // repaired damage does not stay pinned at the stale pre-pit level for the new stint.
+        if self.pending_aero_rebaseline && tick.race.aero_damage_known {
+            self.pending_aero_rebaseline = false;
+            if let Some((prev_body, prev_aero)) = self.reported_body_damage {
+                let live_aero_pct = (tick.race.aero_damage * 100.0).round() as u32;
+                let kept_body = prev_body.min(tick.race.body_damage);
+                let kept_aero = prev_aero.min(live_aero_pct);
+                self.reported_body_damage = (kept_body >= HEAVY_BODY_DAMAGE_THRESHOLD
+                    || kept_aero >= 3)
+                    .then_some((kept_body, kept_aero));
+            }
         }
 
         let racing = matches!(
@@ -1571,6 +1591,15 @@ impl StrategyController {
                             .filter(|p| {
                                 p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
                                     && match p.r#move {
+                                        Move::StayOutSave { goal, .. }
+                                            if super::fuel_tracker::goal_blocked_by_push(
+                                                &tick.orders,
+                                                new_stint,
+                                                goal,
+                                            ) =>
+                                        {
+                                            false
+                                        }
                                         Move::StayOutSave {
                                             goal:
                                                 SaveGoal::CutStopAcrossRace
@@ -1858,8 +1887,8 @@ impl StrategyController {
                 let pct = plan.save_pct_for(1);
                 (pct.is_finite() && pct > 0.1).then_some((pct, adv.expected.stops_mean))
             });
-            if let Some((_, adv_stops)) = save_option {
-                self.fuel_tracker.note_offered_save_plan(adv_stops);
+            if let Some((pct, adv_stops)) = save_option {
+                self.fuel_tracker.note_offered_save_plan(adv_stops, pct);
             }
             if tick.strategy_calls {
                 events.push(ControllerEvent::Speak(
@@ -9226,6 +9255,115 @@ mod tests {
                 ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::BodyworkDamage { .. })
             )),
             "stale NULL aero reading at pit exit must not re-announce unchanged 8% aero: {ev_dup:?}"
+        );
+    }
+
+    #[test]
+    fn pit_exit_brief_ignores_push_blocked_advisory_and_rebaselines_repaired_aero_after_null() {
+        // 1. PitExitBrief under accept_save_plan + final_stint_fuel=Push must ignore a push-blocked
+        //    SkipFinalSplash in advisory_save!
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let mut orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            final_stint_fuel: Some(super::super::orders::StintFuelTarget::Push),
+            ..DriverStrategyOrders::default()
+        };
+        let mut pit_in = base_tick(28);
+        pit_in.race.in_pit_lane = true;
+        pit_in.race.session_time_s = 2500.0;
+        pit_in.orders = orders.clone();
+        let _ = ctrl.tick(&pit_in);
+
+        let mut stay_splash = stay_plan(Some(StopForecast {
+            lap_p10: 54,
+            lap_median: 55,
+            lap_p90: 56,
+            share: 1.0,
+            compound: medium(),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        }));
+        stay_splash.expected.stops_mean = 1.0;
+        let mut adv_splash = stay_plan(None);
+        adv_splash.r#move = Move::StayOutSave {
+            goal: SaveGoal::SkipFinalSplash,
+            plan: super::super::StintFuelPlan::single_stint(2, 5.0),
+        };
+        adv_splash.expected.stops_mean = 0.0;
+        let snap = StrategySnapshot {
+            at_s: 2540.0,
+            root_lap: 29,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::OurStopFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay_splash],
+            advisory_save: Some(adv_splash),
+            rivals: Vec::new(),
+        };
+        let mut exit = base_tick(29);
+        exit.race.pit_stops = 1;
+        exit.race.session_time_s = 2540.0;
+        exit.orders = orders.clone();
+        exit.close_rival_behind = Some(("Rabin".into(), 1.2));
+        exit.strategy = Some(snap);
+        let ev_exit = ctrl.tick(&exit);
+        let brief = ev_exit.iter().find_map(|e| match e {
+            ControllerEvent::Speak(s) => match &s.kind {
+                StrategySpeechKind::PitExitBrief { action, .. } => Some(action.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert!(
+            !matches!(brief, Some(PitExitFuelAction::SavePct { .. })),
+            "PitExitBrief must not announce push-blocked SkipFinalSplash advisory: {brief:?}"
+        );
+
+        // 2. Repaired damage whose pit-exit tick had aero_damage_known=false must re-baseline down
+        //    once REST confirms aero_damage=0.0, so new 12% aero damage in Stint 2 IS announced!
+        let mut ctrl_dmg = StrategyController::new(ProactiveThresholds::default());
+        orders.accept_save_plan = false;
+        let mut hit1 = base_tick(10);
+        hit1.race.session_time_s = 1000.0;
+        hit1.race.body_damage = 2;
+        hit1.race.aero_damage = 0.15;
+        hit1.race.aero_damage_known = true;
+        let _ = ctrl_dmg.tick(&hit1);
+
+        let mut pit_in2 = hit1.clone();
+        pit_in2.race.in_pit_lane = true;
+        pit_in2.race.session_time_s = 1500.0;
+        let _ = ctrl_dmg.tick(&pit_in2);
+
+        // Pit exit: repaired (body=0), but REST aero poll is stale NULL (aero_damage_known=false).
+        let mut out_null = base_tick(15);
+        out_null.race.pit_stops = 1;
+        out_null.race.session_time_s = 1530.0;
+        out_null.race.body_damage = 0;
+        out_null.race.aero_damage = 0.0;
+        out_null.race.aero_damage_known = false;
+        let _ = ctrl_dmg.tick(&out_null);
+
+        // 1 s later: REST poll confirms full repair (aero_damage_known=true, aero_damage=0.0).
+        let mut out_repaired = out_null.clone();
+        out_repaired.race.session_time_s = 1531.0;
+        out_repaired.race.aero_damage_known = true;
+        let _ = ctrl_dmg.tick(&out_repaired);
+
+        // Later in Stint 2: pilot suffers new 12% aero damage (below old Stint 1 15%!).
+        let mut hit2 = out_repaired.clone();
+        hit2.race.lap = 18;
+        hit2.race.session_time_s = 1800.0;
+        hit2.race.aero_damage = 0.12;
+        let ev_hit2 = ctrl_dmg.tick(&hit2);
+        assert!(
+            ev_hit2.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::BodyworkDamage { aero_pct: 12, .. })
+            )),
+            "repaired aero confirmed after NULL pit-exit frame must re-baseline so new 12% aero fires: {ev_hit2:?}"
         );
     }
 }

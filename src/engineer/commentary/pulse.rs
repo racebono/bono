@@ -990,7 +990,7 @@ impl Session {
         // ticked a sample earlier or the rival closes mid-lap. In a timed race, wait until the
         // clock hits `0.0`.
         const FINAL_LAP_BATTLE_GAP_S: f64 = 1.5;
-        let on_final_lap = if let Some(laps_left) = s.laps_left {
+        let on_final_lap_by_laps = if let Some(laps_left) = s.laps_left {
             if laps_left == 1 {
                 let from = *self.final_lap_from.get_or_insert_with(|| {
                     if self.previous.lap == 0 || s.laps_completed > self.previous.laps_completed {
@@ -1005,8 +1005,12 @@ impl Session {
                 false
             }
         } else {
-            late && s.time_left_s.is_some_and(|left| left <= 0.0)
+            false
         };
+        let on_time_expired = late
+            && (s.laps_left.is_none() || s.total_session_s.is_some_and(|total| total > 0.0))
+            && s.time_left_s.is_some_and(|left| left <= 0.0);
+        let on_final_lap = on_final_lap_by_laps || on_time_expired;
         if !self.final_lap_battle_called
             && !s.is_over()
             && !s.in_pit_lane
@@ -1459,7 +1463,7 @@ fn told(raised: &Raised, s: &PulseSample, t: &CommentaryThresholds) -> Option<St
                 .class_position
                 .map(|p| if side == "ahead" && p > 1 { p - 1 } else { p });
             let place = battle_pos.map_or(String::new(), |p| format!(" for P{p} in class"));
-            let prefix = if s.laps_left.is_some() {
+            let prefix = if s.laps_left == Some(1) {
                 "Final lap"
             } else {
                 "Time's up"
@@ -2828,5 +2832,52 @@ mod tests {
             "chasing rival ahead from P4 on final lap must say 'Final lap: ... for P3 in class', got: {}",
             m.summary
         );
+    }
+
+    #[test]
+    fn final_lap_battle_fires_on_clock_expiry_in_combined_lap_cap_and_timed_race() {
+        // Race with both max_laps (40) and a 60-minute time limit where the clock runs out with 6
+        // laps still left on the cap -> must fire FinalLapBattle with "Time's up:" prefix!
+        let mut run = Run::new("lmu", "race");
+        run.s.max_laps = Some(40);
+        run.s.lap = 35;
+        run.s.laps_completed = 34;
+        run.s.laps_left = Some(6);
+        run.s.total_session_s = Some(3600.0);
+        run.s.session_time_s = 3590.0;
+        run.s.time_left_s = Some(10.0);
+        run.s.rival_behind = rival(8, "Radnic", 0.6);
+        if let Some(m) = run.wait(4) {
+            assert!(!m.kinds.contains(&MomentKind::FinalLapBattle));
+            run.played(&m);
+        }
+        run.s.session_time_s = 3600.0;
+        run.s.time_left_s = Some(0.0);
+        let m = run
+            .wait(4)
+            .expect("combined lap+time race must fire FinalLapBattle when clock hits 0.0");
+        assert!(m.kinds.contains(&MomentKind::FinalLapBattle), "{m:?}");
+        assert!(
+            m.summary.starts_with("Time's up:"),
+            "clock expiry before lap cap must say 'Time's up:', not 'Final lap:', got: {}",
+            m.summary
+        );
+
+        // Pure lap-only race (total_session_s = None) with a zero clock must NOT fire early at laps_left=6!
+        let mut run_lap_only = Run::new("lmu", "race");
+        run_lap_only.s.max_laps = Some(40);
+        run_lap_only.s.lap = 35;
+        run_lap_only.s.laps_completed = 34;
+        run_lap_only.s.laps_left = Some(6);
+        run_lap_only.s.total_session_s = None;
+        run_lap_only.s.session_time_s = 3000.0;
+        run_lap_only.s.time_left_s = Some(0.0);
+        run_lap_only.s.rival_behind = rival(8, "Radnic", 0.6);
+        if let Some(m) = run_lap_only.wait(4) {
+            assert!(
+                !m.kinds.contains(&MomentKind::FinalLapBattle),
+                "lap-only race must not fire FinalLapBattle early on zero clock: {m:?}"
+            );
+        }
     }
 }

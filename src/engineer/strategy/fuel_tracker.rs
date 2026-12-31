@@ -495,17 +495,17 @@ pub struct FuelSaveTracker {
     /// stop-count banking from a failed save.
     baseline_push_stops_mean: Option<f64>,
     baseline_save_stops_mean: Option<f64>,
-    /// Last observed `plain_stay.expected.stops_mean` and `save_plan.expected.stops_mean` while
-    /// saving still cut stops, used to track shared weather-forecast shifts in the baseline and as
-    /// a comparison fallback if the save move disappears from `plans`.
-    last_push_stops_mean: Option<f64>,
+    /// Last observed `save_plan.expected.stops_mean` while saving still cut stops, used as a
+    /// comparison fallback if the save move disappears from `plans`.
     last_save_stops_mean: Option<f64>,
     last_paired_snap_at_s: Option<f64>,
     paired_banked_snapshots: u32,
     paired_failed_snapshots: u32,
-    /// `stops_mean` of the last stop-cutting plan Bono offered on this stint, used to warn once
-    /// if an explicit driver `SavePct`/`TargetBurn` order averages >= 0.5 stops more.
+    /// `stops_mean` and target save percentage of the last stop-cutting plan Bono offered on this
+    /// stint, used to warn once if an explicit driver `SavePct`/`TargetBurn` order averages >= 0.5
+    /// stops more.
     last_offered_save_stops_mean: Option<f64>,
+    last_offered_save_pct: Option<f64>,
     /// `(last_snap_at_s, consecutive_snaps)` while `|req_save_pct - announced_save_pct| >= 1.0`.
     pending_target_shift: Option<(f64, u32)>,
     /// Last lap on which any fuel-saving status, confirmation, or coaching cue was emitted.
@@ -513,6 +513,9 @@ pub struct FuelSaveTracker {
     /// True after `UnderSavingTrying` until the pilot logs a clean lap back on or ahead of target.
     needs_recovery_confirm: bool,
     weak_order_warned_stint: Option<u32>,
+    weak_order_checked_target: Option<super::orders::StintFuelTarget>,
+    weak_order_eval_target: Option<super::orders::StintFuelTarget>,
+    weak_order_eval_snaps: u32,
     last_weak_order_snap_at_s: Option<f64>,
     weak_order_snaps: u32,
     /// True when an `Idle` final stint has observed tight push margin, enabling a one-shot
@@ -551,11 +554,15 @@ impl FuelSaveTracker {
         )
     }
 
-    /// Records the `stops_mean` of a stop-cutting saving plan Bono explicitly mentioned (e.g. in
-    /// the L3 race-plan brief) so a weak explicit `SavePct`/`TargetBurn` order can still warn.
-    pub fn note_offered_save_plan(&mut self, stops_mean: f64) {
+    /// Records the `stops_mean` and target saving percentage of a stop-cutting saving plan Bono
+    /// explicitly mentioned (e.g. in the L3 race-plan brief) so a weak explicit
+    /// `SavePct`/`TargetBurn` order can still warn without false-warning on Bono's own figure.
+    pub fn note_offered_save_plan(&mut self, stops_mean: f64, save_pct: f64) {
         if stops_mean.is_finite() {
             self.last_offered_save_stops_mean = Some(stops_mean);
+        }
+        if save_pct.is_finite() && save_pct > 0.1 {
+            self.last_offered_save_pct = Some(save_pct);
         }
     }
 
@@ -583,6 +590,9 @@ impl FuelSaveTracker {
             }
             FuelSaveDropKind::WeakSaveOrder => {
                 self.weak_order_warned_stint = None;
+                self.weak_order_checked_target = None;
+                self.weak_order_eval_target = None;
+                self.weak_order_eval_snaps = 0;
                 self.weak_order_snaps = 0;
                 self.last_weak_order_snap_at_s = None;
             }
@@ -615,16 +625,19 @@ impl FuelSaveTracker {
         self.abort_snapshots = 0;
         self.baseline_push_stops_mean = None;
         self.baseline_save_stops_mean = None;
-        self.last_push_stops_mean = None;
         self.last_save_stops_mean = None;
         self.last_paired_snap_at_s = None;
         self.paired_banked_snapshots = 0;
         self.paired_failed_snapshots = 0;
         self.last_offered_save_stops_mean = None;
+        self.last_offered_save_pct = None;
         self.pending_target_shift = None;
         self.last_update_lap = None;
         self.needs_recovery_confirm = false;
         self.weak_order_warned_stint = None;
+        self.weak_order_checked_target = None;
+        self.weak_order_eval_target = None;
+        self.weak_order_eval_snaps = 0;
         self.last_weak_order_snap_at_s = None;
         self.weak_order_snaps = 0;
         self.idle_final_stint_saw_tight = false;
@@ -642,7 +655,6 @@ impl FuelSaveTracker {
         self.abort_snapshots = 0;
         self.baseline_push_stops_mean = None;
         self.baseline_save_stops_mean = None;
-        self.last_push_stops_mean = None;
         self.last_save_stops_mean = None;
         self.last_paired_snap_at_s = None;
         self.paired_banked_snapshots = 0;
@@ -650,6 +662,8 @@ impl FuelSaveTracker {
         self.pending_target_shift = None;
         self.last_update_lap = None;
         self.needs_recovery_confirm = false;
+        self.weak_order_eval_target = None;
+        self.weak_order_eval_snaps = 0;
         self.last_weak_order_snap_at_s = None;
         self.weak_order_snaps = 0;
         self.on_target_confirmed = false;
@@ -837,10 +851,22 @@ impl FuelSaveTracker {
 
                 // Warn once if an explicit saving order averages >= 0.5 more stops than Bono's
                 // last offered saving plan for this stint (no prior offer -> stay silent).
-                // Require a matching `SaveGoal::DriverOrder` plan (within 0.5% of `req_save_pct`)
-                // so stale pre-order `StayOut` or older `DriverOrder` snapshots never warn falsely.
+                // - Require a matching `SaveGoal::DriverOrder` plan (within 0.5% of `req_save_pct`)
+                //   so stale pre-order `StayOut` or older `DriverOrder` snapshots never warn falsely.
+                // - Judge each `driver_target` once after two matching roots so a later weather
+                //   shift cannot trigger a stale warning against an older dry offer.
+                // - Do not warn when the pilot pinned at least Bono's own offered percentage
+                //   (single-stint pin of a multi-stint offer) or when the order already cuts >= 0.5
+                //   stops relative to plain `StayOut` (e.g. rain added +1 stop to all plans).
+                if self.weak_order_eval_target != Some(driver_target) {
+                    self.weak_order_eval_target = Some(driver_target);
+                    self.weak_order_eval_snaps = 0;
+                    self.weak_order_snaps = 0;
+                    self.last_weak_order_snap_at_s = None;
+                }
                 if let Some(offered_stops) = self.last_offered_save_stops_mean
                     && self.weak_order_warned_stint != Some(current_stint)
+                    && self.weak_order_checked_target != Some(driver_target)
                     && let Some(snap) = tick.strategy
                     && let Some(order_plan) = snap.plans.iter().find(|p| {
                         matches!(
@@ -857,8 +883,22 @@ impl FuelSaveTracker {
                         .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
                     if distinct_snap {
                         self.last_weak_order_snap_at_s = Some(snap.at_s);
+                        self.weak_order_eval_snaps = self.weak_order_eval_snaps.saturating_add(1);
                         let order_stops = order_plan.expected.stops_mean;
-                        if order_stops >= offered_stops + WEAK_ORDER_EXTRA_STOPS_MIN {
+                        let cuts_vs_plain = snap
+                            .plans
+                            .iter()
+                            .find(|p| matches!(p.r#move, Move::StayOut))
+                            .is_some_and(|st| {
+                                st.expected.stops_mean - order_stops >= WEAK_ORDER_EXTRA_STOPS_MIN
+                            });
+                        let matches_offered_pct = self
+                            .last_offered_save_pct
+                            .is_some_and(|offered_pct| req_save_pct >= offered_pct - 0.5);
+                        if !cuts_vs_plain
+                            && !matches_offered_pct
+                            && order_stops >= offered_stops + WEAK_ORDER_EXTRA_STOPS_MIN
+                        {
                             self.weak_order_snaps = self.weak_order_snaps.saturating_add(1);
                         } else {
                             self.weak_order_snaps = 0;
@@ -866,6 +906,7 @@ impl FuelSaveTracker {
                     }
                     if self.weak_order_snaps >= 2 {
                         self.weak_order_warned_stint = Some(current_stint);
+                        self.weak_order_checked_target = Some(driver_target);
                         self.weak_order_snaps = 0;
                         events.push(FuelSaveEvent::WeakSaveOrder {
                             active_save_pct: req_save_pct,
@@ -873,6 +914,8 @@ impl FuelSaveTracker {
                             offered_stops_mean: offered_stops,
                         });
                         return events;
+                    } else if self.weak_order_eval_snaps >= 2 && self.weak_order_snaps == 0 {
+                        self.weak_order_checked_target = Some(driver_target);
                     }
                 }
 
@@ -1038,6 +1081,7 @@ impl FuelSaveTracker {
             })
             .or(self.active_goal);
         let mut paired_banked_now = false;
+        let mut live_save_still_cuts_stop = false;
         if let Some(goal) = active_goal
             && matches!(
                 goal,
@@ -1063,6 +1107,12 @@ impl FuelSaveTracker {
                     })
                 });
             if let Some(plain) = plain_stay {
+                if let Some(save) = save_plan
+                    && plain.expected.stops_mean - save.expected.stops_mean
+                        >= ACCEPT_SAVE_MIN_STOPS_CUT
+                {
+                    live_save_still_cuts_stop = true;
+                }
                 // Lazily capture baseline if the initiating snapshot did not include plain StayOut.
                 if self.baseline_push_stops_mean.is_none()
                     && let Some(save) = save_plan
@@ -1071,7 +1121,6 @@ impl FuelSaveTracker {
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
                     self.baseline_save_stops_mean = Some(save.expected.stops_mean);
-                    self.last_push_stops_mean = Some(plain.expected.stops_mean);
                     self.last_save_stops_mean = Some(save.expected.stops_mean);
                 }
                 if let Some(baseline) = self.baseline_push_stops_mean
@@ -1110,15 +1159,17 @@ impl FuelSaveTracker {
                             if let Some(save) = save_plan
                                 && gap >= ACCEPT_SAVE_MIN_STOPS_CUT
                             {
-                                // Adjust the paired baseline for shared regime shifts (e.g. a rain
-                                // forecast appearing or clearing shifts both plain and save by the
-                                // same wet-stop delta), while leaving single-sided banking or
-                                // failure untouched (`common == 0.0`).
-                                if let (Some(prev_push), Some(prev_save)) =
-                                    (self.last_push_stops_mean, self.last_save_stops_mean)
-                                {
-                                    let d_push = plain.expected.stops_mean - prev_push;
-                                    let d_save = save.expected.stops_mean - prev_save;
+                                // Adjust the paired baseline for shared regime shifts (e.g. rain
+                                // arriving or clearing moves both plain and save together). Use
+                                // baseline-relative deltas with a minimum shift deadband so
+                                // zero-mean Monte Carlo jitter can never ratchet the baseline.
+                                const PAIRED_REGIME_SHIFT_MIN: f64 = 0.20;
+                                if let (Some(bp), Some(bs)) = (
+                                    self.baseline_push_stops_mean,
+                                    self.baseline_save_stops_mean,
+                                ) {
+                                    let d_push = plain.expected.stops_mean - bp;
+                                    let d_save = save.expected.stops_mean - bs;
                                     let common = if d_push > 0.0 && d_save > 0.0 {
                                         d_push.min(d_save)
                                     } else if d_push < 0.0 && d_save < 0.0 {
@@ -1126,16 +1177,13 @@ impl FuelSaveTracker {
                                     } else {
                                         0.0
                                     };
-                                    if common.abs() > 1e-6 {
-                                        if let Some(bp) = self.baseline_push_stops_mean.as_mut() {
-                                            *bp = (*bp + common).max(0.0);
-                                        }
-                                        if let Some(bs) = self.baseline_save_stops_mean.as_mut() {
-                                            *bs = (*bs + common).max(0.0);
-                                        }
+                                    if common.abs() >= PAIRED_REGIME_SHIFT_MIN {
+                                        self.baseline_push_stops_mean =
+                                            Some((bp + common).max(0.0));
+                                        self.baseline_save_stops_mean =
+                                            Some((bs + common).max(0.0));
                                     }
                                 }
-                                self.last_push_stops_mean = Some(plain.expected.stops_mean);
                                 self.last_save_stops_mean = Some(save.expected.stops_mean);
                             }
                         }
@@ -1173,8 +1221,10 @@ impl FuelSaveTracker {
         }
 
         // Check TargetBanked dual gate before Aborted so banking cleanly reports TargetBanked
-        // rather than Aborted when StayOut retakes plans[0].
-        if self.check_target_banked(tick, false, paired_banked_now) {
+        // rather than Aborted when StayOut retakes plans[0]. Skip while a live stop-cutting save
+        // still cuts >= ACCEPT_SAVE_MIN_STOPS_CUT stops vs plain StayOut (e.g. ExactLap reached
+        // at push while CutStopAcrossRace still removes a later stop).
+        if !live_save_still_cuts_stop && self.check_target_banked(tick, false, paired_banked_now) {
             self.state = FuelSaveState::TargetBanked;
             self.banked_this_stint = true;
             self.active_save_pct = None;
@@ -1472,6 +1522,7 @@ impl FuelSaveTracker {
                 SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash
             ) {
                 self.last_offered_save_stops_mean = Some(adv.expected.stops_mean);
+                self.last_offered_save_pct = Some(req_save_pct);
                 if let Some(plain) = snap
                     .plans
                     .iter()
@@ -1481,7 +1532,6 @@ impl FuelSaveTracker {
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
                     self.baseline_save_stops_mean = Some(adv.expected.stops_mean);
-                    self.last_push_stops_mean = Some(plain.expected.stops_mean);
                     self.last_save_stops_mean = Some(adv.expected.stops_mean);
                 }
             }
@@ -1500,6 +1550,7 @@ impl FuelSaveTracker {
                 SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash
             ) {
                 self.last_offered_save_stops_mean = Some(adv.expected.stops_mean);
+                self.last_offered_save_pct = Some(req_save_pct);
             }
             events.push(FuelSaveEvent::Proposed { cue });
         }
@@ -5486,7 +5537,261 @@ mod tests {
             ev_bank.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
             "genuinely banked save after rain arrives must emit TargetBanked, not Aborted: {ev_bank:?}"
         );
-        assert!(!ev_bank.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })));
+        assert!(
+            !ev_bank.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. }))
+        );
+    }
+
+    #[test]
+    fn paired_stops_mean_ignores_monte_carlo_jitter_ratchet() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let make_snap = |at_s: f64, save_stops: f64, stay_stops: f64| {
+            let mut save = plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan: StintFuelPlan::single_stint(1, 5.0),
+                },
+                0.0,
+                1.0,
+                2,
+                None,
+            );
+            save.expected.stops_mean = save_stops;
+            let mut stay = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+            stay.expected.stops_mean = stay_stops;
+            StrategySnapshot {
+                at_s,
+                root_lap: 12,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans: vec![save, stay],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        // Case A: Failed save (save climbs 0.90 -> 2.10) while plain jitters cyclically around
+        // 2.10 (`2.02 -> 2.10 -> 2.18`, zero net trend): step-by-step diffs ratchet baseline up
+        // by +0.60+ and falsely emit TargetBanked unless baseline-relative diffs are used!
+        let mut t_fail = FuelSaveTracker::new();
+        let mut t = 100.0;
+        let s0 = make_snap(t, 0.90, 2.10);
+        let _ = t_fail.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s0), &orders, &profile));
+        let plain_jitter = [2.02, 2.10, 2.18];
+        for i in 0..18_u32 {
+            t += 50.0;
+            let save_s = 0.90 + f64::from(i + 1) * 0.05;
+            let plain_s = plain_jitter[(i as usize) % plain_jitter.len()];
+            let s = make_snap(t, save_s, plain_s);
+            let _ = t_fail.tick(&make_tick(6 + i, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile));
+        }
+        let sf1 = make_snap(t + 50.0, 2.10, 2.10);
+        let _ = t_fail.tick(&make_tick(25, 0, AutoFuelSaving::Propose, Some(&sf1), &orders, &profile));
+        let sf2 = make_snap(t + 100.0, 2.10, 2.10);
+        let ev_fail = t_fail.tick(&make_tick(26, 0, AutoFuelSaving::Propose, Some(&sf2), &orders, &profile));
+        assert!(
+            ev_fail.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+            "failed save under MC jitter must emit Aborted, not TargetBanked: {ev_fail:?}"
+        );
+
+        // Case B: Banked save (plain drops 2.10 -> 0.90) while save jitters cyclically around
+        // 0.90 (`0.98 -> 0.90 -> 0.82`, zero net trend): must NOT ratchet baseline down and
+        // falsely emit Aborted!
+        let mut t_bank = FuelSaveTracker::new();
+        let mut tb = 100.0;
+        let sb0 = make_snap(tb, 0.90, 2.10);
+        let _ = t_bank.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&sb0), &orders, &profile));
+        let save_jitter = [0.98, 0.90, 0.82];
+        for i in 0..18_u32 {
+            tb += 50.0;
+            let plain_s = 2.10 - f64::from(i + 1) * 0.05;
+            let save_s = save_jitter[(i as usize) % save_jitter.len()];
+            let s = make_snap(tb, save_s, plain_s);
+            let _ = t_bank.tick(&make_tick(6 + i, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile));
+        }
+        let sb1 = make_snap(tb + 50.0, 0.90, 0.90);
+        let _ = t_bank.tick(&make_tick(25, 0, AutoFuelSaving::Propose, Some(&sb1), &orders, &profile));
+        let sb2 = make_snap(tb + 100.0, 0.90, 0.90);
+        let ev_bank = t_bank.tick(&make_tick(26, 0, AutoFuelSaving::Propose, Some(&sb2), &orders, &profile));
+        assert!(
+            ev_bank.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+            "banked save under MC jitter must emit TargetBanked, not Aborted: {ev_bank:?}"
+        );
+    }
+
+    #[test]
+    fn accept_save_plan_with_exact_lap_does_not_loop_target_banked_while_cutting_stop() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            stop_lap: Some(crate::engineer::strategy::orders::StopLapOrder::ExactLap(20)),
+            ..DriverStrategyOrders::default()
+        };
+        let stop20 = Some(StopForecast {
+            share: 1.0,
+            lap_p10: 20,
+            lap_median: 20,
+            lap_p90: 20,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        });
+        let mut save = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.0),
+            },
+            0.0,
+            1.0,
+            2,
+            stop20.clone(),
+        );
+        save.expected.stops_mean = 1.0;
+        let mut stay = plan_summary(Move::StayOut, 0.0, 0.0, 0, stop20);
+        stay.expected.stops_mean = 2.0;
+
+        let mut tracker = FuelSaveTracker::new();
+        for (lap, at_s) in [(10_u32, 100.0), (11, 200.0), (12, 300.0), (13, 400.0), (14, 500.0)] {
+            let snap = StrategySnapshot {
+                at_s,
+                root_lap: lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 2,
+                plans: vec![save.clone(), stay.clone()],
+                advisory_save: None,
+                rivals: Vec::new(),
+            };
+            let mut tick = make_tick(lap, 0, AutoFuelSaving::Propose, Some(&snap), &orders, &profile);
+            // Push pace easily reaches ExactLap(20) with +0.50 laps in hand, yet CutStopAcrossRace
+            // still cuts a full stop later in the race (1.0 vs 2.0): must NOT emit TargetBanked!
+            tick.push_margin_laps_to_target = Some(0.50);
+            let ev = tracker.tick(&tick);
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+                "ExactLap + accept_save_plan must not emit TargetBanked while still cutting a stop (L{lap}): {ev:?}"
+            );
+            assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+        }
+    }
+
+    #[test]
+    fn weak_save_order_handles_later_rain_shift_matching_offered_pct_and_stop_cutting_order() {
+        let profile = test_profile();
+        let make_driver_snap = |at_s: f64, pct: f64, order_stops: f64, plain_stops: Option<f64>| {
+            let mut ord_plan = plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::DriverOrder,
+                    plan: StintFuelPlan::single_stint(1, pct),
+                },
+                0.0,
+                0.0,
+                1,
+                None,
+            );
+            ord_plan.expected.stops_mean = order_stops;
+            let mut plans = vec![ord_plan];
+            if let Some(ps) = plain_stops {
+                let mut st = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+                st.expected.stops_mean = ps;
+                plans.push(st);
+            }
+            StrategySnapshot {
+                at_s,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 2,
+                plans,
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        // Case A: Later rain forecast shifts stops_mean after order already verified clean ->
+        // must NOT emit a stale WeakSaveOrder!
+        let mut t_a = FuelSaveTracker::new();
+        let mut adv = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.0),
+            },
+            0.0,
+            10.0,
+            2,
+            None,
+        );
+        adv.expected.stops_mean = 1.0;
+        let mut stay2 = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+        stay2.expected.stops_mean = 2.0;
+        let s_prop = StrategySnapshot {
+            at_s: 100.0,
+            root_lap: 5,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay2.clone()],
+            advisory_save: Some(adv.clone()),
+            rivals: Vec::new(),
+        };
+        let default_orders = DriverStrategyOrders::default();
+        let _ = t_a.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &default_orders, &profile));
+        let mut ord42 = DriverStrategyOrders::default();
+        ord42.stint_fuel.insert(1, StintFuelTarget::SavePct(4.2));
+        for (lap, at_s) in [(6_u32, 200.0), (7, 300.0)] {
+            let s = make_driver_snap(at_s, 4.2, 1.05, Some(2.0));
+            let _ = t_a.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord42, &profile));
+        }
+        // 10 laps later rain forecast adds a stop (+1.0): order_stops=2.0 vs old offered 1.0.
+        for (lap, at_s) in [(16_u32, 1200.0), (17, 1300.0)] {
+            let s = make_driver_snap(at_s, 4.2, 2.0, None);
+            let ev = t_a.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord42, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::WeakSaveOrder { .. })),
+                "later rain forecast shift must not trigger stale WeakSaveOrder: {ev:?}"
+            );
+        }
+
+        // Case B: Driver enters the exact offered percentage (5.0%) on stint 1 of a multi-stint
+        // offer (so DriverOrder simulates 2.0 stops with stint 2 at push) -> must NOT warn!
+        let mut t_b = FuelSaveTracker::new();
+        let _ = t_b.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &default_orders, &profile));
+        let mut ord50 = DriverStrategyOrders::default();
+        ord50.stint_fuel.insert(1, StintFuelTarget::SavePct(5.0));
+        for (lap, at_s) in [(6_u32, 200.0), (7, 300.0)] {
+            let s = make_driver_snap(at_s, 5.0, 2.0, Some(2.0));
+            let ev = t_b.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord50, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::WeakSaveOrder { .. })),
+                "pinning Bono's own offered 5.0% must not trigger WeakSaveOrder: {ev:?}"
+            );
+        }
+
+        // Case C: Rain forecast arrived BEFORE pilot set SavePct(4.2): plain_stay=3.0, order=2.0
+        // (cuts a full stop vs plain_stay, even though 2.0 >= old dry offered 1.0 + 0.5) -> no warn!
+        let mut t_c = FuelSaveTracker::new();
+        let _ = t_c.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &default_orders, &profile));
+        for (lap, at_s) in [(9_u32, 500.0), (10, 600.0)] {
+            let s = make_driver_snap(at_s, 4.2, 2.0, Some(3.0));
+            let ev = t_c.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &ord42, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::WeakSaveOrder { .. })),
+                "order already cutting 1.0 stop vs plain StayOut after rain shift must not warn: {ev:?}"
+            );
+        }
     }
 
     #[test]
@@ -5587,7 +5892,7 @@ mod tests {
         let mut tracker = FuelSaveTracker::new();
         tracker.epoch = Some(1);
         tracker.stint = 1;
-        tracker.note_offered_save_plan(1.05);
+        tracker.note_offered_save_plan(1.05, 5.0);
 
         let mut strong_orders = DriverStrategyOrders::default();
         strong_orders.stint_fuel.insert(1, StintFuelTarget::SavePct(5.5));
