@@ -48,9 +48,10 @@ const TARGET_SHIFT_MIN_PCT: f64 = 1.0;
 const PAIRED_STOPS_GAP_MAX: f64 = 0.05;
 /// Minimum drop in `plain_stay.stops_mean` from baseline to treat a closed gap as banked (not failed).
 const PAIRED_STOPS_DROP_MIN: f64 = 0.50;
-/// Races a root needs before its `stops_mean` can end a running save, or start another one this
-/// stint: a root's first 64 races put a small cut on either side of `PAIRED_STOPS_GAP_MAX` by chance.
-const PAIRED_STOPS_MIN_RACES: usize = 256;
+/// Races a root needs before it can end a running save as banked or aborted, or start another one
+/// this stint: a root's first 64 races put a small cut on either side of `PAIRED_STOPS_GAP_MAX` by
+/// chance.
+const END_SAVE_MIN_RACES: usize = 256;
 /// Minimum extra mean stops above Bono's last offered save plan before warning on a weak explicit order.
 const WEAK_ORDER_EXTRA_STOPS_MIN: f64 = 0.50;
 
@@ -1214,7 +1215,7 @@ impl FuelSaveTracker {
                         .baseline_save_stops_mean
                         .map_or(1.0, |bs| (baseline - bs).max(PAIRED_STOPS_GAP_MAX));
                     let required_drop = (initial_gap * 0.5).min(PAIRED_STOPS_DROP_MIN);
-                    let distinct_snap = snap.races_simulated >= PAIRED_STOPS_MIN_RACES
+                    let distinct_snap = snap.races_simulated >= END_SAVE_MIN_RACES
                         && self
                             .last_paired_snap_at_s
                             .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
@@ -1340,7 +1341,8 @@ impl FuelSaveTracker {
         //   reaches the saving target without an earlier stop, and `0.0 <= push_margin <
         //   effective_margin + 0.25`), hold `ActiveAuto` so the driver finishes banking cleanly.
         // - Outside the band (e.g., rain shifting a stop earlier), require 2 distinct post-adoption
-        //   snapshots before emitting `Aborted`.
+        //   roots before emitting `Aborted`, each with the races the paired check above needs, so
+        //   a root replaced early can't abort a save that check would bank.
         let has_live_save_in_plans = accepted_save.is_some();
         let post_adoption_not_saving = !self.awaiting_adopted_snapshot
             && !adoptable_advisory
@@ -1364,9 +1366,10 @@ impl FuelSaveTracker {
                 self.abort_snapshots = 0;
                 self.last_abort_snap_at_s = None;
             } else {
-                let distinct_snap = self
-                    .last_abort_snap_at_s
-                    .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
+                let distinct_snap = snap.races_simulated >= END_SAVE_MIN_RACES
+                    && self
+                        .last_abort_snap_at_s
+                        .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
                 if distinct_snap {
                     self.last_abort_snap_at_s = Some(snap.at_s);
                     self.abort_snapshots = self.abort_snapshots.saturating_add(1);
@@ -1573,7 +1576,7 @@ impl FuelSaveTracker {
         }
 
         // A save already ran this stint: don't start another on a root's first few races.
-        if self.active_goal.is_some() && snap.races_simulated < PAIRED_STOPS_MIN_RACES {
+        if self.active_goal.is_some() && snap.races_simulated < END_SAVE_MIN_RACES {
             return;
         }
 
@@ -1735,9 +1738,10 @@ impl FuelSaveTracker {
         let Some(snap) = tick.strategy else {
             return false;
         };
-        if self
-            .last_banked_snap_at_s
-            .is_some_and(|prev| (snap.at_s - prev).abs() < 1e-6)
+        if snap.races_simulated < END_SAVE_MIN_RACES
+            || self
+                .last_banked_snap_at_s
+                .is_some_and(|prev| (snap.at_s - prev).abs() < 1e-6)
         {
             return self.banked_snapshots >= 2;
         }
@@ -7016,6 +7020,92 @@ mod tests {
                 [(5, "start"), (7, end), (9, "start")]
             );
         }
+    }
+
+    #[test]
+    fn a_root_replaced_early_does_not_change_how_a_save_ends() {
+        // Lap 6's root is replaced after 64 races, e.g. as a rival pits.
+        let end = |save: f64, push: f64| {
+            run_accepted_save(&[
+                (5, 512, 1.0, 1.4),
+                (6, 64, save, push),
+                (7, 64, save, push),
+                (7, 512, save, push),
+                (8, 512, save, push),
+            ])
+        };
+        assert_eq!(end(1.0, 1.0), [(5, "start"), (8, "banked")]);
+        assert_eq!(end(1.4, 1.4), [(5, "start"), (8, "aborted")]);
+        // The gap closes only as lap 6's root refines, after it was judged at 256 races.
+        let refined = [
+            (5, 512, 1.0, 1.4),
+            (6, 256, 1.0, 1.06),
+            (6, 512, 1.0, 1.0),
+            (7, 64, 1.0, 1.0),
+            (7, 256, 1.0, 1.0),
+            (8, 256, 1.0, 1.0),
+        ];
+        assert_eq!(run_accepted_save(&refined), [(5, "start"), (8, "banked")]);
+        // Noise on two short roots doesn't end a save that still works.
+        let running = [
+            (5, 512, 1.0, 1.10),
+            (6, 64, 1.0, 1.0),
+            (7, 64, 1.0, 1.0),
+            (7, 512, 1.0, 1.10),
+        ];
+        assert_eq!(run_accepted_save(&running), [(5, "start")]);
+    }
+
+    #[test]
+    fn a_new_roots_first_few_races_do_not_bank_a_splash_save() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        // The fuel reaches the flag unless the race runs a lap longer, as it does in 10% of
+        // races, or `settled` of them from lap 8. Each root first publishes 64 lucky races.
+        let run = |settled: f64| {
+            let mut tracker = FuelSaveTracker::new();
+            let mut calls = Vec::new();
+            for lap in 5..12 {
+                let share = if lap < 8 { 0.10 } else { settled };
+                for (races, share) in [(64, if lap == 5 { share } else { 0.03 }), (512, share)] {
+                    let gain_s = 60.0 * share;
+                    let at_s = f64::from(lap) * 100.0;
+                    let mut snap = snap_advisory(at_s, 1, 4.0, gain_s, 2, 0.0, 0.0);
+                    snap.races_simulated = races;
+                    let mut save = snap.advisory_save.take().unwrap();
+                    save.lead_over_stay_out = save.lead_over_next;
+                    let push = &mut snap.plans[0];
+                    push.expected.stops_mean = share;
+                    push.follows = Some(StopForecast {
+                        share,
+                        lap_p10: 29,
+                        lap_median: 30,
+                        lap_p90: 31,
+                        compound: Compound::from_name("Medium"),
+                        compound_share: 1.0,
+                        tyre_action: StopTyreAction::Keep,
+                    });
+                    snap.plans.insert(0, save);
+                    let mode = AutoFuelSaving::Auto;
+                    let mut t = make_tick(lap, 0, mode, Some(&snap), &orders, &profile);
+                    t.push_margin_laps_to_target = Some(1.0);
+                    for e in tracker.tick(&t) {
+                        match e {
+                            FuelSaveEvent::AutoInitiate { .. } => calls.push((lap, "start")),
+                            FuelSaveEvent::TargetBanked { .. } => calls.push((lap, "banked")),
+                            FuelSaveEvent::Aborted { .. } => calls.push((lap, "aborted")),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            calls
+        };
+        assert_eq!(run(0.10), [(5, "start")]);
+        assert_eq!(run(0.02), [(5, "start"), (9, "banked")]);
     }
 
     #[test]

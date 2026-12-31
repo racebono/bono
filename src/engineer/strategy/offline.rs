@@ -4943,7 +4943,7 @@ fn dual_lap_save_and_accept_save_plan_prevent_target_oscillation_and_fire_period
         .with_fuel_profile(Some(profile.clone()))
         .with_auto_save_adopted(adopted)
         .with_orders(ord.clone(), stint);
-        sess.run_batch(64);
+        sess.run_batch(256);
         sess.snapshot_for_root(WakeEvent::LapFinished, total_race_s - rem_s, pit_stops, false)
     };
 
