@@ -83,7 +83,7 @@ impl AdjustStrategyTool {
             "accept_save_plan".into(),
             serde_json::json!({
                 "type": ["boolean", "null"],
-                "description": "true to adopt Bono's live fuel-saving plan across stints without pinning a fixed percentage; false or null to clear."
+                "description": "true to adopt Bono's live fuel-saving plan across stints without pinning a fixed percentage; false or null to cancel it, or to stop a save Bono started itself."
             }),
         );
         props.insert(
@@ -198,6 +198,7 @@ impl AdjustStrategyTool {
         let args: AdjustArgs =
             serde_json::from_value(input).map_err(|e| anyhow!("invalid strategy orders: {e}"))?;
         let strategy = self.tool.strategy();
+        let auto_save_adopted = self.tool.auto_save_adopted();
         let line = self
             .tool
             .modify_orders(|orders, current_stint, live_damage| {
@@ -207,7 +208,14 @@ impl AdjustStrategyTool {
                 let is_final_stint =
                     crate::engineer::strategy::fuel_tracker::active_stay_plan(orders, fresh_snap)
                         .is_some_and(crate::engineer::strategy::fuel_tracker::plan_reaches_flag);
-                apply_args(orders, current_stint, is_final_stint, live_damage, args)?;
+                apply_args(
+                    orders,
+                    current_stint,
+                    is_final_stint,
+                    auto_save_adopted,
+                    live_damage,
+                    args,
+                )?;
                 Ok(orders.snapshot_line(current_stint))
             })?;
         Ok(match line {
@@ -398,9 +406,11 @@ fn apply_args(
     orders: &mut DriverStrategyOrders,
     current_stint: u32,
     is_final_stint: bool,
+    auto_save_adopted: bool,
     live_damage: (u32, bool),
     args: AdjustArgs,
 ) -> anyhow::Result<()> {
+    let bono_started_save = auto_save_adopted && !orders.accept_save_plan;
     if args.clear_all {
         *orders = DriverStrategyOrders::default();
     }
@@ -477,7 +487,13 @@ fn apply_args(
         }
         Patch::Clear | Patch::Set(false) => {
             orders.accept_save_plan = false;
-            if !current_stint_fuel_set
+            // Bono started the running save itself, so there is no acceptance to clear: only a
+            // Push order stops it.
+            if bono_started_save && !current_stint_fuel_set && !race_wide_replaces_pin {
+                orders
+                    .stint_fuel
+                    .insert(current_stint, StintFuelTarget::Push);
+            } else if !current_stint_fuel_set
                 && orders.stint_fuel.get(&current_stint)
                     == Some(&StintFuelTarget::Auto { max_save_pct: None })
             {
@@ -1247,6 +1263,47 @@ mod tests {
             engineer.orders().resolve_stint_target(1, false),
             StintFuelTarget::Push,
             "cancelling accept_save_plan alongside future stint 2 entry must restore default_fuel=Push on stint 1"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_save_bono_started_pins_push_on_the_current_stint() {
+        let cancel = |mut orders: DriverStrategyOrders, auto_save_adopted: bool, input: Value| {
+            let args: AdjustArgs = serde_json::from_value(input).unwrap();
+            apply_args(&mut orders, 1, false, auto_save_adopted, (0, false), args).unwrap();
+            orders
+        };
+        let off = json!({ "accept_save_plan": false });
+
+        // Bono started the save itself, so there is no accepted plan to clear: pin Push.
+        let orders = cancel(DriverStrategyOrders::default(), true, off.clone());
+        assert_eq!(orders.stint_fuel.get(&1), Some(&StintFuelTarget::Push));
+
+        // Nothing to cancel: leave the stint alone.
+        let orders = cancel(DriverStrategyOrders::default(), false, off.clone());
+        assert!(orders.stint_fuel.is_empty(), "{orders:?}");
+
+        // The pilot accepted the plan: clearing the acceptance is enough.
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let orders = cancel(accepted, true, off);
+        assert!(!orders.accept_save_plan);
+        assert!(orders.stint_fuel.is_empty(), "{orders:?}");
+
+        // A target named in the same call wins over the implied Push.
+        let orders = cancel(
+            DriverStrategyOrders::default(),
+            true,
+            json!({
+                "accept_save_plan": false,
+                "stint_fuel": [{ "mode": "save_pct", "value": 2.0 }]
+            }),
+        );
+        assert_eq!(
+            orders.stint_fuel.get(&1),
+            Some(&StintFuelTarget::SavePct(2.0))
         );
     }
 }

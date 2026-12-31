@@ -67,6 +67,9 @@ pub const AERO_DAMAGE_WAIT_S: f64 = 2.0;
 /// Maximum time (s) to hold `PitExitBrief` after pit exit waiting for the post-stop strategy
 /// snapshot (`worker.rs` clears published state on pit completion).
 pub const PIT_EXIT_BRIEF_WAIT_S: f64 = 15.0;
+/// Maximum time (s) to hold `PitExitBrief` while the next strategy root confirms or drops a save
+/// that would contradict "free to push" (about two laps).
+pub const PIT_EXIT_SAVE_CONFIRM_WAIT_S: f64 = 300.0;
 /// Maximum times a dropped one-shot strategy call may be re-armed in the same stint/epoch.
 pub const MAX_ONE_SHOT_REARMS: u8 = 2;
 /// Maximum gap (s) for mentioning an adjacent class rival in the pit-exit brief.
@@ -1556,6 +1559,15 @@ impl StrategyController {
             if !has_speech_now && !needs_final_stint_snap && !waiting_for_strategy {
                 let plain_stay = fresh_strategy
                     .and_then(|s| s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut)));
+                let is_final_stint =
+                    super::fuel_tracker::active_stay_plan(&tick.orders, fresh_strategy)
+                        .is_some_and(super::fuel_tracker::plan_reaches_flag);
+                let new_target = tick.orders.resolve_stint_target(new_stint, is_final_stint);
+                let max_save_pct = match new_target {
+                    super::orders::StintFuelTarget::Auto { max_save_pct } => max_save_pct,
+                    _ => None,
+                };
+                // Only a save `FuelSaveTracker` would offer may change the brief.
                 let winning_advisory = (tick.auto_fuel_saving
                     != crate::config::AutoFuelSaving::Off)
                     .then(|| fresh_strategy.and_then(|s| s.advisory_save.as_ref()))
@@ -1563,14 +1575,21 @@ impl StrategyController {
                     .filter(|p| {
                         p.held_for > 0
                             && p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
+                            && super::fuel_tracker::offer_gain_clears(p)
                             && matches!(
-                                p.r#move,
-                                Move::StayOutSave { goal, .. }
+                                &p.r#move,
+                                Move::StayOutSave { goal, plan }
                                     if !super::fuel_tracker::goal_blocked_by_push(
                                         &tick.orders,
                                         new_stint,
-                                        goal,
+                                        *goal,
+                                    ) && super::fuel_tracker::usable_save_pct(
+                                        plan,
+                                        new_stint,
+                                        max_save_pct,
+                                        tick.fuel_profile.as_ref(),
                                     )
+                                    .is_some()
                             )
                     });
                 let advisory_cuts_stop = |p: &PlanSummary| {
@@ -1599,10 +1618,6 @@ impl StrategyController {
                     } => true,
                     _ => false,
                 });
-                let is_final_stint =
-                    super::fuel_tracker::active_stay_plan(&tick.orders, fresh_strategy)
-                        .is_some_and(super::fuel_tracker::plan_reaches_flag);
-                let new_target = tick.orders.resolve_stint_target(new_stint, is_final_stint);
                 // Flag-relative `live_margin_laps` is only meaningful on the final stint (or when
                 // a winning feasible `SkipFinalSplash` advisory can stretch this stint to the
                 // flag); on non-final stints of a multi-stop race it is a huge negative deficit.
@@ -1681,13 +1696,23 @@ impl StrategyController {
                         || advisory_skips_splash
                         || close_rival.is_some()
                         || active_save_pct.is_some());
-                // Always consume the pending pit-exit brief once hold conditions pass (with or
-                // without brief content) so an empty non-final exit cannot fire a stale "Pit exit:"
-                // call many laps later when a rival eventually closes within 5 s.
-                self.pending_post_stop_stint = None;
-                self.pending_post_stop_at_s = None;
+                // One root isn't enough for `FuelSaveTracker` to offer the save, so keep the brief
+                // until the next root confirms the save or releases the brief.
+                let awaiting_confirmation = defer_push_to_advisory
+                    && winning_advisory
+                        .is_some_and(|p| p.held_for < super::fuel_tracker::MIN_RESTARTS_INITIATE)
+                    && waited_s < PIT_EXIT_SAVE_CONFIRM_WAIT_S;
+                // Otherwise always consume the pending pit-exit brief once hold conditions pass
+                // (with or without brief content) so an empty non-final exit cannot fire a stale
+                // "Pit exit:" call many laps later when a rival eventually closes within 5 s.
+                if !awaiting_confirmation {
+                    self.pending_post_stop_stint = None;
+                    self.pending_post_stop_at_s = None;
+                }
                 if !has_brief_content {
-                    self.announced_post_stop_stint = Some(new_stint);
+                    if !awaiting_confirmation {
+                        self.announced_post_stop_stint = Some(new_stint);
+                    }
                 } else {
                     if self.announced_post_stop_stint != Some(new_stint) {
                         self.announced_post_stop_stint = Some(new_stint);
@@ -9487,6 +9512,12 @@ mod tests {
             s.expected.stops_mean = 1.0;
             s
         };
+        let lead = |time_s_mean: f64| crate::engineer::strategy::LeadDelta {
+            pos_mean: 0.0,
+            pos_se: 0.1,
+            time_s_mean,
+            time_s_se: 0.5,
+        };
         let make_adv = |goal: SaveGoal, pct: f64, p_dry: f64| {
             let mut p = stay_plan(None);
             p.r#move = Move::StayOutSave {
@@ -9495,6 +9526,7 @@ mod tests {
             };
             p.expected.stops_mean = 0.0;
             p.expected.p_dry = p_dry;
+            p.lead_over_next = Some(lead(12.0));
             p
         };
 
@@ -9785,5 +9817,87 @@ mod tests {
                 "winning non-final {adv_goal:?} advisory with close rival must not emit contradictory Push brief: {ev_nf:?}"
             );
         }
+
+        // 11. The brief may only give way to a save that `FuelSaveTracker` will actually offer.
+        let brief_action = |ev: &[ControllerEvent]| {
+            ev.iter().find_map(|e| match e {
+                ControllerEvent::Speak(s) => match &s.kind {
+                    StrategySpeechKind::PitExitBrief { action, .. } => Some(action.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        let push = Some(PitExitFuelAction::Push {
+            explicit_order: false,
+        });
+        let non_final_exit = |gain_s: f64, held_for: u32, pct: f64| {
+            let mut t = exit.clone();
+            t.live_margin_laps = Some(-25.0);
+            let mut stay2 = make_splash_stay();
+            stay2.expected.stops_mean = 2.0;
+            let mut adv = make_adv(SaveGoal::CutStopAcrossRace, pct, 0.0);
+            adv.held_for = held_for;
+            adv.expected.stops_mean = 1.0;
+            adv.lead_over_next = Some(lead(gain_s));
+            let snap = t.strategy.as_mut().unwrap();
+            snap.plans = vec![stay2];
+            snap.advisory_save = Some(adv);
+            t
+        };
+
+        // 11a. A 1.5 s gain is below `PROPOSE_MIN_GAIN_S`: brief Push at once.
+        let mut ctrl_weak = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_weak.tick(&pit_in);
+        let ev_weak = ctrl_weak.tick(&non_final_exit(1.5, 1, 5.0));
+        assert_eq!(brief_action(&ev_weak), push, "{ev_weak:?}");
+
+        // 11b. A save above the pilot's `Auto` cap is never offered either.
+        let mut ctrl_cap = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_cap.tick(&pit_in);
+        let mut exit_cap = non_final_exit(12.0, 1, 5.0);
+        exit_cap.orders.default_fuel = super::super::orders::StintFuelTarget::Auto {
+            max_save_pct: Some(3.0),
+        };
+        let ev_cap = ctrl_cap.tick(&exit_cap);
+        assert_eq!(brief_action(&ev_cap), push, "{ev_cap:?}");
+
+        // 11c. A clear save seen on one root only holds the brief. If the next root drops it, the
+        //      Push brief still plays.
+        let mut ctrl_noise = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_noise.tick(&pit_in);
+        let ev_hold = ctrl_noise.tick(&non_final_exit(12.0, 1, 5.0));
+        assert_eq!(brief_action(&ev_hold), None, "{ev_hold:?}");
+        let mut gone = non_final_exit(12.0, 1, 5.0);
+        gone.race.lap = 32;
+        gone.race.session_time_s = 2950.0;
+        let snap = gone.strategy.as_mut().unwrap();
+        snap.at_s = 2950.0;
+        snap.root_lap = 32;
+        snap.advisory_save = None;
+        let ev_gone = ctrl_noise.tick(&gone);
+        assert_eq!(brief_action(&ev_gone), push, "{ev_gone:?}");
+
+        // 11d. If the next root confirms it, the tracker speaks the save and the brief stays silent.
+        let mut ctrl_conf = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_conf.tick(&pit_in);
+        let _ = ctrl_conf.tick(&non_final_exit(12.0, 1, 5.0));
+        ctrl_conf.clean_green_laps_completed = 20;
+        let mut confirmed = non_final_exit(12.0, 2, 5.0);
+        confirmed.auto_fuel_saving = crate::config::AutoFuelSaving::Auto;
+        confirmed.race.lap = 32;
+        confirmed.race.session_time_s = 2950.0;
+        let snap = confirmed.strategy.as_mut().unwrap();
+        snap.at_s = 2950.0;
+        snap.root_lap = 32;
+        let ev_conf = ctrl_conf.tick(&confirmed);
+        assert_eq!(brief_action(&ev_conf), None, "{ev_conf:?}");
+        assert!(
+            ev_conf.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::FuelSave(_))
+            )),
+            "the confirmed save must be spoken: {ev_conf:?}"
+        );
     }
 }

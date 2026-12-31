@@ -382,6 +382,14 @@ impl Engineer {
         }
     }
 
+    pub fn auto_save_adopted(&self) -> bool {
+        self.inner
+            .shared
+            .strategy
+            .as_ref()
+            .is_some_and(worker::Handle::auto_save_adopted)
+    }
+
     /// Auto-backs off an unheeded engine-initiated (`Auto`) saving stint to `StintFuelTarget::Push`
     /// and clears auto-save adoption. Brief mutex lock + non-blocking channel send.
     pub fn backoff_stint_to_push(&self, stint: u32) {

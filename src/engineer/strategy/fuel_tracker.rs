@@ -457,6 +457,30 @@ fn plain_stay_reaches_target(
 /// Minimum expected time gain (s) to speak a one-time `Proposed` offer.
 pub const PROPOSE_MIN_GAIN_S: f64 = 4.0;
 
+/// `plan`'s saving percentage for `stint` when it is a real saving within the pilot's
+/// `max_save_pct` cap and what the car can save (`profile.s_max`), otherwise `None`.
+pub(crate) fn usable_save_pct(
+    plan: &super::StintFuelPlan,
+    stint: u32,
+    max_save_pct: Option<f64>,
+    profile: Option<&FuelSaveProfile>,
+) -> Option<f64> {
+    let pct = plan.save_pct_for(stint);
+    (pct.is_finite()
+        && pct > 0.1
+        && max_save_pct.is_none_or(|cap| pct <= cap + 1e-6)
+        && profile.is_none_or(|p| pct <= p.s_max + 1e-3))
+    .then_some(pct)
+}
+
+/// Whether a saving plan gains enough over the leading plan for Bono to offer it.
+pub(crate) fn offer_gain_clears(plan: &super::search::PlanSummary) -> bool {
+    plan.lead_over_next.is_some_and(|l| {
+        (l.time_s_mean >= PROPOSE_MIN_GAIN_S && l.pos_mean >= 0.0)
+            || (l.pos_mean >= PROPOSE_MIN_POS_GAIN && l.pos_mean > POS_GAIN_Z * l.pos_se)
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FuelSaveTracker {
     epoch: Option<i64>,
@@ -976,16 +1000,23 @@ impl FuelSaveTracker {
                         return events;
                     }
                 }
+                // The pilot cancelled the accepted plan: stay quiet for the rest of the stint, even
+                // if no save was running, so a later one doesn't start against their wish.
+                if prev_accept_save_plan && !tick.orders.accept_save_plan {
+                    if self.state == FuelSaveState::ActiveAuto {
+                        events.push(FuelSaveEvent::SyncAdoption(false));
+                    }
+                    self.state = FuelSaveState::BackedOff;
+                    self.backed_off_saw_push = false;
+                    self.active_save_pct = None;
+                    self.awaiting_adopted_snapshot = false;
+                    self.adopted_snap_at_s = None;
+                    self.reset_streaks();
+                    return events;
+                }
                 if self.state == FuelSaveState::ActiveAuto {
-                    if !tick.orders.accept_save_plan
-                        && (tick.mode != AutoFuelSaving::Auto || prev_accept_save_plan)
-                    {
-                        self.state = if prev_accept_save_plan {
-                            self.backed_off_saw_push = false;
-                            FuelSaveState::BackedOff
-                        } else {
-                            FuelSaveState::Idle
-                        };
+                    if !tick.orders.accept_save_plan && tick.mode != AutoFuelSaving::Auto {
+                        self.state = FuelSaveState::Idle;
                         self.active_save_pct = None;
                         self.awaiting_adopted_snapshot = false;
                         self.adopted_snap_at_s = None;
@@ -1494,18 +1525,11 @@ impl FuelSaveTracker {
             self.check_push_order_conflict(tick, current_stint, base_burn, events);
             return;
         }
-        let req_save_pct = plan.save_pct_for(current_stint);
-        if !req_save_pct.is_finite() || req_save_pct <= 0.1 {
+        let Some(req_save_pct) =
+            usable_save_pct(plan, current_stint, max_save_pct, tick.profile)
+        else {
             return;
-        }
-        if max_save_pct.is_some_and(|cap| req_save_pct > cap + 1e-6) {
-            return;
-        }
-        if let Some(profile) = tick.profile
-            && req_save_pct > profile.s_max + 1e-3
-        {
-            return;
-        }
+        };
 
         // Certainty gate (intentionally NO rival_behind gate); `accept_save_plan` skips the
         // automatic initiation wait / gain thresholds while still honoring `p_dry`.
@@ -1538,8 +1562,6 @@ impl FuelSaveTracker {
         let pos_significant = pos_gain > POS_GAIN_Z * pos_se;
         let auto_gain_clear = (gain_s >= AUTO_MIN_GAIN_S && pos_gain >= 0.0)
             || (pos_gain >= AUTO_MIN_POS_GAIN && pos_significant);
-        let propose_gain_clear = (gain_s >= PROPOSE_MIN_GAIN_S && pos_gain >= 0.0)
-            || (pos_gain >= PROPOSE_MIN_POS_GAIN && pos_significant);
         let target_burn = base_burn.map_or(0.0, |b| b * (1.0 - req_save_pct / 100.0));
         let cue_gain_s = (gain_s >= 1.0).then_some(gain_s);
         let cue = build_cue(
@@ -1596,7 +1618,7 @@ impl FuelSaveTracker {
         }
 
         if !self.proposed_this_stint
-            && propose_gain_clear
+            && offer_gain_clears(adv)
             && matches!(tick.mode, AutoFuelSaving::Propose | AutoFuelSaving::Auto)
         {
             self.state = FuelSaveState::Proposed;
@@ -1640,31 +1662,17 @@ impl FuelSaveTracker {
         ) {
             return;
         }
-        let req_save_pct = plan.save_pct_for(current_stint);
-        if !req_save_pct.is_finite() || req_save_pct <= 0.1 {
+        let Some(req_save_pct) = usable_save_pct(plan, current_stint, None, tick.profile) else {
             return;
-        }
-        if let Some(profile) = tick.profile
-            && req_save_pct > profile.s_max + 1e-3
-        {
-            return;
-        }
+        };
         if tick.clean_green_laps_completed < MIN_GREEN_LAPS_INITIATE
             || adv.held_for < MIN_RESTARTS_INITIATE
             || adv.expected.p_dry > MAX_P_DRY_GATE
+            || !offer_gain_clears(adv)
         {
             return;
         }
-        let lead = adv.lead_over_next;
-        let gain_s = lead.map_or(0.0, |l| l.time_s_mean);
-        let pos_gain = lead.map_or(0.0, |l| l.pos_mean);
-        let pos_se = lead.map_or(f64::INFINITY, |l| l.pos_se);
-        let pos_significant = pos_gain > POS_GAIN_Z * pos_se;
-        let gain_clear = (gain_s >= PROPOSE_MIN_GAIN_S && pos_gain >= 0.0)
-            || (pos_gain >= PROPOSE_MIN_POS_GAIN && pos_significant);
-        if !gain_clear {
-            return;
-        }
+        let gain_s = adv.lead_over_next.map_or(0.0, |l| l.time_s_mean);
         let target_burn = base_burn.map_or(0.0, |b| b * (1.0 - req_save_pct / 100.0));
         let cue = build_cue(
             tick,
@@ -6700,5 +6708,56 @@ mod tests {
             "re-accepting after cancel must exit BackedOff and AutoInitiate: {ev7:?}"
         );
         assert_eq!(tracker2.state(), FuelSaveState::ActiveAuto);
+    }
+
+    #[test]
+    fn revoking_accept_save_plan_while_idle_blocks_later_auto_initiate() {
+        let profile = test_profile();
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let cancelled = DriverStrategyOrders::default();
+        let mut tracker = FuelSaveTracker::new();
+
+        // Accepted while no save is available: the tracker stays Idle.
+        let mut none = snap_advisory(400.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+        none.advisory_save = None;
+        let _ = tracker.tick(&make_tick(
+            4,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&none),
+            &accepted,
+            &profile,
+        ));
+        assert_eq!(tracker.state(), FuelSaveState::Idle);
+
+        // The pilot cancels. Nothing was adopted, so there is no adoption to undo.
+        let mut none2 = none.clone();
+        none2.at_s = 500.0;
+        let ev = tracker.tick(&make_tick(
+            5,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&none2),
+            &cancelled,
+            &profile,
+        ));
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(tracker.state(), FuelSaveState::BackedOff);
+
+        // A save clearing every Auto gate later in the stint must not start on its own.
+        let strong = snap_advisory(600.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+        let ev = tracker.tick(&make_tick(
+            6,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&strong),
+            &cancelled,
+            &profile,
+        ));
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(tracker.state(), FuelSaveState::BackedOff);
     }
 }

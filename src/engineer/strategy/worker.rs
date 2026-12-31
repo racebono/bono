@@ -274,10 +274,15 @@ impl Handle {
         (state.orders.clone(), state.current_stint)
     }
 
+    /// True while a save (Bono's own, or an accepted plan) is adopted into the active plans.
+    pub fn auto_save_adopted(&self) -> bool {
+        self.published.auto_save_adopted.load(Ordering::Acquire)
+    }
+
     /// True when fuel saving is currently active for our car (either via adopted auto-save or an
     /// explicit driver `TargetBurn` / `SavePct` order on the current stint).
     pub fn fuel_saving_active(&self) -> bool {
-        if self.published.auto_save_adopted.load(Ordering::Acquire) {
+        if self.auto_save_adopted() {
             return true;
         }
         let is_final = lock(&self.published.strategy)
