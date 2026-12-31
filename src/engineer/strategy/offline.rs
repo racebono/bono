@@ -3657,7 +3657,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
         },
     };
 
-    const BENCH_RACES_PER_LAP: usize = 128;
+    const BENCH_RACES_PER_LAP: usize = 256;
 
     struct BenchEntry {
         name: String,
@@ -5251,7 +5251,7 @@ fn multistop_and_rain_paired_stops_mean_never_false_banks() {
     )
     .with_fuel_profile(Some(profile.clone()))
     .with_orders(orders.clone(), 1);
-    sess_early.run_batch(64);
+    sess_early.run_batch(256);
     let snap_early = sess_early.snapshot(WakeEvent::LapFinished, 400.0);
     let stay_early = snap_early
         .plans

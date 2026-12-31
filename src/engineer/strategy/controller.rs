@@ -837,7 +837,7 @@ impl StrategyController {
                 self.staged_stop_lap = None;
                 events.push(ControllerEvent::CancelStop { speech: None });
             }
-            self.run_fuel_tracker(tick, None, false, &mut events);
+            self.run_fuel_tracker(tick, None, &mut events);
             return events;
         }
 
@@ -1542,7 +1542,8 @@ impl StrategyController {
         // 5a. Pit-exit brief after a completed pit stop once radio is free (replacing cryptic
         // "automatic" jargon with actionable push/save verdict, margin, and nearest rival <= 5 s).
         // Hold briefly until `fresh_strategy` arrives (worker clears published state on pit
-        // completion) so non-final stints never misread a flag-relative margin as "fuel is tight".
+        // completion) with enough races for `FuelSaveTracker` to act on, so non-final stints never
+        // misread a flag-relative margin as "fuel is tight" and the brief and tracker agree.
         if let Some((new_stint, had_prev_order)) = self.pending_post_stop_stint {
             let has_speech_now = tick.speech_pending || events_have_speech(&events);
             let started_at = *self
@@ -1552,7 +1553,9 @@ impl StrategyController {
             let timed_out = waited_s >= PIT_EXIT_BRIEF_WAIT_S;
             let needs_final_stint_snap =
                 tick.orders.final_stint_fuel.is_some() && fresh_strategy.is_none();
-            let waiting_for_strategy = fresh_strategy.is_none() && !timed_out;
+            let waiting_for_strategy = !timed_out
+                && fresh_strategy
+                    .is_none_or(|s| s.races_simulated < super::fuel_tracker::MIN_ROOT_RACES);
             if !has_speech_now && !needs_final_stint_snap && !waiting_for_strategy {
                 let plain_stay = fresh_strategy
                     .and_then(|s| s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut)));
@@ -1884,11 +1887,9 @@ impl StrategyController {
         // FuelMarginTight while active). When any strategy speech call (`Urgent` or `Normal`,
         // such as `BoxNow`, `CancelStop`, `ApproachingStop`, `StopShifted`, or `SuspensionDamage`)
         // was emitted on this tick or is still in flight / waiting unstarted (`tick.speech_pending`):
-        // - If `BoxNow` leads AND the tracker is already `ActiveAuto`, run the tracker solely so
-        //   it can perform silent `SyncAdoption` cleanup without competing Normal speech.
-        // - Otherwise, defer the tracker so neither the existing strategy speech call nor a
-        //   one-shot fuel-saving transition (`AutoInitiate`, `Proposed`, `TargetBanked`, `Aborted`)
-        //   is raced, dropped, or swallowed.
+        // defer the tracker so neither the existing strategy speech call nor a one-shot fuel-saving
+        // transition (`AutoInitiate`, `Proposed`, `TargetBanked`, `Aborted`) is raced, dropped, or
+        // swallowed.
         let has_strategy_speech = events.iter().any(|e| {
             matches!(
                 e,
@@ -1903,9 +1904,8 @@ impl StrategyController {
         let box_now_leads = fresh_strategy
             .and_then(|s| s.plans.first())
             .is_some_and(|p| matches!(p.r#move, Move::BoxNow(_)));
-        if !speech_busy || (box_now_leads && self.fuel_tracker.state() == FuelSaveState::ActiveAuto)
-        {
-            self.run_fuel_tracker(tick, fresh_strategy, speech_busy, &mut events);
+        if !speech_busy {
+            self.run_fuel_tracker(tick, fresh_strategy, &mut events);
         }
 
         // 5d. Opening race-plan brief (once per race around lap 3..=6, pit-stop races only):
@@ -1989,7 +1989,6 @@ impl StrategyController {
         &mut self,
         tick: &ControllerTick,
         fresh_strategy: Option<&StrategySnapshot>,
-        suppress_normal_speech: bool,
         events: &mut Vec<ControllerEvent>,
     ) {
         let mode = if tick.strategy_calls {
@@ -1997,7 +1996,7 @@ impl StrategyController {
         } else {
             AutoFuelSaving::Off
         };
-        let speak_fuel = tick.strategy_calls && !suppress_normal_speech;
+        let speak_fuel = tick.strategy_calls;
         let ft_tick = FuelTrackerTick {
             epoch: tick.epoch,
             lap: tick.race.lap,
@@ -9767,6 +9766,33 @@ mod tests {
                 )
             )),
             "{ev_adopted:?}"
+        );
+
+        // The new root's first 64 races overrate a save that gains only 1.5 s: wait for it to
+        // refine, then brief push.
+        let mut ctrl_early = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_early.tick(&pit_in);
+        let mut exit_refined = exit_nocut.clone();
+        exit_refined.close_rival_ahead = exit.close_rival_ahead.clone();
+        let mut exit_early = exit_refined.clone();
+        let snap = exit_early.strategy.as_mut().unwrap();
+        snap.races_simulated = 64;
+        snap.advisory_save.as_mut().unwrap().lead_over_next = Some(lead(12.0));
+        let ev_early = ctrl_early.tick(&exit_early);
+        assert!(ev_early.is_empty(), "{ev_early:?}");
+        let ev_refined = ctrl_early.tick(&exit_refined);
+        assert!(
+            ev_refined.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        action: PitExitFuelAction::Push { .. },
+                        ..
+                    }
+                )
+            )),
+            "{ev_refined:?}"
         );
 
         // 8. Splash-prone final stint with winning stop-cutting SkipFinalSplash and positive

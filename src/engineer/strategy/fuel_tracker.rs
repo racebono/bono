@@ -48,10 +48,9 @@ const TARGET_SHIFT_MIN_PCT: f64 = 1.0;
 const PAIRED_STOPS_GAP_MAX: f64 = 0.05;
 /// Minimum drop in `plain_stay.stops_mean` from baseline to treat a closed gap as banked (not failed).
 const PAIRED_STOPS_DROP_MIN: f64 = 0.50;
-/// Races a root needs before it can end a running save as banked or aborted, or start another one
-/// this stint: a root's first 64 races put a small cut on either side of `PAIRED_STOPS_GAP_MAX` by
-/// chance.
-const END_SAVE_MIN_RACES: usize = 256;
+/// Races a root needs before [`FuelSaveTracker`] acts on it. The worker publishes from 64 races, few
+/// enough for chance alone to start, end or change a save.
+pub(crate) const MIN_ROOT_RACES: usize = 256;
 /// Minimum extra mean stops above Bono's last offered save plan before warning on a weak explicit order.
 const WEAK_ORDER_EXTRA_STOPS_MIN: f64 = 0.50;
 
@@ -752,7 +751,12 @@ impl FuelSaveTracker {
             }
         }
 
-        if tick.in_pit_lane {
+        // Wait for the root to refine: under a second as a rule, and nothing below is lost meanwhile.
+        if tick.in_pit_lane
+            || tick
+                .strategy
+                .is_some_and(|s| s.races_simulated < MIN_ROOT_RACES)
+        {
             return events;
         }
 
@@ -1115,28 +1119,9 @@ impl FuelSaveTracker {
             return;
         }
 
-        // On `BoxNow`, first wait if we are still seeing the stale pre-adoption snapshot right
-        // after `AutoInitiate` (avoiding `AutoInitiate` <-> `SyncAdoption(false)` loops). Once a
-        // post-adoption snapshot confirms `BoxNow`, keep quiet if it carries a saving
-        // `post_stop_plan`, otherwise silently end saving without emitting competing `Aborted` or
-        // `TargetBanked` speech alongside urgent "Box this lap".
-        if let Some(Move::BoxNow(service)) = top.map(|p| &p.r#move) {
-            if self.awaiting_adopted_snapshot && adoptable_advisory {
-                return;
-            }
-            if service
-                .post_stop_plan
-                .as_ref()
-                .is_some_and(super::StintFuelPlan::has_any_saving)
-            {
-                return;
-            }
-            self.state = FuelSaveState::Idle;
-            self.active_save_pct = None;
-            self.awaiting_adopted_snapshot = false;
-            self.adopted_snap_at_s = None;
-            self.reset_streaks();
-            events.push(FuelSaveEvent::SyncAdoption(false));
+        // While `BoxNow` leads, keep quiet so nothing competes with an urgent "Box this lap". The
+        // stop itself ends the save; if we stay out instead, it carries on where it was.
+        if matches!(top.map(|p| &p.r#move), Some(Move::BoxNow(_))) {
             return;
         }
 
@@ -1215,10 +1200,9 @@ impl FuelSaveTracker {
                         .baseline_save_stops_mean
                         .map_or(1.0, |bs| (baseline - bs).max(PAIRED_STOPS_GAP_MAX));
                     let required_drop = (initial_gap * 0.5).min(PAIRED_STOPS_DROP_MIN);
-                    let distinct_snap = snap.races_simulated >= END_SAVE_MIN_RACES
-                        && self
-                            .last_paired_snap_at_s
-                            .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
+                    let distinct_snap = self
+                        .last_paired_snap_at_s
+                        .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
                     // At most half the initial gap, so a small save that works closes it only once
                     // push has dropped by `required_drop`.
                     let gap_closed = gap <= PAIRED_STOPS_GAP_MAX.min(initial_gap * 0.5)
@@ -1341,8 +1325,8 @@ impl FuelSaveTracker {
         //   reaches the saving target without an earlier stop, and `0.0 <= push_margin <
         //   effective_margin + 0.25`), hold `ActiveAuto` so the driver finishes banking cleanly.
         // - Outside the band (e.g., rain shifting a stop earlier), require 2 distinct post-adoption
-        //   roots before emitting `Aborted`, each with the races the paired check above needs, so
-        //   a root replaced early can't abort a save that check would bank.
+        //   roots before emitting `Aborted`. A root that closed the gap only as it refined doesn't
+        //   count: the paired check above judged it earlier and banks from the next one.
         let has_live_save_in_plans = accepted_save.is_some();
         let post_adoption_not_saving = !self.awaiting_adopted_snapshot
             && !adoptable_advisory
@@ -1359,6 +1343,7 @@ impl FuelSaveTracker {
                     .push_margin_laps_to_target
                     .is_some_and(|m| m.is_finite() && m >= 0.0);
             if in_dual_gate_band
+                || paired_banked_now
                 || paired_nearly_banked
                 || self.banked_snapshots > 0
                 || self.paired_banked_snapshots > 0
@@ -1366,10 +1351,9 @@ impl FuelSaveTracker {
                 self.abort_snapshots = 0;
                 self.last_abort_snap_at_s = None;
             } else {
-                let distinct_snap = snap.races_simulated >= END_SAVE_MIN_RACES
-                    && self
-                        .last_abort_snap_at_s
-                        .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
+                let distinct_snap = self
+                    .last_abort_snap_at_s
+                    .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
                 if distinct_snap {
                     self.last_abort_snap_at_s = Some(snap.at_s);
                     self.abort_snapshots = self.abort_snapshots.saturating_add(1);
@@ -1507,8 +1491,8 @@ impl FuelSaveTracker {
 
         // Under `accept_save_plan`, SearchSession promotes stop-cutting saving moves straight into
         // `plans` (leaving `advisory_save` as `None`). Never initiate from `plans[1..]` when
-        // `BoxNow` leads `plans[0]` (which would loop `AutoInitiate <-> SyncAdoption(false)` on
-        // pit-in laps), and keep `BridgeToEvent` out of accepted initiation.
+        // `BoxNow` leads `plans[0]` (e.g. on pit-in laps), and keep `BridgeToEvent` out of accepted
+        // initiation.
         let plain_stay = snap
             .plans
             .iter()
@@ -1572,11 +1556,6 @@ impl FuelSaveTracker {
             && (tick.clean_green_laps_completed < MIN_GREEN_LAPS_INITIATE
                 || adv.held_for < MIN_RESTARTS_INITIATE)
         {
-            return;
-        }
-
-        // A save already ran this stint: don't start another on a root's first few races.
-        if self.active_goal.is_some() && snap.races_simulated < END_SAVE_MIN_RACES {
             return;
         }
 
@@ -1738,10 +1717,9 @@ impl FuelSaveTracker {
         let Some(snap) = tick.strategy else {
             return false;
         };
-        if snap.races_simulated < END_SAVE_MIN_RACES
-            || self
-                .last_banked_snap_at_s
-                .is_some_and(|prev| (snap.at_s - prev).abs() < 1e-6)
+        if self
+            .last_banked_snap_at_s
+            .is_some_and(|prev| (snap.at_s - prev).abs() < 1e-6)
         {
             return self.banked_snapshots >= 2;
         }
@@ -2860,8 +2838,8 @@ mod tests {
         );
         assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
 
-        // Case B: Tactical/rain BoxNow WITHOUT saving post_stop_plan -> silently SyncAdoption(false),
-        // NO competing `Aborted` speech event that could race/drop urgent BoxNow!
+        // Case B: Tactical/rain BoxNow WITHOUT saving post_stop_plan -> stay quiet too, NO
+        // competing `Aborted` speech event that could race/drop urgent BoxNow!
         let snap_box = StrategySnapshot {
             at_s: 600.0,
             root_lap: 10,
@@ -2888,11 +2866,12 @@ mod tests {
             &orders,
             &profile,
         ));
-        assert_eq!(
-            ev_box,
-            vec![FuelSaveEvent::SyncAdoption(false)],
-            "BoxNow must clear adoption silently without emitting a competing Aborted radio call"
-        );
+        assert!(ev_box.is_empty(), "{ev_box:?}");
+        assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+
+        // The stop itself ends the save.
+        let ev_stop = tracker.tick(&make_tick(20, 1, AutoFuelSaving::Auto, None, &orders, &profile));
+        assert_eq!(ev_stop, vec![FuelSaveEvent::SyncAdoption(false)]);
         assert_eq!(tracker.state(), FuelSaveState::Idle);
     }
 
@@ -3610,8 +3589,8 @@ mod tests {
         assert!(ev_pre.is_empty());
 
         // Post-adoption snapshot 2: BoxNow suddenly leads (e.g. rain / worn tyres), while
-        // plans[1] StayOut still has low p_dry and surplus push margin. Must end saving silently
-        // via SyncAdoption(false), NOT emit TargetBanked!
+        // plans[1] StayOut still has low p_dry and surplus push margin. Must stay quiet, NOT emit
+        // TargetBanked!
         let box_snap = StrategySnapshot {
             at_s: 500.0,
             root_lap: 10,
@@ -3644,12 +3623,8 @@ mod tests {
         t2.clean_green_laps_completed = 9;
         t2.push_margin_laps_to_target = Some(0.8);
         let ev2 = tracker.tick(&t2);
-        assert_eq!(tracker.state(), FuelSaveState::Idle);
-        assert_eq!(
-            ev2,
-            vec![FuelSaveEvent::SyncAdoption(false)],
-            "BoxNow leading must emit silent SyncAdoption(false), not TargetBanked: {ev2:?}"
-        );
+        assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+        assert!(ev2.is_empty(), "{ev2:?}");
     }
 
     #[test]
@@ -5476,7 +5451,7 @@ mod tests {
             "disappearance must emit Aborted even with non-adoptable advisory present: {ev2:?}"
         );
 
-        // Also BoxNow leading plans[0] must cleanly exit ActiveAuto even with push-blocked advisory.
+        // Also BoxNow leading plans[0] must stay quiet even with push-blocked advisory.
         let mut t_a_box = FuelSaveTracker::new();
         let _ = t_a_box.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s0), &orders_final_push, &profile));
         assert_eq!(t_a_box.state(), FuelSaveState::ActiveAuto);
@@ -5491,7 +5466,7 @@ mod tests {
         );
         let s_box = make_snap(200.0, vec![box_now, stay_2.clone()], Some(push_blocked_splash));
         let ev_box = t_a_box.tick(&make_tick(9, 0, AutoFuelSaving::Propose, Some(&s_box), &orders_final_push, &profile));
-        assert_eq!(t_a_box.state(), FuelSaveState::Idle, "BoxNow must clear ActiveAuto: {ev_box:?}");
+        assert!(ev_box.is_empty(), "{ev_box:?}");
 
         // Subcase B: Propose mode offers winning BridgeToEvent (held_for = 2), pilot says "hazlo"
         // (accept_save_plan = true) -> immediately initiates BridgeToEvent, stays ActiveAuto while
@@ -6932,6 +6907,14 @@ mod tests {
     /// Ticks an accepted `CutStopAcrossRace` save through `(lap, races, save_stops, push_stops)`
     /// snapshots, the save leading while it gains, and returns when it started and how it ended.
     fn run_accepted_save(snaps: &[(u32, usize, f64, f64)]) -> Vec<(u32, &'static str)> {
+        run_accepted_save_with(snaps, |_, _| {})
+    }
+
+    /// [`run_accepted_save`], with `edit` applied to each lap's snapshot.
+    fn run_accepted_save_with(
+        snaps: &[(u32, usize, f64, f64)],
+        edit: impl Fn(u32, &mut StrategySnapshot),
+    ) -> Vec<(u32, &'static str)> {
         let profile = test_profile();
         let orders = DriverStrategyOrders {
             accept_save_plan: true,
@@ -6952,6 +6935,7 @@ mod tests {
             save.expected.stops_mean = save_stops;
             snap.plans[0].expected.stops_mean = push_stops;
             snap.plans.insert(if gain_s > 0.0 { 0 } else { 1 }, save);
+            edit(lap, &mut snap);
             let t = make_tick(lap, 0, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
             for e in tracker.tick(&t) {
                 match e {
@@ -6996,7 +6980,7 @@ mod tests {
     fn a_new_roots_first_few_races_neither_end_nor_restart_a_save() {
         // Each root first publishes 64 noisy races, then settles.
         let running = [
-            (5, 64, 1.0, 1.10),
+            (5, 512, 1.0, 1.10),
             (6, 64, 1.0, 1.03),
             (6, 512, 1.0, 1.10),
             (7, 64, 1.0, 1.03),
@@ -7006,7 +6990,7 @@ mod tests {
         // Whether it banked or failed, the noise doesn't start it again...
         for (save, push, end) in [(1.0, 1.02, "banked"), (1.10, 1.12, "aborted")] {
             let mut snaps = vec![
-                (5, 64, 1.0, 1.10),
+                (5, 512, 1.0, 1.10),
                 (6, 512, save, push),
                 (7, 512, save, push),
                 (8, 64, save, save + 0.10),
@@ -7054,6 +7038,90 @@ mod tests {
             (7, 512, 1.0, 1.10),
         ];
         assert_eq!(run_accepted_save(&running), [(5, "start")]);
+    }
+
+    #[test]
+    fn a_box_now_that_leads_for_a_while_does_not_end_or_restart_a_save() {
+        let box_now = || {
+            let keep = super::super::PitServiceChoice::keep(super::super::FuelTarget::ToFlag);
+            plan_summary(Move::BoxNow(keep), 0.0, 0.5, 1, None)
+        };
+        for races in [64, 512] {
+            // Boxing leads as a root opens (64) or for a whole root (512), but the pilot stays out.
+            let box_leads = |lap, snap: &mut StrategySnapshot| {
+                if (6..8).contains(&lap) && snap.races_simulated == races {
+                    snap.plans.insert(0, box_now());
+                }
+            };
+            let running = [
+                (5, 512, 1.0, 1.4),
+                (6, 64, 1.0, 1.4),
+                (6, 512, 1.0, 1.4),
+                (7, 64, 1.0, 1.4),
+                (7, 512, 1.0, 1.4),
+                (8, 512, 1.0, 1.4),
+            ];
+            assert_eq!(
+                run_accepted_save_with(&running, box_leads),
+                [(5, "start")],
+                "{races}"
+            );
+            // A save that worked is still called banked once staying out leads again.
+            let works = [
+                (5, 512, 1.0, 1.4),
+                (6, 64, 1.0, 1.0),
+                (7, 64, 1.0, 1.0),
+                (8, 512, 1.0, 1.0),
+                (9, 512, 1.0, 1.0),
+            ];
+            assert_eq!(
+                run_accepted_save_with(&works, box_leads),
+                [(5, "start"), (9, "banked")],
+                "{races}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_save_that_works_only_as_a_root_refines_is_not_aborted() {
+        let snaps = [
+            (5, 512, 1.0, 1.4),
+            (6, 256, 1.0, 1.06),
+            (6, 512, 1.0, 1.0),
+            (7, 256, 1.0, 1.0),
+            (8, 512, 1.0, 1.0),
+            (9, 512, 1.0, 1.0),
+        ];
+        // Lap 7's root opens a little over the run-dry cap, so it can't count as banked.
+        let calls = run_accepted_save_with(&snaps, |lap, snap| {
+            if lap == 7 {
+                snap.plans[0].expected.p_dry = 0.02;
+            }
+        });
+        assert_eq!(calls, [(5, "start"), (9, "banked")]);
+    }
+
+    #[test]
+    fn a_new_roots_first_few_races_do_not_offer_a_save_or_argue_for_one() {
+        let profile = test_profile();
+        let auto = DriverStrategyOrders::default();
+        let mut push = DriverStrategyOrders::default();
+        push.stint_fuel
+            .insert(1, super::super::orders::StintFuelTarget::Push);
+        for orders in [&auto, &push] {
+            let mut tracker = FuelSaveTracker::new();
+            for lap in 5..10 {
+                // The save gains 1 s, but each root's first races make it look like 9 s.
+                for (races, gain_s) in [(64, 9.0), (512, 1.0)] {
+                    let at_s = f64::from(lap) * 100.0;
+                    let mut snap = snap_advisory(at_s, 1, 4.0, gain_s, 2, 0.0, 0.0);
+                    snap.races_simulated = races;
+                    let mode = AutoFuelSaving::Auto;
+                    let ev = tracker.tick(&make_tick(lap, 0, mode, Some(&snap), orders, &profile));
+                    assert!(ev.is_empty(), "lap {lap}, {races} races: {ev:?}");
+                }
+            }
+        }
     }
 
     #[test]

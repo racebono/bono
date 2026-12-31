@@ -4829,7 +4829,7 @@ mod tests {
         )
         .with_fuel_profile(Some(search_fuel_profile()))
         .with_orders(orders.clone(), 1);
-        sess.run_batch(64);
+        sess.run_batch(256);
         let mut snap = sess.snapshot(WakeEvent::LapFinished, 100.0);
 
         assert!(
