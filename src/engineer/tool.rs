@@ -833,9 +833,7 @@ mod orders;
 mod plan;
 mod progress;
 mod pulse;
-pub use derived::ToFinish;
-#[cfg(test)]
-pub use derived::LeaveLevel;
+pub use derived::{LeaveLevel, ToFinish};
 pub(crate) use derived::{call_boxes_now, call_text};
 #[cfg(test)]
 pub(crate) use derived::replay;

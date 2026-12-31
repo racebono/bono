@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{
     ActiveSave, Compound, CornerTyre, DEFAULT_SAVE_CUSHION_LAPS, FuelTarget, Move,
-    PitServiceChoice, SaveGoal, StintFuelPlan, TyreFit, TyreInventory, USED_TREAD_MATCH_PCT,
+    PitServiceChoice, StintFuelPlan, TyreFit, TyreInventory, USED_TREAD_MATCH_PCT,
     calibration::{
         DRAWS, FittedCalibration, LapConditions, PitCosts, RivalStartingState, SetConditions,
         WEAR_FLOOR_PCT, hats,
@@ -3872,7 +3872,7 @@ pub(super) mod tests {
     use super::*;
     use crate::engineer::{
         strategy::{
-            TyreFit,
+            SaveGoal, TyreFit,
             calibration::{
                 CarAhead, CarNow, CornerModel, FitContext, LapConditions, LapPool, LapRow,
                 MEAN_DRAW, SessionId,
