@@ -25,7 +25,8 @@ Route easy when the message is clearly one of these:
 - garbled, truncated or misheard speech that is unintelligible or sounds like a snapshot check, unless it clearly asks a hard question despite a misheard word;
 - direct pit actions with a clear target ("box this lap", "set ninety litres", "cancel the stop");
 - direct current-stint driver strategy orders, overrides, or confirming Bono's recommended fuel-saving plan ("do it", "hazlo", "yes, save fuel", "push this stint", "target 3.3 percent this stint", "that was traffic, not aero damage", "ignore aero damage", "box on lap 29", "stay out past lap 25", "no wets yet", "prefer Hards", "keep half a lap fuel margin", "clear my strategy orders");
-- when mode is pilot, setting or cancelling a simple schedule by time, laps or next session ("remind me in three laps", "fuel every lap"); a fired schedule (mode scheduled) is routed by what it checks, not by this rule.
+- when mode is pilot, setting or cancelling a simple schedule by time, laps or next session ("remind me in three laps", "fuel every lap"); a fired schedule (mode scheduled) is routed by what it checks, not by this rule;
+- when mode is pilot, requests to be alerted or cued live on real-time proximity, alongside or rejoining traffic, or braking-point/turn-in cues/beeps (easy refuses these directly because the spotter handles proximity and radio delay makes braking cues unreliable; questions about where to brake stay hard).
 
 Route hard for everything else, including:
 - corner, braking and driving questions: where time is lost, how to take a corner, how to go faster;
@@ -36,7 +37,7 @@ Route hard for everything else, including:
 - tyre or stop call while it rains, the track is wet or conditions are changing ("wets or slicks?", "should I box for inters?");
 - incident diagnosis: why a spin, slide, lockup, off-track or pace loss happened, ABS, vibrations, or who hit us — a plain damage check after contact is easy;
 - track layout, corner names, distances on track (e.g. to finish line) and pit lane time loss;
-- scheduled request or "warn/tell me when..." on any car, lap, pace, flag, weather or race condition ("when tyres reach seventy degrees", "warn me if there are flags", "when I set a fast lap", "when pit window opens", "on the final lap") — only pure time, lap-count or next-session reminders are easy; a fired one (mode scheduled) is easy only when everything it checks is in the snapshot, hard when it needs SQL or multi-lap history;
+- scheduled request or "warn/tell me when..." on any car, lap, pace, flag, weather or race condition ("when tyres reach seventy degrees", "warn me if there are flags", "when I set a fast lap", "when pit window opens", "on the final lap") — pure time, lap-count or next-session reminders and real-time proximity or braking-point cue requests are easy; a fired one (mode scheduled) is easy only when everything it checks is in the snapshot, hard when it needs SQL or multi-lap history;
 - pit, tyre-choice, penalty-handling or race strategy decisions ("box or stay out?", "what do I do?", "how much fuel after the stop?") while active_alerts is not none — plain live readouts (fuel left, tyre temps, damage check, "how's the car?") stay easy.
 
 Multi-part messages go hard if any part does. When unsure, pick hard.
@@ -116,38 +117,47 @@ pub struct AnswerTools {
 /// Easy's prompt for `style`, with `escalate` instructions only when `can_escalate` (Bono Cloud).
 /// BYOK providers have no Hard tier, so Easy declines out-of-snapshot questions plainly instead.
 pub fn build_easy_prompt(style: EngineerStyle, can_escalate: bool) -> String {
-    let (schedule_unsupported, scheduled_no_escalate, motivation_no_escalate, cant_answer) =
-        match can_escalate {
-            true => (
-                "A request needing a condition (\"tell me if it rains\"), or a change to an \
-                 existing request other than cancelling it (you can't `replace` one), goes to \
-                 `escalate`.",
-                ": never escalate a fired request",
-                "Call no tool and never escalate.",
-                "Call `escalate` with a short `reason`, before writing anything, whenever the \
-                 snapshot can't answer a pilot's question: corner or driving advice, car setup, \
-                 rivals' pace or stops over time, sector times or pace trends, strategy what-ifs, \
-                 incidents, the track layout, a tyre or stop call in rain or changing conditions, \
-                 a whole-race or multi-stint fuel order, \
-                 or a scheduled request needing a condition or a change. Never guess instead.",
-            ),
-            false => (
-                "A request needing a condition (\"tell me if it rains\"), or a change to an \
-                 existing request other than cancelling it (you can't `replace` one), isn't \
-                 supported: tell the pilot plainly (to change a simple request, cancel it and add \
-                 a new one).",
-                "",
-                "Call no tool.",
-                "Tell the pilot plainly in one short sentence that you don't have that data on \
-                 the live snapshot whenever it can't answer their question: corner or driving \
-                 advice, car setup, rivals' pace or stops over time, sector times or pace trends, \
-                 strategy what-ifs, incidents, the track layout, a tyre or stop call in rain or \
-                 changing conditions without `STRATEGY_NOW`, or a scheduled \
-                 request needing a condition or a change. Never guess instead.",
-            ),
-        };
+    let (
+        realtime_no_escalate,
+        schedule_unsupported,
+        scheduled_no_escalate,
+        motivation_no_escalate,
+        cant_answer,
+    ) = match can_escalate {
+        true => (
+            " (refuse directly, never escalate)",
+            "Any other request needing a condition (\"tell me if it rains\"), or a change to an \
+             existing request other than cancelling it (you can't `replace` one), goes to \
+             `escalate`.",
+            ": never escalate a fired request",
+            "Call no tool and never escalate.",
+            "Call `escalate` with a short `reason`, before writing anything, whenever the \
+             snapshot can't answer a pilot's question: corner or driving advice, car setup, \
+             rivals' pace or stops over time, sector times or pace trends, strategy what-ifs, \
+             incidents, the track layout, a tyre or stop call in rain or changing conditions, \
+             a whole-race or multi-stint fuel order, \
+             or a scheduled request needing a condition or a change (except real-time proximity \
+             or braking-point cues, which you refuse directly). Never guess instead.",
+        ),
+        false => (
+            "",
+            "A request needing a condition (\"tell me if it rains\"), or a change to an \
+             existing request other than cancelling it (you can't `replace` one), isn't \
+             supported: tell the pilot plainly (to change a simple request, cancel it and add \
+             a new one).",
+            "",
+            "Call no tool.",
+            "Tell the pilot plainly in one short sentence that you don't have that data on \
+             the live snapshot whenever it can't answer their question: corner or driving \
+             advice, car setup, rivals' pace or stops over time, sector times or pace trends, \
+             strategy what-ifs, incidents, the track layout, a tyre or stop call in rain or \
+             changing conditions without `STRATEGY_NOW`, or a scheduled \
+             request needing a condition or a change. Never guess instead.",
+        ),
+    };
     let easy = EASY
         .replace("\r\n", "\n")
+        .replace("{{REALTIME_NO_ESCALATE}}", realtime_no_escalate)
         .replace("{{SCHEDULE_UNSUPPORTED}}", schedule_unsupported)
         .replace("{{SCHEDULED_NO_ESCALATE}}", scheduled_no_escalate)
         .replace("{{MOTIVATION_NO_ESCALATE}}", motivation_no_escalate)
@@ -626,6 +636,54 @@ mod tests {
         assert!(
             !prompts.hard.contains("lock it in as the active target"),
             "hard prompt should offer to run the plan rather than locking in a fixed numeric target"
+        );
+    }
+
+    #[test]
+    fn prompts_and_schedule_description_refuse_realtime_proximity_and_braking_cues() {
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::default());
+        assert!(
+            prompts.hard.contains("cars_left")
+                && prompts.hard.contains("cars_right")
+                && prompts.hard.contains("spotter")
+                && prompts.hard.contains("braking-point")
+                && prompts.hard.contains("Standings-gap watches"),
+            "hard prompt must refuse real-time proximity and braking-point schedules while \
+             keeping standings-gap watches allowed"
+        );
+        assert!(
+            prompts.easy.contains("rejoining traffic")
+                && prompts.easy.contains("refuse directly, never escalate")
+                && prompts.easy.contains("braking-point"),
+            "cloud easy prompt must refuse real-time proximity and braking-point cues directly \
+             without escalating"
+        );
+        for style in [EngineerStyle::Neutral, EngineerStyle::Spicy] {
+            let byok = build_easy_prompt(style, false);
+            assert!(
+                byok.contains("rejoining traffic")
+                    && byok.contains("braking-point")
+                    && !byok.to_lowercase().contains("escalate"),
+                "BYOK easy prompt ({style:?}) must refuse real-time cues without mentioning \
+                 escalate"
+            );
+        }
+        let (easy_section, _) = prompts
+            .orchestrator
+            .split_once("Route hard for everything else")
+            .expect("orchestrator split");
+        assert!(
+            easy_section.contains("real-time proximity") && easy_section.contains("braking-point"),
+            "orchestrator must route real-time proximity and braking-point cue requests to easy: \
+             {easy_section}"
+        );
+        let description = ScheduleTool::description();
+        assert!(
+            description.contains("cars_left")
+                && description.contains("cars_right")
+                && description.contains("braking-point"),
+            "schedule tool description must forbid real-time proximity and braking-point cues: \
+             {description}"
         );
     }
 }
