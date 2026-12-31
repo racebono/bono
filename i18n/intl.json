@@ -1494,7 +1494,7 @@
         "el": "φεύγουν κομμάτια από το αυτοκίνητο",
         "et": "autolt kukub osi",
         "fi": "autosta irtoaa osia",
-        "fr": "pièces détachées sur la voiture",
+        "fr": "des pièces se détachent de la voiture",
         "hu": "alkatrészek hullanak az autóról",
         "ko": "차량 부품 탈락",
         "lv": "no auto krīt detaļas",
@@ -1899,7 +1899,7 @@
         "sl": "kazen",
         "sv": "bestraffning",
         "uk": "штраф",
-        "zh": "罚时"
+        "zh": "处罚"
     },
     "call.rain_starting": {
         "en": "rain starting",
@@ -2082,7 +2082,7 @@
         "el": "η πίστα στεγνώνει",
         "et": "rada kuivab",
         "fi": "rata kuivuu",
-        "fr": "la piste sèche",
+        "fr": "la piste s'assèche",
         "hu": "szárad a pálya",
         "ko": "노면이 마르고 있습니다",
         "lv": "trase žūst",
@@ -3164,7 +3164,7 @@
     },
     "engineer.language_mismatch_heard": {
         "en": "Heard in {language}, but Engineer › Heard language is set to {configured}. Change it to Automatic or {language} to reply in {language}",
-        "es": "Se oyó en {language}, pero Ingeniero › Idioma escuchado está en {configured}. Cámbialo a Automático o {language} para responder en {language}",
-        "ca": "S'ha sentit en {language}, però Enginyer › Idioma escoltat està en {configured}. Canvia'l a Automàtic o {language} per respondre en {language}"
+        "es": "Se oyó en {language}, pero Ingeniero › Idioma de entrada está en {configured}. Cámbialo a Automático o {language} para responder en {language}",
+        "ca": "S'ha sentit en {language}, però Enginyer › Idioma d'entrada està en {configured}. Canvia'l a Automàtic o {language} per respondre en {language}"
     }
 }

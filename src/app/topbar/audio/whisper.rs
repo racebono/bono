@@ -1673,9 +1673,11 @@ fn only_language(heard: Option<ArrayStr<2>>, voices: &[ArrayStr<2>]) -> Option<A
 /// active session language.
 const SHORT_CLIP_SAMPLES: usize = 16000 * 3 / 2;
 
-/// Minimum probability required to switch away from the active session language in Whisper.
+/// Minimum probability and ratio required to switch away from the active session language in
+/// Whisper without getting locked into a wrong earlier guess.
 const WHISPER_SWITCH_CONFIDENCE: f32 = 0.85;
 const WHISPER_SHORT_SWITCH_CONFIDENCE: f32 = 0.92;
+const WHISPER_SWITCH_RATIO: f32 = 3.0;
 
 /// How sure whisper has to be of a language without a voice to tell the pilot there's none for
 /// it: noise is often a little likelier to be some language or other.
@@ -1736,26 +1738,35 @@ impl Spoken {
     ) -> Self {
         let voiced = (likeliest.iter().copied())
             .find(|(lang, prob)| voices.contains(lang) && *prob >= min_confidence);
+        let active_cur = current.filter(|cur| voices.contains(cur));
+        let cur_prob = active_cur
+            .and_then(|cur| likeliest.iter().find(|(l, _)| *l == cur).map(|(_, p)| *p))
+            .unwrap_or(0.0);
         match (likeliest.first().copied(), voiced) {
-            // Clearly another language, the likeliest with a voice far behind it
+            // Clearly another language, the likeliest with a voice far behind it — unless a short
+            // noisy clip is trying to override an active session language that still has signal.
             (Some((lang, prob)), voiced)
                 if !voices.contains(&lang)
                     && prob >= min_confidence.max(UNVOICED_CONFIDENCE)
                     && voiced.is_none_or(|(_, voiced)| voiced < prob * FAR_BEHIND) =>
             {
+                if let Some(cur) = active_cur
+                    && short_clip
+                    && prob < WHISPER_SHORT_SWITCH_CONFIDENCE
+                    && cur_prob >= min_confidence
+                {
+                    return Spoken::Voiced(cur);
+                }
                 Spoken::Unvoiced(lang)
             }
             (_, Some((lang, prob))) => {
-                if let Some(cur) = current.filter(|cur| *cur != lang && voices.contains(cur)) {
-                    let cur_prob = likeliest
-                        .iter()
-                        .find(|(l, _)| *l == cur)
-                        .map(|(_, p)| *p)
-                        .unwrap_or(0.0);
-                    if (short_clip && prob < WHISPER_SHORT_SWITCH_CONFIDENCE)
+                if let Some(cur) = active_cur.filter(|cur| *cur != lang) {
+                    let clearly_dominant = prob >= cur_prob * WHISPER_SWITCH_RATIO;
+                    if (short_clip && (prob < WHISPER_SHORT_SWITCH_CONFIDENCE || !clearly_dominant))
                         || (!short_clip
                             && prob < WHISPER_SWITCH_CONFIDENCE
-                            && cur_prob >= min_confidence)
+                            && cur_prob >= min_confidence
+                            && !clearly_dominant)
                     {
                         return Spoken::Voiced(cur);
                     }
@@ -2761,16 +2772,25 @@ mod tests {
         assert_eq!(choose(&[(es, 0.4), (pt, 0.3)], &[es]), Spoken::Voiced(es));
         assert_eq!(choose(&[(en, 0.2), (es, 0.05)], &[es]), Spoken::Unclear);
 
-        // With an active session language, short or moderate-confidence clips don't flip it
+        // With an active session language, short or ambiguous clips don't flip it
         assert_eq!(
             Spoken::choose(&[(en, 0.7), (fr, 0.2)], &[en, fr], 0.1, Some(fr), true),
             Spoken::Voiced(fr)
         );
         assert_eq!(
-            Spoken::choose(&[(en, 0.7), (fr, 0.2)], &[en, fr], 0.1, Some(fr), false),
+            Spoken::choose(&[(en, 0.6), (fr, 0.25)], &[en, fr], 0.1, Some(fr), false),
             Spoken::Voiced(fr)
         );
-        // Strong confidence on a full clip switches intentionally
+        // Short noisy clip pointing at an unvoiced language stays on the active session language
+        assert_eq!(
+            Spoken::choose(&[(es, 0.65), (fr, 0.12)], &[en, fr], 0.1, Some(fr), true),
+            Spoken::Voiced(fr)
+        );
+        // Strong or clearly dominant full clip switches intentionally (prevents locking a wrong guess)
+        assert_eq!(
+            Spoken::choose(&[(fr, 0.84), (en, 0.10)], &[en, fr], 0.1, Some(en), false),
+            Spoken::Voiced(fr)
+        );
         assert_eq!(
             Spoken::choose(&[(en, 0.9), (fr, 0.05)], &[en, fr], 0.1, Some(fr), false),
             Spoken::Voiced(en)

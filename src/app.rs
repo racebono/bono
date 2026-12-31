@@ -582,9 +582,12 @@ fn preferred_os_language() -> Option<ArrayStr<2>> {
                 && let Some(code) = ArrayStr::<2>::from_str(&lang.to_ascii_lowercase())
             {
                 let code = crate::language::voice_code(code);
-                if topbar::audio::voice::RECOMMENDED
-                    .iter()
-                    .any(|entry| entry.lang == &*code)
+                let heard_by_stt = topbar::audio::engine::parakeet_knows(code)
+                    || whisper_rs::get_lang_id(&code).is_some();
+                if heard_by_stt
+                    && topbar::audio::voice::RECOMMENDED
+                        .iter()
+                        .any(|entry| entry.lang == &*code)
                 {
                     found = Some(code);
                     break;

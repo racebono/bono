@@ -37,6 +37,8 @@ const COMMON_LANGUAGES: &[&str] = &[
 pub struct LanguageDetector {
     /// The languages there are voices for, which are the only ones worth telling apart
     voices: BTreeSet<ArrayStr<2>>,
+    /// The voice-code languages actually loaded into `detector`
+    detected_languages: BTreeSet<ArrayStr<2>>,
     detector: Detector,
 }
 
@@ -52,6 +54,7 @@ impl LanguageDetector {
     pub fn new() -> Self {
         Self {
             voices: BTreeSet::new(),
+            detected_languages: BTreeSet::new(),
             detector: Detector::None,
         }
     }
@@ -69,25 +72,24 @@ impl LanguageDetector {
         }
 
         self.voices = voices.keys().copied().collect();
-        let languages = match self.voices.len() {
-            0 => Vec::new(),
-            // Single voice: load the lightweight common built-in set so we can warn when a pilot
-            // clearly speaks another language while locked into one voice (e.g. English default).
-            1 => Language::all()
+        // Always include the lightweight built-in common languages alongside installed voices so
+        // mismatch detection never misattributes an unvoiced language to another installed voice.
+        let languages = if self.voices.is_empty() {
+            Vec::new()
+        } else {
+            Language::all()
                 .into_iter()
                 .filter(|&language| {
                     voice_language(language).is_some_and(|code| {
                         self.voices.contains(&code) || COMMON_LANGUAGES.contains(&&*code)
                     })
                 })
-                .collect(),
-            _ => Language::all()
-                .into_iter()
-                .filter(|&language| {
-                    voice_language(language).is_some_and(|code| self.voices.contains(&code))
-                })
-                .collect(),
+                .collect()
         };
+        self.detected_languages = languages
+            .iter()
+            .filter_map(|&lang| voice_language(lang))
+            .collect();
 
         log::debug!("Detecting questions in {languages:?}");
         self.detector = match languages.len() {
@@ -120,24 +122,26 @@ impl LanguageDetector {
             return Some(cur);
         }
 
-        let scores = detector.compute_language_confidence_values(text);
-        let ranked = scores
+        let ranked = ranked_by_voice_code(detector.compute_language_confidence_values(text));
+        let mut voices_ranked = ranked
             .into_iter()
-            .filter_map(|(lang, conf)| {
-                let code = voice_language(lang)?;
-                self.voices.contains(&code).then_some((code, conf))
-            })
+            .filter(|(code, _)| self.voices.contains(code))
             .collect::<Vec<_>>();
-        let Some(&(top_lang, top_conf)) = ranked.first() else {
+        let total: f64 = voices_ranked.iter().map(|(_, conf)| *conf).sum();
+        if total <= 0.0 {
             return current;
-        };
-        let second_conf = ranked.get(1).map(|&(_, conf)| conf).unwrap_or(0.0);
+        }
+        for (_, conf) in &mut voices_ranked {
+            *conf /= total;
+        }
+        let &(top_lang, top_conf) = voices_ranked.first()?;
+        let second_conf = voices_ranked.get(1).map(|&(_, conf)| conf).unwrap_or(0.0);
 
         if let Some(cur) = current {
             if top_lang == cur {
                 return Some(cur);
             }
-            let cur_conf = ranked
+            let cur_conf = voices_ranked
                 .iter()
                 .find(|&&(code, _)| code == cur)
                 .map(|&(_, conf)| conf)
@@ -155,7 +159,9 @@ impl LanguageDetector {
     }
 
     /// Returns `Some(detected)` when a substantial utterance is unmistakably in a different
-    /// built-in language than `expected` (e.g. a French speaker locked to English).
+    /// built-in language than `expected` (e.g. a French speaker locked to English). Returns `None`
+    /// when `expected` itself is not in the loaded detector so unsupported languages (e.g. Danish,
+    /// Romanian, Polish in default builds) are never falsely flagged.
     pub fn detect_mismatch(&self, text: &str, expected: ArrayStr<2>) -> Option<ArrayStr<2>> {
         if !enough_text_to_switch(text) {
             return None;
@@ -164,11 +170,10 @@ impl LanguageDetector {
             return None;
         };
         let expected = voice_code(expected);
-        let scores = detector.compute_language_confidence_values(text);
-        let ranked = scores
-            .into_iter()
-            .filter_map(|(lang, conf)| Some((voice_language(lang)?, conf)))
-            .collect::<Vec<_>>();
+        if !self.detected_languages.contains(&expected) {
+            return None;
+        }
+        let ranked = ranked_by_voice_code(detector.compute_language_confidence_values(text));
         let &(top_lang, top_conf) = ranked.first()?;
         if top_lang == expected || top_conf < MISMATCH_MIN_CONFIDENCE {
             return None;
@@ -198,6 +203,20 @@ impl LanguageDetector {
     pub fn is_mismatch_ready(&self) -> bool {
         matches!(self.detector, Detector::Ready(_))
     }
+}
+
+/// Aggregates `lingua` confidence scores by voice code (merging e.g. `nb` + `nn` -> `no` when
+/// `all-languages` is enabled) and sorts highest confidence first.
+fn ranked_by_voice_code(scores: Vec<(Language, f64)>) -> Vec<(ArrayStr<2>, f64)> {
+    let mut totals = BTreeMap::<ArrayStr<2>, f64>::new();
+    for (lang, conf) in scores {
+        if let Some(code) = voice_language(lang) {
+            *totals.entry(code).or_default() += conf;
+        }
+    }
+    let mut ranked = totals.into_iter().collect::<Vec<_>>();
+    ranked.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+    ranked
 }
 
 /// Whether `text` has enough linguistic content to switch away from an established session
@@ -424,6 +443,38 @@ mod tests {
         assert_eq!(
             detector.detect_mismatch("How is Leclerc doing at Spa?", arrstr!("en")),
             None
+        );
+
+        // Languages not built into `lingua` (in default builds) never trigger false mismatches
+        #[cfg(not(feature = "all-languages"))]
+        {
+            let da_voices = BTreeMap::from([(arrstr!("da"), Utf8PathBuf::from("da.onnx"))]);
+            detector.update(rt, &da_voices);
+            while !detector.is_mismatch_ready() {
+                assert!(std::time::Instant::now() < deadline, "models never loaded");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                detector.update(rt, &da_voices);
+            }
+            assert_eq!(
+                detector.detect_mismatch("Hvor meget brændstof har jeg tilbage?", arrstr!("da")),
+                None
+            );
+        }
+
+        // With 2+ voices (en + es), French text is identified as French, not misattributed to Spanish
+        let multi = BTreeMap::from([
+            (arrstr!("en"), Utf8PathBuf::from("en.onnx")),
+            (arrstr!("es"), Utf8PathBuf::from("es.onnx")),
+        ]);
+        detector.update(rt, &multi);
+        while !detector.is_ready() {
+            assert!(std::time::Instant::now() < deadline, "models never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            detector.update(rt, &multi);
+        }
+        assert_eq!(
+            detector.detect_mismatch("Quelle est ma position ?", arrstr!("en")),
+            Some(arrstr!("fr"))
         );
     }
 

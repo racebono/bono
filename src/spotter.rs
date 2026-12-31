@@ -111,6 +111,9 @@ impl Raised {
             Some(millis) if self.text == LAP_TIME => {
                 text.replacen("{}", &lap_time(millis, lang), 1)
             }
+            Some(number) if self.text == "rain likely in about {} minutes" => {
+                pluralize_rain_minutes(lang, number, text).replacen("{}", &number.to_string(), 1)
+            }
             Some(number) => text.replacen("{}", &number.to_string(), 1),
             None => text.to_owned(),
         }
@@ -120,6 +123,29 @@ impl Raised {
     fn said_again(&self) -> bool {
         self.text != LAP_TIME
     }
+}
+
+/// Adjusts the genitive-plural minute noun in `call.rain_in_minutes` for Slavic languages whose
+/// 2–4 (and Slovenian dual) counts take a distinct form.
+fn pluralize_rain_minutes(lang: ArrayStr<2>, minutes: i64, template: &str) -> String {
+    let n = minutes.unsigned_abs();
+    let last_two = n % 100;
+    let last = n % 10;
+    let paucal = (2..=4).contains(&last) && !(12..=14).contains(&last_two);
+    let (from, to) = match &*lang {
+        "ru" if last == 1 && last_two != 11 => ("минут", "минуту"),
+        "ru" if paucal => ("минут", "минуты"),
+        "uk" if last == 1 && last_two != 11 => ("хвилин", "хвилину"),
+        "uk" if paucal => ("хвилин", "хвилини"),
+        "pl" if paucal => ("minut", "minuty"),
+        "cs" if (2..=4).contains(&n) => ("minut", "minuty"),
+        "sk" if (2..=4).contains(&n) => ("minút", "minúty"),
+        "sl" if last_two == 1 => ("minut", "minuto"),
+        "sl" if last_two == 2 => ("minut", "minuti"),
+        "sl" if (3..=4).contains(&last_two) => ("minut", "minute"),
+        _ => return template.to_owned(),
+    };
+    template.replacen(from, to, 1)
 }
 
 /// A lap time to the tenth, as it's said: "1 42.3" (one forty-two point three), with `lang`'s
@@ -5763,8 +5789,9 @@ mod tests {
         );
         assert_eq!(call(102_349).words(arrstr!("ca")), "temps de volta 1 42,3");
         assert_eq!(call(102_349).words(arrstr!("it")), "tempo sul giro 1 42,3");
+        assert_eq!(call(102_349).words(arrstr!("fr")), "temps au tour 1 42,3");
         // Without a translation, in English, read with the voice's own decimal separator
-        assert_eq!(call(102_349).words(arrstr!("fr")), "lap time 1 42,3");
+        assert_eq!(call(102_349).words(arrstr!("tr")), "lap time 1 42,3");
         assert!(!call(102_349).said_again());
     }
 
@@ -5917,9 +5944,39 @@ mod tests {
             call.words(arrstr!("es")),
             "probable lluvia en unos 4 minutos"
         );
-        assert_eq!(call.words(arrstr!("fr")), "rain likely in about 4 minutes");
+        assert_eq!(
+            call.words(arrstr!("fr")),
+            "pluie probable dans environ 4 minutes"
+        );
+        assert_eq!(call.words(arrstr!("tr")), "rain likely in about 4 minutes");
         assert_eq!(translate("car left", arrstr!("es")), "coche a la izquierda");
         assert_eq!(translate("car left", arrstr!("ca")), "cotxe a l'esquerra");
+    }
+
+    #[test]
+    fn pluralizes_rain_minutes_in_slavic_languages() {
+        let rain = |n, lang| {
+            Raised {
+                text: "rain likely in about {} minutes",
+                number: Some(n),
+                urgent: false,
+                session_time: 0.0,
+            }
+            .words(lang)
+        };
+        assert_eq!(rain(2, arrstr!("ru")), "дождь вероятен примерно через 2 минуты");
+        assert_eq!(rain(5, arrstr!("ru")), "дождь вероятен примерно через 5 минут");
+        assert_eq!(rain(2, arrstr!("uk")), "дощ імовірний приблизно за 2 хвилини");
+        assert_eq!(rain(5, arrstr!("uk")), "дощ імовірний приблизно за 5 хвилин");
+        assert_eq!(rain(2, arrstr!("pl")), "możliwy deszcz za około 2 minuty");
+        assert_eq!(rain(5, arrstr!("pl")), "możliwy deszcz za około 5 minut");
+        assert_eq!(rain(3, arrstr!("cs")), "pravděpodobný déšť za asi 3 minuty");
+        assert_eq!(rain(5, arrstr!("cs")), "pravděpodobný déšť za asi 5 minut");
+        assert_eq!(rain(4, arrstr!("sk")), "pravdepodobný dážď asi za 4 minúty");
+        assert_eq!(rain(5, arrstr!("sk")), "pravdepodobný dážď asi za 5 minút");
+        assert_eq!(rain(2, arrstr!("sl")), "verjeten dež čez približno 2 minuti");
+        assert_eq!(rain(3, arrstr!("sl")), "verjeten dež čez približno 3 minute");
+        assert_eq!(rain(5, arrstr!("sl")), "verjeten dež čez približno 5 minut");
     }
 
     #[tokio::test]

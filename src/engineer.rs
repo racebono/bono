@@ -118,8 +118,9 @@ pub struct Engineer {
     /// The language the pilot last asked in, if they have: questions whose language is unclear are
     /// answered in it
     last_lang: Option<ArrayStr<2>>,
-    /// Language for which a mismatch notice has already been shown, so we don't repeat it every turn
-    mismatch_noticed: Option<ArrayStr<2>>,
+    /// `(detected, detected_has_voice, expected)` for which a mismatch notice was already shown in
+    /// this session, so we don't repeat it every turn while still notifying if config changes
+    mismatch_noticed: Option<(ArrayStr<2>, bool, ArrayStr<2>)>,
     /// Which language typed questions are in (the model answers in the pilot's language)
     languages: LanguageDetector,
     /// The tool for the recording the running simulator has, from the moment it has one: its
@@ -992,6 +993,9 @@ impl Engineer {
     /// (unless replies are explicitly pinned via `spoken_language`).
     fn check_language_mismatch(&mut self, config: &Config, text: &str, expected: ArrayStr<2>) {
         let expected = language::voice_code(expected);
+        if !language::told_apart(expected) {
+            return;
+        }
         let (has_reply_pin, has_voice, heard_matches) = {
             let raw = config.get();
             (
@@ -1006,18 +1010,19 @@ impl Engineer {
         let Some(detected) = self.languages.detect_mismatch(text, expected) else {
             return;
         };
-        if self.mismatch_noticed == Some(detected) {
+        let detected_has_voice = config.get().voices().contains_key(&detected);
+        let key = (detected, detected_has_voice, expected);
+        if self.mismatch_noticed == Some(key) {
             return;
         }
-        let detected_has_voice = config.get().voices().contains_key(&detected);
         if !detected_has_voice {
-            self.mismatch_noticed = Some(detected);
+            self.mismatch_noticed = Some(key);
             self.notice(t!(
                 "engineer.language_mismatch_no_voice",
                 language = language::ui_name(detected)
             ));
         } else if heard_matches {
-            self.mismatch_noticed = Some(detected);
+            self.mismatch_noticed = Some(key);
             self.notice(t!(
                 "engineer.language_mismatch_heard",
                 language = language::ui_name(detected),
@@ -1119,6 +1124,7 @@ impl Engineer {
             lease.end();
         }
         self.new_session = true;
+        self.mismatch_noticed = None;
         self.clear_requests();
         // About the conversation that's over
         self.unheard.clear();
@@ -1463,7 +1469,15 @@ impl Engineer {
         synth: &mut Synthesizer,
         question: String,
     ) {
-        let heard = *config.get().heard_language();
+        let (heard, sole_voice) = {
+            let raw = config.get();
+            let voices = raw.voices();
+            let sole = (voices.len() == 1).then(|| *voices.keys().next().unwrap());
+            (*raw.heard_language(), sole)
+        };
+        if let Some(expected) = heard.or(sole_voice) {
+            self.check_language_mismatch(config, &question, expected);
+        }
         let lang = heard.or_else(|| self.question_language(config, &question));
         self.ask(rt, sim, config, synth, question, lang, None);
     }
@@ -3090,6 +3104,34 @@ mod tests {
             .filter(|e| e.speaker == Speaker::Notice && e.text.contains("French"))
             .count();
         assert_eq!(notices, 1);
+
+        // Installing a French voice while `heard_language` stays pinned to English triggers the
+        // follow-up notice about `Heard language`, and typing in French checks mismatch too.
+        config.update(|raw| {
+            raw.set_voice(rt, arrstr!("fr"), camino::Utf8PathBuf::from("fr.onnx"), &mut synth);
+        });
+        while !engineer.languages.is_ready() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            engineer.languages.update(rt, config.get().voices());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engineer.ask_text(rt, None, &config, &mut synth, FRENCH.to_owned());
+        let notices_after = engineer
+            .chat
+            .iter()
+            .filter(|e| e.speaker == Speaker::Notice && e.text.contains("French"))
+            .count();
+        assert_eq!(notices_after, 2);
+
+        // Starting a new session resets mismatch suppression
+        engineer.new_session();
+        engineer.ask_text(rt, None, &config, &mut synth, FRENCH.to_owned());
+        let notices_after_reset = engineer
+            .chat
+            .iter()
+            .filter(|e| e.speaker == Speaker::Notice && e.text.contains("French"))
+            .count();
+        assert_eq!(notices_after_reset, 3);
         engineer.stop();
     }
 
