@@ -1567,7 +1567,9 @@ impl StrategyController {
                 // Only a save `FuelSaveTracker` would offer may change the brief.
                 let winning_advisory = (tick.auto_fuel_saving
                     != crate::config::AutoFuelSaving::Off
-                    && self.fuel_tracker.state() != super::fuel_tracker::FuelSaveState::BackedOff)
+                    && !self
+                        .fuel_tracker
+                        .stays_quiet_in(new_stint, tick.orders.accept_save_plan))
                     .then(|| fresh_strategy.and_then(|s| s.advisory_save.as_ref()))
                     .flatten()
                     .filter(|p| {
@@ -1685,6 +1687,8 @@ impl StrategyController {
                 // about to be spoken by `FuelSaveTracker` under an `Auto` target without an
                 // already-adopted save, suppress a contradictory `"free to push"` pit-exit brief.
                 let defer_push_to_advisory = advisory_non_final_save
+                    && self.clean_green_laps_completed
+                        >= super::fuel_tracker::MIN_GREEN_LAPS_INITIATE
                     && matches!(new_target, super::orders::StintFuelTarget::Auto { .. })
                     && active_save_pct.is_none();
                 let has_brief_content = !defer_push_to_advisory
@@ -9784,6 +9788,7 @@ mod tests {
         for adv_goal in [SaveGoal::CutStopAcrossRace, SaveGoal::BridgeToEvent] {
             let mut ctrl_nf = StrategyController::new(ProactiveThresholds::default());
             let _ = ctrl_nf.tick(&pit_in);
+            ctrl_nf.clean_green_laps_completed = 20;
             let mut exit_nf = exit.clone();
             exit_nf.live_margin_laps = Some(-25.0);
             exit_nf.close_rival_ahead = None;
@@ -9863,6 +9868,7 @@ mod tests {
         //      Push brief still plays.
         let mut ctrl_noise = StrategyController::new(ProactiveThresholds::default());
         let _ = ctrl_noise.tick(&pit_in);
+        ctrl_noise.clean_green_laps_completed = 20;
         let ev_hold = ctrl_noise.tick(&non_final_exit(12.0, 1, 5.0));
         assert_eq!(brief_action(&ev_hold), None, "{ev_hold:?}");
         let mut gone = non_final_exit(12.0, 1, 5.0);
@@ -9878,8 +9884,8 @@ mod tests {
         // 11d. If the next root confirms it, the tracker speaks the save and the brief stays silent.
         let mut ctrl_conf = StrategyController::new(ProactiveThresholds::default());
         let _ = ctrl_conf.tick(&pit_in);
-        let _ = ctrl_conf.tick(&non_final_exit(12.0, 1, 5.0));
         ctrl_conf.clean_green_laps_completed = 20;
+        let _ = ctrl_conf.tick(&non_final_exit(12.0, 1, 5.0));
         let mut confirmed = non_final_exit(12.0, 2, 5.0);
         confirmed.auto_fuel_saving = crate::config::AutoFuelSaving::Auto;
         confirmed.race.lap = 32;
@@ -9897,23 +9903,58 @@ mod tests {
             "the confirmed save must be spoken: {ev_conf:?}"
         );
 
-        // 12. The pilot cancels the accepted plan in the pit lane, so the tracker is `BackedOff` for
-        //     the new stint and won't speak a save: brief Push instead of waiting for it, and don't
-        //     promise a target on a splash-prone final stint.
+        // 12. The pilot cancels the accepted plan in the pit lane, so the tracker won't speak a save
+        //     in the new stint, whether or not it has ticked since: brief Push instead of waiting
+        //     for it, and don't promise a target on a splash-prone final stint.
         let mut splash_exit = exit.clone();
         splash_exit.strategy.as_mut().unwrap().advisory_save =
             Some(make_adv(SaveGoal::SkipFinalSplash, 4.1, 0.0));
-        for with_save in [non_final_exit(12.0, 1, 5.0), splash_exit] {
+        for (with_save, tracker_ticks_first) in [
+            (non_final_exit(12.0, 2, 5.0), true),
+            (non_final_exit(12.0, 2, 5.0), false),
+            (splash_exit.clone(), true),
+            (splash_exit, false),
+        ] {
             let mut ctrl_cancel = StrategyController::new(ProactiveThresholds::default());
             let mut racing = base_tick(29);
             racing.orders.accept_save_plan = true;
             let _ = ctrl_cancel.tick(&racing);
+            ctrl_cancel.clean_green_laps_completed = 20;
             let _ = ctrl_cancel.tick(&pit_in);
             let mut waiting = with_save.clone();
             waiting.strategy = None;
+            waiting.speech_pending = !tracker_ticks_first;
             let _ = ctrl_cancel.tick(&waiting);
             let ev_cancel = ctrl_cancel.tick(&with_save);
             assert_eq!(brief_action(&ev_cancel), push, "{ev_cancel:?}");
         }
+
+        // 13. Backing off in stint 1 says nothing about stint 2, even if another call kept the
+        //     tracker from ticking since the stop: the brief still waits for the save.
+        let mut ctrl_stale = StrategyController::new(ProactiveThresholds::default());
+        let mut racing = base_tick(28);
+        racing.orders.accept_save_plan = true;
+        let _ = ctrl_stale.tick(&racing);
+        ctrl_stale.clean_green_laps_completed = 20;
+        let _ = ctrl_stale.tick(&base_tick(29));
+        assert_eq!(
+            ctrl_stale.fuel_tracker.state(),
+            super::super::fuel_tracker::FuelSaveState::BackedOff
+        );
+        let _ = ctrl_stale.tick(&pit_in);
+        let mut busy = non_final_exit(12.0, 1, 5.0);
+        busy.strategy = None;
+        busy.speech_pending = true;
+        let _ = ctrl_stale.tick(&busy);
+        let ev_stale = ctrl_stale.tick(&non_final_exit(12.0, 1, 5.0));
+        assert_eq!(brief_action(&ev_stale), None, "{ev_stale:?}");
+
+        // 14. After an early stop the tracker still waits for its green laps, so it won't speak the
+        //     save soon: brief Push now rather than dropping the brief.
+        let mut ctrl_early = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_early.tick(&pit_in);
+        ctrl_early.clean_green_laps_completed = 1;
+        let ev_early = ctrl_early.tick(&non_final_exit(12.0, 1, 5.0));
+        assert_eq!(brief_action(&ev_early), push, "{ev_early:?}");
     }
 }

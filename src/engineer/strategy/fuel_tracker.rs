@@ -577,6 +577,14 @@ impl FuelSaveTracker {
         self.state
     }
 
+    /// Whether the pilot turned saving down for `stint`: it already backed off there, or its next
+    /// tick will see that they cancelled the accepted plan.
+    pub(crate) fn stays_quiet_in(&self, stint: u32, accept_save_plan: bool) -> bool {
+        !accept_save_plan
+            && (self.last_accept_save_plan
+                || (self.stint == stint && self.state == FuelSaveState::BackedOff))
+    }
+
     pub fn is_active(&self) -> bool {
         matches!(
             self.state,
