@@ -762,9 +762,11 @@ impl FuelSaveTracker {
         let driver_target = tick
             .orders
             .resolve_stint_target(current_stint, is_final_stint);
-        let order_changed = self
-            .reemit_driver_target
-            .is_some_and(|prev| prev != driver_target);
+        let accept_revoked = prev_accept_save_plan && !tick.orders.accept_save_plan;
+        let order_changed = accept_revoked
+            || self
+                .reemit_driver_target
+                .is_some_and(|prev| prev != driver_target);
         self.last_resolved_driver_target = Some(driver_target);
         let box_now_leads = tick
             .strategy
@@ -1013,7 +1015,7 @@ impl FuelSaveTracker {
                 }
                 // The pilot cancelled the accepted plan: stay quiet for the rest of the stint, even
                 // if no save was running, so a later one doesn't start against their wish.
-                if prev_accept_save_plan && !tick.orders.accept_save_plan {
+                if accept_revoked {
                     if self.state == FuelSaveState::ActiveAuto {
                         events.push(FuelSaveEvent::SyncAdoption(false));
                     }
@@ -6721,6 +6723,32 @@ mod tests {
             "re-accepting after cancel must exit BackedOff and AutoInitiate: {ev7:?}"
         );
         assert_eq!(tracker2.state(), FuelSaveState::ActiveAuto);
+    }
+
+    #[test]
+    fn cancelling_while_a_dropped_call_waits_to_replay_still_backs_off() {
+        let profile = test_profile();
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let cancelled = DriverStrategyOrders::default();
+        for (state, kind) in [
+            (FuelSaveState::Idle, FuelSaveDropKind::Aborted),
+            (FuelSaveState::TargetBanked, FuelSaveDropKind::TargetBanked),
+        ] {
+            let mut tracker = FuelSaveTracker::new();
+            let mut snap = snap_advisory(400.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+            snap.advisory_save = None;
+            let mode = AutoFuelSaving::Auto;
+            let _ = tracker.tick(&make_tick(5, 0, mode, Some(&snap), &accepted, &profile));
+            tracker.state = state;
+            tracker.rearm_dropped(kind);
+
+            let ev = tracker.tick(&make_tick(6, 0, mode, Some(&snap), &cancelled, &profile));
+            assert!(ev.is_empty(), "{kind:?}: {ev:?}");
+            assert_eq!(tracker.state(), FuelSaveState::BackedOff, "{kind:?}");
+        }
     }
 
     #[test]

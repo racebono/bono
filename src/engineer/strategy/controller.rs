@@ -1592,12 +1592,6 @@ impl StrategyController {
                                     .is_some()
                             )
                     });
-                let advisory_cuts_stop = |p: &PlanSummary| {
-                    plain_stay.is_none_or(|st| {
-                        st.expected.stops_mean - p.expected.stops_mean
-                            >= super::fuel_tracker::ACCEPT_SAVE_MIN_STOPS_CUT
-                    })
-                };
                 let advisory_skips_splash = winning_advisory.is_some_and(|p| {
                     matches!(
                         p.r#move,
@@ -1605,19 +1599,9 @@ impl StrategyController {
                             goal: SaveGoal::SkipFinalSplash,
                             ..
                         }
-                    ) && advisory_cuts_stop(p)
+                    )
                 });
-                let advisory_non_final_save = winning_advisory.is_some_and(|p| match p.r#move {
-                    Move::StayOutSave {
-                        goal: SaveGoal::CutStopAcrossRace,
-                        ..
-                    } => advisory_cuts_stop(p),
-                    Move::StayOutSave {
-                        goal: SaveGoal::BridgeToEvent,
-                        ..
-                    } => true,
-                    _ => false,
-                });
+                let advisory_non_final_save = winning_advisory.is_some() && !advisory_skips_splash;
                 // Flag-relative `live_margin_laps` is only meaningful on the final stint (or when
                 // a winning feasible `SkipFinalSplash` advisory can stretch this stint to the
                 // flag); on non-final stints of a multi-stop race it is a huge negative deficit.
@@ -1956,6 +1940,9 @@ impl StrategyController {
                     return None;
                 };
                 if tick.auto_fuel_saving == AutoFuelSaving::Off
+                    || self
+                        .fuel_tracker
+                        .stays_quiet_in(1, tick.orders.accept_save_plan)
                     || super::fuel_tracker::goal_blocked_by_push(&tick.orders, 1, *goal)
                     || !matches!(
                         goal,
@@ -8782,6 +8769,28 @@ mod tests {
             "expected RacePlanBrief at lap 3, got {ev:?}"
         );
 
+        // Once the pilot accepted and cancelled a save, the brief no longer suggests one.
+        let mut ctrl_cancelled = StrategyController::new(ProactiveThresholds::default());
+        let mut accepted = base_tick(1);
+        accepted.orders.accept_save_plan = true;
+        let _ = ctrl_cancelled.tick(&accepted);
+        let _ = ctrl_cancelled.tick(&base_tick(2));
+        let ev = ctrl_cancelled.tick(&t3);
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(StrategySpeech {
+                    kind: StrategySpeechKind::RacePlanBrief {
+                        stops: 2,
+                        save_option_pct: None,
+                        ..
+                    },
+                    ..
+                })
+            )),
+            "{ev:?}"
+        );
+
         // Does not repeat on lap 4.
         let mut t4 = t3.clone();
         t4.race.lap = 4;
@@ -9691,14 +9700,14 @@ mod tests {
             "AutoFuelSaving::Off must not emit ManageFuel: {ev_off:?}"
         );
 
-        // 7. Advisory SkipFinalSplash that cuts no stop (e.g. mandatory rain stop on both plans:
-        //    StayOut stops_mean = 1.0, adv stops_mean = 1.0) must NOT emit ManageFuel.
+        // 7. A SkipFinalSplash too weak for the tracker to offer (1.5 s) must NOT emit ManageFuel,
+        //    while one it will offer must, even if it cuts only 0.20 stops on average.
         let mut ctrl_nocut = StrategyController::new(ProactiveThresholds::default());
         let _ = ctrl_nocut.tick(&pit_in);
         let mut exit_nocut = exit.clone();
         exit_nocut.close_rival_ahead = None;
         let mut nocut_adv = make_adv(SaveGoal::SkipFinalSplash, 4.1, 0.0);
-        nocut_adv.expected.stops_mean = 1.0;
+        nocut_adv.lead_over_next = Some(lead(1.5));
         exit_nocut.strategy.as_mut().unwrap().advisory_save = Some(nocut_adv);
         let ev_nocut = ctrl_nocut.tick(&exit_nocut);
         assert!(
@@ -9712,7 +9721,28 @@ mod tests {
                     }
                 )
             )),
-            "SkipFinalSplash cutting < 0.25 stops must not emit ManageFuel: {ev_nocut:?}"
+            "SkipFinalSplash the tracker won't offer must not emit ManageFuel: {ev_nocut:?}"
+        );
+        let mut ctrl_small = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_small.tick(&pit_in);
+        let mut exit_small = exit.clone();
+        exit_small.live_margin_laps = Some(0.4);
+        let snap = exit_small.strategy.as_mut().unwrap();
+        snap.plans[0].expected.stops_mean = 0.20;
+        snap.plans[0].follows.as_mut().unwrap().share = 0.20;
+        let ev_small = ctrl_small.tick(&exit_small);
+        assert!(
+            ev_small.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        action: PitExitFuelAction::ManageFuel,
+                        ..
+                    }
+                )
+            )),
+            "a 0.20-stop save the tracker will offer must emit ManageFuel: {ev_small:?}"
         );
 
         // 8. Splash-prone final stint with winning stop-cutting SkipFinalSplash and positive
