@@ -977,7 +977,9 @@ impl FuelSaveTracker {
                     }
                 }
                 if self.state == FuelSaveState::ActiveAuto {
-                    if tick.mode != AutoFuelSaving::Auto && !tick.orders.accept_save_plan {
+                    if !tick.orders.accept_save_plan
+                        && (tick.mode != AutoFuelSaving::Auto || prev_accept_save_plan)
+                    {
                         self.state = FuelSaveState::Idle;
                         self.active_save_pct = None;
                         self.awaiting_adopted_snapshot = false;
@@ -6457,5 +6459,123 @@ mod tests {
             "vanished CutStopAcrossRace with StayOut at 1.20 (push_drop=0.80) must emit TargetBanked, not hang in {:?}!",
             tracker.state()
         );
+    }
+
+    #[test]
+    fn revoking_accept_save_plan_exits_active_auto_in_auto_mode() {
+        let profile = test_profile();
+        let mut tracker = FuelSaveTracker::new();
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+
+        // In default Auto mode, accept an 8% / +1.5 s save that Auto would NOT initiate itself
+        // (> AUTO_MAX_SAVE_PCT = 6.0 and < AUTO_MIN_GAIN_S = 8.0).
+        let stop22 = Some(StopForecast {
+            share: 0.99,
+            lap_p10: 21,
+            lap_median: 22,
+            lap_p90: 23,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        });
+        let stop29 = Some(StopForecast {
+            share: 0.99,
+            lap_p10: 28,
+            lap_median: 29,
+            lap_p90: 30,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        });
+        let mut stay = plan_summary(Move::StayOut, 0.0, 0.0, 0, stop22);
+        stay.expected.stops_mean = 2.0;
+        let mut save = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 8.0),
+            },
+            0.0,
+            1.5,
+            2,
+            stop29,
+        );
+        save.expected.stops_mean = 1.0;
+        let snap = StrategySnapshot {
+            at_s: 400.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![save, stay],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+
+        let ev_init = tracker.tick(&make_tick(
+            4,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap),
+            &accepted,
+            &profile,
+        ));
+        assert!(
+            ev_init
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "accept_save_plan should initiate 8% / +1.5 s save: {ev_init:?}"
+        );
+        assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+
+        // Pilot cancels the accepted saving plan while still in default Auto mode:
+        // must immediately exit ActiveAuto -> Idle and emit SyncAdoption(false).
+        let cancelled = DriverStrategyOrders::default();
+        let mut snap2 = snap.clone();
+        snap2.at_s = 500.0;
+        snap2.root_lap = 5;
+        let ev_cancel = tracker.tick(&make_tick(
+            5,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap2),
+            &cancelled,
+            &profile,
+        ));
+        assert!(
+            ev_cancel
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::SyncAdoption(false))),
+            "revoking accept_save_plan in Auto mode must emit SyncAdoption(false): {ev_cancel:?}"
+        );
+        assert_eq!(
+            tracker.state(),
+            FuelSaveState::Idle,
+            "revoking accept_save_plan in Auto mode must exit ActiveAuto"
+        );
+
+        // Subsequent tick in Auto mode with the same 8% / +1.5 s save must stay Idle (below Auto gates).
+        let mut snap3 = snap;
+        snap3.at_s = 600.0;
+        snap3.root_lap = 6;
+        let ev_after = tracker.tick(&make_tick(
+            6,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap3),
+            &cancelled,
+            &profile,
+        ));
+        assert!(
+            !ev_after
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "8% / +1.5 s save must not re-initiate under Auto gates after cancel: {ev_after:?}"
+        );
+        assert_eq!(tracker.state(), FuelSaveState::Idle);
     }
 }

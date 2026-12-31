@@ -404,8 +404,13 @@ fn apply_args(
     if args.clear_all {
         *orders = DriverStrategyOrders::default();
     }
-    let stint_fuel_unchanged = matches!(args.stint_fuel, Patch::Unchanged);
-    let default_fuel_set = matches!(args.default_fuel, Patch::Set(_));
+    let mut current_stint_fuel_set = false;
+    let default_fuel_set = matches!(
+        args.default_fuel,
+        Patch::Set(ref arg)
+            if !matches!(arg.mode, FuelMode::Clear)
+                && !(matches!(arg.mode, FuelMode::Auto) && arg.value.is_none())
+    );
     let final_stint_fuel_set = matches!(
         args.final_stint_fuel,
         Patch::Set(ref arg) if !matches!(arg.mode, FuelMode::Clear)
@@ -421,9 +426,15 @@ fn apply_args(
                 }
                 match parse_fuel_target(entry.mode, entry.value)? {
                     Some(target) => {
+                        if stint == current_stint {
+                            current_stint_fuel_set = true;
+                        }
                         orders.stint_fuel.insert(stint, target);
                     }
                     None => {
+                        if stint == current_stint {
+                            current_stint_fuel_set = false;
+                        }
                         orders.stint_fuel.remove(&stint);
                     }
                 }
@@ -445,17 +456,18 @@ fn apply_args(
                 parse_fuel_target(arg.mode, arg.value)?.unwrap_or_default();
         }
     }
-    let race_wide_replaces_pin = default_fuel_set
+    let default_governs_stint = !is_final_stint || orders.final_stint_fuel.is_none();
+    let race_wide_replaces_pin = (default_fuel_set && default_governs_stint)
         || (final_stint_fuel_set
             && (is_final_stint || matches!(orders.default_fuel, StintFuelTarget::Auto { .. })));
     match args.accept_save_plan {
         Patch::Unchanged => {
-            // If race-wide default/final fuel was explicitly updated without touching stint_fuel
-            // or enabling accept_save_plan, clear a synthetic bare Auto override on current_stint
-            // so the new race-wide order takes effect immediately (unless final_stint_fuel was
-            // updated while default_fuel is already non-Auto, which would expose the older default
-            // on a non-final stint).
-            if stint_fuel_unchanged
+            // If race-wide default/final fuel was explicitly updated without explicitly setting
+            // current_stint fuel or enabling accept_save_plan, clear a synthetic bare Auto
+            // override on current_stint so the new race-wide order takes effect immediately
+            // (unless the updated field does not govern current_stint and clearing would expose
+            // an older race-wide pin).
+            if !current_stint_fuel_set
                 && race_wide_replaces_pin
                 && orders.stint_fuel.get(&current_stint)
                     == Some(&StintFuelTarget::Auto { max_save_pct: None })
@@ -465,7 +477,7 @@ fn apply_args(
         }
         Patch::Clear | Patch::Set(false) => {
             orders.accept_save_plan = false;
-            if stint_fuel_unchanged
+            if !current_stint_fuel_set
                 && orders.stint_fuel.get(&current_stint)
                     == Some(&StintFuelTarget::Auto { max_save_pct: None })
             {
@@ -475,11 +487,11 @@ fn apply_args(
         Patch::Set(true) => {
             orders.accept_save_plan = true;
             // Clear any stale current-stint fuel pin (e.g. a weak SavePct or Push after
-            // WeakSaveOrder / OrderConflict / AutoBackoff) unless this call explicitly sets
-            // stint_fuel alongside accept_save_plan. If a race-wide default_fuel / final_stint_fuel
-            // pin still resolves non-Auto on this stint, override the current stint to Auto so the
-            // accepted live save plan actually takes effect.
-            if stint_fuel_unchanged {
+            // WeakSaveOrder / OrderConflict / AutoBackoff) unless this call explicitly sets a
+            // target on current_stint alongside accept_save_plan. If a race-wide default_fuel /
+            // final_stint_fuel pin still resolves non-Auto on this stint, override the current
+            // stint to Auto so the accepted live save plan actually takes effect.
+            if !current_stint_fuel_set {
                 orders.stint_fuel.remove(&current_stint);
                 let still_pinned = !matches!(
                     orders.resolve_stint_target(current_stint, false),
@@ -1044,7 +1056,7 @@ mod tests {
         //    default_fuel=Push must behave identically to `null` (preserving the synthetic Auto
         //    pin in both two-call and same-call flows so default_fuel=Push does not shadow
         //    accept_save_plan).
-        engineer.set_strategy_and_stint_for_test(2, final_stint_snap);
+        engineer.set_strategy_and_stint_for_test(2, final_stint_snap.clone());
         hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
         hard_tool
             .handle(json!({
@@ -1086,6 +1098,155 @@ mod tests {
             engineer.orders().resolve_stint_target(2, true),
             StintFuelTarget::default(),
             "same-call accept_save_plan + final_stint_fuel clear on final stint 2 must keep stint 2 Auto over default_fuel=Push"
+        );
+
+        // 5. On final stint 2 with final_stint_fuel set, updating/resetting default_fuel
+        //    (`auto`, `clear`, or `push`) must NOT clear/skip the synthetic Auto pin and expose
+        //    the older final_stint_fuel!
+        for mode in ["auto", "clear", "push"] {
+            // Two-call
+            hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+            hard_tool
+                .handle(json!({
+                    "default_fuel": { "mode": "push" },
+                    "final_stint_fuel": { "mode": "save_pct", "value": 4.0 }
+                }))
+                .await
+                .unwrap();
+            easy_tool
+                .handle(json!({ "accept_save_plan": true }))
+                .await
+                .unwrap();
+            hard_tool
+                .handle(json!({ "default_fuel": { "mode": mode } }))
+                .await
+                .unwrap();
+            assert_eq!(
+                engineer.orders().resolve_stint_target(2, true),
+                StintFuelTarget::default(),
+                "follow-up default_fuel={mode} on final stint 2 must not expose older final_stint_fuel"
+            );
+
+            // Same-call
+            hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+            hard_tool
+                .handle(json!({
+                    "default_fuel": { "mode": "push" },
+                    "final_stint_fuel": { "mode": "push" }
+                }))
+                .await
+                .unwrap();
+            hard_tool
+                .handle(json!({
+                    "accept_save_plan": true,
+                    "default_fuel": { "mode": mode }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                engineer.orders().resolve_stint_target(2, true),
+                StintFuelTarget::default(),
+                "same-call accept_save_plan + default_fuel={mode} on final stint 2 must not expose older final_stint_fuel=Push"
+            );
+        }
+
+        // 6. Passing `stint_fuel` clear (`[{"mode": "clear"}]` or `null`) or a future-stint entry
+        //    alongside `accept_save_plan: true` must still clear/unpin `current_stint` over
+        //    `default_fuel = Push` or a stale current-stint `SavePct`!
+        let mut non_final_snap = final_stint_snap;
+        non_final_snap.root_pit_stops = 0; // stint 1
+        non_final_snap.plans[0].follows = Some(crate::engineer::strategy::search::StopForecast {
+            share: 0.99,
+            lap_p10: 28,
+            lap_median: 29,
+            lap_p90: 30,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: crate::engineer::strategy::search::StopTyreAction::Keep,
+        });
+        engineer.set_strategy_and_stint_for_test(1, non_final_snap);
+
+        // 6a. Clear current stint + accept_save_plan under default_fuel=Push
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({
+                "default_fuel": { "mode": "push" },
+                "stint_fuel": [{ "stint": 1, "mode": "save_pct", "value": 3.9 }]
+            }))
+            .await
+            .unwrap();
+        easy_tool
+            .handle(json!({
+                "accept_save_plan": true,
+                "stint_fuel": [{ "mode": "clear" }]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(1, false),
+            StintFuelTarget::default(),
+            "accept_save_plan + stint_fuel clear must insert synthetic Auto pin over default_fuel=Push"
+        );
+
+        // 6b. `stint_fuel: null` + accept_save_plan under default_fuel=Push
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({ "default_fuel": { "mode": "push" } }))
+            .await
+            .unwrap();
+        hard_tool
+            .handle(json!({
+                "accept_save_plan": true,
+                "stint_fuel": null
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(1, false),
+            StintFuelTarget::default(),
+            "accept_save_plan + stint_fuel: null must insert synthetic Auto pin over default_fuel=Push"
+        );
+
+        // 6c. Future stint 2 Push + accept_save_plan on stint 1 under stale SavePct(3.9) & default_fuel=Push
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({
+                "default_fuel": { "mode": "push" },
+                "stint_fuel": [{ "stint": 1, "mode": "save_pct", "value": 3.9 }]
+            }))
+            .await
+            .unwrap();
+        hard_tool
+            .handle(json!({
+                "accept_save_plan": true,
+                "stint_fuel": [{ "stint": 2, "mode": "push" }]
+            }))
+            .await
+            .unwrap();
+        let o_fut = engineer.orders();
+        assert_eq!(
+            o_fut.resolve_stint_target(1, false),
+            StintFuelTarget::default(),
+            "accept_save_plan + future stint 2 Push must unpin stint 1 to Auto: {o_fut:?}"
+        );
+        assert_eq!(
+            o_fut.resolve_stint_target(2, false),
+            StintFuelTarget::Push,
+            "future stint 2 Push must be preserved: {o_fut:?}"
+        );
+
+        // 6d. Cancelling accept_save_plan alongside a future stint 2 entry must clean up stint 1 pin
+        hard_tool
+            .handle(json!({
+                "accept_save_plan": false,
+                "stint_fuel": [{ "stint": 2, "mode": "save_pct", "value": 5.0 }]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(1, false),
+            StintFuelTarget::Push,
+            "cancelling accept_save_plan alongside future stint 2 entry must restore default_fuel=Push on stint 1"
         );
     }
 }
