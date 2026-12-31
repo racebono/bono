@@ -980,7 +980,12 @@ impl FuelSaveTracker {
                     if !tick.orders.accept_save_plan
                         && (tick.mode != AutoFuelSaving::Auto || prev_accept_save_plan)
                     {
-                        self.state = FuelSaveState::Idle;
+                        self.state = if prev_accept_save_plan {
+                            self.backed_off_saw_push = false;
+                            FuelSaveState::BackedOff
+                        } else {
+                            FuelSaveState::Idle
+                        };
                         self.active_save_pct = None;
                         self.awaiting_adopted_snapshot = false;
                         self.adopted_snap_at_s = None;
@@ -6554,11 +6559,11 @@ mod tests {
         );
         assert_eq!(
             tracker.state(),
-            FuelSaveState::Idle,
-            "revoking accept_save_plan in Auto mode must exit ActiveAuto"
+            FuelSaveState::BackedOff,
+            "revoking accept_save_plan in Auto mode must exit ActiveAuto into BackedOff"
         );
 
-        // Subsequent tick in Auto mode with the same 8% / +1.5 s save must stay Idle (below Auto gates).
+        // Subsequent tick in Auto mode with the same 8% / +1.5 s save must stay BackedOff.
         let mut snap3 = snap;
         snap3.at_s = 600.0;
         snap3.root_lap = 6;
@@ -6574,8 +6579,126 @@ mod tests {
             !ev_after
                 .iter()
                 .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
-            "8% / +1.5 s save must not re-initiate under Auto gates after cancel: {ev_after:?}"
+            "8% / +1.5 s save must not re-initiate after cancel: {ev_after:?}"
         );
-        assert_eq!(tracker.state(), FuelSaveState::Idle);
+        assert_eq!(tracker.state(), FuelSaveState::BackedOff);
+
+        // Also test a 4.0% / +12.0 s save that DOES clear Auto's gain & pct gates: revoking
+        // accept_save_plan must stay BackedOff and NOT restart AutoInitiate on subsequent ticks,
+        // while re-accepting exits BackedOff cleanly!
+        let mut tracker2 = FuelSaveTracker::new();
+        let mut save_strong = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 4.0),
+            },
+            0.0,
+            12.0,
+            2,
+            snap3.plans[0].follows.clone(),
+        );
+        save_strong.expected.stops_mean = 1.0;
+        let mut stay_strong = snap3.plans[1].clone();
+        stay_strong.expected.stops_mean = 2.0;
+        let snap_strong_init = StrategySnapshot {
+            at_s: 400.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![save_strong.clone(), stay_strong.clone()],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut tk4 = make_tick(
+            4,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap_strong_init),
+            &accepted,
+            &profile,
+        );
+        tk4.clean_green_laps_completed = 4;
+        assert!(
+            tracker2
+                .tick(&tk4)
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. }))
+        );
+        assert_eq!(tracker2.state(), FuelSaveState::ActiveAuto);
+
+        // Revoke accept_save_plan -> must enter BackedOff with SyncAdoption(false).
+        let mut snap_strong_cancel = snap_strong_init.clone();
+        snap_strong_cancel.at_s = 500.0;
+        snap_strong_cancel.root_lap = 5;
+        let mut tk5 = make_tick(
+            5,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap_strong_cancel),
+            &cancelled,
+            &profile,
+        );
+        tk5.clean_green_laps_completed = 5;
+        let ev5 = tracker2.tick(&tk5);
+        assert!(
+            ev5.iter()
+                .any(|e| matches!(e, FuelSaveEvent::SyncAdoption(false))),
+            "revoking strong accepted save must emit SyncAdoption(false): {ev5:?}"
+        );
+        assert_eq!(tracker2.state(), FuelSaveState::BackedOff);
+
+        // Subsequent advisory snapshot with held_for=2 passing all Auto gates must NOT restart!
+        let snap_strong_adv = StrategySnapshot {
+            at_s: 600.0,
+            root_lap: 6,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay_strong.clone()],
+            advisory_save: Some(save_strong.clone()),
+            rivals: Vec::new(),
+        };
+        let mut tk6 = make_tick(
+            6,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap_strong_adv),
+            &cancelled,
+            &profile,
+        );
+        tk6.clean_green_laps_completed = 6;
+        let ev6 = tracker2.tick(&tk6);
+        assert!(
+            !ev6.iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "strong 4% / +12 s save must NOT restart AutoInitiate after explicit revoke: {ev6:?}"
+        );
+        assert_eq!(tracker2.state(), FuelSaveState::BackedOff);
+
+        // Re-accepting exits BackedOff cleanly and re-initiates ActiveAuto.
+        let mut snap_reaccept = snap_strong_adv;
+        snap_reaccept.at_s = 700.0;
+        snap_reaccept.root_lap = 7;
+        let mut tk7 = make_tick(
+            7,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap_reaccept),
+            &accepted,
+            &profile,
+        );
+        tk7.clean_green_laps_completed = 7;
+        let ev7 = tracker2.tick(&tk7);
+        assert!(
+            ev7.iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "re-accepting after cancel must exit BackedOff and AutoInitiate: {ev7:?}"
+        );
+        assert_eq!(tracker2.state(), FuelSaveState::ActiveAuto);
     }
 }

@@ -1556,30 +1556,49 @@ impl StrategyController {
             if !has_speech_now && !needs_final_stint_snap && !waiting_for_strategy {
                 let plain_stay = fresh_strategy
                     .and_then(|s| s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut)));
-                let advisory_skips_splash = tick.auto_fuel_saving
-                    != crate::config::AutoFuelSaving::Off
-                    && fresh_strategy
-                        .and_then(|s| s.advisory_save.as_ref())
-                        .is_some_and(|p| {
-                            p.held_for > 0
-                                && p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
-                                && matches!(
-                                    p.r#move,
-                                    Move::StayOutSave {
-                                        goal: SaveGoal::SkipFinalSplash,
-                                        ..
-                                    }
-                                )
-                                && plain_stay.is_none_or(|st| {
-                                    st.expected.stops_mean - p.expected.stops_mean
-                                        >= super::fuel_tracker::ACCEPT_SAVE_MIN_STOPS_CUT
-                                })
-                                && !super::fuel_tracker::goal_blocked_by_push(
-                                    &tick.orders,
-                                    new_stint,
-                                    SaveGoal::SkipFinalSplash,
-                                )
-                        });
+                let winning_advisory = (tick.auto_fuel_saving
+                    != crate::config::AutoFuelSaving::Off)
+                    .then(|| fresh_strategy.and_then(|s| s.advisory_save.as_ref()))
+                    .flatten()
+                    .filter(|p| {
+                        p.held_for > 0
+                            && p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
+                            && matches!(
+                                p.r#move,
+                                Move::StayOutSave { goal, .. }
+                                    if !super::fuel_tracker::goal_blocked_by_push(
+                                        &tick.orders,
+                                        new_stint,
+                                        goal,
+                                    )
+                            )
+                    });
+                let advisory_cuts_stop = |p: &PlanSummary| {
+                    plain_stay.is_none_or(|st| {
+                        st.expected.stops_mean - p.expected.stops_mean
+                            >= super::fuel_tracker::ACCEPT_SAVE_MIN_STOPS_CUT
+                    })
+                };
+                let advisory_skips_splash = winning_advisory.is_some_and(|p| {
+                    matches!(
+                        p.r#move,
+                        Move::StayOutSave {
+                            goal: SaveGoal::SkipFinalSplash,
+                            ..
+                        }
+                    ) && advisory_cuts_stop(p)
+                });
+                let advisory_non_final_save = winning_advisory.is_some_and(|p| match p.r#move {
+                    Move::StayOutSave {
+                        goal: SaveGoal::CutStopAcrossRace,
+                        ..
+                    } => advisory_cuts_stop(p),
+                    Move::StayOutSave {
+                        goal: SaveGoal::BridgeToEvent,
+                        ..
+                    } => true,
+                    _ => false,
+                });
                 let is_final_stint =
                     super::fuel_tracker::active_stay_plan(&tick.orders, fresh_strategy)
                         .is_some_and(super::fuel_tracker::plan_reaches_flag);
@@ -1649,12 +1668,19 @@ impl StrategyController {
                     tick.close_rival_ahead.as_ref(),
                     tick.close_rival_behind.as_ref(),
                 );
-                let has_brief_content = had_prev_order
-                    || new_target != super::orders::StintFuelTarget::default()
-                    || margin_laps.is_some()
-                    || advisory_skips_splash
-                    || close_rival.is_some()
-                    || active_save_pct.is_some();
+                // When a winning non-final save advisory (`CutStopAcrossRace`/`BridgeToEvent`) is
+                // about to be spoken by `FuelSaveTracker` under an `Auto` target without an
+                // already-adopted save, suppress a contradictory `"free to push"` pit-exit brief.
+                let defer_push_to_advisory = advisory_non_final_save
+                    && matches!(new_target, super::orders::StintFuelTarget::Auto { .. })
+                    && active_save_pct.is_none();
+                let has_brief_content = !defer_push_to_advisory
+                    && (had_prev_order
+                        || new_target != super::orders::StintFuelTarget::default()
+                        || margin_laps.is_some()
+                        || advisory_skips_splash
+                        || close_rival.is_some()
+                        || active_save_pct.is_some());
                 // Always consume the pending pit-exit brief once hold conditions pass (with or
                 // without brief content) so an empty non-final exit cannot fire a stale "Pit exit:"
                 // call many laps later when a rival eventually closes within 5 s.
@@ -9719,6 +9745,44 @@ mod tests {
                     )
                 )),
                 "35%-splash final stint with winning SkipFinalSplash and margin {margin_opt:?} must emit ManageFuel: {ev_band:?}"
+            );
+        }
+
+        // 10. Non-final stint with a winning stop-cutting CutStopAcrossRace or BridgeToEvent
+        //     advisory (`held_for > 0`, `p_dry <= 0.015`, `Auto`/`Propose`) AND a close rival
+        //     must NOT emit a contradictory `PitExitBrief { Push }` before `FuelSaveTracker`
+        //     speaks the save call!
+        for adv_goal in [SaveGoal::CutStopAcrossRace, SaveGoal::BridgeToEvent] {
+            let mut ctrl_nf = StrategyController::new(ProactiveThresholds::default());
+            let _ = ctrl_nf.tick(&pit_in);
+            let mut exit_nf = exit.clone();
+            exit_nf.live_margin_laps = Some(-25.0);
+            exit_nf.close_rival_ahead = None;
+            exit_nf.close_rival_behind = Some(("Rabin".into(), 1.2));
+            let mut stay2 = make_splash_stay();
+            stay2.expected.stops_mean = 2.0;
+            let mut adv = make_adv(adv_goal, 5.0, 0.0);
+            adv.held_for = 1;
+            adv.expected.stops_mean = if adv_goal == SaveGoal::CutStopAcrossRace {
+                1.0
+            } else {
+                2.0
+            };
+            exit_nf.strategy.as_mut().unwrap().plans = vec![stay2];
+            exit_nf.strategy.as_mut().unwrap().advisory_save = Some(adv);
+            let ev_nf = ctrl_nf.tick(&exit_nf);
+            assert!(
+                !ev_nf.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::Speak(s) if matches!(
+                        s.kind,
+                        StrategySpeechKind::PitExitBrief {
+                            action: PitExitFuelAction::Push { .. },
+                            ..
+                        }
+                    )
+                )),
+                "winning non-final {adv_goal:?} advisory with close rival must not emit contradictory Push brief: {ev_nf:?}"
             );
         }
     }
