@@ -12,6 +12,11 @@ use tokio::runtime::Handle;
 /// established yet: short questions ("gap?") often aren't in any language in particular.
 const MIN_RELATIVE_DISTANCE: f64 = 0.1;
 
+/// Minimum combined raw probability mass across installed voices before `detect` trusts the
+/// renormalized ranking among them (prevents tiny residual scores on an unvoiced language like
+/// French from flipping `{en, es}` to Spanish).
+const MIN_VOICE_MASS: f64 = 0.25;
+
 /// Minimum margin and ratio over the current session language (and runner-up) required to switch
 /// languages mid-session (prevents single-word / noisy transcripts like "Chao" or "Hello?" from
 /// flipping).
@@ -86,10 +91,16 @@ impl LanguageDetector {
                 })
                 .collect()
         };
-        self.detected_languages = languages
+        let detected_languages = languages
             .iter()
             .filter_map(|&lang| voice_language(lang))
-            .collect();
+            .collect::<BTreeSet<_>>();
+        if detected_languages == self.detected_languages
+            && !matches!(self.detector, Detector::None)
+        {
+            return;
+        }
+        self.detected_languages = detected_languages;
 
         log::debug!("Detecting questions in {languages:?}");
         self.detector = match languages.len() {
@@ -103,13 +114,20 @@ impl LanguageDetector {
         };
     }
 
+    /// How many installed voices are actually in the loaded `lingua` detector.
+    fn voiced_detected_count(&self) -> usize {
+        self.voices
+            .intersection(&self.detected_languages)
+            .count()
+    }
+
     /// The language `text` is in, among the ones with a voice. `None` if it's unclear, if there
-    /// aren't two languages to choose from, or while the models load.
+    /// aren't two built-in voice languages to choose from, or while the models load.
     ///
     /// When `current` is an established session language with a voice, short or ambiguous
     /// utterances stay on `current` instead of flipping mid-session.
     pub fn detect(&self, text: &str, current: Option<ArrayStr<2>>) -> Option<ArrayStr<2>> {
-        if self.voices.len() < 2 {
+        if self.voiced_detected_count() < 2 {
             return None;
         }
         let Detector::Ready(detector) = &self.detector else {
@@ -117,7 +135,7 @@ impl LanguageDetector {
         };
         let current = current.map(voice_code).filter(|lang| self.voices.contains(lang));
         if let Some(cur) = current
-            && !enough_text_to_switch(text)
+            && (!self.detected_languages.contains(&cur) || !enough_text_to_switch(text))
         {
             return Some(cur);
         }
@@ -128,7 +146,7 @@ impl LanguageDetector {
             .filter(|(code, _)| self.voices.contains(code))
             .collect::<Vec<_>>();
         let total: f64 = voices_ranked.iter().map(|(_, conf)| *conf).sum();
-        if total <= 0.0 {
+        if total < MIN_VOICE_MASS {
             return current;
         }
         for (_, conf) in &mut voices_ranked {
@@ -195,7 +213,7 @@ impl LanguageDetector {
     /// Whether [`Self::detect`] tells languages apart: when it does, a question it can't place
     /// is too short or ambiguous to be in any language in particular ("Positions.").
     pub fn is_ready(&self) -> bool {
-        self.voices.len() >= 2 && matches!(self.detector, Detector::Ready(_))
+        self.voiced_detected_count() >= 2 && matches!(self.detector, Detector::Ready(_))
     }
 
     /// Whether mismatch detection is ready (including single-voice configurations).
@@ -476,6 +494,31 @@ mod tests {
             detector.detect_mismatch("Quelle est ma position ?", arrstr!("en")),
             Some(arrstr!("fr"))
         );
+        // Unvoiced French text does not flip `{en, es}` to Spanish via tiny residual mass
+        assert_eq!(
+            detector.detect("Quelle est ma position ?", Some(arrstr!("en"))),
+            Some(arrstr!("en"))
+        );
+        assert_eq!(detector.detect("Quelle est ma position ?", None), None);
+
+        // Fewer than 2 built-in voices: `is_ready()` is false and `detect` returns `None`
+        #[cfg(not(feature = "all-languages"))]
+        {
+            let mixed = BTreeMap::from([
+                (arrstr!("en"), Utf8PathBuf::from("en.onnx")),
+                (arrstr!("da"), Utf8PathBuf::from("da.onnx")),
+            ]);
+            detector.update(rt, &mixed);
+            assert!(!detector.is_ready());
+            assert_eq!(
+                detector.detect("Hvor meget brændstof har jeg tilbage?", None),
+                None
+            );
+            assert_eq!(
+                detector.detect("Hvor meget brændstof har jeg tilbage?", Some(arrstr!("da"))),
+                None
+            );
+        }
     }
 
     #[test]

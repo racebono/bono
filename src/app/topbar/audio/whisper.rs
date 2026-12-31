@@ -1760,13 +1760,12 @@ impl Spoken {
                 Spoken::Unvoiced(lang)
             }
             (_, Some((lang, prob))) => {
-                if let Some(cur) = active_cur.filter(|cur| *cur != lang) {
+                if let Some(cur) = active_cur.filter(|cur| *cur != lang)
+                    && cur_prob >= min_confidence
+                {
                     let clearly_dominant = prob >= cur_prob * WHISPER_SWITCH_RATIO;
                     if (short_clip && (prob < WHISPER_SHORT_SWITCH_CONFIDENCE || !clearly_dominant))
-                        || (!short_clip
-                            && prob < WHISPER_SWITCH_CONFIDENCE
-                            && cur_prob >= min_confidence
-                            && !clearly_dominant)
+                        || (!short_clip && prob < WHISPER_SWITCH_CONFIDENCE && !clearly_dominant)
                     {
                         return Spoken::Voiced(cur);
                     }
@@ -2785,6 +2784,11 @@ mod tests {
         assert_eq!(
             Spoken::choose(&[(es, 0.65), (fr, 0.12)], &[en, fr], 0.1, Some(fr), true),
             Spoken::Voiced(fr)
+        );
+        // Short clip with virtually zero signal for the active language still switches cleanly
+        assert_eq!(
+            Spoken::choose(&[(en, 0.90), (fr, 0.01)], &[en, fr], 0.1, Some(fr), true),
+            Spoken::Voiced(en)
         );
         // Strong or clearly dominant full clip switches intentionally (prevents locking a wrong guess)
         assert_eq!(
