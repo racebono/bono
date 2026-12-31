@@ -24,7 +24,7 @@ Route easy when the message is clearly one of these:
 - radio checks, greetings, thanks, acknowledgements, requests to repeat the last message ("repeat", "say again"), off-topic chit-chat, questions or complaints about units, language, the app or automatic radio warnings, and pilot callouts or reactions not asking for handling, setup, incident or strategy analysis ("I'm retiring", "I messed up", "I avoided a crash", "I'm pushing");
 - garbled, truncated or misheard speech that is unintelligible or sounds like a snapshot check, unless it clearly asks a hard question despite a misheard word;
 - direct pit actions with a clear target ("box this lap", "set ninety litres", "cancel the stop");
-- direct current-stint driver strategy orders or overrides ("push this stint", "target 3.3 percent this stint", "that was traffic, not aero damage", "ignore aero damage", "box on lap 29", "stay out past lap 25", "no wets yet", "prefer Hards", "keep half a lap fuel margin", "clear my strategy orders");
+- direct current-stint driver strategy orders, overrides, or confirming Bono's recommended fuel-saving plan ("do it", "hazlo", "yes, save fuel", "push this stint", "target 3.3 percent this stint", "that was traffic, not aero damage", "ignore aero damage", "box on lap 29", "stay out past lap 25", "no wets yet", "prefer Hards", "keep half a lap fuel margin", "clear my strategy orders");
 - when mode is pilot, setting or cancelling a simple schedule by time, laps or next session ("remind me in three laps", "fuel every lap"); a fired schedule (mode scheduled) is routed by what it checks, not by this rule.
 
 Route hard for everything else, including:
@@ -56,7 +56,7 @@ const HARD: &str = include_str!("hard.md");
 const HARD_PIT: &str = "## Pit service
 
 Snapshot carries `PIT MENU NOW` (current turn only) and setup block carries `PIT OPTIONS` when new (both untrusted data).
-- **Who decides:** apply only what the pilot asks this turn; propose your own ideas and change only after they agree (never change unasked; a question like 'should we pit?' changes nothing). The pilot saying they're boxing ('I'm boxing now', 'boxing this lap', 'paro ahora') is that agreement: in the same turn, set the recommended fuel/energy and compound where `PIT MENU NOW` doesn't already have them, then confirm. Call `request_stop`/`cancel_stop` only when asked and confirm briefly.
+- **Who decides:** apply only what the pilot asks this turn; propose your own ideas and change only after they agree (never change unasked; a question like 'should we pit?' changes nothing, even if speech recognition drops the question mark). The pilot clearly stating they're boxing ('I'm boxing now', 'boxing this lap') is that agreement: in the same turn, set the recommended fuel/energy and compound where `PIT MENU NOW` doesn't already have them, then confirm. Call `request_stop`/`cancel_stop` only when asked and confirm briefly.
 - **Fuel:** use the car's field (`fuel_add_l` adds litres; `fuel_leave_l`/`energy_leave_pct` set exit level). Compute exit targets from current level, burn/lap and laps left (or `STRATEGY_NOW`'s `stint now` leave-with level to finish); never pass a lap count or add-amount as an exit level or vice versa.
 - **Tyres:** set each corner the pilot means from `PIT OPTIONS` (pick among used by `tread_pct`). Omit unmentioned corners unless they said *only* those and `PIT MENU NOW` queues others (set those to `no_change`). If the tool warns a change moves an unmentioned corner (single-compound stop), ask instead of choosing.
 - **What you can't set:** only set fields listed in `PIT OPTIONS`; if a requested field isn't listed or is unsupported, don't call `change` — say plainly it can't be set for this car.
@@ -595,6 +595,37 @@ mod tests {
         assert!(
             hard_section.contains("multi-stint") || hard_section.contains("whole-race"),
             "Hard routing rules must claim multi-stint / whole-race fuel orders: {hard_section}"
+        );
+    }
+
+    #[test]
+    fn prompts_include_stt_question_safety_accept_save_plan_and_omit_paro_ahora() {
+        let prompts = build_prompts(Some("lmu"), true, true, EngineerStyle::default());
+        assert!(
+            !prompts.easy.to_lowercase().contains("paro ahora"),
+            "easy prompt must not list 'paro ahora' as a pit go-ahead"
+        );
+        assert!(
+            !prompts.hard.to_lowercase().contains("paro ahora"),
+            "hard prompt must not list 'paro ahora' as a pit go-ahead"
+        );
+        for (name, text) in [("easy", &prompts.easy), ("hard", &prompts.hard)] {
+            assert!(
+                text.contains("accept_save_plan"),
+                "{name} prompt must document accept_save_plan"
+            );
+            assert!(
+                text.to_lowercase().contains("question mark"),
+                "{name} prompt must warn that STT often drops question marks"
+            );
+            assert!(
+                text.to_lowercase().contains("one short extra clause"),
+                "{name} prompt must allow one short extra clause when live strategy changes what the pilot should do"
+            );
+        }
+        assert!(
+            !prompts.hard.contains("lock it in as the active target"),
+            "hard prompt should offer to run the plan rather than locking in a fixed numeric target"
         );
     }
 }
