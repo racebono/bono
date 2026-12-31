@@ -487,17 +487,24 @@ fn apply_args(
         }
         Patch::Clear | Patch::Set(false) => {
             orders.accept_save_plan = false;
-            // Bono started the running save itself, so there is no acceptance to clear: only a
-            // Push order stops it.
-            if bono_started_save && !current_stint_fuel_set && !race_wide_replaces_pin {
-                orders
-                    .stint_fuel
-                    .insert(current_stint, StintFuelTarget::Push);
-            } else if !current_stint_fuel_set
+            if !current_stint_fuel_set
                 && orders.stint_fuel.get(&current_stint)
                     == Some(&StintFuelTarget::Auto { max_save_pct: None })
             {
                 orders.stint_fuel.remove(&current_stint);
+            }
+            // Bono started the running save itself, so there is no acceptance to clear: only a
+            // Push order stops it.
+            if bono_started_save
+                && !current_stint_fuel_set
+                && matches!(
+                    orders.resolve_stint_target(current_stint, is_final_stint),
+                    StintFuelTarget::Auto { .. }
+                )
+            {
+                orders
+                    .stint_fuel
+                    .insert(current_stint, StintFuelTarget::Push);
             }
         }
         Patch::Set(true) => {
@@ -1291,6 +1298,31 @@ mod tests {
         let orders = cancel(accepted, true, off);
         assert!(!orders.accept_save_plan);
         assert!(orders.stint_fuel.is_empty(), "{orders:?}");
+
+        // An order for the final stint says nothing about this one, so the save still stops.
+        let orders = cancel(
+            DriverStrategyOrders::default(),
+            true,
+            json!({
+                "accept_save_plan": false,
+                "final_stint_fuel": { "mode": "save_pct", "value": 3.0 }
+            }),
+        );
+        assert_eq!(orders.resolve_stint_target(1, false), StintFuelTarget::Push);
+
+        // A race-wide target that does govern this stint is left to apply.
+        let orders = cancel(
+            DriverStrategyOrders::default(),
+            true,
+            json!({
+                "accept_save_plan": false,
+                "default_fuel": { "mode": "save_pct", "value": 3.0 }
+            }),
+        );
+        assert_eq!(
+            orders.resolve_stint_target(1, false),
+            StintFuelTarget::SavePct(3.0)
+        );
 
         // A target named in the same call wins over the implied Push.
         let orders = cancel(

@@ -67,9 +67,6 @@ pub const AERO_DAMAGE_WAIT_S: f64 = 2.0;
 /// Maximum time (s) to hold `PitExitBrief` after pit exit waiting for the post-stop strategy
 /// snapshot (`worker.rs` clears published state on pit completion).
 pub const PIT_EXIT_BRIEF_WAIT_S: f64 = 15.0;
-/// Maximum time (s) to hold `PitExitBrief` while the next strategy root confirms or drops a save
-/// that would contradict "free to push" (about two laps).
-pub const PIT_EXIT_SAVE_CONFIRM_WAIT_S: f64 = 300.0;
 /// Maximum times a dropped one-shot strategy call may be re-armed in the same stint/epoch.
 pub const MAX_ONE_SHOT_REARMS: u8 = 2;
 /// Maximum gap (s) for mentioning an adjacent class rival in the pit-exit brief.
@@ -1569,7 +1566,8 @@ impl StrategyController {
                 };
                 // Only a save `FuelSaveTracker` would offer may change the brief.
                 let winning_advisory = (tick.auto_fuel_saving
-                    != crate::config::AutoFuelSaving::Off)
+                    != crate::config::AutoFuelSaving::Off
+                    && self.fuel_tracker.state() != super::fuel_tracker::FuelSaveState::BackedOff)
                     .then(|| fresh_strategy.and_then(|s| s.advisory_save.as_ref()))
                     .flatten()
                     .filter(|p| {
@@ -1700,8 +1698,7 @@ impl StrategyController {
                 // until the next root confirms the save or releases the brief.
                 let awaiting_confirmation = defer_push_to_advisory
                     && winning_advisory
-                        .is_some_and(|p| p.held_for < super::fuel_tracker::MIN_RESTARTS_INITIATE)
-                    && waited_s < PIT_EXIT_SAVE_CONFIRM_WAIT_S;
+                        .is_some_and(|p| p.held_for < super::fuel_tracker::MIN_RESTARTS_INITIATE);
                 // Otherwise always consume the pending pit-exit brief once hold conditions pass
                 // (with or without brief content) so an empty non-final exit cannot fire a stale
                 // "Pit exit:" call many laps later when a rival eventually closes within 5 s.
@@ -9899,5 +9896,24 @@ mod tests {
             )),
             "the confirmed save must be spoken: {ev_conf:?}"
         );
+
+        // 12. The pilot cancels the accepted plan in the pit lane, so the tracker is `BackedOff` for
+        //     the new stint and won't speak a save: brief Push instead of waiting for it, and don't
+        //     promise a target on a splash-prone final stint.
+        let mut splash_exit = exit.clone();
+        splash_exit.strategy.as_mut().unwrap().advisory_save =
+            Some(make_adv(SaveGoal::SkipFinalSplash, 4.1, 0.0));
+        for with_save in [non_final_exit(12.0, 1, 5.0), splash_exit] {
+            let mut ctrl_cancel = StrategyController::new(ProactiveThresholds::default());
+            let mut racing = base_tick(29);
+            racing.orders.accept_save_plan = true;
+            let _ = ctrl_cancel.tick(&racing);
+            let _ = ctrl_cancel.tick(&pit_in);
+            let mut waiting = with_save.clone();
+            waiting.strategy = None;
+            let _ = ctrl_cancel.tick(&waiting);
+            let ev_cancel = ctrl_cancel.tick(&with_save);
+            assert_eq!(brief_action(&ev_cancel), push, "{ev_cancel:?}");
+        }
     }
 }

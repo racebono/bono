@@ -513,6 +513,8 @@ pub struct FuelSaveTracker {
     adopted_snap_at_s: Option<f64>,
     last_abort_snap_at_s: Option<f64>,
     abort_snapshots: u32,
+    /// Stint on which the pilot already heard the case for saving (an offer, a started save or an
+    /// `OrderConflict`), so a later `Push` order isn't argued with.
     conflict_warned_stint: Option<u32>,
     /// `plain_stay.expected.stops_mean` and `save_plan.expected.stops_mean` recorded when saving
     /// began (when saving cut >= `ACCEPT_SAVE_MIN_STOPS_CUT` stops), used to distinguish genuine
@@ -600,6 +602,7 @@ impl FuelSaveTracker {
         match kind {
             FuelSaveDropKind::Proposed => {
                 self.proposed_this_stint = false;
+                self.conflict_warned_stint = None;
                 if self.state == FuelSaveState::Proposed {
                     self.state = FuelSaveState::Idle;
                 }
@@ -1613,6 +1616,7 @@ impl FuelSaveTracker {
                     self.last_save_stops_mean = Some(adv.expected.stops_mean);
                 }
             }
+            self.conflict_warned_stint = Some(current_stint);
             events.push(FuelSaveEvent::AutoInitiate { cue });
             return;
         }
@@ -1630,6 +1634,7 @@ impl FuelSaveTracker {
                 self.last_offered_save_stops_mean = Some(adv.expected.stops_mean);
                 self.last_offered_save_pct = Some(req_save_pct);
             }
+            self.conflict_warned_stint = Some(current_stint);
             events.push(FuelSaveEvent::Proposed { cue });
         }
     }
@@ -6708,6 +6713,52 @@ mod tests {
             "re-accepting after cancel must exit BackedOff and AutoInitiate: {ev7:?}"
         );
         assert_eq!(tracker2.state(), FuelSaveState::ActiveAuto);
+    }
+
+    #[test]
+    fn push_after_bono_offered_a_save_does_not_reopen_it() {
+        let profile = test_profile();
+        let auto = DriverStrategyOrders::default();
+        let mut push = DriverStrategyOrders::default();
+        push.stint_fuel
+            .insert(1, super::super::orders::StintFuelTarget::Push);
+
+        // Bono starts (Auto) or proposes (Propose) a save, then the pilot orders Push. The search
+        // keeps publishing the save, but Bono already made the case for it.
+        for mode in [AutoFuelSaving::Auto, AutoFuelSaving::Propose] {
+            let mut tracker = FuelSaveTracker::new();
+            let snap = snap_advisory(400.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+            let ev = tracker.tick(&make_tick(5, 0, mode, Some(&snap), &auto, &profile));
+            assert!(
+                ev.iter().any(|e| matches!(
+                    e,
+                    FuelSaveEvent::AutoInitiate { .. } | FuelSaveEvent::Proposed { .. }
+                )),
+                "{ev:?}"
+            );
+            for lap in 6..9 {
+                let snap = snap_advisory(f64::from(lap) * 100.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+                let ev = tracker.tick(&make_tick(lap, 0, mode, Some(&snap), &push, &profile));
+                assert!(
+                    !ev.iter()
+                        .any(|e| matches!(e, FuelSaveEvent::OrderConflict { .. })),
+                    "{mode:?} lap {lap}: {ev:?}"
+                );
+            }
+        }
+
+        // An offer that never played doesn't count: the pilot hasn't heard the case for saving.
+        let mut tracker = FuelSaveTracker::new();
+        let snap = snap_advisory(400.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+        let mode = AutoFuelSaving::Propose;
+        let _ = tracker.tick(&make_tick(5, 0, mode, Some(&snap), &auto, &profile));
+        tracker.rearm_dropped(FuelSaveDropKind::Proposed);
+        let ev = tracker.tick(&make_tick(6, 0, mode, Some(&snap), &push, &profile));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, FuelSaveEvent::OrderConflict { .. })),
+            "{ev:?}"
+        );
     }
 
     #[test]
