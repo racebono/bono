@@ -48,6 +48,9 @@ const TARGET_SHIFT_MIN_PCT: f64 = 1.0;
 const PAIRED_STOPS_GAP_MAX: f64 = 0.05;
 /// Minimum drop in `plain_stay.stops_mean` from baseline to treat a closed gap as banked (not failed).
 const PAIRED_STOPS_DROP_MIN: f64 = 0.50;
+/// Races a root needs before its `stops_mean` can end a running save, or start another one this
+/// stint: a root's first 64 races put a small cut on either side of `PAIRED_STOPS_GAP_MAX` by chance.
+const PAIRED_STOPS_MIN_RACES: usize = 256;
 /// Minimum extra mean stops above Bono's last offered save plan before warning on a weak explicit order.
 const WEAK_ORDER_EXTRA_STOPS_MIN: f64 = 0.50;
 
@@ -1211,10 +1214,13 @@ impl FuelSaveTracker {
                         .baseline_save_stops_mean
                         .map_or(1.0, |bs| (baseline - bs).max(PAIRED_STOPS_GAP_MAX));
                     let required_drop = (initial_gap * 0.5).min(PAIRED_STOPS_DROP_MIN);
-                    let distinct_snap = self
-                        .last_paired_snap_at_s
-                        .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
-                    let gap_closed = gap <= PAIRED_STOPS_GAP_MAX
+                    let distinct_snap = snap.races_simulated >= PAIRED_STOPS_MIN_RACES
+                        && self
+                            .last_paired_snap_at_s
+                            .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
+                    // At most half the initial gap, so a small save that works closes it only once
+                    // push has dropped by `required_drop`.
+                    let gap_closed = gap <= PAIRED_STOPS_GAP_MAX.min(initial_gap * 0.5)
                         || (save_plan.is_none() && gap < ACCEPT_SAVE_MIN_STOPS_CUT);
                     if distinct_snap {
                         self.last_paired_snap_at_s = Some(snap.at_s);
@@ -1254,7 +1260,9 @@ impl FuelSaveTracker {
                                     } else {
                                         0.0
                                     };
-                                    if common.abs() >= PAIRED_REGIME_SHIFT_MIN {
+                                    if common.abs()
+                                        >= PAIRED_REGIME_SHIFT_MIN.min(initial_gap * 0.5)
+                                    {
                                         self.baseline_push_stops_mean =
                                             Some((bp + common).max(0.0));
                                         self.baseline_save_stops_mean =
@@ -1561,6 +1569,11 @@ impl FuelSaveTracker {
             && (tick.clean_green_laps_completed < MIN_GREEN_LAPS_INITIATE
                 || adv.held_for < MIN_RESTARTS_INITIATE)
         {
+            return;
+        }
+
+        // A save already ran this stint: don't start another on a root's first few races.
+        if self.active_goal.is_some() && snap.races_simulated < PAIRED_STOPS_MIN_RACES {
             return;
         }
 
@@ -6909,6 +6922,99 @@ mod tests {
                     assert_eq!(run(accept, exact_lap, false, cut), ["aborted"], "{case}");
                 }
             }
+        }
+    }
+
+    /// Ticks an accepted `CutStopAcrossRace` save through `(lap, races, save_stops, push_stops)`
+    /// snapshots, the save leading while it gains, and returns when it started and how it ended.
+    fn run_accepted_save(snaps: &[(u32, usize, f64, f64)]) -> Vec<(u32, &'static str)> {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let mut tracker = FuelSaveTracker::new();
+        let mut calls = Vec::new();
+        for &(lap, races, save_stops, push_stops) in snaps {
+            let gain_s = 60.0 * (push_stops - save_stops);
+            let mut snap = snap_advisory(f64::from(lap) * 100.0, 1, 4.0, gain_s, 2, 0.0, 0.0);
+            snap.races_simulated = races;
+            let mut save = snap.advisory_save.take().unwrap();
+            save.r#move = Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 4.0),
+            };
+            save.lead_over_stay_out = save.lead_over_next;
+            save.expected.stops_mean = save_stops;
+            snap.plans[0].expected.stops_mean = push_stops;
+            snap.plans.insert(if gain_s > 0.0 { 0 } else { 1 }, save);
+            let t = make_tick(lap, 0, AutoFuelSaving::Auto, Some(&snap), &orders, &profile);
+            for e in tracker.tick(&t) {
+                match e {
+                    FuelSaveEvent::AutoInitiate { .. } => calls.push((lap, "start")),
+                    FuelSaveEvent::TargetBanked { .. } => calls.push((lap, "banked")),
+                    FuelSaveEvent::Aborted { .. } => calls.push((lap, "aborted")),
+                    _ => {}
+                }
+            }
+        }
+        calls
+    }
+
+    #[test]
+    fn a_small_save_that_works_gradually_is_banked() {
+        let push = [1.08, 1.08, 1.07, 1.06, 1.048, 1.042, 1.03, 1.02];
+        let snaps: Vec<_> = (5..).zip(push).map(|(lap, p)| (lap, 512, 1.0, p)).collect();
+        assert_eq!(run_accepted_save(&snaps), [(5, "start"), (12, "banked")]);
+    }
+
+    #[test]
+    fn a_small_forecast_shift_does_not_flip_how_a_small_save_ends() {
+        // Rain risk clears for both, then the save fails.
+        let clears = [
+            (5, 512, 1.12, 1.27),
+            (6, 512, 1.0, 1.15),
+            (7, 512, 1.15, 1.15),
+            (8, 512, 1.15, 1.15),
+        ];
+        assert_eq!(run_accepted_save(&clears), [(5, "start"), (8, "aborted")]);
+        // Rain risk grows for both, then the save works.
+        let grows = [
+            (5, 512, 1.0, 1.15),
+            (6, 512, 1.12, 1.27),
+            (7, 512, 1.12, 1.12),
+            (8, 512, 1.12, 1.12),
+        ];
+        assert_eq!(run_accepted_save(&grows), [(5, "start"), (8, "banked")]);
+    }
+
+    #[test]
+    fn a_new_roots_first_few_races_neither_end_nor_restart_a_save() {
+        // Each root first publishes 64 noisy races, then settles.
+        let running = [
+            (5, 64, 1.0, 1.10),
+            (6, 64, 1.0, 1.03),
+            (6, 512, 1.0, 1.10),
+            (7, 64, 1.0, 1.03),
+            (7, 512, 1.0, 1.10),
+        ];
+        assert_eq!(run_accepted_save(&running), [(5, "start")]);
+        // Whether it banked or failed, the noise doesn't start it again...
+        for (save, push, end) in [(1.0, 1.02, "banked"), (1.10, 1.12, "aborted")] {
+            let mut snaps = vec![
+                (5, 64, 1.0, 1.10),
+                (6, 512, save, push),
+                (7, 512, save, push),
+                (8, 64, save, save + 0.10),
+                (8, 512, save, push),
+            ];
+            assert_eq!(run_accepted_save(&snaps), [(5, "start"), (7, end)]);
+            // ...but a settled root does.
+            snaps.push((9, 512, save, save + 0.20));
+            assert_eq!(
+                run_accepted_save(&snaps),
+                [(5, "start"), (7, end), (9, "start")]
+            );
         }
     }
 
