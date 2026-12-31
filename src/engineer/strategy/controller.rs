@@ -779,18 +779,17 @@ impl StrategyController {
             let box_now_suppressed = matches!(top.r#move, Move::BoxNow(_))
                 && (tick.past_pit_entry || !box_now_for_this_lap);
             // If an earlier lap's box call was missed or dropped unsaid and a fresh `BoxNow` leads
-            // on the new lap, reset the prior-lap commitment on the `BoxNow` path so normal hold
-            // and lead checks re-issue the stop cleanly (leaving `StayOut` able to `CancelStop`).
-            if matches!(top.r#move, Move::BoxNow(_))
+            // on the new lap, evaluate it against `"stay out"` without discarding the prior lap's
+            // box commitment unless the new-lap `BoxNow` actually holds and clears lead thresholds
+            // (so a subsequent settled `StayOut` can still emit `CancelStop`).
+            let prior_lap_box_reissue = matches!(top.r#move, Move::BoxNow(_))
                 && box_now_for_this_lap
                 && !tick.past_pit_entry
-                && let Some((prev_lap, prev_stops)) = self.urgent_box_lap
-                && prev_stops == tick.race.pit_stops
-                && prev_lap < tick.race.lap
-            {
-                self.urgent_box_lap = None;
-                self.flip_tracker.commit(Some("stay out".into()), None, None);
-            }
+                && matches!(
+                    self.urgent_box_lap,
+                    Some((prev_lap, prev_stops))
+                        if prev_stops == tick.race.pit_stops && prev_lap < tick.race.lap
+                );
             // Once we have already committed a box call on this lap (e.g. via the lap-0 fallback),
             // a retained `StayOut` snapshot from an earlier lap (`root_lap < race.lap`) must not
             // feed `flip_tracker.observe()` and self-cancel the stop before the current lap's root
@@ -843,7 +842,12 @@ impl StrategyController {
                 if top.r#move.stays_out() {
                     self.flip_tracker.seed_follows_if_unset(top.follows.as_ref());
                 }
-                if let Some(flip) = self.flip_tracker.observe(tick.race.lap, snap) {
+                let flip = if prior_lap_box_reissue {
+                    self.flip_tracker.observe_reissue_box(tick.race.lap, snap)
+                } else {
+                    self.flip_tracker.observe(tick.race.lap, snap)
+                };
+                if let Some(flip) = flip {
                     let move_id = call_text(&top.r#move);
                     self.flip_tracker.commit(
                         Some(move_id.clone()),
@@ -6746,6 +6750,111 @@ mod tests {
                 ControllerEvent::PrepareAndSpeak { setup, .. } if setup.for_this_lap
             )),
             "same-lap flipped_back recovery must re-issue BoxNow when strategy returns to it: {ev31_again:?}"
+        );
+    }
+
+    #[test]
+    fn unsettled_next_lap_box_now_does_not_silence_subsequent_stay_out_cancel_stop() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+
+        // Lap 30: non-must_box BoxNow(Medium) fires (stop_requested = true, Pit Request armed).
+        let mut box30 = box_plan(1, medium(), false);
+        box30.lead_over_next = Some(LeadDelta {
+            pos_mean: 1.5,
+            pos_se: 0.1,
+            time_s_mean: 10.0,
+            time_s_se: 0.5,
+        });
+        box30.lead_over_distinct_call = box30.lead_over_next;
+        box30.lead_over_stay_out = box30.lead_over_next;
+        box30.stay_out_over_dry_cap = false;
+        box30.held_for = 3;
+        let mut t30 = base_tick(30);
+        t30.race.session_time_s = 2800.0;
+        t30.strategy = Some(StrategySnapshot {
+            at_s: 2800.0,
+            root_lap: 30,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![box30],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev30 = ctrl.tick(&t30);
+        assert!(ev30.iter().any(|e| matches!(
+            e,
+            ControllerEvent::PrepareAndSpeak { setup, .. } if setup.for_this_lap
+        )));
+
+        // Pilot misses pit entry -> Lap 31 Tick 1: early UNSETTLED lap-31 BoxNow (64 races,
+        // held_for = 1, marginal lead). Must NOT re-issue AND must NOT clobber flip_tracker!
+        let mut unsettled_box31 = box_plan(1, medium(), false);
+        unsettled_box31.lead_over_next = Some(LeadDelta {
+            pos_mean: 0.1,
+            pos_se: 0.5,
+            time_s_mean: 0.5,
+            time_s_se: 2.0,
+        });
+        unsettled_box31.lead_over_distinct_call = unsettled_box31.lead_over_next;
+        unsettled_box31.lead_over_stay_out = unsettled_box31.lead_over_next;
+        unsettled_box31.stay_out_over_dry_cap = false;
+        unsettled_box31.held_for = 1;
+        let mut t31_unsettled = base_tick(31);
+        t31_unsettled.race.session_time_s = 2890.0;
+        t31_unsettled.strategy = Some(StrategySnapshot {
+            at_s: 2890.0,
+            root_lap: 31,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 64,
+            moves_evaluated: 4,
+            plans: vec![unsettled_box31],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev31_unsettled = ctrl.tick(&t31_unsettled);
+        assert!(
+            !ev31_unsettled.iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak { setup, .. } if setup.for_this_lap
+            )),
+            "unsettled lap-31 BoxNow must not fire: {ev31_unsettled:?}"
+        );
+
+        // Lap 31 Tick 2: search settles on StayOut with clear lead -> MUST emit CancelStop!
+        let mut stay31 = stay_plan(None);
+        stay31.lead_over_next = Some(LeadDelta {
+            pos_mean: 1.5,
+            pos_se: 0.1,
+            time_s_mean: 10.0,
+            time_s_se: 0.5,
+        });
+        stay31.lead_over_distinct_call = stay31.lead_over_next;
+        stay31.held_for = 3;
+        let mut t31_stay = base_tick(31);
+        t31_stay.race.session_time_s = 2895.0;
+        t31_stay.strategy = Some(StrategySnapshot {
+            at_s: 2895.0,
+            root_lap: 31,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay31],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev31_stay = ctrl.tick(&t31_stay);
+        assert!(
+            ev31_stay
+                .iter()
+                .any(|e| matches!(e, ControllerEvent::CancelStop { .. })),
+            "settled lap-31 StayOut after unsettled lap-31 BoxNow must emit CancelStop for lap-30 armed stop: {ev31_stay:?}"
         );
     }
 }

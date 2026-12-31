@@ -712,6 +712,11 @@ struct StrategyRunner {
     last_enqueued_id: u64,
     last_urgent_id: u64,
     last_urgent_box: UrgentBoxState,
+    /// Stint (`pit_stops`) in which a box call has already `Played` to the pilot (and has not
+    /// since been cancelled by `CancelStop` or entered pit lane). Prevents `on_box_call_flipped_back`
+    /// from forgetting an already-announced stop if a follow-up or compound-change box call is
+    /// later dropped by `flipped_back`.
+    played_box_stint: Option<u32>,
     box_call_ids: std::collections::HashSet<u64>,
     cached_byok_client: Option<(ModelConfig, Arc<dyn CommentaryClient>)>,
     ready_tx: mpsc::UnboundedSender<QueuedCall>,
@@ -736,6 +741,7 @@ impl StrategyRunner {
             last_enqueued_id: 0,
             last_urgent_id: 0,
             last_urgent_box: UrgentBoxState::None,
+            played_box_stint: None,
             box_call_ids: std::collections::HashSet::new(),
             cached_byok_client: None,
             ready_tx,
@@ -747,7 +753,7 @@ impl StrategyRunner {
         }
     }
 
-    fn update_live_pit(&self, lap: u32, pit_stops: u32, in_pit_lane: bool) {
+    fn update_live_pit(&mut self, lap: u32, pit_stops: u32, in_pit_lane: bool) {
         *lock(&self.live_pit_state) = LivePitState {
             lap,
             pit_stops,
@@ -756,7 +762,52 @@ impl StrategyRunner {
         if in_pit_lane {
             // Making the stop: nothing left to cancel.
             lock(&self.pending_pit_calls).clear();
+            self.played_box_stint = None;
+        } else if self.played_box_stint.is_some_and(|s| s != pit_stops) {
+            self.played_box_stint = None;
         }
+    }
+
+    fn track_box_event(
+        &mut self,
+        event: &ControllerEvent,
+        call_id: u64,
+        followup_id: u64,
+        pit_tool: Option<&PitTool>,
+        lap: u32,
+        pit_stops: u32,
+    ) -> Option<u64> {
+        match event {
+            ControllerEvent::PrepareAndSpeak {
+                setup,
+                speech: Some(_),
+                ..
+            } if setup.for_this_lap => {
+                self.mark_box_call(call_id);
+                self.mark_box_call(followup_id);
+                if let Some(pit) = pit_tool.cloned() {
+                    self.register_pit_call(call_id, pit, lap, pit_stops);
+                    Some(call_id)
+                } else {
+                    None
+                }
+            }
+            ControllerEvent::Speak(speech)
+                if matches!(
+                    speech.kind,
+                    strategy::controller::StrategySpeechKind::BoxNow { .. }
+                ) =>
+            {
+                self.mark_box_call(call_id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn should_reset_flipped_back_box(&self, pit_stops: u32) -> bool {
+        self.last_urgent_box == UrgentBoxState::Dropped
+            && self.played_box_stint != Some(pit_stops)
     }
 
     fn register_pit_call(
@@ -869,6 +920,7 @@ impl StrategyRunner {
     /// discarded by `drain_ready` before it can speak after the pit request was cancelled.
     fn revoke_pending_pit_calls(&mut self) {
         self.last_urgent_box = UrgentBoxState::None;
+        self.played_box_stint = None;
         self.last_urgent_id = self.last_urgent_id.max(self.next_call_id);
         let mut map = lock(&self.pending_pit_calls);
         for state in map.values_mut() {
@@ -952,7 +1004,10 @@ impl StrategyRunner {
     }
 
     fn on_call_outcome(&mut self, outcome: CallOutcome) {
-        self.box_call_ids.remove(&outcome.id);
+        let is_box = self.box_call_ids.remove(&outcome.id);
+        if outcome.status == CallStatus::Played && is_box {
+            self.played_box_stint = Some(lock(&self.live_pit_state).pit_stops);
+        }
         if outcome.id == self.last_urgent_id && self.last_urgent_box == UrgentBoxState::Active {
             self.last_urgent_box = match outcome.status {
                 CallStatus::Played => UrgentBoxState::Played,
@@ -1020,6 +1075,7 @@ impl StrategyRunner {
         self.last_enqueued_id = 0;
         self.last_urgent_id = 0;
         self.last_urgent_box = UrgentBoxState::None;
+        self.played_box_stint = None;
         self.box_call_ids.clear();
         self.cached_byok_client = None;
         *lock(&self.live_pit_state) = LivePitState::default();
@@ -2170,6 +2226,7 @@ impl Engineer {
         // A session's proactive call isn't said in another
         if !progress.new_epochs.is_empty() {
             self.epoch_crossed = true;
+            self.strategy.played_box_stint = None;
             self.played_before_session.clear();
             (self.quiet, self.pilot_asked) = (QuietState::default(), false);
         }
@@ -2487,24 +2544,14 @@ impl Engineer {
             );
             let call_id = self.strategy.next_id();
             let followup_id = self.strategy.next_id();
-            let track_pit_call_id = match &event {
-                ControllerEvent::PrepareAndSpeak {
-                    setup,
-                    speech: Some(_),
-                    ..
-                } if setup.for_this_lap => {
-                    self.strategy.mark_box_call(call_id);
-                    self.strategy.mark_box_call(followup_id);
-                    if let Some(pit) = pit_tool.clone() {
-                        self.strategy
-                            .register_pit_call(call_id, pit, race.lap, race.pit_stops);
-                        Some(call_id)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
+            let track_pit_call_id = self.strategy.track_box_event(
+                &event,
+                call_id,
+                followup_id,
+                pit_tool.as_ref(),
+                race.lap,
+                race.pit_stops,
+            );
             let live_pit_state = self.strategy.live_pit_state.clone();
             let pending_pit_calls = self.strategy.pending_pit_calls.clone();
             let expected_lap = race.lap;
@@ -3041,6 +3088,7 @@ impl Engineer {
             });
         let epoch_crossed = std::mem::take(&mut self.epoch_crossed);
         if epoch_crossed {
+            self.strategy.played_box_stint = None;
             self.last_car_trouble = (false, false, false);
             self.car_trouble_since_s = None;
             self.pilot_asked_s = None;
@@ -3121,13 +3169,14 @@ impl Engineer {
             self.report(outcome);
         }
         // If an unstarted box call was dropped here because the strategy briefly flipped back to
-        // staying out (cancelling Bono's Pit Request), reset the same-lap commitment so returning
-        // to the same `BoxNow` on this lap can re-issue cleanly.
+        // staying out (cancelling Bono's Pit Request), reset the same-lap commitment ONLY if no
+        // box call has already played in this stint (so an already-announced stop keeps
+        // `stop_requested = true` and lets settled `StayOut` emit `CancelStop`).
         if top_stays_out
             && !epoch_crossed
             && !race_over
             && let Some((lap, pit_stops)) = active_box_before_step
-            && self.strategy.last_urgent_box == UrgentBoxState::Dropped
+            && self.strategy.should_reset_flipped_back_box(pit_stops)
         {
             self.strategy
                 .controller
@@ -11743,7 +11792,7 @@ mod tests {
 
     #[test]
     fn prepare_and_speak_skips_press_when_lap_or_stops_changed_during_prep() {
-        let runner = StrategyRunner::new();
+        let mut runner = StrategyRunner::new();
         runner.update_live_pit(30, 0, false);
         assert!(runner.should_prepare_pit(None, Some(30), 0));
 
@@ -12388,6 +12437,97 @@ mod tests {
             r_h2.note_pit_pressed_for(Some(k1), &pit_h2, 30, 0, true)
                 .is_none(),
             "late press forwarded to a genuine lap-31 Played owner must not cancel lap 31's stop"
+        );
+
+        // (i) Once box call A has `Played` in this stint, dropping a follow-up / second box call B
+        // via `flipped_back` must NOT trigger `on_box_call_flipped_back` (so settled `StayOut`
+        // still emits `CancelStop` for A's armed Pit Request). Clearing via `CancelStop` or pit
+        // entry restores normal same-lap recovery.
+        let mut r_i = StrategyRunner::new();
+        r_i.update_live_pit(30, 0, false);
+        let svc_i = Arc::new(RecordingPit::default());
+        let pit_i = PitTool::new(svc_i);
+        let a_id = r_i.next_id();
+        let b_id = r_i.next_id();
+        r_i.register_pit_call(a_id, pit_i.clone(), 30, 0);
+        r_i.mark_box_call(b_id);
+        let _ = r_i.ready_tx.send(make_call(a_id, CallPriority::Urgent));
+        assert_eq!(r_i.drain_ready().len(), 1);
+        r_i.on_call_outcome(CallOutcome {
+            id: a_id,
+            status: CallStatus::Played,
+        });
+        // Follow-up or lap-31 re-issue B (same stint `pit_stops = 0`) drains and drops via flip:
+        let _ = r_i.ready_tx.send(make_call(b_id, CallPriority::Urgent));
+        assert_eq!(r_i.drain_ready().len(), 1);
+        r_i.on_call_outcome(CallOutcome {
+            id: b_id,
+            status: CallStatus::Dropped,
+        });
+        assert!(
+            !r_i.should_reset_flipped_back_box(0),
+            "dropping follow-up/re-issue B after A already Played in stint 0 must NOT reset controller box state"
+        );
+        // After `CancelStop` revokes pending pit calls, a new unplayed box call C dropped via flip
+        // DOES allow same-lap recovery:
+        r_i.revoke_pending_pit_calls();
+        let c_id = r_i.next_id();
+        r_i.register_pit_call(c_id, pit_i, 32, 0);
+        let _ = r_i.ready_tx.send(make_call(c_id, CallPriority::Urgent));
+        assert_eq!(r_i.drain_ready().len(), 1);
+        r_i.on_call_outcome(CallOutcome {
+            id: c_id,
+            status: CallStatus::Dropped,
+        });
+        assert!(
+            r_i.should_reset_flipped_back_box(0),
+            "dropping an unplayed box call after CancelStop cleared played_box_stint must allow recovery"
+        );
+
+        // (j) With `auto_prepare_pit_stops = false`, `ControllerEvent::Speak(BoxNow)` must still
+        // mark `call_id` as a box call so same-lap `flipped_back` recovery works.
+        let mut r_j = StrategyRunner::new();
+        r_j.update_live_pit(30, 0, false);
+        let sp_id = r_j.next_id();
+        let sp_follow = r_j.next_id();
+        let speak_box = ControllerEvent::Speak(crate::engineer::strategy::controller::StrategySpeech {
+            kind: crate::engineer::strategy::controller::StrategySpeechKind::BoxNow {
+                compound: Some("Medium".into()),
+                reason: crate::engineer::strategy::controller::BoxReason::Strategy,
+            },
+            priority: CallPriority::Urgent,
+            deadline: CallDeadline::PitEntryThisLap,
+            invalidate_when: Vec::new(),
+            strategy_move_id: Some("box now: new medium".into()),
+            baseline: CallCheckState {
+                lap: 30,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 2800.0,
+            epoch: 1,
+            lang: "en".into(),
+            time_to_pit_entry_s: Some(25.0),
+        });
+        assert!(
+            r_j.track_box_event(&speak_box, sp_id, sp_follow, None, 30, 0)
+                .is_none()
+        );
+        assert!(
+            r_j.is_box_call(sp_id),
+            "Speak(BoxNow) with auto_prepare off must mark call_id as a box call"
+        );
+        let _ = r_j.ready_tx.send(make_call(sp_id, CallPriority::Urgent));
+        assert_eq!(r_j.drain_ready().len(), 1);
+        r_j.on_call_outcome(CallOutcome {
+            id: sp_id,
+            status: CallStatus::Dropped,
+        });
+        assert!(
+            r_j.should_reset_flipped_back_box(0),
+            "dropping unplayed Speak(BoxNow) via flipped_back must allow same-lap recovery"
         );
     }
 }

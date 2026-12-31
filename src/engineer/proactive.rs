@@ -480,6 +480,30 @@ impl StrategyFlipTracker {
         self.fired_wets = None;
     }
 
+    /// Evaluates a fresh-lap `BoxNow` snapshot as a new flip from `"stay out"` without discarding
+    /// the prior lap's box commitment if the snapshot has not yet held or cleared lead thresholds
+    /// (preserving `CancelStop` if a subsequent settled `StayOut` wins instead).
+    pub fn observe_reissue_box(
+        &mut self,
+        current_lap: u32,
+        snap: &StrategySnapshot,
+    ) -> Option<FlipKind> {
+        let prev_move = self.committed_move.replace("stay out".into());
+        let prev_wets = self.committed_wets.take();
+        let prev_follows = self.committed_follows.take();
+        let prev_fired = self.fired.take();
+        let prev_fired_wets = self.fired_wets.take();
+        let flip = self.observe(current_lap, snap);
+        if flip.is_none() {
+            self.committed_move = prev_move;
+            self.committed_wets = prev_wets;
+            self.committed_follows = prev_follows;
+            self.fired = prev_fired;
+            self.fired_wets = prev_fired_wets;
+        }
+        flip
+    }
+
     /// Seeds `committed_follows` from the first settled `StayOut` stop forecast when the tracker
     /// was pre-committed to `"stay out"` with no forecast yet, preventing an unchanged projected
     /// stop from firing a spurious `FollowsShift` 4–5 laps out.
