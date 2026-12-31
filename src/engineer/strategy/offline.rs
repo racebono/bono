@@ -4141,6 +4141,11 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 base_push_burn: mean_push_burn,
                 uses_energy: cal.uses_energy,
                 push_margin_laps_to_target: push_margin_laps,
+                live_margin_laps: push_margin_laps,
+                live_fuel_left: our_car.map(|c| c.fuel),
+                laps_to_flag: our_car.map(|c| root.laps_left(c, est_lap_s) as f64),
+                close_rival_ahead: None,
+                close_rival_behind: None,
                 last_lap_feedback: Some(LapFeedback {
                     lap: lap as u32,
                     clean_green,
@@ -4232,6 +4237,20 @@ fn benchmark_pr2_fuel_saving_recordings() {
                                 FuelSaveSpeechKind::OrderConflict(cue) => row.events.push(format!(
                                     "L{current_lap}: ORDER_CONFLICT({:.1}%)",
                                     cue.save_pct
+                                )),
+                                FuelSaveSpeechKind::ProgressUpdate {
+                                    cue,
+                                    actual_save_pct,
+                                    push_from_lap,
+                                    ..
+                                } => row.events.push(format!(
+                                    "L{current_lap}: PROGRESS({actual_save_pct:.1}%/{:.1}%, push={push_from_lap:?})",
+                                    cue.save_pct
+                                )),
+                                FuelSaveSpeechKind::WeakSaveOrder {
+                                    active_save_pct, ..
+                                } => row.events.push(format!(
+                                    "L{current_lap}: WEAK_ORDER({active_save_pct:.1}%)"
                                 )),
                             }
                         }
