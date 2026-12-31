@@ -534,6 +534,7 @@ impl Whisper {
         event: &Event,
         config: &Config,
         device: Option<&sdl3::audio::AudioDevice>,
+        current_lang: Option<ArrayStr<2>>,
     ) -> Result<JoinHandle<anyhow::Result<Heard>>, bool> {
         let (button, toggle) = talk_settings(config);
         return match talk(button.as_ref(), event, self.talking(), toggle) {
@@ -548,7 +549,7 @@ impl Whisper {
                 };
                 self.begin(rt, device)
             }
-            Talk::Finish => self.finish(config),
+            Talk::Finish => self.finish(config, current_lang),
             Talk::Ignore => Err(false),
         };
     }
@@ -659,12 +660,16 @@ impl Whisper {
         };
     }
 
-    fn finish(&mut self, config: &Config) -> Result<JoinHandle<anyhow::Result<Heard>>, bool> {
+    fn finish(
+        &mut self,
+        config: &Config,
+        current_lang: Option<ArrayStr<2>>,
+    ) -> Result<JoinHandle<anyhow::Result<Heard>>, bool> {
         let Some(stream) = self.stream.take() else {
             return Err(false);
         };
         log::debug!("Finishing microphone recording");
-        return Ok(stream.finish(config.clone()));
+        return Ok(stream.finish(config.clone(), current_lang));
     }
 }
 
@@ -1187,8 +1192,14 @@ struct WhisperStream {
 }
 
 impl WhisperStream {
-    fn finish(self, config: Config) -> JoinHandle<anyhow::Result<Heard>> {
-        return self.session.finish(self.recv, self.stream, config);
+    fn finish(
+        self,
+        config: Config,
+        current_lang: Option<ArrayStr<2>>,
+    ) -> JoinHandle<anyhow::Result<Heard>> {
+        return self
+            .session
+            .finish(self.recv, self.stream, config, current_lang);
     }
 }
 
@@ -1357,6 +1368,7 @@ impl PendingSession {
         recv: oneshot::Receiver<anyhow::Result<Vec<f32>>>,
         mut stream: RecordingStream<Recorder>,
         config: Config,
+        current_lang: Option<ArrayStr<2>>,
     ) -> JoinHandle<anyhow::Result<Heard>> {
         let released = Instant::now();
         // Supersede queued workers even if capture shutdown below fails. Aborting a started
@@ -1390,7 +1402,9 @@ impl PendingSession {
 
         return spawn_blocking(move || {
             let samples = recv.recv()??;
-            self.0.into_inner().hear(&samples, &config, ticket, released)
+            self.0
+                .into_inner()
+                .hear(&samples, &config, ticket, released, current_lang)
         });
     }
 }
@@ -1403,6 +1417,7 @@ impl LoadedModel {
         config: &Config,
         ticket: u64,
         released: Instant,
+        current_lang: Option<ArrayStr<2>>,
     ) -> anyhow::Result<Heard> {
         let start = Instant::now();
         log::debug!("Sample count: {}", samples.len());
@@ -1471,11 +1486,12 @@ impl LoadedModel {
                 }
                 let waited = start.elapsed();
                 let detect = Instant::now();
+                let short_clip = samples.len() < SHORT_CLIP_SAMPLES;
                 let spoken = Spoken::resolve(session.multilingual, heard_language, &voices, || {
                     // Only detection needs this separate pass. Full transcription prepares
                     // its own mel, so a fixed language goes straight to `speech_to_text`.
                     session.state.pcm_to_mel(samples, session.threads.get())?;
-                    session.detect_language(&candidates, min_confidence)
+                    session.detect_language(&candidates, min_confidence, current_lang, short_clip)
                 })?;
                 if superseded() {
                     return Ok(Heard::Nothing);
@@ -1517,6 +1533,8 @@ impl WhisperSession {
         &mut self,
         voices: &[ArrayStr<2>],
         min_confidence: f32,
+        current: Option<ArrayStr<2>>,
+        short_clip: bool,
     ) -> anyhow::Result<Spoken> {
         if !self.multilingual {
             return Ok(Spoken::Voiced(arrstr!("en")));
@@ -1532,7 +1550,13 @@ impl WhisperSession {
             &likeliest[..likeliest.len().min(3)]
         );
 
-        return Ok(Spoken::choose(&likeliest, voices, min_confidence));
+        return Ok(Spoken::choose(
+            &likeliest,
+            voices,
+            min_confidence,
+            current,
+            short_clip,
+        ));
     }
 
     /// What was said in `lang`: empty if it's no words.
@@ -1645,6 +1669,14 @@ fn only_language(heard: Option<ArrayStr<2>>, voices: &[ArrayStr<2>]) -> Option<A
     })
 }
 
+/// Recordings shorter than this (1.5 s) need very high confidence to switch away from the
+/// active session language.
+const SHORT_CLIP_SAMPLES: usize = 16000 * 3 / 2;
+
+/// Minimum probability required to switch away from the active session language in Whisper.
+const WHISPER_SWITCH_CONFIDENCE: f32 = 0.85;
+const WHISPER_SHORT_SWITCH_CONFIDENCE: f32 = 0.92;
+
 /// How sure whisper has to be of a language without a voice to tell the pilot there's none for
 /// it: noise is often a little likelier to be some language or other.
 const UNVOICED_CONFIDENCE: f32 = 0.5;
@@ -1693,11 +1725,14 @@ impl Spoken {
     }
 
     /// The language spoken, from how likely each is (`likeliest`, likeliest first), among
-    /// `voices` (the languages with a voice) if it's one of them.
+    /// `voices` (the languages with a voice) if it's one of them. When `current` is an active
+    /// session language in `voices`, avoids switching on short or low-confidence clips.
     fn choose(
         likeliest: &[(ArrayStr<2>, f32)],
         voices: &[ArrayStr<2>],
         min_confidence: f32,
+        current: Option<ArrayStr<2>>,
+        short_clip: bool,
     ) -> Self {
         let voiced = (likeliest.iter().copied())
             .find(|(lang, prob)| voices.contains(lang) && *prob >= min_confidence);
@@ -1710,7 +1745,23 @@ impl Spoken {
             {
                 Spoken::Unvoiced(lang)
             }
-            (_, Some((lang, _))) => Spoken::Voiced(lang),
+            (_, Some((lang, prob))) => {
+                if let Some(cur) = current.filter(|cur| *cur != lang && voices.contains(cur)) {
+                    let cur_prob = likeliest
+                        .iter()
+                        .find(|(l, _)| *l == cur)
+                        .map(|(_, p)| *p)
+                        .unwrap_or(0.0);
+                    if (short_clip && prob < WHISPER_SHORT_SWITCH_CONFIDENCE)
+                        || (!short_clip
+                            && prob < WHISPER_SWITCH_CONFIDENCE
+                            && cur_prob >= min_confidence)
+                    {
+                        return Spoken::Voiced(cur);
+                    }
+                }
+                Spoken::Voiced(lang)
+            }
             _ => Spoken::Unclear,
         }
     }
@@ -2429,7 +2480,9 @@ mod tests {
             }
 
             let candidates = voices.keys().copied().collect::<Vec<_>>();
-            let Spoken::Voiced(detected) = session.detect_language(&candidates, 0.1).unwrap()
+            let Spoken::Voiced(detected) = session
+                .detect_language(&candidates, 0.1, None, false)
+                .unwrap()
             else {
                 panic!("{lang} wasn't detected among the voices");
             };
@@ -2633,7 +2686,7 @@ mod tests {
         let model = session.0.into_inner();
         let ticket = model.latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let heard = tokio::task::block_in_place(|| {
-            model.hear(&samples, &config, ticket, Instant::now())
+            model.hear(&samples, &config, ticket, Instant::now(), None)
         });
         match heard.unwrap() {
             // Its only voice's language
@@ -2647,7 +2700,7 @@ mod tests {
         // A newer recording finished meanwhile: this one isn't heard
         model.latest.fetch_add(1, Ordering::Relaxed);
         let heard = tokio::task::block_in_place(|| {
-            model.hear(&samples, &config, ticket, Instant::now())
+            model.hear(&samples, &config, ticket, Instant::now(), None)
         });
         assert!(matches!(heard.unwrap(), Heard::Nothing));
     }
@@ -2681,7 +2734,7 @@ mod tests {
         ];
         let both = [en, es];
         let choose = |likeliest: &[(ArrayStr<2>, f32)], voices: &[ArrayStr<2>]| {
-            Spoken::choose(likeliest, voices, 0.1)
+            Spoken::choose(likeliest, voices, 0.1, None, false)
         };
 
         assert_eq!(choose(&[(es, 0.8), (en, 0.1)], &both), Spoken::Voiced(es));
@@ -2707,6 +2760,21 @@ mod tests {
         );
         assert_eq!(choose(&[(es, 0.4), (pt, 0.3)], &[es]), Spoken::Voiced(es));
         assert_eq!(choose(&[(en, 0.2), (es, 0.05)], &[es]), Spoken::Unclear);
+
+        // With an active session language, short or moderate-confidence clips don't flip it
+        assert_eq!(
+            Spoken::choose(&[(en, 0.7), (fr, 0.2)], &[en, fr], 0.1, Some(fr), true),
+            Spoken::Voiced(fr)
+        );
+        assert_eq!(
+            Spoken::choose(&[(en, 0.7), (fr, 0.2)], &[en, fr], 0.1, Some(fr), false),
+            Spoken::Voiced(fr)
+        );
+        // Strong confidence on a full clip switches intentionally
+        assert_eq!(
+            Spoken::choose(&[(en, 0.9), (fr, 0.05)], &[en, fr], 0.1, Some(fr), false),
+            Spoken::Voiced(en)
+        );
     }
 
     #[test]

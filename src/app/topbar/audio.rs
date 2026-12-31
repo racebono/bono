@@ -378,11 +378,19 @@ impl AudioTopbar {
         self.voices.update(rt, config, ui, synth);
     }
 
-    pub fn event(&mut self, rt: &Handle, config: &Config, event: &Event) -> bool {
+    pub fn event(
+        &mut self,
+        rt: &Handle,
+        config: &Config,
+        event: &Event,
+        current_lang: Option<ArrayStr<2>>,
+    ) -> bool {
         // Without a microphone, pressing the talk button still tells the pilot why nothing hears
         let was_recording = self.whisper.recording();
         let microphone = self.microphone.get();
-        let result = self.whisper.event(rt, &event, config, microphone);
+        let result = self
+            .whisper
+            .event(rt, &event, config, microphone, current_lang);
         match (was_recording, self.whisper.recording()) {
             (false, true) => self.beep(config, Speech::talk_beep),
             (true, false) => self.close_beep(config),

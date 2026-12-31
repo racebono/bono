@@ -448,7 +448,9 @@ impl Spotter {
     }
 
     /// The calls' language: the configured one, or the pilot's; the engineer's fallback without
-    /// a voice for it (English without any voice, when nothing can say them anyway).
+    /// a voice for it (English without any voice, when nothing can say them anyway). When a
+    /// language has no translated calls, uses the English voice if installed so English fallback
+    /// phrases aren't spoken through an unrelated voice.
     fn language(
         &self,
         config: &Config,
@@ -458,7 +460,11 @@ impl Spotter {
         let lang = settings
             .language()
             .unwrap_or_else(|| engineer.language(config));
-        engineer.voice(config, lang).unwrap_or(arrstr!("en"))
+        let lang = engineer.voice(config, lang).unwrap_or(arrstr!("en"));
+        if !has_translation(lang) && config.get().voices().contains_key(&arrstr!("en")) {
+            return arrstr!("en");
+        }
+        lang
     }
 
     fn key(config: &Config, lang: ArrayStr<2>, words: String) -> CacheKey {
@@ -2325,6 +2331,11 @@ const PUNCTURES: [&str; 4] = [
 ];
 
 // --------------------------------------------------------------------------- words
+
+/// Whether the spotter's calls are translated into `lang` (rather than falling back to English).
+pub fn has_translation(lang: ArrayStr<2>) -> bool {
+    lang == arrstr!("en") || translate("car left", lang) != translate("car left", arrstr!("en"))
+}
 
 /// A call in `lang`, or in English when there's no translation for it.
 pub fn translate(text: &'static str, lang: ArrayStr<2>) -> &'static str {
@@ -5968,6 +5979,80 @@ mod tests {
         assert_eq!(
             call.words(arrstr!("it")),
             "pioggia probabile tra circa 4 minuti"
+        );
+    }
+
+    #[test]
+    fn every_spotter_call_has_engineer_v2_languages() {
+        const LANGUAGES: &[&str] = &[
+            "bg", "ca", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hu", "it", "ja",
+            "ko", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk", "zh",
+        ];
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../i18n/intl.json")).unwrap();
+        for &lang in LANGUAGES {
+            let code = ArrayStr::<2>::from_str(lang).unwrap();
+            assert!(has_translation(code), "{lang}");
+            for (key, translations) in catalog.as_object().unwrap() {
+                if key.starts_with("call.") {
+                    let translated = translations[lang]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("missing {lang} for {key}"));
+                    let english = translations["en"].as_str().unwrap();
+                    assert!(!translated.is_empty(), "{key} ({lang})");
+                    if lang != "en" {
+                        assert_ne!(translated, english, "{key} ({lang})");
+                    }
+                    assert_eq!(
+                        translated.matches("{}").count(),
+                        english.matches("{}").count(),
+                        "{key} ({lang})"
+                    );
+                    assert_eq!(
+                        translate(english.to_owned().leak(), code),
+                        translated,
+                        "{key} ({lang})"
+                    );
+                }
+            }
+        }
+        assert!(!has_translation(arrstr!("xx")));
+    }
+
+    #[tokio::test]
+    async fn untranslated_spotter_language_uses_english_voice_when_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+            "voices": {"en": "en.onnx", "tr": "tr.onnx"},
+            "heard_language": "tr"
+        }"#,
+        )
+        .unwrap();
+        let config = Config::new(&path).await.unwrap();
+        let engineer = Engineer::new(reqwest::Client::new(), None);
+        let spotter = Spotter::new();
+        assert_eq!(
+            spotter.language(&config, &config.get().spotter, &engineer),
+            arrstr!("en")
+        );
+
+        // French is translated, so it keeps the French voice
+        let path_fr = dir.path().join("config_fr.json");
+        std::fs::write(
+            &path_fr,
+            r#"{
+            "voices": {"en": "en.onnx", "fr": "fr.onnx"},
+            "heard_language": "fr"
+        }"#,
+        )
+        .unwrap();
+        let config_fr = Config::new(&path_fr).await.unwrap();
+        assert_eq!(
+            spotter.language(&config_fr, &config_fr.get().spotter, &engineer),
+            arrstr!("fr")
         );
     }
 

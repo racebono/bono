@@ -118,6 +118,8 @@ pub struct Engineer {
     /// The language the pilot last asked in, if they have: questions whose language is unclear are
     /// answered in it
     last_lang: Option<ArrayStr<2>>,
+    /// Language for which a mismatch notice has already been shown, so we don't repeat it every turn
+    mismatch_noticed: Option<ArrayStr<2>>,
     /// Which language typed questions are in (the model answers in the pilot's language)
     languages: LanguageDetector,
     /// The tool for the recording the running simulator has, from the moment it has one: its
@@ -691,6 +693,7 @@ impl Engineer {
             account,
             chat: Vec::new(),
             last_lang: None,
+            mismatch_noticed: None,
             languages: LanguageDetector::new(),
             tool: None,
             session: None,
@@ -959,6 +962,12 @@ impl Engineer {
             .unwrap_or_else(|| self.last_lang(config))
     }
 
+    /// The language the pilot last asked in during this session, if established.
+    #[inline]
+    pub fn last_spoken_language(&self) -> Option<ArrayStr<2>> {
+        self.last_lang
+    }
+
     /// The language the pilot last asked in. Until they have: the app's, if it has a voice, or else
     /// any voice's.
     fn last_lang(&self, config: &Config) -> ArrayStr<2> {
@@ -971,11 +980,49 @@ impl Engineer {
     /// The language `question` is in, when it isn't known from how it was asked: `None` if nothing
     /// tells languages apart, so the model goes by the question.
     fn question_language(&self, config: &Config, question: &str) -> Option<ArrayStr<2>> {
-        match self.languages.detect(question) {
+        match self.languages.detect(question, self.last_lang) {
             Some(lang) => Some(lang),
             // Too short or ambiguous for any language in particular ("Positions."): the one the
             // pilot was speaking
             None => (self.languages.is_ready()).then(|| self.last_lang(config)),
+        }
+    }
+
+    /// Warns once when a pilot clearly speaks a different language than the configured/only voice
+    /// (unless replies are explicitly pinned via `spoken_language`).
+    fn check_language_mismatch(&mut self, config: &Config, text: &str, expected: ArrayStr<2>) {
+        let expected = language::voice_code(expected);
+        let (has_reply_pin, has_voice, heard_matches) = {
+            let raw = config.get();
+            (
+                raw.engineer_reply_language().is_some(),
+                raw.voices().contains_key(&expected),
+                raw.heard_language().map(language::voice_code) == Some(expected),
+            )
+        };
+        if has_reply_pin || !has_voice {
+            return;
+        }
+        let Some(detected) = self.languages.detect_mismatch(text, expected) else {
+            return;
+        };
+        if self.mismatch_noticed == Some(detected) {
+            return;
+        }
+        let detected_has_voice = config.get().voices().contains_key(&detected);
+        if !detected_has_voice {
+            self.mismatch_noticed = Some(detected);
+            self.notice(t!(
+                "engineer.language_mismatch_no_voice",
+                language = language::ui_name(detected)
+            ));
+        } else if heard_matches {
+            self.mismatch_noticed = Some(detected);
+            self.notice(t!(
+                "engineer.language_mismatch_heard",
+                language = language::ui_name(detected),
+                configured = language::ui_name(expected)
+            ));
         }
     }
 
@@ -1225,6 +1272,9 @@ impl Engineer {
                 released,
             } => {
                 self.misheard = 0;
+                if let Some(expected) = lang {
+                    self.check_language_mismatch(config, &text, expected);
+                }
                 let lang = lang.or_else(|| self.question_language(config, &text));
                 self.ask(rt, sim, config, synth, text, lang, Some(released));
             }
@@ -2982,6 +3032,65 @@ mod tests {
                 Some(arrstr!("fr"))
             );
         }
+    }
+
+    #[test]
+    fn short_single_words_do_not_flip_active_language() {
+        assert_eq!(
+            languages_asked(
+                &["en", "fr", "it"],
+                "en",
+                &[
+                    (FRENCH, Some(None)),
+                    ("Chao", Some(None)),
+                    ("Hello?", Some(None)),
+                ],
+            ),
+            [Some(arrstr!("fr")), Some(arrstr!("fr")), Some(arrstr!("fr"))]
+        );
+    }
+
+    #[test]
+    fn notifies_once_when_locked_to_english_while_speaking_french() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let rt = runtime.handle();
+        let config = Config::from_raw(
+            serde_json::from_value(serde_json::json!({
+                "voices": {"en": "en.onnx"},
+                "heard_language": "en"
+            }))
+            .unwrap(),
+        );
+        let mut synth = Synthesizer::new(rt, &crate::config::RawConfig::default());
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        let start = Instant::now();
+        while !engineer.languages.is_mismatch_ready() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            engineer.languages.update(rt, config.get().voices());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        for _ in 0..2 {
+            engineer.hear(
+                rt,
+                None,
+                &config,
+                &mut synth,
+                Heard::Question {
+                    text: FRENCH.to_owned(),
+                    lang: Some(arrstr!("en")),
+                    released: Instant::now(),
+                },
+            );
+        }
+        let notices = engineer
+            .chat
+            .iter()
+            .filter(|e| e.speaker == Speaker::Notice && e.text.contains("French"))
+            .count();
+        assert_eq!(notices, 1);
+        engineer.stop();
     }
 
     #[test]

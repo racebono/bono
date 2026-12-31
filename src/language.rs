@@ -8,9 +8,31 @@ use lingua::{Language, LanguageDetectorBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::runtime::Handle;
 
-/// How much likelier the language has to be than the next one: short questions ("gap?") often
-/// aren't in any language in particular.
+/// How much likelier the language has to be than the next one when no session language is
+/// established yet: short questions ("gap?") often aren't in any language in particular.
 const MIN_RELATIVE_DISTANCE: f64 = 0.1;
+
+/// Minimum margin and ratio over the current session language (and runner-up) required to switch
+/// languages mid-session (prevents single-word / noisy transcripts like "Chao" or "Hello?" from
+/// flipping).
+const SWITCH_MIN_MARGIN: f64 = 0.30;
+const SWITCH_MIN_RUNNER_UP_MARGIN: f64 = 0.20;
+const SWITCH_MIN_RATIO: f64 = 2.5;
+
+/// Minimum confidence, margins, and ratio over the expected language required to flag a mismatch
+/// (e.g. a French speaker locked to English-only config). Across ~11 built-in languages, short
+/// phrases spread probability mass across close languages, so we combine a floor with strong
+/// runner-up and expected-language margins.
+const MISMATCH_MIN_CONFIDENCE: f64 = 0.40;
+const MISMATCH_MIN_MARGIN: f64 = 0.30;
+const MISMATCH_MIN_RUNNER_UP_MARGIN: f64 = 0.20;
+const MISMATCH_MIN_RATIO: f64 = 3.0;
+
+/// Built-in default languages checked for single-voice mismatch detection even when
+/// `all-languages` is enabled (keeps background loading lightweight).
+const COMMON_LANGUAGES: &[&str] = &[
+    "ca", "de", "en", "es", "fr", "it", "ja", "ko", "nl", "pt", "zh",
+];
 
 pub struct LanguageDetector {
     /// The languages there are voices for, which are the only ones worth telling apart
@@ -19,7 +41,7 @@ pub struct LanguageDetector {
 }
 
 enum Detector {
-    /// Fewer than two languages to tell apart
+    /// No voices configured (or fewer than two built-in languages available)
     None,
     /// Its models are being loaded
     Loading(Task<lingua::LanguageDetector>),
@@ -47,14 +69,27 @@ impl LanguageDetector {
         }
 
         self.voices = voices.keys().copied().collect();
-        let languages = Language::all()
-            .into_iter()
-            .filter(|&language| {
-                voice_language(language).is_some_and(|code| self.voices.contains(&code))
-            })
-            .collect::<Vec<_>>();
+        let languages = match self.voices.len() {
+            0 => Vec::new(),
+            // Single voice: load the lightweight common built-in set so we can warn when a pilot
+            // clearly speaks another language while locked into one voice (e.g. English default).
+            1 => Language::all()
+                .into_iter()
+                .filter(|&language| {
+                    voice_language(language).is_some_and(|code| {
+                        self.voices.contains(&code) || COMMON_LANGUAGES.contains(&&*code)
+                    })
+                })
+                .collect(),
+            _ => Language::all()
+                .into_iter()
+                .filter(|&language| {
+                    voice_language(language).is_some_and(|code| self.voices.contains(&code))
+                })
+                .collect(),
+        };
 
-        log::debug!("Detecting typed questions in {languages:?}");
+        log::debug!("Detecting questions in {languages:?}");
         self.detector = match languages.len() {
             0 | 1 => Detector::None,
             _ => Detector::Loading(Task::spawn_blocking(move || {
@@ -68,18 +103,136 @@ impl LanguageDetector {
 
     /// The language `text` is in, among the ones with a voice. `None` if it's unclear, if there
     /// aren't two languages to choose from, or while the models load.
-    pub fn detect(&self, text: &str) -> Option<ArrayStr<2>> {
-        match &self.detector {
-            Detector::Ready(detector) => detector.detect_language_of(text).and_then(voice_language),
-            Detector::None | Detector::Loading(_) => None,
+    ///
+    /// When `current` is an established session language with a voice, short or ambiguous
+    /// utterances stay on `current` instead of flipping mid-session.
+    pub fn detect(&self, text: &str, current: Option<ArrayStr<2>>) -> Option<ArrayStr<2>> {
+        if self.voices.len() < 2 {
+            return None;
         }
+        let Detector::Ready(detector) = &self.detector else {
+            return None;
+        };
+        let current = current.map(voice_code).filter(|lang| self.voices.contains(lang));
+        if let Some(cur) = current
+            && !enough_text_to_switch(text)
+        {
+            return Some(cur);
+        }
+
+        let scores = detector.compute_language_confidence_values(text);
+        let ranked = scores
+            .into_iter()
+            .filter_map(|(lang, conf)| {
+                let code = voice_language(lang)?;
+                self.voices.contains(&code).then_some((code, conf))
+            })
+            .collect::<Vec<_>>();
+        let Some(&(top_lang, top_conf)) = ranked.first() else {
+            return current;
+        };
+        let second_conf = ranked.get(1).map(|&(_, conf)| conf).unwrap_or(0.0);
+
+        if let Some(cur) = current {
+            if top_lang == cur {
+                return Some(cur);
+            }
+            let cur_conf = ranked
+                .iter()
+                .find(|&&(code, _)| code == cur)
+                .map(|&(_, conf)| conf)
+                .unwrap_or(0.0);
+            if top_conf - cur_conf >= SWITCH_MIN_MARGIN
+                && top_conf - second_conf >= SWITCH_MIN_RUNNER_UP_MARGIN
+                && top_conf >= cur_conf * SWITCH_MIN_RATIO
+            {
+                return Some(top_lang);
+            }
+            return Some(cur);
+        }
+
+        (top_conf - second_conf >= MIN_RELATIVE_DISTANCE).then_some(top_lang)
+    }
+
+    /// Returns `Some(detected)` when a substantial utterance is unmistakably in a different
+    /// built-in language than `expected` (e.g. a French speaker locked to English).
+    pub fn detect_mismatch(&self, text: &str, expected: ArrayStr<2>) -> Option<ArrayStr<2>> {
+        if !enough_text_to_switch(text) {
+            return None;
+        }
+        let Detector::Ready(detector) = &self.detector else {
+            return None;
+        };
+        let expected = voice_code(expected);
+        let scores = detector.compute_language_confidence_values(text);
+        let ranked = scores
+            .into_iter()
+            .filter_map(|(lang, conf)| Some((voice_language(lang)?, conf)))
+            .collect::<Vec<_>>();
+        let &(top_lang, top_conf) = ranked.first()?;
+        if top_lang == expected || top_conf < MISMATCH_MIN_CONFIDENCE {
+            return None;
+        }
+        let second_conf = ranked.get(1).map(|&(_, conf)| conf).unwrap_or(0.0);
+        if top_conf - second_conf < MISMATCH_MIN_RUNNER_UP_MARGIN {
+            return None;
+        }
+        let expected_conf = ranked
+            .iter()
+            .find(|&&(code, _)| code == expected)
+            .map(|&(_, conf)| conf)
+            .unwrap_or(0.0);
+        (top_conf - expected_conf >= MISMATCH_MIN_MARGIN
+            && top_conf >= expected_conf * MISMATCH_MIN_RATIO)
+            .then_some(top_lang)
     }
 
     /// Whether [`Self::detect`] tells languages apart: when it does, a question it can't place
     /// is too short or ambiguous to be in any language in particular ("Positions.").
     pub fn is_ready(&self) -> bool {
+        self.voices.len() >= 2 && matches!(self.detector, Detector::Ready(_))
+    }
+
+    /// Whether mismatch detection is ready (including single-voice configurations).
+    #[cfg(test)]
+    pub fn is_mismatch_ready(&self) -> bool {
         matches!(self.detector, Detector::Ready(_))
     }
+}
+
+/// Whether `text` has enough linguistic content to switch away from an established session
+/// language (or flag a mismatch): at least 3 alphabetic words, 15 letters, or 4 CJK/Kana/Hangul
+/// characters.
+fn enough_text_to_switch(text: &str) -> bool {
+    let mut words = 0usize;
+    let mut in_word = false;
+    let mut letters = 0usize;
+    let mut cjk = 0usize;
+    for c in text.chars() {
+        if c.is_alphabetic() {
+            letters += 1;
+            if is_cjk_script(c) {
+                cjk += 1;
+            }
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    words >= 3 || letters >= 15 || cjk >= 4
+}
+
+fn is_cjk_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+    )
 }
 
 /// What the model is told at the end of a question and after its tool results: the voice
@@ -192,19 +345,86 @@ mod tests {
         }
 
         assert_eq!(
-            detector.detect("How are the tyres looking?"),
+            detector.detect("How are the tyres looking?", None),
             Some(arrstr!("en"))
         );
         assert_eq!(
-            detector.detect("¿Cuánto combustible me queda?"),
+            detector.detect("¿Cuánto combustible me queda?", None),
             Some(arrstr!("es"))
         );
-        assert_eq!(detector.detect("cuándo paro"), Some(arrstr!("es")));
+        assert_eq!(detector.detect("cuándo paro", None), Some(arrstr!("es")));
 
         // Nothing to choose between with a single voice
         let one = BTreeMap::from([(arrstr!("en"), Utf8PathBuf::from("en.onnx"))]);
         detector.update(rt, &one);
-        assert_eq!(detector.detect("¿Cuánto combustible me queda?"), None);
+        assert_eq!(detector.detect("¿Cuánto combustible me queda?", None), None);
+    }
+
+    #[test]
+    fn short_utterances_do_not_flip_established_session_language() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let rt = runtime.handle();
+        let voices = BTreeMap::from([
+            (arrstr!("en"), Utf8PathBuf::from("en.onnx")),
+            (arrstr!("fr"), Utf8PathBuf::from("fr.onnx")),
+            (arrstr!("it"), Utf8PathBuf::from("it.onnx")),
+        ]);
+
+        let mut detector = LanguageDetector::new();
+        detector.update(rt, &voices);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !detector.is_ready() {
+            assert!(std::time::Instant::now() < deadline, "models never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            detector.update(rt, &voices);
+        }
+
+        let fr = Some(arrstr!("fr"));
+        // Short noisy/single-word transcripts stay on French
+        assert_eq!(detector.detect("Chao", fr), fr);
+        assert_eq!(detector.detect("Hello?", fr), fr);
+        assert_eq!(detector.detect("Merci.", fr), fr);
+        // Full sentence in English switches intentionally
+        assert_eq!(
+            detector.detect("How are the tyres looking right now?", fr),
+            Some(arrstr!("en"))
+        );
+    }
+
+    #[test]
+    fn detects_clear_language_mismatch_with_single_voice() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let rt = runtime.handle();
+        let voices = BTreeMap::from([(arrstr!("en"), Utf8PathBuf::from("en.onnx"))]);
+
+        let mut detector = LanguageDetector::new();
+        detector.update(rt, &voices);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !detector.is_mismatch_ready() {
+            assert!(std::time::Instant::now() < deadline, "models never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            detector.update(rt, &voices);
+        }
+
+        assert_eq!(
+            detector.detect_mismatch(
+                "Mon temps au tour est de 1 minute 47. Combien de tours je fais en 15 minutes ?",
+                arrstr!("en"),
+            ),
+            Some(arrstr!("fr"))
+        );
+        assert_eq!(
+            detector.detect_mismatch("Quelle est ma position ?", arrstr!("en")),
+            Some(arrstr!("fr"))
+        );
+        // Short or English utterances don't trigger a false mismatch
+        assert_eq!(detector.detect_mismatch("Merci.", arrstr!("en")), None);
+        assert_eq!(
+            detector.detect_mismatch("How is Leclerc doing at Spa?", arrstr!("en")),
+            None
+        );
     }
 
     #[test]
