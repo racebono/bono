@@ -289,6 +289,9 @@ pub struct Engineer {
     /// The track now, when a test sets it in place of the tool's
     #[cfg(test)]
     track: Option<TrackNow>,
+    /// Strategy top move override for tests exercising spotter-hold staleness checks
+    #[cfg(test)]
+    strategy_top_move_override: Option<String>,
 }
 
 /// What speech being synthesized for the scheduler is for
@@ -1647,6 +1650,8 @@ impl Engineer {
             remark_outcomes: Vec::new(),
             #[cfg(test)]
             track: None,
+            #[cfg(test)]
+            strategy_top_move_override: None,
         }
     }
 
@@ -2020,6 +2025,31 @@ impl Engineer {
         self.hold_front();
     }
 
+    /// Notifies `StrategyController` when an unstarted waiting box call was dropped because the
+    /// strategy briefly flipped back to staying out (shared by `release_parked` and
+    /// `drop_stale_proactive_front` so spotter-release drops recover identically).
+    fn notify_box_call_flipped_back(
+        &mut self,
+        active_box_before: Option<(u32, u32)>,
+        top: Option<&str>,
+        epoch_crossed: bool,
+        race_over: bool,
+    ) {
+        let top_stays_out =
+            top.is_some_and(|t| t == "stay out" || t.starts_with("stay out save:"));
+        if top_stays_out
+            && !epoch_crossed
+            && !race_over
+            && let Some((lap, pit_stops)) = active_box_before
+            && self.strategy.last_urgent_box == UrgentBoxState::Dropped
+        {
+            let already_played = self.strategy.played_box_in_stint(pit_stops);
+            self.strategy
+                .controller
+                .on_box_call_flipped_back(lap, pit_stops, already_played);
+        }
+    }
+
     /// Drops the proactive call at the front of the line if it's no longer worth saying (see
     /// [`is_proactive_stale`]), the rest of it unsaid
     fn drop_stale_proactive_front(&mut self) {
@@ -2032,8 +2062,22 @@ impl Engineer {
             .flatten();
         let now = self.now();
         if is_proactive_stale(call, *enqueued, track.as_ref(), top.as_deref(), now, false, false) {
+            let active_box_before = (self.strategy.last_urgent_box == UrgentBoxState::Active)
+                .then(|| self.strategy.controller.urgent_box_lap())
+                .flatten();
+            let race_over = (self.progress.as_ref())
+                .and_then(|progress| progress.race.as_ref())
+                .is_some_and(|race| {
+                    race.phase.as_deref() == Some("over") || race.finished_or_retired
+                });
             log::info!("Dropped proactive call {} as stale after the spotter", call.id);
             self.drop_front();
+            self.notify_box_call_flipped_back(
+                active_box_before,
+                top.as_deref(),
+                self.epoch_crossed,
+                race_over,
+            );
         }
     }
 
@@ -3030,6 +3074,10 @@ impl Engineer {
 
     /// The strategy engine's leading call (see `call_text`), if it has plans
     fn strategy_top_move(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.strategy_top_move_override.is_some() {
+            return self.strategy_top_move_override.clone();
+        }
         let strategy = self.tool.as_ref()?.strategy()?;
         Some(tool::call_text(&strategy.plans.first()?.r#move))
     }
@@ -3124,9 +3172,6 @@ impl Engineer {
         }
         let (now, pilot_asked_s) = (self.now(), self.pilot_asked_s);
         let commentary_check = self.commentary_check(track.as_ref(), now, epoch_crossed);
-        let top_stays_out = top
-            .as_deref()
-            .is_some_and(|t| t == "stay out" || t.starts_with("stay out save:"));
         let active_box_before_step = (self.strategy.last_urgent_box == UrgentBoxState::Active)
             .then(|| self.strategy.controller.urgent_box_lap())
             .flatten();
@@ -3177,21 +3222,12 @@ impl Engineer {
         for outcome in out.proactive_dropped {
             self.report(outcome);
         }
-        // If an unstarted box call was dropped here because the strategy briefly flipped back to
-        // staying out, notify the controller together with whether an earlier box call already
-        // played in this stint (preserving `CancelStop` when already played while still allowing
-        // returning `BoxNow` / `must_box` to re-issue).
-        if top_stays_out
-            && !epoch_crossed
-            && !race_over
-            && let Some((lap, pit_stops)) = active_box_before_step
-            && self.strategy.last_urgent_box == UrgentBoxState::Dropped
-        {
-            let already_played = self.strategy.played_box_in_stint(pit_stops);
-            self.strategy
-                .controller
-                .on_box_call_flipped_back(lap, pit_stops, already_played);
-        }
+        self.notify_box_call_flipped_back(
+            active_box_before_step,
+            top.as_deref(),
+            epoch_crossed,
+            race_over,
+        );
         for (answer, _) in out.scheduled_dropped {
             self.unsaid(answer);
         }
@@ -12557,5 +12593,165 @@ mod tests {
         });
         assert_eq!(r_j.last_urgent_box, UrgentBoxState::Dropped);
         assert!(!r_j.played_box_in_stint(0));
+    }
+
+    #[test]
+    fn drop_stale_proactive_front_notifies_controller_on_box_flipped_back() {
+        use crate::config::AutoFuelSaving;
+        use crate::engineer::proactive::{
+            CallCheckState, CallDeadline, CallPriority, ProactiveCallCandidate, QueuedCall,
+        };
+        use crate::engineer::strategy::{
+            Compound, FuelTarget, LeadDelta, Move, PitServiceChoice, TyreFit, WakeEvent,
+            controller::ControllerTick,
+            orders::DriverStrategyOrders,
+            search::{Expected, PlanSummary, StrategySnapshot},
+        };
+        use crate::engineer::tool::RaceNow;
+
+        let mut engineer = Engineer::new(reqwest::Client::new(), None);
+        engineer.track = Some(straight());
+
+        // Trigger a real lap-30 BoxNow in the controller so `urgent_box_lap == Some((30, 0))`.
+        let med = Compound::from_name("Medium");
+        let fit = TyreFit {
+            compound: med,
+            used_tread_pct: None,
+        };
+        let plan = PlanSummary {
+            r#move: Move::BoxNow(PitServiceChoice {
+                tyres: [
+                    Some(fit.clone()),
+                    Some(fit.clone()),
+                    Some(fit.clone()),
+                    Some(fit),
+                ],
+                fuel: FuelTarget::ToFlag,
+                repair_bodywork: false,
+                post_stop_plan: None,
+            }),
+            rank: 1,
+            expected: Expected {
+                races: 512,
+                pos_mean: 5.0,
+                pos_p10: 4.0,
+                pos_p90: 6.0,
+                laps_mean: 56.0,
+                time_s_mean: 5400.0,
+                time_s_p10: 5390.0,
+                time_s_p90: 5410.0,
+                p_dry: 0.0,
+                p_out_of_tyres: 0.0,
+            },
+            lead_over_next: Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 10.0,
+                time_s_se: 0.5,
+            }),
+            lead_over_distinct_call: Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 10.0,
+                time_s_se: 0.5,
+            }),
+            leaves_on_wets: Some(false),
+            lead_over_stay_out: Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 10.0,
+                time_s_se: 0.5,
+            }),
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 3,
+            hinges_on: Vec::new(),
+            follows: None,
+            outlap_traffic: None,
+        };
+        let tick = ControllerTick {
+            epoch: 1,
+            race: RaceNow {
+                lap: 30,
+                pit_stops: 0,
+                session_time_s: 2800.0,
+                ..RaceNow::default()
+            },
+            wetness_step: 0,
+            rain_level: 0,
+            strategy: Some(StrategySnapshot {
+                at_s: 2800.0,
+                root_lap: 30,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 4,
+                plans: vec![plan],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }),
+            auto_prepare: true,
+            strategy_calls: true,
+            auto_fuel_saving: AutoFuelSaving::Auto,
+            orders: DriverStrategyOrders::default(),
+            fuel_profile: None,
+            fuel_capabilities: None,
+            short_shift: None,
+            base_push_burn: None,
+            uses_energy: false,
+            push_margin_laps_to_target: None,
+            last_lap_feedback: None,
+            last_completed_lap: None,
+            rival_behind_s: None,
+            past_pit_entry: false,
+            time_to_pit_entry_s: Some(30.0),
+            speech_pending: false,
+            lang: "en".into(),
+        };
+        assert!(!engineer.strategy.controller.tick(&tick).is_empty());
+        assert_eq!(engineer.strategy.controller.urgent_box_lap(), Some((30, 0)));
+
+        // Park the unstarted BoxNow call at the front of `line`, held by the spotter.
+        let id = engineer.strategy.next_id();
+        engineer.strategy.mark_box_call(id);
+        engineer.strategy.last_urgent_id = id;
+        engineer.strategy.last_urgent_box = UrgentBoxState::Active;
+        let call = QueuedCall {
+            id,
+            candidate: ProactiveCallCandidate {
+                text: "Box this lap.".into(),
+                lang: "en".into(),
+                priority: CallPriority::Urgent,
+                deadline: CallDeadline::PitEntryThisLap,
+                invalidate_when: Vec::new(),
+            },
+            strategy_move_id: Some("box now: new medium".into()),
+            baseline: CallCheckState {
+                lap: 30,
+                under_fcy: false,
+                pit_stops: 0,
+                wetness_step: 0,
+                rain_level: 0,
+            },
+            baseline_session_time_s: 2800.0,
+            epoch: 1,
+        };
+        let mut playback = Playback::new(SpeechOutput::ready(piece()), true);
+        playback.proactive = Some((call, engineer.now()));
+        playback.started = false;
+        engineer.line.push_back(playback);
+
+        // Spotter holds, strategy flips to StayOut, spotter releases -> drop_stale_proactive_front
+        // drops the unstarted call AND must reset controller.urgent_box_lap!
+        engineer.hold(true);
+        engineer.strategy_top_move_override = Some("stay out".into());
+        engineer.hold(false);
+        assert!(engineer.line.is_empty());
+        assert_eq!(
+            engineer.strategy.controller.urgent_box_lap(),
+            None,
+            "drop_stale_proactive_front flipping back an unstarted BoxNow must notify on_box_call_flipped_back"
+        );
     }
 }
