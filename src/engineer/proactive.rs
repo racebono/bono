@@ -858,6 +858,7 @@ mod tests {
                 pos_p10: 2.0,
                 pos_p90: 4.0,
                 laps_mean: 40.0,
+                stops_mean: 0.0,
                 time_s_mean: 3600.0,
                 time_s_p10: 3590.0,
                 time_s_p90: 3610.0,

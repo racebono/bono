@@ -4390,6 +4390,7 @@ fn benchmark_pr2_fuel_saving_recordings() {
                 pos_p10: 1.0,
                 pos_p90: 3.0,
                 laps_mean: 30.0,
+                stops_mean: 0.0,
                 time_s_mean: 3000.0 - gain,
                 time_s_p10: 2990.0,
                 time_s_p90: 3010.0,

@@ -2005,6 +2005,9 @@ pub struct RaceOutcome {
     /// ran dry or the race ran into [`MAX_SIM_LAPS`]
     pub reached_flag: bool,
     pub rival_first_stops: Vec<RivalStopTrace>,
+    /// Whether we boxed at the end of our root lap (`lap_idx == 0`), including conditional moves
+    /// (`Mirror`/`BoxOpposite`) that resolved to boxing at the root.
+    pub our_root_boxed: bool,
     pub our_later_stops: Vec<OurStopTrace>,
     /// The first of our laps (0 is the root lap) at whose end it rained at level 2 or more
     pub rain_reached_level2_by_lap: Option<usize>,
@@ -2717,6 +2720,7 @@ impl<'a> Simulator<'a> {
             ran_out_of_tyres: false,
             reached_flag: false,
             rival_first_stops: Vec::new(),
+            our_root_boxed: false,
             our_later_stops: Vec::new(),
             rain_reached_level2_by_lap: None,
             rival_ahead_pitted_lap1: false,
@@ -2830,6 +2834,7 @@ impl<'a> Simulator<'a> {
                 }
             }
         }
+        outcome.our_root_boxed = our_root_boxed;
         outcome.reached_flag = !outcome.ran_dry && state.finished();
         let our = &state.cars[us];
         let ahead_of_us = state

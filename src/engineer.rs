@@ -12653,6 +12653,7 @@ mod tests {
                 pos_p10: 4.0,
                 pos_p90: 6.0,
                 laps_mean: 56.0,
+                stops_mean: 1.0,
                 time_s_mean: 5400.0,
                 time_s_p10: 5390.0,
                 time_s_p90: 5410.0,

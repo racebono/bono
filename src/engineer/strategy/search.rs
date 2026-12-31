@@ -178,6 +178,9 @@ pub struct Expected {
     pub pos_p90: f64,
     /// Our laps at the flag
     pub laps_mean: f64,
+    /// Mean total remaining pit stops from the root over races we did not run dry in (counting a
+    /// root `BoxNow` / resolved conditional root stop plus `our_later_stops`).
+    pub stops_mean: f64,
     /// Our race time at the flag (s), over the races we didn't run dry in; 0 when we ran dry in
     /// every one
     pub time_s_mean: f64,
@@ -284,6 +287,7 @@ struct RaceRow {
     /// As reported: last when we ran dry
     place: f64,
     laps: u32,
+    stops: u32,
     total_time_s: f64,
     /// Our lap (own count) by whose end the rain reached level 2
     rain_lap: Option<u32>,
@@ -520,6 +524,7 @@ impl SearchSession {
     /// Whether `m` is an unadopted fuel-saving move that must stay in `advisory_save` rather than
     /// competing in `plans`.
     fn is_unadopted_save_move(&self, m: &Move) -> bool {
+        let adopted = self.auto_save_adopted || self.orders.accept_save_plan;
         match m {
             Move::StayOutSave {
                 goal: SaveGoal::DriverOrder,
@@ -527,9 +532,9 @@ impl SearchSession {
             } => false,
             Move::StayOutSave { goal, .. } => {
                 super::fuel_tracker::goal_blocked_by_push(&self.orders, self.current_stint, *goal)
-                    || (!self.auto_save_adopted && !self.has_explicit_saving_order_now())
+                    || (!adopted && !self.has_explicit_saving_order_now())
             }
-            Move::BoxNow(s) if s.post_stop_plan.is_some() => !self.auto_save_adopted,
+            Move::BoxNow(s) if s.post_stop_plan.is_some() => !adopted,
             _ => false,
         }
     }
@@ -1159,46 +1164,10 @@ impl SearchSession {
             cap_s0_mid
         };
 
-        // 1) SkipFinalSplash: stretch current tank to the flag on this stint.
-        if stay_legal && push_fuel_laps < laps_left && advisory_cap_s0_final > 0.1 {
-            if let Some(req) = req_buffered(us.fuel, laps_left, advisory_cap_s0_final) {
-                seen_s0_pcts.push(req);
-                out.push(Move::StayOutSave {
-                    goal: SaveGoal::SkipFinalSplash,
-                    plan: StintFuelPlan::single_stint(s0, req),
-                });
-            }
-        }
-
-        // 2) CutStopAcrossRace: cut 1 full pit stop across remaining stints (respecting pinned stints).
-        if stay_legal && out.len() < MAX_SAVING_MOVES && push_stops >= 2 && advisory_cap_s0_mid > 0.1 {
-            let target_stints = push_stops; // 1 fewer stop than `push_stops + 1` stints
-            if let Some(plan) = solve_multi_stint(
-                s0,
-                us.fuel,
-                laps_left,
-                target_stints,
-                buffered_burn,
-                s0_push_mid,
-            )
-            .or_else(|| {
-                solve_multi_stint(s0, us.fuel, laps_left, target_stints, base_burn, s0_push_mid)
-            }) {
-                let s0_pct = plan.save_pct_for(s0);
-                if s0_pct > 0.1
-                    && seen_s0_pcts.iter().all(|p| (p - s0_pct).abs() > 0.3)
-                {
-                    seen_s0_pcts.push(s0_pct);
-                    out.push(Move::StayOutSave {
-                        goal: SaveGoal::CutStopAcrossRace,
-                        plan,
-                    });
-                }
-            }
-        }
-
-        // 3) BridgeToEvent: stretch current stint to forecast weather crossover, pit window, or stop_lap.
-        if stay_legal && out.len() < MAX_SAVING_MOVES && cap_s0_mid > 0.1 {
+        // Pre-compute BridgeToEvent candidate so reserving 1 slot ensures dual-lap
+        // SkipFinalSplash / CutStopAcrossRace candidates never starve BridgeToEvent under
+        // MAX_SAVING_MOVES.
+        let bridge_req = if stay_legal && cap_s0_mid > 0.1 {
             let to_weather = forecast_change_s(&self.forecast, self.root.weather.t)
                 .filter(|_| self.ref_lap_s > 0.0)
                 .map(|s| (s / self.ref_lap_s).ceil() as usize);
@@ -1218,17 +1187,91 @@ impl SearchSession {
                 .flatten()
                 .filter(|&d| d > push_fuel_laps && d < laps_left)
                 .min();
-            if let Some(bridge_laps) = bridge {
-                if let Some(req) = req_buffered(us.fuel, bridge_laps, cap_s0_mid)
+            bridge.and_then(|bridge_laps| req_buffered(us.fuel, bridge_laps, cap_s0_mid))
+        } else {
+            None
+        };
+        let pre_bridge_cap = MAX_SAVING_MOVES - usize::from(bridge_req.is_some());
+
+        // 1) SkipFinalSplash: stretch current tank to the flag on this stint, offering both
+        // `laps_left` and `laps_left + 1` so borderline timed races have a +1-lap safety move.
+        if stay_legal && advisory_cap_s0_final > 0.1 {
+            for target_laps in [laps_left, laps_left.saturating_add(1)] {
+                if out.len() >= pre_bridge_cap {
+                    break;
+                }
+                if push_fuel_laps >= target_laps {
+                    continue;
+                }
+                if let Some(req) = req_buffered(us.fuel, target_laps, advisory_cap_s0_final)
                     && seen_s0_pcts.iter().all(|p| (p - req).abs() > 0.3)
                 {
                     seen_s0_pcts.push(req);
                     out.push(Move::StayOutSave {
-                        goal: SaveGoal::BridgeToEvent,
+                        goal: SaveGoal::SkipFinalSplash,
                         plan: StintFuelPlan::single_stint(s0, req),
                     });
                 }
             }
+        }
+
+        // 2) CutStopAcrossRace: cut 1 full pit stop across remaining stints, offering both
+        // `laps_left` and `laps_left + 1` so the simulator can prefer a +1-lap cushioned save
+        // instead of oscillating when timed race length sits on an integer lap boundary.
+        if stay_legal && advisory_cap_s0_mid > 0.1 {
+            for target_laps in [laps_left, laps_left.saturating_add(1)] {
+                if out.len() >= pre_bridge_cap {
+                    break;
+                }
+                let target_push_stops = target_laps
+                    .saturating_sub(push_fuel_laps)
+                    .div_ceil(push_tank_laps);
+                if target_push_stops < 2 {
+                    continue;
+                }
+                let target_stints = target_push_stops; // 1 fewer stop than `target_push_stops + 1` stints
+                if let Some(plan) = solve_multi_stint(
+                    s0,
+                    us.fuel,
+                    target_laps,
+                    target_stints,
+                    buffered_burn,
+                    s0_push_mid,
+                )
+                .or_else(|| {
+                    solve_multi_stint(
+                        s0,
+                        us.fuel,
+                        target_laps,
+                        target_stints,
+                        base_burn,
+                        s0_push_mid,
+                    )
+                }) {
+                    let s0_pct = plan.save_pct_for(s0);
+                    if s0_pct > 0.1
+                        && seen_s0_pcts.iter().all(|p| (p - s0_pct).abs() > 0.3)
+                    {
+                        seen_s0_pcts.push(s0_pct);
+                        out.push(Move::StayOutSave {
+                            goal: SaveGoal::CutStopAcrossRace,
+                            plan,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3) BridgeToEvent: stretch current stint to forecast weather crossover, pit window, or stop_lap.
+        if let Some(req) = bridge_req
+            && out.len() < MAX_SAVING_MOVES
+            && seen_s0_pcts.iter().all(|p| (p - req).abs() > 0.3)
+        {
+            seen_s0_pcts.push(req);
+            out.push(Move::StayOutSave {
+                goal: SaveGoal::BridgeToEvent,
+                plan: StintFuelPlan::single_stint(s0, req),
+            });
         }
 
         // 4) Optional BoxNow(Full, post_stop_plan): box now with full tank and save across post-stop
@@ -1918,6 +1961,7 @@ impl SearchSession {
             out_of_tyres: outcome.ran_out_of_tyres,
             place: outcome.class_position as f64,
             laps: outcome.laps_completed,
+            stops: u32::from(outcome.our_root_boxed) + outcome.our_later_stops.len() as u32,
             total_time_s: outcome.total_time_s,
             rain_lap: outcome
                 .rain_reached_level2_by_lap
@@ -2062,6 +2106,11 @@ impl Expected {
             pos_p10: pos.1,
             pos_p90: pos.2,
             laps_mean: mean(rows.iter().map(|row| f64::from(row.laps))),
+            stops_mean: mean(
+                rows.iter()
+                    .filter(|row| !row.dry)
+                    .map(|row| f64::from(row.stops)),
+            ),
             time_s_mean: time.0,
             time_s_p10: time.1,
             time_s_p90: time.2,
@@ -3097,6 +3146,7 @@ mod tests {
             ran_out_of_tyres: false,
             reached_flag: !ran_dry,
             rival_first_stops: Vec::new(),
+            our_root_boxed: false,
             our_later_stops: Vec::new(),
             rain_reached_level2_by_lap: None,
             rival_ahead_pitted_lap1: false,
@@ -4910,5 +4960,269 @@ mod tests {
             !sess.is_unadopted_save_move(&bridge_move),
             "BridgeToEvent under final_stint_fuel=Push (default Auto) must be adopted when auto_save_adopted=true"
         );
+    }
+
+    #[test]
+    fn expected_stops_mean_counts_root_box_and_later_stops_over_non_dry_races() {
+        let rows = vec![
+            RaceRow {
+                stops: 1,
+                ..row(2.0, 3000.0, false)
+            },
+            RaceRow {
+                stops: 2,
+                ..row(3.0, 3020.0, false)
+            },
+            RaceRow {
+                stops: 0,
+                ..row(6.0, 3600.0, true)
+            },
+        ];
+        let exp = Expected::of(&rows);
+        assert!(
+            (exp.stops_mean - 1.5).abs() < 1e-9,
+            "expected stops_mean 1.5 over non-dry rows, got {}",
+            exp.stops_mean
+        );
+
+        // Real simulation check: root BoxNow counts its own root stop (1.0) and StayOut needing
+        // one later stop also averages ~1.0 stops.
+        let car = CarSimState {
+            laps: 1,
+            fuel: 40.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 15 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        );
+        sess.run_batch(32);
+        let snap = sess.snapshot(WakeEvent::LapFinished, 100.0);
+        let box_plan = snap
+            .plans
+            .iter()
+            .find(|p| matches!(p.r#move, Move::BoxNow(_)))
+            .expect("BoxNow plan should exist");
+        assert!(
+            box_plan.expected.stops_mean >= 0.99,
+            "root BoxNow must count the root stop itself, got stops_mean={}",
+            box_plan.expected.stops_mean
+        );
+        let stay_plan = snap
+            .plans
+            .iter()
+            .find(|p| matches!(p.r#move, Move::StayOut))
+            .expect("StayOut plan should exist");
+        assert!(
+            stay_plan.expected.stops_mean >= 0.99,
+            "StayOut needing a later stop must report stops_mean >= 1.0, got {}",
+            stay_plan.expected.stops_mean
+        );
+    }
+
+    #[test]
+    fn generate_saving_moves_offers_both_laps_left_and_laps_left_plus_one_without_starving_bridge()
+    {
+        use crate::engineer::tool::derived::fuel_save::CurvePoint;
+        let mut profile = search_fuel_profile();
+        profile.curve.push(CurvePoint {
+            save_pct: 12.0,
+            dt_ideal_s: 0.7,
+            dt_fixed_s: 1.8,
+        });
+        profile.s_max = 12.0;
+
+        // 35 laps left (total 39, laps 4), burn = 5 L/lap, tank = 100 L, fuel = 75 L:
+        // push_fuel_laps = 14, push_tank_laps = 19, push_stops = 2 for both 35 and 36 laps.
+        // CutStopAcrossRace (2 stints): 35 laps needs ~3.0% save, 36 laps needs ~5.9% save (>0.3% apart).
+        // StopLapOrder::MinLap(20) gives BridgeToEvent to 16 laps (~7.7% save, distinct from both).
+        let car = CarSimState {
+            laps: 4,
+            fuel: 75.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 39 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let orders = DriverStrategyOrders {
+            stop_lap: Some(StopLapOrder::MinLap(20)),
+            ..DriverStrategyOrders::default()
+        };
+        let sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(profile.clone()))
+        .with_orders(orders, 1);
+
+        let cut_pcts: Vec<f64> = sess
+            .moves()
+            .iter()
+            .filter_map(|m| match m {
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan,
+                } => Some(plan.save_pct_for(1)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cut_pcts.len(),
+            2,
+            "expected dual-lap CutStopAcrossRace candidates (laps_left and laps_left+1), got {cut_pcts:?} in moves {:?}",
+            sess.moves()
+        );
+        assert!(
+            (cut_pcts[1] - cut_pcts[0]).abs() > 0.3,
+            "dual-lap candidates must be distinct (>0.3% apart): {cut_pcts:?}"
+        );
+        assert!(
+            sess.moves().iter().any(|m| matches!(
+                m,
+                Move::StayOutSave {
+                    goal: SaveGoal::BridgeToEvent,
+                    ..
+                }
+            )),
+            "BridgeToEvent must not be starved by dual-lap CutStopAcrossRace moves: {:?}",
+            sess.moves()
+        );
+        let total_saving = sess
+            .moves()
+            .iter()
+            .filter(|m| {
+                matches!(m, Move::StayOutSave { .. })
+                    || matches!(m, Move::BoxNow(s) if s.post_stop_plan.is_some())
+            })
+            .count();
+        assert!(
+            total_saving <= MAX_SAVING_MOVES,
+            "saving move count {total_saving} must stay within MAX_SAVING_MOVES ({MAX_SAVING_MOVES})"
+        );
+
+        // Even when SkipFinalSplash + CutStopAcrossRace could fill 4 slots, BridgeToEvent is reserved.
+        let mut wide_profile = profile;
+        wide_profile.s_max = 65.0;
+        let car2 = CarSimState {
+            laps: 4,
+            fuel: 75.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root2 = race(RaceLength::Laps { total: 39 }, dry(), vec![car2]);
+        let mut dry_model2 = fitted();
+        dry_model2.rain.on.a = -100.0;
+        let sess2 = SearchSession::new(
+            root2,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model2),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(wide_profile))
+        .with_orders(
+            DriverStrategyOrders {
+                stop_lap: Some(StopLapOrder::MinLap(20)),
+                ..DriverStrategyOrders::default()
+            },
+            1,
+        );
+        assert!(
+            sess2.moves().iter().any(|m| matches!(
+                m,
+                Move::StayOutSave {
+                    goal: SaveGoal::BridgeToEvent,
+                    ..
+                }
+            )),
+            "BridgeToEvent must still be reserved even when SkipFinalSplash + CutStopAcrossRace both qualify: {:?}",
+            sess2.moves()
+        );
+    }
+
+    #[test]
+    fn accept_save_plan_adopts_live_save_moves_without_explicit_pct_order() {
+        let car = CarSimState {
+            laps: 4,
+            fuel: 75.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 39 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let sess = SearchSession::new(
+            root.clone(),
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model.clone()),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(accepted, 1);
+
+        let cut_move = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: StintFuelPlan::single_stint(1, 4.0),
+        };
+        let splash_move = Move::StayOutSave {
+            goal: SaveGoal::SkipFinalSplash,
+            plan: StintFuelPlan::single_stint(1, 4.0),
+        };
+        let box_post_save = Move::BoxNow(PitServiceChoice {
+            post_stop_plan: Some(StintFuelPlan::single_stint(2, 4.0)),
+            ..new_set(medium())
+        });
+        assert!(!sess.is_unadopted_save_move(&cut_move));
+        assert!(!sess.is_unadopted_save_move(&splash_move));
+        assert!(!sess.is_unadopted_save_move(&box_post_save));
+
+        // Explicit current-stint Push overrides accept_save_plan.
+        let mut push_override = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        push_override.stint_fuel.insert(1, StintFuelTarget::Push);
+        let sess_push = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![medium()],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(push_override, 1);
+        assert!(sess_push.is_unadopted_save_move(&cut_move));
+        assert!(sess_push.is_unadopted_save_move(&splash_move));
     }
 }

@@ -27,10 +27,11 @@ impl AdjustStrategyTool {
     }
 
     pub fn description() -> String {
-        "Apply or clear confirmed pilot strategy orders in the strategy engine (per-stint fuel \
-         targets, fuel margin in laps, ignoring bodywork damage pace loss, stop lap constraint, \
-         or compound preference). Call only on a clear pilot directive or confirmation, never on \
-         a question or what-if. Pass null for a field to clear it."
+        "Apply or clear confirmed pilot strategy orders in the strategy engine (adopting Bono's \
+         live fuel-saving plan, per-stint fuel targets, fuel margin in laps, ignoring bodywork \
+         damage pace loss, stop lap constraint, or compound preference). Call only on a clear \
+         pilot directive or confirmation, never on a question or what-if. Pass null for a field \
+         to clear it."
             .into()
     }
 
@@ -76,6 +77,13 @@ impl AdjustStrategyTool {
             serde_json::json!({
                 "type": "boolean",
                 "description": "Reset all driver strategy orders back to engine defaults before applying any other fields."
+            }),
+        );
+        props.insert(
+            "accept_save_plan".into(),
+            serde_json::json!({
+                "type": ["boolean", "null"],
+                "description": "true to adopt Bono's live fuel-saving plan across stints without pinning a fixed percentage; false or null to clear."
             }),
         );
         props.insert(
@@ -291,6 +299,8 @@ struct AdjustArgs {
     #[serde(default)]
     clear_all: bool,
     #[serde(default)]
+    accept_save_plan: Patch<bool>,
+    #[serde(default)]
     stint_fuel: Patch<Vec<StintFuelEntry>>,
     #[serde(default)]
     final_stint_fuel: Patch<FuelTargetArg>,
@@ -385,6 +395,11 @@ fn apply_args(
 ) -> anyhow::Result<()> {
     if args.clear_all {
         *orders = DriverStrategyOrders::default();
+    }
+    match args.accept_save_plan {
+        Patch::Unchanged => {}
+        Patch::Clear | Patch::Set(false) => orders.accept_save_plan = false,
+        Patch::Set(true) => orders.accept_save_plan = true,
     }
     match args.stint_fuel {
         Patch::Unchanged => {}
@@ -623,5 +638,65 @@ mod tests {
             AdjustStrategyTool::stint_only_input_schema()["properties"]["stint_fuel"]["type"],
             json!("array")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stint_only_adjust_strategy_accepts_and_clears_accept_save_plan() {
+        use crate::sqlite::{Database, pool::Pool};
+        use std::{num::NonZeroUsize, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("none.db"))),
+            one,
+            one,
+        );
+        let engineer = Engineer::with_search(pool, None, SearchConfig::default());
+        let tool = StintOnlyAdjustStrategyTool(AdjustStrategyTool::new(engineer.clone()));
+
+        assert!(
+            AdjustStrategyTool::stint_only_input_schema()["properties"]
+                .get("accept_save_plan")
+                .is_some(),
+            "Easy schema must expose accept_save_plan"
+        );
+        assert!(
+            AdjustStrategyTool::input_schema()["properties"]
+                .get("accept_save_plan")
+                .is_some(),
+            "Hard schema must expose accept_save_plan"
+        );
+
+        let out = tool
+            .handle(json!({ "accept_save_plan": true }))
+            .await
+            .expect("Easy must be able to set accept_save_plan");
+        assert!(out.contains("accept save plan"), "{out}");
+        let orders = engineer.orders();
+        assert!(orders.accept_save_plan);
+        assert!(orders.stint_fuel.is_empty());
+
+        // Explicit current-stint Push leaves accept_save_plan intact while overriding stint 1.
+        tool.handle(json!({ "stint_fuel": [{ "mode": "push" }] }))
+            .await
+            .expect("current-stint push should succeed");
+        let orders = engineer.orders();
+        assert!(orders.accept_save_plan);
+        assert_eq!(orders.resolve_stint_target(1, false), StintFuelTarget::Push);
+
+        // False clears accept_save_plan.
+        tool.handle(json!({ "accept_save_plan": false }))
+            .await
+            .expect("clearing accept_save_plan with false should succeed");
+        assert!(!engineer.orders().accept_save_plan);
+
+        // Re-set then clear via clear_all.
+        tool.handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+        assert!(engineer.orders().accept_save_plan);
+        tool.handle(json!({ "clear_all": true })).await.unwrap();
+        assert!(!engineer.orders().accept_save_plan);
     }
 }
