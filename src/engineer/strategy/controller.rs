@@ -474,6 +474,7 @@ pub struct StrategyController {
     staged_setup: Option<PitSetup>,
     staged_stop_lap: Option<u32>,
     stop_requested: bool,
+    reissue_box: bool,
     urgent_box_lap: Option<(u32, u32)>,
     terminal_box_lap: Option<(u32, u32)>,
     cancelled_stop_lap: Option<(u32, u32)>,
@@ -505,6 +506,7 @@ impl StrategyController {
             staged_setup: None,
             staged_stop_lap: None,
             stop_requested: false,
+            reissue_box: false,
             urgent_box_lap: None,
             terminal_box_lap: None,
             cancelled_stop_lap: None,
@@ -532,14 +534,22 @@ impl StrategyController {
     }
 
     /// Resets a same-lap box commitment when the waiting box call was dropped by the scheduler
-    /// because the strategy briefly flipped back to staying out (so cancel-on-drop cancelled Pit
-    /// Request and returning to `BoxNow` on this lap can re-issue cleanly without looping on
-    /// synthesis/no-voice failures).
-    pub fn on_box_call_flipped_back(&mut self, lap: u32, pit_stops: u32) {
+    /// because the strategy briefly flipped back to staying out (so returning to `BoxNow` on this
+    /// lap can re-issue cleanly without looping on synthesis/no-voice failures). When a box call
+    /// has already played in this stint (`already_played == true`), preserves `stop_requested`
+    /// and the `flip_tracker` box commitment so a settled `StayOut` still emits `CancelStop`,
+    /// while marking `reissue_box` so a returning `BoxNow` can still re-issue via
+    /// `observe_reissue_box` or `must_box`.
+    pub fn on_box_call_flipped_back(&mut self, lap: u32, pit_stops: u32, already_played: bool) {
         if self.urgent_box_lap == Some((lap, pit_stops)) {
             self.urgent_box_lap = None;
-            self.stop_requested = false;
-            self.flip_tracker.commit(Some("stay out".into()), None, None);
+            if already_played {
+                self.reissue_box = true;
+            } else {
+                self.stop_requested = false;
+                self.reissue_box = false;
+                self.flip_tracker.commit(Some("stay out".into()), None, None);
+            }
         }
     }
 
@@ -561,6 +571,7 @@ impl StrategyController {
         if tick.race.finished_or_retired {
             if self.stop_requested {
                 self.stop_requested = false;
+                self.reissue_box = false;
                 self.staged_setup = None;
                 self.staged_stop_lap = None;
                 events.push(ControllerEvent::CancelStop { speech: None });
@@ -603,6 +614,7 @@ impl StrategyController {
             self.staged_setup = None;
             self.staged_stop_lap = None;
             self.stop_requested = false;
+            self.reissue_box = false;
             self.urgent_box_lap = None;
             self.terminal_box_lap = None;
             self.cancelled_stop_lap = None;
@@ -737,6 +749,7 @@ impl StrategyController {
                 self.terminal_box_lap = Some((tick.race.lap, tick.race.pit_stops));
                 self.urgent_box_lap = Some((tick.race.lap, tick.race.pit_stops));
                 self.stop_requested = true;
+                self.reissue_box = false;
                 self.staged_setup = Some(setup.clone());
                 self.flip_tracker.commit(move_id, leaves_on_wets, None);
                 let speech = tick.strategy_calls.then(|| {
@@ -778,18 +791,19 @@ impl StrategyController {
             let box_now_for_this_lap = snap.root_lap == tick.race.lap;
             let box_now_suppressed = matches!(top.r#move, Move::BoxNow(_))
                 && (tick.past_pit_entry || !box_now_for_this_lap);
-            // If an earlier lap's box call was missed or dropped unsaid and a fresh `BoxNow` leads
-            // on the new lap, evaluate it against `"stay out"` without discarding the prior lap's
-            // box commitment unless the new-lap `BoxNow` actually holds and clears lead thresholds
-            // (so a subsequent settled `StayOut` can still emit `CancelStop`).
-            let prior_lap_box_reissue = matches!(top.r#move, Move::BoxNow(_))
+            // If an earlier lap's box call was missed/dropped, or a follow-up/re-issue box call
+            // was dropped by `flipped_back` after an earlier stop already played (`reissue_box`),
+            // evaluate a fresh `BoxNow` against `"stay out"` without discarding the existing box
+            // commitment unless it holds and clears lead thresholds (preserving `CancelStop`).
+            let box_reissue = matches!(top.r#move, Move::BoxNow(_))
                 && box_now_for_this_lap
                 && !tick.past_pit_entry
-                && matches!(
-                    self.urgent_box_lap,
-                    Some((prev_lap, prev_stops))
-                        if prev_stops == tick.race.pit_stops && prev_lap < tick.race.lap
-                );
+                && (self.reissue_box
+                    || matches!(
+                        self.urgent_box_lap,
+                        Some((prev_lap, prev_stops))
+                            if prev_stops == tick.race.pit_stops && prev_lap < tick.race.lap
+                    ));
             // Once we have already committed a box call on this lap (e.g. via the lap-0 fallback),
             // a retained `StayOut` snapshot from an earlier lap (`root_lap < race.lap`) must not
             // feed `flip_tracker.observe()` and self-cancel the stop before the current lap's root
@@ -809,6 +823,7 @@ impl StrategyController {
                 let move_id = call_text(&top.r#move);
                 self.urgent_box_lap = Some((tick.race.lap, tick.race.pit_stops));
                 self.stop_requested = true;
+                self.reissue_box = false;
                 self.staged_setup = Some(setup.clone());
                 self.flip_tracker
                     .commit(Some(move_id.clone()), top.leaves_on_wets, None);
@@ -842,7 +857,7 @@ impl StrategyController {
                 if top.r#move.stays_out() {
                     self.flip_tracker.seed_follows_if_unset(top.follows.as_ref());
                 }
-                let flip = if prior_lap_box_reissue {
+                let flip = if box_reissue {
                     self.flip_tracker.observe_reissue_box(tick.race.lap, snap)
                 } else {
                     self.flip_tracker.observe(tick.race.lap, snap)
@@ -870,6 +885,7 @@ impl StrategyController {
                                     self.urgent_box_lap =
                                         Some((tick.race.lap, tick.race.pit_stops));
                                     self.stop_requested = true;
+                                    self.reissue_box = false;
                                     self.staged_setup = Some(setup.clone());
                                     let reason = if must_box {
                                         BoxReason::MustBox
@@ -912,6 +928,7 @@ impl StrategyController {
                                     self.cancelled_stop_lap =
                                         Some((tick.race.lap, tick.race.pit_stops));
                                     self.stop_requested = false;
+                                    self.reissue_box = false;
                                     prepared_this_tick = true;
                                     let speech = tick.strategy_calls.then(|| {
                                         self.speech(
@@ -934,6 +951,7 @@ impl StrategyController {
                                     self.cancelled_stop_lap =
                                         Some((tick.race.lap, tick.race.pit_stops));
                                     self.stop_requested = false;
+                                    self.reissue_box = false;
                                     prepared_this_tick = true;
                                     let speech = tick.strategy_calls.then(|| {
                                         self.speech(
@@ -1130,6 +1148,7 @@ impl StrategyController {
         };
         if !prepared_this_tick
             && !fresh_stay_out_this_lap
+            && !self.reissue_box
             && near_pit_entry
             && !tick.past_pit_entry
             && self.staged_stop_lap == Some(tick.race.lap)
@@ -1148,6 +1167,7 @@ impl StrategyController {
                 .map(|c| super::Compound::from_name(c).wet);
             self.urgent_box_lap = Some((tick.race.lap, tick.race.pit_stops));
             self.stop_requested = true;
+            self.reissue_box = false;
             self.staged_setup = Some(setup.clone());
             self.flip_tracker
                 .commit(Some(committed_call), leaves_on_wets, None);
@@ -6737,9 +6757,9 @@ mod tests {
             "identical non-must_box BoxNow on lap 31 after missed/dropped lap 30 stop must re-issue: {ev31:?}"
         );
 
-        // Same-lap flipped_back drop resets urgent_box_lap/commit so returning to BoxNow on lap 31
-        // re-issues cleanly too.
-        ctrl.on_box_call_flipped_back(31, 0);
+        // Same-lap flipped_back drop (when nothing has played yet) resets urgent_box_lap/commit so
+        // returning to BoxNow on lap 31 re-issues cleanly too.
+        ctrl.on_box_call_flipped_back(31, 0, false);
         let mut t31_again = t31.clone();
         t31_again.race.session_time_s = 2910.0;
         t31_again.strategy = Some(make_box(31, 2910.0));
@@ -6855,6 +6875,114 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ControllerEvent::CancelStop { .. })),
             "settled lap-31 StayOut after unsettled lap-31 BoxNow must emit CancelStop for lap-30 armed stop: {ev31_stay:?}"
+        );
+    }
+
+    #[test]
+    fn already_played_box_call_flipped_back_preserves_cancel_stop_and_allows_reissue() {
+        let make_box = |root_lap: u32, at_s: f64, must_box: bool| {
+            let mut p = box_plan(1, medium(), false);
+            p.lead_over_next = Some(LeadDelta {
+                pos_mean: 1.5,
+                pos_se: 0.1,
+                time_s_mean: 10.0,
+                time_s_se: 0.5,
+            });
+            p.lead_over_distinct_call = p.lead_over_next;
+            p.lead_over_stay_out = (!must_box).then_some(p.lead_over_next.unwrap());
+            p.stay_out_over_dry_cap = must_box;
+            p.held_for = 3;
+            StrategySnapshot {
+                at_s,
+                root_lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 512,
+                moves_evaluated: 4,
+                plans: vec![p],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        // Branch 1: Lap 30 BoxNow plays (already_played = true), pilot misses pit entry,
+        // Lap 31 BoxNow re-issues as B, B is dropped by flipped_back -> returning BoxNow
+        // (both non-must_box and must_box) MUST re-issue PrepareAndSpeak!
+        for must_box in [false, true] {
+            let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+            let mut t30 = base_tick(30);
+            t30.race.session_time_s = 2800.0;
+            t30.strategy = Some(make_box(30, 2800.0, false));
+            assert!(!ctrl.tick(&t30).is_empty());
+
+            let mut t31 = base_tick(31);
+            t31.race.session_time_s = 2900.0;
+            t31.strategy = Some(make_box(31, 2900.0, false));
+            assert!(ctrl.tick(&t31).iter().any(|e| matches!(
+                e,
+                ControllerEvent::PrepareAndSpeak { setup, .. } if setup.for_this_lap
+            )));
+
+            ctrl.on_box_call_flipped_back(31, 0, true);
+
+            let mut t31_back = base_tick(31);
+            t31_back.race.session_time_s = 2905.0;
+            t31_back.strategy = Some(make_box(31, 2905.0, must_box));
+            let ev_back = ctrl.tick(&t31_back);
+            assert!(
+                ev_back.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::PrepareAndSpeak { setup, .. } if setup.for_this_lap
+                )),
+                "returning BoxNow (must_box={must_box}) after already-played flipped_back drop must re-issue: {ev_back:?}"
+            );
+        }
+
+        // Branch 2: Same setup (A played on L30, B re-issued on L31 and dropped by flipped_back),
+        // then settled StayOut arrives -> MUST emit CancelStop for A's still-armed stop!
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let mut t30 = base_tick(30);
+        t30.race.session_time_s = 2800.0;
+        t30.strategy = Some(make_box(30, 2800.0, false));
+        assert!(!ctrl.tick(&t30).is_empty());
+
+        let mut t31 = base_tick(31);
+        t31.race.session_time_s = 2900.0;
+        t31.strategy = Some(make_box(31, 2900.0, false));
+        assert!(!ctrl.tick(&t31).is_empty());
+
+        ctrl.on_box_call_flipped_back(31, 0, true);
+
+        let mut stay31 = stay_plan(None);
+        stay31.lead_over_next = Some(LeadDelta {
+            pos_mean: 1.5,
+            pos_se: 0.1,
+            time_s_mean: 10.0,
+            time_s_se: 0.5,
+        });
+        stay31.lead_over_distinct_call = stay31.lead_over_next;
+        stay31.held_for = 3;
+        let mut t31_stay = base_tick(31);
+        t31_stay.race.session_time_s = 2906.0;
+        t31_stay.strategy = Some(StrategySnapshot {
+            at_s: 2906.0,
+            root_lap: 31,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 512,
+            moves_evaluated: 4,
+            plans: vec![stay31],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
+        let ev_stay = ctrl.tick(&t31_stay);
+        assert!(
+            ev_stay
+                .iter()
+                .any(|e| matches!(e, ControllerEvent::CancelStop { .. })),
+            "settled StayOut after already-played flipped_back drop must still emit CancelStop: {ev_stay:?}"
         );
     }
 }
