@@ -325,27 +325,32 @@ pub(crate) const ACCEPT_SAVE_MIN_STOPS_CUT: f64 = 0.25;
 /// (`plans[0]`) valid save (stop-cutting `CutStopAcrossRace | SkipFinalSplash`, or `BridgeToEvent`
 /// when it wins `plans[0]`), otherwise the first stop-cutting `CutStopAcrossRace | SkipFinalSplash`
 /// in `plans[1..]` that passes `MAX_P_DRY_GATE` and cuts at least `ACCEPT_SAVE_MIN_STOPS_CUT` stops
-/// vs plain `StayOut`.
+/// vs plain `StayOut`. A leading save may cut fewer when it gains enough for Bono to have offered
+/// it, so accepting that offer starts it.
 pub(crate) fn find_accepted_save_plan<'a>(
     snap: &'a StrategySnapshot,
 ) -> Option<&'a super::search::PlanSummary> {
     let plain_stay = snap.plans.iter().find(|p| matches!(p.r#move, Move::StayOut));
-    let cuts_stops = |p: &super::search::PlanSummary| {
+    let cuts_stops = |p: &super::search::PlanSummary, leads: bool| {
         plain_stay.is_none_or(|st| {
-            st.expected.stops_mean - p.expected.stops_mean >= ACCEPT_SAVE_MIN_STOPS_CUT
+            let cut = st.expected.stops_mean - p.expected.stops_mean;
+            cut >= ACCEPT_SAVE_MIN_STOPS_CUT
+                || (leads
+                    && cut > PAIRED_STOPS_GAP_MAX
+                    && offer_gain_clears(p.lead_over_distinct_call))
         })
     };
-    let valid_save = |p: &super::search::PlanSummary, allow_bridge: bool| {
+    let valid_save = |p: &super::search::PlanSummary, leads: bool| {
         p.expected.p_dry <= MAX_P_DRY_GATE
             && match p.r#move {
                 Move::StayOutSave {
                     goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
                     ..
-                } => cuts_stops(p),
+                } => cuts_stops(p, leads),
                 Move::StayOutSave {
                     goal: SaveGoal::BridgeToEvent,
                     ..
-                } => allow_bridge,
+                } => leads,
                 _ => false,
             }
     };
@@ -473,9 +478,9 @@ pub(crate) fn usable_save_pct(
     .then_some(pct)
 }
 
-/// Whether a saving plan gains enough over the leading plan for Bono to offer it.
-pub(crate) fn offer_gain_clears(plan: &super::search::PlanSummary) -> bool {
-    plan.lead_over_next.is_some_and(|l| {
+/// Whether a saving plan's `lead` over the best plan without it is enough for Bono to offer it.
+pub(crate) fn offer_gain_clears(lead: Option<super::LeadDelta>) -> bool {
+    lead.is_some_and(|l| {
         (l.time_s_mean >= PROPOSE_MIN_GAIN_S && l.pos_mean >= 0.0)
             || (l.pos_mean >= PROPOSE_MIN_POS_GAIN && l.pos_mean > POS_GAIN_Z * l.pos_se)
     })
@@ -803,6 +808,26 @@ impl FuelSaveTracker {
             .or_else(|| tick.profile.map(|p| p.lap_burn))
             .filter(|b| b.is_finite() && *b > 0.0);
 
+        // The pilot cancelled the accepted plan: stay quiet for the rest of the stint, even if no
+        // save was running or they ordered `Push` too, so a later one doesn't start against their
+        // wish. An explicit saving target still applies below.
+        if accept_revoked
+            && matches!(
+                driver_target,
+                super::orders::StintFuelTarget::Push | super::orders::StintFuelTarget::Auto { .. }
+            )
+        {
+            if self.state == FuelSaveState::ActiveAuto {
+                events.push(FuelSaveEvent::SyncAdoption(false));
+            }
+            self.state = FuelSaveState::BackedOff;
+            self.backed_off_saw_push = false;
+            self.active_save_pct = None;
+            self.awaiting_adopted_snapshot = false;
+            self.adopted_snap_at_s = None;
+            self.reset_streaks();
+        }
+
         match driver_target {
             super::orders::StintFuelTarget::TargetBurn(burn)
             | super::orders::StintFuelTarget::SavePct(burn) => {
@@ -1013,20 +1038,6 @@ impl FuelSaveTracker {
                         return events;
                     }
                 }
-                // The pilot cancelled the accepted plan: stay quiet for the rest of the stint, even
-                // if no save was running, so a later one doesn't start against their wish.
-                if accept_revoked {
-                    if self.state == FuelSaveState::ActiveAuto {
-                        events.push(FuelSaveEvent::SyncAdoption(false));
-                    }
-                    self.state = FuelSaveState::BackedOff;
-                    self.backed_off_saw_push = false;
-                    self.active_save_pct = None;
-                    self.awaiting_adopted_snapshot = false;
-                    self.adopted_snap_at_s = None;
-                    self.reset_streaks();
-                    return events;
-                }
                 if self.state == FuelSaveState::ActiveAuto {
                     if !tick.orders.accept_save_plan && tick.mode != AutoFuelSaving::Auto {
                         self.state = FuelSaveState::Idle;
@@ -1175,11 +1186,10 @@ impl FuelSaveTracker {
                     })
                 });
             if let Some(plain) = plain_stay {
-                if let Some(save) = save_plan
-                    && plain.expected.stops_mean - save.expected.stops_mean
-                        >= ACCEPT_SAVE_MIN_STOPS_CUT
-                {
-                    live_save_still_cuts_stop = true;
+                if let Some(save) = save_plan {
+                    let cut = plain.expected.stops_mean - save.expected.stops_mean;
+                    live_save_still_cuts_stop = cut >= ACCEPT_SAVE_MIN_STOPS_CUT
+                        || (top_is_save && cut > PAIRED_STOPS_GAP_MAX);
                 }
                 // Lazily capture baseline if the initiating snapshot did not include plain StayOut.
                 if self.baseline_push_stops_mean.is_none()
@@ -1296,7 +1306,8 @@ impl FuelSaveTracker {
 
         // Check TargetBanked dual gate before Aborted so banking cleanly reports TargetBanked
         // rather than Aborted when StayOut retakes plans[0].
-        // - Skip while a live stop-cutting save still cuts >= ACCEPT_SAVE_MIN_STOPS_CUT stops.
+        // - Skip while a live stop-cutting save still cuts >= ACCEPT_SAVE_MIN_STOPS_CUT stops, or
+        //   any more than PAIRED_STOPS_GAP_MAX while a save leads.
         // - For `CutStopAcrossRace` with a paired baseline, rely exclusively on the paired
         //   `stops_mean` gate above so a disappeared/failed save under `ExactLap` emits `Aborted`
         //   rather than falsely banking on reaching `ExactLap`.
@@ -1632,7 +1643,7 @@ impl FuelSaveTracker {
         }
 
         if !self.proposed_this_stint
-            && offer_gain_clears(adv)
+            && offer_gain_clears(adv.lead_over_next)
             && matches!(tick.mode, AutoFuelSaving::Propose | AutoFuelSaving::Auto)
         {
             self.state = FuelSaveState::Proposed;
@@ -1683,7 +1694,7 @@ impl FuelSaveTracker {
         if tick.clean_green_laps_completed < MIN_GREEN_LAPS_INITIATE
             || adv.held_for < MIN_RESTARTS_INITIATE
             || adv.expected.p_dry > MAX_P_DRY_GATE
-            || !offer_gain_clears(adv)
+            || !offer_gain_clears(adv.lead_over_next)
         {
             return;
         }
@@ -6749,6 +6760,130 @@ mod tests {
             assert!(ev.is_empty(), "{kind:?}: {ev:?}");
             assert_eq!(tracker.state(), FuelSaveState::BackedOff, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn accepting_an_offered_save_that_cuts_few_stops_starts_it_once() {
+        let profile = test_profile();
+        let mode = AutoFuelSaving::Auto;
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        // The save avoids a splash in 20% of races: a 0.20-stop cut.
+        let offer = |at_s: f64, gain_s: f64| {
+            let mut snap = snap_advisory(at_s, 1, 4.0, gain_s, 2, 0.0, 0.0);
+            snap.plans[0].expected.stops_mean = 0.20;
+            snap
+        };
+        // Once accepted, the search adopts the save as the leading plan.
+        let adopted = |at_s: f64, goal: SaveGoal, gain_s: f64| {
+            let mut snap = offer(at_s, gain_s);
+            let mut save = snap.advisory_save.take().unwrap();
+            save.r#move = Move::StayOutSave {
+                goal,
+                plan: StintFuelPlan::single_stint(1, 4.0),
+            };
+            save.lead_over_distinct_call = save.lead_over_next;
+            snap.plans.insert(0, save);
+            snap
+        };
+
+        let mut tracker = FuelSaveTracker::new();
+        let snap = offer(400.0, 5.0);
+        let auto = DriverStrategyOrders::default();
+        let ev = tracker.tick(&make_tick(5, 0, mode, Some(&snap), &auto, &profile));
+        assert!(
+            ev.iter().any(|e| matches!(e, FuelSaveEvent::Proposed { .. })),
+            "{ev:?}"
+        );
+        let snap = adopted(500.0, SaveGoal::SkipFinalSplash, 5.0);
+        let ev = tracker.tick(&make_tick(6, 0, mode, Some(&snap), &accepted, &profile));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "{ev:?}"
+        );
+
+        // It starts once and keeps running while it leads, even when plain push already reaches an
+        // exact stop lap with fuel in hand (which would otherwise bank and restart it each root)
+        // and its gain dips below the offer threshold for one snapshot.
+        for goal in [SaveGoal::SkipFinalSplash, SaveGoal::CutStopAcrossRace] {
+            let mut orders = accepted.clone();
+            orders.stop_lap = Some(super::super::orders::StopLapOrder::ExactLap(20));
+            let mut tracker = FuelSaveTracker::new();
+            let mut started = 0;
+            for lap in 5..12 {
+                let gain_s = if lap == 8 { 3.0 } else { 5.0 };
+                let mut snap = adopted(f64::from(lap) * 100.0, goal, gain_s);
+                snap.plans[1].follows = Some(StopForecast {
+                    share: 0.20,
+                    lap_p10: 19,
+                    lap_median: 20,
+                    lap_p90: 21,
+                    compound: Compound::from_name("Medium"),
+                    compound_share: 1.0,
+                    tyre_action: StopTyreAction::Keep,
+                });
+                let mut t = make_tick(lap, 0, mode, Some(&snap), &orders, &profile);
+                t.push_margin_laps_to_target = Some(2.0);
+                let ev = tracker.tick(&t);
+                started += ev
+                    .iter()
+                    .filter(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. }))
+                    .count();
+                assert!(
+                    !ev.iter().any(|e| matches!(
+                        e,
+                        FuelSaveEvent::TargetBanked { .. } | FuelSaveEvent::Aborted { .. }
+                    )),
+                    "{goal:?} lap {lap}: {ev:?}"
+                );
+            }
+            assert_eq!(started, 1, "{goal:?}");
+        }
+
+        // A save too weak to offer still isn't started.
+        let mut tracker = FuelSaveTracker::new();
+        let snap = adopted(500.0, SaveGoal::SkipFinalSplash, 1.5);
+        let ev = tracker.tick(&make_tick(6, 0, mode, Some(&snap), &accepted, &profile));
+        assert!(ev.is_empty(), "{ev:?}");
+    }
+
+    #[test]
+    fn cancelling_the_plan_together_with_push_stays_quiet_for_the_stint() {
+        let profile = test_profile();
+        let mode = AutoFuelSaving::Auto;
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let cleared = DriverStrategyOrders::default();
+        let mut push = DriverStrategyOrders::default();
+        push.stint_fuel
+            .insert(1, super::super::orders::StintFuelTarget::Push);
+
+        // Accepted before any save was available, then "cancel it, I'm pushing this stint".
+        let mut tracker = FuelSaveTracker::new();
+        let mut none = snap_advisory(400.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+        none.advisory_save = None;
+        let _ = tracker.tick(&make_tick(5, 0, mode, Some(&none), &accepted, &profile));
+        // A save shows up, and the Push order is later cleared: neither reopens it.
+        for (lap, orders) in [(6, &push), (7, &push), (8, &cleared), (9, &cleared)] {
+            let snap = snap_advisory(f64::from(lap) * 100.0, 1, 4.0, 12.0, 2, 0.0, 0.0);
+            let ev = tracker.tick(&make_tick(lap, 0, mode, Some(&snap), orders, &profile));
+            assert!(ev.is_empty(), "lap {lap}: {ev:?}");
+        }
+
+        // Accepting again still works.
+        let mut snap = snap_active(1000.0, 1, 4.0, 0.0, None);
+        snap.plans[1].expected.stops_mean = 1.0;
+        let ev = tracker.tick(&make_tick(10, 0, mode, Some(&snap), &accepted, &profile));
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "{ev:?}"
+        );
     }
 
     #[test]

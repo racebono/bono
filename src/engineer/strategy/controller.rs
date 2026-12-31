@@ -1575,7 +1575,7 @@ impl StrategyController {
                     .filter(|p| {
                         p.held_for > 0
                             && p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
-                            && super::fuel_tracker::offer_gain_clears(p)
+                            && super::fuel_tracker::offer_gain_clears(p.lead_over_next)
                             && matches!(
                                 &p.r#move,
                                 Move::StayOutSave { goal, plan }
@@ -9743,6 +9743,30 @@ mod tests {
                 )
             )),
             "a 0.20-stop save the tracker will offer must emit ManageFuel: {ev_small:?}"
+        );
+        // With a plan accepted in an earlier stint, that same save is already adopted and leading:
+        // brief its target.
+        let mut ctrl_adopted = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_adopted.tick(&pit_in);
+        let mut exit_adopted = exit_small.clone();
+        exit_adopted.orders.accept_save_plan = true;
+        let snap = exit_adopted.strategy.as_mut().unwrap();
+        let mut save = snap.advisory_save.take().unwrap();
+        save.lead_over_distinct_call = save.lead_over_next;
+        snap.plans.insert(0, save);
+        let ev_adopted = ctrl_adopted.tick(&exit_adopted);
+        assert!(
+            ev_adopted.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        action: PitExitFuelAction::SavePct { pct, .. },
+                        ..
+                    } if (pct - 4.1).abs() < 1e-6
+                )
+            )),
+            "{ev_adopted:?}"
         );
 
         // 8. Splash-prone final stint with winning stop-cutting SkipFinalSplash and positive
