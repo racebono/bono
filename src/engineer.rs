@@ -12951,7 +12951,44 @@ mod tests {
         exit.race.in_pit_lane = false;
         exit.race.pit_stops = 1;
         exit.live_margin_laps = Some(0.5);
-        exit.strategy = None;
+        exit.strategy = Some(strategy::search::StrategySnapshot {
+            at_s: 3050.0,
+            root_lap: 30,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: strategy::WakeEvent::OurStopFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![strategy::search::PlanSummary {
+                r#move: strategy::Move::StayOut,
+                rank: 1,
+                expected: strategy::search::Expected {
+                    races: 256,
+                    pos_mean: 2.0,
+                    pos_p10: 1.0,
+                    pos_p90: 3.0,
+                    laps_mean: 25.0,
+                    stops_mean: 0.0,
+                    time_s_mean: 2500.0,
+                    time_s_p10: 2490.0,
+                    time_s_p90: 2510.0,
+                    p_dry: 0.0,
+                    p_out_of_tyres: 0.0,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 1,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
         let ev_exit = eng2.strategy.controller.tick(&exit);
         assert!(ev_exit.iter().any(|e| matches!(
             e,

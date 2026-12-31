@@ -399,7 +399,15 @@ fn apply_args(
     match args.accept_save_plan {
         Patch::Unchanged => {}
         Patch::Clear | Patch::Set(false) => orders.accept_save_plan = false,
-        Patch::Set(true) => orders.accept_save_plan = true,
+        Patch::Set(true) => {
+            orders.accept_save_plan = true;
+            // Clear any stale current-stint fuel pin (e.g. a weak SavePct or Push after
+            // WeakSaveOrder / OrderConflict / AutoBackoff) unless this call explicitly sets
+            // stint_fuel alongside accept_save_plan.
+            if matches!(args.stint_fuel, Patch::Unchanged) {
+                orders.stint_fuel.remove(&current_stint);
+            }
+        }
     }
     match args.stint_fuel {
         Patch::Unchanged => {}
@@ -698,5 +706,43 @@ mod tests {
         assert!(engineer.orders().accept_save_plan);
         tool.handle(json!({ "clear_all": true })).await.unwrap();
         assert!(!engineer.orders().accept_save_plan);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accept_save_plan_clears_stale_current_stint_fuel_order_when_stint_fuel_unchanged() {
+        use crate::sqlite::{Database, pool::Pool};
+        use std::{num::NonZeroUsize, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("none.db"))),
+            one,
+            one,
+        );
+        let engineer = Engineer::with_search(pool, None, SearchConfig::default());
+        let tool = StintOnlyAdjustStrategyTool(AdjustStrategyTool::new(engineer.clone()));
+
+        // Pilot previously pinned a weak save target (3.9%) on stint 1.
+        tool.handle(json!({ "stint_fuel": [{ "mode": "save_pct", "value": 3.9 }] }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(1, false),
+            StintFuelTarget::SavePct(3.9)
+        );
+
+        // Pilot then says "ok, run your live save plan" -> accept_save_plan: true with no stint_fuel
+        // must clear the stale stint 1 pin so the live plan takes effect immediately.
+        tool.handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+        let orders = engineer.orders();
+        assert!(orders.accept_save_plan);
+        assert_eq!(
+            orders.resolve_stint_target(1, false),
+            StintFuelTarget::default(),
+            "stale stint_fuel pin must not shadow accept_save_plan: {orders:?}"
+        );
     }
 }

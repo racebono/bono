@@ -524,17 +524,22 @@ impl SearchSession {
     /// Whether `m` is an unadopted fuel-saving move that must stay in `advisory_save` rather than
     /// competing in `plans`.
     fn is_unadopted_save_move(&self, m: &Move) -> bool {
-        let adopted = self.auto_save_adopted || self.orders.accept_save_plan;
+        let stop_cutting_adopted = self.auto_save_adopted || self.orders.accept_save_plan;
         match m {
             Move::StayOutSave {
                 goal: SaveGoal::DriverOrder,
                 ..
             } => false,
             Move::StayOutSave { goal, .. } => {
+                let adopted = match goal {
+                    SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash => stop_cutting_adopted,
+                    SaveGoal::BridgeToEvent => self.auto_save_adopted,
+                    SaveGoal::DriverOrder => true,
+                };
                 super::fuel_tracker::goal_blocked_by_push(&self.orders, self.current_stint, *goal)
                     || (!adopted && !self.has_explicit_saving_order_now())
             }
-            Move::BoxNow(s) if s.post_stop_plan.is_some() => !adopted,
+            Move::BoxNow(s) if s.post_stop_plan.is_some() => !stop_cutting_adopted,
             _ => false,
         }
     }
@@ -5210,6 +5215,16 @@ mod tests {
         assert!(!sess.is_unadopted_save_move(&cut_move));
         assert!(!sess.is_unadopted_save_move(&splash_move));
         assert!(!sess.is_unadopted_save_move(&box_post_save));
+
+        // accept_save_plan must NOT adopt BridgeToEvent (which FuelSaveTracker never coaches).
+        let bridge_move = Move::StayOutSave {
+            goal: SaveGoal::BridgeToEvent,
+            plan: StintFuelPlan::single_stint(1, 4.0),
+        };
+        assert!(
+            sess.is_unadopted_save_move(&bridge_move),
+            "accept_save_plan must leave BridgeToEvent unadopted"
+        );
 
         // Explicit current-stint Push overrides accept_save_plan.
         let mut push_override = DriverStrategyOrders {

@@ -64,6 +64,9 @@ pub const HEAVY_AERO_DAMAGE_THRESHOLD: f64 = 0.03;
 /// Hold duration (s) when heavy bodywork dents arrive with `aero_damage == 0.0`, giving the LMU
 /// REST aero-damage poll time to arrive before declaring zero aero damage.
 pub const AERO_DAMAGE_WAIT_S: f64 = 2.0;
+/// Maximum time (s) to hold `PitExitBrief` after pit exit waiting for the post-stop strategy
+/// snapshot (`worker.rs` clears published state on pit completion).
+pub const PIT_EXIT_BRIEF_WAIT_S: f64 = 15.0;
 /// Maximum times a dropped one-shot strategy call may be re-armed in the same stint/epoch.
 pub const MAX_ONE_SHOT_REARMS: u8 = 2;
 /// Maximum gap (s) for mentioning an adjacent class rival in the pit-exit brief.
@@ -675,6 +678,7 @@ pub struct StrategyController {
     prev_stint_had_fuel_order: bool,
     announced_post_stop_stint: Option<u32>,
     pending_post_stop_stint: Option<(u32, bool)>,
+    pending_post_stop_at_s: Option<f64>,
     announced_race_plan: bool,
     one_shot_rearms: std::collections::HashMap<OneShotCallTag, u8>,
 }
@@ -710,6 +714,7 @@ impl StrategyController {
             prev_stint_had_fuel_order: false,
             announced_post_stop_stint: None,
             pending_post_stop_stint: None,
+            pending_post_stop_at_s: None,
             announced_race_plan: false,
             one_shot_rearms: std::collections::HashMap::new(),
         }
@@ -787,6 +792,7 @@ impl StrategyController {
             OneShotCallTag::PitExitBrief { stint } => {
                 self.announced_post_stop_stint = None;
                 self.pending_post_stop_stint = Some((stint, true));
+                self.pending_post_stop_at_s = None;
             }
             OneShotCallTag::FuelProposed { .. } => {
                 self.fuel_tracker.rearm_dropped(FuelSaveDropKind::Proposed);
@@ -899,13 +905,22 @@ impl StrategyController {
         }
 
         if completed_stop {
-            self.reported_suspension_pct = None;
-            self.reported_body_damage = None;
+            // Re-baseline reported damage to post-pit live levels so repaired damage clears while
+            // unrepaired dents/aero/suspension do not emit duplicate contact calls on pit exit.
+            let exit_susp_pct = (tick.race.suspension_damage * 100.0).round() as u32;
+            self.reported_suspension_pct = (tick.race.suspension_damage
+                >= MODERATE_SUSPENSION_DAMAGE)
+                .then_some(exit_susp_pct);
+            let exit_aero_pct = (tick.race.aero_damage * 100.0).round() as u32;
+            self.reported_body_damage = (tick.race.body_damage >= HEAVY_BODY_DAMAGE_THRESHOLD
+                || tick.race.aero_damage >= HEAVY_AERO_DAMAGE_THRESHOLD)
+                .then_some((tick.race.body_damage, exit_aero_pct));
             self.pending_body_damage_at_s = None;
             let new_stint = tick.race.pit_stops.saturating_add(1);
             let had_prev_order = std::mem::replace(&mut self.prev_stint_had_fuel_order, false);
             if self.announced_post_stop_stint != Some(new_stint) {
                 self.pending_post_stop_stint = Some((new_stint, had_prev_order));
+                self.pending_post_stop_at_s = Some(tick.race.session_time_s);
             }
         }
 
@@ -1496,27 +1511,68 @@ impl StrategyController {
 
         // 5a. Pit-exit brief after a completed pit stop once radio is free (replacing cryptic
         // "automatic" jargon with actionable push/save verdict, margin, and nearest rival <= 5 s).
+        // Hold briefly until `fresh_strategy` arrives (worker clears published state on pit
+        // completion) so non-final stints never misread a flag-relative margin as "fuel is tight".
         if let Some((new_stint, had_prev_order)) = self.pending_post_stop_stint {
             let has_speech_now = tick.speech_pending || events_have_speech(&events);
+            let started_at = *self
+                .pending_post_stop_at_s
+                .get_or_insert(tick.race.session_time_s);
+            let waited_s = (tick.race.session_time_s - started_at).max(0.0);
+            let timed_out = waited_s >= PIT_EXIT_BRIEF_WAIT_S;
             let needs_final_stint_snap =
                 tick.orders.final_stint_fuel.is_some() && fresh_strategy.is_none();
-            if !has_speech_now && !needs_final_stint_snap {
+            let waiting_for_strategy = fresh_strategy.is_none() && !timed_out;
+            if !has_speech_now && !needs_final_stint_snap && !waiting_for_strategy {
                 let is_final_stint = fresh_strategy
                     .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
                     .is_some_and(super::fuel_tracker::plan_reaches_flag);
                 let new_target = tick.orders.resolve_stint_target(new_stint, is_final_stint);
-                let margin_laps = tick.live_margin_laps.or(tick.push_margin_laps_to_target);
+                // Flag-relative `live_margin_laps` is only meaningful on the final stint; on
+                // non-final stints of a multi-stop race it is a huge negative deficit to the flag.
+                let margin_laps = if is_final_stint {
+                    tick.live_margin_laps.or(tick.push_margin_laps_to_target)
+                } else if fresh_strategy.is_none() {
+                    tick.live_margin_laps
+                        .or(tick.push_margin_laps_to_target)
+                        .filter(|m| m.is_finite() && *m >= -2.0)
+                } else {
+                    None
+                };
                 let active_save_pct = fresh_strategy.and_then(|s| {
-                    s.plans
-                        .iter()
-                        .chain(s.advisory_save.iter().filter(|_| tick.orders.accept_save_plan))
-                        .find_map(|p| match &p.r#move {
-                            Move::StayOutSave { plan, .. } => {
-                                let pct = plan.save_pct_for(new_stint);
-                                (pct.is_finite() && pct > 0.1).then_some(pct)
-                            }
-                            _ => None,
-                        })
+                    let plain_stay = s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut));
+                    let from_plan = |p: &PlanSummary| match &p.r#move {
+                        Move::StayOutSave { plan, .. } => {
+                            let pct = plan.save_pct_for(new_stint);
+                            (pct.is_finite() && pct > 0.1).then_some(pct)
+                        }
+                        _ => None,
+                    };
+                    if let Some(pct) = s.plans.first().and_then(from_plan) {
+                        return Some(pct);
+                    }
+                    if tick.orders.accept_save_plan {
+                        return s
+                            .plans
+                            .iter()
+                            .chain(s.advisory_save.iter())
+                            .find(|p| {
+                                matches!(
+                                    p.r#move,
+                                    Move::StayOutSave {
+                                        goal: SaveGoal::CutStopAcrossRace
+                                            | SaveGoal::SkipFinalSplash,
+                                        ..
+                                    }
+                                ) && p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
+                                    && plain_stay.is_none_or(|st| {
+                                        st.expected.stops_mean - p.expected.stops_mean
+                                            >= super::fuel_tracker::ACCEPT_SAVE_MIN_STOPS_CUT
+                                    })
+                            })
+                            .and_then(from_plan);
+                    }
+                    None
                 });
                 let close_rival = pick_close_rival(
                     tick.close_rival_ahead.as_ref(),
@@ -1529,6 +1585,7 @@ impl StrategyController {
                     || active_save_pct.is_some();
                 if has_brief_content {
                     self.pending_post_stop_stint = None;
+                    self.pending_post_stop_at_s = None;
                     if self.announced_post_stop_stint != Some(new_stint) {
                         self.announced_post_stop_stint = Some(new_stint);
                         let action = match new_target {
@@ -1621,11 +1678,15 @@ impl StrategyController {
             let worse = self.reported_body_damage.is_none_or(|(prev_body, prev_aero)| {
                 tick.race.body_damage > prev_body || aero_pct >= prev_aero.saturating_add(3)
             });
+            let aero_worsened = tick.race.aero_damage >= HEAVY_AERO_DAMAGE_THRESHOLD
+                && self
+                    .reported_body_damage
+                    .is_none_or(|(_, prev_aero)| aero_pct >= prev_aero.saturating_add(3));
             if worse {
                 if emitted_suspension_this_tick {
                     self.reported_body_damage = Some((tick.race.body_damage, aero_pct));
                     self.pending_body_damage_at_s = None;
-                } else if tick.race.aero_damage >= HEAVY_AERO_DAMAGE_THRESHOLD {
+                } else if aero_worsened {
                     if !has_speech_before_damage {
                         self.reported_body_damage = Some((tick.race.body_damage, aero_pct));
                         self.pending_body_damage_at_s = None;
@@ -1662,7 +1723,7 @@ impl StrategyController {
                                 StrategySpeechKind::BodyworkDamage {
                                     body_damage: tick.race.body_damage,
                                     aero_pct,
-                                    aero_confirmed_zero: aero_pct == 0,
+                                    aero_confirmed_zero: aero_pct == 0 && tick.race.aero_damage_known,
                                 },
                                 CallPriority::Normal,
                                 CallDeadline::AfterLaps(1),
@@ -1727,10 +1788,12 @@ impl StrategyController {
         }
 
         // 5d. Opening race-plan brief (once per race around lap 3..=6, pit-stop races only):
-        // runs after `FuelSaveTracker` so it never blocks an immediate `AutoInitiate` on lap 4+.
+        // runs after `FuelSaveTracker` so it never blocks an immediate `AutoInitiate` on lap 4+
+        // and never contradicts an already-active saving stint.
         let has_speech_after_fuel = tick.speech_pending || events_have_speech(&events);
         if !has_speech_after_fuel
             && !self.announced_race_plan
+            && !self.fuel_tracker.is_active()
             && tick.race.pit_stops == 0
             && (RACE_PLAN_BRIEF_MIN_LAP..=RACE_PLAN_BRIEF_MAX_LAP).contains(&tick.race.lap)
             && let Some(snap) = fresh_strategy
@@ -1753,10 +1816,18 @@ impl StrategyController {
                 let Move::StayOutSave { goal, plan } = &adv.r#move else {
                     return None;
                 };
-                if !matches!(
-                    goal,
-                    SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash
-                ) || adv.expected.p_dry > super::fuel_tracker::MAX_P_DRY_GATE
+                if tick.auto_fuel_saving == AutoFuelSaving::Off
+                    || super::fuel_tracker::goal_blocked_by_push(&tick.orders, 1, *goal)
+                    || !matches!(
+                        goal,
+                        SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash
+                    )
+                    || adv.expected.p_dry > super::fuel_tracker::MAX_P_DRY_GATE
+                    || stay.expected.stops_mean - adv.expected.stops_mean < 0.5
+                    || (adv.held_for == 0
+                        && !adv
+                            .lead_over_next
+                            .is_some_and(|l| l.time_s_mean >= 0.0 || l.pos_mean >= 0.0))
                 {
                     return None;
                 }
@@ -6485,6 +6556,18 @@ mod tests {
         let mut exit = base_tick(31);
         exit.race.pit_stops = 1;
         exit.race.in_pit_lane = false;
+        exit.strategy = Some(StrategySnapshot {
+            at_s: 3100.0,
+            root_lap: 31,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::OurStopFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay_plan(None)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
         let ev = ctrl.tick(&exit);
         assert!(
             ev.iter().any(|e| matches!(
@@ -6513,7 +6596,11 @@ mod tests {
         let mut exit2 = base_tick(46);
         exit2.race.pit_stops = 2;
         exit2.race.in_pit_lane = false;
+        exit2.race.session_time_s = 4600.0;
         exit2.orders.default_fuel = super::super::orders::StintFuelTarget::Push;
+        // Exercise the PIT_EXIT_BRIEF_WAIT_S fallback when no post-stop strategy snapshot arrives.
+        assert!(ctrl.tick(&exit2).is_empty());
+        exit2.race.session_time_s = 4600.0 + PIT_EXIT_BRIEF_WAIT_S;
         let ev2 = ctrl.tick(&exit2);
         assert!(
             ev2.iter().any(|e| matches!(
@@ -7164,6 +7251,18 @@ mod tests {
         exit.race.session_time_s = 3055.0;
         exit.race.pit_stops = 1;
         exit.race.in_pit_lane = false;
+        exit.strategy = Some(StrategySnapshot {
+            at_s: 3055.0,
+            root_lap: 31,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::OurStopFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay_plan(None)],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
         let ev_exit = ctrl.tick(&exit);
         assert!(
             ev_exit.iter().any(|e| matches!(
@@ -8576,6 +8675,32 @@ mod tests {
         let mut exit = base_tick(30);
         exit.race.pit_stops = 1;
         exit.race.in_pit_lane = false;
+        exit.strategy = Some(StrategySnapshot {
+            at_s: 3000.0,
+            root_lap: 30,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![PlanSummary {
+                r#move: Move::StayOut,
+                rank: 1,
+                expected: expected(),
+                lead_over_next: None,
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 1,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: None,
+            rivals: Vec::new(),
+        });
         exit.live_margin_laps = Some(0.4);
         exit.close_rival_behind = Some(("Rabin".into(), 0.2));
         let ev = ctrl.tick(&exit);
@@ -8626,6 +8751,7 @@ mod tests {
         t0.race.session_time_s = 100.0;
         t0.race.body_damage = 2;
         t0.race.aero_damage = 0.0;
+        t0.race.aero_damage_known = true;
         assert!(
             ctrl_a.tick(&t0).is_empty(),
             "body_damage >= 2 with aero == 0.0 must hold for 2s wait"
@@ -8704,5 +8830,256 @@ mod tests {
         assert_eq!(localize_compound_for_tts("Wet", "es"), "lluvia");
         assert_eq!(localize_compound_for_tts("Medium", "ja"), "ミディアム");
         assert_eq!(localize_compound_for_tts("Medium", "en"), "Medium");
+    }
+
+    #[test]
+    fn pit_exit_brief_on_non_final_stint_waits_for_fresh_strategy_and_never_reports_manage_fuel_on_full_tank() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let mut in_pit = base_tick(28);
+        in_pit.race.in_pit_lane = true;
+        in_pit.race.session_time_s = 2700.0;
+        let _ = ctrl.tick(&in_pit);
+
+        // First pit-exit tick before worker publishes fresh_strategy: flag-relative live_margin_laps
+        // is -32.0 (stint 2 of 3, full tank). Must WAIT for fresh_strategy rather than falsely
+        // announcing ManageFuel ("fuel is tight") on a full tank!
+        let mut exit_no_snap = base_tick(29);
+        exit_no_snap.race.pit_stops = 1;
+        exit_no_snap.race.session_time_s = 2720.0;
+        exit_no_snap.live_margin_laps = Some(-32.0);
+        exit_no_snap.close_rival_behind = Some(("Rabin".into(), 1.2));
+        let ev_wait = ctrl.tick(&exit_no_snap);
+        assert!(
+            ev_wait.is_empty(),
+            "must hold PitExitBrief until fresh_strategy arrives (not fire ManageFuel on -32 flag margin): {ev_wait:?}"
+        );
+
+        // Next tick: fresh_strategy arrives showing another stop ahead (stint 2 of 3, not final).
+        // Even with live_margin_laps = -32.0, must emit Push (NOT ManageFuel) and margin_laps: None.
+        let mut stay = PlanSummary {
+            r#move: Move::StayOut,
+            rank: 1,
+            expected: expected(),
+            lead_over_next: None,
+            lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 1,
+            hinges_on: Vec::new(),
+            follows: Some(StopForecast {
+                lap_p10: 55,
+                lap_median: 57,
+                lap_p90: 58,
+                share: 0.98,
+                compound: super::super::Compound::from_name("Medium"),
+                compound_share: 1.0,
+                tyre_action: StopTyreAction::Keep,
+            }),
+            outlap_traffic: None,
+        };
+        stay.expected.stops_mean = 1.0;
+        let snap = StrategySnapshot {
+            at_s: 2722.0,
+            root_lap: 29,
+            root_pit_stops: 1,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![stay],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut exit_ready = base_tick(29);
+        exit_ready.race.pit_stops = 1;
+        exit_ready.race.session_time_s = 2722.0;
+        exit_ready.strategy = Some(snap);
+        exit_ready.live_margin_laps = Some(-32.0);
+        exit_ready.close_rival_behind = Some(("Rabin".into(), 1.2));
+        let ev_ready = ctrl.tick(&exit_ready);
+        assert!(
+            ev_ready.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    &s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        stint: 2,
+                        action: PitExitFuelAction::Push { explicit_order: false },
+                        margin_laps: None,
+                        close_rival: Some(CloseRival { name, .. }),
+                    } if name == "Rabin"
+                )
+            )),
+            "non-final stint PitExitBrief must emit Push with margin_laps: None, got {ev_ready:?}"
+        );
+    }
+
+    #[test]
+    fn race_plan_brief_ignores_non_stop_cutting_advisory_save_and_skips_when_saving_active() {
+        let mut ctrl = StrategyController::new(ProactiveThresholds::default());
+        let mut stay = PlanSummary {
+            r#move: Move::StayOut,
+            rank: 1,
+            expected: expected(),
+            lead_over_next: None,
+            lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 1,
+            hinges_on: Vec::new(),
+            follows: Some(StopForecast {
+                lap_p10: 27,
+                lap_median: 28,
+                lap_p90: 29,
+                share: 0.95,
+                compound: super::super::Compound::from_name("Medium"),
+                compound_share: 1.0,
+                tyre_action: StopTyreAction::Keep,
+            }),
+            outlap_traffic: None,
+        };
+        stay.expected.stops_mean = 1.0;
+        // Advisory save has the SAME stops_mean (1.0, e.g. laps_left + 1 move): cuts 0 stops!
+        let mut adv = PlanSummary {
+            r#move: Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: super::super::StintFuelPlan::single_stint(1, 3.2),
+            },
+            rank: 1,
+            expected: expected(),
+            lead_over_next: None,
+            lead_over_distinct_call: None,
+            leaves_on_wets: None,
+            lead_over_stay_out: None,
+            stay_out_over_dry_cap: false,
+            lead_over_other_kind: None,
+            held_for: 0,
+            hinges_on: Vec::new(),
+            follows: None,
+            outlap_traffic: None,
+        };
+        adv.expected.stops_mean = 1.0;
+        let snap = StrategySnapshot {
+            at_s: 300.0,
+            root_lap: 3,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 3,
+            plans: vec![stay],
+            advisory_save: Some(adv),
+            rivals: Vec::new(),
+        };
+        let mut t3 = base_tick(3);
+        t3.strategy = Some(snap);
+        let ev = ctrl.tick(&t3);
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::RacePlanBrief {
+                        stops: 1,
+                        save_option_pct: None,
+                        ..
+                    }
+                )
+            )),
+            "non-stop-cutting advisory save must NOT populate save_option_pct: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn bodywork_damage_unknown_aero_unrepaired_pit_exit_and_worsening_rest_delay() {
+        // 1. Unknown aero (LMU REST API timed out / RaceNow::default() without known aero) must
+        //    NOT set aero_confirmed_zero = true.
+        let mut ctrl_unknown = StrategyController::new(ProactiveThresholds::default());
+        let mut u0 = base_tick(10);
+        u0.race.session_time_s = 100.0;
+        u0.race.body_damage = 2;
+        u0.race.aero_damage = 0.0;
+        assert!(ctrl_unknown.tick(&u0).is_empty());
+        let mut u1 = u0.clone();
+        u1.race.session_time_s = 102.2;
+        let ev_u = ctrl_unknown.tick(&u1);
+        assert!(
+            ev_u.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::BodyworkDamage {
+                        body_damage: 2,
+                        aero_pct: 0,
+                        aero_confirmed_zero: false,
+                    }
+                )
+            )),
+            "unknown aero damage must NOT claim aero_confirmed_zero=true: {ev_u:?}"
+        );
+
+        // 2. Unrepaired dents on pit exit must NOT emit a duplicate BodyworkDamage call.
+        let mut in_pit = u1.clone();
+        in_pit.race.in_pit_lane = true;
+        in_pit.race.session_time_s = 200.0;
+        let _ = ctrl_unknown.tick(&in_pit);
+        let mut out_pit = u1.clone();
+        out_pit.race.pit_stops = 1;
+        out_pit.race.in_pit_lane = false;
+        out_pit.race.session_time_s = 220.0;
+        let _ = ctrl_unknown.tick(&out_pit);
+        let mut out_after = out_pit.clone();
+        out_after.race.session_time_s = 223.0;
+        let ev_dup = ctrl_unknown.tick(&out_after);
+        assert!(
+            !ev_dup.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::BodyworkDamage { .. })
+            )),
+            "unrepaired dents on pit exit must not re-announce BodyworkDamage: {ev_dup:?}"
+        );
+
+        // 3. Worsening body_damage (2 -> 3) while aero_damage is still stale 8% from prior hit
+        //    must wait up to 2 s for LMU REST aero poll instead of speaking twice (at 8% then 15%).
+        let mut ctrl_w = StrategyController::new(ProactiveThresholds::default());
+        let mut w0 = base_tick(10);
+        w0.race.session_time_s = 300.0;
+        w0.race.body_damage = 2;
+        w0.race.aero_damage = 0.08;
+        let ev_w0 = ctrl_w.tick(&w0);
+        assert!(ev_w0.iter().any(|e| matches!(
+            e,
+            ControllerEvent::Speak(s) if matches!(s.kind, StrategySpeechKind::BodyworkDamage { aero_pct: 8, .. })
+        )));
+        let mut w1 = w0.clone();
+        w1.race.session_time_s = 350.0;
+        w1.race.body_damage = 3;
+        w1.race.aero_damage = 0.08; // stale aero before REST poll updates
+        assert!(
+            ctrl_w.tick(&w1).is_empty(),
+            "worsening body_damage with stale unchanged aero must hold up to 2s"
+        );
+        let mut w2 = w1.clone();
+        w2.race.session_time_s = 351.0;
+        w2.race.aero_damage = 0.15; // REST poll delivers new aero within 1 s
+        let ev_w2 = ctrl_w.tick(&w2);
+        assert!(
+            ev_w2.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::BodyworkDamage {
+                        body_damage: 3,
+                        aero_pct: 15,
+                        aero_confirmed_zero: false,
+                    }
+                )
+            )),
+            "new aero 15% arriving during wait must emit single updated call: {ev_w2:?}"
+        );
     }
 }

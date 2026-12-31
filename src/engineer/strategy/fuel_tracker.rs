@@ -317,6 +317,9 @@ fn projected_stop_lap(
     }
 }
 
+/// Minimum `plain_stay.stops_mean - save_plan.stops_mean` required for an accepted live save plan
+/// to initiate, stay live in `plans[1..]`, or capture a paired baseline.
+pub(crate) const ACCEPT_SAVE_MIN_STOPS_CUT: f64 = 0.25;
 /// Maximum `StopForecast::share` for a staying-out plan to count as reaching the chequered flag
 /// (final stint / dual-gate hold band) rather than projecting another stop.
 const FINAL_STINT_MAX_STOP_SHARE: f64 = 0.50;
@@ -415,9 +418,11 @@ pub struct FuelSaveTracker {
     last_abort_snap_at_s: Option<f64>,
     abort_snapshots: u32,
     conflict_warned_stint: Option<u32>,
-    /// `plain_stay.expected.stops_mean` recorded when saving began (only when saving cut >= 0.5
-    /// stops), used to distinguish genuine stop-count banking from a failed save.
+    /// `plain_stay.expected.stops_mean` and `save_plan.expected.stops_mean` recorded when saving
+    /// began (when saving cut >= `ACCEPT_SAVE_MIN_STOPS_CUT` stops), used to distinguish genuine
+    /// stop-count banking from a failed save.
     baseline_push_stops_mean: Option<f64>,
+    baseline_save_stops_mean: Option<f64>,
     /// Last observed `save_plan.expected.stops_mean` while saving still cut stops, used as the
     /// comparison baseline if the save move disappears from `plans`.
     last_save_stops_mean: Option<f64>,
@@ -439,9 +444,13 @@ pub struct FuelSaveTracker {
     /// True when an `Idle` final stint has observed tight push margin, enabling a one-shot
     /// `TargetBanked` once the driver builds >= effective margin + 0.25 laps.
     idle_final_stint_saw_tight: bool,
-    /// Deferred re-emit flags set when the scheduler drops a one-shot `TargetBanked` or `Aborted`.
+    /// Deferred re-emit flags set when the scheduler drops a one-shot `TargetBanked` or `Aborted`,
+    /// together with the resolved `StintFuelTarget` active when the call was originally emitted so
+    /// a subsequent driver order change discards the stale re-emit.
     reemit_banked: bool,
     reemit_aborted: bool,
+    reemit_driver_target: Option<super::orders::StintFuelTarget>,
+    last_resolved_driver_target: Option<super::orders::StintFuelTarget>,
 }
 
 impl FuelSaveTracker {
@@ -485,11 +494,13 @@ impl FuelSaveTracker {
             FuelSaveDropKind::TargetBanked => {
                 if self.state == FuelSaveState::TargetBanked {
                     self.reemit_banked = true;
+                    self.reemit_driver_target = self.last_resolved_driver_target;
                 }
             }
             FuelSaveDropKind::Aborted => {
                 if self.state == FuelSaveState::Idle {
                     self.reemit_aborted = true;
+                    self.reemit_driver_target = self.last_resolved_driver_target;
                 }
             }
             FuelSaveDropKind::WeakSaveOrder => {
@@ -525,6 +536,7 @@ impl FuelSaveTracker {
         self.last_abort_snap_at_s = None;
         self.abort_snapshots = 0;
         self.baseline_push_stops_mean = None;
+        self.baseline_save_stops_mean = None;
         self.last_save_stops_mean = None;
         self.last_paired_snap_at_s = None;
         self.paired_banked_snapshots = 0;
@@ -539,6 +551,8 @@ impl FuelSaveTracker {
         self.idle_final_stint_saw_tight = false;
         self.reemit_banked = false;
         self.reemit_aborted = false;
+        self.reemit_driver_target = None;
+        self.last_resolved_driver_target = None;
     }
 
     fn reset_streaks(&mut self) {
@@ -546,6 +560,9 @@ impl FuelSaveTracker {
         self.banked_snapshots = 0;
         self.last_abort_snap_at_s = None;
         self.abort_snapshots = 0;
+        self.baseline_push_stops_mean = None;
+        self.baseline_save_stops_mean = None;
+        self.last_save_stops_mean = None;
         self.last_paired_snap_at_s = None;
         self.paired_banked_snapshots = 0;
         self.paired_failed_snapshots = 0;
@@ -595,9 +612,28 @@ impl FuelSaveTracker {
             return events;
         }
 
+        let is_final_stint = tick
+            .strategy
+            .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
+            .is_some_and(plan_reaches_flag);
+        let driver_target = tick
+            .orders
+            .resolve_stint_target(current_stint, is_final_stint);
+        let order_changed = self
+            .reemit_driver_target
+            .is_some_and(|prev| prev != driver_target);
+        self.last_resolved_driver_target = Some(driver_target);
+        let box_now_leads = tick
+            .strategy
+            .and_then(|s| s.plans.first())
+            .is_some_and(|p| matches!(p.r#move, Move::BoxNow(_)));
+
+        // Re-emit dropped one-shot transitions once radio is free, discarding stale re-emits if
+        // the driver changed their order or `BoxNow` now leads on a pit-in lap.
         if self.reemit_banked {
             self.reemit_banked = false;
-            if self.state == FuelSaveState::TargetBanked {
+            self.reemit_driver_target = None;
+            if self.state == FuelSaveState::TargetBanked && !order_changed && !box_now_leads {
                 events.push(FuelSaveEvent::TargetBanked {
                     stint: current_stint,
                     clear_adoption: false,
@@ -607,11 +643,8 @@ impl FuelSaveTracker {
         }
         if self.reemit_aborted {
             self.reemit_aborted = false;
-            let box_now_leads = tick
-                .strategy
-                .and_then(|s| s.plans.first())
-                .is_some_and(|p| matches!(p.r#move, Move::BoxNow(_)));
-            if self.state == FuelSaveState::Idle && !box_now_leads {
+            self.reemit_driver_target = None;
+            if self.state == FuelSaveState::Idle && !order_changed && !box_now_leads {
                 events.push(FuelSaveEvent::Aborted {
                     stint: current_stint,
                     clear_adoption: false,
@@ -620,13 +653,6 @@ impl FuelSaveTracker {
             }
         }
 
-        let is_final_stint = tick
-            .strategy
-            .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
-            .is_some_and(plan_reaches_flag);
-        let driver_target = tick
-            .orders
-            .resolve_stint_target(current_stint, is_final_stint);
         let base_burn = tick
             .base_push_burn
             .or_else(|| tick.profile.map(|p| p.lap_burn))
@@ -948,9 +974,10 @@ impl FuelSaveTracker {
                 if self.baseline_push_stops_mean.is_none()
                     && let Some(save) = save_plan
                     && plain.expected.stops_mean - save.expected.stops_mean
-                        >= PAIRED_STOPS_DROP_MIN
+                        >= ACCEPT_SAVE_MIN_STOPS_CUT
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
+                    self.baseline_save_stops_mean = Some(save.expected.stops_mean);
                     self.last_save_stops_mean = Some(save.expected.stops_mean);
                 }
                 if let Some(baseline) = self.baseline_push_stops_mean
@@ -960,19 +987,22 @@ impl FuelSaveTracker {
                 {
                     let gap = plain.expected.stops_mean - ref_save;
                     let push_drop = baseline - plain.expected.stops_mean;
+                    let initial_gap = self
+                        .baseline_save_stops_mean
+                        .map_or(1.0, |bs| (baseline - bs).max(ACCEPT_SAVE_MIN_STOPS_CUT));
+                    let required_drop = (initial_gap * 0.5).min(PAIRED_STOPS_DROP_MIN);
                     let distinct_snap = self
                         .last_paired_snap_at_s
                         .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
                     if distinct_snap {
                         self.last_paired_snap_at_s = Some(snap.at_s);
                         if gap <= PAIRED_STOPS_GAP_MAX {
-                            if push_drop >= PAIRED_STOPS_DROP_MIN
-                                && plain.expected.p_dry <= MAX_P_DRY_GATE
+                            if push_drop >= required_drop && plain.expected.p_dry <= MAX_P_DRY_GATE
                             {
                                 self.paired_banked_snapshots =
                                     self.paired_banked_snapshots.saturating_add(1);
                                 self.paired_failed_snapshots = 0;
-                            } else if push_drop < PAIRED_STOPS_DROP_MIN {
+                            } else if push_drop < required_drop {
                                 self.paired_failed_snapshots =
                                     self.paired_failed_snapshots.saturating_add(1);
                                 self.paired_banked_snapshots = 0;
@@ -984,14 +1014,14 @@ impl FuelSaveTracker {
                             self.paired_banked_snapshots = 0;
                             self.paired_failed_snapshots = 0;
                             if let Some(save) = save_plan
-                                && gap >= 0.25
+                                && gap >= ACCEPT_SAVE_MIN_STOPS_CUT
                             {
                                 self.last_save_stops_mean = Some(save.expected.stops_mean);
                             }
                         }
                     }
                     paired_banked_now = gap <= PAIRED_STOPS_GAP_MAX
-                        && push_drop >= PAIRED_STOPS_DROP_MIN
+                        && push_drop >= required_drop
                         && plain.expected.p_dry <= MAX_P_DRY_GATE;
                     if self.paired_failed_snapshots >= 2 {
                         self.state = FuelSaveState::Idle;
@@ -1011,8 +1041,7 @@ impl FuelSaveTracker {
                         self.active_save_pct = None;
                         self.awaiting_adopted_snapshot = false;
                         self.adopted_snap_at_s = None;
-                        self.abort_snapshots = 0;
-                        self.last_abort_snap_at_s = None;
+                        self.reset_streaks();
                         events.push(FuelSaveEvent::TargetBanked {
                             stint: current_stint,
                             clear_adoption: true,
@@ -1031,8 +1060,7 @@ impl FuelSaveTracker {
             self.active_save_pct = None;
             self.awaiting_adopted_snapshot = false;
             self.adopted_snap_at_s = None;
-            self.abort_snapshots = 0;
-            self.last_abort_snap_at_s = None;
+            self.reset_streaks();
             events.push(FuelSaveEvent::TargetBanked {
                 stint: current_stint,
                 clear_adoption: true,
@@ -1046,6 +1074,10 @@ impl FuelSaveTracker {
         //   effective_margin + 0.25`), hold `ActiveAuto` so the driver finishes banking cleanly.
         // - Outside the band (e.g., rain shifting a stop earlier), require 2 distinct post-adoption
         //   snapshots before emitting `Aborted`.
+        let plain_stay_ref = snap
+            .plans
+            .iter()
+            .find(|p| matches!(p.r#move, Move::StayOut));
         let has_live_save_in_plans = snap.plans.iter().any(|p| {
             matches!(
                 p.r#move,
@@ -1053,7 +1085,10 @@ impl FuelSaveTracker {
                     goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
                     ..
                 }
-            )
+            ) && p.expected.p_dry <= MAX_P_DRY_GATE
+                && plain_stay_ref.is_none_or(|st| {
+                    st.expected.stops_mean - p.expected.stops_mean >= ACCEPT_SAVE_MIN_STOPS_CUT
+                })
         });
         let post_adoption_not_saving = !self.awaiting_adopted_snapshot
             && snap.advisory_save.is_none()
@@ -1203,6 +1238,18 @@ impl FuelSaveTracker {
 
         // Under `accept_save_plan`, SearchSession promotes saving moves straight into `plans`
         // (leaving `advisory_save` as `None`), so check `plans` first and fall back to `advisory_save`.
+        // Require the candidate to actually cut stops vs plain `StayOut` so an already-banked,
+        // failed, or non-stop-cutting `laps_left + 1` move cannot loop `TargetBanked`/`Aborted`
+        // back into `AutoInitiate`.
+        let plain_stay = snap
+            .plans
+            .iter()
+            .find(|p| matches!(p.r#move, Move::StayOut));
+        let cuts_stops = |p: &super::search::PlanSummary| {
+            plain_stay.is_none_or(|st| {
+                st.expected.stops_mean - p.expected.stops_mean >= ACCEPT_SAVE_MIN_STOPS_CUT
+            })
+        };
         let candidate = if accepted {
             snap.plans
                 .iter()
@@ -1213,9 +1260,10 @@ impl FuelSaveTracker {
                             goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
                             ..
                         }
-                    )
+                    ) && p.expected.p_dry <= MAX_P_DRY_GATE
+                        && cuts_stops(p)
                 })
-                .or(snap.advisory_save.as_ref())
+                .or_else(|| snap.advisory_save.as_ref().filter(|p| cuts_stops(p)))
         } else {
             snap.advisory_save.as_ref()
         };
@@ -1316,9 +1364,11 @@ impl FuelSaveTracker {
                     .plans
                     .iter()
                     .find(|p| matches!(p.r#move, Move::StayOut))
-                    && plain.expected.stops_mean - adv.expected.stops_mean >= PAIRED_STOPS_DROP_MIN
+                    && plain.expected.stops_mean - adv.expected.stops_mean
+                        >= ACCEPT_SAVE_MIN_STOPS_CUT
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
+                    self.baseline_save_stops_mean = Some(adv.expected.stops_mean);
                     self.last_save_stops_mean = Some(adv.expected.stops_mean);
                 }
             }
@@ -4765,6 +4815,209 @@ mod tests {
         assert!(
             !ev11.iter().any(|e| matches!(e, FuelSaveEvent::OnTarget { .. })),
             "must not emit redundant OnTarget on L11 right after L10 ProgressUpdate: {ev11:?}"
+        );
+    }
+
+    #[test]
+    fn accept_save_plan_does_not_loop_after_target_banked_or_aborted_or_non_stop_cutting_save() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let make_snap = |at_s: f64, save_pct: f64, save_stops: f64, stay_stops: f64| {
+            let mut save = plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan: StintFuelPlan::single_stint(1, save_pct),
+                },
+                0.0,
+                1.0,
+                2,
+                None,
+            );
+            save.expected.stops_mean = save_stops;
+            let mut stay = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+            stay.expected.stops_mean = stay_stops;
+            StrategySnapshot {
+                at_s,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans: vec![stay, save],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        // Case A: Non-stop-cutting save (both 1.0 stops, e.g. laps_left + 1) must NOT initiate.
+        let mut t_idle = FuelSaveTracker::new();
+        let s_noop = make_snap(100.0, 5.0, 1.0, 1.0);
+        let ev = t_idle.tick(&make_tick(10, 0, AutoFuelSaving::Propose, Some(&s_noop), &orders, &profile));
+        assert!(ev.is_empty(), "non-stop-cutting save must not initiate under accept_save_plan: {ev:?}");
+        assert_eq!(t_idle.state(), FuelSaveState::Idle);
+
+        // Case B: Failed save (Aborted) followed by another tick with the same failed save in plans
+        // must NOT re-initiate an infinite AutoInitiate <-> Aborted loop.
+        let mut t_fail = FuelSaveTracker::new();
+        let s_init = make_snap(100.0, 5.0, 2.25, 3.25);
+        let _ = t_fail.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s_init), &orders, &profile));
+        assert_eq!(t_fail.state(), FuelSaveState::ActiveAuto);
+        let s_f1 = make_snap(200.0, 5.0, 3.25, 3.25);
+        let _ = t_fail.tick(&make_tick(9, 0, AutoFuelSaving::Propose, Some(&s_f1), &orders, &profile));
+        let s_f2 = make_snap(300.0, 5.0, 3.25, 3.25);
+        let ev_abort = t_fail.tick(&make_tick(10, 0, AutoFuelSaving::Propose, Some(&s_f2), &orders, &profile));
+        assert!(ev_abort.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })), "{ev_abort:?}");
+        let s_f3 = make_snap(400.0, 5.0, 3.25, 3.25);
+        let ev_after = t_fail.tick(&make_tick(11, 0, AutoFuelSaving::Propose, Some(&s_f3), &orders, &profile));
+        assert!(ev_after.is_empty(), "must not re-initiate after Aborted when save cuts 0 stops: {ev_after:?}");
+        assert_eq!(t_fail.state(), FuelSaveState::Idle);
+
+        // Case C: Banked save (TargetBanked) followed by another tick with a 5.0% non-stop-cutting
+        // save still in plans must NOT re-initiate an infinite TargetBanked <-> AutoInitiate loop.
+        let mut t_bank = FuelSaveTracker::new();
+        let _ = t_bank.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s_init), &orders, &profile));
+        let s_b1 = make_snap(200.0, 5.0, 2.25, 2.27);
+        let _ = t_bank.tick(&make_tick(9, 0, AutoFuelSaving::Propose, Some(&s_b1), &orders, &profile));
+        let s_b2 = make_snap(300.0, 5.0, 2.25, 2.27);
+        let ev_bank = t_bank.tick(&make_tick(10, 0, AutoFuelSaving::Propose, Some(&s_b2), &orders, &profile));
+        assert!(ev_bank.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })), "{ev_bank:?}");
+        let s_b3 = make_snap(400.0, 5.0, 2.25, 2.27);
+        let ev_after_bank = t_bank.tick(&make_tick(11, 0, AutoFuelSaving::Propose, Some(&s_b3), &orders, &profile));
+        assert!(
+            ev_after_bank.is_empty(),
+            "must not re-initiate after TargetBanked when save cuts 0 stops: {ev_after_bank:?}"
+        );
+        assert_eq!(t_bank.state(), FuelSaveState::TargetBanked);
+    }
+
+    #[test]
+    fn fractional_stops_mean_baseline_banks_instead_of_falsely_aborting() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let mut tracker = FuelSaveTracker::new();
+        let make_snap = |at_s: f64, save_stops: f64, stay_stops: f64| {
+            let mut save = plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan: StintFuelPlan::single_stint(1, 5.0),
+                },
+                0.0,
+                1.0,
+                2,
+                None,
+            );
+            save.expected.stops_mean = save_stops;
+            let mut stay = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+            stay.expected.stops_mean = stay_stops;
+            StrategySnapshot {
+                at_s,
+                root_lap: 10,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans: vec![save, stay],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        // Fractional baseline: plain=1.50, save=1.00 (gap 0.50).
+        let s0 = make_snap(100.0, 1.00, 1.50);
+        let _ = tracker.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s0), &orders, &profile));
+        let s1 = make_snap(150.0, 1.00, 1.50);
+        let _ = tracker.tick(&make_tick(6, 0, AutoFuelSaving::Propose, Some(&s1), &orders, &profile));
+
+        // Plain StayOut drops to 1.02 (drop = 0.48, gap = 0.02): must emit TargetBanked, NOT Aborted!
+        let s2 = make_snap(200.0, 1.00, 1.02);
+        let _ = tracker.tick(&make_tick(15, 0, AutoFuelSaving::Propose, Some(&s2), &orders, &profile));
+        let s3 = make_snap(300.0, 1.00, 1.02);
+        let ev = tracker.tick(&make_tick(16, 0, AutoFuelSaving::Propose, Some(&s3), &orders, &profile));
+        assert!(
+            ev.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+            "fractional 1.50 -> 1.02 drop must bank, not abort: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn reemit_banked_and_aborted_respect_box_now_and_changed_driver_order() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let mut tracker = FuelSaveTracker::new();
+        let make_snap = |at_s: f64, plans: Vec<PlanSummary>| StrategySnapshot {
+            at_s,
+            root_lap: 20,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 3,
+            plans,
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let mut save = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.0),
+            },
+            0.0,
+            1.0,
+            2,
+            None,
+        );
+        save.expected.stops_mean = 1.0;
+        let mut stay_2 = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+        stay_2.expected.stops_mean = 2.0;
+        let mut stay_1 = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+        stay_1.expected.stops_mean = 1.02;
+        let box_now = plan_summary(
+            Move::BoxNow(crate::engineer::strategy::PitServiceChoice::keep(
+                crate::engineer::strategy::FuelTarget::Full,
+            )),
+            0.0,
+            5.0,
+            2,
+            None,
+        );
+
+        let s0 = make_snap(100.0, vec![save.clone(), stay_2]);
+        let _ = tracker.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s0), &orders, &profile));
+        let s1 = make_snap(200.0, vec![stay_1.clone(), save.clone()]);
+        let _ = tracker.tick(&make_tick(20, 0, AutoFuelSaving::Propose, Some(&s1), &orders, &profile));
+        let s2 = make_snap(300.0, vec![stay_1.clone(), save.clone()]);
+        let ev = tracker.tick(&make_tick(21, 0, AutoFuelSaving::Propose, Some(&s2), &orders, &profile));
+        assert!(ev.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })));
+
+        // Dropped TargetBanked must NOT re-emit on a pit-in lap where BoxNow leads.
+        tracker.rearm_dropped(FuelSaveDropKind::TargetBanked);
+        let s_box = make_snap(400.0, vec![box_now, stay_1.clone()]);
+        let ev_box = tracker.tick(&make_tick(22, 0, AutoFuelSaving::Propose, Some(&s_box), &orders, &profile));
+        assert!(
+            !ev_box.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+            "re-armed TargetBanked must not speak when BoxNow leads: {ev_box:?}"
+        );
+
+        // Dropped TargetBanked must be discarded if pilot switches to an explicit SavePct order.
+        tracker.rearm_dropped(FuelSaveDropKind::TargetBanked);
+        let mut ord_changed = orders.clone();
+        ord_changed.stint_fuel.insert(1, StintFuelTarget::SavePct(6.0));
+        let s_after = make_snap(500.0, vec![stay_1]);
+        let ev_ord = tracker.tick(&make_tick(23, 0, AutoFuelSaving::Propose, Some(&s_after), &ord_changed, &profile));
+        assert!(
+            !ev_ord.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+            "re-armed TargetBanked must be discarded after driver changes order: {ev_ord:?}"
         );
     }
 }

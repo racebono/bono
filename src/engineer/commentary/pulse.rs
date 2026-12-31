@@ -545,6 +545,8 @@ struct Session {
     settle_called: bool,
     closing_called: bool,
     final_lap_battle_called: bool,
+    /// Player lap when `laps_left == Some(1)` arrived mid-lap (waiting for player's next crossing).
+    final_lap_armed_lap: Option<i64>,
     /// Previous clean green lap's same-class rival ahead `(vehicle, pit_stops, gap_s)` for
     /// detecting sudden single-lap rival gap collapses.
     prev_ahead_clean: Option<(i64, i64, f64)>,
@@ -671,7 +673,7 @@ impl Session {
             at_s: s.session_time_s,
             text,
             about: match kind {
-                MomentKind::PositionChange | MomentKind::FinalLapBattle => s.class_position,
+                MomentKind::PositionChange => s.class_position,
                 MomentKind::CatchingAhead => vehicle(&s.rival_ahead),
                 MomentKind::RivalClosing => vehicle(&s.rival_behind),
                 _ => None,
@@ -982,42 +984,58 @@ impl Session {
             self.raise(MomentKind::ClosingLaps, s, String::new());
         }
 
-        // Entering the final lap with a same-class rival within 1.5 s: crisp one-shot battle call.
+        // Entering the final lap with a same-class rival within 1.5 s on track: crisp one-shot
+        // battle call. In a lap race, wait for the player's own lap crossing if `laps_left == 1`
+        // arrived mid-lap (leader crossed before us). In a timed race, wait until the clock hits
+        // `0.0` (never relying on `est_lap_s`, which pit/FCY laps can inflate, and never blocking
+        // calls once `time_left_s` clamps to `0.0`).
         const FINAL_LAP_BATTLE_GAP_S: f64 = 1.5;
-        let est_lap_s = self
-            .laps
-            .back()
-            .and_then(|l| l.time_s)
-            .or(self.best_s)
-            .filter(|t| t.is_finite() && *t > 10.0)
-            .unwrap_or(90.0);
-        let on_final_lap = s.laps_left == Some(1)
-            || (s.laps_left.is_none()
-                && late
-                && s.time_left_s
-                    .is_some_and(|left| left > 0.0 && left <= est_lap_s));
-        if !self.final_lap_battle_called && !s.is_over() && s.lap > 1 && on_final_lap {
+        let on_final_lap = if let Some(laps_left) = s.laps_left {
+            if laps_left == 1 {
+                if self.final_lap_armed_lap.is_some_and(|armed| s.lap > armed)
+                    || self.previous.lap == 0
+                    || s.lap > self.previous.lap
+                {
+                    true
+                } else {
+                    self.final_lap_armed_lap.get_or_insert(s.lap);
+                    false
+                }
+            } else {
+                self.final_lap_armed_lap = None;
+                false
+            }
+        } else {
+            late && s.time_left_s.is_some_and(|left| left <= 0.0)
+        };
+        if !self.final_lap_battle_called
+            && !s.is_over()
+            && !s.in_pit_lane
+            && s.lap > 1
+            && on_final_lap
+        {
             let closest = [
                 (s.rival_ahead.as_ref(), "ahead"),
                 (s.rival_behind.as_ref(), "behind"),
             ]
             .into_iter()
             .filter_map(|(rival, side)| {
-                let rival = rival?;
-                let gap = rival.gap_s.filter(|g| g.is_finite() && *g <= FINAL_LAP_BATTLE_GAP_S)?;
+                let rival = rival.filter(|r| !r.in_pit_lane)?;
+                let gap = rival
+                    .gap_s
+                    .filter(|g| g.is_finite() && *g <= FINAL_LAP_BATTLE_GAP_S)?;
                 Some((rival, gap, side))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((rival, gap, side)) = closest {
+            if let Some((rival, _gap, _side)) = closest {
                 self.final_lap_battle_called = true;
-                let place = s
-                    .class_position
-                    .map_or(String::new(), |p| format!(" for P{p} in class"));
-                let text = format!(
-                    "Final lap: {} is {gap:.1} s {side}{place}",
-                    rival.name
-                );
-                self.raise(MomentKind::FinalLapBattle, s, text);
+                self.waiting.push(Raised {
+                    kind: MomentKind::FinalLapBattle,
+                    at_s: s.session_time_s,
+                    text: String::new(),
+                    about: Some(rival.vehicle),
+                    bypasses: true,
+                });
             }
         }
     }
@@ -1284,6 +1302,7 @@ impl Session {
         const SUDDEN_GAP_DROP_S: f64 = 6.0;
         const SUDDEN_GAP_MIN_PREV_S: f64 = 7.0;
         if clean_green
+            && !s.is_over()
             && let Some(rival) = &s.rival_ahead
             && !rival.in_pit_lane
             && let Some(gap) = rival.gap_s
@@ -1425,6 +1444,23 @@ fn told(raised: &Raised, s: &PulseSample, t: &CommentaryThresholds) -> Option<St
     };
     match raised.kind {
         MomentKind::PositionChange => (s.class_position == raised.about).then(|| text.clone()),
+        MomentKind::FinalLapBattle => {
+            if s.is_over() || s.in_pit_lane {
+                return None;
+            }
+            let vehicle = raised.about?;
+            let (rival, side) = [
+                (s.rival_ahead.as_ref(), "ahead"),
+                (s.rival_behind.as_ref(), "behind"),
+            ]
+            .into_iter()
+            .find_map(|(r, side)| r.filter(|r| r.vehicle == vehicle && !r.in_pit_lane).map(|r| (r, side)))?;
+            let gap = rival.gap_s.filter(|g| g.is_finite() && *g <= 1.5)?;
+            let place = s
+                .class_position
+                .map_or(String::new(), |p| format!(" for P{p} in class"));
+            Some(format!("Final lap: {} is {gap:.1} s {side}{place}", rival.name))
+        }
         MomentKind::CatchingAhead => gap(&s.rival_ahead),
         MomentKind::RivalClosing => gap(&s.rival_behind),
         // Nothing to act on once the leader has taken the flag
@@ -2651,6 +2687,100 @@ mod tests {
             run_pit.end_lap(100.2, false).or_else(|| run_pit.wait(3)),
             None,
             "rival pit stop must not trigger sudden gap-collapse remark"
+        );
+
+        // Must NOT fire on cooldown laps after race is over!
+        let mut run_over = Run::new("lmu", "race");
+        run_over.s.rival_ahead = rival(9, "Radnic", 15.4);
+        let _ = run_over.end_lap(100.0, false);
+        run_over.s.phase = Some("over".into());
+        run_over.s.rival_ahead = rival(9, "Radnic", 2.5);
+        assert_eq!(
+            run_over.end_lap(100.2, false).or_else(|| run_over.wait(3)),
+            None,
+            "cooldown lap after s.is_over() must not fire sudden gap-collapse remark"
+        );
+    }
+
+    #[test]
+    fn final_lap_battle_waits_for_clock_expiry_skips_pit_rivals_and_refreshes_held_text() {
+        // 1. Timed race: must NOT fire early at 80 s left (even after a slow 150 s pit/FCY lap),
+        //    must ignore rivals in pit lane, and MUST fire once time_left_s hits 0.0 on track.
+        let mut run = Run::new("lmu", "race");
+        run.s.max_laps = None;
+        run.s.laps_left = None;
+        run.s.total_session_s = Some(5400.0);
+        run.s.session_time_s = 5320.0;
+        run.s.time_left_s = Some(80.0);
+        run.s.lap = 55;
+        run.s.laps_completed = 54;
+        run.s.rival_behind = rival(8, "Radnic", 0.7);
+        // Simulate a slow prior lap (150 s) so naive est_lap_s would be inflated.
+        let _ = run.end_lap(150.0, false);
+        // At 80 s left, not yet on final lap -> must NOT emit FinalLapBattle!
+        if let Some(m) = run.wait(4) {
+            assert!(
+                !m.kinds.contains(&MomentKind::FinalLapBattle),
+                "timed race must not fire FinalLapBattle early at 80s left: {m:?}"
+            );
+            run.played(&m);
+        }
+
+        // Clock expires (0.0 s left): rival is in pit lane -> must NOT fire!
+        run.s.time_left_s = Some(0.0);
+        run.s.rival_behind = Some(Rival {
+            vehicle: 8,
+            name: "Radnic".into(),
+            gap_s: Some(0.7),
+            in_pit_lane: true,
+            pit_stops: 1,
+            compound: None,
+        });
+        assert_eq!(
+            run.wait(4),
+            None,
+            "rival in pit lane must not trigger FinalLapBattle"
+        );
+
+        // Rival is on track within 1.5 s at time_left_s == 0.0 -> MUST fire FinalLapBattle!
+        run.s.rival_behind = rival(8, "Radnic", 0.6);
+        let m_final = run
+            .wait(4)
+            .expect("FinalLapBattle must fire after timed-race clock hits 0.0");
+        assert!(
+            m_final.kinds.contains(&MomentKind::FinalLapBattle),
+            "{m_final:?}"
+        );
+        run.played(&m_final);
+
+        // 2. Held FinalLapBattle waiting while radio is busy must refresh/drop if race ends or
+        //    positions change before speaking.
+        let mut run_held = Run::new("lmu", "race");
+        run_held.s.max_laps = Some(20);
+        run_held.s.lap = 19;
+        run_held.s.laps_completed = 18;
+        run_held.s.laps_left = Some(2);
+        run_held.s.class_position = Some(3);
+        let _ = run_held.tick();
+        run_held.s.lap = 20;
+        run_held.s.laps_completed = 19;
+        run_held.s.laps_left = Some(1);
+        run_held.s.rival_ahead = rival(8, "Radnic", 0.5);
+        // Raise while busy (turn_active = true) so it queues in waiting.
+        run_held.s.session_time_s += 1.0;
+        run_held.quiet.turn_active = true;
+        assert!(run_held.tick().is_none());
+        run_held.quiet.turn_active = false;
+        // Before radio clears, player passes Radnic cleanly (now > 2.0 s behind, P2)!
+        run_held.s.class_position = Some(2);
+        run_held.s.rival_ahead = None;
+        run_held.s.rival_behind = rival(8, "Radnic", 2.5);
+        let maybe_after = run_held.wait(4);
+        assert!(
+            !maybe_after
+                .as_ref()
+                .is_some_and(|m| m.kinds.contains(&MomentKind::FinalLapBattle)),
+            "held FinalLapBattle must drop when rival is no longer within 1.5s: {maybe_after:?}"
         );
     }
 }

@@ -498,7 +498,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
          MAX(COALESCE(c.engine_damage, 0), COALESCE(c.transmission_damage, 0), \
          COALESCE(c.aero_damage, 0), COALESCE(c.suspension_damage, 0)) AS max_damage, \
          COALESCE(c.suspension_damage, 0) AS suspension_damage, \
-         COALESCE(c.aero_damage, 0) AS aero_damage, \
+         c.aero_damage AS aero_damage, \
          c.body_damage, c.front_compound, c.rear_compound, c.in_pit_lane, \
          (COALESCE(c.in_garage, 0) <> 0 OR COALESCE(c.finish_status, 'none') <> 'none') \
          AS finished_or_retired, \
@@ -516,6 +516,7 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
     let (Some(session_time_s), Some(lap)) = (r.f("session_time_s"), count("lap")) else {
         return Ok(None);
     };
+    let raw_aero = r.f("aero_damage");
     Ok(Some(RaceNow {
         session_time_s,
         lap,
@@ -523,7 +524,8 @@ fn race_now(conn: &Connection) -> rusqlite::Result<Option<RaceNow>> {
         under_fcy: r.b("under_fcy"),
         max_damage: r.f("max_damage").unwrap_or(0.0),
         suspension_damage: r.f("suspension_damage").unwrap_or(0.0),
-        aero_damage: r.f("aero_damage").unwrap_or(0.0),
+        aero_damage: raw_aero.unwrap_or(0.0),
+        aero_damage_known: raw_aero.is_some(),
         body_damage: body_severity(r.text("body_damage")),
         parts_detached: r.b("parts_detached"),
         tire_flat_or_detached: r.b("tire_flat_or_detached"),
@@ -850,6 +852,15 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
             }
         }
     }
+}
+
+/// True while `epoch` still has at least one `session` row on `conn`.
+/// Prevents `SessionLogBuilder::finish` from pairing RAM observations from a cleared event
+/// with a brand-new event's `forecast` / `event_rule` tables.
+fn epoch_session_exists(conn: &Connection, epoch: &Epoch) -> bool {
+    conn.prepare_cached("SELECT 1 FROM session WHERE id >= ?1 AND epoch = ?2 LIMIT 1")
+        .and_then(|mut s| s.query_row(params![epoch.session_from, epoch.id], |_| Ok(())))
+        .is_ok()
 }
 
 /// `path` as a URI for `ATTACH`, opening it read-only.
@@ -5992,10 +6003,14 @@ impl Stream {
         if weather.lap_started(current.lap, last_lap_s) && shared.learning.is_some() {
             // Snapshot incrementally at each lap start: loading a new event clears the recording
             // before the stream sees the session left, without rescanning `session` from row 0.
-            match self.weather_log.finish(conn, weather.upto()) {
-                Ok(Some(log)) => weather.keep_log(log),
-                Ok(None) => {}
-                Err(e) => log::debug!("The session's weather wasn't read at the lap start: {e}"),
+            // Check row existence first so a cleared recording never overwrites a good snapshot
+            // with an empty-forecast or new-event log.
+            if epoch_session_exists(conn, &self.epoch) {
+                match self.weather_log.finish(conn, weather.upto()) {
+                    Ok(Some(log)) => weather.keep_log(log),
+                    Ok(None) => {}
+                    Err(e) => log::debug!("The session's weather wasn't read at the lap start: {e}"),
+                }
             }
         }
     }
@@ -6016,14 +6031,17 @@ impl Stream {
             log::info!("The session's weather isn't learned from: its forecast wasn't read");
             return;
         }
-        let log = match self.weather_log.finish(conn, weather.upto()) {
-            Ok(Some(log)) if !log.forecast.is_empty() => Some(log),
-            Ok(Some(log)) => weather.take_log().or(Some(log)),
-            Ok(None) => weather.take_log(),
-            Err(e) => {
-                log::warn!("The session's weather wasn't read as it ended: {e}");
-                weather.take_log()
+        let log = if epoch_session_exists(conn, &self.epoch) {
+            match self.weather_log.finish(conn, weather.upto()) {
+                Ok(Some(log)) => Some(log),
+                Ok(None) => weather.take_log(),
+                Err(e) => {
+                    log::warn!("The session's weather wasn't read as it ended: {e}");
+                    weather.take_log()
+                }
             }
+        } else {
+            weather.take_log()
         };
         if let Some(log) = log {
             learning.keep(&log);
@@ -13250,6 +13268,34 @@ mod tests {
         query(&engineer, "SELECT 1").await;
         // As read at the last lap start
         assert_eq!(history_lines(&dir).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cleared_recording_with_new_event_forecast_does_not_poison_learned_history() {
+        let (dir, engineer, _refits) = changing_practice("");
+        assert_eq!(complete_laps(&engineer).await, 3.0);
+
+        // LMU clears all tables for a brand-new event and writes a totally different forecast
+        // (99% rain chance at generation 1) before the stream next ticks!
+        let conn = super::super::tests::open_recording(dir.path());
+        bono_sim::sql::clear_tables(&conn, Some(i64::MAX)).unwrap();
+        conn.execute(
+            "INSERT INTO forecast (generation, session_type, session_fraction, sky, rain_chance, temperature, humidity) \
+             VALUES (1, 'practice', 0.0, 4, 99.0, 20.0, 80.0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        query(&engineer, "SELECT 1").await;
+        let lines = history_lines(&dir);
+        assert_eq!(lines.len(), 1);
+        let log: history::SessionLog = serde_json::from_str(&lines[0]).unwrap();
+        assert!(
+            log.forecast.iter().all(|f| (f.rain_chance - 99.0).abs() > 1.0),
+            "cleared old epoch must use its cached lap-start log, NOT the new event's forecast: {:?}",
+            log.forecast
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
