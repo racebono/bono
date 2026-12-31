@@ -136,7 +136,9 @@ impl ByokAnswers {
             .map_err(map_motivation_error)?;
         if matches!(
             reply.stop,
-            crate::provider::StopReason::MaxTokens | crate::provider::StopReason::Refusal
+            crate::provider::StopReason::MaxTokens
+                | crate::provider::StopReason::ContextWindowExceeded
+                | crate::provider::StopReason::Refusal
         ) {
             return Err(MotivationError::Other(anyhow::anyhow!(
                 "motivation reply terminated with {:?}",
@@ -559,9 +561,38 @@ mod tests {
             snapshot: String::new(),
         };
         let err = answers
-            .send_motivation(EngineerStyle::Neutral, false, request)
+            .send_motivation(EngineerStyle::Neutral, false, request.clone())
             .await
             .expect_err("MaxTokens reply must be rejected so caller falls back to template");
         assert!(matches!(err, MotivationError::Other(_)), "{err:?}");
+
+        // ContextWindowExceeded (e.g. OpenAI model_length / Ollama full context) must also reject.
+        let ctx_chunk = json!({
+            "model": "gpt-5-mini",
+            "choices": [{"delta": {"content": "Box"}, "finish_reason": "model_length"}],
+            "usage": {"prompt_tokens": 8000, "completion_tokens": 1}
+        });
+        let (url2, _) = mock_openai(vec![(
+            200,
+            format!("data: {ctx_chunk}\n\ndata: [DONE]\n\n"),
+        )])
+        .await;
+        let mut cfg2 = ModelConfig::default();
+        cfg2.set_provider(ModelProvider::OpenAi);
+        cfg2.openai.base_url.set(Some(url2));
+        cfg2.openai.model.set("gpt-5-mini".into());
+        let answers2 = ByokAnswers::new(
+            &cfg2,
+            EngineerStyle::Neutral,
+            false,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let err2 = answers2
+            .send_motivation(EngineerStyle::Neutral, false, request)
+            .await
+            .expect_err("ContextWindowExceeded reply must be rejected");
+        assert!(matches!(err2, MotivationError::Other(_)), "{err2:?}");
     }
 }

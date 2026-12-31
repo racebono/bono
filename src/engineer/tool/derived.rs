@@ -856,11 +856,19 @@ fn thread(shared: &Shared, requests: &mpsc::Receiver<Request>) {
 
 /// True while `epoch` still has at least one `session` row on `conn`.
 /// Prevents `SessionLogBuilder::finish` from pairing RAM observations from a cleared event
-/// with a brand-new event's `forecast` / `event_rule` tables.
+/// with a brand-new event's `forecast` / `event_rule` tables, while still supporting
+/// epochless (`Epoch::ALL`) and pre-epoch recordings without an `epoch` column.
 fn epoch_session_exists(conn: &Connection, epoch: &Epoch) -> bool {
-    conn.prepare_cached("SELECT 1 FROM session WHERE id >= ?1 AND epoch = ?2 LIMIT 1")
-        .and_then(|mut s| s.query_row(params![epoch.session_from, epoch.id], |_| Ok(())))
-        .is_ok()
+    match epoch.id {
+        Some(id) => conn
+            .prepare_cached("SELECT 1 FROM session WHERE id >= ?1 AND epoch = ?2 LIMIT 1")
+            .and_then(|mut s| s.query_row(params![epoch.session_from, id], |_| Ok(())))
+            .is_ok(),
+        None => conn
+            .prepare_cached("SELECT 1 FROM session WHERE id >= ?1 LIMIT 1")
+            .and_then(|mut s| s.query_row(params![epoch.session_from], |_| Ok(())))
+            .is_ok(),
+    }
 }
 
 /// `path` as a URI for `ATTACH`, opening it read-only.
@@ -13295,6 +13303,26 @@ mod tests {
             log.forecast.iter().all(|f| (f.rain_chance - 99.0).abs() > 1.0),
             "cleared old epoch must use its cached lap-start log, NOT the new event's forecast: {:?}",
             log.forecast
+        );
+    }
+
+    #[test]
+    fn epoch_session_exists_handles_epochless_and_pre_epoch_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Pre-epoch schema: `session` table has no `epoch` column at all, and Epoch::ALL has id = None.
+        conn.execute_batch(
+            "CREATE TABLE session (id INTEGER PRIMARY KEY, session_time REAL);
+             INSERT INTO session (id, session_time) VALUES (1, 10.0);",
+        )
+        .unwrap();
+        assert!(
+            epoch_session_exists(&conn, &Epoch::ALL),
+            "epochless Epoch::ALL must return true when session rows exist"
+        );
+        conn.execute("DELETE FROM session", []).unwrap();
+        assert!(
+            !epoch_session_exists(&conn, &Epoch::ALL),
+            "epochless Epoch::ALL must return false after session table is cleared"
         );
     }
 

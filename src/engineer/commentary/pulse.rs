@@ -545,8 +545,8 @@ struct Session {
     settle_called: bool,
     closing_called: bool,
     final_lap_battle_called: bool,
-    /// Player lap when `laps_left == Some(1)` arrived mid-lap (waiting for player's next crossing).
-    final_lap_armed_lap: Option<i64>,
+    /// Player `laps_completed` threshold from which we are on our own final lap in a lap race.
+    final_lap_from: Option<i64>,
     /// Previous clean green lap's same-class rival ahead `(vehicle, pit_stops, gap_s)` for
     /// detecting sudden single-lap rival gap collapses.
     prev_ahead_clean: Option<(i64, i64, f64)>,
@@ -985,24 +985,23 @@ impl Session {
         }
 
         // Entering the final lap with a same-class rival within 1.5 s on track: crisp one-shot
-        // battle call. In a lap race, wait for the player's own lap crossing if `laps_left == 1`
-        // arrived mid-lap (leader crossed before us). In a timed race, wait until the clock hits
-        // `0.0` (never relying on `est_lap_s`, which pit/FCY laps can inflate, and never blocking
-        // calls once `time_left_s` clamps to `0.0`).
+        // battle call. In a lap race, latch on `laps_completed` (same standings source as
+        // `laps_left`) so we stay latched across the whole final lap even if telemetry `lap`
+        // ticked a sample earlier or the rival closes mid-lap. In a timed race, wait until the
+        // clock hits `0.0`.
         const FINAL_LAP_BATTLE_GAP_S: f64 = 1.5;
         let on_final_lap = if let Some(laps_left) = s.laps_left {
             if laps_left == 1 {
-                if self.final_lap_armed_lap.is_some_and(|armed| s.lap > armed)
-                    || self.previous.lap == 0
-                    || s.lap > self.previous.lap
-                {
-                    true
-                } else {
-                    self.final_lap_armed_lap.get_or_insert(s.lap);
-                    false
-                }
+                let from = *self.final_lap_from.get_or_insert_with(|| {
+                    if self.previous.lap == 0 || s.laps_completed > self.previous.laps_completed {
+                        s.laps_completed
+                    } else {
+                        s.laps_completed + 1
+                    }
+                });
+                s.laps_completed >= from
             } else {
-                self.final_lap_armed_lap = None;
+                self.final_lap_from = None;
                 false
             }
         } else {
@@ -1456,9 +1455,10 @@ fn told(raised: &Raised, s: &PulseSample, t: &CommentaryThresholds) -> Option<St
             .into_iter()
             .find_map(|(r, side)| r.filter(|r| r.vehicle == vehicle && !r.in_pit_lane).map(|r| (r, side)))?;
             let gap = rival.gap_s.filter(|g| g.is_finite() && *g <= 1.5)?;
-            let place = s
+            let battle_pos = s
                 .class_position
-                .map_or(String::new(), |p| format!(" for P{p} in class"));
+                .map(|p| if side == "ahead" && p > 1 { p - 1 } else { p });
+            let place = battle_pos.map_or(String::new(), |p| format!(" for P{p} in class"));
             Some(format!("Final lap: {} is {gap:.1} s {side}{place}", rival.name))
         }
         MomentKind::CatchingAhead => gap(&s.rival_ahead),
@@ -2781,6 +2781,41 @@ mod tests {
                 .as_ref()
                 .is_some_and(|m| m.kinds.contains(&MomentKind::FinalLapBattle)),
             "held FinalLapBattle must drop when rival is no longer within 1.5s: {maybe_after:?}"
+        );
+    }
+
+    #[test]
+    fn final_lap_battle_latches_across_mid_lap_closing_telemetry_order_and_uses_p_minus_1_ahead() {
+        // Case 1: Telemetry `lap` increments one tick BEFORE standings updates `laps_left` &
+        // `laps_completed`, and rival closes from 1.9 s to 0.8 s several ticks later mid-lap!
+        let mut run = Run::new("lmu", "race");
+        run.s.max_laps = Some(20);
+        run.s.lap = 19;
+        run.s.laps_completed = 18;
+        run.s.laps_left = Some(2);
+        run.s.class_position = Some(4);
+        run.s.rival_ahead = rival(7, "Moreau", 1.9);
+        if let Some(m) = run.wait(4) {
+            run.played(&m); // consume ClosingLaps
+        }
+        // Tick A: telemetry bumps `lap` 19 -> 20 first, standings still shows laps_left=2, laps_completed=18.
+        run.s.lap = 20;
+        let _ = run.wait(1);
+        // Tick B: standings catches up: laps_left=1, laps_completed=19. Rival is still 1.9 s (> 1.5 s).
+        run.s.laps_completed = 19;
+        run.s.laps_left = Some(1);
+        assert_eq!(run.wait(2), None, "rival still > 1.5 s away");
+        // Tick C: several seconds later on the SAME final lap, rival closes to 0.5 s ahead!
+        run.s.rival_ahead = rival(7, "Moreau", 0.5);
+        let m = run
+            .wait(3)
+            .expect("FinalLapBattle must remain latched mid-lap when rival closes <= 1.5 s");
+        assert!(m.kinds.contains(&MomentKind::FinalLapBattle), "{m:?}");
+        // Fighting Moreau ahead while in P4 is a battle for P3, NOT P4!
+        assert!(
+            m.summary.contains("for P3 in class"),
+            "chasing rival ahead from P4 must say 'for P3 in class', got: {}",
+            m.summary
         );
     }
 }

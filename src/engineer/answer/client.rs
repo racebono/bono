@@ -257,8 +257,11 @@ impl AnswerClient {
             .post_background(PATH, &body, &mut attempts)
             .await?;
         let mut turn = Turn::default();
-        if let Round::Done(stop @ (StopReason::MaxTokens | StopReason::Refusal)) =
-            turn.read(response, &mut |_| {}).await?
+        if let Round::Done(
+            stop @ (StopReason::MaxTokens
+            | StopReason::ContextWindowExceeded
+            | StopReason::Refusal),
+        ) = turn.read(response, &mut |_| {}).await?
         {
             return Err(MotivationError::Other(anyhow::anyhow!(
                 "motivation reply ended with {stop:?}"

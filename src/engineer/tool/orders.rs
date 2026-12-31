@@ -403,9 +403,23 @@ fn apply_args(
             orders.accept_save_plan = true;
             // Clear any stale current-stint fuel pin (e.g. a weak SavePct or Push after
             // WeakSaveOrder / OrderConflict / AutoBackoff) unless this call explicitly sets
-            // stint_fuel alongside accept_save_plan.
+            // stint_fuel alongside accept_save_plan. If a race-wide default_fuel / final_stint_fuel
+            // pin still resolves non-Auto on this stint, override the current stint to Auto so the
+            // accepted live save plan actually takes effect.
             if matches!(args.stint_fuel, Patch::Unchanged) {
                 orders.stint_fuel.remove(&current_stint);
+                let still_pinned = !matches!(
+                    orders.resolve_stint_target(current_stint, false),
+                    StintFuelTarget::Auto { .. }
+                ) || !matches!(
+                    orders.resolve_stint_target(current_stint, true),
+                    StintFuelTarget::Auto { .. }
+                );
+                if still_pinned {
+                    orders
+                        .stint_fuel
+                        .insert(current_stint, StintFuelTarget::Auto { max_save_pct: None });
+                }
             }
         }
     }
@@ -743,6 +757,28 @@ mod tests {
             orders.resolve_stint_target(1, false),
             StintFuelTarget::default(),
             "stale stint_fuel pin must not shadow accept_save_plan: {orders:?}"
+        );
+
+        // Even when a race-wide default_fuel = Push is set, accept_save_plan: true must unblock
+        // the current stint to Auto so the accepted live save plan actually runs!
+        let hard_tool = AdjustStrategyTool::new(engineer.clone());
+        hard_tool
+            .handle(json!({ "default_fuel": { "mode": "push" }, "accept_save_plan": false }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(1, false),
+            StintFuelTarget::Push
+        );
+        tool.handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+        let orders_after = engineer.orders();
+        assert!(orders_after.accept_save_plan);
+        assert_eq!(
+            orders_after.resolve_stint_target(1, false),
+            StintFuelTarget::default(),
+            "race-wide default_fuel=Push must not silently shadow accept_save_plan on current stint: {orders_after:?}"
         );
     }
 }
