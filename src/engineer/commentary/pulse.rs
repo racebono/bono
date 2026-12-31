@@ -326,6 +326,7 @@ pub enum MomentKind {
     TyreIgnoredWarning,
     SelfInflictedMistake,
     PositionChange,
+    FinalLapBattle,
     FuelMarginTight,
     TyreOrBrakeDrift,
     RivalClosing,
@@ -535,6 +536,8 @@ struct Session {
     /// `blame_clear_s` across start/finish doesn't overwrite the lap it happened on)
     last_hit_lap: Option<i64>,
     prev_hit_lap: Option<i64>,
+    last_off_track_lap: Option<i64>,
+    prev_off_track_lap: Option<i64>,
     excursion: Option<Excursion>,
     last_mistake_lap: Option<i64>,
     incidents_called: Option<f64>,
@@ -543,6 +546,10 @@ struct Session {
     stint: StintState,
     settle_called: bool,
     closing_called: bool,
+    final_lap_battle_called: bool,
+    /// Previous clean green lap's same-class rival ahead `(vehicle, pit_stops, gap_s)` for
+    /// detecting sudden single-lap rival gap collapses.
+    prev_ahead_clean: Option<(i64, i64, f64)>,
     waiting: Vec<Raised>,
     /// The remark handed over, until its outcome: its id, when, and whether it warned of heat
     handed_over: Option<(u64, f64, bool)>,
@@ -666,12 +673,12 @@ impl Session {
             at_s: s.session_time_s,
             text,
             about: match kind {
-                MomentKind::PositionChange => s.class_position,
+                MomentKind::PositionChange | MomentKind::FinalLapBattle => s.class_position,
                 MomentKind::CatchingAhead => vehicle(&s.rival_ahead),
                 MomentKind::RivalClosing => vehicle(&s.rival_behind),
                 _ => None,
             },
-            bypasses: kind == MomentKind::ChequeredFlag,
+            bypasses: matches!(kind, MomentKind::ChequeredFlag | MomentKind::FinalLapBattle),
         });
     }
 
@@ -754,6 +761,10 @@ impl Session {
 
     fn follow_excursion(&mut self, s: &PulseSample, t: &CommentaryThresholds) {
         let now = s.session_time_s;
+        if s.off_track_since_s.is_some() && self.last_off_track_lap != Some(s.lap) {
+            self.prev_off_track_lap = self.last_off_track_lap;
+            self.last_off_track_lap = Some(s.lap);
+        }
         if let Some(at_s) = s.off_track_since_s
             && self.excursion.is_none_or(|known| known.at_s != at_s)
         {
@@ -968,14 +979,48 @@ impl Session {
 
         // A short race isn't in its closing laps from the start
         let late = done.map_or(s.laps_completed >= 3, |done| done >= 0.5);
-        if !self.closing_called
-            && s.lap > 1
-            && to_go(s, t).is_some()
-            && late
-            && (s.battle_within(t.closing_battle_s) || fuel_tight(s, t))
-        {
+        if !self.closing_called && s.lap > 1 && to_go(s, t).is_some() && late {
             self.closing_called = true;
             self.raise(MomentKind::ClosingLaps, s, String::new());
+        }
+
+        // Entering the final lap with a same-class rival within 1.5 s: crisp one-shot battle call.
+        const FINAL_LAP_BATTLE_GAP_S: f64 = 1.5;
+        let est_lap_s = self
+            .laps
+            .back()
+            .and_then(|l| l.time_s)
+            .or(self.best_s)
+            .filter(|t| t.is_finite() && *t > 10.0)
+            .unwrap_or(90.0);
+        let on_final_lap = s.laps_left == Some(1)
+            || (s.laps_left.is_none()
+                && late
+                && s.time_left_s
+                    .is_some_and(|left| left > 0.0 && left <= est_lap_s));
+        if !self.final_lap_battle_called && !s.is_over() && s.lap > 1 && on_final_lap {
+            let closest = [
+                (s.rival_ahead.as_ref(), "ahead"),
+                (s.rival_behind.as_ref(), "behind"),
+            ]
+            .into_iter()
+            .filter_map(|(rival, side)| {
+                let rival = rival?;
+                let gap = rival.gap_s.filter(|g| g.is_finite() && *g <= FINAL_LAP_BATTLE_GAP_S)?;
+                Some((rival, gap, side))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((rival, gap, side)) = closest {
+                self.final_lap_battle_called = true;
+                let place = s
+                    .class_position
+                    .map_or(String::new(), |p| format!(" for P{p} in class"));
+                let text = format!(
+                    "Final lap: {} is {gap:.1} s {side}{place}",
+                    rival.name
+                );
+                self.raise(MomentKind::FinalLapBattle, s, text);
+            }
         }
     }
 
@@ -1013,7 +1058,11 @@ impl Session {
             self.follow_corners(s, t);
         }
         if s.is_race() {
-            self.follow_gaps(s, lap.green, t);
+            let hit_on_lap = self.last_hit_lap == Some(lap.lap) || self.prev_hit_lap == Some(lap.lap);
+            let off_track_on_lap = self.last_off_track_lap == Some(lap.lap)
+                || self.prev_off_track_lap == Some(lap.lap)
+                || self.last_mistake_lap == Some(lap.lap);
+            self.follow_gaps(s, lap.green && !hit_on_lap && !off_track_on_lap, t);
             if clean && !quiet.analyst_running && !quiet.fuel_save_active {
                 self.follow_margin(s, t);
             }
@@ -1224,8 +1273,8 @@ impl Session {
         }
     }
 
-    fn follow_gaps(&mut self, s: &PulseSample, green: bool, t: &CommentaryThresholds) {
-        let ahead = self.ahead.follow(s.rival_ahead.as_ref(), green, t);
+    fn follow_gaps(&mut self, s: &PulseSample, clean_green: bool, t: &CommentaryThresholds) {
+        let ahead = self.ahead.follow(s.rival_ahead.as_ref(), clean_green, t);
         if let (Some(rate), Some(rival)) = (ahead, &s.rival_ahead) {
             let text = format!(
                 "Catching {} ahead in class by {rate:.1} s a lap",
@@ -1233,7 +1282,38 @@ impl Session {
             );
             self.raise(MomentKind::CatchingAhead, s, text);
         }
-        let behind = self.behind.follow(s.rival_behind.as_ref(), green, t);
+        // Single-lap sudden gap collapse to the same-class rival ahead (>= 6.0 s lost without pitting).
+        const SUDDEN_GAP_DROP_S: f64 = 6.0;
+        const SUDDEN_GAP_MIN_PREV_S: f64 = 7.0;
+        if clean_green
+            && let Some(rival) = &s.rival_ahead
+            && !rival.in_pit_lane
+            && let Some(gap) = rival.gap_s
+        {
+            let rival_pitted_recently = self
+                .rival_pit_laps
+                .get(&rival.vehicle)
+                .is_some_and(|&pl| s.lap - pl <= 1);
+            if ahead.is_none()
+                && !rival_pitted_recently
+                && let Some((prev_v, prev_stops, prev_gap)) = self.prev_ahead_clean
+                && prev_v == rival.vehicle
+                && prev_stops == rival.pit_stops
+                && prev_gap >= SUDDEN_GAP_MIN_PREV_S
+                && prev_gap - gap >= SUDDEN_GAP_DROP_S
+            {
+                let text = format!(
+                    "{} ahead in class just lost {:.1} s",
+                    rival.name,
+                    prev_gap - gap
+                );
+                self.raise(MomentKind::CatchingAhead, s, text);
+            }
+            self.prev_ahead_clean = Some((rival.vehicle, rival.pit_stops, gap));
+        } else {
+            self.prev_ahead_clean = None;
+        }
+        let behind = self.behind.follow(s.rival_behind.as_ref(), clean_green, t);
         if let (Some(rate), Some(rival)) = (behind, &s.rival_behind) {
             let text = format!(
                 "{} behind in class is closing by {rate:.1} s a lap",
@@ -2434,6 +2514,145 @@ mod tests {
             moment.kinds.contains(&MomentKind::FuelMarginTight),
             "expected FuelMarginTight, got {:?}",
             moment.kinds
+        );
+    }
+
+    #[test]
+    fn rival_closing_ignores_contact_and_off_track_laps() {
+        // Case A: Contact lap cutting gap behind from 11.4 s -> 0.9 s must clear Trend.gaps and
+        // NOT emit a bogus 6.7 s/lap RivalClosing rate.
+        let mut run = Run::new("lmu", "race");
+        run.s.rival_behind = rival(8, "Radnic", 12.0);
+        assert_eq!(run.end_lap(100.0, false).or_else(|| run.wait(3)), None);
+
+        run.s.rival_behind = rival(8, "Radnic", 11.4);
+        assert_eq!(run.end_lap(100.5, false).or_else(|| run.wait(3)), None);
+
+        // Contact happens during this lap, losing ~13 s so gap drops to 0.9 s.
+        run.s.contact = true;
+        run.tick();
+        run.s.contact = false;
+        run.s.rival_behind = rival(8, "Radnic", 0.9);
+        let ev = run.end_lap(113.5, false).or_else(|| run.wait(3));
+        assert!(
+            !ev.as_ref()
+                .is_some_and(|m| m.kinds.contains(&MomentKind::RivalClosing)),
+            "contact lap must not produce inflated RivalClosing rate: {ev:?}"
+        );
+
+        // Case B: Off-track lap must also clear Trend.gaps.
+        let mut run2 = Run::new("lmu", "race");
+        run2.s.rival_behind = rival(8, "Radnic", 7.0);
+        assert_eq!(run2.end_lap(100.0, false).or_else(|| run2.wait(3)), None);
+        run2.s.rival_behind = rival(8, "Radnic", 6.5);
+        assert_eq!(run2.end_lap(100.5, false).or_else(|| run2.wait(3)), None);
+        run2.s.off_track_since_s = Some(run2.s.session_time_s + 20.0);
+        run2.tick();
+        run2.s.off_track_since_s = None;
+        run2.s.rival_behind = rival(8, "Radnic", 2.0);
+        let ev2 = run2.end_lap(105.0, false).or_else(|| run2.wait(3));
+        assert!(
+            !ev2.as_ref()
+                .is_some_and(|m| m.kinds.contains(&MomentKind::RivalClosing)),
+            "off-track lap must not produce inflated RivalClosing rate: {ev2:?}"
+        );
+    }
+
+    #[test]
+    fn closing_laps_fires_without_close_battle_or_tight_fuel() {
+        let mut run = Run::new("lmu", "race");
+        run.s.total_session_s = Some(5400.0);
+        run.s.time_left_s = Some(700.0);
+        run.s.class_position = Some(2);
+        run.s.rival_ahead = rival(7, "Rabin", 19.0);
+        run.s.rival_behind = rival(8, "Radnic", 11.0);
+        run.s.fuel_margin_laps = Some(1.5);
+        run.tick();
+
+        run.s.time_left_s = Some(590.0);
+        let moment = run
+            .wait(4)
+            .expect("ClosingLaps must fire at 10 minutes to go even without a <=5s battle");
+        assert!(
+            moment.kinds.contains(&MomentKind::ClosingLaps),
+            "expected ClosingLaps, got {:?}",
+            moment.kinds
+        );
+    }
+
+    #[test]
+    fn final_lap_close_battle_fires_once_within_1_5s() {
+        let mut run = Run::new("lmu", "race");
+        run.s.max_laps = Some(20);
+        run.s.laps_completed = 15;
+        run.s.lap = 16;
+        run.s.laps_left = Some(5);
+        run.s.class_position = Some(2);
+        run.s.rival_behind = rival(8, "Radnic", 2.5);
+        let m_close = run.wait(4).expect("ClosingLaps at 5 to go");
+        assert!(m_close.kinds.contains(&MomentKind::ClosingLaps));
+        run.played(&m_close);
+
+        // Entering final lap with Radnic 0.6 s behind (even inside normal cooldown) -> FinalLapBattle!
+        run.s.lap = 20;
+        run.s.laps_completed = 19;
+        run.s.laps_left = Some(1);
+        run.s.rival_behind = rival(8, "Radnic", 0.6);
+        let m_final = run
+            .wait(4)
+            .expect("final lap close battle (0.6 s) must fire");
+        assert!(
+            m_final.kinds.contains(&MomentKind::FinalLapBattle),
+            "expected FinalLapBattle, got {:?}",
+            m_final.kinds
+        );
+        assert!(m_final.summary.contains("Radnic"), "{}", m_final.summary);
+        run.played(&m_final);
+
+        // Fires only once.
+        assert_eq!(run.wait(10), None);
+    }
+
+    #[test]
+    fn sudden_rival_ahead_gap_collapse_fires_on_single_green_lap() {
+        let mut run = Run::new("lmu", "race");
+        run.s.rival_ahead = rival(9, "Radnic", 15.4);
+        assert_eq!(run.end_lap(100.0, false).or_else(|| run.wait(3)), None);
+
+        // Single clean green lap: Radnic loses 12.9 s (15.4 -> 2.5) without pitting.
+        run.s.rival_ahead = rival(9, "Radnic", 2.5);
+        let moment = run
+            .end_lap(100.2, false)
+            .or_else(|| run.wait(3))
+            .expect("1-lap rival ahead gap collapse >= 6.0 s must fire");
+        assert!(
+            moment.kinds.contains(&MomentKind::CatchingAhead),
+            "expected CatchingAhead, got {:?}",
+            moment.kinds
+        );
+        assert!(
+            moment.summary.contains("Radnic") && moment.summary.contains("2.5"),
+            "{}",
+            moment.summary
+        );
+        run.played(&moment);
+
+        // Must NOT fire when the rival pitted!
+        let mut run_pit = Run::new("lmu", "race");
+        run_pit.s.rival_ahead = rival(9, "Radnic", 15.4);
+        let _ = run_pit.end_lap(100.0, false);
+        run_pit.s.rival_ahead = Some(Rival {
+            vehicle: 9,
+            name: "Radnic".into(),
+            gap_s: Some(2.5),
+            in_pit_lane: false,
+            pit_stops: 1,
+            compound: None,
+        });
+        assert_eq!(
+            run_pit.end_lap(100.2, false).or_else(|| run_pit.wait(3)),
+            None,
+            "rival pit stop must not trigger sudden gap-collapse remark"
         );
     }
 }

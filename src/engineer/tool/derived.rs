@@ -5001,6 +5001,9 @@ pub(super) struct Stream {
     water_wetness: Arc<Vec<(f64, Option<f64>)>>,
     /// The session time of the last session row read
     session_t: Option<f64>,
+    /// Incrementally accumulated weather log for the active epoch (avoids full `session` scans
+    /// on every lap start in `follow_weather` / `learn`).
+    weather_log: history::SessionLogBuilder,
     standings_cursor: i64,
     standings_t: Option<f64>,
     /// Latest full `standings` row per car in the current session, maintained sequentially so
@@ -5563,6 +5566,7 @@ impl Stream {
         self.weather = live_weather(shared);
         self.epoch = epoch;
         self.session_cursor = epoch.session_from - 1;
+        self.weather_log.clear();
         self.track_length = None;
         self.car_state_cursor = None;
         self.latest_car_state.clear();
@@ -5837,16 +5841,20 @@ impl Stream {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT id, session_time, track_wetness_average, rain, \
              full_course_yellow <> 'none' OR phase = 'full_course_yellow', \
-             vehicle_count, session_type, phase, time_remaining, {}, track_temperature, \
-             time_of_day, track_length \
+             vehicle_count, session_type, phase, time_remaining, {raining}, track_temperature, \
+             time_of_day, track_length, {track}, {ambient}, {game_build}, {epoch_col} \
              FROM session WHERE id > ? AND id < ? AND session_time IS NOT NULL ORDER BY id",
-            history::session_column(conn, "raining")?,
+            raining = history::session_column(conn, "raining")?,
+            track = history::session_column(conn, "track")?,
+            ambient = history::session_column(conn, "ambient_temperature")?,
+            game_build = history::session_column(conn, "game_build")?,
+            epoch_col = history::session_column(conn, "epoch")?,
         ))?;
         let mut rows = stmt.query([self.session_cursor, to])?;
         let mut changed_from: Option<f64> = None;
         let mut advanced = false;
         while let Some(row) = rows.next()? {
-            let t = row.get::<_, f64>(1)?;
+            let raw_t = row.get::<_, f64>(1)?;
             // NULL: the simulator doesn't say
             let caution = row.get::<_, Option<bool>>(4)?.unwrap_or(false);
             self.session_cursor = row.get(0)?;
@@ -5855,20 +5863,23 @@ impl Stream {
             }
             // The clock going back: another session's; small jitter stays monotonic for `time_weighted`
             let t = match self.session_t {
-                Some(before) if t < before - 1.0 => {
+                Some(before) if raw_t < before - 1.0 => {
                     self.cautions.clear();
                     self.wetness.clear();
                     self.rain.clear();
                     Arc::make_mut(&mut self.water_wetness).clear();
+                    self.weather_log.clear();
                     changed_from = Some(f64::NEG_INFINITY);
-                    t
+                    raw_t
                 }
-                Some(before) => t.max(before),
-                None => t,
+                Some(before) => raw_t.max(before),
+                None => raw_t,
             };
             self.session_t = Some(t);
-            let wetness_changed = push_series(&mut self.wetness, t, row.get(2)?);
-            let rain_changed = push_series(&mut self.rain, t, row.get(3)?);
+            let wetness: Option<f64> = row.get(2)?;
+            let rain: Option<f64> = row.get(3)?;
+            let wetness_changed = push_series(&mut self.wetness, t, wetness);
+            let rain_changed = push_series(&mut self.rain, t, rain);
             if wetness_changed || rain_changed {
                 changed_from = Some(changed_from.map_or(t, |from| from.min(t)));
             }
@@ -5877,21 +5888,49 @@ impl Stream {
                 None if caution => self.cautions.push((t, f64::INFINITY)),
                 _ => {}
             }
+            let cars: Option<i64> = row.get(5)?;
+            let session_type: Option<String> = row.get(6)?;
+            let phase: Option<String> = row.get(7)?;
+            let remaining: Option<f64> = row.get(8)?;
+            let raining: Option<f64> = row.get(9)?;
+            let track_c: Option<f64> = row.get(10)?;
+            let time_of_day: Option<f64> = row.get(11)?;
+            let track: Option<String> = row.get(13)?;
+            let air_c: Option<f64> = row.get(14)?;
+            let game_build: Option<i64> = row.get(15)?;
+            let row_epoch: Option<i64> = row.get(16)?;
+            if self.epoch.id.is_none() || row_epoch == self.epoch.id {
+                self.weather_log.push_row(&history::SessionLogRow {
+                    t: raw_t,
+                    session_type: session_type.as_deref(),
+                    track: track.as_deref(),
+                    time_remaining: remaining,
+                    phase: phase.as_deref(),
+                    vehicle_count: cars,
+                    rain,
+                    raining,
+                    wetness,
+                    track_c,
+                    air_c,
+                    time_of_day,
+                    game_build,
+                });
+            }
             if let Some(weather) = &mut self.weather {
                 if !std::mem::replace(&mut advanced, true) {
                     weather.rows_advanced(conn);
                 }
                 let session = SessionRow {
                     t,
-                    cars: row.get(5)?,
-                    session_type: row.get(6)?,
-                    phase: row.get(7)?,
-                    remaining: row.get(8)?,
-                    rain: row.get(3)?,
-                    raining: row.get(9)?,
-                    wetness: row.get(2)?,
-                    track_c: row.get(10)?,
-                    time_of_day: row.get(11)?,
+                    cars,
+                    session_type,
+                    phase,
+                    remaining,
+                    rain,
+                    raining,
+                    wetness,
+                    track_c,
+                    time_of_day,
                 };
                 weather.row(conn, &session);
                 let wetness = (weather.wetness())
@@ -5951,9 +5990,9 @@ impl Stream {
         };
         let last_lap_s = car.finished.last().and_then(|lap| lap.time);
         if weather.lap_started(current.lap, last_lap_s) && shared.learning.is_some() {
-            // Read at each lap start too: loading a new event clears the recording before the
-            // stream sees the session left
-            match history::extract(conn, &self.epoch, weather.upto()) {
+            // Snapshot incrementally at each lap start: loading a new event clears the recording
+            // before the stream sees the session left, without rescanning `session` from row 0.
+            match self.weather_log.finish(conn, weather.upto()) {
                 Ok(Some(log)) => weather.keep_log(log),
                 Ok(None) => {}
                 Err(e) => log::debug!("The session's weather wasn't read at the lap start: {e}"),
@@ -5977,8 +6016,9 @@ impl Stream {
             log::info!("The session's weather isn't learned from: its forecast wasn't read");
             return;
         }
-        let log = match history::extract(conn, &self.epoch, weather.upto()) {
-            Ok(Some(log)) => Some(log),
+        let log = match self.weather_log.finish(conn, weather.upto()) {
+            Ok(Some(log)) if !log.forecast.is_empty() => Some(log),
+            Ok(Some(log)) => weather.take_log().or(Some(log)),
             Ok(None) => weather.take_log(),
             Err(e) => {
                 log::warn!("The session's weather wasn't read as it ended: {e}");

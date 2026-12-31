@@ -246,6 +246,170 @@ impl SessionClock {
     }
 }
 
+/// One `session` table row fed incrementally into [`SessionLogBuilder`].
+#[derive(Clone, Copy, Debug)]
+pub struct SessionLogRow<'a> {
+    pub t: f64,
+    pub session_type: Option<&'a str>,
+    pub track: Option<&'a str>,
+    pub time_remaining: Option<f64>,
+    pub phase: Option<&'a str>,
+    pub vehicle_count: Option<i64>,
+    pub rain: Option<f64>,
+    pub raining: Option<f64>,
+    pub wetness: Option<f64>,
+    pub track_c: Option<f64>,
+    pub air_c: Option<f64>,
+    pub time_of_day: Option<f64>,
+    pub game_build: Option<i64>,
+}
+
+/// Incremental builder for [`SessionLog`] so streaming readers (`derived::Stream`) accumulate
+/// weather series as `session` rows arrive instead of rescanning the full epoch on every lap start.
+#[derive(Clone, Debug, Default)]
+pub struct SessionLogBuilder {
+    track: Option<String>,
+    session_type: Option<String>,
+    game_build: Option<i64>,
+    end_s: f64,
+    levels: Vec<(f64, u8)>,
+    steps: Vec<(f64, u8)>,
+    track_c: Vec<(f64, f64)>,
+    air_c: Vec<(f64, f64)>,
+    time_of_day: Vec<(f64, f64)>,
+    cars: Vec<(f64, u32)>,
+    clock: SessionClock,
+    loaded: bool,
+    raining: Vec<(f64, f64)>,
+    gap_from: Option<f64>,
+    longest_gap: f64,
+    answered: bool,
+}
+
+impl SessionLogBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn push_row(&mut self, row: &SessionLogRow<'_>) {
+        let t = row.t;
+        // Rows before the cars load carry the previous session's values
+        self.loaded |= row.vehicle_count.is_some_and(|cars| cars > 0);
+        if !self.loaded {
+            return;
+        }
+        if self.session_type.is_none() {
+            self.session_type = row.session_type.map(ToOwned::to_owned);
+        }
+        if self.track.is_none() {
+            self.track = row.track.map(ToOwned::to_owned);
+        }
+        self.clock.row(t, row.time_remaining, row.phase);
+        if let Some(build) = row.game_build {
+            self.game_build = Some(build);
+        }
+
+        let level = level_of(row.rain.unwrap_or(0.0));
+        keep_change(&mut self.levels, t, level);
+        // The plugin reads 0 only while `raining` is under 0.001, so a dry row without it is 0. A
+        // rainy one is left out: the fits interpolate between the answers around it
+        let value = match row.raining {
+            Some(value) => {
+                self.answered = true;
+                Some(value)
+            }
+            None if level == 0 => Some(0.0),
+            None => None,
+        };
+        match value {
+            Some(value) => {
+                keep(&mut self.raining, t, value, RAINING_MOVE, RAINING_GAP_S);
+                if let Some(from) = self.gap_from.take() {
+                    self.longest_gap = self.longest_gap.max(t - from);
+                }
+            }
+            // Counted only between answers; one still open at the end isn't
+            None if !self.raining.is_empty() => {
+                self.gap_from.get_or_insert(t);
+            }
+            None => {}
+        }
+        if let Some(wetness) = row.wetness {
+            keep_change(&mut self.steps, t, step_of(wetness));
+        }
+        if let Some(track_c) = row.track_c {
+            keep(&mut self.track_c, t, track_c, TEMP_MOVE_C, SLOW_GAP_S);
+        }
+        if let Some(air_c) = row.air_c {
+            keep(&mut self.air_c, t, air_c, TEMP_MOVE_C, SLOW_GAP_S);
+        }
+        if let Some(time_of_day) = row.time_of_day {
+            keep(
+                &mut self.time_of_day,
+                t,
+                time_of_day,
+                f64::INFINITY,
+                SLOW_GAP_S,
+            );
+        }
+        if let Some(cars) = row
+            .vehicle_count
+            .and_then(|cars| u32::try_from(cars).ok())
+        {
+            keep_change(&mut self.cars, t, cars);
+        }
+        self.end_s = t;
+    }
+
+    pub fn finish(
+        &self,
+        conn: &Connection,
+        upto: Generations,
+    ) -> rusqlite::Result<Option<SessionLog>> {
+        if !self.loaded {
+            return Ok(None);
+        }
+        let session_type = self.session_type.clone().unwrap_or_default();
+        if self.clock.joined_late(&session_type) {
+            return Ok(None);
+        }
+        let rained = self.levels.iter().any(|&(_, level)| level > 0);
+        let raining = (self.longest_gap <= MAX_RAINING_GAP_S && (self.answered || !rained))
+            .then(|| self.raining.clone());
+        let (clock_start_s, length_s) = self.clock.clock(&session_type, self.end_s);
+
+        let forecast = read_forecast(conn, &session_type, upto.forecast)?;
+        let rule = |name: &str, st: Option<&str>| read_rule(conn, name, st, upto.event);
+        let wet_start = wet_start(conn, &session_type, upto.event)?;
+        let time_scale = rule("time_scale", None)?;
+        let timescaled_weather = rule("timescaled_weather", None)?;
+        Ok(Some(SessionLog {
+            track: self.track.clone(),
+            session_type,
+            length_s,
+            clock_start_s,
+            end_s: self.end_s,
+            game_build: self.game_build,
+            time_scale,
+            timescaled_weather,
+            wet_start,
+            forecast,
+            levels: self.levels.clone(),
+            raining,
+            steps: self.steps.clone(),
+            track_c: self.track_c.clone(),
+            air_c: self.air_c.clone(),
+            time_of_day: self.time_of_day.clone(),
+            cars: self.cars.clone(),
+            calibration: false,
+        }))
+    }
+}
+
 /// The weather log of `epoch`'s session, from the recording on `conn` (attached or not), with the
 /// forecast and rules of `upto` or older. Reads only the columns it needs, once, downsampling as it
 /// goes. `None` when the epoch has no rows with cars loaded.
@@ -265,123 +429,30 @@ pub fn extract(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params![epoch.session_from, epoch.id])?;
 
-    let mut log = SessionLog {
-        track: None,
-        session_type: String::new(),
-        length_s: 0.0,
-        clock_start_s: 0.0,
-        end_s: 0.0,
-        game_build: None,
-        time_scale: None,
-        timescaled_weather: None,
-        wet_start: None,
-        forecast: Vec::new(),
-        levels: Vec::new(),
-        raining: None,
-        steps: Vec::new(),
-        track_c: Vec::new(),
-        air_c: Vec::new(),
-        time_of_day: Vec::new(),
-        cars: Vec::new(),
-        calibration: false,
-    };
-    let mut session_type = None;
-    let mut clock = SessionClock::default();
-    let mut loaded = false;
-    let mut raining = Vec::new();
-    // Rain without `raining` since an answer: since when (s); the longest such stretch; and
-    // whether it ever answered
-    let (mut gap_from, mut longest_gap, mut answered) = (None::<f64>, 0.0f64, false);
+    let mut builder = SessionLogBuilder::new();
     while let Some(row) = rows.next()? {
-        let t: f64 = row.get(0)?;
-        let cars: Option<i64> = row.get(5)?;
-        // Rows before the cars load carry the previous session's values
-        loaded |= cars.is_some_and(|cars| cars > 0);
-        if !loaded {
-            continue;
-        }
-        if session_type.is_none() {
-            session_type = row.get::<_, Option<String>>(1)?;
-        }
-        if log.track.is_none() {
-            log.track = row.get(2)?;
-        }
+        let session_type: Option<String> = row.get(1)?;
+        let track: Option<String> = row.get(2)?;
         let phase: Option<String> = row.get(4)?;
-        clock.row(t, row.get(3)?, phase.as_deref());
-        if let Some(build) = row.get::<_, Option<i64>>(12)? {
-            log.game_build = Some(build);
-        }
-
-        let level = level_of(row.get::<_, Option<f64>>(6)?.unwrap_or(0.0));
-        keep_change(&mut log.levels, t, level);
-        // The plugin reads 0 only while `raining` is under 0.001, so a dry row without it is 0. A
-        // rainy one is left out: the fits interpolate between the answers around it
-        let value = match row.get::<_, Option<f64>>(7)? {
-            Some(value) => {
-                answered = true;
-                Some(value)
-            }
-            None if level == 0 => Some(0.0),
-            None => None,
-        };
-        match value {
-            Some(value) => {
-                keep(&mut raining, t, value, RAINING_MOVE, RAINING_GAP_S);
-                if let Some(from) = gap_from.take() {
-                    longest_gap = longest_gap.max(t - from);
-                }
-            }
-            // Counted only between answers; one still open at the end isn't
-            None if !raining.is_empty() => {
-                gap_from.get_or_insert(t);
-            }
-            None => {}
-        }
-        if let Some(wetness) = row.get::<_, Option<f64>>(8)? {
-            keep_change(&mut log.steps, t, step_of(wetness));
-        }
-        if let Some(track_c) = row.get::<_, Option<f64>>(9)? {
-            keep(&mut log.track_c, t, track_c, TEMP_MOVE_C, SLOW_GAP_S);
-        }
-        if let Some(air_c) = row.get::<_, Option<f64>>(10)? {
-            keep(&mut log.air_c, t, air_c, TEMP_MOVE_C, SLOW_GAP_S);
-        }
-        if let Some(time_of_day) = row.get::<_, Option<f64>>(11)? {
-            keep(
-                &mut log.time_of_day,
-                t,
-                time_of_day,
-                f64::INFINITY,
-                SLOW_GAP_S,
-            );
-        }
-        if let Some(cars) = cars.and_then(|cars| u32::try_from(cars).ok()) {
-            keep_change(&mut log.cars, t, cars);
-        }
-        log.end_s = t;
+        builder.push_row(&SessionLogRow {
+            t: row.get(0)?,
+            session_type: session_type.as_deref(),
+            track: track.as_deref(),
+            time_remaining: row.get(3)?,
+            phase: phase.as_deref(),
+            vehicle_count: row.get(5)?,
+            rain: row.get(6)?,
+            raining: row.get(7)?,
+            wetness: row.get(8)?,
+            track_c: row.get(9)?,
+            air_c: row.get(10)?,
+            time_of_day: row.get(11)?,
+            game_build: row.get(12)?,
+        });
     }
     drop(rows);
     drop(stmt);
-    if !loaded {
-        return Ok(None);
-    }
-    log.session_type = session_type.unwrap_or_default();
-    if clock.joined_late(&log.session_type) {
-        return Ok(None);
-    }
-    let rained = log.levels.iter().any(|&(_, level)| level > 0);
-    if longest_gap <= MAX_RAINING_GAP_S && (answered || !rained) {
-        log.raining = Some(raining);
-    }
-    (log.clock_start_s, log.length_s) = clock.clock(&log.session_type, log.end_s);
-
-    log.forecast = read_forecast(conn, &log.session_type, upto.forecast)?;
-    let rule =
-        |name: &str, session_type: Option<&str>| read_rule(conn, name, session_type, upto.event);
-    log.wet_start = wet_start(conn, &log.session_type, upto.event)?;
-    log.time_scale = rule("time_scale", None)?;
-    log.timescaled_weather = rule("timescaled_weather", None)?;
-    Ok(Some(log))
+    builder.finish(conn, upto)
 }
 
 /// The points for `session_type` of forecast generation `generation` (none: no points)
@@ -870,5 +941,78 @@ pub(crate) mod tests {
         let points = read_forecast(&conn, "race", upto.forecast).unwrap();
         assert_eq!(points.len(), 1);
         assert_eq!((points[0].sky, points[0].rain_chance), (6, 0.8));
+    }
+
+    #[test]
+    fn incremental_builder_matches_extract_exactly() {
+        let conn = recording();
+        // Pre-load rows (cars = 0) carry stale values and must be ignored.
+        conn.execute(
+            "INSERT INTO session (epoch, session_time, session_type, track, time_remaining, phase, \
+             vehicle_count, rain, raining, track_wetness_average, track_temperature, \
+             ambient_temperature, time_of_day, game_build) \
+             VALUES (1, 0.0, 'race', 'OldTrack', 3600.0, 'before_start', 0, 0.5, 0.5, 0.8, 10.0, 8.0, 100.0, 1)",
+            [],
+        )
+        .unwrap();
+        // First loaded row + LOAD_S=0.5 override + green start + dry->rain with raining gap + recovery.
+        let rows_data = [
+            (10.0, "race", "Watkins Glen", Some(5400.0), "before_start", 14_i64, 0.0, None, 0.0, 28.0, 20.0, 50000.0, Some(42_i64)),
+            (10.4, "race", "Watkins Glen", Some(5400.0), "formation_lap", 14, 0.0, Some(0.0), 0.0, 28.5, 20.5, 50000.4, Some(42)),
+            (120.0, "race", "Watkins Glen", Some(5400.0), "green", 14, 0.0, None, 0.0, 28.8, 20.6, 50110.0, Some(42)),
+            (300.0, "race", "Watkins Glen", Some(5220.0), "green", 14, 0.2, Some(0.18), 0.05, 27.9, 19.9, 50290.0, Some(42)),
+            (330.0, "race", "Watkins Glen", Some(5190.0), "green", 14, 0.3, None, 0.12, 27.2, 19.5, 50320.0, Some(42)),
+            (355.0, "race", "Watkins Glen", Some(5165.0), "green", 14, 0.35, Some(0.32), 0.22, 26.8, 19.2, 50345.0, Some(42)),
+            (700.0, "race", "Watkins Glen", Some(4820.0), "green", 13, 0.0, None, 0.10, 27.4, 19.6, 50690.0, Some(42)),
+        ];
+        let mut builder = SessionLogBuilder::new();
+        for &(t, stype, track, rem, phase, cars, rain, raining, wet, tc, ac, tod, build) in &rows_data {
+            conn.execute(
+                "INSERT INTO session (epoch, session_time, session_type, track, time_remaining, phase, \
+                 vehicle_count, rain, raining, track_wetness_average, track_temperature, \
+                 ambient_temperature, time_of_day, game_build) \
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![t, stype, track, rem, phase, cars, rain, raining, wet, tc, ac, tod, build],
+            )
+            .unwrap();
+        }
+        // Also feed the pre-load row first into builder so it exercises the `cars == 0` guard!
+        builder.push_row(&SessionLogRow {
+            t: 0.0,
+            session_type: Some("race"),
+            track: Some("OldTrack"),
+            time_remaining: Some(3600.0),
+            phase: Some("before_start"),
+            vehicle_count: Some(0),
+            rain: Some(0.5),
+            raining: Some(0.5),
+            wetness: Some(0.8),
+            track_c: Some(10.0),
+            air_c: Some(8.0),
+            time_of_day: Some(100.0),
+            game_build: Some(1),
+        });
+        for &(t, stype, track, rem, phase, cars, rain, raining, wet, tc, ac, tod, build) in &rows_data {
+            builder.push_row(&SessionLogRow {
+                t,
+                session_type: Some(stype),
+                track: Some(track),
+                time_remaining: rem,
+                phase: Some(phase),
+                vehicle_count: Some(cars),
+                rain: Some(rain),
+                raining,
+                wetness: Some(wet),
+                track_c: Some(tc),
+                air_c: Some(ac),
+                time_of_day: Some(tod),
+                game_build: build,
+            });
+        }
+        let upto = generations(&conn).unwrap();
+        let expected = extract(&conn, &active_epoch(&conn).unwrap(), upto).unwrap();
+        let actual = builder.finish(&conn, upto).unwrap();
+        assert_eq!(actual, expected);
+        assert!(actual.is_some());
     }
 }
