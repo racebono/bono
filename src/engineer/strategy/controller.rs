@@ -1534,9 +1534,9 @@ impl StrategyController {
                 tick.orders.final_stint_fuel.is_some() && fresh_strategy.is_none();
             let waiting_for_strategy = fresh_strategy.is_none() && !timed_out;
             if !has_speech_now && !needs_final_stint_snap && !waiting_for_strategy {
-                let is_final_stint = fresh_strategy
-                    .and_then(|s| s.plans.iter().find(|p| p.r#move.stays_out()))
-                    .is_some_and(super::fuel_tracker::plan_reaches_flag);
+                let is_final_stint =
+                    super::fuel_tracker::active_stay_plan(&tick.orders, fresh_strategy)
+                        .is_some_and(super::fuel_tracker::plan_reaches_flag);
                 let new_target = tick.orders.resolve_stint_target(new_stint, is_final_stint);
                 // Flag-relative `live_margin_laps` is only meaningful on the final stint; on
                 // non-final stints of a multi-stop race it is a huge negative deficit to the flag.
@@ -1557,32 +1557,39 @@ impl StrategyController {
                         }
                         _ => None,
                     };
-                    if let Some(pct) = s.plans.first().and_then(from_plan) {
-                        return Some(pct);
-                    }
                     if tick.orders.accept_save_plan {
-                        return super::fuel_tracker::find_accepted_save_plan(s)
-                            .or_else(|| {
-                                let plain_stay =
-                                    s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut));
-                                s.advisory_save.as_ref().filter(|p| {
-                                    matches!(
-                                        p.r#move,
+                        if let Some(pct) =
+                            super::fuel_tracker::find_accepted_save_plan(s).and_then(from_plan)
+                        {
+                            return Some(pct);
+                        }
+                        let plain_stay =
+                            s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut));
+                        return s
+                            .advisory_save
+                            .as_ref()
+                            .filter(|p| {
+                                p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
+                                    && match p.r#move {
                                         Move::StayOutSave {
-                                            goal: SaveGoal::CutStopAcrossRace
+                                            goal:
+                                                SaveGoal::CutStopAcrossRace
                                                 | SaveGoal::SkipFinalSplash,
                                             ..
-                                        }
-                                    ) && p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
-                                        && plain_stay.is_none_or(|st| {
+                                        } => plain_stay.is_none_or(|st| {
                                             st.expected.stops_mean - p.expected.stops_mean
                                                 >= super::fuel_tracker::ACCEPT_SAVE_MIN_STOPS_CUT
-                                        })
-                                })
+                                        }),
+                                        Move::StayOutSave {
+                                            goal: SaveGoal::BridgeToEvent,
+                                            ..
+                                        } => p.held_for > 0,
+                                        _ => false,
+                                    }
                             })
                             .and_then(from_plan);
                     }
-                    None
+                    s.plans.first().and_then(from_plan)
                 });
                 let close_rival = pick_close_rival(
                     tick.close_rival_ahead.as_ref(),

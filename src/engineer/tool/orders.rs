@@ -396,33 +396,9 @@ fn apply_args(
     if args.clear_all {
         *orders = DriverStrategyOrders::default();
     }
-    match args.accept_save_plan {
-        Patch::Unchanged => {}
-        Patch::Clear | Patch::Set(false) => orders.accept_save_plan = false,
-        Patch::Set(true) => {
-            orders.accept_save_plan = true;
-            // Clear any stale current-stint fuel pin (e.g. a weak SavePct or Push after
-            // WeakSaveOrder / OrderConflict / AutoBackoff) unless this call explicitly sets
-            // stint_fuel alongside accept_save_plan. If a race-wide default_fuel / final_stint_fuel
-            // pin still resolves non-Auto on this stint, override the current stint to Auto so the
-            // accepted live save plan actually takes effect.
-            if matches!(args.stint_fuel, Patch::Unchanged) {
-                orders.stint_fuel.remove(&current_stint);
-                let still_pinned = !matches!(
-                    orders.resolve_stint_target(current_stint, false),
-                    StintFuelTarget::Auto { .. }
-                ) || !matches!(
-                    orders.resolve_stint_target(current_stint, true),
-                    StintFuelTarget::Auto { .. }
-                );
-                if still_pinned {
-                    orders
-                        .stint_fuel
-                        .insert(current_stint, StintFuelTarget::Auto { max_save_pct: None });
-                }
-            }
-        }
-    }
+    let stint_fuel_unchanged = matches!(args.stint_fuel, Patch::Unchanged);
+    let race_wide_fuel_set =
+        matches!(args.final_stint_fuel, Patch::Set(_)) || matches!(args.default_fuel, Patch::Set(_));
     match args.stint_fuel {
         Patch::Unchanged => {}
         Patch::Clear => orders.stint_fuel.clear(),
@@ -456,6 +432,52 @@ fn apply_args(
         Patch::Set(arg) => {
             orders.default_fuel =
                 parse_fuel_target(arg.mode, arg.value)?.unwrap_or_default();
+        }
+    }
+    match args.accept_save_plan {
+        Patch::Unchanged => {
+            // If race-wide default/final fuel was explicitly updated without touching stint_fuel
+            // or enabling accept_save_plan, clear a synthetic bare Auto override on current_stint
+            // so the new race-wide order takes effect immediately.
+            if stint_fuel_unchanged
+                && race_wide_fuel_set
+                && orders.stint_fuel.get(&current_stint)
+                    == Some(&StintFuelTarget::Auto { max_save_pct: None })
+            {
+                orders.stint_fuel.remove(&current_stint);
+            }
+        }
+        Patch::Clear | Patch::Set(false) => {
+            orders.accept_save_plan = false;
+            if stint_fuel_unchanged
+                && orders.stint_fuel.get(&current_stint)
+                    == Some(&StintFuelTarget::Auto { max_save_pct: None })
+            {
+                orders.stint_fuel.remove(&current_stint);
+            }
+        }
+        Patch::Set(true) => {
+            orders.accept_save_plan = true;
+            // Clear any stale current-stint fuel pin (e.g. a weak SavePct or Push after
+            // WeakSaveOrder / OrderConflict / AutoBackoff) unless this call explicitly sets
+            // stint_fuel alongside accept_save_plan. If a race-wide default_fuel / final_stint_fuel
+            // pin still resolves non-Auto on this stint, override the current stint to Auto so the
+            // accepted live save plan actually takes effect.
+            if stint_fuel_unchanged {
+                orders.stint_fuel.remove(&current_stint);
+                let still_pinned = !matches!(
+                    orders.resolve_stint_target(current_stint, false),
+                    StintFuelTarget::Auto { .. }
+                ) || !matches!(
+                    orders.resolve_stint_target(current_stint, true),
+                    StintFuelTarget::Auto { .. }
+                );
+                if still_pinned {
+                    orders
+                        .stint_fuel
+                        .insert(current_stint, StintFuelTarget::Auto { max_save_pct: None });
+                }
+            }
         }
     }
     match args.fuel_margin_laps {
@@ -779,6 +801,38 @@ mod tests {
             orders_after.resolve_stint_target(1, false),
             StintFuelTarget::default(),
             "race-wide default_fuel=Push must not silently shadow accept_save_plan on current stint: {orders_after:?}"
+        );
+
+        // Cancelling accept_save_plan must remove the temporary Auto stint pin so the prior
+        // race-wide default_fuel=Push is restored for the current stint!
+        tool.handle(json!({ "accept_save_plan": false }))
+            .await
+            .unwrap();
+        let orders_cancelled = engineer.orders();
+        assert!(!orders_cancelled.accept_save_plan);
+        assert_eq!(
+            orders_cancelled.resolve_stint_target(1, false),
+            StintFuelTarget::Push,
+            "cancelling accept_save_plan must restore race-wide default_fuel=Push on current stint: {orders_cancelled:?}"
+        );
+
+        // Re-accepting (re-inserting Auto pin) then explicitly setting default_fuel=Push again
+        // without accept_save_plan/stint_fuel must also restore Push on the current stint!
+        tool.handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(1, false),
+            StintFuelTarget::default()
+        );
+        hard_tool
+            .handle(json!({ "default_fuel": { "mode": "push" } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(1, false),
+            StintFuelTarget::Push,
+            "explicit default_fuel=Push must clear synthetic current-stint Auto pin"
         );
     }
 }

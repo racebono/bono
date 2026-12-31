@@ -321,43 +321,74 @@ fn projected_stop_lap(
 /// to initiate, stay live in `plans[1..]`, or capture a paired baseline.
 pub(crate) const ACCEPT_SAVE_MIN_STOPS_CUT: f64 = 0.25;
 
-/// Returns the first stop-cutting `CutStopAcrossRace | SkipFinalSplash` plan in `snap.plans` that
-/// passes `MAX_P_DRY_GATE` and cuts at least `ACCEPT_SAVE_MIN_STOPS_CUT` stops vs plain `StayOut`.
+/// Returns the first valid saving plan in `snap.plans` for `accept_save_plan`: prefers a leading
+/// (`plans[0]`) valid save (stop-cutting `CutStopAcrossRace | SkipFinalSplash`, or `BridgeToEvent`
+/// when it wins `plans[0]`), otherwise the first stop-cutting `CutStopAcrossRace | SkipFinalSplash`
+/// in `plans[1..]` that passes `MAX_P_DRY_GATE` and cuts at least `ACCEPT_SAVE_MIN_STOPS_CUT` stops
+/// vs plain `StayOut`.
 pub(crate) fn find_accepted_save_plan<'a>(
     snap: &'a StrategySnapshot,
 ) -> Option<&'a super::search::PlanSummary> {
     let plain_stay = snap.plans.iter().find(|p| matches!(p.r#move, Move::StayOut));
-    snap.plans.iter().find(|p| {
-        matches!(
-            p.r#move,
-            Move::StayOutSave {
-                goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
-                ..
+    let cuts_stops = |p: &super::search::PlanSummary| {
+        plain_stay.is_none_or(|st| {
+            st.expected.stops_mean - p.expected.stops_mean >= ACCEPT_SAVE_MIN_STOPS_CUT
+        })
+    };
+    let valid_save = |p: &super::search::PlanSummary, allow_bridge: bool| {
+        p.expected.p_dry <= MAX_P_DRY_GATE
+            && match p.r#move {
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
+                    ..
+                } => cuts_stops(p),
+                Move::StayOutSave {
+                    goal: SaveGoal::BridgeToEvent,
+                    ..
+                } => allow_bridge,
+                _ => false,
             }
-        ) && p.expected.p_dry <= MAX_P_DRY_GATE
-            && plain_stay.is_none_or(|st| {
-                st.expected.stops_mean - p.expected.stops_mean >= ACCEPT_SAVE_MIN_STOPS_CUT
-            })
+    };
+    if let Some(first) = snap.plans.first()
+        && valid_save(first, true)
+    {
+        return Some(first);
+    }
+    snap.plans.iter().skip(1).find(|p| valid_save(p, false))
+}
+
+/// Whether `snap.advisory_save` holds a live saving move that `SearchSession` will actually adopt
+/// once `SyncAdoption(true)` or `accept_save_plan` takes effect (excludes push-blocked advisories).
+fn has_adoptable_advisory(
+    snap: &StrategySnapshot,
+    orders: &DriverStrategyOrders,
+    current_stint: u32,
+) -> bool {
+    snap.advisory_save.as_ref().is_some_and(|adv| {
+        !matches!(
+            adv.r#move,
+            Move::StayOutSave { goal, .. } if goal_blocked_by_push(orders, current_stint, goal)
+        )
     })
 }
 
 /// Returns the active staying-out plan for stop-lap, push-margin, and final-stint checks: prefers
-/// a leading `StayOutSave`, otherwise the active stop-cutting save plan when `accept_save_plan`
-/// is enabled, falling back to the first `stays_out()` plan.
-fn active_stay_plan<'a>(
+/// the active accepted saving plan when `accept_save_plan` is enabled, otherwise a leading
+/// `StayOutSave`, falling back to the first `stays_out()` plan.
+pub(crate) fn active_stay_plan<'a>(
     orders: &DriverStrategyOrders,
     strategy: Option<&'a StrategySnapshot>,
 ) -> Option<&'a super::search::PlanSummary> {
     let snap = strategy?;
-    if let Some(first) = snap.plans.first()
-        && matches!(first.r#move, Move::StayOutSave { .. })
-    {
-        return Some(first);
-    }
     if orders.accept_save_plan
         && let Some(save) = find_accepted_save_plan(snap)
     {
         return Some(save);
+    }
+    if let Some(first) = snap.plans.first()
+        && matches!(first.r#move, Move::StayOutSave { .. })
+    {
+        return Some(first);
     }
     snap.plans.iter().find(|p| p.r#move.stays_out())
 }
@@ -464,8 +495,10 @@ pub struct FuelSaveTracker {
     /// stop-count banking from a failed save.
     baseline_push_stops_mean: Option<f64>,
     baseline_save_stops_mean: Option<f64>,
-    /// Last observed `save_plan.expected.stops_mean` while saving still cut stops, used as the
-    /// comparison baseline if the save move disappears from `plans`.
+    /// Last observed `plain_stay.expected.stops_mean` and `save_plan.expected.stops_mean` while
+    /// saving still cut stops, used to track shared weather-forecast shifts in the baseline and as
+    /// a comparison fallback if the save move disappears from `plans`.
+    last_push_stops_mean: Option<f64>,
     last_save_stops_mean: Option<f64>,
     last_paired_snap_at_s: Option<f64>,
     paired_banked_snapshots: u32,
@@ -582,6 +615,7 @@ impl FuelSaveTracker {
         self.abort_snapshots = 0;
         self.baseline_push_stops_mean = None;
         self.baseline_save_stops_mean = None;
+        self.last_push_stops_mean = None;
         self.last_save_stops_mean = None;
         self.last_paired_snap_at_s = None;
         self.paired_banked_snapshots = 0;
@@ -608,6 +642,7 @@ impl FuelSaveTracker {
         self.abort_snapshots = 0;
         self.baseline_push_stops_mean = None;
         self.baseline_save_stops_mean = None;
+        self.last_push_stops_mean = None;
         self.last_save_stops_mean = None;
         self.last_paired_snap_at_s = None;
         self.paired_banked_snapshots = 0;
@@ -939,8 +974,9 @@ impl FuelSaveTracker {
         }
         let top = snap.plans.first();
         let top_is_save = matches!(top.map(|p| &p.r#move), Some(Move::StayOutSave { .. }));
+        let adoptable_advisory = has_adoptable_advisory(snap, tick.orders, current_stint);
         if top_is_save
-            || (snap.advisory_save.is_none()
+            || (!adoptable_advisory
                 && self
                     .adopted_snap_at_s
                     .is_none_or(|prev| snap.at_s > prev + 1e-6))
@@ -951,17 +987,7 @@ impl FuelSaveTracker {
         // Defensive re-sync: if we are already past initial adoption confirmation (`!awaiting`)
         // yet the worker published an unadopted non-push-blocked snapshot (`advisory_save`),
         // re-sync adoption immediately so tracker and worker never stay desynchronized.
-        // Ignore BridgeToEvent under `accept_save_plan` since SearchSession intentionally keeps
-        // BridgeToEvent unadopted while `accept_save_plan` is active.
-        let has_adoptable_advisory = snap.advisory_save.as_ref().is_some_and(|adv| {
-            !matches!(
-                adv.r#move,
-                Move::StayOutSave { goal, .. }
-                    if goal_blocked_by_push(tick.orders, current_stint, goal)
-                        || (tick.orders.accept_save_plan && goal == SaveGoal::BridgeToEvent)
-            )
-        });
-        if !self.awaiting_adopted_snapshot && !top_is_save && has_adoptable_advisory {
+        if !self.awaiting_adopted_snapshot && !top_is_save && adoptable_advisory {
             self.awaiting_adopted_snapshot = true;
             self.adopted_snap_at_s = Some(snap.at_s);
             events.push(FuelSaveEvent::SyncAdoption(true));
@@ -974,7 +1000,7 @@ impl FuelSaveTracker {
         // `post_stop_plan`, otherwise silently end saving without emitting competing `Aborted` or
         // `TargetBanked` speech alongside urgent "Box this lap".
         if let Some(Move::BoxNow(service)) = top.map(|p| &p.r#move) {
-            if self.awaiting_adopted_snapshot && snap.advisory_save.is_some() {
+            if self.awaiting_adopted_snapshot && adoptable_advisory {
                 return;
             }
             if service
@@ -1004,7 +1030,7 @@ impl FuelSaveTracker {
             .accept_save_plan
             .then(|| find_accepted_save_plan(snap))
             .flatten();
-        let live_save = top_save.or(accepted_save);
+        let live_save = accepted_save.or(top_save);
         let active_goal = live_save
             .and_then(|p| match &p.r#move {
                 Move::StayOutSave { goal, .. } => Some(*goal),
@@ -1045,6 +1071,7 @@ impl FuelSaveTracker {
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
                     self.baseline_save_stops_mean = Some(save.expected.stops_mean);
+                    self.last_push_stops_mean = Some(plain.expected.stops_mean);
                     self.last_save_stops_mean = Some(save.expected.stops_mean);
                 }
                 if let Some(baseline) = self.baseline_push_stops_mean
@@ -1083,6 +1110,32 @@ impl FuelSaveTracker {
                             if let Some(save) = save_plan
                                 && gap >= ACCEPT_SAVE_MIN_STOPS_CUT
                             {
+                                // Adjust the paired baseline for shared regime shifts (e.g. a rain
+                                // forecast appearing or clearing shifts both plain and save by the
+                                // same wet-stop delta), while leaving single-sided banking or
+                                // failure untouched (`common == 0.0`).
+                                if let (Some(prev_push), Some(prev_save)) =
+                                    (self.last_push_stops_mean, self.last_save_stops_mean)
+                                {
+                                    let d_push = plain.expected.stops_mean - prev_push;
+                                    let d_save = save.expected.stops_mean - prev_save;
+                                    let common = if d_push > 0.0 && d_save > 0.0 {
+                                        d_push.min(d_save)
+                                    } else if d_push < 0.0 && d_save < 0.0 {
+                                        d_push.max(d_save)
+                                    } else {
+                                        0.0
+                                    };
+                                    if common.abs() > 1e-6 {
+                                        if let Some(bp) = self.baseline_push_stops_mean.as_mut() {
+                                            *bp = (*bp + common).max(0.0);
+                                        }
+                                        if let Some(bs) = self.baseline_save_stops_mean.as_mut() {
+                                            *bs = (*bs + common).max(0.0);
+                                        }
+                                    }
+                                }
+                                self.last_push_stops_mean = Some(plain.expected.stops_mean);
                                 self.last_save_stops_mean = Some(save.expected.stops_mean);
                             }
                         }
@@ -1143,7 +1196,7 @@ impl FuelSaveTracker {
         //   snapshots before emitting `Aborted`.
         let has_live_save_in_plans = accepted_save.is_some();
         let post_adoption_not_saving = !self.awaiting_adopted_snapshot
-            && snap.advisory_save.is_none()
+            && !adoptable_advisory
             && !top_is_save
             && !(tick.orders.accept_save_plan && has_live_save_in_plans);
         if post_adoption_not_saving {
@@ -1300,23 +1353,30 @@ impl FuelSaveTracker {
                 st.expected.stops_mean - p.expected.stops_mean >= ACCEPT_SAVE_MIN_STOPS_CUT
             })
         };
-        let candidate = if accepted {
+        let (candidate, initiated_from_plans) = if accepted {
             if box_now_leads {
                 return;
             }
-            find_accepted_save_plan(snap).or_else(|| {
-                snap.advisory_save.as_ref().filter(|p| {
-                    matches!(
-                        p.r#move,
+            if let Some(plan) = find_accepted_save_plan(snap) {
+                (Some(plan), true)
+            } else {
+                (
+                    snap.advisory_save.as_ref().filter(|p| match p.r#move {
                         Move::StayOutSave {
                             goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
                             ..
-                        }
-                    ) && cuts_stops(p)
-                })
-            })
+                        } => cuts_stops(p),
+                        Move::StayOutSave {
+                            goal: SaveGoal::BridgeToEvent,
+                            ..
+                        } => p.held_for > 0,
+                        _ => false,
+                    }),
+                    false,
+                )
+            }
         } else {
-            snap.advisory_save.as_ref()
+            (snap.advisory_save.as_ref(), false)
         };
         let Some(adv) = candidate else {
             return;
@@ -1404,7 +1464,8 @@ impl FuelSaveTracker {
                 .last_lap
                 .map(|fb| fb.lap)
                 .or(tick.last_completed_lap);
-            self.awaiting_adopted_snapshot = snap.advisory_save.is_some();
+            self.awaiting_adopted_snapshot = !initiated_from_plans
+                && has_adoptable_advisory(snap, tick.orders, current_stint);
             self.adopted_snap_at_s = Some(snap.at_s);
             if matches!(
                 goal,
@@ -1420,6 +1481,7 @@ impl FuelSaveTracker {
                 {
                     self.baseline_push_stops_mean = Some(plain.expected.stops_mean);
                     self.baseline_save_stops_mean = Some(adv.expected.stops_mean);
+                    self.last_push_stops_mean = Some(plain.expected.stops_mean);
                     self.last_save_stops_mean = Some(adv.expected.stops_mean);
                 }
             }
@@ -5150,15 +5212,16 @@ mod tests {
         }
         assert!((t_dual.active_save_pct.unwrap_or(0.0) - 5.5).abs() < 1e-6);
 
-        // 3. BridgeToEvent in advisory_save must NOT initiate under accept_save_plan!
+        // 3. A losing BridgeToEvent in advisory_save (held_for == 0) must NOT initiate under
+        //    accept_save_plan!
         let mut bridge = plan_summary(
             Move::StayOutSave {
                 goal: SaveGoal::BridgeToEvent,
                 plan: StintFuelPlan::single_stint(1, 4.0),
             },
             0.0,
-            2.0,
-            2,
+            -2.0,
+            0,
             None,
         );
         bridge.expected.stops_mean = 1.0;
@@ -5167,8 +5230,263 @@ mod tests {
         let ev_br = t_bridge.tick(&make_tick(10, 0, AutoFuelSaving::Propose, Some(&s_br), &orders, &profile));
         assert!(
             !ev_br.iter().any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
-            "accept_save_plan must not auto-initiate BridgeToEvent from advisory_save: {ev_br:?}"
+            "accept_save_plan must not auto-initiate losing BridgeToEvent from advisory_save: {ev_br:?}"
         );
+    }
+
+    #[test]
+    fn adoptable_advisory_and_bridge_under_accept_save_plan_never_block_aborts_or_confirmations() {
+        let profile = test_profile();
+        let make_snap = |at_s: f64, plans: Vec<PlanSummary>, advisory: Option<PlanSummary>| StrategySnapshot {
+            at_s,
+            root_lap: 15,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 4,
+            plans,
+            advisory_save: advisory,
+            rivals: Vec::new(),
+        };
+        let future_stop = Some(StopForecast {
+            share: 1.0,
+            lap_p10: 28,
+            lap_median: 28,
+            lap_p90: 28,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        });
+        let mut stay_2 = plan_summary(Move::StayOut, 0.0, 0.0, 0, future_stop.clone());
+        stay_2.expected.stops_mean = 2.0;
+        let mut save_cut = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 5.4),
+            },
+            0.0,
+            1.0,
+            2,
+            future_stop.clone(),
+        );
+        save_cut.expected.stops_mean = 1.02;
+        let mut save_weak_top = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 3.2),
+            },
+            0.0,
+            0.2,
+            1,
+            future_stop,
+        );
+        save_weak_top.expected.stops_mean = 1.98;
+        let mut push_blocked_splash = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::SkipFinalSplash,
+                plan: StintFuelPlan::single_stint(1, 4.0),
+            },
+            0.0,
+            0.5,
+            0,
+            None,
+        );
+        push_blocked_splash.expected.stops_mean = 1.0;
+
+        // Subcase A: Push-blocked advisory in snap.advisory_save must NEVER jam awaiting_adopted
+        // or block Aborted when CutStopAcrossRace disappears from plans!
+        let orders_final_push = DriverStrategyOrders {
+            accept_save_plan: true,
+            final_stint_fuel: Some(StintFuelTarget::Push),
+            ..DriverStrategyOrders::default()
+        };
+        let mut t_a = FuelSaveTracker::new();
+        let s0 = make_snap(
+            100.0,
+            vec![stay_2.clone(), save_cut.clone()],
+            Some(push_blocked_splash.clone()),
+        );
+        let ev0 = t_a.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s0), &orders_final_push, &profile));
+        assert!(ev0.iter().any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })));
+        assert!(!t_a.awaiting_adopted_snapshot, "initiating from plans must not await adoption");
+
+        // Save disappears while push-blocked advisory remains -> must Aborted after 2 snapshots!
+        let s1 = make_snap(200.0, vec![stay_2.clone()], Some(push_blocked_splash.clone()));
+        let _ = t_a.tick(&make_tick(9, 0, AutoFuelSaving::Propose, Some(&s1), &orders_final_push, &profile));
+        let s2 = make_snap(300.0, vec![stay_2.clone()], Some(push_blocked_splash.clone()));
+        let ev2 = t_a.tick(&make_tick(10, 0, AutoFuelSaving::Propose, Some(&s2), &orders_final_push, &profile));
+        assert!(
+            ev2.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+            "disappearance must emit Aborted even with non-adoptable advisory present: {ev2:?}"
+        );
+
+        // Also BoxNow leading plans[0] must cleanly exit ActiveAuto even with push-blocked advisory.
+        let mut t_a_box = FuelSaveTracker::new();
+        let _ = t_a_box.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s0), &orders_final_push, &profile));
+        assert_eq!(t_a_box.state(), FuelSaveState::ActiveAuto);
+        let box_now = plan_summary(
+            Move::BoxNow(crate::engineer::strategy::PitServiceChoice::keep(
+                crate::engineer::strategy::FuelTarget::Full,
+            )),
+            0.0,
+            5.0,
+            2,
+            None,
+        );
+        let s_box = make_snap(200.0, vec![box_now, stay_2.clone()], Some(push_blocked_splash));
+        let ev_box = t_a_box.tick(&make_tick(9, 0, AutoFuelSaving::Propose, Some(&s_box), &orders_final_push, &profile));
+        assert_eq!(t_a_box.state(), FuelSaveState::Idle, "BoxNow must clear ActiveAuto: {ev_box:?}");
+
+        // Subcase B: Propose mode offers winning BridgeToEvent (held_for = 2), pilot says "hazlo"
+        // (accept_save_plan = true) -> immediately initiates BridgeToEvent, stays ActiveAuto while
+        // BridgeToEvent leads plans[0], and cleanly aborts without re-initiating once StayOut
+        // retakes plans[0]!
+        let bridge_win = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::BridgeToEvent,
+                plan: StintFuelPlan::single_stint(1, 4.0),
+            },
+            0.0,
+            10.0,
+            2,
+            None,
+        );
+        let mut t_b = FuelSaveTracker::new();
+        let default_orders = DriverStrategyOrders::default();
+        let s_prop = make_snap(100.0, vec![stay_2.clone()], Some(bridge_win.clone()));
+        let ev_prop = t_b.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &default_orders, &profile));
+        assert!(ev_prop.iter().any(|e| matches!(e, FuelSaveEvent::Proposed { .. })));
+
+        let accepted = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let ev_acc = t_b.tick(&make_tick(5, 0, AutoFuelSaving::Propose, Some(&s_prop), &accepted, &profile));
+        assert!(
+            ev_acc.iter().any(|e| matches!(e, FuelSaveEvent::AutoInitiate { cue } if cue.goal == SaveGoal::BridgeToEvent)),
+            "confirming Bono's proposed BridgeToEvent via accept_save_plan must initiate it: {ev_acc:?}"
+        );
+        // Post-adoption snapshot with BridgeToEvent leading plans[0]: stays ActiveAuto.
+        let s_br_top = make_snap(200.0, vec![bridge_win.clone(), stay_2.clone()], None);
+        let ev_br_top = t_b.tick(&make_tick(6, 0, AutoFuelSaving::Propose, Some(&s_br_top), &accepted, &profile));
+        assert!(!ev_br_top.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })));
+        assert_eq!(t_b.state(), FuelSaveState::ActiveAuto);
+
+        // Rain clears: StayOut retakes plans[0], BridgeToEvent drops to plans[1] -> Aborted after 2
+        // snapshots and stays Idle on the next tick!
+        let s_br_lost1 = make_snap(300.0, vec![stay_2.clone(), bridge_win.clone()], None);
+        let _ = t_b.tick(&make_tick(7, 0, AutoFuelSaving::Propose, Some(&s_br_lost1), &accepted, &profile));
+        let s_br_lost2 = make_snap(400.0, vec![stay_2.clone(), bridge_win.clone()], None);
+        let ev_br_ab = t_b.tick(&make_tick(8, 0, AutoFuelSaving::Propose, Some(&s_br_lost2), &accepted, &profile));
+        assert!(
+            ev_br_ab.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+            "losing BridgeToEvent in plans[1] must abort cleanly: {ev_br_ab:?}"
+        );
+        let s_br_lost3 = make_snap(500.0, vec![stay_2.clone(), bridge_win], None);
+        let ev_br_idle = t_b.tick(&make_tick(9, 0, AutoFuelSaving::Propose, Some(&s_br_lost3), &accepted, &profile));
+        assert!(
+            !ev_br_idle.iter().any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "losing BridgeToEvent in plans[1] must NOT re-initiate after abort: {ev_br_idle:?}"
+        );
+
+        // Subcase C: Non-stop-cutting plans[0] (3.2%, 1.98 stops) ahead of stop-cutting plans[2]
+        // (5.4%, 1.02 stops) must stay ActiveAuto on 5.4% without falsely aborting on plans[0]!
+        let mut t_c = FuelSaveTracker::new();
+        for (lap, at_s) in [(10_u32, 100.0), (11, 200.0), (12, 300.0)] {
+            let s = make_snap(
+                at_s,
+                vec![save_weak_top.clone(), stay_2.clone(), save_cut.clone()],
+                None,
+            );
+            let ev = t_c.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &accepted, &profile));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+                "non-stop-cutting plans[0] must not abort active stop-cutting plans[2]: {ev:?}"
+            );
+            assert_eq!(t_c.state(), FuelSaveState::ActiveAuto);
+        }
+        assert!((t_c.active_save_pct.unwrap_or(0.0) - 5.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn paired_stops_mean_tracks_shared_weather_shifts_without_false_bank_or_abort() {
+        let profile = test_profile();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+        let make_snap = |at_s: f64, save_stops: f64, stay_stops: f64| {
+            let mut save = plan_summary(
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    plan: StintFuelPlan::single_stint(1, 5.0),
+                },
+                0.0,
+                1.0,
+                2,
+                None,
+            );
+            save.expected.stops_mean = save_stops;
+            let mut stay = plan_summary(Move::StayOut, 0.0, 0.0, 0, None);
+            stay.expected.stops_mean = stay_stops;
+            StrategySnapshot {
+                at_s,
+                root_lap: 12,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 3,
+                plans: vec![save, stay],
+                advisory_save: None,
+                rivals: Vec::new(),
+            }
+        };
+
+        // Case A: Rain forecast adds +1 wet stop at initiation (plain=3.0, save=2.0), then rain
+        // clears (plain=2.0, save=1.0), then dry save FAILS (plain=2.0, save=2.0) -> MUST emit
+        // Aborted, NOT TargetBanked!
+        let mut t_clear = FuelSaveTracker::new();
+        for (lap, at_s, save_s, stay_s) in [
+            (5_u32, 100.0, 2.0, 3.0),
+            (6, 200.0, 2.0, 3.0),
+            (10, 300.0, 1.0, 2.0),
+            (11, 400.0, 1.0, 2.0),
+            (15, 500.0, 2.0, 2.0),
+        ] {
+            let s = make_snap(at_s, save_s, stay_s);
+            let _ = t_clear.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile));
+        }
+        let s_fail2 = make_snap(600.0, 2.0, 2.0);
+        let ev_fail = t_clear.tick(&make_tick(16, 0, AutoFuelSaving::Propose, Some(&s_fail2), &orders, &profile));
+        assert!(
+            ev_fail.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+            "failed save after rain clears must emit Aborted, not TargetBanked: {ev_fail:?}"
+        );
+        assert!(!ev_fail.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })));
+
+        // Case B: Start dry (plain=2.0, save=1.0), rain arrives (+1 stop on both -> 3.0 vs 2.0),
+        // then pilot genuinely banks the dry stop cut (plain=2.0, save=2.0) -> MUST emit
+        // TargetBanked, NOT Aborted!
+        let mut t_rain = FuelSaveTracker::new();
+        for (lap, at_s, save_s, stay_s) in [
+            (5_u32, 100.0, 1.0, 2.0),
+            (6, 200.0, 1.0, 2.0),
+            (10, 300.0, 2.0, 3.0),
+            (11, 400.0, 2.0, 3.0),
+            (15, 500.0, 2.0, 2.0),
+        ] {
+            let s = make_snap(at_s, save_s, stay_s);
+            let _ = t_rain.tick(&make_tick(lap, 0, AutoFuelSaving::Propose, Some(&s), &orders, &profile));
+        }
+        let s_bank2 = make_snap(600.0, 2.0, 2.0);
+        let ev_bank = t_rain.tick(&make_tick(16, 0, AutoFuelSaving::Propose, Some(&s_bank2), &orders, &profile));
+        assert!(
+            ev_bank.iter().any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. })),
+            "genuinely banked save after rain arrives must emit TargetBanked, not Aborted: {ev_bank:?}"
+        );
+        assert!(!ev_bank.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })));
     }
 
     #[test]

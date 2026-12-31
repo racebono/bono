@@ -524,24 +524,17 @@ impl SearchSession {
     /// Whether `m` is an unadopted fuel-saving move that must stay in `advisory_save` rather than
     /// competing in `plans`.
     fn is_unadopted_save_move(&self, m: &Move) -> bool {
-        let stop_cutting_adopted = self.auto_save_adopted || self.orders.accept_save_plan;
+        let adopted = self.auto_save_adopted || self.orders.accept_save_plan;
         match m {
             Move::StayOutSave {
                 goal: SaveGoal::DriverOrder,
                 ..
             } => false,
             Move::StayOutSave { goal, .. } => {
-                let adopted = match goal {
-                    SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash => stop_cutting_adopted,
-                    SaveGoal::BridgeToEvent => {
-                        self.auto_save_adopted && !self.orders.accept_save_plan
-                    }
-                    SaveGoal::DriverOrder => true,
-                };
                 super::fuel_tracker::goal_blocked_by_push(&self.orders, self.current_stint, *goal)
                     || (!adopted && !self.has_explicit_saving_order_now())
             }
-            Move::BoxNow(s) if s.post_stop_plan.is_some() => !stop_cutting_adopted,
+            Move::BoxNow(s) if s.post_stop_plan.is_some() => !adopted,
             _ => false,
         }
     }
@@ -1567,11 +1560,44 @@ impl SearchSession {
         let plain_stay = order
             .iter()
             .position(|&m| matches!(self.moves[m], Move::StayOut));
+        let plain_stops_mean = plain_stay.map(|at| Expected::of(rows[order[at]]).stops_mean);
+        let stay_save = order
+            .iter()
+            .position(|&m| {
+                matches!(
+                    self.moves[m],
+                    Move::StayOutSave {
+                        goal: SaveGoal::CutStopAcrossRace | SaveGoal::SkipFinalSplash,
+                        ..
+                    }
+                ) && p_dry(rows[m]) <= super::fuel_tracker::MAX_P_DRY_GATE
+                    && plain_stops_mean.is_none_or(|ps| {
+                        ps - Expected::of(rows[m]).stops_mean
+                            >= super::fuel_tracker::ACCEPT_SAVE_MIN_STOPS_CUT
+                    })
+            })
+            .or_else(|| {
+                order.iter().position(|&m| {
+                    matches!(
+                        self.moves[m],
+                        Move::StayOutSave {
+                            goal: SaveGoal::CutStopAcrossRace
+                                | SaveGoal::SkipFinalSplash
+                                | SaveGoal::DriverOrder,
+                            ..
+                        }
+                    )
+                })
+            });
         let boxing = order
             .iter()
             .position(|&m| matches!(self.moves[m], Move::BoxNow(_)));
         let picked = (0..order.len()).filter(|&at| {
-            at < 3 || Some(at) == stay || Some(at) == plain_stay || Some(at) == boxing
+            at < 3
+                || Some(at) == stay
+                || Some(at) == plain_stay
+                || Some(at) == stay_save
+                || Some(at) == boxing
         });
         let held_for = |m: usize| match &self.prev_best {
             Some((best, held)) if same_call(best, &self.moves[m]) => held + 1,
@@ -5218,23 +5244,18 @@ mod tests {
         assert!(!sess.is_unadopted_save_move(&splash_move));
         assert!(!sess.is_unadopted_save_move(&box_post_save));
 
-        // accept_save_plan must NOT adopt BridgeToEvent (which FuelSaveTracker never coaches),
-        // even after AutoInitiate sets auto_save_adopted = true.
+        // accept_save_plan adopts BridgeToEvent uniformly alongside CutStopAcrossRace and
+        // SkipFinalSplash (so confirming Bono's bridge offer works and never stalls advisory_save).
         let bridge_move = Move::StayOutSave {
             goal: SaveGoal::BridgeToEvent,
             plan: StintFuelPlan::single_stint(1, 4.0),
         };
         assert!(
-            sess.is_unadopted_save_move(&bridge_move),
-            "accept_save_plan must leave BridgeToEvent unadopted"
-        );
-        let sess_adopted = sess.with_auto_save_adopted(true);
-        assert!(
-            sess_adopted.is_unadopted_save_move(&bridge_move),
-            "BridgeToEvent must stay unadopted when accept_save_plan is active even with auto_save_adopted=true"
+            !sess.is_unadopted_save_move(&bridge_move),
+            "accept_save_plan must adopt BridgeToEvent uniformly with stop-cutting saves"
         );
 
-        // Explicit current-stint Push overrides accept_save_plan.
+        // Explicit current-stint Push overrides accept_save_plan for all live save goals.
         let mut push_override = DriverStrategyOrders {
             accept_save_plan: true,
             ..DriverStrategyOrders::default()
@@ -5253,5 +5274,100 @@ mod tests {
         .with_orders(push_override, 1);
         assert!(sess_push.is_unadopted_save_move(&cut_move));
         assert!(sess_push.is_unadopted_save_move(&splash_move));
+        assert!(sess_push.is_unadopted_save_move(&bridge_move));
+    }
+
+    #[test]
+    fn snapshot_retains_stop_cutting_stay_out_save_even_when_ranked_fourth_or_lower() {
+        // Multi-compound race where StayOut + 3 BoxNow variants rank ahead of CutStopAcrossRace
+        // (rank 4+): snapshot_for_root must STILL include the stop-cutting StayOutSave in plans!
+        let car = CarSimState {
+            laps: 15,
+            fuel: 10.0,
+            tank: 100.0,
+            burn_per_lap: 5.0,
+            ..treaded(us(medium()), None)
+        };
+        let root = race(RaceLength::Laps { total: 40 }, dry(), vec![car]);
+        let mut dry_model = fitted();
+        dry_model.rain.on.a = -100.0;
+        let mut sess = SearchSession::new(
+            root,
+            Arc::new(cal_5l_burn()),
+            Arc::new(dry_model),
+            dry_forecast(),
+            vec![
+                Compound::from_name("Soft"),
+                medium(),
+                Compound::from_name("Hard"),
+            ],
+            None,
+            SearchConfig::default(),
+        )
+        .with_fuel_profile(Some(search_fuel_profile()))
+        .with_orders(
+            DriverStrategyOrders {
+                accept_save_plan: true,
+                ..DriverStrategyOrders::default()
+            },
+            1,
+        );
+        // Inject a StayOutSave move and verify snapshot_for_root retains it even when ranked >= 4th.
+        let save_move = Move::StayOutSave {
+            goal: SaveGoal::CutStopAcrossRace,
+            plan: StintFuelPlan::single_stint(1, 5.0),
+        };
+        let save_idx = if let Some(idx) = sess
+            .moves
+            .iter()
+            .position(|m| matches!(m, Move::StayOutSave { goal: SaveGoal::CutStopAcrossRace, .. }))
+        {
+            idx
+        } else {
+            sess.moves.push(save_move);
+            sess.records.push(MoveRecord::default());
+            sess.moves.len() - 1
+        };
+        let n = 32;
+        sess.races_done = n;
+        for (i, rec) in sess.records.iter_mut().enumerate() {
+            let (time_s, stops) = if i == save_idx {
+                // Worse raw race time than StayOut + 3 BoxNow variants -> ranks 4th or lower,
+                // yet cuts a full stop (stops=1 vs 2) with 0 dry runs.
+                (4000.0, 1_u32)
+            } else {
+                (3900.0 + i as f64, 2_u32)
+            };
+            rec.rows = vec![
+                RaceRow {
+                    pos: 1.0,
+                    place: 1.0,
+                    time_s,
+                    total_time_s: time_s,
+                    laps: 40,
+                    dry: false,
+                    stops,
+                    ..RaceRow::default()
+                };
+                n
+            ];
+        }
+        assert!(
+            sess.moves.len() >= 5,
+            "need at least 4 other moves to push StayOutSave to rank >= 4, got {}",
+            sess.moves.len()
+        );
+        let snap = sess.snapshot_for_root(WakeEvent::LapFinished, 100.0, 0, false);
+        assert!(
+            snap.plans.iter().any(|p| matches!(
+                p.r#move,
+                Move::StayOutSave {
+                    goal: SaveGoal::CutStopAcrossRace,
+                    ..
+                }
+            )),
+            "snapshot_for_root must retain stop-cutting StayOutSave even when ranked >= 4th: {:?}",
+            snap.plans.iter().map(|p| (&p.r#move, p.rank)).collect::<Vec<_>>()
+        );
     }
 }

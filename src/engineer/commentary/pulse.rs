@@ -1459,7 +1459,12 @@ fn told(raised: &Raised, s: &PulseSample, t: &CommentaryThresholds) -> Option<St
                 .class_position
                 .map(|p| if side == "ahead" && p > 1 { p - 1 } else { p });
             let place = battle_pos.map_or(String::new(), |p| format!(" for P{p} in class"));
-            Some(format!("Final lap: {} is {gap:.1} s {side}{place}", rival.name))
+            let prefix = if s.laps_left.is_some() {
+                "Final lap"
+            } else {
+                "Time's up"
+            };
+            Some(format!("{prefix}: {} is {gap:.1} s {side}{place}", rival.name))
         }
         MomentKind::CatchingAhead => gap(&s.rival_ahead),
         MomentKind::RivalClosing => gap(&s.rival_behind),
@@ -2742,7 +2747,8 @@ mod tests {
             "rival in pit lane must not trigger FinalLapBattle"
         );
 
-        // Rival is on track within 1.5 s at time_left_s == 0.0 -> MUST fire FinalLapBattle!
+        // Rival is on track within 1.5 s at time_left_s == 0.0 -> MUST fire FinalLapBattle,
+        // phrased as "Time's up:" (never falsely claiming "Final lap:" when leader progress is unknown).
         run.s.rival_behind = rival(8, "Radnic", 0.6);
         let m_final = run
             .wait(4)
@@ -2750,6 +2756,11 @@ mod tests {
         assert!(
             m_final.kinds.contains(&MomentKind::FinalLapBattle),
             "{m_final:?}"
+        );
+        assert!(
+            m_final.summary.starts_with("Time's up:"),
+            "timed-race expiry battle must say 'Time's up:', not 'Final lap:', got: {}",
+            m_final.summary
         );
         run.played(&m_final);
 
@@ -2811,10 +2822,10 @@ mod tests {
             .wait(3)
             .expect("FinalLapBattle must remain latched mid-lap when rival closes <= 1.5 s");
         assert!(m.kinds.contains(&MomentKind::FinalLapBattle), "{m:?}");
-        // Fighting Moreau ahead while in P4 is a battle for P3, NOT P4!
+        // Fighting Moreau ahead while in P4 is a battle for P3, NOT P4, and lap races say "Final lap:".
         assert!(
-            m.summary.contains("for P3 in class"),
-            "chasing rival ahead from P4 must say 'for P3 in class', got: {}",
+            m.summary.starts_with("Final lap:") && m.summary.contains("for P3 in class"),
+            "chasing rival ahead from P4 on final lap must say 'Final lap: ... for P3 in class', got: {}",
             m.summary
         );
     }
