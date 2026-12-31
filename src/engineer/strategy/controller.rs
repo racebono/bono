@@ -1554,29 +1554,39 @@ impl StrategyController {
                 tick.orders.final_stint_fuel.is_some() && fresh_strategy.is_none();
             let waiting_for_strategy = fresh_strategy.is_none() && !timed_out;
             if !has_speech_now && !needs_final_stint_snap && !waiting_for_strategy {
-                let advisory_skips_splash = fresh_strategy
-                    .and_then(|s| s.advisory_save.as_ref())
-                    .is_some_and(|p| {
-                        p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
-                            && matches!(
-                                p.r#move,
-                                Move::StayOutSave {
-                                    goal: SaveGoal::SkipFinalSplash,
-                                    ..
-                                }
-                            )
-                            && !super::fuel_tracker::goal_blocked_by_push(
-                                &tick.orders,
-                                new_stint,
-                                SaveGoal::SkipFinalSplash,
-                            )
-                    });
+                let plain_stay = fresh_strategy
+                    .and_then(|s| s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut)));
+                let advisory_skips_splash = tick.auto_fuel_saving
+                    != crate::config::AutoFuelSaving::Off
+                    && fresh_strategy
+                        .and_then(|s| s.advisory_save.as_ref())
+                        .is_some_and(|p| {
+                            p.held_for > 0
+                                && p.expected.p_dry <= super::fuel_tracker::MAX_P_DRY_GATE
+                                && matches!(
+                                    p.r#move,
+                                    Move::StayOutSave {
+                                        goal: SaveGoal::SkipFinalSplash,
+                                        ..
+                                    }
+                                )
+                                && plain_stay.is_none_or(|st| {
+                                    st.expected.stops_mean - p.expected.stops_mean
+                                        >= super::fuel_tracker::ACCEPT_SAVE_MIN_STOPS_CUT
+                                })
+                                && !super::fuel_tracker::goal_blocked_by_push(
+                                    &tick.orders,
+                                    new_stint,
+                                    SaveGoal::SkipFinalSplash,
+                                )
+                        });
                 let is_final_stint =
                     super::fuel_tracker::active_stay_plan(&tick.orders, fresh_strategy)
                         .is_some_and(super::fuel_tracker::plan_reaches_flag);
+                let needs_splash_manage = !is_final_stint && advisory_skips_splash;
                 let new_target = tick.orders.resolve_stint_target(new_stint, is_final_stint);
                 // Flag-relative `live_margin_laps` is only meaningful on the final stint (or when
-                // a feasible unadopted `SkipFinalSplash` advisory can stretch this stint to the
+                // a winning feasible `SkipFinalSplash` advisory can stretch this stint to the
                 // flag); on non-final stints of a multi-stop race it is a huge negative deficit.
                 let margin_laps = if is_final_stint || advisory_skips_splash {
                     tick.live_margin_laps.or(tick.push_margin_laps_to_target)
@@ -1601,8 +1611,6 @@ impl StrategyController {
                         {
                             return Some(pct);
                         }
-                        let plain_stay =
-                            s.plans.iter().find(|p| matches!(p.r#move, Move::StayOut));
                         return s
                             .advisory_save
                             .as_ref()
@@ -1645,6 +1653,7 @@ impl StrategyController {
                 let has_brief_content = had_prev_order
                     || new_target != super::orders::StintFuelTarget::default()
                     || margin_laps.is_some()
+                    || needs_splash_manage
                     || close_rival.is_some()
                     || active_save_pct.is_some();
                 // Always consume the pending pit-exit brief once hold conditions pass (with or
@@ -1676,7 +1685,9 @@ impl StrategyController {
                                         pct,
                                         explicit_order: false,
                                     }
-                                } else if margin_laps.is_some_and(|m| m.is_finite() && m < 0.0) {
+                                } else if needs_splash_manage
+                                    || margin_laps.is_some_and(|m| m.is_finite() && m < 0.0)
+                                {
                                     PitExitFuelAction::ManageFuel
                                 } else {
                                     PitExitFuelAction::Push {
@@ -9524,5 +9535,102 @@ mod tests {
             )),
             "push-blocked SkipFinalSplash must not emit ManageFuel: {ev_push:?}"
         );
+
+        // 5. Losing SkipFinalSplash advisory (`held_for = 0`) must NOT emit ManageFuel.
+        let mut ctrl_losing = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_losing.tick(&pit_in);
+        let mut exit_losing = exit.clone();
+        exit_losing.close_rival_ahead = None;
+        let mut losing_adv = make_adv(SaveGoal::SkipFinalSplash, 4.1, 0.0);
+        losing_adv.held_for = 0;
+        exit_losing.strategy.as_mut().unwrap().advisory_save = Some(losing_adv);
+        let ev_losing = ctrl_losing.tick(&exit_losing);
+        assert!(
+            !ev_losing.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        action: PitExitFuelAction::ManageFuel,
+                        ..
+                    }
+                )
+            )),
+            "losing SkipFinalSplash (held_for = 0) must not emit ManageFuel: {ev_losing:?}"
+        );
+
+        // 6. AutoFuelSaving::Off must NOT emit ManageFuel even with a winning SkipFinalSplash.
+        let mut ctrl_off = StrategyController::new(ProactiveThresholds::default());
+        let mut pit_in_off = pit_in.clone();
+        pit_in_off.auto_fuel_saving = crate::config::AutoFuelSaving::Off;
+        let _ = ctrl_off.tick(&pit_in_off);
+        let mut exit_off = exit.clone();
+        exit_off.auto_fuel_saving = crate::config::AutoFuelSaving::Off;
+        exit_off.close_rival_ahead = None;
+        let ev_off = ctrl_off.tick(&exit_off);
+        assert!(
+            !ev_off.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        action: PitExitFuelAction::ManageFuel,
+                        ..
+                    }
+                )
+            )),
+            "AutoFuelSaving::Off must not emit ManageFuel: {ev_off:?}"
+        );
+
+        // 7. Advisory SkipFinalSplash that cuts no stop (e.g. mandatory rain stop on both plans:
+        //    StayOut stops_mean = 1.0, adv stops_mean = 1.0) must NOT emit ManageFuel.
+        let mut ctrl_nocut = StrategyController::new(ProactiveThresholds::default());
+        let _ = ctrl_nocut.tick(&pit_in);
+        let mut exit_nocut = exit.clone();
+        exit_nocut.close_rival_ahead = None;
+        let mut nocut_adv = make_adv(SaveGoal::SkipFinalSplash, 4.1, 0.0);
+        nocut_adv.expected.stops_mean = 1.0;
+        exit_nocut.strategy.as_mut().unwrap().advisory_save = Some(nocut_adv);
+        let ev_nocut = ctrl_nocut.tick(&exit_nocut);
+        assert!(
+            !ev_nocut.iter().any(|e| matches!(
+                e,
+                ControllerEvent::Speak(s) if matches!(
+                    s.kind,
+                    StrategySpeechKind::PitExitBrief {
+                        action: PitExitFuelAction::ManageFuel,
+                        ..
+                    }
+                )
+            )),
+            "SkipFinalSplash cutting < 0.25 stops must not emit ManageFuel: {ev_nocut:?}"
+        );
+
+        // 8. Splash-prone final stint with winning stop-cutting SkipFinalSplash and positive
+        //    median margin (+0.20, e.g. under 0.5-lap custom margin or borderline +1 lap) OR
+        //    missing margin (None) must emit ManageFuel rather than Push!
+        for margin_opt in [Some(0.20), None] {
+            let mut ctrl_pos = StrategyController::new(ProactiveThresholds::default());
+            let _ = ctrl_pos.tick(&pit_in);
+            let mut exit_pos = exit.clone();
+            exit_pos.live_margin_laps = margin_opt;
+            exit_pos.push_margin_laps_to_target = None;
+            exit_pos.close_rival_ahead = None;
+            let ev_pos = ctrl_pos.tick(&exit_pos);
+            assert!(
+                ev_pos.iter().any(|e| matches!(
+                    e,
+                    ControllerEvent::Speak(s) if matches!(
+                        s.kind,
+                        StrategySpeechKind::PitExitBrief {
+                            stint: 2,
+                            action: PitExitFuelAction::ManageFuel,
+                            ..
+                        }
+                    )
+                )),
+                "winning stop-cutting SkipFinalSplash with margin {margin_opt:?} must emit ManageFuel, not Push: {ev_pos:?}"
+            );
+        }
     }
 }

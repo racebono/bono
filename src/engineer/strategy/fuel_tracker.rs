@@ -1154,9 +1154,11 @@ impl FuelSaveTracker {
                     let distinct_snap = self
                         .last_paired_snap_at_s
                         .is_none_or(|prev| (snap.at_s - prev).abs() >= 1e-6);
+                    let gap_closed = gap <= PAIRED_STOPS_GAP_MAX
+                        || (save_plan.is_none() && gap < ACCEPT_SAVE_MIN_STOPS_CUT);
                     if distinct_snap {
                         self.last_paired_snap_at_s = Some(snap.at_s);
-                        if gap <= PAIRED_STOPS_GAP_MAX {
+                        if gap_closed {
                             if push_drop >= required_drop && plain.expected.p_dry <= MAX_P_DRY_GATE
                             {
                                 self.paired_banked_snapshots =
@@ -1205,10 +1207,11 @@ impl FuelSaveTracker {
                             }
                         }
                     }
-                    paired_banked_now = gap <= PAIRED_STOPS_GAP_MAX
+                    paired_banked_now = gap_closed
                         && push_drop >= required_drop
                         && plain.expected.p_dry <= MAX_P_DRY_GATE;
-                    paired_nearly_banked = gap < ACCEPT_SAVE_MIN_STOPS_CUT
+                    paired_nearly_banked = !gap_closed
+                        && gap < ACCEPT_SAVE_MIN_STOPS_CUT
                         && push_drop >= required_drop
                         && plain.expected.p_dry <= MAX_P_DRY_GATE;
                     if self.paired_failed_snapshots >= 2 {
@@ -6338,5 +6341,121 @@ mod tests {
                 "stale DriverOrder(3.9%) must not trigger WeakSaveOrder for SavePct(5.5): {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn vanished_cut_stop_save_under_rain_shift_banks_instead_of_hanging_in_hold_band() {
+        let profile = test_profile();
+        let mut tracker = FuelSaveTracker::new();
+        let orders = DriverStrategyOrders {
+            accept_save_plan: true,
+            ..DriverStrategyOrders::default()
+        };
+
+        // Start CutStopAcrossRace at 2.0 / 1.0 baseline.
+        let stop22 = Some(StopForecast {
+            share: 0.99,
+            lap_p10: 21,
+            lap_median: 22,
+            lap_p90: 23,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        });
+        let stop29 = Some(StopForecast {
+            share: 0.99,
+            lap_p10: 28,
+            lap_median: 29,
+            lap_p90: 30,
+            compound: Compound::from_name("Medium"),
+            compound_share: 1.0,
+            tyre_action: StopTyreAction::Keep,
+        });
+        let mut stay_init = plan_summary(Move::StayOut, 0.0, 0.0, 1, stop22);
+        stay_init.expected.stops_mean = 2.0;
+        let mut save_init = plan_summary(
+            Move::StayOutSave {
+                goal: SaveGoal::CutStopAcrossRace,
+                plan: StintFuelPlan::single_stint(1, 4.5),
+            },
+            0.0,
+            10.0,
+            2,
+            stop29.clone(),
+        );
+        save_init.expected.stops_mean = 1.0;
+        let snap_init = StrategySnapshot {
+            at_s: 400.0,
+            root_lap: 4,
+            root_pit_stops: 0,
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::LapFinished,
+            races_simulated: 256,
+            moves_evaluated: 2,
+            plans: vec![save_init, stay_init],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        let ev_init = tracker.tick(&make_tick(
+            4,
+            0,
+            AutoFuelSaving::Auto,
+            Some(&snap_init),
+            &orders,
+            &profile,
+        ));
+        assert!(
+            ev_init
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::AutoInitiate { .. })),
+            "expected AutoInitiate: {ev_init:?}"
+        );
+        assert_eq!(tracker.state(), FuelSaveState::ActiveAuto);
+
+        // Now driver banks enough that CutStopAcrossRace drops below 0.1% and stops being
+        // generated (`save_plan = None`), while ~20% rain risk shifts StayOut to 1.20 stops
+        // (gap = 0.20 against frozen last_save_stops_mean = 1.0, push_drop = 0.80 >= 0.50).
+        // Two distinct snapshots must emit TargetBanked rather than hanging in ActiveAuto forever!
+        let mut banked = false;
+        for (lap, at_s) in [(25_u32, 2400.0), (26, 2500.0), (27, 2600.0)] {
+            let mut stay_rain = plan_summary(Move::StayOut, 0.0, 0.0, 1, stop29.clone());
+            stay_rain.expected.stops_mean = 1.20;
+            let snap = StrategySnapshot {
+                at_s,
+                root_lap: lap,
+                root_pit_stops: 0,
+                root_in_pit_lane: false,
+                wake_event: WakeEvent::LapFinished,
+                races_simulated: 256,
+                moves_evaluated: 1,
+                plans: vec![stay_rain],
+                advisory_save: None,
+                rivals: Vec::new(),
+            };
+            let ev = tracker.tick(&make_tick(
+                lap,
+                0,
+                AutoFuelSaving::Auto,
+                Some(&snap),
+                &orders,
+                &profile,
+            ));
+            assert!(
+                !ev.iter().any(|e| matches!(e, FuelSaveEvent::Aborted { .. })),
+                "banked vanished save under rain shift must not abort: {ev:?}"
+            );
+            if ev
+                .iter()
+                .any(|e| matches!(e, FuelSaveEvent::TargetBanked { .. }))
+            {
+                banked = true;
+                break;
+            }
+        }
+        assert!(
+            banked,
+            "vanished CutStopAcrossRace with StayOut at 1.20 (push_drop=0.80) must emit TargetBanked, not hang in {:?}!",
+            tracker.state()
+        );
     }
 }

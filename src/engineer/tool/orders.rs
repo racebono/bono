@@ -197,10 +197,17 @@ impl AdjustStrategyTool {
         }
         let args: AdjustArgs =
             serde_json::from_value(input).map_err(|e| anyhow!("invalid strategy orders: {e}"))?;
+        let strategy = self.tool.strategy();
         let line = self
             .tool
             .modify_orders(|orders, current_stint, live_damage| {
-                apply_args(orders, current_stint, live_damage, args)?;
+                let fresh_snap = strategy
+                    .as_ref()
+                    .filter(|s| s.root_pit_stops.saturating_add(1) == current_stint);
+                let is_final_stint =
+                    crate::engineer::strategy::fuel_tracker::active_stay_plan(orders, fresh_snap)
+                        .is_some_and(crate::engineer::strategy::fuel_tracker::plan_reaches_flag);
+                apply_args(orders, current_stint, is_final_stint, live_damage, args)?;
                 Ok(orders.snapshot_line(current_stint))
             })?;
         Ok(match line {
@@ -390,6 +397,7 @@ fn parse_fuel_target(mode: FuelMode, value: Option<f64>) -> anyhow::Result<Optio
 fn apply_args(
     orders: &mut DriverStrategyOrders,
     current_stint: u32,
+    is_final_stint: bool,
     live_damage: (u32, bool),
     args: AdjustArgs,
 ) -> anyhow::Result<()> {
@@ -435,7 +443,8 @@ fn apply_args(
         }
     }
     let race_wide_replaces_pin = default_fuel_set
-        || (final_stint_fuel_set && matches!(orders.default_fuel, StintFuelTarget::Auto { .. }));
+        || (final_stint_fuel_set
+            && (is_final_stint || matches!(orders.default_fuel, StintFuelTarget::Auto { .. })));
     match args.accept_save_plan {
         Patch::Unchanged => {
             // If race-wide default/final fuel was explicitly updated without touching stint_fuel
@@ -897,6 +906,135 @@ mod tests {
             engineer.orders().resolve_stint_target(1, false),
             StintFuelTarget::default(),
             "follow-up final_stint_fuel=Push under prior default_fuel=Push must not expose Push on non-final stint 1"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn final_stint_fuel_clears_or_skips_synthetic_auto_pin_on_final_stint() {
+        use crate::engineer::strategy::{
+            Move, WakeEvent,
+            search::{Expected, PlanSummary, StrategySnapshot},
+        };
+        use crate::sqlite::{Database, pool::Pool};
+        use std::{num::NonZeroUsize, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+        let pool = Pool::new(
+            Database::read_only(Arc::new(dir.path().join("none.db"))),
+            one,
+            one,
+        );
+        let engineer = Engineer::with_search(pool, None, SearchConfig::default());
+        let hard_tool = AdjustStrategyTool::new(engineer.clone());
+        let easy_tool = StintOnlyAdjustStrategyTool(AdjustStrategyTool::new(engineer.clone()));
+
+        let final_stint_snap = StrategySnapshot {
+            at_s: 2800.0,
+            root_lap: 31,
+            root_pit_stops: 1, // stint 2
+            root_in_pit_lane: false,
+            wake_event: WakeEvent::OurStopFinished,
+            races_simulated: 256,
+            moves_evaluated: 1,
+            plans: vec![PlanSummary {
+                r#move: Move::StayOut,
+                rank: 1,
+                expected: Expected {
+                    races: 256,
+                    pos_mean: 3.0,
+                    pos_p10: 2.0,
+                    pos_p90: 4.0,
+                    laps_mean: 57.0,
+                    stops_mean: 0.0,
+                    time_s_mean: 5400.0,
+                    time_s_p10: 5390.0,
+                    time_s_p90: 5410.0,
+                    p_dry: 0.0,
+                    p_out_of_tyres: 0.0,
+                },
+                lead_over_next: None,
+                lead_over_distinct_call: None,
+                leaves_on_wets: None,
+                lead_over_stay_out: None,
+                stay_out_over_dry_cap: false,
+                lead_over_other_kind: None,
+                held_for: 2,
+                hinges_on: Vec::new(),
+                follows: None,
+                outlap_traffic: None,
+            }],
+            advisory_save: None,
+            rivals: Vec::new(),
+        };
+        engineer.set_strategy_and_stint_for_test(2, final_stint_snap.clone());
+
+        // 1. Two-call sequence on final stint 2: default_fuel=Push -> accept_save_plan=true ->
+        //    final_stint_fuel=Push must clear the synthetic Auto pin so stint 2 becomes Push!
+        hard_tool
+            .handle(json!({ "default_fuel": { "mode": "push" } }))
+            .await
+            .unwrap();
+        easy_tool
+            .handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(2, true),
+            StintFuelTarget::default()
+        );
+        hard_tool
+            .handle(json!({ "final_stint_fuel": { "mode": "push" } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(2, true),
+            StintFuelTarget::Push,
+            "follow-up final_stint_fuel=Push on final stint 2 must clear synthetic Auto pin"
+        );
+
+        // 2. Same-call sequence on final stint 2: default_fuel=Push already set ->
+        //    { accept_save_plan: true, final_stint_fuel: save_pct 4 } must NOT shadow save_pct 4!
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({ "default_fuel": { "mode": "push" } }))
+            .await
+            .unwrap();
+        hard_tool
+            .handle(json!({
+                "accept_save_plan": true,
+                "final_stint_fuel": { "mode": "save_pct", "value": 4.0 }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(2, true),
+            StintFuelTarget::SavePct(4.0),
+            "same-call accept_save_plan + final_stint_fuel=SavePct(4) on final stint 2 must not be shadowed"
+        );
+
+        // 3. Stale stint-1 snapshot (root_pit_stops: 0 while current_stint == 2) must NOT treat
+        //    stint 2 as final and expose default_fuel=Push.
+        let mut stale_snap = final_stint_snap;
+        stale_snap.root_pit_stops = 0;
+        engineer.set_strategy_and_stint_for_test(2, stale_snap);
+        hard_tool.handle(json!({ "clear_all": true })).await.unwrap();
+        hard_tool
+            .handle(json!({ "default_fuel": { "mode": "push" } }))
+            .await
+            .unwrap();
+        easy_tool
+            .handle(json!({ "accept_save_plan": true }))
+            .await
+            .unwrap();
+        hard_tool
+            .handle(json!({ "final_stint_fuel": { "mode": "push" } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            engineer.orders().resolve_stint_target(2, false),
+            StintFuelTarget::default(),
+            "stale stint-1 snapshot must not clear non-final synthetic Auto pin on stint 2"
         );
     }
 }

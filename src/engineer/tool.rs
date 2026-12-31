@@ -367,6 +367,13 @@ impl Engineer {
             .map_or_else(DriverStrategyOrders::default, worker::Handle::orders)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_strategy_and_stint_for_test(&self, stint: u32, snap: StrategySnapshot) {
+        if let Some(strategy) = &self.inner.shared.strategy {
+            strategy.set_strategy_and_stint_for_test(stint, snap);
+        }
+    }
+
     /// Adopts (`true`) or clears (`false`) engine-initiated (`Auto`) fuel saving in `SearchSession`.
     /// Non-blocking channel send + atomic store.
     pub fn set_auto_save_adopted(&self, adopted: bool) {

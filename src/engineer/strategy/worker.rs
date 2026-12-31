@@ -262,6 +262,12 @@ impl Handle {
         lock(&self.published.orders).orders.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_strategy_and_stint_for_test(&self, stint: u32, snap: StrategySnapshot) {
+        lock(&self.published.orders).current_stint = stint;
+        *lock(&self.published.strategy) = Some(snap);
+    }
+
     /// Returns the currently active driver strategy orders alongside our 1-based stint number.
     pub fn orders_with_stint(&self) -> (DriverStrategyOrders, u32) {
         let state = lock(&self.published.orders);
